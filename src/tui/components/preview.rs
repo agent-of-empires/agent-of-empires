@@ -293,8 +293,7 @@ impl Preview {
         show_info: bool,
     ) {
         // One source of truth for the split. With the header hidden or the
-        // viewport compact the output claims the whole pane, and the outer block
-        // already says "Preview".
+        // viewport compact the output claims the whole pane.
         let layout = PreviewLayout::compute(area, compact, show_info, agent_info_height(instance));
         if let Some(info_area) = layout.info {
             Self::render_info(frame, info_area, instance, theme, idle_decay_window);
@@ -800,6 +799,7 @@ mod tests {
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             }
         }
 
@@ -867,6 +867,7 @@ mod tests {
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             }
         }
 

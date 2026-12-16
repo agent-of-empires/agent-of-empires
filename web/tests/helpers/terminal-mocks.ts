@@ -1,5 +1,6 @@
 import { expect, type Page } from "@playwright/test";
 import type { LiveClientMessage, LiveServerMessage } from "../../src/lib/generated/liveWire";
+import { RUNTIME_PROTOCOL_VERSION } from "../../src/lib/generated/runtimeProtocol";
 import { sessionResponse } from "./sessions";
 
 export interface MockHandle {
@@ -151,6 +152,7 @@ export async function mockTerminalApis(
     });
   }
   await page.route("**/api/sessions/*/terminal*", (r) => r.fulfill({ status: 200, body: "" }));
+  await page.route("**/api/sessions/*/acp/files", (r) => r.fulfill({ json: { files: [] } }));
   await page.route("**/api/sessions/*/container-terminal*", (r) => r.fulfill({ status: 200, body: "" }));
   await page.route("**/api/sessions/*/diff/files", (r) =>
     r.fulfill({ json: { files: [], per_repo_bases: [], warning: null } }),
@@ -172,6 +174,10 @@ export async function mockTerminalApis(
         // ws may have been closed while the test ended — safe to ignore
       }
     }, 50);
+  });
+  // Registered after the generic ws route so it wins for the ACP socket.
+  await page.routeWebSocket(/\/sessions\/[^/]+\/acp\/ws/, (ws) => {
+    ws.send(JSON.stringify({ kind: "protocol", version: RUNTIME_PROTOCOL_VERSION }));
   });
   // Replies to resize and window messages with a sized frame, like src/server/live_ws.rs.
   await page.routeWebSocket(/\/sessions\/.*\/live-ws(\?.*)?$/, (ws) => {

@@ -27,12 +27,16 @@ use serde::{Deserialize, Serialize};
 use super::api::sessions::{
     list_sessions_envelope, session_response_from_instance, SessionFilter, SessionsView,
 };
-use super::auth::AuthenticatedCallerSession;
+use super::auth::{AuthenticatedCallerSession, ScopedMcpCaller};
 use super::state::AppState;
 use crate::daemon::SessionResponse;
 use crate::session::SessionScope;
 
 mod control;
+mod reach;
+pub(crate) mod relink;
+pub(crate) mod requests;
+mod scope;
 mod wait;
 
 #[derive(Debug, Default, Clone, Copy, Deserialize, JsonSchema)]
@@ -62,6 +66,8 @@ struct ListSessionsParams {
 struct WhoAmI {
     /// The calling session, or null when the caller is not a session AoE launched.
     session: Option<SessionResponse>,
+    /// How far the caller's aoe tools reach (`tree`, `profile` or `full`); null without a session.
+    mcp_access: Option<aoe_daemon_client::McpAccess>,
 }
 
 #[derive(Clone)]
@@ -75,26 +81,56 @@ impl McpServer {
     fn new(state: Arc<AppState>) -> Self {
         Self {
             state,
-            tool_router: Self::tool_router() + Self::control_router() + Self::wait_router(),
+            tool_router: Self::tool_router()
+                + Self::control_router()
+                + Self::wait_router()
+                + Self::requests_router(),
         }
     }
 
-    #[rmcp::tool(description = "List sessions, in the same shape as `GET /api/sessions`.")]
+    #[rmcp::tool(
+        description = "List sessions, in the same shape as `GET /api/sessions`. A session \
+            credential lists the sessions its `mcp.access` level reaches: at `tree` itself, its \
+            descendants and its siblings (`children_of` set to its own id lists only its direct \
+            children, and set to its parent lists its siblings)."
+    )]
     async fn list_sessions(
         &self,
         Parameters(params): Parameters<ListSessionsParams>,
+        context: RequestContext<RoleServer>,
     ) -> Result<Json<SessionsView>, rmcp::ErrorData> {
-        let filter = SessionFilter {
+        let mut filter = SessionFilter {
             scope: Some(match params.state {
                 StateFilter::Live => SessionScope::Live,
                 StateFilter::All => SessionScope::All,
             }),
             group: params.group,
             children_of: params.children_of,
+            ids: None,
         };
+        let mut confined = None;
+        if let Some(caller) = scoped_caller_id(&context) {
+            let reach = self.reach_of(&caller).await;
+            if reach.level != aoe_daemon_client::McpAccess::Full {
+                confined = Some(caller);
+                let instances = self.state.instances.read().await;
+                filter.ids = Some(
+                    instances
+                        .iter()
+                        .filter(|i| reach.reaches(&instances, &i.id))
+                        .map(|i| (i.source_profile.clone(), i.id.clone()))
+                        .collect(),
+                );
+            }
+        }
         list_sessions_envelope(&self.state, filter)
             .await
-            .map(Json)
+            .map(|view| {
+                Json(match confined {
+                    Some(caller) => view.confined(caller),
+                    None => view,
+                })
+            })
             .map_err(|_| rmcp::ErrorData::internal_error("Session snapshot unavailable", None))
     }
 
@@ -103,14 +139,30 @@ impl McpServer {
     )]
     async fn whoami(&self, context: RequestContext<RoleServer>) -> Json<WhoAmI> {
         let Some(id) = caller_session_id(&context) else {
-            return Json(WhoAmI { session: None });
+            return Json(WhoAmI {
+                session: None,
+                mcp_access: None,
+            });
         };
-        let instances = self.state.instances.read().await;
-        let session = instances
+        let session = self
+            .state
+            .instances
+            .read()
+            .await
             .iter()
             .find(|inst| inst.id == id)
             .map(session_response_from_instance);
-        Json(WhoAmI { session })
+        let mcp_access = if session.is_none() {
+            None
+        } else if scoped_caller_id(&context).is_some() {
+            Some(self.reach_of(&id).await.level)
+        } else {
+            Some(aoe_daemon_client::McpAccess::Full)
+        };
+        Json(WhoAmI {
+            session,
+            mcp_access,
+        })
     }
 }
 
@@ -132,7 +184,41 @@ impl ServerHandler for McpServer {
         if self.caller_parent(&context).await.is_none() {
             tools.retain(|tool| tool.name != "send_to_parent");
         }
+        if scoped_caller_id(&context).is_some() {
+            tools.retain(|tool| scope::tool_listed_to_scoped(&tool.name));
+        }
         Ok(ListToolsResult::with_all_items(tools))
+    }
+
+    /// A session never answers its own approvals, whatever its credential. A caller holding
+    /// only its scoped credential is then confined to what its access level reaches.
+    async fn call_tool(
+        &self,
+        mut request: rmcp::model::CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        if matches!(request.name.as_ref(), "approve" | "list_approvals") {
+            let own = caller_session_id(&context);
+            let target = request
+                .arguments
+                .as_ref()
+                .and_then(|args| args.get("session_id"))
+                .and_then(|id| id.as_str());
+            if own.is_some() && own.as_deref() == target {
+                return Ok(tool_error(
+                    "out_of_scope",
+                    "A session cannot list or answer its own approvals.",
+                )
+                .into());
+            }
+        }
+        if let Some(caller) = scoped_caller_id(&context) {
+            if let Some(refusal) = self.scope_refusal(&caller, &mut request).await {
+                return Ok(refusal.into());
+            }
+        }
+        let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        self.tool_router.call(call).await
     }
 
     /// Per-request metadata is required, so no version that negotiates through `initialize` can
@@ -148,6 +234,17 @@ fn caller_session_id(context: &RequestContext<RoleServer>) -> Option<String> {
         .extensions
         .get::<axum::http::request::Parts>()
         .and_then(|parts| parts.extensions.get::<AuthenticatedCallerSession>())
+        .map(|AuthenticatedCallerSession(id)| id.clone())
+}
+
+/// The session that made this request with its scoped credential, which confines it to what its
+/// access level reaches. `None` for every other caller.
+fn scoped_caller_id(context: &RequestContext<RoleServer>) -> Option<String> {
+    let parts = context.extensions.get::<axum::http::request::Parts>()?;
+    parts.extensions.get::<ScopedMcpCaller>()?;
+    parts
+        .extensions
+        .get::<AuthenticatedCallerSession>()
         .map(|AuthenticatedCallerSession(id)| id.clone())
 }
 

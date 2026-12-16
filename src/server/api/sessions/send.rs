@@ -28,6 +28,8 @@ pub(crate) enum SendKeysError {
     Blocked(crate::session::StartBlocked),
     /// The agent's input box held a person's unsent text for the whole wait.
     InputLineBusy,
+    /// The agent is showing a dialog of its own, drawn over that input box.
+    AgentBlocked,
     Gone,
     Tmux(anyhow::Error),
     Preparation {
@@ -39,6 +41,8 @@ pub(crate) enum SendKeysError {
 
 pub(crate) struct TerminalSendError {
     pub error: SendKeysError,
+    /// tmux took the text before the failure, so the message reached the pane.
+    pub typed: bool,
     committed_cursor: Option<Box<(axum::http::HeaderValue, axum::http::HeaderValue)>>,
 }
 
@@ -66,7 +70,7 @@ pub(crate) async fn send_terminal_message(
     refuse_if_ignored: bool,
     target: SendPane,
 ) -> Result<bool, TerminalSendError> {
-    let mut committed_cursor = None;
+    let mut progress = SendProgress::default();
     send_terminal_message_inner(
         service,
         id,
@@ -74,13 +78,21 @@ pub(crate) async fn send_terminal_message(
         revive,
         refuse_if_ignored,
         target,
-        &mut committed_cursor,
+        &mut progress,
     )
     .await
     .map_err(|error| TerminalSendError {
         error,
-        committed_cursor: committed_cursor.map(Box::new),
+        typed: progress.typed.load(std::sync::atomic::Ordering::SeqCst),
+        committed_cursor: progress.committed_cursor.map(Box::new),
     })
+}
+
+/// What a send did before it failed: the revive it committed, and whether tmux took the text.
+#[derive(Default)]
+struct SendProgress {
+    committed_cursor: Option<(axum::http::HeaderValue, axum::http::HeaderValue)>,
+    typed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 async fn send_terminal_message_inner(
@@ -90,7 +102,7 @@ async fn send_terminal_message_inner(
     revive: bool,
     refuse_if_ignored: bool,
     target: SendPane,
-    committed_cursor: &mut Option<(axum::http::HeaderValue, axum::http::HeaderValue)>,
+    progress: &mut SendProgress,
 ) -> Result<bool, SendKeysError> {
     let state = service.native_state().map_err(SendKeysError::Tmux)?;
     if state.read_only {
@@ -162,7 +174,7 @@ async fn send_terminal_message_inner(
             .iter()
             .any(|row| row.id == id && row.lifecycle_generation != before.lifecycle_generation)
         {
-            *committed_cursor = response
+            progress.committed_cursor = response
                 .headers()
                 .get(crate::daemon::RUNTIME_EPOCH_HEADER)
                 .cloned()
@@ -195,6 +207,7 @@ async fn send_terminal_message_inner(
         .ok_or(SendKeysError::NotFound)?;
     let revived = instance.lifecycle_generation != before.lifecycle_generation;
     let worker_state = state.clone();
+    let typed = Arc::clone(&progress.typed);
     let clear_service = state.session_service.clone();
     let clear_id = id.to_string();
     // An owned task holds the guards, namespace included: it outlives a dropped
@@ -248,19 +261,53 @@ async fn send_terminal_message_inner(
                     .live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())
                     .map_err(|_| TerminalNotRunning)?,
             };
-            session
-                .wait_until_ready_in(
-                    &pane,
-                    std::time::Duration::from_secs(5),
-                    &instance.ready_markers(),
-                )
-                .map_err(|_| TerminalNotRunning)?;
-            // Typed after a person's unsent text, the message would merge with it on Enter.
-            anyhow::ensure!(
-                instance.wait_for_input_line(&session, &pane, target.draft_wait),
-                InputLineBusy
+            // Readiness says the box is drawn rather than that it takes input, and a declared
+            // dialog can replace the ready caption, so the plugin's blocked markers are checked
+            // during both waits: a refusal must not wait out the readiness budget.
+            let blocked = instance.blocked_markers();
+            let is_declared = |screen: &str| {
+                crate::server::session_service::TerminalPromptBlocker::declared(&blocked, screen)
+                    .is_some()
+            };
+            match session.wait_until_ready_in_unless(
+                &pane,
+                std::time::Duration::from_secs(5),
+                &instance.ready_markers(),
+                is_declared,
+            ) {
+                crate::tmux::ReadyIn::Blocked => {
+                    return Err(anyhow::Error::new(
+                        crate::server::session_service::TerminalPromptBlocker::DeclaredBlock,
+                    ))
+                }
+                crate::tmux::ReadyIn::PaneGone => {
+                    return Err(anyhow::Error::new(TerminalNotRunning))
+                }
+                crate::tmux::ReadyIn::Ready | crate::tmux::ReadyIn::TimedOut => {}
+            }
+            let declarations = (!blocked.is_empty()).then_some(is_declared);
+            let waited = instance.wait_for_input_line_unless(
+                &session,
+                &pane,
+                target.draft_wait,
+                declarations,
             );
+            match waited {
+                crate::tmux::InputLineWait::Cleared => {}
+                crate::tmux::InputLineWait::Busy => return Err(anyhow::Error::new(InputLineBusy)),
+                crate::tmux::InputLineWait::Blocked => {
+                    return Err(anyhow::Error::new(
+                        crate::server::session_service::TerminalPromptBlocker::DeclaredBlock,
+                    ))
+                }
+                // The pane went unreadable, so nothing shows it is free of a dialog. Same
+                // refusal the readiness wait gives a pane it cannot reach.
+                crate::tmux::InputLineWait::Unreadable => {
+                    return Err(anyhow::Error::new(TerminalNotRunning))
+                }
+            }
             session.send_keys_to_pane(&pane, &message, instance.send_keys_enter_delay())?;
+            typed.store(true, std::sync::atomic::Ordering::SeqCst);
             anyhow::Ok((instance, ownership))
         })
         .await
@@ -309,6 +356,11 @@ async fn send_terminal_message_inner(
             SendKeysError::NotRunning
         } else if error.is::<InputLineBusy>() {
             SendKeysError::InputLineBusy
+        } else if matches!(
+            error.downcast_ref::<crate::server::session_service::TerminalPromptBlocker>(),
+            Some(crate::server::session_service::TerminalPromptBlocker::DeclaredBlock)
+        ) {
+            SendKeysError::AgentBlocked
         } else if let Some(response) = super::lifecycle::lifecycle_rejection(&state, &error) {
             SendKeysError::Preparation {
                 response: Box::new(response),
@@ -346,6 +398,10 @@ impl IntoResponse for TerminalSendError {
             SendKeysError::InputLineBusy => crate::server::api::api_error_with_code_header(
                 crate::daemon::ApiErrorCode::InputLineBusy,
                 crate::tmux::InputLine::BUSY_MESSAGE,
+            ),
+            SendKeysError::AgentBlocked => crate::server::api::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::AgentBlocked,
+                "The agent is showing a dialog of its own, so the message was not typed",
             ),
             SendKeysError::Preparation { response, .. } => *response,
             SendKeysError::Transient(status) => (
@@ -832,6 +888,7 @@ mod send_output_tests {
     async fn post_preparation_send_failure_preserves_receipt_and_http_error() {
         let response = TerminalSendError {
             error: SendKeysError::NotRunning,
+            typed: false,
             committed_cursor: Some(Box::new((
                 "committed-epoch".parse().unwrap(),
                 "19".parse().unwrap(),
@@ -861,6 +918,7 @@ mod send_output_tests {
 
         let response = TerminalSendError {
             error: SendKeysError::InputLineBusy,
+            typed: false,
             committed_cursor: None,
         }
         .into_response();
@@ -880,6 +938,7 @@ mod send_output_tests {
                     .into_response()),
                 detail: serde_json::json!({"error": "resume_failed"}),
             },
+            typed: false,
             committed_cursor: None,
         }
         .into_response();

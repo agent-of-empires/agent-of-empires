@@ -8,20 +8,29 @@ use crate::daemon::PromptAttachmentRef;
 
 use super::delete::DeleteSessionOutcome;
 use super::reset::ResetSessionOutcome;
+use super::turns::CancelOutcome;
+use super::AcpError;
+use crate::acp::state::TurnIdentity;
 
 /// A user prompt as `send_prompt` built it (#1000): the blocks the agent
 /// receives, and refs to the stored attachments among them, which a refusal
 /// hands back so Retry resends the same payload.
 #[derive(Debug, Clone, Default)]
-pub(super) struct PromptInput {
+pub(crate) struct PromptInput {
     pub(super) blocks: Vec<ContentBlock>,
     pub(super) attachments: Vec<PromptAttachmentRef>,
+    /// What the user typed when `blocks` carry more (default instructions).
+    pub(super) original: Option<String>,
+    /// Names this prompt in the client's pre-assignment tracker; 0 when untracked.
+    pub(super) token: u64,
 }
 
 impl PromptInput {
     /// The text the retry pill shows and resends.
     pub(super) fn text(&self) -> String {
-        super::steer::first_text_block(&self.blocks)
+        self.original
+            .clone()
+            .unwrap_or_else(|| super::steer::first_text_block(&self.blocks))
     }
 }
 
@@ -31,6 +40,8 @@ impl From<Vec<ContentBlock>> for PromptInput {
         Self {
             blocks,
             attachments: Vec::new(),
+            original: None,
+            token: 0,
         }
     }
 }
@@ -38,7 +49,12 @@ impl From<Vec<ContentBlock>> for PromptInput {
 /// Commands sent from `AcpClient` methods to the background connection task.
 pub(super) enum ClientCmd {
     Prompt(PromptInput),
-    Cancel,
+    /// `session/cancel`. With `expect`, only that turn is cancelled; the
+    /// check runs where the cancel executes, before any effect.
+    Cancel {
+        expect: Option<TurnIdentity>,
+        respond_to: oneshot::Sender<Result<CancelOutcome, AcpError>>,
+    },
     /// `session/cancel` for one subagent session. Answers whether it was sent:
     /// false when the child is unknown or did not advertise `cancel`.
     CancelChild {

@@ -2262,6 +2262,7 @@ esac
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
         assert!(session.ensure_sandbox_login().is_err(), "held");
         assert_eq!(
@@ -2354,6 +2355,7 @@ esac
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
         assert!(session.ensure_sandbox_login().is_err(), "held");
 
@@ -2423,6 +2425,7 @@ esac
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
         let held = session.ensure_sandbox_login().unwrap_err();
         assert_eq!(held.command.as_deref(), Some("claude"));

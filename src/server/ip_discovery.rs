@@ -32,6 +32,19 @@ pub fn classify_ip(ip: std::net::Ipv4Addr) -> IpKind {
     IpKind::Lan
 }
 
+/// Classify an explicit `--host`. A name other than `localhost` is treated as
+/// LAN, since it resolves to whatever address the peer reaches it on.
+pub fn classify_host(host: &str) -> IpKind {
+    if host.eq_ignore_ascii_case("localhost") {
+        return IpKind::Loopback;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => classify_ip(ip),
+        Ok(std::net::IpAddr::V6(ip)) if ip.is_loopback() => IpKind::Loopback,
+        _ => IpKind::Lan,
+    }
+}
+
 /// The hosts a Local (0.0.0.0) server publishes: this machine's addresses, then `localhost`.
 pub fn local_published_hosts() -> Vec<(IpKind, String)> {
     let mut hosts: Vec<(IpKind, String)> = discover_tagged_ips()
@@ -70,7 +83,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classify_ip_splits_cgnat_lan_and_loopback() {
+    fn classify_splits_cgnat_lan_and_loopback() {
         use std::net::Ipv4Addr;
         // The Tailscale range is CGNAT, 100.64.0.0/10, so 100.63 and 100.128 are not it.
         let cases = [
@@ -91,6 +104,18 @@ mod tests {
                 want,
                 "{a}.{b}.{c}.{d}"
             );
+        }
+
+        for (host, want) in [
+            ("localhost", IpKind::Loopback),
+            ("127.0.0.2", IpKind::Loopback),
+            ("::1", IpKind::Loopback),
+            ("192.168.1.10", IpKind::Lan),
+            ("100.64.0.1", IpKind::Tailscale),
+            ("fd00::1", IpKind::Lan),
+            ("mybox.local", IpKind::Lan),
+        ] {
+            assert_eq!(classify_host(host), want, "{host}");
         }
 
         // Tailscale sorts first in the QR.

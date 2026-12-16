@@ -84,7 +84,6 @@ fn test_serve_refuses_when_web_plugin_disabled() {
 
     let refused = h.run_cli(&[
         "serve",
-        "--daemon",
         "--port",
         &free_port,
         "--no-auth",
@@ -109,7 +108,6 @@ fn test_serve_refuses_when_web_plugin_disabled() {
 
     let started = h.run_cli(&[
         "serve",
-        "--daemon",
         "--port",
         &free_port,
         "--no-auth",
@@ -122,7 +120,7 @@ fn test_serve_refuses_when_web_plugin_disabled() {
         "serve must start once aoe.web is enabled:\n{}",
         String::from_utf8_lossy(&started.stderr)
     );
-    // `serve --daemon` returns once the child is spawned, before it has finished
+    // `serve` returns once the child is spawned, before it has finished
     // binding the port and writing serve.pid. Stopping in that window races the
     // startup, so wait for the port to accept a connection first (mirrors the
     // serve.rs lifecycle test).
@@ -186,7 +184,7 @@ fn test_tui_web_toggle_does_not_replay_stale_daemon_errors() {
     for missing_route in [false, true] {
         let mut h = TuiTestHarness::new_in_tmp("web_toggle_stale_daemon");
         h.stop_daemon_on_drop();
-        h.run_cli_ok(&["serve", "--core-only", "--daemon"]);
+        h.run_cli_ok(&["serve", "--core-only"]);
         h.spawn_tui();
         h.wait_for_runtime_ready();
         open_manager(&h);

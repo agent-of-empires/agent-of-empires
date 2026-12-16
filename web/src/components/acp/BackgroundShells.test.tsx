@@ -3,15 +3,16 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { BackgroundShell } from "../../lib/acpTypes";
+import type { BackgroundTask } from "../../lib/acpTypes";
 import { ShellRow } from "./BackgroundShells";
 
-const shell = (over: Partial<BackgroundShell>): BackgroundShell => ({
+const shell = (over: Partial<BackgroundTask>): BackgroundTask => ({
   taskId: "g-1",
   command: "",
+  status: "running",
+  exitCode: null,
   startedAt: null,
   endedAt: null,
-  finished: false,
   ...over,
 });
 
@@ -27,7 +28,7 @@ describe("ShellRow", () => {
   });
 
   it("prefers the command as the label", () => {
-    render(<ShellRow shell={shell({ command: "sleep 5", finished: true })} onOpen={vi.fn()} />);
+    render(<ShellRow shell={shell({ command: "sleep 5", status: "completed" })} onOpen={vi.fn()} />);
     expect(screen.getByText("sleep 5")).toBeTruthy();
     expect(screen.getByText("done")).toBeTruthy();
   });

@@ -220,6 +220,35 @@ fn test_selection_tracks_cursor_across_sessions_and_groups() {
     assert_eq!(env.view.selected_session_title(), None);
 }
 
+/// `n` keeps cycling from the last match index even after the cursor moves off that
+/// match; moving the cursor does not restart the cycle.
+#[test]
+#[serial]
+fn n_keeps_cycling_after_moving_the_cursor_off_the_match() {
+    let mut env = create_test_env_with_sessions(5);
+    env.view.handle_key(key(KeyCode::Char('/')), None);
+    for c in "session".chars() {
+        env.view.handle_key(key(KeyCode::Char(c)), None);
+    }
+    env.view.handle_key(key(KeyCode::Enter), None);
+    assert!(
+        env.view.search_matches.len() > 4,
+        "test needs several matches"
+    );
+    env.view.handle_key(key(KeyCode::Char('n')), None);
+    env.view.handle_key(key(KeyCode::Char('n')), None);
+    assert_eq!(env.view.search_match_index, 2, "third match");
+    let third = env.view.cursor;
+    env.view.handle_key(key(KeyCode::Char('j')), None);
+    assert_ne!(env.view.cursor, third, "j moves off the third match");
+    env.view.handle_key(key(KeyCode::Char('n')), None);
+    assert_eq!(
+        env.view.search_match_index, 3,
+        "n lands on the fourth match"
+    );
+    assert_eq!(env.view.cursor, env.view.search_matches[3]);
+}
+
 /// Search scores titles (case-insensitively), paths and group names without filtering the
 /// list, jumps the cursor to the best match, and leaves the whole list navigable.
 #[test]
@@ -409,6 +438,7 @@ fn persist_tips_outcome_merges_seen_sets_disabled_and_updates_badge() {
 #[serial]
 fn footer_tips_badge_renders_hovers_and_opens_overlay() {
     let mut env = create_test_env_with_sessions(1);
+    pin_tmux_attach();
     // A healthy runtime, so the R entry carries the Web dashboard rather than a Daemon limit.
     let _runtime = env.view.session_feed.terminal_driver_for_test();
     earn_tip(&mut env);

@@ -132,11 +132,15 @@ impl<'a> DefinitionData<'a> {
                     AgentCaptureContext::Unsupported => Some(SessionCaptureContext::Unsupported),
                     _ => None,
                 };
-                if capture.backend != AgentCaptureBackend::Omp {
-                    return None;
-                }
+                let backend = match capture.backend {
+                    AgentCaptureBackend::Omp => SessionCaptureBackend::Omp,
+                    AgentCaptureBackend::ExtensionSidecar => {
+                        SessionCaptureBackend::ExtensionSidecar
+                    }
+                    _ => return None,
+                };
                 Some(SessionCaptureSpec {
-                    backend: SessionCaptureBackend::Omp,
+                    backend,
                     host: context(capture.host)?,
                     sandbox: context(capture.sandbox)?,
                 })
@@ -147,6 +151,7 @@ impl<'a> DefinitionData<'a> {
             name: &entry.tool,
             display_name: entry.display_name.as_deref().unwrap_or(&entry.tool),
             binary,
+            fallback_binaries: &[],
             launch_subcommand: None,
             aliases: &self.aliases,
             detection: DetectionMethod::Which(binary),

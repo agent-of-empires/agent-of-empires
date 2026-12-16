@@ -6,6 +6,7 @@ import {
   prepareSuggestion,
   putSuggestionMapping,
   refreshSuggestions,
+  restoreSuggestion,
   updateSuggestionSource,
 } from "./api";
 import { onSuggestionsChanged } from "./suggestionEvents";
@@ -19,8 +20,9 @@ describe("suggestion API", () => {
 
     await fetchSuggestions();
     await refreshSuggestions();
-    await dismissSuggestion("gh", "1", true);
-    await dismissSuggestion("gh", "1", false);
+    await dismissSuggestion("gh", "1", "item");
+    await dismissSuggestion("gh", "1", "trigger", "occurrence");
+    await restoreSuggestion("gh", "1");
     await updateSuggestionSource("gh", "assigned", false);
     await prepareSuggestion("gh", "1");
 
@@ -29,6 +31,11 @@ describe("suggestion API", () => {
       ["/api/suggestions", "GET", undefined],
       ["/api/suggestions/refresh", "POST", undefined],
       ["/api/suggestions/dismiss", "POST", JSON.stringify({ provider_id: "gh", id: "1" })],
+      [
+        "/api/suggestions/dismiss",
+        "POST",
+        JSON.stringify({ provider_id: "gh", id: "1", scope: "trigger", trigger: "occurrence" }),
+      ],
       ["/api/suggestions/undismiss", "POST", JSON.stringify({ provider_id: "gh", id: "1" })],
       [
         "/api/suggestions/sources",

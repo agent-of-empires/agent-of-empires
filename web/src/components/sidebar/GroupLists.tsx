@@ -11,10 +11,11 @@ import {
   type SidebarWorkspaceView,
 } from "../../lib/sidebarGroups";
 import { workspaceIsPinned, workspaceIsSunk } from "../../lib/sidebarSort";
-import { isSyntheticGroup } from "../../hooks/useRepoGroups";
+import { isSyntheticGroup, SCRATCH_GROUP_ID } from "../../hooks/useRepoGroups";
 import { dragEnded, dragStarted, typedClosestCenter, useReleaseDragOnUnmount, type DragClickGuard } from "./dnd";
 import { SessionRow } from "./SessionRow";
 import { SidebarGroupHeader } from "./SidebarGroupHeader";
+import type { SessionTest } from "./filterGroups";
 import { ROWS, rowsId } from "./keyboardNav";
 import { SortableGroupBlock, SortableSessionRow } from "./Sortable";
 import type { DragHandleProps } from "./types";
@@ -27,13 +28,15 @@ export interface ListContext {
   offline: boolean;
   displayedActiveId: string | null;
   displayedActiveSessionId: string | null;
-  onNew: (prefill?: { group?: string }) => void;
+  onNew: (prefill?: { group?: string; scratch?: boolean }) => void;
   onCreateSession: (repoPath: string) => void;
   onPinProject?: (repoPath: string) => void;
   onUnpinProject?: (group: SidebarGroup) => void;
   onEditProjectSettings?: (group: SidebarGroup) => void;
   onArchiveGroup: (group: SidebarGroup) => void;
   rowProps: (v: SidebarWorkspaceView) => RowProps;
+  /** Which Sessions a header counts, the same test as the filter's result line; every Session when unset. */
+  countSession?: SessionTest;
 }
 
 const liveViews = (group: SidebarGroup) => group.workspaces.filter((v) => !workspaceIsSunk(v.workspace));
@@ -78,6 +81,8 @@ function GroupHeader({
   return (
     <SidebarGroupHeader
       group={{ ...full, collapsed: !expanded }}
+      rows={visible}
+      countSession={ctx.countSession}
       hasActiveChild={!expanded && containsActive(visible, ctx.displayedActiveId, ctx.displayedActiveSessionId)}
       onClick={() => !ctx.hasFilter && onToggle()}
       onArchiveAll={locked ? undefined : () => ctx.onArchiveGroup(full)}
@@ -85,11 +90,13 @@ function GroupHeader({
       onUnpin={locked || !pinnable ? undefined : ctx.onUnpinProject}
       onEditProject={locked || !pinnable ? undefined : ctx.onEditProjectSettings}
       onNewSession={() =>
-        createsInRepo && full.capabilities.create === "repo" && full.repoPath
-          ? ctx.onCreateSession(full.repoPath)
-          : full.kind === "sessionGroup" && full.groupPath
-            ? ctx.onNew({ group: full.groupPath })
-            : ctx.onNew()
+        full.kind === "repo" && full.id === SCRATCH_GROUP_ID
+          ? ctx.onNew({ scratch: true })
+          : createsInRepo && full.capabilities.create === "repo" && full.repoPath
+            ? ctx.onCreateSession(full.repoPath)
+            : full.kind === "sessionGroup" && full.groupPath
+              ? ctx.onNew({ group: full.groupPath })
+              : ctx.onNew()
       }
       offline={ctx.offline}
       dragHandle={dragHandle}
@@ -194,14 +201,16 @@ export function FlatGroupList({
   const live = groups.filter(sidebarGroupShouldRender);
   const block = (group: SidebarGroup, dragHandle?: DragHandleProps) => (
     <>
-      <GroupHeader
-        ctx={ctx}
-        full={{ ...(byId.get(group.id) ?? group), collapsed: group.collapsed }}
-        visible={group.workspaces}
-        onToggle={() => onToggleGroup(group.id)}
-        dragHandle={dragHandle}
-        rows={rowsId(group.id)}
-      />
+      {!group.headerless && (
+        <GroupHeader
+          ctx={ctx}
+          full={{ ...(byId.get(group.id) ?? group), collapsed: group.collapsed }}
+          visible={group.workspaces}
+          onToggle={() => onToggleGroup(group.id)}
+          dragHandle={dragHandle}
+          rows={rowsId(group.id)}
+        />
+      )}
       <GroupRows id={rowsId(group.id)}>
         {(ctx.hasFilter || !group.collapsed) && <SortableRows ctx={ctx} group={group} drag={drag} />}
       </GroupRows>

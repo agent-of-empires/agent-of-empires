@@ -32,11 +32,13 @@ import {
   emptyAcpState,
   type ActivityRow,
   type BackgroundAgent,
+  type BackgroundTask,
   type SubagentRecord,
   type ToolCall,
   type ToolOutputBlock,
 } from "../../lib/acpTypes";
 import { writeClipboard } from "../../lib/clipboard";
+import { ToolOutputBlock as PayloadOutput } from "./ToolPayload";
 import { highlightSnippet, peekHighlight } from "../../lib/snippetHighlighter";
 import { AgentProfileProvider } from "../../lib/agentProfileContext";
 import { profileFor } from "../../lib/__tests__/agentProfileFixtures";
@@ -340,13 +342,7 @@ describe("ToolCard expanded bodies", () => {
       fixtures.sendMessage,
       makeCompletion({ text: '{"success":true,"resumedAgentId":"ace246fde7e3ac073"}' }),
       { toolKey: "claude" },
-      [
-        "send message",
-        '"to": "ace246fde7e3ac073"',
-        '"summary": "Fix graph diff bug"',
-        "Follow-up fix details",
-        "resumedAgentId",
-      ],
+      ["send message", "toace246fde7e3ac073", "summaryFix graph diff bug", "Follow-up fix details", "resumedAgentId"],
       [],
     ],
     [
@@ -502,6 +498,171 @@ describe("ToolCard expanded bodies", () => {
       expect(links[0]!.getAttribute("href")).toBe(href);
       expect(links[0]!.textContent).toBe("the PR");
     }
+  });
+});
+
+describe("formatted tool input and output", () => {
+  const ghTool = makeToolCall({
+    name: "mcp__github__create_pull_request",
+    kind: "other",
+    args_preview: args({ owner: "acme", draft: true, body: "## Why\n\n- **bold** point" }),
+  });
+  const open = (tool: ToolCall, output: string) => {
+    const r = renderCard(tool, makeCompletion({ text: output }), { toolKey: "claude" });
+    r.toggle();
+    return r;
+  };
+
+  const cards = (block: Element) =>
+    [...block.querySelectorAll('[data-testid="payload-value"]')].map((n) => n.textContent);
+
+  it("gives each short argument its own card and renders a prose argument as markdown", () => {
+    const { container } = open(ghTool, "done");
+    const input = container.querySelector('[data-testid="tool-input"]')!;
+    expect(cards(input)).toEqual(["owneracme", "drafttrue"]);
+    const section = input.querySelector('[data-testid="payload-section"]')!;
+    expect(section.querySelector("h2")?.textContent).toBe("Why");
+    expect(section.querySelector("strong")?.textContent).toBe("bold");
+  });
+
+  it("lays out JSON output as a tree and shows the exact text under Raw", () => {
+    const { container, getAllByRole } = open(ghTool, '{"number":7,"labels":["bug","web"],"head":{"ref":"main"}}');
+    const output = container.querySelector('[data-testid="tool-output"]')!;
+    expect(cards(output)).toEqual(["number7", "labelsbugweb", "headrefmain"]);
+    expect([...output.querySelectorAll("dt")].map((n) => n.textContent)).toEqual(["ref"]);
+    expect([...output.querySelectorAll('[data-testid="value-pill"]')].map((n) => n.textContent)).toEqual([
+      "bug",
+      "web",
+    ]);
+    fireEvent.click(getAllByRole("button", { name: "Raw" }).at(-1)!);
+    expect(output.textContent).toContain('{"number":7,"labels":["bug","web"],"head":{"ref":"main"}}');
+  });
+
+  it("keeps a large number's digits in its card, Raw and copy", () => {
+    const tool = makeToolCall({ name: "WeirdTool", kind: "other", args_preview: '{"id":9007199254740993}' });
+    const { container, getAllByRole } = open(tool, "ok");
+    const input = container.querySelector('[data-testid="tool-input"]')!;
+    expect(cards(input)).toEqual(["id9007199254740993"]);
+    fireEvent.click(getAllByRole("button", { name: "Raw" })[0]!);
+    expect(input.textContent).toContain('{"id":9007199254740993}');
+    expect(input.querySelector('[aria-label="Copy input"], [title="Copy input"]')).not.toBeNull();
+  });
+
+  it("offers one copy of a plain-text output, not one per header", () => {
+    const { container } = open(ghTool, "line one\nline two");
+    const output = container.querySelector('[data-testid="tool-output"]')!;
+    const copies = output.querySelectorAll('[aria-label^="Copy"], [title^="Copy"]');
+    expect([...copies].map((n) => n.getAttribute("aria-label") ?? n.getAttribute("title"))).toEqual(["Copy output"]);
+  });
+
+  it("keeps a JSON field's own code fence as content, but unwraps the fence around a whole text output", () => {
+    const fenced = "```txt\nhello\n```";
+    const field = open(ghTool, JSON.stringify({ content: fenced })).container;
+    expect(field.querySelector('[data-testid="tool-output"]')?.textContent).toContain("```txt");
+    const whole = open(ghTool, fenced).container;
+    const output = whole.querySelector('[data-testid="tool-output"]')!;
+    expect(output.textContent).toContain("hello");
+    expect(output.textContent).not.toContain("```");
+  });
+
+  it("opens a long text output with one click, not once per enclosing fold", () => {
+    const text = Array.from({ length: 100 }, (_, i) => `line ${i}`).join("\n");
+    const { container, getByRole } = open(ghTool, text);
+    const output = container.querySelector('[data-testid="tool-output"]')!;
+    expect(output.textContent).not.toContain("Show all");
+    const more = getByRole("button", { name: "Show 76 more lines" });
+    more.focus();
+    fireEvent.click(more);
+    expect(output.textContent).toContain("line 99");
+    expect(output.textContent).not.toContain("Show all");
+    expect(more.isConnected).toBe(false);
+    expect(output.contains(document.activeElement)).toBe(true);
+  });
+
+  it("keeps a field's expansion when an earlier field goes away", () => {
+    const long = Array.from({ length: 40 }, (_, i) => `row ${i}`).join("\n");
+    const { getAllByRole, queryByRole, rerender } = render(
+      <PayloadOutput text={JSON.stringify({ a: long, b: long })} />,
+    );
+    fireEvent.click(getAllByRole("button", { name: /^Show \d+ more lines$/ })[1]!);
+    rerender(<PayloadOutput text={JSON.stringify({ b: long })} />);
+    expect(queryByRole("button", { name: /^Show \d+ more lines$/ })).toBeNull();
+  });
+
+  it("keeps keyboard focus in the payload when Show all opens it", () => {
+    const empty = JSON.stringify(Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`k${i}`, {}])));
+    const { container, getAllByRole } = open(fixtures.mcp, empty);
+    const output = container.querySelector('[data-testid="tool-output"]')!;
+    const showAll = getAllByRole("button", { name: "Show all" }).find((b) => output.contains(b))!;
+    showAll.focus();
+    fireEvent.click(showAll);
+    expect(showAll.isConnected).toBe(false);
+    expect(output.contains(document.activeElement)).toBe(true);
+  });
+
+  it("folds a long run of cards even when their values are empty objects", () => {
+    const empty = JSON.stringify(Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`k${i}`, {}])));
+    const { container } = open(fixtures.mcp, empty);
+    expect(container.querySelector('[data-testid="tool-output"]')?.textContent).toContain("Show all");
+  });
+
+  it("keeps Raw in place and focused while it swaps the cards for the exact text", () => {
+    const { getAllByRole } = open(ghTool, '{"a":1}');
+    const raw = getAllByRole("button", { name: "Raw" }).at(-1)!;
+    raw.focus();
+    fireEvent.click(raw);
+    expect(raw.isConnected).toBe(true);
+    expect(raw.getAttribute("aria-pressed")).toBe("true");
+    expect(document.activeElement).toBe(raw);
+  });
+
+  it.each([
+    ["an MCP tool", fixtures.mcp],
+    ["fetch", fixtures.fetch],
+  ])("shows the output of %s as the plain text it is", (_label, tool) => {
+    const text = "<testsuite>\n  <testcase/>\n</testsuite>\n[ERROR]: timeout\ndef __init__(self):\n    pass";
+    const { container } = open(tool, text);
+    const output = container.querySelector('[data-testid="tool-output"]')!;
+    expect(output.querySelector('[data-testid="tool-markdown"]')).toBeNull();
+    expect(output.textContent).toContain(text);
+  });
+
+  it("puts a markdown table in a horizontal scroll container", () => {
+    const { container } = open(fixtures.skill, "| a | b |\n| - | - |\n| 1 | 2 |");
+    const table = container.querySelector('[data-testid="tool-output"] table')!;
+    expect(table.parentElement?.classList.contains("acp-table-wrap")).toBe(true);
+  });
+
+  it("shows an argv command as one shell line", () => {
+    const tool = makeToolCall({
+      name: "mcp__jobs__start_job",
+      kind: "other",
+      args_preview: args({ identifier: "build", command: ["bash", "/tmp/build then.sh"] }),
+    });
+    const { container } = open(tool, "started");
+    const section = container.querySelector('[data-testid="payload-section"]')!;
+    expect(section.textContent).toContain("bash '/tmp/build then.sh'");
+    expect(section.textContent).not.toContain("[");
+  });
+
+  it("renders markdown output without loading images or unsafe links", () => {
+    const { container } = open(
+      fixtures.skill,
+      "# Result\n\n![pixel](https://tracker.example/p.gif)\n\n[ok](https://example.com) [bad](javascript:alert(1))",
+    );
+    const output = container.querySelector('[data-testid="tool-output"]')!;
+    expect(output.querySelector("h1")?.textContent).toBe("Result");
+    expect(output.querySelector("img")).toBeNull();
+    expect(output.textContent).toContain("[image: pixel]");
+    expect([...output.querySelectorAll("a")].map((a) => a.getAttribute("href"))).toEqual(["https://example.com"]);
+    expect(output.textContent).toContain("bad");
+  });
+
+  it("shows raw HTML in markdown output as literal text, never as elements", () => {
+    const { container } = open(fixtures.skill, "before\n\n<script>alert(1)</script><b>x</b>\n\nafter");
+    const output = container.querySelector('[data-testid="tool-markdown"]')!;
+    expect(output.querySelector("script, b")).toBeNull();
+    expect(output.textContent).toContain("<script>alert(1)</script><b>x</b>");
   });
 });
 
@@ -1178,6 +1339,14 @@ describe("WorkflowToolCard", () => {
   const script = "export const meta = { name: 'drafts' }\nawait agent('x')";
   const tool = makeToolCall({ id: "toolu_wf", name: "Workflow", kind: "other", args_preview: args({ script }) });
   const launched = makeCompletion({ text: "Workflow launched in background. Task ID: wfx" });
+  const task = {
+    taskId: "wfx",
+    command: "issue-drafts",
+    status: "running",
+    exitCode: null,
+    startedAt: null,
+    endedAt: null,
+  } as const;
   const member = (agentId: string, phase: string, status: BackgroundAgent["status"]): BackgroundAgent => ({
     agentId,
     toolCallId: "toolu_wf",
@@ -1201,7 +1370,7 @@ describe("WorkflowToolCard", () => {
     const value = {
       agents: [member("d1", "Draft", "completed"), member("v1", "Verify", "running")],
       workflowRuns: { toolu_wf: { taskId: "wfx", name: "issue-drafts", summary: "Draft five issues" } },
-      backgroundTasks: ["wfx"],
+      backgroundTasks: [task],
       openPane,
     };
     const { container, getByText } = render(
@@ -1228,15 +1397,15 @@ describe("WorkflowToolCard", () => {
   });
 
   it.each([
-    ["before its first agent", [], ["wfx"], false, true],
-    ["between phases", [member("d1", "Draft", "completed")], ["wfx"], false, true],
-    ["once its task ends", [member("d1", "Draft", "completed")], [], false, false],
-    ["after it finished, while a later task reuses its id", [], ["wfx"], true, false],
+    ["before its first agent", [], [task], false, true],
+    ["between phases", [member("d1", "Draft", "completed")], [task], false, true],
+    ["once its task ends", [member("d1", "Draft", "completed")], [{ ...task, status: "completed" }], false, false],
+    ["after it finished, while a later task reuses its id", [], [task], true, false],
   ] as const)("follows the run's task %s", (_label, agents, backgroundTasks, finished, running) => {
     const value = {
       agents: [...agents],
       workflowRuns: { toolu_wf: { taskId: "wfx", name: "issue-drafts", summary: null, finished } },
-      backgroundTasks: [...backgroundTasks],
+      backgroundTasks: [...backgroundTasks] as BackgroundTask[],
     };
     const { container } = render(
       wrap(

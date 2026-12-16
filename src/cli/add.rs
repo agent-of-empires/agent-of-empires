@@ -29,7 +29,8 @@ pub struct AddArgs {
     /// using `--scratch`.
     path: Option<PathBuf>,
 
-    /// Session title (defaults to a civilization name, or the worktree branch)
+    /// Session title (defaults to the worktree branch, else the first message of a
+    /// Structured session, else a civilization name)
     #[arg(short = 't', long)]
     title: Option<String>,
 
@@ -143,6 +144,11 @@ pub struct AddArgs {
     #[arg(long = "sandbox-image")]
     sandbox_image: Option<String>,
 
+    /// Create a host session even when `sandbox.enabled_by_default` is on. Also wins over the
+    /// project's own sandbox setting. Cannot be combined with --fork-from.
+    #[arg(long = "no-sandbox", conflicts_with_all = ["sandbox", "sandbox_image"])]
+    no_sandbox: bool,
+
     /// Env var for the host `before_start` hook only, never the container
     /// (`KEY=VALUE` or `KEY`; repeatable; requires --sandbox)
     #[arg(long = "hook-env", value_name = "KEY[=VALUE]")]
@@ -171,12 +177,18 @@ pub struct AddArgs {
     cmd_override: Option<String>,
 
     /// Render this session in the structured view (ACP-based native
-    /// rendering) instead of the default terminal view. `aoe add` defaults
-    /// to the terminal (raw tmux/PTY) so the CLI matches the TUI; pass this
-    /// (or `--agent`) to opt into the structured rendering. Ignored for
-    /// tools with no ACP adapter.
+    /// rendering) instead of the Agent's default view. Without this (or
+    /// `--agent`) the session opens in the view configured for its Agent:
+    /// `acp.structured_view_agents` first, then `acp.structured_view`, and
+    /// terminal view for an Agent that cannot run structured view. Ignored
+    /// for tools with no ACP adapter.
     #[arg(long = "structured-view")]
     structured_view: bool,
+
+    /// Render this session in the terminal view even when its Agent's
+    /// configured default view is structured.
+    #[arg(long = "terminal-view", conflicts_with_all = ["structured_view", "agent"])]
+    terminal_view: bool,
 
     /// First turn sent to the agent once it is ready. A structured session gets
     /// it when `aoe serve` starts the worker. A terminal session keeps it until
@@ -309,7 +321,7 @@ fn terminal_prompt_is_deliverable(profile: &str, args: &AddArgs) -> bool {
     // plugin takes the agent over, with the markers of that binary.
     let native = crate::agents::get_agent(tool).or_else(|| crate::agents::native_definition(tool));
     if let (Some(launched), Some(native)) = (&launched, native) {
-        if launched == native.binary {
+        if native.matches_binary(launched) {
             return true;
         }
     }
@@ -395,6 +407,10 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
     anyhow::ensure!(
         info.cli_creation,
         "Daemon does not support CLI creation; run `aoe serve --restart`"
+    );
+    anyhow::ensure!(
+        !args.no_sandbox || info.cli_no_sandbox,
+        "Daemon does not support --no-sandbox; upgrade the Daemon"
     );
     let epoch = info.epoch.clone();
     let rows = client
@@ -509,10 +525,14 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         custom_instruction: None,
         suggestion: None,
         profile: Some(profile.clone()),
+        // Omitted unless a flag asks for a view, so the Daemon opens the Agent's
+        // configured default view. A terminal fork keeps its required terminal view.
         view: if args.structured_view || args.agent.is_some() {
-            crate::session::View::Structured
+            Some(crate::session::View::Structured)
+        } else if args.terminal_view || args.fork_from.is_some() {
+            Some(crate::session::View::Terminal)
         } else {
-            crate::session::View::Terminal
+            None
         },
         agent_name: args.agent,
         agent_model: args.model,
@@ -529,6 +549,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         retry_origin: None,
         // The CLI names its parent by selector in `cli.parent`, resolved on the Daemon host.
         parent_session_id: None,
+        mcp_access: None,
         cli: Some(CliCreationOptions {
             parent: args.parent,
             projects: args.projects,
@@ -541,6 +562,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
                 (_, true) => Some(false),
                 _ => None,
             },
+            no_sandbox: args.no_sandbox,
             worktree_path_id: review.worktree_path_id,
         }),
     };
@@ -1318,6 +1340,39 @@ mod tests {
     }
 
     #[test]
+    fn cursor_fallback_binary_override_is_recognized_as_agents_own_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        for (command, deliverable) in [("cursor-agent", true), ("custom-cursor", false)] {
+            let args = parse_add(&[
+                "aoe",
+                "add",
+                path,
+                "--tool",
+                "cursor",
+                "--cmd-override",
+                command,
+                "--prompt",
+                "go",
+            ])
+            .unwrap();
+            assert_eq!(
+                super::terminal_prompt_is_deliverable("default", &args),
+                deliverable,
+                "{command}"
+            );
+            let mut inst = crate::session::Instance::new("cursor-test", path);
+            inst.tool = "cursor".into();
+            inst.command = command.into();
+            assert_eq!(inst.launches_agent_itself(), deliverable, "{command}");
+        }
+        assert_eq!(
+            crate::agents::execution_definition("cursor", "cursor-agent").map(|a| a.name),
+            Some("cursor")
+        );
+    }
+
+    #[test]
     fn an_oversized_prompt_is_refused_the_same_way_inline_and_from_a_file() {
         let big = "x".repeat(super::MAX_PROMPT_BYTES + 1);
         let dir = tempfile::tempdir().unwrap();
@@ -1365,6 +1420,45 @@ mod tests {
         assert!(
             crate::cli::Cli::try_parse_from(["aoe", "add", ".", "-w", "b", "--workspace"]).is_ok()
         );
+    }
+
+    #[test]
+    fn no_sandbox_conflicts_with_every_sandbox_flag() {
+        for flags in [&["-s"][..], &["--sandbox-image", "img"][..]] {
+            let argv = [&["aoe", "add", ".", "--no-sandbox"][..], flags].concat();
+            let Err(error) = parse_add(&argv) else {
+                panic!("{argv:?} parsed");
+            };
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{argv:?}"
+            );
+        }
+    }
+
+    /// `--terminal-view` states a view, so it conflicts with the flags that ask for the
+    /// structured one.
+    #[test]
+    fn terminal_view_conflicts_with_the_structured_flags() {
+        assert!(
+            parse_add(&["aoe", "add", ".", "--terminal-view"])
+                .unwrap()
+                .terminal_view
+        );
+        for argv in [
+            &["aoe", "add", ".", "--terminal-view", "--structured-view"][..],
+            &[
+                "aoe",
+                "add",
+                ".",
+                "--terminal-view",
+                "--agent",
+                "claude-code",
+            ][..],
+        ] {
+            assert!(parse_add(argv).is_err(), "{argv:?}");
+        }
     }
 
     #[test]

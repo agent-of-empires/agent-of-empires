@@ -41,7 +41,7 @@ test.describe("at 375px", () => {
     await expect(banner).toContainText(/Resets .+ · in about 2h/);
     await expect(banner.getByRole("link", { name: "Turn on" })).toHaveAttribute(
       "href",
-      "/settings/structured-view?profile=default&field=acp.rate_limit_auto_resume",
+      "/settings/defaults?profile=default&field=acp.rate_limit_auto_resume",
     );
     const switchAgent = banner.getByRole("button", { name: "Switch Agent" });
     await expect(switchAgent).toBeInViewport();
@@ -201,7 +201,7 @@ test("Turn on opens the Session profile's auto-resume row and highlights it", as
   await openStructuredSession(page, mock);
 
   await page.getByTestId("usage-limit-banner").getByRole("link", { name: "Turn on" }).click();
-  await expect(page).toHaveURL(/\/settings\/structured-view\?profile=default&field=acp\.rate_limit_auto_resume$/);
+  await expect(page).toHaveURL(/\/settings\/defaults\?profile=default&field=acp\.rate_limit_auto_resume$/);
   const row = page.locator('[data-settings-field="acp.rate_limit_auto_resume"]');
   await expect(row).toBeVisible();
   await expect(row).toHaveClass(/animate-settings-highlight/);

@@ -8,13 +8,16 @@ import {
   entrySortValue,
   entryText,
   entryTone,
+  facetValueIndex,
   globalEntries,
   payloadStr,
   pluginFacetSpecs,
   pluginSortSpecs,
   sessionEntries,
   sessionMatchesFacets,
+  tallyFacetValues,
   toneClasses,
+  toneTextClass,
   validColor,
 } from "../pluginUi";
 
@@ -68,6 +71,7 @@ describe("pluginUi selectors", () => {
     expect(toneClasses("success")).toContain("status-running");
     expect(toneClasses("danger")).toContain("status-error");
     expect(toneClasses(undefined)).toContain("status-idle");
+    expect(toneTextClass(undefined)).toBe("text-text-secondary");
   });
 
   it("validColor accepts only hex literals and normalizes them", () => {
@@ -183,9 +187,30 @@ describe("pluginUi sort-key / filter-facet (#2401)", () => {
     ];
     const facetStatus = { pluginId: "acme.kit", column: "st", values: new Set(["run", "idle"]) };
     const facetLang = { pluginId: "acme.kit", column: "lang", values: new Set(["rust"]) };
-    expect(sessionMatchesFacets(entries, "s1", [facetStatus, facetLang])).toBe(true);
-    expect(sessionMatchesFacets(entries, "s2", [facetStatus, facetLang])).toBe(false);
-    expect(sessionMatchesFacets(entries, "s2", [facetStatus])).toBe(true);
-    expect(sessionMatchesFacets(entries, "s2", [])).toBe(true);
+    const index = facetValueIndex(entries);
+    expect(sessionMatchesFacets(index, "s1", [facetStatus, facetLang])).toBe(true);
+    expect(sessionMatchesFacets(index, "s2", [facetStatus, facetLang])).toBe(false);
+    expect(sessionMatchesFacets(index, "s2", [facetStatus])).toBe(true);
+    expect(sessionMatchesFacets(index, "s2", [])).toBe(true);
+  });
+
+  it("tallyFacetValues counts each session once per value it carries in that plugin's column", () => {
+    const index = facetValueIndex([
+      entry("row-column", { id: "lane", session_id: "two", payload: { filter_values: ["a", "b"] } }),
+      entry("row-column", { id: "lane", session_id: "twice", payload: { filter_values: ["a", "a"] } }),
+      entry("row-column", { id: "lane", session_id: "first", payload: { filter_values: ["b"] } }),
+      // A later entry for the same session and column is ignored, as the first match always was.
+      entry("row-column", { id: "lane", session_id: "first", payload: { filter_values: ["a"] } }),
+      entry("row-column", {
+        id: "lane",
+        session_id: "other",
+        plugin_id: "other.kit",
+        payload: { filter_values: ["a"] },
+      }),
+      entry("row-column", { id: "elsewhere", session_id: "none", payload: { filter_values: ["a"] } }),
+    ]);
+    const counts = tallyFacetValues(index, "acme.kit", "lane", ["two", "twice", "first", "other", "none", "absent"]);
+    expect(Object.fromEntries(counts)).toEqual({ a: 2, b: 2 });
+    expect(Object.fromEntries(tallyFacetValues(index, "acme.kit", "lane", ["two"]))).toEqual({ a: 1, b: 1 });
   });
 });

@@ -4,7 +4,7 @@ import { useRef } from "react";
 import { afterEach, describe, expect, it } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 
-import { useFocusTrap } from "../useFocusTrap";
+import { tabStops, useFocusTrap } from "../useFocusTrap";
 
 afterEach(cleanup);
 
@@ -56,8 +56,40 @@ describe("useFocusTrap", () => {
     }
   });
 
+  it("stands an enabled radio in for a group whose first radio is disabled", () => {
+    const { container } = render(
+      <div>
+        <input type="radio" name="agent" aria-label="current" disabled />
+        <input type="radio" name="agent" aria-label="second" />
+        <input type="radio" name="agent" aria-label="third" />
+      </div>,
+    );
+    expect(tabStops(container).map((el) => el.getAttribute("aria-label"))).toEqual(["second"]);
+    fireEvent.click(screen.getByRole("radio", { name: "third" }));
+    expect(tabStops(container).map((el) => el.getAttribute("aria-label"))).toEqual(["third"]);
+  });
+
   it("brings Tab from outside the modal back in", () => {
     render(<Page open />);
+    button("outside").focus();
+    expect(tab()).toBe(true);
+    expect(document.activeElement).toBe(button("first"));
+    button("outside").focus();
+    expect(tab(true)).toBe(true);
+    expect(document.activeElement).toBe(screen.getByRole("radio", { name: "unpicked first" }));
+  });
+
+  it.each(["hidden", "inert"] as const)("brings Tab back in past a %s modal mounted after it", (folded) => {
+    render(
+      <>
+        <Page open />
+        <div {...{ [folded]: true }}>
+          <div role="dialog" aria-modal="true">
+            <button>folded</button>
+          </div>
+        </div>
+      </>,
+    );
     button("outside").focus();
     expect(tab()).toBe(true);
     expect(document.activeElement).toBe(button("first"));

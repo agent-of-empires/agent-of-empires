@@ -1,30 +1,7 @@
-import { PANEL_SETTING_FIELDS } from "../../lib/panelDefaults";
 import type { SettingsFieldDescriptor } from "../../lib/types";
-import type { TabId } from "../SettingsView";
+import { tabOf, type TabId } from "./settingsRoutes";
 import { groupSidebar, type SidebarItem } from "./settingsSidebar";
 import { SETTINGS_SEARCH_ROWS, type SettingsSearchRow } from "./settingsSearchRows";
-
-// Section to settings tab; sections without a web tab are not searchable.
-export const SECTION_TO_TAB: Record<string, TabId> = {
-  session: "session",
-  sandbox: "sandbox",
-  worktree: "worktree",
-  theme: "theme",
-  sound: "sound",
-  tmux: "tmux",
-  systemd: "systemd",
-  updates: "updates",
-  serve: "updates",
-  logging: "logging",
-  web: "notifications",
-  acp: "structured-view",
-};
-
-/** The tab that renders a field: its section's, unless the field is shown on another tab. */
-export function tabOf(d: Pick<SettingsFieldDescriptor, "section" | "field">): TabId | undefined {
-  if (d.section === "web" && (PANEL_SETTING_FIELDS as readonly string[]).includes(d.field)) return "panels";
-  return SECTION_TO_TAB[d.section];
-}
 
 interface HitBase {
   /** Unique among hits; a setting's is its `section.field` key. */
@@ -77,7 +54,7 @@ export function buildSettingsSearchIndex(
   };
   for (const row of rows) {
     const location = locate(row.tab);
-    if (location === undefined) continue;
+    if (location === undefined || row.available?.() === false) continue;
     hits.push({
       kind: "row",
       key: `row:${row.id}`,

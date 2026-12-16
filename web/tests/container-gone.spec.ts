@@ -1,10 +1,10 @@
-// The startup error banner for a sandboxed Session whose container is gone (#5652).
+// The startup error card for a sandboxed Session whose container is gone (#5652).
 
 import type { Page } from "@playwright/test";
 
 import { test, expect } from "./helpers/mockedTest";
 import { mockAcpSession, openStructuredSession } from "./helpers/acpMock";
-import { wizard } from "./helpers/wizard";
+import { showMoreOptions, wizard } from "./helpers/wizard";
 
 const TITLE = "story-container-gone";
 const MESSAGE = "This Session's sandbox container is gone. Recreate it or start a new Session and container.";
@@ -54,10 +54,11 @@ async function openGoneSession(
   // The profile defaults to Terminal view, so a Structured view prefill has to survive it.
   await page.route(/\/api\/settings(\?.*)?$/, (r) => r.fulfill({ json: { acp: { structured_view: "terminal" } } }));
   await openStructuredSession(page, mock);
-  const banner = page.getByTestId("container-gone-banner");
-  await expect(banner.getByRole("heading", { name: "Claude couldn't start in Structured view" })).toBeVisible();
-  await expect(banner.getByTestId("container-gone-line")).toHaveText(line);
-  return { banner, recreates };
+  // At the end of the transcript, not above it.
+  const card = page.getByTestId("acp-viewport").locator('[data-testid="state-card"][data-state="container-gone"]');
+  await expect(card.getByRole("heading", { name: "Claude couldn't start in Structured view" })).toBeVisible();
+  await expect(card.getByTestId("container-gone-line")).toHaveText(line);
+  return { card, recreates };
 }
 
 const composer = (page: Page) => page.locator("[data-session-composer] textarea");
@@ -69,8 +70,8 @@ test.describe("at 375px", () => {
   test.use({ viewport: { width: 375, height: 812 } });
 
   test("Recreate container confirms, then hands over to the startup line", async ({ page }) => {
-    const { banner, recreates } = await openGoneSession(page);
-    await expect(banner.getByRole("button")).toHaveText([
+    const { card, recreates } = await openGoneSession(page);
+    await expect(card.getByRole("button")).toHaveText([
       "Recreate container",
       "New Session in story-container-gone",
       "Details",
@@ -81,11 +82,11 @@ test.describe("at 375px", () => {
     await expect(composer(page)).toBeDisabled();
     await expect(composer(page)).toHaveAttribute("placeholder", "Recreate the container to send messages.");
 
-    const recreate = banner.getByRole("button", { name: "Recreate container" });
-    const bannerBox = (await banner.boundingBox())!;
+    const recreate = card.getByRole("button", { name: "Recreate container" });
+    const cardBox = (await card.boundingBox())!;
     const recreateBox = (await recreate.boundingBox())!;
-    const newBox = (await banner.getByRole("button", { name: /^New Session in/ }).boundingBox())!;
-    expect(recreateBox.width).toBeGreaterThan(bannerBox.width - 40);
+    const newBox = (await card.getByRole("button", { name: /^New Session in/ }).boundingBox())!;
+    expect(recreateBox.width).toBeGreaterThan(cardBox.width - 40);
     expect(newBox.y).toBeGreaterThan(recreateBox.y);
     expect(await noHorizontalScroll(page)).toBeLessThanOrEqual(0);
 
@@ -97,19 +98,22 @@ test.describe("at 375px", () => {
     await expect(dialog).toBeHidden();
     expect(recreates).toEqual(["POST"]);
     await expect(page.getByTestId("startup-wait-line")).toBeVisible();
-    await expect(banner).toBeHidden();
+    await expect(card).toBeHidden();
     await expect(composer(page)).toBeEnabled();
   });
 
-  test("New Session opens the wizard for this Project, Agent and Group in Structured view", async ({ page }) => {
-    const { banner } = await openGoneSession(page);
-    await banner.getByRole("button", { name: "New Session in story-container-gone" }).click();
+  test("New Session opens the wizard for this Project and Agent in Structured view, with Group empty", async ({
+    page,
+  }) => {
+    const { card } = await openGoneSession(page);
+    await card.getByRole("button", { name: "New Session in story-container-gone" }).click();
     const w = wizard(page);
-    await expect(w.getByTestId("wizard-project-row")).toContainText(`/tmp/${TITLE}`);
+    await showMoreOptions(page);
+    await expect(w.getByTestId("wizard-project-row")).toHaveAttribute("title", `/tmp/${TITLE}`);
     await expect(w.getByTestId("wizard-agent-row")).toContainText("claude");
     await expect(w.getByRole("radio", { name: "Structured view" })).toHaveAttribute("aria-checked", "true");
-    await expect(w.getByRole("combobox", { name: "Group" })).toHaveValue("infra");
-    await expect(w.getByPlaceholder("Auto-generated if empty")).toHaveValue("");
+    await expect(w.getByRole("combobox", { name: "Group" })).toHaveValue("");
+    await expect(w.locator("#wizard-title")).toHaveValue("");
   });
 });
 
@@ -117,14 +121,14 @@ test.describe("at 1280px", () => {
   test.use({ viewport: { width: 1280, height: 800 } });
 
   test("a read-only dashboard asks the owner and offers no actions", async ({ page }) => {
-    const { banner } = await openGoneSession(page, {
+    const { card } = await openGoneSession(page, {
       readOnly: true,
       line: "This Session's sandbox container is gone. Ask the owner to recreate the container.",
     });
-    await expect(banner.getByRole("button")).toHaveText(["Details"]);
+    await expect(card.getByRole("button")).toHaveText(["Details"]);
     await expect(composer(page)).toHaveAttribute("placeholder", "Ask the owner to recreate the container.");
-    await banner.getByRole("button", { name: "Details" }).click();
-    await expect(banner.locator("pre")).toHaveText(MESSAGE);
+    await card.getByRole("button", { name: "Details" }).click();
+    await expect(card.locator("pre")).toHaveText(MESSAGE);
   });
 });
 
@@ -147,13 +151,6 @@ const UNOFFERED = [
     composer: null,
   },
   {
-    state: "being created",
-    fields: { status: "Creating" },
-    line: "Wait for this Session to finish being created.",
-    buttons: [NEW, "Details"],
-    composer: "Wait for this Session to finish being created.",
-  },
-  {
     state: "being deleted",
     fields: { status: "Deleting" },
     line: "Wait for this Session to finish being deleted.",
@@ -166,11 +163,11 @@ test.describe("at 1280px, where Recreate isn't offered", () => {
   test.use({ viewport: { width: 1280, height: 800 } });
   for (const c of UNOFFERED) {
     test(`a Session ${c.state} names the control that exists`, async ({ page }) => {
-      const { banner } = await openGoneSession(page, {
+      const { card } = await openGoneSession(page, {
         fields: c.fields,
         line: `This Session's sandbox container is gone. ${c.line}`,
       });
-      await expect(banner.getByRole("button")).toHaveText(c.buttons);
+      await expect(card.getByRole("button")).toHaveText(c.buttons);
       if (c.composer === null) await expect(composer(page)).toHaveCount(0);
       else await expect(composer(page)).toHaveAttribute("placeholder", c.composer);
     });
@@ -182,14 +179,14 @@ test.describe("at 1280px, where Recreate isn't offered", () => {
       restores.push(r.request().method());
       return r.fulfill({ status: 500, json: {} });
     });
-    const { banner } = await openGoneSession(page, {
+    const { card } = await openGoneSession(page, {
       fields: { trashed_at: AT },
       line: "This Session's sandbox container is gone. Restore this Session from Trash, then recreate its container.",
     });
-    await banner.getByRole("button", { name: "Restore" }).click();
+    await card.getByRole("button", { name: "Restore" }).click();
     await expect.poll(() => restores).toEqual(["POST"]);
     // A failed restore brings the button back.
-    await expect(banner.getByRole("button", { name: "Restore" })).toBeEnabled();
+    await expect(card.getByRole("button", { name: "Restore" })).toBeEnabled();
   });
 });
 
@@ -197,11 +194,11 @@ test.describe("at 375px, where Recreate isn't offered", () => {
   test.use({ viewport: { width: 375, height: 812 } });
 
   test("the mobile pane names the control that exists too", async ({ page }) => {
-    const { banner } = await openGoneSession(page, {
+    const { card } = await openGoneSession(page, {
       fields: { status: "Deleting" },
       line: "This Session's sandbox container is gone. Wait for this Session to finish being deleted.",
     });
-    await expect(banner.getByRole("button")).toHaveText([NEW, "Details"]);
+    await expect(card.getByRole("button")).toHaveText([NEW, "Details"]);
     await expect(composer(page)).toHaveAttribute("placeholder", "Wait for this Session to finish being deleted.");
   });
 });

@@ -13,6 +13,7 @@ impl Instance {
         self.ever_confirmed_present = prior.ever_confirmed_present;
         self.unknown_since = prior.unknown_since;
         self.detection = prior.detection;
+        self.settle_mode(prior.agent_mode.take(), ModeEvidence::Kept { pane: None });
         // The evidence describes the prior status; a skipped capture would keep this row's.
         if self.status != prior.status {
             self.detection.captured_at = None;
@@ -20,11 +21,38 @@ impl Instance {
         self.pane_dead_observed = prior.pane_dead_observed;
         self.agent_pane = std::mem::take(&mut prior.agent_pane);
         self.auxiliary = std::mem::take(&mut prior.auxiliary);
-        self.inherit_process_runtime(prior);
+        self.capture_poller.adopt_reload(
+            &prior.capture_poller,
+            prior.held(),
+            Held::new(&self.tool, self.active_execution.as_ref()),
+            Unserved::Stop,
+        );
+        self.inherit_process_fields(prior);
+    }
+
+    /// A tmux status refresh is not a new launch: keep compatible repair pacing.
+    pub(crate) fn inherit_process_runtime_from_reload(&mut self, prior: Self) {
+        self.capture_poller.adopt_reload(
+            &prior.capture_poller,
+            prior.held(),
+            Held::new(&self.tool, self.active_execution.as_ref()),
+            Unserved::Stop,
+        );
+        self.inherit_process_fields(prior);
     }
 
     /// Keep launch-owned process state without replacing a fresh status observation.
     pub(crate) fn inherit_process_runtime(&mut self, prior: Self) {
+        self.capture_poller.adopt_relaunch(
+            &prior.capture_poller,
+            prior.held(),
+            prior.last_start_time != self.last_start_time,
+            Held::new(&self.tool, self.active_execution.as_ref()),
+        );
+        self.inherit_process_fields(prior);
+    }
+
+    fn inherit_process_fields(&mut self, prior: Self) {
         // An error that could not be written to disk survives the reload that
         // re-reads the row without it, for the same turn of the same launch.
         if self.lifecycle_generation == prior.lifecycle_generation {
@@ -40,9 +68,16 @@ impl Instance {
         }
         self.inherit_acp_load_capability(&prior);
         self.last_start_time = prior.last_start_time;
-        self.capture_poller = prior.capture_poller;
         self.retroactive_capture_excludes = prior.retroactive_capture_excludes;
         self.force_fresh_next_launch = prior.force_fresh_next_launch;
+        // Launch-scoped: the launch sets these after its merge, and a launch that ran clears
+        // them on the row it adopts, so only the launch that still owes a prompt carries them.
+        self.extra_args_delivered_turns = prior.extra_args_delivered_turns;
+        self.replaced_extra_args = prior.replaced_extra_args;
+        self.command_delivered_turns = prior.command_delivered_turns;
+        self.replaced_command = prior.replaced_command;
+        self.launch_created_pane = prior.launch_created_pane;
+        self.recovered_fork_child = prior.recovered_fork_child;
         self.pending_host_env = prior.pending_host_env;
         self.launch_admission = prior.launch_admission;
         self.before_start_minted_for_launch = prior.before_start_minted_for_launch;
@@ -79,6 +114,7 @@ impl Instance {
             self.idle_entered_at = src.idle_entered_at;
             self.last_accessed_at = src.last_accessed_at;
             self.last_error = src.last_error.clone();
+            self.last_idle_at = self.last_idle_at.max(src.last_idle_at);
             self.last_error_check = src.last_error_check;
         }
         self.lifecycle_generation = src.lifecycle_generation;
@@ -165,6 +201,10 @@ impl Instance {
         self.ever_confirmed_present = previous.ever_confirmed_present;
         self.unknown_since = previous.unknown_since;
         self.detection = previous.detection;
+        self.settle_mode(
+            previous.agent_mode.clone(),
+            ModeEvidence::Kept { pane: None },
+        );
         self.last_error = previous.last_error.clone();
         self.last_error_check = previous.last_error_check;
         self.last_start_time = previous.last_start_time;
@@ -211,6 +251,7 @@ impl Instance {
             self.status = src.status;
             self.last_accessed_at = self.last_accessed_at.max(src.last_accessed_at);
             self.idle_entered_at = src.idle_entered_at;
+            self.last_idle_at = self.last_idle_at.max(src.last_idle_at);
             // A snapshot taken before a peer archived the row carries a
             // pre-archive observation of a pane that no longer exists.
             if self.is_archived() {
@@ -236,6 +277,30 @@ impl Instance {
         self.active_execution = None;
         self.sandbox_launch = None;
         self.terminal_rebind_pending = false;
+    }
+
+    /// Rebind a row with a pending agent switch to its destination Terminal tool and launch
+    /// configuration, as retirement does.
+    pub(crate) fn rebind_for_terminal_launch(&mut self) -> Result<(), LifecycleReservationError> {
+        let tool = self
+            .agent_name
+            .as_deref()
+            .and_then(crate::agents::terminal_tool_for_acp_agent)
+            .ok_or(LifecycleReservationError::Superseded)?;
+        self.rebind_terminal_tool_fresh(tool);
+        let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+            &self.source_profile,
+            self.repo_config_path(),
+        );
+        let yolo = self.yolo_mode;
+        crate::session::builder::apply_agent_launch_config(
+            self,
+            &config.session,
+            "",
+            "",
+            Some(yolo),
+        );
+        Ok(())
     }
 
     /// Switch tools, parking completed conversations per tool.
@@ -296,7 +361,9 @@ impl Instance {
     /// Everything [`Self::swap_tool`] clears is cleared because it names
     /// something in the outgoing agent's namespace: a session id, a model, an
     /// effort vocabulary, a structured-view agent. None of that changes when
-    /// only the account does, so all of it survives. What the incoming account
+    /// only the account does, so all of it survives, except an `agent_name`
+    /// naming the outgoing account, which would keep launching it. A swap to the tool the row
+    /// already has repairs a row whose `agent_name` names another account. What the incoming account
     /// lacks is the transcript itself, which
     /// [`crate::session::conversation_carry`] copies into its config root.
     ///
@@ -308,7 +375,23 @@ impl Instance {
     /// Persistence has the same contract as [`Self::swap_tool`]: the caller
     /// writes the result to disk, or `reconcile_from_disk` reverts it.
     pub(crate) fn swap_account(&mut self, new_tool: &str) {
+        self.swap_account_from(new_tool, false);
+    }
+
+    /// [`Self::swap_account`] for a row whose `agent_name` may still launch another account of
+    /// the agent (`launched`, as [`crate::session::conversation_carry::launched_account`]
+    /// decides from the configuration). That name goes, unless it is the incoming tool itself.
+    pub(crate) fn swap_account_from(&mut self, new_tool: &str, launched: bool) {
+        if self.agent_name.as_deref() == Some(self.tool.as_str())
+            || (launched && self.agent_name.as_deref() != Some(new_tool))
+        {
+            self.agent_name = None;
+        }
         if new_tool == self.tool {
+            if launched {
+                self.resume_probe_failed_sid = None;
+                self.acp_load_session_capable = None;
+            }
             return;
         }
         self.adopt_tool(new_tool);
@@ -376,7 +459,7 @@ impl Instance {
         }
         self.lifecycle_generation = patch.lifecycle_generation;
         self.status = patch.status;
-        self.idle_entered_at = patch.idle_entered_at;
+        self.set_idle_entry(patch.idle_entered_at);
         // Ignore pane observations captured before a concurrent archive.
         if self.is_archived() {
             self.settle_archived_status();
@@ -602,6 +685,7 @@ mod tests {
             error_code: error.map(|_| "code".to_string()),
             id: id.into(),
             origin: crate::daemon::PromptOrigin::Unknown,
+            origin_session: None,
         };
         for (prior_id, fresh_id, fresh_text, generation, kept) in [
             ("a", "a", "same", 0, true),
@@ -686,6 +770,63 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .stop();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn empty_launch_adoption_preserves_canonical_poller_and_next_observation() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut canonical = Instance::new("canonical-poller", "/tmp/test");
+        canonical.tool = "claude".into();
+        canonical.source_profile = "compatible-canonical-poller".into();
+        let storage = crate::session::Storage::new_unwatched(&canonical.source_profile).unwrap();
+        storage
+            .update(|rows, _| {
+                rows.push(canonical.clone());
+                Ok(())
+            })
+            .unwrap();
+        let launched = canonical.clone();
+        let poller = running_poller(
+            &canonical.id,
+            &canonical.tool,
+            canonical.active_execution.clone(),
+        );
+        canonical.capture_poller.set_handle(Some(poller.clone()));
+        canonical.inherit_process_runtime(launched);
+        assert!(
+            canonical
+                .capture_poller
+                .handle()
+                .is_some_and(|held| Arc::ptr_eq(held, &poller)),
+            "an empty launch slot must not discard a compatible canonical watcher"
+        );
+        let sid = "11111111-2222-4333-8444-555555555555";
+        poller
+            .lock()
+            .unwrap()
+            .inject_test_update(&canonical.id, sid);
+        let observed = canonical
+            .capture_poller
+            .handle()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .latest_observation()
+            .unwrap();
+        assert_eq!(observed.1.sid, sid);
+        crate::session::sync::capture_launched_session_id_blocking(
+            &mut canonical,
+            &crate::file_watch::FileWatchService::noop(),
+            std::time::Duration::ZERO,
+            false,
+        );
+        assert_eq!(canonical.agent_session_id.as_deref(), Some(sid));
+        assert_eq!(
+            storage.load().unwrap()[0].agent_session_id.as_deref(),
+            Some(sid),
+            "the retained canonical watcher must persist its next observation",
+        );
     }
 
     #[test]
@@ -1052,6 +1193,7 @@ mod tests {
             },
             capture: None,
             container: None,
+            container_cwd: None,
         };
         let launch_2_poller = running_poller(&before.id, "claude", Some(launch_2.clone()));
         let mut relaunched = restarted.clone();
@@ -1112,6 +1254,7 @@ mod tests {
             },
             capture: None,
             container: None,
+            container_cwd: None,
         });
         let mut live = before.clone();
         live.agent_session_id = Some("peer-sid".to_string());
@@ -1701,6 +1844,16 @@ mod tests {
     }
 
     #[test]
+    fn swap_account_drops_only_an_agent_name_bound_to_the_outgoing_account() {
+        for (agent_name, expected) in [("claude-1", None), ("claude-code", Some("claude-code"))] {
+            let mut inst = tool_instance("claude-1", "/tmp/x");
+            inst.agent_name = Some(agent_name.to_string());
+            inst.swap_account("claude");
+            assert_eq!(inst.agent_name.as_deref(), expected, "{agent_name}");
+        }
+    }
+
+    #[test]
     fn swap_tool_reresolves_detect_as() {
         const PROFILE: &str = "detect-as-swap-test";
         let _registry = install_aliases(
@@ -1738,6 +1891,7 @@ mod tests {
             },
             capture: None,
             container: None,
+            container_cwd: None,
         };
         let mut poller = SessionPoller::new(
             format!("test-tmux-{}", inst.id),
@@ -1812,6 +1966,7 @@ mod tests {
             },
             capture: None,
             container: None,
+            container_cwd: None,
         };
         let mut before = Instance::new("swapped-tool", "/tmp/swapped-tool");
         before.tool = "claude".to_string();
@@ -1857,5 +2012,20 @@ mod tests {
             reloaded.inherit_runtime(prior, false);
             assert_eq!(reloaded.detection.captured_at, want, "{fresh:?}");
         }
+    }
+    #[test]
+    fn merge_from_tui_never_moves_last_idle_at_back() {
+        let early = Timestamp::now() - crate::time::Duration::hours(2);
+        let late = early + crate::time::Duration::hours(1);
+        let mut stored = Instance::new("s", "/tmp/x");
+        stored.last_idle_at = Some(late);
+        let mut src = Instance::new("s", "/tmp/x");
+        src.last_idle_at = Some(early);
+        stored.merge_from_tui(&src);
+        assert_eq!(stored.last_idle_at, Some(late));
+
+        src.last_idle_at = Some(late + crate::time::Duration::hours(1));
+        stored.merge_from_tui(&src);
+        assert_eq!(stored.last_idle_at, src.last_idle_at);
     }
 }

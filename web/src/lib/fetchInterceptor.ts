@@ -1,5 +1,6 @@
 import { isServerDown } from "./connectionState";
 import { getOrCreateDeviceBindingSecret } from "./deviceBinding";
+import { newRandomId } from "./randomId";
 import { reportError } from "./toastBus";
 import { clearToken, getToken, saveToken } from "./token";
 
@@ -13,9 +14,6 @@ export const LOGIN_REQUIRED_EVENT = "aoe:login-required";
 
 /** A sensitive route needs a fresh passphrase (`403 elevation_required`). */
 export const ELEVATION_REQUIRED_EVENT = "aoe:elevation-required";
-
-/** Marks a request whose caller asks for the passphrase itself, so no global prompt opens. */
-export const INLINE_ELEVATION_HEADER = "X-Aoe-Inline-Elevation";
 
 /** Classify a 401 body without consuming it. Non-401 returns null. */
 export async function classifyAuthError(res: Response): Promise<"login_required" | "unauthorized" | null> {
@@ -74,14 +72,20 @@ export function installFetchErrorToasts(): void {
     const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
     const toastFailures = isApi && !(method === "GET" && SELF_REPORTED.has(path.split("?")[0]!));
 
+    // `init.headers` replaces a Request's own headers, as in fetch.
+    const baseHeaders = init?.headers ?? (input instanceof Request ? input.headers : undefined);
+    // Snapshot now: the caller may mutate a pending Request's headers.
+    const sent = new Headers(baseHeaders);
     // A 401 or a rotation answers the token the request carried, not one saved while it was in flight.
-    const sentToken = sameOrigin ? getToken() : null;
+    // A caller's own Authorization is not the stored token, so it neither clears nor rotates it.
+    const ownAuth = sent.has("Authorization");
+    const sentToken = sameOrigin && !ownAuth ? getToken() : null;
     // X-Request-Id correlates a devtools entry with the backend `http.request` span.
-    let patchedInit = attachAuthHeader(sameOrigin, sentToken, init);
+    let patchedInit = attachAuthHeader(sameOrigin, sentToken, init, baseHeaders);
     if (sameOrigin && isApi) {
       try {
-        const requestId = crypto.randomUUID();
-        const h = new Headers(patchedInit?.headers ?? init?.headers);
+        const requestId = newRandomId();
+        const h = new Headers(patchedInit?.headers ?? baseHeaders);
         if (!h.has("X-Request-Id")) {
           h.set("X-Request-Id", requestId);
         }
@@ -97,20 +101,18 @@ export function installFetchErrorToasts(): void {
         // The header names the token current when the response was built, so a slow
         // response must not overwrite one saved since.
         const rotated = res.headers.get("x-aoe-token");
-        if (rotated && getToken() === sentToken) saveToken(rotated);
+        if (rotated && !ownAuth && getToken() === sentToken) saveToken(rotated);
       }
       if (res.status === 401 && isApi) {
         const authError = await classifyAuthError(res);
         if (authError === "login_required") {
           handleLoginRequired();
-        } else if (authError === "unauthorized" && !isLoginAttemptPath(path) && getToken() === sentToken) {
+        } else if (authError === "unauthorized" && !isLoginAttemptPath(path) && !ownAuth && getToken() === sentToken) {
           // A generic 401 outside login attempts means the token is dead.
           handleTokenAuthFailure();
         }
       }
-      // `init.headers` replaces a Request's own headers, as in fetch.
-      const sent = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
-      if (res.status === 403 && isApi && !sent.has(INLINE_ELEVATION_HEADER)) {
+      if (res.status === 403 && isApi) {
         try {
           const data = (await res.clone().json()) as { error?: unknown };
           if (data && data.error === "elevation_required") {
@@ -190,6 +192,7 @@ function attachAuthHeader(
   sameOrigin: boolean,
   token: string | null,
   init: RequestInit | undefined,
+  baseHeaders: HeadersInit | undefined,
 ): RequestInit | undefined {
   if (!sameOrigin) return init;
   let bindingSecret: string | null = null;
@@ -200,7 +203,7 @@ function attachAuthHeader(
   }
   if (!token && !bindingSecret) return init;
 
-  const headers = new Headers(init?.headers);
+  const headers = new Headers(baseHeaders);
   if (token && !headers.has("Authorization")) {
     headers.set("Authorization", `Bearer ${token}`);
   }

@@ -1,7 +1,7 @@
 // Shared setup for the mocked live-terminal specs: the session boot, and the
 // locators and byte readers the assertions key on.
 
-import { expect, type Page } from "@playwright/test";
+import { expect, type Locator, type Page } from "@playwright/test";
 import { clickSidebarSession, openMobileSidebar } from "./sidebar";
 import { makeLiveFrame, mockTerminalApis, seedSettings, type MockHandle } from "./terminal-mocks";
 
@@ -10,6 +10,27 @@ export const liveContent = (page: Page) => page.locator("[data-live-content]");
 
 export const liveTexts = (h: MockHandle) => h.liveMessages.map((b) => b.toString("latin1"));
 export const liveMatches = (h: MockHandle, re: RegExp) => liveTexts(h).some((s) => re.test(s));
+
+/** What still moves the element: running animations on it or an ancestor, or a box outside the viewport's width. */
+const notAtRest = (el: Locator) =>
+  el.evaluate((node) => {
+    const running = document
+      .getAnimations()
+      .filter((a) => a.playState === "running" && a.effect instanceof KeyframeEffect && a.effect.target?.contains(node))
+      .map((a) =>
+        a instanceof CSSTransition
+          ? `transition ${a.transitionProperty}`
+          : a instanceof CSSAnimation
+            ? `animation ${a.animationName}`
+            : "script animation",
+      );
+    if (running.length > 0) return `still animating: ${running.join(", ")}`;
+    // Half a pixel absorbs a box that rests at a fractional edge, such as 375.0008 in a 375 px viewport.
+    const box = node.getBoundingClientRect();
+    if (box.left < -0.5 || box.right > innerWidth + 0.5)
+      return `off-screen: left ${box.left}, right ${box.right} of ${innerWidth}`;
+    return "";
+  });
 
 /** Open the live view of a seeded session on an already-mocked page. */
 export async function openLiveSession(
@@ -31,8 +52,12 @@ export async function openLiveSession(
   if (opts.mobile) await openMobileSidebar(page);
   await clickSidebarSession(page, opts.title ?? "pinch-test");
   if (opts.waitForLive === false) return handle;
-  await page.locator("[data-live-terminal]").first().waitFor({ state: "visible", timeout: 10_000 });
+  const terminal = page.locator("[data-live-terminal]").first();
+  await terminal.waitFor({ state: "visible", timeout: 10_000 });
   await handle.waitForLiveReady();
+  // On a phone the view slides in after the Session is picked, and the slide can stall between frames under load.
+  if (opts.mobile)
+    await expect.poll(() => notAtRest(terminal), { message: "phone live view stops sliding in" }).toBe("");
   return handle;
 }
 

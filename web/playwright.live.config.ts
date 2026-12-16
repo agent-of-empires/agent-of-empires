@@ -3,6 +3,7 @@ import { defineConfig } from "@playwright/test";
 export default defineConfig({
   testDir: "./tests/live",
   globalSetup: "./tests/helpers/liveGlobalSetup.ts",
+  forbidOnly: !!process.env.CI,
   timeout: 60_000,
   fullyParallel: true,
   // About 0.75 workers per core; more starve live specs under coverage.

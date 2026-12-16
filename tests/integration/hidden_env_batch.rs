@@ -35,7 +35,7 @@ fn tmux_available() -> bool {
 #[serial]
 fn batch_reads_sessions_after_one_without_the_key() {
     if !tmux_available() {
-        eprintln!("skipping: tmux not on PATH");
+        agent_of_empires::test_require::skip_or_fail("tmux not on PATH");
         return;
     }
     let socket = crate::common::tmux_socket();
@@ -82,7 +82,7 @@ fn batch_reads_sessions_after_one_without_the_key() {
 #[serial]
 fn batch_ignores_a_multiline_value_that_imitates_the_key() {
     if !tmux_available() {
-        eprintln!("skipping: tmux not on PATH");
+        agent_of_empires::test_require::skip_or_fail("tmux not on PATH");
         return;
     }
     let socket = crate::common::tmux_socket();

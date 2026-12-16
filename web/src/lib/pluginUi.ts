@@ -48,7 +48,8 @@ export function toneClasses(tone: PluginUiTone | undefined): string {
     case "danger":
       return "bg-status-error/15 text-status-error";
     default:
-      return "bg-status-idle/15 text-status-idle";
+      // Text takes the secondary role: the raw idle hue is not contrast-lifted.
+      return "bg-status-idle/15 text-text-secondary";
   }
 }
 
@@ -61,6 +62,8 @@ export function byOrder(entries: PluginUiEntry[]): PluginUiEntry[] {
   const order = (e: PluginUiEntry) => (typeof e.payload.order === "number" ? e.payload.order : 0);
   return entries.sort((a, b) => order(a) - order(b));
 }
+
+export const entryKey = (e: PluginUiEntry) => JSON.stringify([e.plugin_id, e.slot, e.id, e.session_id ?? null]);
 
 export function chipEntries(entries: PluginUiEntry[], slot: PluginUiSlot): PluginUiEntry[] {
   return byOrder(globalEntries(entries, slot));
@@ -117,7 +120,7 @@ export function toneTextClass(tone: PluginUiTone | undefined): string {
   return (
     toneClasses(tone)
       .split(" ")
-      .find((c) => c.startsWith("text-")) ?? "text-text-dim"
+      .find((c) => c.startsWith("text-")) ?? "text-text-secondary"
   );
 }
 
@@ -243,13 +246,41 @@ export interface ActiveFacet {
   values: Set<string>;
 }
 
+/** Each session's filter values per plugin column, keyed by `facetValueKey`. */
+export type FacetValueIndex = ReadonlyMap<string, readonly string[]>;
+
+const facetValueKey = (pluginId: string, column: string, sessionId: string) =>
+  `${pluginId}\u0000${column}\u0000${sessionId}`;
+
+/** One walk over the entries; a session's first row-column entry for a column wins. */
+export function facetValueIndex(entries: PluginUiEntry[]): FacetValueIndex {
+  const index = new Map<string, string[]>();
+  for (const e of entries) {
+    if (e.slot !== "row-column" || e.session_id == null) continue;
+    const key = facetValueKey(e.plugin_id, e.id, e.session_id);
+    if (!index.has(key)) index.set(key, entryFilterValues(e));
+  }
+  return index;
+}
+
 /** AND across facets, OR within one; a session without the column fails that facet. */
-export function sessionMatchesFacets(entries: PluginUiEntry[], sessionId: string, active: ActiveFacet[]): boolean {
+export function sessionMatchesFacets(index: FacetValueIndex, sessionId: string, active: ActiveFacet[]): boolean {
   return active.every((f) => {
-    const rc = entries.find(
-      (e) => e.slot === "row-column" && e.plugin_id === f.pluginId && e.id === f.column && e.session_id === sessionId,
-    );
-    if (!rc) return false;
-    return entryFilterValues(rc).some((v) => f.values.has(v));
+    const values = index.get(facetValueKey(f.pluginId, f.column, sessionId));
+    return values !== undefined && values.some((v) => f.values.has(v));
   });
+}
+
+/** How many of `sessionIds` carry each value of one plugin column, a session counted once per value. */
+export function tallyFacetValues(
+  index: FacetValueIndex,
+  pluginId: string,
+  column: string,
+  sessionIds: readonly string[],
+): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const id of sessionIds) {
+    for (const v of new Set(index.get(facetValueKey(pluginId, column, id)))) counts.set(v, (counts.get(v) ?? 0) + 1);
+  }
+  return counts;
 }

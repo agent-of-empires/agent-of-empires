@@ -27,6 +27,25 @@ The factory is yours. It runs locally, drives the agent CLIs you already use,
 and needs no account or hosted service: no platform can reprice it or lock you
 in.
 
+## Install
+
+Requires [tmux](https://github.com/tmux/tmux/wiki) on Linux or macOS.
+[Docker](https://www.docker.com/) is optional, for sandboxing.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/agent-of-empires/agent-of-empires/main/scripts/install.sh | bash
+```
+
+Or with Homebrew:
+
+```bash
+brew install aoe
+```
+
+Then run `aoe` for the terminal UI, or `aoe serve` for the web UI. Nix, source
+builds and the nightly channel are covered in
+[Installation](https://www.agent-of-empires.com/docs/installation/).
+
 <p align="center">
   <img src="docs/assets/demo.gif" alt="Agent of Empires Demo" width="800">
   <br>
@@ -47,26 +66,6 @@ in.
     </td>
   </tr>
 </table>
-
-## Install
-
-Requires [tmux](https://github.com/tmux/tmux/wiki) on Linux or macOS.
-[Docker](https://www.docker.com/) is optional, for sandboxing.
-
-```bash
-brew install aoe
-# or
-curl -fsSL https://raw.githubusercontent.com/agent-of-empires/agent-of-empires/main/scripts/install.sh | bash
-```
-
-Nix and source builds are covered in
-[Installation](https://www.agent-of-empires.com/docs/installation/).
-
-```bash
-aoe                          # Launch the TUI (press ? for help)
-aoe add --cmd claude         # Create a session running Claude Code
-aoe serve                    # Start the web dashboard
-```
 
 ## Documentation
 

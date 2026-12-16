@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { FileDiff, Virtualizer } from "@pierre/diffs/react";
 import { processFile } from "@pierre/diffs";
 import type { DiffLineAnnotation, FileContents, FileDiffOptions, SelectedLineRange } from "@pierre/diffs";
@@ -68,7 +68,7 @@ export function DiffFileViewer({
   commentsStore,
 }: Props) {
   const { scope } = useDiffScopeContext();
-  const { contents, loading, error } = useFileContents(sessionId, filePath, repoName, revision, scope);
+  const { contents, loading, error, refresh } = useFileContents(sessionId, filePath, repoName, revision, scope);
   const { theme } = useShikiTheme();
   const { settings } = useWebSettings();
 
@@ -247,23 +247,56 @@ export function DiffFileViewer({
     [showRendered],
   );
 
+  const retryPendingRef = useRef(false);
+  const loadingStatusRef = useRef<HTMLSpanElement>(null);
+  const retryButtonRef = useRef<HTMLButtonElement>(null);
+  // Runs during the commit: an effect still pending from the failed load would see the click's focus and drop the retry.
+  useLayoutEffect(() => {
+    if (!retryPendingRef.current) return;
+    const active = document.activeElement;
+    if (active && active !== document.body) {
+      retryPendingRef.current = false;
+      return;
+    }
+    if (loading) loadingStatusRef.current?.focus();
+    else {
+      retryButtonRef.current?.focus();
+      retryPendingRef.current = false;
+    }
+  }, [loading, error, contents]);
+
   if (loading && !contents) {
     return (
-      <Centered className="bg-surface-900 text-text-dim">
-        <span>Loading diff...</span>
+      <Centered className="bg-surface-900 text-text-secondary">
+        <span ref={loadingStatusRef} role="status" tabIndex={-1} className="outline-none">
+          Loading diff...
+        </span>
       </Centered>
     );
   }
   if (error) {
     return (
       <Centered className="bg-surface-900 text-status-error">
-        <span>{error}</span>
+        <div role="alert" className="flex flex-col items-center gap-3">
+          <span>{error}</span>
+          <button
+            type="button"
+            ref={retryButtonRef}
+            onClick={() => {
+              retryPendingRef.current = true;
+              refresh();
+            }}
+            className="rounded-md px-3 py-1.5 text-sm text-text-primary bg-surface-700/50 hover:bg-surface-700 cursor-pointer transition-colors"
+          >
+            Retry
+          </button>
+        </div>
       </Centered>
     );
   }
   if (!contents) {
     return (
-      <Centered className="bg-surface-900 text-text-dim">
+      <Centered className="bg-surface-900 text-text-secondary">
         <span>Select a file to view changes</span>
       </Centered>
     );
@@ -296,7 +329,7 @@ export function DiffFileViewer({
       <>
         {staleComments.length > 0 && (
           <div className="px-3 py-2 bg-status-error/5 border-b border-status-error/30 shrink-0 overflow-auto max-h-48">
-            <div className="text-[11px] font-mono text-status-error mb-2">
+            <div className="text-[11px] md:text-meta font-mono text-status-error mb-2">
               {staleComments.length} stale comment
               {staleComments.length === 1 ? "" : "s"} (line range no longer in current diff)
             </div>
@@ -345,7 +378,7 @@ export function DiffFileViewer({
         {/* A switch keeps the previous diff painted under a light scrim. */}
         {loading && (
           <div className="animate-fade-in absolute inset-0 z-10 flex items-center justify-center bg-surface-900/25 pointer-events-none">
-            <span className="text-xs text-text-dim bg-surface-900/80 rounded px-2 py-1">Loading diff...</span>
+            <span className="text-meta text-text-secondary bg-surface-900/80 rounded px-2 py-1">Loading diff...</span>
           </div>
         )}
         {body}

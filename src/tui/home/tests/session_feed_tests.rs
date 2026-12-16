@@ -385,6 +385,7 @@ fn tool_preview_enter_upgrades_one_canonical_preparation() {
         Some(PanePresence::Unknown),
     ] {
         let mut env = create_test_env_with_sessions(1);
+        pin_tmux_attach();
         env.view.tool_configs.insert(
             "probe".into(),
             crate::session::config::ToolSessionConfig {
@@ -1714,6 +1715,29 @@ fn publish_canonical_snapshot(
 
 #[test]
 #[serial]
+fn canonical_projection_carries_last_idle_at_forward_only() {
+    let mut env = create_test_env_empty();
+    let row = local_row(&mut env, "live", "/tmp/live");
+    let id = row.id.clone();
+    seed_profile("test", std::slice::from_ref(&row));
+    let late = crate::time::Timestamp::now();
+    let early = late - crate::time::Duration::hours(1);
+    for (revision, at, want) in [(1, late, late), (2, early, late)] {
+        publish_canonical_snapshot(
+            &mut env,
+            vec![canonical_row(
+                &row,
+                serde_json::json!({ "last_idle_at": at.to_rfc3339() }),
+            )],
+            vec![],
+            revision,
+        );
+        assert_eq!(env.view.instances[&id].last_idle_at, Some(want));
+    }
+}
+
+#[test]
+#[serial]
 fn canonical_trash_disarms_live_input_without_revoking_peer_authority() {
     for trashed in [false, true] {
         let mut env = create_test_env_empty();
@@ -2715,6 +2739,40 @@ fn managed_resume_refusal_keeps_recovery_visible_and_restart_available() {
 
 #[test]
 #[serial]
+fn rejected_native_preparation_refuses_attachment_without_resubmitting() {
+    use crate::tui::home::panes::{NativePane, PaneIntent};
+    let mut env = create_test_env_with_sessions(1);
+    let id = env.view.instance_at(0).id.clone();
+    env.view.select_session_by_id(&id);
+    let mut respond = env.view.session_feed.request_driver_for_test();
+    env.view
+        .session_feed
+        .publish_for_test(daemon_snapshot(&env.view, &id, "Stopped"));
+    env.view.apply_session_feed();
+    env.view
+        .prepare_native_attachment(&id, NativePane::Agent, None, PaneIntent::Attach)
+        .unwrap();
+    assert_eq!(
+        respond(Err(
+            "Agent readiness is unconfirmed; runtime retained".into()
+        ))
+        .unwrap()
+        .0,
+        id,
+    );
+    env.view.apply_session_feed();
+    env.view.apply_restart_results();
+    assert!(env.view.take_native_attachment().is_none());
+    assert!(env.view.pending_native_attachment.is_none());
+    assert!(env.view.live_send.is_none());
+    assert!(env.view.session_feed.can_submit(&id));
+    assert!(env.view.pending_indeterminate_resolution.is_none());
+    assert!(env.view.info_dialog.is_some());
+    assert!(respond(Err("no automatic retry".into())).is_none());
+}
+
+#[test]
+#[serial]
 fn snooze_refusal_preserves_target_duration_and_requires_explicit_resubmit() {
     use crate::tui::dialogs::test_render::{draw, find};
     for mouse in [false, true] {
@@ -3484,7 +3542,16 @@ fn projects_home_dispatch_reads_current_policy_for_keyboard_mouse_and_auto_add()
                         for character in repo.to_string_lossy().chars() {
                             env.view.handle_key(key(KeyCode::Char(character)), None);
                         }
-                        env.view.handle_key(key(KeyCode::Tab), None);
+                        // Scope, Override, More options; → opens it; Tab to Base branch.
+                        for code in [
+                            KeyCode::Tab,
+                            KeyCode::Tab,
+                            KeyCode::Tab,
+                            KeyCode::Right,
+                            KeyCode::Tab,
+                        ] {
+                            env.view.handle_key(key(code), None);
+                        }
                         for character in "retained-base".chars() {
                             env.view.handle_key(key(KeyCode::Char(character)), None);
                         }

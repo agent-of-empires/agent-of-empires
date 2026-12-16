@@ -1,0 +1,4 @@
+description = "Work profile"
+
+[session]
+default_tool = "claude"

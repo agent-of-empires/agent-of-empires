@@ -199,18 +199,172 @@ const PLUGIN_PAGE_CSP: &str = "sandbox allow-scripts allow-downloads; default-sr
     script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; \
     connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'";
 
-fn plugin_page_response(bytes: Vec<u8>) -> Response {
-    (
+const BRIDGE_SCRIPT_PATH: &str = "/plugin-page-bridge.js";
+
+/// Chrome blocks an opaque frame from fetching the dashboard host, so a page that
+/// names the bridge script receives the script body instead of that tag.
+fn inline_page_bridge(html: &mut Vec<u8>) {
+    let Ok(text) = std::str::from_utf8(html) else {
+        return;
+    };
+    if !text.contains(BRIDGE_SCRIPT_PATH) {
+        return;
+    }
+    let Some(source) = bridge_script_source() else {
+        return;
+    };
+    *html = replace_bridge_script_tags(text, BRIDGE_SCRIPT_PATH, &source).into_bytes();
+}
+
+fn bridge_script_source() -> Option<String> {
+    #[cfg(feature = "web")]
+    {
+        crate::server::assets::plugin_page_bridge_source()
+    }
+    #[cfg(not(feature = "web"))]
+    {
+        None
+    }
+}
+
+/// Replaces each bridge script element, matching only a real `src` attribute of a real tag.
+fn replace_bridge_script_tags(html: &str, src: &str, body: &str) -> String {
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut i = 0;
+    while let Some(rel) = html[i..].find('<') {
+        let start = i + rel;
+        if html[start..].starts_with("<!--") {
+            let Some(end) = html[start + 4..].find("-->") else {
+                break;
+            };
+            i = start + 4 + end + 3;
+            continue;
+        }
+        if !html[start + 1..].starts_with(|c: char| c.is_ascii_alphabetic()) {
+            i = start + 1;
+            continue;
+        }
+        // A tag with no end runs to the end of the page, so nothing after it is a tag.
+        let Some(tag) = open_tag(html, start) else {
+            break;
+        };
+        i = tag.end;
+        // Markup inside these is text, not tags.
+        if !["script", "style", "textarea", "title"]
+            .iter()
+            .any(|name| tag.name.eq_ignore_ascii_case(name))
+        {
+            continue;
+        }
+        let Some((content_end, close_end)) = close_tag(html, tag.end, tag.name) else {
+            break;
+        };
+        i = close_end;
+        if tag.name.eq_ignore_ascii_case("script")
+            && tag.src == Some(src)
+            && html[tag.end..content_end].trim().is_empty()
+        {
+            out.push_str(&html[copied..start]);
+            out.push_str("<script>");
+            out.push_str(body);
+            out.push_str("</script>");
+            copied = close_end;
+        }
+    }
+    out.push_str(&html[copied..]);
+    out
+}
+
+struct OpenTag<'a> {
+    name: &'a str,
+    src: Option<&'a str>,
+    end: usize,
+}
+
+/// Reads the start tag at `start`, a `<` with a letter after it, following HTML's attribute rules: a
+/// quoted value may hold `>`. None when the page ends inside it.
+fn open_tag(html: &str, start: usize) -> Option<OpenTag<'_>> {
+    let bytes = html.as_bytes();
+    let until = |from: usize, stop: &dyn Fn(u8) -> bool| {
+        (from..bytes.len())
+            .find(|&at| stop(bytes[at]))
+            .unwrap_or(bytes.len())
+    };
+    let space = |b: u8| b.is_ascii_whitespace();
+    let mut i = until(start + 1, &|b| space(b) || matches!(b, b'/' | b'>'));
+    let name = &html[start + 1..i];
+    let mut src = None;
+    loop {
+        i = until(i, &|b| !space(b) && b != b'/');
+        if *bytes.get(i)? == b'>' {
+            return Some(OpenTag {
+                name,
+                src,
+                end: i + 1,
+            });
+        }
+        let attr = i;
+        i = until(i + 1, &|b| space(b) || matches!(b, b'/' | b'>' | b'='));
+        let attr = &html[attr..i];
+        let eq = until(i, &|b| !space(b));
+        if bytes.get(eq) != Some(&b'=') {
+            continue;
+        }
+        let at = until(eq + 1, &|b| !space(b));
+        let quote = bytes.get(at).copied().filter(|b| matches!(b, b'"' | b'\''));
+        let value = if let Some(quote) = quote {
+            let close = until(at + 1, &|b| b == quote);
+            i = close + 1;
+            &html[at + 1..close]
+        } else {
+            i = until(at, &|b| space(b) || b == b'>');
+            &html[at..i]
+        };
+        // The first of two same-named attributes wins.
+        if src.is_none() && attr.eq_ignore_ascii_case("src") {
+            src = Some(value);
+        }
+    }
+}
+
+/// Where `</name ...>` starts and ends, searching from `from`.
+fn close_tag(html: &str, from: usize, name: &str) -> Option<(usize, usize)> {
+    let mut i = from;
+    loop {
+        let start = i + html[i..].find("</")?;
+        let after = start + 2 + name.len();
+        let named = html
+            .get(start + 2..after)
+            .is_some_and(|n| n.eq_ignore_ascii_case(name));
+        let ends = html
+            .as_bytes()
+            .get(after)
+            .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'));
+        if named && ends {
+            return Some((start, after + html[after..].find('>')? + 1));
+        }
+        i = start + 2;
+    }
+}
+
+fn plugin_page_response_with(bytes: Vec<u8>, csp: &str) -> Response {
+    let mut response = (
         StatusCode::OK,
         [
             (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
             (axum::http::header::CACHE_CONTROL, "private, no-store"),
-            (axum::http::header::CONTENT_SECURITY_POLICY, PLUGIN_PAGE_CSP),
             (axum::http::header::X_FRAME_OPTIONS, "SAMEORIGIN"),
         ],
         bytes,
     )
-        .into_response()
+        .into_response();
+    if let Ok(value) = axum::http::HeaderValue::from_str(csp) {
+        response
+            .headers_mut()
+            .insert(axum::http::header::CONTENT_SECURITY_POLICY, value);
+    }
+    response
 }
 
 /// `GET /api/plugins/{id}/pages/{page_id}`: the declared `entry` HTML of an
@@ -258,7 +412,10 @@ pub async fn serve_plugin_page(
         return StatusCode::NOT_FOUND.into_response();
     };
     match tokio::fs::read(&path).await {
-        Ok(bytes) => plugin_page_response(bytes),
+        Ok(mut bytes) => {
+            inline_page_bridge(&mut bytes);
+            plugin_page_response_with(bytes, PLUGIN_PAGE_CSP)
+        }
         Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -1232,11 +1389,21 @@ pub async fn preview_plugin_install(
 }
 
 fn preview_failure(error: anyhow::Error) -> Response {
+    use plugin::install::ReservedNamespaceRefusal as Refusal;
     let already_installed = error.is::<plugin::install::PluginAlreadyInstalled>();
     let code = if already_installed {
         crate::daemon::ApiErrorCode::PluginAlreadyInstalled
     } else {
-        crate::daemon::ApiErrorCode::PluginPreviewFailed
+        match error.downcast_ref::<Refusal>() {
+            Some(Refusal::Unlisted { .. }) => crate::daemon::ApiErrorCode::PluginReservedNamespace,
+            Some(Refusal::UnpinnedVersion { .. }) => {
+                crate::daemon::ApiErrorCode::PluginVersionUnpinned
+            }
+            Some(Refusal::TreeHashMismatch { .. }) => {
+                crate::daemon::ApiErrorCode::PluginTreeHashMismatch
+            }
+            None => crate::daemon::ApiErrorCode::PluginPreviewFailed,
+        }
     };
     let cause = crate::logging::redact(&format!("{error:#}"));
     if already_installed {
@@ -1561,6 +1728,60 @@ mod tests {
                 before
             );
             state.runtime.work.drain().await;
+        }
+    }
+
+    /// A reserved-namespace candidate the featured index will not vouch for is
+    /// refused with its own code, so a Client can name the reason instead of
+    /// reporting a generic preview failure.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn reserved_namespace_refusals_name_their_reason() {
+        use crate::daemon::ApiErrorCode;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let id = "agent-of-empires.refused";
+        let peer = Some(axum::Extension(Principal::LocalPeer { uid: 1000 }));
+        for (pin, expected) in [
+            (None, ApiErrorCode::PluginReservedNamespace),
+            (Some("0.9.0"), ApiErrorCode::PluginVersionUnpinned),
+            (Some("1.0.0"), ApiErrorCode::PluginTreeHashMismatch),
+        ] {
+            let source = tempfile::tempdir().unwrap();
+            std::fs::write(
+                source.path().join("aoe-plugin.toml"),
+                format!(
+                    "id = \"{id}\"\nname = \"Refused\"\nversion = \"1.0.0\"\napi_version = 2\n"
+                ),
+            )
+            .unwrap();
+            let index = source.path().join("featured.toml");
+            let entry = pin.map_or_else(String::new, |version| {
+                format!(
+                    "[plugins.\"{id}\"]\nsource = \"{}\"\nversions = {{ \"{version}\" = \"sha256:0000\" }}\n",
+                    source.path().display()
+                )
+            });
+            std::fs::write(&index, entry).unwrap();
+            let _featured = crate::session::test_support::EnvGuard::set(&[(
+                "AOE_FEATURED_INDEX_PATH",
+                index.to_str().unwrap(),
+            )]);
+            let response = preview_plugin_install(
+                State(state.clone()),
+                peer,
+                Json(InstallPreviewBody {
+                    source: source.path().display().to_string(),
+                    dev: false,
+                }),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{pin:?}");
+            assert_eq!(
+                ApiErrorCode::from_headers(response.status(), response.headers(), false),
+                Some(expected),
+                "{pin:?}"
+            );
         }
     }
 
@@ -2416,7 +2637,9 @@ while not (p/'finish').exists():
         let app = axum::Router::new()
             .route(
                 "/page",
-                axum::routing::get(|| async { plugin_page_response(b"<p>hi</p>".to_vec()) }),
+                axum::routing::get(|| async {
+                    plugin_page_response_with(b"<p>hi</p>".to_vec(), PLUGIN_PAGE_CSP)
+                }),
             )
             .route("/other", axum::routing::get(|| async { "ok" }))
             .layer(axum::middleware::from_fn(
@@ -2448,6 +2671,69 @@ while not (p/'finish').exists():
         let header = |name| resp.headers().get(name).unwrap().to_str().unwrap();
         assert_eq!(header("content-type"), "text/html; charset=utf-8");
         assert_eq!(header("cache-control"), "private, no-store");
+    }
+
+    #[cfg(feature = "web")]
+    #[test]
+    fn page_bridge_script_tag_is_inlined_and_other_srcs_stay() {
+        let cases = [
+            "<script src=\"/plugin-page-bridge.js\"></script>",
+            "<script src='/plugin-page-bridge.js'></script>",
+            "<SCRIPT src=\"/plugin-page-bridge.js\"></SCRIPT>",
+            "<script src=/plugin-page-bridge.js></script>",
+            "<script src= /plugin-page-bridge.js></script>",
+            "<script src=\"/plugin-page-bridge.js\" data-label=\">\"></script>",
+            "<script data-label='>' SRC = '/plugin-page-bridge.js' defer>\n</script >",
+        ];
+        for html in cases {
+            let mut bytes = html.as_bytes().to_vec();
+            inline_page_bridge(&mut bytes);
+            let text = String::from_utf8(bytes).unwrap();
+            assert!(
+                text.contains("aoePageBridge"),
+                "{html} -> {}",
+                text.chars().take(120).collect::<String>()
+            );
+            assert!(!text.contains("plugin-page-bridge.js"), "{html}");
+            assert!(text.starts_with("<script>"), "{html}");
+            assert!(text.ends_with("</script>"), "{html}");
+        }
+        // A comment opener inside an earlier script is text.
+        let mut bytes =
+            b"<script>'<!--'</script><script src=/plugin-page-bridge.js></script>".to_vec();
+        inline_page_bridge(&mut bytes);
+        assert!(String::from_utf8(bytes).unwrap().contains("aoePageBridge"));
+
+        let stays = [
+            b"<script src=\"http://127.0.0.1/plugin-page-bridge.js\"></script>".to_vec(),
+            b"<script src=/plugin-page-bridge.js.evil></script>".to_vec(),
+            b"<script src=/plugin-page-bridge.js/v2></script>".to_vec(),
+            b"<script src=\"https://evil.test/plugin-page-bridge.js\"></script><p>hi</p>".to_vec(),
+            b"<!-- <script src=\"/plugin-page-bridge.js\"></script> --><p>keep</p>".to_vec(),
+            b"<script data-note=\"src='/plugin-page-bridge.js'\"></script>".to_vec(),
+            b"<script data-src=\"/plugin-page-bridge.js\"></script>".to_vec(),
+            b"<script src=\"/a.js\" src=\"/plugin-page-bridge.js\"></script>".to_vec(),
+            b"<script>const tag = '<script src=\"/plugin-page-bridge.js\">';</script>".to_vec(),
+            b"<p title='<script src=\"/plugin-page-bridge.js\"></script>'>keep</p>".to_vec(),
+            b"<p title='<script src=\"/plugin-page-bridge.js\"></script>".to_vec(),
+            "<p>\u{e9}<é</p><script src=\"/plugin-page-bridge.js"
+                .as_bytes()
+                .to_vec(),
+        ];
+        for original in stays {
+            let mut bytes = original.clone();
+            inline_page_bridge(&mut bytes);
+            assert_eq!(bytes, original);
+        }
+    }
+
+    #[cfg(not(feature = "web"))]
+    #[test]
+    fn page_bridge_script_tag_stays_without_the_web_bundle() {
+        let mut bytes = b"<script src=\"/plugin-page-bridge.js\"></script>".to_vec();
+        let original = bytes.clone();
+        inline_page_bridge(&mut bytes);
+        assert_eq!(bytes, original);
     }
 
     #[tokio::test]
@@ -2609,6 +2895,7 @@ id = "voice"
                         grant: Some(CapabilityGrant {
                             manifest_hash: PluginManifest::hash_bytes(manifest.as_bytes()),
                             capabilities: Vec::new(),
+                            env_policy: None,
                             granted_at: crate::time::Timestamp::now(),
                         }),
                         ..PluginConfig::default()
@@ -2760,6 +3047,7 @@ id = "voice"
                     grant: Some(CapabilityGrant {
                         manifest_hash: PluginManifest::hash_bytes(manifest.as_bytes()),
                         capabilities: Vec::new(),
+                        env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..PluginConfig::default()
@@ -3073,8 +3361,66 @@ id = "voice"
                 "url": "/api/plugins/acme.board/pages/board",
                 "capabilities": [],
                 "deep_link": false,
+                "placement": "header",
+                "split_view": false,
             }])
         );
+    }
+
+    /// The relative tag is inlined on the real route. The opaque document never fetches it.
+    #[cfg(feature = "web")]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_served_plugin_page_inlines_its_bridge_script_tag() {
+        use tower::ServiceExt;
+        let _app_dir = AppDirEnvGuard::new();
+        install_page_plugins(&[("acme.board", true)], &["board"]);
+        std::fs::write(
+            crate::plugin::plugins_dir()
+                .unwrap()
+                .join("acme.board/dist/board.html"),
+            "<script src=\"/plugin-page-bridge.js\"></script><script src=/plugin-page-bridge.js></script>",
+        )
+        .unwrap();
+
+        let state = crate::server::test_support::build_test_app_state_with_policy(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Some("secret-token".to_string()),
+        );
+        let app = crate::server::test_support::build_router_for_test(state);
+        let mut req = axum::http::Request::get("/api/plugins/acme.board/pages/board")
+            .header("host", "127.0.0.1")
+            .header("cookie", "aoe_token=secret-token")
+            .header("sec-fetch-dest", "iframe")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [203, 0, 113, 7],
+                5555,
+            ))));
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("content-security-policy")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            PLUGIN_PAGE_CSP
+        );
+        let body = axum::body::to_bytes(resp.into_body(), 256 * 1024)
+            .await
+            .unwrap();
+        let text = std::str::from_utf8(&body).unwrap();
+        assert!(text.contains("aoePageBridge"), "{text:.160}");
+        assert!(
+            !text.contains("src=\"/plugin-page-bridge.js\""),
+            "{text:.160}"
+        );
+        assert!(!text.contains("src=/plugin-page-bridge.js"), "{text:.160}");
     }
 
     /// Under passphrase-only auth an `<img>` load of an installed icon needs a live session
@@ -3152,6 +3498,7 @@ id = "voice"
                 grant: Some(CapabilityGrant {
                     manifest_hash: reader_hash,
                     capabilities: reader_caps.iter().map(|cap| cap.to_string()).collect(),
+                    env_policy: None,
                     granted_at: crate::time::Timestamp::now(),
                 }),
                 ..PluginConfig::default()
@@ -3163,6 +3510,7 @@ id = "voice"
                 grant: Some(CapabilityGrant {
                     manifest_hash: plain_hash,
                     capabilities: plain_caps.iter().map(|cap| cap.to_string()).collect(),
+                    env_policy: None,
                     granted_at: crate::time::Timestamp::now(),
                 }),
                 ..PluginConfig::default()
@@ -3206,6 +3554,7 @@ id = "voice"
                     grant: Some(CapabilityGrant {
                         manifest_hash: hash,
                         capabilities: caps.iter().map(|cap| cap.to_string()).collect(),
+                        env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..PluginConfig::default()

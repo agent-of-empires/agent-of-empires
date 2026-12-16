@@ -3,6 +3,13 @@ use std::time::Duration;
 use super::*;
 use crate::acp::state::Event;
 
+async fn body_text(response: Response) -> String {
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
 fn structured_instance(id: &str, idle: bool) -> crate::session::Instance {
     let mut inst = crate::session::Instance::new(id, &format!("/tmp/aoe-{id}"));
     inst.id = id.to_string();
@@ -39,6 +46,310 @@ fn prompt_req(text: &str) -> Result<Json<PromptRequest>, axum::extract::rejectio
         no_revive: false,
         queued_prompt_id: None,
     }))
+}
+
+#[tokio::test]
+async fn shutdown_finishes_a_send_now_after_its_http_client_disconnects() {
+    use tower::ServiceExt;
+
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "send-now-disconnect";
+    let state = structured_state(id, true).await;
+    let service = &state.session_service;
+    let prompts = state
+        .acp_supervisor
+        .test_insert_worker_prompt_recording(id)
+        .await;
+    service
+        .enqueue_prompt(
+            id,
+            "stable".into(),
+            "once".into(),
+            vec![],
+            None,
+            QueueSender::default(),
+        )
+        .await
+        .unwrap();
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri(format!("/api/sessions/{id}/acp/prompt"))
+        .header("host", "127.0.0.1")
+        .header("content-type", "application/json")
+        .extension(axum::extract::ConnectInfo(
+            crate::server::peer::ConnectionPeer::UnixOwner {
+                uid: nix::unistd::geteuid().as_raw(),
+            },
+        ))
+        .body(axum::body::Body::from(
+            serde_json::json!({
+                "prompt_id": "stable", "queued_prompt_id": "stable", "text": "once"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+
+    let gate = Arc::new(tokio::sync::Barrier::new(2));
+    state.acp_supervisor.test_gate_prompt_publish(gate.clone());
+    let router = crate::server::test_support::build_router_for_test(state.clone());
+    let publishing = tokio::spawn(router.oneshot(request));
+    tokio::time::timeout(Duration::from_secs(5), gate.wait())
+        .await
+        .unwrap();
+    publishing.abort();
+    assert!(publishing.await.unwrap_err().is_cancelled());
+    assert!(service.queued_prompt_views(id).await.is_empty());
+
+    state.shutdown.cancel();
+    let mut shutdown = Box::pin(state.runtime.work.drain());
+    assert!(futures_util::poll!(shutdown.as_mut()).is_pending());
+    tokio::time::timeout(Duration::from_secs(5), gate.wait())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), shutdown)
+        .await
+        .unwrap();
+
+    state.acp_supervisor.test_flush_worker_commands(id).await;
+    assert_eq!(*prompts.lock().unwrap(), ["once"]);
+    assert!(matches!(
+        service.prompt_admission(id, "stable").await,
+        Some(PromptAdmission::Recorded(
+            crate::acp::dispatch::PromptReceipt::Delivered
+        ))
+    ));
+    let rows = crate::session::Storage::new_unwatched("default")
+        .unwrap()
+        .load()
+        .unwrap();
+    assert!(rows[0].queued_prompts.is_empty());
+}
+
+#[tokio::test]
+async fn a_receipt_write_failure_preserves_the_prompt_publication_boundary() {
+    use crate::server::api::queue::{queue_enqueue, EnqueueRequest};
+
+    for (after_publish, delivered) in [(false, false), (true, false), (true, true)] {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let id = "receipt-write-failure";
+        let state = structured_state(id, true).await;
+        let seeded = crate::session::PendingInitialTurn {
+            text: "older continuation".into(),
+            attachments: Vec::new(),
+            synthesized: true,
+            error: None,
+            error_code: None,
+            id: "older".into(),
+            origin: crate::daemon::PromptOrigin::Unknown,
+            origin_session: None,
+        };
+        state.instances.write().await[0].pending_initial_turn = Some(seeded);
+        seed_native_row(&state).await;
+        let prompts = state
+            .acp_supervisor
+            .test_insert_worker_prompt_recording(id)
+            .await;
+        let gate = Arc::new(tokio::sync::Barrier::new(2));
+        let after_read = Arc::new(tokio::sync::Barrier::new(2));
+        if after_publish {
+            state.acp_supervisor.test_gate_prompt_publish(gate.clone());
+        } else {
+            state.acp_supervisor.test_gate_agent_key(
+                crate::acp::supervisor::test_support::AgentKeyGate {
+                    before_read: gate.clone(),
+                    after_read: after_read.clone(),
+                },
+            );
+        }
+        let submit = |state: Arc<AppState>, prompt_id: &'static str| async move {
+            let Ok(Json(mut req)) = prompt_req("new prompt") else {
+                unreachable!()
+            };
+            req.prompt_id = Some(prompt_id.into());
+            acp_prompt(
+                State(state),
+                Path(id.into()),
+                dashboard_headers(),
+                Ok(Json(req)),
+            )
+            .await
+            .into_response()
+        };
+        let handler = tokio::spawn(submit(state.clone(), "new"));
+        tokio::time::timeout(Duration::from_secs(5), gate.wait())
+            .await
+            .unwrap();
+        if after_publish && !delivered {
+            state.acp_supervisor.test_remove_worker(id).await;
+        }
+        let failure = crate::server::test_support::fail_session_writes_for_test("default");
+        tokio::time::timeout(Duration::from_secs(5), gate.wait())
+            .await
+            .unwrap();
+        if !after_publish {
+            for _ in 0..2 {
+                tokio::time::timeout(Duration::from_secs(5), after_read.wait())
+                    .await
+                    .unwrap();
+            }
+        }
+        let response = handler.await.unwrap();
+        if delivered {
+            state.acp_supervisor.test_flush_worker_commands(id).await;
+            assert_eq!(*prompts.lock().unwrap(), ["new prompt"]);
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            let body: serde_json::Value = serde_json::from_str(&body_text(response).await).unwrap();
+            assert_eq!(body["disposition"], "sent");
+
+            let replay = submit(state.clone(), "new").await;
+            assert_eq!(replay.status(), StatusCode::ACCEPTED);
+            let body: serde_json::Value = serde_json::from_str(&body_text(replay).await).unwrap();
+            assert_eq!(
+                body,
+                serde_json::json!({"disposition": "replayed", "outcome": "delivered"})
+            );
+
+            let enqueue = queue_enqueue(
+                State(state.clone()),
+                Path(id.into()),
+                dashboard_headers(),
+                Ok(Json(EnqueueRequest {
+                    id: "new".into(),
+                    text: "new prompt".into(),
+                    origin_device: None,
+                    attachments: vec![],
+                })),
+            )
+            .await
+            .into_response();
+            assert_eq!(enqueue.status(), StatusCode::OK);
+            let body: serde_json::Value = serde_json::from_str(&body_text(enqueue).await).unwrap();
+            assert_eq!(body, serde_json::json!({"id": "new", "delivered": true}));
+            assert!(state
+                .session_service
+                .queued_prompts_snapshot(id)
+                .await
+                .is_empty());
+
+            assert_eq!(
+                submit(state.clone(), "other").await.status(),
+                StatusCode::INTERNAL_SERVER_ERROR
+            );
+            drop(failure);
+            state.session_service.retry_prompt_outcomes().await;
+            assert!(matches!(
+                state.session_service.prompt_admission(id, "new").await,
+                Some(PromptAdmission::Recorded(
+                    crate::acp::dispatch::PromptReceipt::Delivered
+                ))
+            ));
+            state.acp_supervisor.test_flush_worker_commands(id).await;
+            assert_eq!(*prompts.lock().unwrap(), ["new prompt"]);
+        } else {
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(prompts.lock().unwrap().is_empty());
+        }
+        assert_eq!(
+            state.instances.read().await[0]
+                .pending_initial_turn
+                .is_none(),
+            after_publish
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_accepted_id_survives_pruning_and_reopening_the_session_store() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-pruned-prompt-id";
+    let state = structured_state(id, true).await;
+    let prompts = state
+        .acp_supervisor
+        .test_insert_worker_prompt_recording(id)
+        .await;
+    let submit = |state: Arc<AppState>, attachments| async move {
+        acp_prompt(
+            State(state),
+            Path(id.to_string()),
+            dashboard_headers(),
+            Ok(Json(PromptRequest {
+                text: "one handoff".into(),
+                attachments,
+                prompt_id: Some("stable-id".into()),
+                no_revive: false,
+                queued_prompt_id: None,
+            })),
+        )
+        .await
+        .into_response()
+    };
+    let invalid_attachment = crate::acp::protocol::PromptAttachmentUpload {
+        kind: crate::daemon::PromptAttachmentKind::Image,
+        mime_type: "image/png".into(),
+        data: "invalid base64".into(),
+        name: None,
+    };
+    assert!(!submit(state.clone(), vec![invalid_attachment])
+        .await
+        .status()
+        .is_success());
+    let accepted = submit(state.clone(), vec![]).await;
+    assert_eq!(accepted.status(), StatusCode::ACCEPTED);
+    let accepted: serde_json::Value = serde_json::from_str(&body_text(accepted).await).unwrap();
+    assert_eq!(accepted["disposition"], "sent");
+    let seq = accepted["seq"].as_u64().unwrap();
+    state.acp_supervisor.test_flush_worker_commands(id).await;
+    assert_eq!(*prompts.lock().unwrap(), ["one handoff"]);
+
+    let events = state.acp_event_store.clone();
+    for offset in 1..=150 {
+        events
+            .record(
+                id,
+                seq + offset,
+                &Event::AgentMessageChunk {
+                    text: "later activity".into(),
+                    message_id: None,
+                },
+            )
+            .unwrap();
+    }
+    assert!(!published(&state, id, |e| matches!(
+        e,
+        Event::UserPromptSent { .. }
+    )));
+    drop(state);
+    let disk_rows = crate::session::Storage::new_unwatched("default")
+        .unwrap()
+        .load()
+        .unwrap();
+    let reopened = crate::server::test_support::build_test_app_state_impl_with_event_store(
+        disk_rows,
+        vec![],
+        vec![],
+        None,
+        Some(events),
+        |_| {},
+        std::convert::identity,
+    );
+    let worker = reopened
+        .acp_supervisor
+        .test_insert_worker_prompt_recording(id)
+        .await;
+    let replay = submit(reopened.clone(), vec![]).await;
+    assert_eq!(replay.status(), StatusCode::ACCEPTED);
+    let replay: serde_json::Value = serde_json::from_str(&body_text(replay).await).unwrap();
+    assert_eq!(
+        replay,
+        serde_json::json!({"disposition": "replayed", "outcome": "delivered"})
+    );
+    reopened.acp_supervisor.test_flush_worker_commands(id).await;
+    assert!(worker.lock().unwrap().is_empty());
+    assert!(reopened
+        .session_service
+        .queued_prompts_snapshot(id)
+        .await
+        .is_empty());
 }
 
 fn send_now_req(
@@ -118,6 +429,7 @@ fn park_on_armed_rate_limit(state: &AppState, id: &str) {
             2,
             &Event::Stopped {
                 reason: "rate_limited".into(),
+                initiator: None,
             },
         )
         .expect("seed the park");
@@ -182,6 +494,7 @@ async fn wake_prompt_frees_instance_lock_and_publishes_nothing_without_a_worker(
         synthesized: true,
         id: String::new(),
         origin: crate::daemon::PromptOrigin::Unknown,
+        origin_session: None,
     };
     state.instances.write().await[0].pending_initial_turn = Some(seeded.clone());
     seed_native_row(&state).await;
@@ -268,6 +581,7 @@ async fn a_rejected_enqueue_keeps_the_pending_turn_and_an_accepted_one_clears_it
         synthesized: true,
         id: String::new(),
         origin: crate::daemon::PromptOrigin::Unknown,
+        origin_session: None,
     };
     state.instances.write().await[0].pending_initial_turn = Some(seeded.clone());
     seed_native_row(&state).await;
@@ -336,7 +650,11 @@ async fn cancel_waits_for_an_in_flight_prompt_submission() {
     let cancel = {
         let state = Arc::clone(&state);
         let id = id.clone();
-        async move { acp_cancel(State(state), Path(id)).await.into_response() }
+        async move {
+            acp_cancel(State(state), Path(id), axum::body::Bytes::new())
+                .await
+                .into_response()
+        }
     };
     tokio::pin!(cancel);
     assert!(futures_util::poll!(&mut cancel).is_pending());
@@ -346,6 +664,448 @@ async fn cancel_waits_for_an_in_flight_prompt_submission() {
     tokio::time::timeout(Duration::from_secs(10), cancel)
         .await
         .expect("cancel must finish once the guard drops");
+}
+
+/// A session whose log holds a running turn that began at seq 2.
+async fn state_with_live_turn(id: &str) -> Arc<AppState> {
+    state_with_turn(id, 1, 7).await
+}
+
+async fn state_with_turn(id: &str, generation: u64, ordinal: u64) -> Arc<AppState> {
+    let state = structured_state(id, false).await;
+    let at = crate::time::Timestamp::now().as_millis();
+    for (seq, event) in [
+        (
+            1,
+            Event::UserPromptSent {
+                merged_prompt_ids: Vec::new(),
+                text: "go".into(),
+                attachments: Vec::new(),
+                prompt_id: None,
+                synthesized: false,
+                origin_plugin: None,
+                origin: crate::daemon::PromptOrigin::Unknown,
+                origin_session: None,
+            },
+        ),
+        (
+            2,
+            Event::TurnStarted {
+                generation,
+                ordinal,
+            },
+        ),
+    ] {
+        state
+            .acp_event_store
+            .record_at(id, seq, &event, at)
+            .expect("seed the live turn");
+    }
+    state
+}
+
+async fn json_body(response: Response) -> serde_json::Value {
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+fn if_turn_seq(seq: u64) -> axum::body::Bytes {
+    serde_json::to_vec(&serde_json::json!({ "if_turn_seq": seq }))
+        .unwrap()
+        .into()
+}
+
+/// A cancel or stop naming a turn that is not the live one is a 409
+/// `stale_target` that reaches nothing: no worker is asked and no event lands.
+#[tokio::test]
+async fn conditional_cancel_and_stop_refuse_a_turn_that_is_not_live() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-stale-target".to_string();
+    let state = state_with_live_turn(&id).await;
+    let before = state.acp_event_store.highest_seq(&id);
+    let pending_restart = state
+        .acp_supervisor
+        .try_begin_restart_with_reason(&id)
+        .await
+        .expect("claim the restart lane");
+    let responses = [
+        acp_cancel(State(state.clone()), Path(id.clone()), if_turn_seq(1))
+            .await
+            .into_response(),
+        acp_cancel_turn(State(state.clone()), Path((id.clone(), 1)))
+            .await
+            .into_response(),
+        crate::server::api::stop_session(State(state.clone()), Path(id.clone()), if_turn_seq(1))
+            .await
+            .into_response(),
+        shutdown_acp(
+            State(state.clone()),
+            Path(id.clone()),
+            axum::extract::Query(super::TurnCondition {
+                if_turn_seq: Some(1),
+            }),
+        )
+        .await
+        .into_response(),
+    ];
+    for response in responses {
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            response.headers()[crate::daemon::ERROR_CODE_HEADER],
+            crate::daemon::ApiErrorCode::StaleTarget.as_str()
+        );
+        let body = json_body(response).await;
+        assert_eq!(body["error"], "stale_target");
+        assert_eq!(body["turn_seq"], 2);
+        assert_eq!(body["highest_seq"], before);
+    }
+    assert_eq!(state.acp_event_store.highest_seq(&id), before);
+    assert!(!published(&state, &id, |e| matches!(
+        e,
+        Event::CancelRequested { .. }
+    )));
+    assert!(
+        !pending_restart.cancellation().is_cancelled(),
+        "a stale stop leaves a pending restart alone"
+    );
+}
+
+/// A stop that fails or is dropped releases its claim, so a later conditional
+/// cancel of the same turn still reaches the agent.
+#[tokio::test]
+async fn a_stop_that_did_not_land_releases_its_turn_claim() {
+    use crate::acp::acp_client::CancelClaim;
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-released-claim".to_string();
+    let state = structured_state(&id, false).await;
+    state.acp_supervisor.test_insert_worker(&id).await;
+    let turns = state.acp_supervisor.test_turns(&id).await;
+    let live = turns.begin_for_test();
+    let event = |seq, event: Event| {
+        state
+            .acp_event_store
+            .record_at(&id, seq, &event, crate::time::Timestamp::now().as_millis())
+            .unwrap()
+    };
+    event(
+        1,
+        Event::TurnStarted {
+            generation: live.generation,
+            ordinal: live.ordinal,
+        },
+    );
+
+    let claim = super::claim_turn_for_stop(&state, &id, Some(1))
+        .await
+        .unwrap_or_else(|_| panic!("the live turn is claimable"));
+    assert_eq!(turns.begin_cancel(Some(live)), CancelClaim::InProgress);
+    drop(claim);
+    assert_eq!(turns.begin_cancel(Some(live)), CancelClaim::Proceed);
+
+    let kept = super::claim_turn_for_stop(&state, &id, Some(1))
+        .await
+        .unwrap_or_else(|_| panic!("a cancelling turn is still claimable"));
+    kept.keep();
+    assert_eq!(turns.begin_cancel(Some(live)), CancelClaim::InProgress);
+}
+
+/// A turn that ends while a conditional stop waits for the submission guard
+/// still refuses with a 409, and the stop has cancelled no pending restart.
+#[tokio::test]
+async fn a_conditional_stop_cancels_nothing_when_its_turn_ends_during_the_submission_wait() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-stop-submission-wait".to_string();
+    let state = structured_state(&id, false).await;
+    state.acp_supervisor.test_insert_worker(&id).await;
+    let turns = state.acp_supervisor.test_turns(&id).await;
+    let live = turns.begin_for_test();
+    state
+        .acp_event_store
+        .record_at(
+            &id,
+            1,
+            &Event::TurnStarted {
+                generation: live.generation,
+                ordinal: live.ordinal,
+            },
+            crate::time::Timestamp::now().as_millis(),
+        )
+        .unwrap();
+    let pending_restart = state
+        .acp_supervisor
+        .try_begin_restart_with_reason(&id)
+        .await
+        .expect("claim the restart lane");
+    let submission = state
+        .session_service
+        .prompt_submission_for_session(&id)
+        .await
+        .expect("seeded session must admit a submission");
+    let mut claims = state.session_service.watch_submission_claims();
+
+    let stop = tokio::spawn(shutdown_acp(
+        State(state.clone()),
+        Path(id.clone()),
+        axum::extract::Query(super::TurnCondition {
+            if_turn_seq: Some(1),
+        }),
+    ));
+    // The stop claimed its turn before it queued for the submission guard.
+    let reached = tokio::time::timeout(Duration::from_secs(10), claims.recv())
+        .await
+        .expect("the stop reaches the submission claim");
+    assert_eq!(reached.as_deref(), Some(id.as_str()));
+    turns.begin_for_test();
+    drop(submission);
+
+    let response = tokio::time::timeout(Duration::from_secs(10), stop)
+        .await
+        .expect("the stop finishes once the guard drops")
+        .unwrap()
+        .into_response();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(
+        !pending_restart.cancellation().is_cancelled(),
+        "a stale stop leaves a pending restart alone"
+    );
+}
+
+/// A conditional stop queued for the submission guard has not claimed its turn,
+/// so a named cancel of that turn is not answered `cancelling` by a stop that
+/// may yet be refused, and the refused stop restores the phase it found.
+#[tokio::test]
+async fn a_conditional_stop_claims_its_turn_only_under_the_submission_guard() {
+    use crate::acp::acp_client::CancelClaim;
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-stop-claim-order".to_string();
+    let state = structured_state(&id, false).await;
+    state.acp_supervisor.test_insert_worker(&id).await;
+    let turns = state.acp_supervisor.test_turns(&id).await;
+    let live = turns.begin_for_test();
+    state
+        .acp_event_store
+        .record_at(
+            &id,
+            1,
+            &Event::TurnStarted {
+                generation: live.generation,
+                ordinal: live.ordinal,
+            },
+            crate::time::Timestamp::now().as_millis(),
+        )
+        .unwrap();
+    let submission = state
+        .session_service
+        .prompt_submission_for_session(&id)
+        .await
+        .expect("seeded session must admit a submission");
+    let mut claims = state.session_service.watch_submission_claims();
+
+    let stop = tokio::spawn(shutdown_acp(
+        State(state.clone()),
+        Path(id.clone()),
+        axum::extract::Query(super::TurnCondition {
+            if_turn_seq: Some(1),
+        }),
+    ));
+    let reached = tokio::time::timeout(Duration::from_secs(10), claims.recv())
+        .await
+        .expect("the stop reaches the submission claim");
+    assert_eq!(reached.as_deref(), Some(id.as_str()));
+    // The cancel that holds the guard is not shadowed by the queued stop.
+    assert_eq!(turns.begin_cancel(Some(live)), CancelClaim::Proceed);
+    drop(submission);
+
+    // The fake worker has no lease, so the capture refuses the stop.
+    let response = tokio::time::timeout(Duration::from_secs(10), stop)
+        .await
+        .expect("the stop finishes once the guard drops")
+        .unwrap()
+        .into_response();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(
+        turns.is_cancelling(live),
+        "a refused stop restores the phase the cancel left, not Stopping"
+    );
+}
+
+/// A turn the claim accepts but the captured worker does not own is refused at
+/// the capture, and the stop has cancelled no pending restart by then.
+#[tokio::test]
+async fn a_conditional_stop_refused_at_the_worker_capture_cancels_nothing() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-stop-capture".to_string();
+    let state = structured_state(&id, false).await;
+    state.acp_supervisor.test_insert_worker(&id).await;
+    let turns = state.acp_supervisor.test_turns(&id).await;
+    let live = turns.begin_for_test();
+    state
+        .acp_event_store
+        .record_at(
+            &id,
+            1,
+            &Event::TurnStarted {
+                generation: live.generation,
+                ordinal: live.ordinal,
+            },
+            crate::time::Timestamp::now().as_millis(),
+        )
+        .unwrap();
+    let pending_restart = state
+        .acp_supervisor
+        .try_begin_restart_with_reason(&id)
+        .await
+        .expect("claim the restart lane");
+
+    // The claim holds, but the fake worker has no lease, so the capture refuses.
+    let response = shutdown_acp(
+        State(state.clone()),
+        Path(id.clone()),
+        axum::extract::Query(super::TurnCondition {
+            if_turn_seq: Some(1),
+        }),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response.headers()[crate::daemon::ERROR_CODE_HEADER],
+        crate::daemon::ApiErrorCode::StaleTarget.as_str()
+    );
+    assert!(
+        !pending_restart.cancellation().is_cancelled(),
+        "a stop refused at the capture leaves a pending restart alone"
+    );
+}
+
+/// A turn that already ended leaves no token to match.
+#[tokio::test]
+async fn conditional_cancel_after_the_turn_ended_is_stale_with_no_turn_seq() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-ended-turn".to_string();
+    let state = state_with_live_turn(&id).await;
+    state
+        .acp_event_store
+        .record_at(
+            &id,
+            3,
+            &Event::Stopped {
+                reason: "end_turn".into(),
+                initiator: None,
+            },
+            crate::time::Timestamp::now().as_millis(),
+        )
+        .unwrap();
+    let response = acp_cancel(State(state.clone()), Path(id.clone()), if_turn_seq(2))
+        .await
+        .into_response();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = json_body(response).await;
+    assert_eq!(body["turn_seq"], serde_json::Value::Null);
+    assert_eq!(body["highest_seq"], 3);
+}
+
+/// With no worker, a matching token passes the gate and the supervisor answers
+/// it as a stale target; an unconditional cancel is a 404. A body that is not
+/// JSON is a 400.
+#[tokio::test]
+async fn cancel_body_is_optional_and_a_matching_token_passes_the_gate() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-cancel-body".to_string();
+    let state = state_with_live_turn(&id).await;
+    for (body, expected) in [
+        (axum::body::Bytes::new(), StatusCode::NOT_FOUND),
+        (axum::body::Bytes::from_static(b"{}"), StatusCode::NOT_FOUND),
+        (if_turn_seq(2), StatusCode::CONFLICT),
+    ] {
+        let response = acp_cancel(State(state.clone()), Path(id.clone()), body)
+            .await
+            .into_response();
+        assert_eq!(response.status(), expected);
+    }
+    let response = acp_cancel(
+        State(state.clone()),
+        Path(id),
+        axum::body::Bytes::from_static(b"not json"),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+/// A named cancel whose runner write fails is a retryable 503, never the 409
+/// that says the turn is gone: the turn is still live.
+#[tokio::test]
+async fn a_named_cancel_whose_runner_write_fails_is_a_503_not_a_stale_target() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-cancel-write-fails".to_string();
+    let state = structured_state(&id, false).await;
+    state
+        .acp_supervisor
+        .test_insert_worker_cancel_write_fails(&id)
+        .await;
+    let live = state.acp_supervisor.test_turns(&id).await.begin_for_test();
+    state
+        .acp_event_store
+        .record_at(
+            &id,
+            1,
+            &Event::TurnStarted {
+                generation: live.generation,
+                ordinal: live.ordinal,
+            },
+            crate::time::Timestamp::now().as_millis(),
+        )
+        .unwrap();
+    let responses = [
+        acp_cancel(State(state.clone()), Path(id.clone()), if_turn_seq(1))
+            .await
+            .into_response(),
+        acp_cancel_turn(State(state.clone()), Path((id.clone(), 1)))
+            .await
+            .into_response(),
+    ];
+    for response in responses {
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).starts_with("worker_not_ready"),
+            "{body:?}"
+        );
+    }
+}
+
+/// A misspelled condition is refused, never downgraded to an unconditional
+/// cancel or stop of whichever turn is live.
+#[tokio::test]
+async fn a_misspelled_turn_condition_is_refused_and_leaves_the_turn_live() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-misspelled-condition".to_string();
+    let state = state_with_live_turn(&id).await;
+    let before = state.acp_event_store.highest_seq(&id);
+    let body = || axum::body::Bytes::from_static(br#"{"ifTurnSeq":2}"#);
+    let responses = [
+        acp_cancel(State(state.clone()), Path(id.clone()), body())
+            .await
+            .into_response(),
+        crate::server::api::stop_session(State(state.clone()), Path(id.clone()), body())
+            .await
+            .into_response(),
+    ];
+    for response in responses {
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    let uri: axum::http::Uri = "/acp?ifTurnSeq=2".parse().unwrap();
+    assert!(axum::extract::Query::<super::TurnCondition>::try_from_uri(&uri).is_err());
+    assert_eq!(state.acp_event_store.highest_seq(&id), before);
+    assert_eq!(
+        state.session_service.fold_control_state(&id).await.turn_seq,
+        Some(2)
+    );
 }
 
 /// #3859: both turn-starting handlers claim the submission guard before they
@@ -542,6 +1302,7 @@ async fn stop_newer_than_the_observed_one_refuses_the_prompt_start() {
                 no_revive: false,
             },
             Some(observed),
+            None,
         )
         .await;
 
@@ -925,6 +1686,7 @@ async fn no_revive_refuses_a_stopped_or_dormant_worker_without_side_effects() {
                 error_code: None,
                 id: String::new(),
                 origin: crate::daemon::PromptOrigin::Unknown,
+                origin_session: None,
             });
         }
         seed_native_row(&state).await;
@@ -1075,6 +1837,7 @@ async fn no_revive_refuses_a_prompt_on_a_rate_limit_park() {
                 error_code: None,
                 id: String::new(),
                 origin: crate::daemon::PromptOrigin::Unknown,
+                origin_session: None,
             });
         seed_native_row(&state).await;
 
@@ -1139,6 +1902,7 @@ async fn no_revive_refuses_a_workerless_rate_limit_park_with_a_stale_turn() {
             error_code: None,
             id: String::new(),
             origin: crate::daemon::PromptOrigin::Unknown,
+            origin_session: None,
         });
     seed_native_row(&state).await;
 
@@ -1337,6 +2101,311 @@ async fn diff_comments_refuse_to_open_a_turn_another_submission_started() {
     )));
 }
 
+/// A first diff-comments message takes the default instructions and consumes
+/// the flag; the transcript keeps the raw markdown.
+#[tokio::test]
+#[serial_test::serial]
+async fn diff_comments_take_the_default_instructions_once() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_config(|c| {
+        c.session.default_instructions = Some("Be terse.".into());
+    })
+    .unwrap();
+    let id = "sess-diff-instructions".to_string();
+    let state = structured_state(&id, true).await;
+    let prompts = state
+        .acp_supervisor
+        .test_insert_worker_prompt_recording(&id)
+        .await;
+
+    let response = acp_prompt_diff_comments(
+        State(Arc::clone(&state)),
+        Path(id.clone()),
+        diff_req("review this"),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    // The review opened a turn, so the next prompt would queue; ask the service directly.
+    assert_eq!(
+        state
+            .session_service
+            .with_default_instructions(&id, "two", true)
+            .await,
+        "two"
+    );
+
+    state.acp_supervisor.test_flush_worker_commands(&id).await;
+    assert_eq!(*prompts.lock().unwrap(), ["Be terse.\n\nreview this"]);
+    assert!(published(&state, &id, |e| matches!(
+        e,
+        Event::UserDiffCommentsPrompt { assembled_markdown, .. } if assembled_markdown == "review this"
+    )));
+}
+
+/// A first diff-comments message whose journal append fails goes out raw and
+/// consumes the flag once the worker accepts it; one the worker never gets
+/// leaves the flag for the next prompt.
+#[tokio::test]
+#[serial_test::serial]
+async fn diff_comments_unjournaled_consume_the_default_instructions_on_delivery() {
+    // (session id, lose the worker after publish, status, delivered, next prompt)
+    let cases: [(&str, bool, StatusCode, &[&str], &str); 2] = [
+        (
+            "sess-diff-unjournaled",
+            false,
+            StatusCode::ACCEPTED,
+            &["review this"],
+            "two",
+        ),
+        (
+            "sess-diff-unjournaled-lost",
+            true,
+            StatusCode::NOT_FOUND,
+            &[],
+            "Be terse.\n\ntwo",
+        ),
+    ];
+    for (id, lose_worker, status, delivered, next) in cases {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|c| {
+            c.session.default_instructions = Some("Be terse.".into());
+        })
+        .unwrap();
+        let id = id.to_string();
+        let state = structured_state(&id, true).await;
+        let prompts = state
+            .acp_supervisor
+            .test_insert_worker_prompt_recording(&id)
+            .await;
+        state
+            .acp_event_store
+            .hold_writer()
+            .execute_batch(
+                "CREATE TRIGGER refuse_prompts BEFORE INSERT ON acp_events
+                 BEGIN SELECT RAISE(ABORT, 'journal down'); END",
+            )
+            .unwrap();
+        let published_gate = Arc::new(tokio::sync::Barrier::new(2));
+        state
+            .acp_supervisor
+            .test_gate_prompt_publish(Arc::clone(&published_gate));
+        let handler = tokio::spawn({
+            let (state, id) = (Arc::clone(&state), id.clone());
+            async move {
+                acp_prompt_diff_comments(State(state), Path(id), diff_req("review this"))
+                    .await
+                    .into_response()
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), published_gate.wait())
+            .await
+            .unwrap();
+        if lose_worker {
+            state.acp_supervisor.test_remove_worker(&id).await;
+        }
+        tokio::time::timeout(Duration::from_secs(10), published_gate.wait())
+            .await
+            .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(10), handler)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), status, "{id}");
+        state
+            .acp_event_store
+            .hold_writer()
+            .execute_batch("DROP TRIGGER refuse_prompts")
+            .unwrap();
+        assert_eq!(
+            state
+                .session_service
+                .with_default_instructions(&id, "two", true)
+                .await,
+            next,
+            "{id}"
+        );
+
+        if !lose_worker {
+            state.acp_supervisor.test_flush_worker_commands(&id).await;
+        }
+        assert_eq!(*prompts.lock().unwrap(), delivered, "{id}");
+    }
+}
+
+/// A diff-comments request dropped after publishing and while its claim write
+/// is parked still claims, so the next prompt stays raw.
+#[tokio::test]
+#[serial_test::serial]
+async fn diff_comments_dropped_after_publish_still_claim_the_default_instructions() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_config(|c| {
+        c.session.default_instructions = Some("Be terse.".into());
+    })
+    .unwrap();
+    let id = "sess-diff-dropped".to_string();
+    let state = structured_state(&id, true).await;
+    let storage = crate::session::Storage::new_unwatched("default").unwrap();
+    storage
+        .update(|instances, _| {
+            instances.push(structured_instance(&id, true));
+            Ok(())
+        })
+        .unwrap();
+    let prompts = state
+        .acp_supervisor
+        .test_insert_worker_prompt_recording(&id)
+        .await;
+    let published_gate = Arc::new(tokio::sync::Barrier::new(2));
+    state
+        .acp_supervisor
+        .test_gate_prompt_publish(Arc::clone(&published_gate));
+    let handler = tokio::spawn({
+        let (state, id) = (Arc::clone(&state), id.clone());
+        async move {
+            acp_prompt_diff_comments(State(state), Path(id), diff_req("review this"))
+                .await
+                .into_response()
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), published_gate.wait())
+        .await
+        .unwrap();
+    // The handler's own writes are done; holding the persist lock parks the
+    // claim before its write starts.
+    let persist_lock = state.session_service.persist_lock(&id).await;
+    let held = Arc::clone(&persist_lock).lock_owned().await;
+    tokio::time::timeout(Duration::from_secs(10), published_gate.wait())
+        .await
+        .unwrap();
+    // The map, `persist_lock` and `held`, plus the parked claim's clone.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while Arc::strong_count(&persist_lock) < 4 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the claim waits on the persist lock");
+    handler.abort();
+    assert!(handler.await.unwrap_err().is_cancelled());
+
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !storage.load().unwrap()[0].default_instructions_sent {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the claim lands on disk");
+    *state.session_service.instances.write().await = storage.load().unwrap();
+    assert_eq!(
+        state
+            .session_service
+            .with_default_instructions(&id, "two", true)
+            .await,
+        "two"
+    );
+    state.acp_supervisor.test_flush_worker_commands(&id).await;
+    assert!(prompts.lock().unwrap().is_empty());
+}
+
+/// A prompt dropped while its default instructions claim is parked keeps its
+/// submission until the claim returns, so a later submission cannot overtake it.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_dropped_prompt_keeps_admission_order_through_its_claim() {
+    for diff in [false, true] {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|c| {
+            c.session.default_instructions = Some("Be terse.".into());
+        })
+        .unwrap();
+        let id = format!("sess-claim-order-{diff}");
+        let state = structured_state(&id, true).await;
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        storage
+            .update(|instances, _| {
+                instances.push(structured_instance(&id, true));
+                Ok(())
+            })
+            .unwrap();
+        let prompts = state
+            .acp_supervisor
+            .test_insert_worker_prompt_recording(&id)
+            .await;
+        let published_gate = Arc::new(tokio::sync::Barrier::new(2));
+        state
+            .acp_supervisor
+            .test_gate_prompt_publish(Arc::clone(&published_gate));
+        let handler = tokio::spawn({
+            let (state, id) = (Arc::clone(&state), id.clone());
+            async move {
+                if diff {
+                    acp_prompt_diff_comments(State(state), Path(id), diff_req("one"))
+                        .await
+                        .into_response()
+                } else {
+                    acp_prompt(
+                        State(state),
+                        Path(id),
+                        dashboard_headers(),
+                        prompt_req("one"),
+                    )
+                    .await
+                    .into_response()
+                }
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), published_gate.wait())
+            .await
+            .unwrap();
+        let persist_lock = state.session_service.persist_lock(&id).await;
+        let held = Arc::clone(&persist_lock).lock_owned().await;
+        tokio::time::timeout(Duration::from_secs(10), published_gate.wait())
+            .await
+            .unwrap();
+        // The map, `persist_lock` and `held`, plus the parked claim's clone.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while Arc::strong_count(&persist_lock) < 4 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the claim waits on the persist lock");
+        handler.abort();
+        assert!(handler.await.unwrap_err().is_cancelled(), "diff={diff}");
+
+        let mut second = tokio::spawn({
+            let (service, id) = (Arc::clone(&state.session_service), id.clone());
+            async move { service.prompt_submission_for_session(&id).await }
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut second)
+                .await
+                .is_err(),
+            "diff={diff}: a later submission overtook the parked claim"
+        );
+        assert_eq!(Arc::strong_count(&persist_lock), 4, "diff={diff}");
+
+        drop(held);
+        let _second = tokio::time::timeout(Duration::from_secs(10), second)
+            .await
+            .expect("the submission frees once the claim returns")
+            .unwrap()
+            .expect("session exists");
+        assert_eq!(
+            state
+                .session_service
+                .with_default_instructions(&id, "two", true)
+                .await,
+            "two",
+            "diff={diff}"
+        );
+        state.acp_supervisor.test_flush_worker_commands(&id).await;
+        assert!(prompts.lock().unwrap().is_empty(), "diff={diff}");
+    }
+}
+
 /// Seed the rate-limit state a resume acts on: prompt A interrupted by a limit
 /// whose park window has already elapsed, the state the install reads.
 /// Backdated an hour, under the redelivery cap. `busy` adds a running turn,
@@ -1365,6 +2434,7 @@ fn seed_elapsed_rate_limit_park(state: &AppState, id: &str, busy: bool) {
         },
         Event::Stopped {
             reason: "rate_limited".into(),
+            initiator: None,
         },
     ];
     if busy {
@@ -1623,6 +2693,7 @@ async fn sending_a_queued_plugin_row_now_keeps_its_stored_sender() {
     .await
     .into_response();
     assert_eq!(again.status(), StatusCode::CONFLICT);
+    assert!(body_text(again).await.starts_with("queued_prompt_gone"));
 }
 
 /// Send now on a queued row from another session keeps the stored sender, not the invoker's.
@@ -1910,6 +2981,9 @@ async fn send_now_refuses_text_that_differs_from_the_stored_plugin_row() {
     .await
     .into_response();
     assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(body_text(response)
+        .await
+        .starts_with("queued_prompt_changed"));
     assert!(!published(&state, id, |e| matches!(
         e,
         Event::UserPromptSent { .. }
@@ -1957,6 +3031,9 @@ async fn send_now_refuses_text_that_differs_from_a_user_row_too() {
     .await
     .into_response();
     assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(body_text(response)
+        .await
+        .starts_with("queued_prompt_changed"));
     assert!(!published(&state, id, |e| matches!(
         e,
         Event::UserPromptSent { .. }
@@ -1976,57 +3053,39 @@ fn shot_ref() -> crate::daemon::PromptAttachmentRef {
     }
 }
 
-/// #5253: a repost of a queued row that cannot be persisted leaves the row and the bytes it
-/// pointed at as they were, whether the repost carried new attachments or none.
-#[cfg(unix)]
+/// A queue retry reads the original row and its attachments even when writes fail.
 #[tokio::test]
-async fn a_failed_repost_keeps_the_rows_attachment_bytes() {
-    use crate::acp::event_store::AttachmentBlob;
-    use std::os::unix::fs::PermissionsExt;
+async fn a_repost_keeps_the_rows_attachment_bytes() {
+    use crate::server::api::queue::{queue_enqueue, EnqueueRequest};
     let _app_dir = crate::session::test_support::isolate_app_dir();
     let id = "sess-5253-bytes";
     let state = state_with_attachment_row(id, true).await;
-    let profile = state.instances.read().await[0].source_profile.clone();
-    crate::server::test_support::seed_instances_on_disk_for_test(
-        &profile,
-        vec![state.instances.read().await[0].clone()],
-    );
-    let dir = crate::session::Storage::new_unwatched(&profile)
-        .expect("storage")
-        .sessions_path()
-        .parent()
-        .expect("sessions dir")
-        .to_path_buf();
-    let original = std::fs::metadata(&dir).unwrap().permissions();
-    let replacement = AttachmentBlob {
-        id: "att-2".into(),
+    let _fail = crate::server::test_support::fail_session_writes_for_test("default");
+    let replacement = crate::acp::protocol::PromptAttachmentUpload {
         kind: crate::daemon::PromptAttachmentKind::Image,
         mime_type: "image/png".into(),
         name: None,
-        data: b"newer".to_vec(),
+        data: "iVBORw0KGgo=".into(),
     };
-    for blobs in [vec![replacement], Vec::new()] {
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let result = super::super::super::queue::buffer_and_enqueue(
-            &state,
-            id,
-            super::super::super::queue::QueuedPrompt {
-                prompt_id: "q1",
-                text: "caption".to_string(),
-                blobs: &blobs,
+    for attachments in [vec![replacement], Vec::new()] {
+        let response = queue_enqueue(
+            State(state.clone()),
+            Path(id.to_string()),
+            dashboard_headers(),
+            Ok(Json(EnqueueRequest {
+                id: "q1".into(),
+                text: "different text".into(),
                 origin_device: None,
-                origin_plugin: None,
-                origin_session: None,
-                supersede_pending_turn: true,
-                origin: crate::daemon::PromptOrigin::Unknown,
-            },
+                attachments,
+            })),
         )
-        .await;
-        std::fs::set_permissions(&dir, original.clone()).unwrap();
-        assert!(result.is_err(), "the failed write must be reported");
-        let rows = state.session_service.queued_prompts_snapshot(id).await;
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].attachments, vec![shot_ref()]);
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let row: crate::daemon::QueuedPromptEntry =
+            serde_json::from_str(&body_text(response).await).unwrap();
+        assert_eq!(row.text, "caption");
+        assert_eq!(row.attachments, vec![shot_ref()]);
         let stored = state
             .acp_event_store
             .load_pending_attachments_for_ref(id, "q1");
@@ -2138,6 +3197,9 @@ async fn send_now_keeps_a_row_whose_attachment_bytes_are_gone() {
     .await
     .into_response();
     assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(body_text(response)
+        .await
+        .starts_with("queued_attachments_missing"));
     assert!(!published(&state, id, |e| matches!(
         e,
         Event::UserPromptSent { .. }
@@ -2329,6 +3391,7 @@ async fn sandbox_login_hold_origin_by_site_diff_comments_wake() {
         before_start_env: Vec::new(),
         before_start_hook_env: Vec::new(),
         container_workdir: None,
+        workspace_root_identity: None,
     });
     let state = crate::server::test_support::build_native_test_app_state(vec![inst]).await;
     let login = &state.session_service.sandbox_login;
@@ -2391,6 +3454,7 @@ async fn sandbox_login_queue_keeps_http_prompt() {
         error_code: None,
         id: String::new(),
         origin: crate::daemon::PromptOrigin::Unknown,
+        origin_session: None,
     });
     crate::session::test_support::sandbox_needing_login(app_dir.path(), &mut inst);
     let state = crate::server::test_support::build_native_test_app_state(vec![inst]).await;
@@ -2540,8 +3604,7 @@ async fn sandbox_login_queue_keeps_http_prompt() {
 /// A session held for the login keeps no more prompts than the queue caps allow, on both
 /// ways a prompt reaches the queue: the login refusal of a dormant session and the dispatch
 /// to the queue once it is awake. A full queue and an oversize text are refused with the
-/// queue's own statuses, never with the login-required answer that says the prompt is
-/// queued; an id already in a full queue is replaced in place.
+/// queue's own statuses. An ID already in a full queue is acknowledged without replacing it.
 #[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial]
@@ -2601,7 +3664,7 @@ async fn sandbox_login_queue_respects_the_queue_caps() {
     for (n, (text, prompt_id, status)) in [
         ("one too many", "p-new", StatusCode::TOO_MANY_REQUESTS),
         (oversize.as_str(), "p-new", StatusCode::PAYLOAD_TOO_LARGE),
-        ("replaced text", "fill-0", StatusCode::CONFLICT),
+        ("replayed text", "fill-0", StatusCode::ACCEPTED),
     ]
     .into_iter()
     .enumerate()
@@ -2613,16 +3676,16 @@ async fn sandbox_login_queue_respects_the_queue_caps() {
         assert_eq!(got, status, "{prompt_id} {body}");
         let queue = state.session_service.queued_prompts_snapshot(&id).await;
         assert_eq!(queue.len(), MAX_QUEUED_PROMPTS_PER_SESSION);
-        if status == StatusCode::CONFLICT {
+        if status == StatusCode::ACCEPTED {
             let body: serde_json::Value = serde_json::from_str(&body).unwrap();
-            assert_eq!(body["error"], "sandbox_login_required");
+            assert_eq!(body["outcome"], "queued");
             assert_eq!(body["queued_id"], "fill-0");
             assert_eq!(
                 queue
                     .iter()
                     .find(|q| q.id == "fill-0")
                     .map(|q| q.text.as_str()),
-                Some("replaced text")
+                Some("row 0")
             );
         } else {
             assert!(!body.contains("sandbox_login_required"), "{body}");
@@ -2645,12 +3708,13 @@ async fn sandbox_login_queue_respects_the_queue_caps() {
     state
         .session_service
         .remove_queued_prompt(&id, "p-first".to_string())
-        .await;
+        .await
+        .unwrap();
     fill(Arc::clone(&state), id.clone()).await;
     for (text, prompt_id, status) in [
         ("one too many", "p-new", StatusCode::TOO_MANY_REQUESTS),
         (oversize.as_str(), "p-new", StatusCode::PAYLOAD_TOO_LARGE),
-        ("replaced text", "fill-0", StatusCode::ACCEPTED),
+        ("replayed text", "fill-0", StatusCode::ACCEPTED),
     ] {
         let (got, body) = post(Arc::clone(&state), id.clone(), text.to_string(), prompt_id).await;
         assert_eq!(got, status, "dispatch {prompt_id} {body}");
@@ -2734,9 +3798,6 @@ async fn buffer_and_enqueue_applies_every_cap_before_buffering() {
         .acp_event_store
         .load_pending_attachments_for_ref(id, "p-new")
         .is_empty());
-    assert!(enqueue("fill-3", "same id, new text".into(), Vec::new())
-        .await
-        .is_ok());
     assert_eq!(
         service.queued_prompts_snapshot(id).await.len(),
         MAX_QUEUED_PROMPTS_PER_SESSION
@@ -3167,4 +4228,198 @@ async fn sandbox_login_send_keeps_the_turn_when_the_before_start_hook_fails() {
         Some("continuation"),
         "the pending turn stays"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_prompt_to_a_session_waiting_on_a_missing_container_is_queued() {
+    // (name, stop file, parked on a rate limit, the log can't be read)
+    let rows = [
+        ("held", false, false, false),
+        ("held, stop file", true, false, false),
+        ("held, rate-limit parked", false, true, false),
+        ("held, rate-limit parked, stop file", true, true, false),
+        ("held, stop file, unreadable log", true, false, true),
+    ];
+    let mut failures = Vec::new();
+    for (name, stop_file, parked, unreadable) in rows {
+        let home = crate::session::test_support::isolate_app_dir();
+        let id = "sess-gone-queued";
+        let (state, launches) = failing_start_state(id, false).await;
+        let _runtime =
+            crate::server::test_support::sandbox_without_its_container(&state, home.path(), id)
+                .await;
+        if parked {
+            park_on_armed_rate_limit(&state, id);
+        }
+        state.acp_supervisor.publish_startup_error_with_cause(
+            id,
+            "the container is gone".into(),
+            Some(crate::acp::state::StartupCause::ContainerMissing),
+        );
+        state.acp_supervisor.flush_events();
+        if stop_file {
+            settle_stop_fence(id);
+        }
+
+        state.instances.write().await[0].pending_initial_turn =
+            Some(crate::session::PendingInitialTurn {
+                text: "queued before the prompt".to_string(),
+                attachments: Vec::new(),
+                synthesized: true,
+                error: None,
+                error_code: None,
+                id: String::new(),
+                origin: crate::daemon::PromptOrigin::Unknown,
+                origin_session: None,
+            });
+        seed_native_row(&state).await;
+        if unreadable {
+            state.acp_event_store.test_set_unavailable(true);
+        }
+        let submitted = submit_prompt(
+            &state,
+            &SessionCaller::User,
+            id,
+            PromptSubmission {
+                text: "hello",
+                uploads: &[],
+                prompt_id: None,
+                queued_prompt_id: None,
+                no_revive: false,
+                refuse_if_ignored: false,
+                origin: crate::daemon::PromptOrigin::Cli,
+            },
+        )
+        .await;
+        if unreadable {
+            state.acp_event_store.test_set_unavailable(false);
+        }
+
+        let queued = matches!(
+            submitted,
+            Ok(PromptSubmitted::Accepted {
+                dispatch: PromptDispatch::Queued { .. },
+                queued_id: Some(_),
+                ..
+            })
+        );
+        let refused = matches!(
+            submitted,
+            Err(PromptSubmitError::Turn(SendTurnError::ContainerMissing))
+        );
+        let rows_queued = state
+            .session_service
+            .queued_prompts_snapshot(id)
+            .await
+            .len();
+        let launched = launches.load(std::sync::atomic::Ordering::SeqCst);
+        let worker = state.acp_supervisor.worker_state(id).await;
+        let superseded = state.instances.read().await[0]
+            .pending_initial_turn
+            .is_none();
+        if (queued, rows_queued, launched, worker, superseded)
+            != (true, 1, 0, crate::daemon::AcpWorkerState::Absent, true)
+        {
+            failures.push(format!(
+                "{name}: (queued, rows in the queue, launches, worker, pending turn superseded) = ({queued}, {rows_queued}, {launched}, {worker:?}, {superseded}), refused as a revival: {refused}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_prompt_whose_container_vanishes_before_the_send_is_queued() {
+    let home = crate::session::test_support::isolate_app_dir();
+    let (_runtime, _) = crate::session::test_support::vanishing_container_runtime(home.path());
+    let id = "sess-vanishing";
+    let (state, launches) = failing_start_state(id, true).await;
+    crate::session::test_support::sandbox_needing_login(
+        home.path(),
+        &mut state.instances.write().await[0],
+    );
+    state.instances.write().await[0].pending_initial_turn =
+        Some(crate::session::PendingInitialTurn {
+            text: "queued before the prompt".to_string(),
+            attachments: Vec::new(),
+            synthesized: true,
+            error: None,
+            error_code: None,
+            id: String::new(),
+            origin: crate::daemon::PromptOrigin::Unknown,
+            origin_session: None,
+        });
+    seed_native_row(&state).await;
+    park_on_armed_rate_limit(&state, id);
+    state.acp_supervisor.publish_startup_error_with_cause(
+        id,
+        "the container is gone".into(),
+        Some(crate::acp::state::StartupCause::ContainerMissing),
+    );
+
+    let submitted = submit_prompt(
+        &state,
+        &SessionCaller::User,
+        id,
+        PromptSubmission {
+            text: "hello",
+            uploads: &[],
+            prompt_id: None,
+            queued_prompt_id: None,
+            no_revive: false,
+            refuse_if_ignored: false,
+            origin: crate::daemon::PromptOrigin::Cli,
+        },
+    )
+    .await;
+
+    assert!(matches!(
+        submitted,
+        Ok(PromptSubmitted::Accepted {
+            dispatch: PromptDispatch::Queued { .. },
+            queued_id: Some(_),
+            ..
+        })
+    ));
+    let queued = state.session_service.queued_prompts_snapshot(id).await;
+    assert_eq!(queued.len(), 1);
+    assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(state.instances.read().await[0]
+        .pending_initial_turn
+        .is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn diff_comments_do_not_start_a_session_waiting_on_a_missing_container() {
+    let home = crate::session::test_support::isolate_app_dir();
+    let id = "sess-gone-diff";
+    let (state, launches) = failing_start_state(id, false).await;
+    let _runtime =
+        crate::server::test_support::sandbox_without_its_container(&state, home.path(), id).await;
+    park_on_armed_rate_limit(&state, id);
+    state.acp_supervisor.publish_startup_error_with_cause(
+        id,
+        "the container is gone".into(),
+        Some(crate::acp::state::StartupCause::ContainerMissing),
+    );
+    // The detached start holds a `SessionService` clone until it ends.
+    let refs_at_rest = Arc::strong_count(&state.session_service);
+
+    let response = acp_prompt_diff_comments(
+        State(Arc::clone(&state)),
+        Path(id.to_string()),
+        diff_req("review this"),
+    )
+    .await
+    .into_response();
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(Arc::strong_count(&state.session_service), refs_at_rest);
+    assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);
 }

@@ -25,7 +25,7 @@ impl HomeView {
     }
 
     /// Applies before requesting so a queued result frees the in-flight slot
-    /// for a due probe. True when the running state changed.
+    /// for a due probe. True when the running state or URL changed.
     pub fn tick_serve_probe(&mut self, due: bool) -> bool {
         let changed = self.apply_serve_probe();
         if due {
@@ -34,12 +34,13 @@ impl HomeView {
         changed
     }
 
-    /// True when the running state changed.
+    /// True when the running state or URL changed.
     fn apply_serve_probe(&mut self) -> bool {
         match self.serve_probe.try_recv() {
-            Ok(running) => {
+            Ok(ServeProbe { running, url }) => {
                 self.serve_probe_in_flight = false;
-                std::mem::replace(&mut self.serve_running, running) != running
+                let url_changed = std::mem::replace(&mut self.serve_url, url) != self.serve_url;
+                std::mem::replace(&mut self.serve_running, running) != running || url_changed
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => false,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -253,7 +254,7 @@ impl HomeView {
     pub(super) fn start_suggestion(&mut self, start: Start) {
         match self.suggestion_dialog(start) {
             Ok(dialog) => {
-                self.suggestions_focused = false;
+                self.unfocus_suggestions();
                 self.new_dialog = Some(dialog);
             }
             Err(message) => {
@@ -270,7 +271,7 @@ impl HomeView {
         if self.creating_stub_id.is_some() {
             return Err("A session is already being created");
         }
-        if !self.available_tools.any_available() {
+        if !self.available_tools.any_in_profiles() {
             return Err("No agent is available. Set one up before starting a suggestion");
         }
         let profile = self.config_profile();
@@ -282,8 +283,8 @@ impl HomeView {
             &profile,
             profiles,
         );
+        dialog.set_recent_sessions(self.instances());
         // Path first: setting it re-resolves the defaults the rest builds on.
-        let path_known = start.path.is_some();
         match start.path {
             Some(path) => dialog.set_path(path),
             None => dialog.require_path(),
@@ -310,9 +311,6 @@ impl HomeView {
                 suggestion: start.suggestion,
             },
         );
-        if path_known {
-            dialog.focus_title();
-        }
         Ok(dialog)
     }
 }

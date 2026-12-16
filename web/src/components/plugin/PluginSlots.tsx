@@ -9,6 +9,7 @@ import { usePluginUiEntries, usePluginUiPoke } from "../../lib/pluginUiContext";
 import {
   byOrder,
   chipEntries,
+  entryKey,
   entryText,
   entryTone,
   globalEntries,
@@ -32,20 +33,14 @@ export interface ComposerActionSnapshot {
   selectionEnd: number;
 }
 
-const entryKey = (e: PluginUiEntry) => JSON.stringify([e.plugin_id, e.slot, e.id, e.session_id ?? null]);
-
 /** An entry is a single badge or an `items` list; `items: []` clears it. */
-function EntryBadge({ entry }: { entry: PluginUiEntry }) {
+export function EntryBadge({ entry }: { entry: PluginUiEntry }) {
   const items = objectList(entry.payload, "items");
   return items ? (
-    <BadgeItems items={items} slot={entry.slot} pluginId={entry.plugin_id} />
+    <BadgeItems items={items} slot={entry.slot} pluginId={entry.plugin_id} stateKey={entryKey(entry)} />
   ) : (
     <BadgeChip item={entry.payload} slot={entry.slot} pluginId={entry.plugin_id} />
   );
-}
-
-export function PluginStatusBarSegments() {
-  return chipEntries(usePluginUiEntries(), "status-bar").map((e) => <EntryBadge key={entryKey(e)} entry={e} />);
 }
 
 export function PluginHeaderStartSegments() {
@@ -69,7 +64,7 @@ export function PluginRowColumn({ sessionId }: { sessionId: string }) {
         return (
           <span
             key={entryKey(e)}
-            className={`max-w-32 truncate font-mono text-[11px] ${toneTextClass(entryTone(e))}`}
+            className={`max-w-32 truncate font-mono text-[11px] md:text-meta ${toneTextClass(entryTone(e))}`}
             title={payloadStr(e, "tooltip") || text}
             data-plugin-slot="row-column"
             data-plugin-id={e.plugin_id}
@@ -115,7 +110,7 @@ export function PluginCards() {
         return (
           <div key={entryKey(e)} className={`${TONED_CARD} ${toneClasses(entryTone(e))}`} data-plugin-id={e.plugin_id}>
             <div className="font-semibold text-sm">{payloadStr(e, "title")}</div>
-            {body && <div className="mt-1 text-xs text-text-secondary whitespace-pre-wrap">{body}</div>}
+            {body && <div className="mt-1 text-meta text-text-secondary whitespace-pre-wrap">{body}</div>}
           </div>
         );
       })}
@@ -225,7 +220,7 @@ function ComposerActionButton({
       aria-label={label}
       aria-busy={posting || undefined}
       data-testid="plugin-composer-action"
-      className={`inline-flex h-8 items-center justify-center gap-1 rounded-md border border-surface-700 bg-surface-800 px-2.5 text-[12px] ${toneClasses(entryTone(entry))} hover:bg-surface-700 disabled:cursor-not-allowed disabled:opacity-60 transition-colors duration-100`}
+      className={`inline-flex h-8 items-center justify-center gap-1 rounded-md border border-surface-700 bg-surface-800 px-2.5 text-[12px] md:text-meta ${toneClasses(entryTone(entry))} hover:bg-surface-700 disabled:cursor-not-allowed disabled:opacity-60 transition-colors duration-100`}
     >
       {posting ? (
         <Spinner className="size-3.5" />

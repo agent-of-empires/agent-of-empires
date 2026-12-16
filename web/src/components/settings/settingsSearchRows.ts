@@ -1,4 +1,5 @@
-import type { TabId } from "../SettingsView";
+import { passkeysSupported } from "../../lib/passkeySupport";
+import type { TabId } from "./settingsRoutes";
 
 /** A hand-written settings row search can reach. Its component renders `label` as the row's heading and marks it
  *  with `data-settings-anchor={id}`, so the heading and the hit cannot drift apart. */
@@ -8,6 +9,8 @@ export interface SettingsSearchRow {
   label: string;
   summary: string;
   keywords?: readonly string[];
+  /** False when the row's component won't render it here, so search doesn't offer a jump to nothing. */
+  available?: () => boolean;
 }
 
 export const CONNECTED_DEVICES_ROW: SettingsSearchRow = {
@@ -24,11 +27,14 @@ export const PASSKEYS_ROW: SettingsSearchRow = {
   label: "Passkeys",
   summary: "Sign in with Touch ID, Face ID or a security key.",
   keywords: ["webauthn", "fingerprint", "security key", "login"],
+  // The section hides when this browser can't add one and the account has none. Offering it only where a passkey can
+  // be added never points at nothing; a browser that can't add one but has some still shows them, unsearched.
+  available: passkeysSupported,
 };
 
 export const SPLIT_DIFF_ROW: SettingsSearchRow = {
   id: "diff-split",
-  tab: "diff",
+  tab: "layout",
   label: "Side-by-side diff",
   summary: "Show changes in two columns instead of one.",
   keywords: ["split", "unified"],
@@ -36,7 +42,7 @@ export const SPLIT_DIFF_ROW: SettingsSearchRow = {
 
 export const TREE_DIFF_ROW: SettingsSearchRow = {
   id: "diff-tree",
-  tab: "diff",
+  tab: "layout",
   label: "Tree file list",
   summary: "Group changed files into folders.",
   keywords: ["flat", "folders"],
@@ -44,13 +50,22 @@ export const TREE_DIFF_ROW: SettingsSearchRow = {
 
 export const MOBILE_KEYS_ROW: SettingsSearchRow = {
   id: "mobile-keys",
-  tab: "terminal",
+  tab: "web-terminal",
   label: "Mobile key row",
   summary: "Extra keys above a phone's keyboard in the live terminal.",
   keywords: ["phone", "toolbar", "keyboard", "esc", "ctrl"],
 };
 
+export const FONT_ROW: SettingsSearchRow = {
+  id: "font-family",
+  tab: "theme",
+  label: "Font",
+  summary: "Font for the whole dashboard, terminals included.",
+  keywords: ["typeface", "family", "monospace", "nerd font", "terminal"],
+};
+
 export const SETTINGS_SEARCH_ROWS: readonly SettingsSearchRow[] = [
+  FONT_ROW,
   CONNECTED_DEVICES_ROW,
   PASSKEYS_ROW,
   SPLIT_DIFF_ROW,
@@ -58,9 +73,9 @@ export const SETTINGS_SEARCH_ROWS: readonly SettingsSearchRow[] = [
   MOBILE_KEYS_ROW,
 ];
 
-/** Scrolls to and highlights the row marked `data-settings-anchor={id}`, waiting up to `waitMs` for a page that
- *  renders it after its own fetch. Returns a cleanup that stops waiting. */
-export function revealSettingsAnchor(id: string, waitMs = 3000): () => void {
+/** Scrolls to and highlights the row marked `data-settings-anchor={id}`, waiting for it if its page has not rendered
+ *  it yet. There is no time limit: the caller's cleanup, run on any later navigation, stops the wait. */
+export function revealSettingsAnchor(id: string): () => void {
   const selector = `[data-settings-anchor="${id}"]`;
   let raf = 0;
   const reveal = (el: Element) => {
@@ -78,14 +93,11 @@ export function revealSettingsAnchor(id: string, waitMs = 3000): () => void {
     const el = document.querySelector(selector);
     if (!el) return;
     observer.disconnect();
-    clearTimeout(timer);
     reveal(el);
   });
   observer.observe(document.body, { childList: true, subtree: true });
-  const timer = setTimeout(() => observer.disconnect(), waitMs);
   return () => {
     observer.disconnect();
-    clearTimeout(timer);
     cancelAnimationFrame(raf);
   };
 }

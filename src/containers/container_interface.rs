@@ -207,6 +207,9 @@ pub struct ContainerConfig {
     pub shared_credential_mounts: Vec<String>,
     /// Labelled at create so a container reused after a tool swap can be told apart.
     pub agent_tool: String,
+    /// Labelled at create so the container carries the root it was built against
+    /// through an interrupted publication and any later adoption.
+    pub workspace_root_identity: Option<crate::session::DirectoryIdentity>,
     pub run_policy: RunPolicy,
 }
 
@@ -214,6 +217,9 @@ pub(crate) const SHARED_CREDENTIAL_MOUNTS_LABEL: &str =
     "com.agent-of-empires.shared-credential-mounts";
 
 pub(crate) const AGENT_TOOL_LABEL: &str = "com.agent-of-empires.agent-tool";
+
+/// The workspace root's `dev:ino` when the container was created.
+pub(crate) const WORKSPACE_ROOT_LABEL: &str = "com.agent-of-empires.workspace-root";
 
 /// The systemd slice aoe passed as `--cgroup-parent`; read back to start the container the same way.
 pub(crate) const CGROUP_PARENT_LABEL: &str = "com.agent-of-empires.cgroup-parent";

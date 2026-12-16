@@ -56,8 +56,11 @@
                 ./assets
                 ./bundled_sounds
                 ./docker
+                ./tests/fixtures/acp-events.jsonl
+                ./tests/fixtures/app-dirs
                 ./tests/fixtures/cli-read
                 ./tests/fixtures/input-line
+                ./tests/fixtures/persisted-shapes.json
                 ./tests/fixtures/pull-progress
                 ./tests/fixtures/pull-stderr
                 ./web/tests/helpers/fakeAcpAgent.mjs
@@ -110,7 +113,7 @@
             pname = "agent-of-empires-web";
             version = "0";
             src = ./web;
-            npmDepsHash = "sha256-a2zKOyObhPmGkzpoN+ifH8ZcDMZeTMXm+XE9M5zDaXs=";
+            npmDepsHash = "sha256-JDbqWSWY1cRdef1OKypCTdlo7LyXyVqadCSjgDd2Xd8=";
             # tsc -b && vite build; output goes to web/dist
             installPhase = ''
               mkdir $out

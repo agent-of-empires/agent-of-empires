@@ -674,14 +674,14 @@ impl Instance {
         &mut self,
         publication: Option<PrimeRootPublication>,
     ) -> bool {
-        if !self.resume_intent.is_default() {
-            return false;
-        }
         let Some(target) =
             publication.and_then(|publication| self.attributable_prime_root_in(publication))
         else {
             return false;
         };
+        if !self.recovers_launch_child(target.as_deref()) {
+            return false;
+        }
         let binding = target.as_ref().and_then(|sid| {
             self.prime_root_observation(sid.clone())
                 .conversation_binding()
@@ -690,6 +690,7 @@ impl Instance {
             return false;
         }
         self.set_agent_conversation(target, binding, None);
+        self.settle_recovered_fork();
         true
     }
 
@@ -1339,6 +1340,27 @@ mod tests {
                 refused,
                 "intent={:?}, recorded_sid={recorded_sid:?}, args={extra_args:?}: {error:#}",
                 instance.resume_intent
+            );
+        }
+    }
+
+    #[test]
+    fn prime_absorb_recovers_a_pending_fork_child_but_not_its_parent() {
+        let parent = "018f47a6-7b80-7cc3-98a2-37b5f486b2a1";
+        let child = "018f47a6-7b80-7cc3-98a2-37b5f486b2a3";
+        for published in [child, parent] {
+            let mut inst = tool_instance("prime-agent", "/tmp");
+            inst.resume_intent = ResumeIntent::Fork {
+                from: parent.into(),
+            };
+            let absorbed = inst.absorb_published_prime_session(Some(PrimeRootPublication::Ready(
+                published.into(),
+            )));
+            assert_eq!(absorbed, published == child, "{published}");
+            assert_eq!(inst.resume_intent.is_default(), published == child);
+            assert_eq!(
+                inst.agent_session_id.as_deref(),
+                (published == child).then_some(published)
             );
         }
     }

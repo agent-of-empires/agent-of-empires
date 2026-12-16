@@ -244,8 +244,8 @@ fn handle_daemon_restart_after_update(binary_path: &Path, yes: bool) -> Result<(
 }
 
 fn external_restart_hint() -> &'static str {
-    "  WARNING: an `aoe serve` daemon is running but was not started by\n  \
-     `aoe serve --daemon`; restart it through whatever launched it (your\n  \
+    "  WARNING: an `aoe serve` daemon is running but has no launch record aoe\n  \
+     can replay; restart it through whatever launched it (your\n  \
      service manager, or the terminal it runs in) so it picks up the new\n  \
      binary."
 }
@@ -260,7 +260,7 @@ fn unverified_restart_hint() -> &'static str {
 
 fn manual_update_restart_hint() -> &'static str {
     "  WARNING: existing `aoe serve` processes keep running the old build until\n  \
-     restarted. If started with `aoe serve --daemon`, run `aoe serve --restart`;\n  \
+     restarted. If it runs in the background, run `aoe serve --restart`;\n  \
      otherwise restart it through its terminal or service manager."
 }
 

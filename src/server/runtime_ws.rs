@@ -34,8 +34,9 @@ use crate::session::Instance;
 use crate::session::{GroupTree, Storage};
 
 /// Wire version with physical profile aliases, listed membership, session
-/// ignore state, and diff base overrides with their generations.
-pub(crate) const PROTOCOL_VERSION: u16 = 6;
+/// ignore state, diff base overrides with their generations, and project
+/// default tools.
+pub(crate) const PROTOCOL_VERSION: u16 = 7;
 /// Whole-connection budget shared by both transports and the read client.
 pub(crate) const CONNECTION_BUDGET: Duration = Duration::from_secs(15);
 /// Shared incoming and outgoing frame/message ceiling for both transports.
@@ -566,6 +567,7 @@ fn build_snapshot(
                     path: project.path,
                     scope: ProjectScope::Global,
                     default_base_branch: project.default_base_branch,
+                    default_tool: project.overrides.default_tool,
                     registered: true,
                 })
                 .collect::<Vec<_>>(),
@@ -755,6 +757,7 @@ fn load_profile_projects(name: &str) -> Result<Vec<ProjectRead>, ()> {
                     path: project.path,
                     scope: ProjectScope::Profile,
                     default_base_branch: project.default_base_branch,
+                    default_tool: project.overrides.default_tool,
                     registered: true,
                 })
                 .collect()
@@ -920,6 +923,7 @@ fn add_session_projects(
             path,
             scope: ProjectScope::Profile,
             default_base_branch: None,
+            default_tool: None,
             registered: false,
         });
     }
@@ -1266,7 +1270,6 @@ mod tests {
             "bidi-parent",
             "bidi-agent-id",
             "duplicate-id",
-            "deep-parent-chain",
             "group-duplicate",
             "group-name",
             "global-project-duplicate",
@@ -1351,14 +1354,6 @@ mod tests {
                 "bidi-parent" => bad.parent_session_id = Some("bad\u{202e}parent".into()),
                 "bidi-agent-id" => bad.agent_session_id = Some("bad\u{202e}agent".into()),
                 "duplicate-id" => rows.push(bad.clone()),
-                "deep-parent-chain" => {
-                    for index in 0..65 {
-                        let mut row = named(&format!("chain-{index}"), "broken");
-                        row.parent_session_id =
-                            (index < 64).then(|| format!("chain-{}", index + 1));
-                        rows.push(row);
-                    }
-                }
                 "group-duplicate" | "group-name" => {}
                 "global-project-duplicate" => bad.project_path = "/srv/global".into(),
                 _ => unreachable!(),

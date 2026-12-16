@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, RefObject } from "react";
 import type { AnsiSegment } from "../lib/ansi";
 import {
@@ -31,6 +31,7 @@ import { rowHeight } from "./live-terminal/rowHeight";
 import { DEFAULT_TERMINAL_FONT_NAME, terminalFontStack, terminalLineRatio } from "../lib/terminalFonts";
 import { LIVE_WINDOW_SCREENS, useLiveEdgeScroll } from "./live-terminal/useLiveEdgeScroll";
 import { useTerminalInput } from "./live-terminal/useTerminalInput";
+import { selectedTerminalText, useShiftSelection } from "./live-terminal/useShiftSelection";
 import { InputTraceOverlay } from "./live-terminal/InputTraceOverlay";
 import { StrokeIcon } from "./icons";
 
@@ -101,6 +102,13 @@ export interface MobileLiveTerminalProps {
   chatStyle: boolean;
   /** The soft keyboard occludes the viewport; defers the row latch so keyboard-shrunk rows never reach tmux. */
   keyboardOpen: boolean;
+  /** Height a key row that comes and goes with the keyboard takes from the pane while shown; the grid adds it back,
+   *  so showing or hiding the row never changes what tmux gets. */
+  transientRowHeight?: number;
+  /** App's keyboard proxy holds focus for this terminal, as auto-open leaves it after a Session tap. */
+  onProxyFocusChange?: (focused: boolean) => void;
+  /** Names where typing goes, for a screen reader on the focused hidden input. */
+  inputDescription?: string;
 }
 
 /** Heights behind the iOS standalone bottom band: the app root should reach `screen` in portrait. */
@@ -108,7 +116,7 @@ function viewportDebugLine(): string {
   const html = document.documentElement;
   const root = document.getElementById("root")?.getBoundingClientRect().bottom ?? 0;
   const inset = getComputedStyle(html).getPropertyValue("--safe-area-bottom").trim();
-  const flags = ["data-ios-standalone", "data-editing"].filter((a) => html.hasAttribute(a)).join(",");
+  const flags = html.hasAttribute("data-ios-standalone") ? "data-ios-standalone" : "";
   return `vp inner=${innerHeight} vv=${Math.round(visualViewport?.height ?? 0)} root=${Math.round(root)} screen=${screen.height} sab=${inset} ${flags}`;
 }
 
@@ -153,7 +161,11 @@ export function MobileLiveTerminal({
   onInputFocusChange,
   chatStyle,
   keyboardOpen,
+  transientRowHeight = 0,
+  onProxyFocusChange,
+  inputDescription,
 }: MobileLiveTerminalProps) {
+  const inputDescriptionId = useId();
   const { settings, update } = useWebSettings();
   const coarse = useIsCoarsePointer();
   const fontKey = coarse ? "mobileFontSize" : "desktopFontSize";
@@ -183,7 +195,14 @@ export function MobileLiveTerminal({
     },
     [reading],
   );
-  const { value: frame, held: selectionHeld } = useSelectionHold(streamFrame, scrollerRef, absorbExposedHistory);
+  const shiftSelect = useShiftSelection(scrollerRef);
+  // Held from a Shift press, so no repaint moves the pressed text before the drag reaches it.
+  const { value: frame, held: selectionHeld } = useSelectionHold(
+    streamFrame,
+    scrollerRef,
+    absorbExposedHistory,
+    shiftSelect.pressing,
+  );
 
   const lineH = rowHeight(fontSize, terminalLineRatio(settings.terminalFontFamily));
   // Glyph advance measured in the scroller after fonts load, so cols sent to tmux match the real font.
@@ -237,8 +256,8 @@ export function MobileLiveTerminal({
     const lineStartRow: number[] = new Array(lines.length);
     const keys: string[] = new Array(lines.length);
     const source: Array<{ line: number; wrap: number }> = [];
-    // Soft-wrapped runs link as one line; a run's rows keep their identity while its lines do.
-    const runs = linkifyWrappedRuns(lines, frame?.wrapped, runCache);
+    // Wrapped runs link as one line; a run's rows keep their identity while its lines do.
+    const runs = linkifyWrappedRuns(lines, frame?.wrapped, runCache, cols);
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i]!;
       const run = runs.get(i);
@@ -608,8 +627,8 @@ export function MobileLiveTerminal({
     let timer: ReturnType<typeof setTimeout> | null = null;
     const compute = () => {
       const width = el.clientWidth;
-      const height = el.clientHeight;
-      if (width <= 0 || height <= 0) return;
+      if (width <= 0 || el.clientHeight <= 0) return;
+      const height = el.clientHeight + transientRowHeight;
       const cols = Math.floor(width / charW);
       const latch = latchRef.current;
       const widthChanged = Math.abs(width - latch.width) > 1;
@@ -642,7 +661,18 @@ export function MobileLiveTerminal({
       ro.disconnect();
       if (timer) clearTimeout(timer);
     };
-  }, [active, charW, lineH, latchRef, sendResize, setWindow, pinIfWasAtBottom, keyboardOpen, pinchGeneration]);
+  }, [
+    active,
+    charW,
+    lineH,
+    latchRef,
+    sendResize,
+    setWindow,
+    pinIfWasAtBottom,
+    keyboardOpen,
+    pinchGeneration,
+    transientRowHeight,
+  ]);
 
   // Opening the keyboard means typing: return to the live prompt before the viewport shrinks.
   useEffect(() => {
@@ -732,6 +762,7 @@ export function MobileLiveTerminal({
     onTabEscape,
     // A hardware keyboard never occludes, so it keeps focus for the next line.
     onSubmit: chatStyle && coarse && keyboardOpen ? dismissSoftKeyboard : undefined,
+    onProxyFocusChange,
   });
 
   const cursorRow = connected && !reading ? live.row : -1;
@@ -741,16 +772,24 @@ export function MobileLiveTerminal({
   const { blocks, bottomPadLines } = mountedBlocks(visibleRowCount, effectiveSpacerLines, view, lineH);
 
   return (
-    <div className="absolute inset-0" data-live-terminal>
+    <div
+      className="absolute inset-0"
+      data-live-terminal
+      onDragOver={(e) => input.onDragOver(e.nativeEvent)}
+      onDrop={(e) => {
+        // Like click-to-type, a touch device keeps its keyboard closed.
+        if (input.onDrop(e.nativeEvent) && !coarse) inputRef.current?.focus();
+      }}
+    >
       <div
         ref={scrollerRef}
         onScroll={onScrollerScroll}
         onWheel={forward.onWheel}
         onClick={focusInputOnTap}
-        onPointerDown={forward.onPointerDown}
-        onPointerMove={forward.onPointerMove}
-        onPointerUp={forward.endPointerForward}
-        onPointerCancel={forward.endPointerForward}
+        onPointerDown={(e) => shiftSelect.onPointerDown(e) || forward.onPointerDown(e)}
+        onPointerMove={(e) => shiftSelect.onPointerMove(e) || forward.onPointerMove(e)}
+        onPointerUp={(e) => shiftSelect.onPointerUp(e) || forward.endPointerForward(e)}
+        onPointerCancel={(e) => shiftSelect.onPointerCancel(e) || forward.endPointerForward(e)}
         onContextMenu={(e) => {
           if (forwardModeRef.current) e.preventDefault();
         }}
@@ -820,7 +859,8 @@ export function MobileLiveTerminal({
 
       {showScrollbar && (
         <ForwardScrollbar
-          disabled={selectionHeld}
+          // A hidden terminal stays mounted, so going inactive must end a hold in progress too.
+          disabled={selectionHeld || !active}
           pageNotches={pageNotches}
           scrollNotches={forward.scrollNotches}
           cancelScroll={cancelTouchWheelQueue}
@@ -830,7 +870,7 @@ export function MobileLiveTerminal({
       {LIVE_DEBUG && (
         <div
           aria-hidden="true"
-          className="absolute top-1 left-1 z-20 font-mono text-[10px] leading-tight text-amber-300 bg-black/80 rounded px-1.5 py-1 pointer-events-none whitespace-pre"
+          className="absolute top-1 left-1 z-20 font-mono text-[10px] md:text-meta leading-tight text-amber-300 bg-black/80 rounded px-1.5 py-1 pointer-events-none whitespace-pre"
           data-live-debug
         >
           {[
@@ -853,12 +893,11 @@ export function MobileLiveTerminal({
       {LIVE_DEBUG && <InputTraceOverlay inputRef={inputRef} active={active} />}
 
       {(reading || selectionHeld) && (
-        // On touch the joystick stacks above the keyboard button, so this sits left of the keyboard button.
         <button
           type="button"
           onClick={jumpToLatest}
           aria-label="Back to live"
-          className={`absolute ${coarse ? "right-[60px] bottom-3" : "right-3 bottom-16"} z-10 w-10 h-10 rounded-full bg-surface-800/90 border border-surface-700/30 text-text-secondary flex items-center justify-center shadow-lg backdrop-blur-sm active:scale-95 motion-safe:animate-[fadeIn_200ms_ease-out]`}
+          className={`absolute ${coarse ? "right-3 bottom-3" : "right-3 bottom-16"} z-10 w-10 h-10 rounded-full bg-surface-800/90 border border-surface-700/30 text-text-secondary flex items-center justify-center shadow-lg backdrop-blur-sm active:scale-95 motion-safe:animate-[fadeIn_200ms_ease-out]`}
         >
           <StrokeIcon size={16} strokeWidth="2" hidden>
             <polyline points="6 9 12 15 18 9" />
@@ -869,6 +908,7 @@ export function MobileLiveTerminal({
       <textarea
         ref={inputRef}
         aria-label="Live terminal input"
+        aria-describedby={inputDescription ? inputDescriptionId : undefined}
         readOnly={readOnly}
         className="absolute bottom-2 left-2 w-px h-px opacity-0"
         // iOS draws the caret ignoring opacity; caret-color hides it.
@@ -888,9 +928,28 @@ export function MobileLiveTerminal({
         onKeyDownCapture={(e) => input.onKeyDownCapture(e.nativeEvent)}
         onKeyDown={(e) => input.onKeyDown(e.nativeEvent)}
         onPaste={(e) => input.onPaste(e.nativeEvent)}
+        // The textarea holds focus but never a selection, so a native copy takes the rendered one.
+        onCopy={(e) => {
+          const ta = e.currentTarget;
+          const selection = document.getSelection();
+          const scroller = scrollerRef.current;
+          // Only a selection wholly inside the terminal; one reaching into the page keeps the browser's copy.
+          const inside = (node: Node | null | undefined) => !!node && !!scroller?.contains(node);
+          if (ta.selectionStart !== ta.selectionEnd || !inside(selection?.anchorNode) || !inside(selection?.focusNode))
+            return;
+          const text = selectedTerminalText(selection);
+          if (!text.trim()) return;
+          e.preventDefault();
+          e.clipboardData.setData("text/plain", text);
+        }}
         onCompositionStart={() => input.onCompositionStart()}
         onCompositionEnd={() => input.onCompositionEnd()}
       />
+      {inputDescription && (
+        <span id={inputDescriptionId} hidden>
+          {inputDescription}
+        </span>
+      )}
     </div>
   );
 }

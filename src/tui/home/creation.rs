@@ -133,12 +133,22 @@ impl HomeView {
             self.cursor = pos;
             self.update_selected();
         }
-        self.new_dialog = None;
+        if let Some(dialog) = self.new_dialog.take() {
+            dialog.remember_choices();
+        }
 
+        // The dialog owns the tool, so the ACP agent is the one it submitted.
+        // The wizard's agent only seeded that dialog's initial default.
+        let agent_name = request
+            .data
+            .structured
+            .then(|| request.data.tool.clone())
+            .filter(|tool| tool == crate::acp::quickstart::BUNDLED_AGENT);
         let mut body = wizard_create_body(
             &request.data,
             request.trust_hooks,
             request.trust_review.clone(),
+            agent_name,
         );
         body.idempotency_key = Some(stub_id.clone());
         body.skip_on_create = request.skip_on_create;
@@ -522,6 +532,10 @@ impl HomeView {
             CreationConfirmation::Receipt(receipt) => &receipt.outcome,
             CreationConfirmation::Canonical(row) => row,
         };
+        crate::tui::dialogs::remember_launch(
+            &pending.request.data.tool,
+            &pending.request.data.path,
+        );
         let loaded = if self
             .active_profile
             .as_deref()
@@ -695,6 +709,7 @@ fn wizard_create_body(
     data: &NewSessionData,
     trust_hooks: Option<bool>,
     trust_review: Option<crate::daemon::CreationTrustFingerprint>,
+    agent_name: Option<String>,
 ) -> crate::daemon::CreateSessionBody {
     crate::daemon::CreateSessionBody {
         title: Some(data.title.clone()),
@@ -725,12 +740,14 @@ fn wizard_create_body(
         issue_text: data.issue_text.clone(),
         suggestion: data.suggestion.clone(),
         profile: Some(data.profile.clone()),
-        view: if data.structured {
+        // The dialog resolved this against the selected Agent's default view, so it is
+        // the view the user saw in the toggle.
+        view: Some(if data.structured {
             crate::session::View::Structured
         } else {
             crate::session::View::Terminal
-        },
-        agent_name: None,
+        }),
+        agent_name,
         agent_model: None,
         agent_effort: None,
         scratch: data.scratch,
@@ -755,6 +772,7 @@ fn wizard_create_body(
         idempotency_key: None,
         retry_origin: None,
         parent_session_id: None,
+        mcp_access: Some(data.mcp_access).filter(|level| !level.is_inherit()),
         cli: None,
     }
 }
@@ -825,6 +843,29 @@ impl HomeView {
             self.update_selected();
         } else {
             self.selected_session = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aoe_daemon_client::McpAccess;
+
+    #[test]
+    fn the_create_body_carries_a_chosen_level_and_leaves_inherit_unset() {
+        for (level, expected) in [
+            (McpAccess::Inherit, None),
+            (McpAccess::Tree, Some(McpAccess::Tree)),
+            (McpAccess::Profile, Some(McpAccess::Profile)),
+            (McpAccess::Full, Some(McpAccess::Full)),
+        ] {
+            let data = NewSessionData {
+                mcp_access: level,
+                ..NewSessionData::default()
+            };
+            let body = wizard_create_body(&data, None, None, None);
+            assert_eq!(body.mcp_access, expected, "{level:?}");
         }
     }
 }

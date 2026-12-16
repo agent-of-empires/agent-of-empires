@@ -39,6 +39,7 @@ pub enum SettingsCategory {
     Hooks,
     Web,
     Acp,
+    Mcp,
     Diff,
     Logging,
     Plugins,
@@ -63,6 +64,7 @@ impl SettingsCategory {
             Self::Hooks => "Lifecycle Hooks",
             Self::Web => "Web",
             Self::Acp => "ACP",
+            Self::Mcp => "MCP",
             Self::Diff => "Diff",
             Self::Logging => "Logging",
             Self::Plugins => "Plugins",
@@ -88,6 +90,7 @@ impl SettingsCategory {
             Self::Hooks => "Lifecycle Hooks",
             Self::Web => "Web",
             Self::Acp => "Acp",
+            Self::Mcp => "Mcp",
             Self::Diff => "Diff",
             Self::Telemetry => "Telemetry",
             Self::Logging => "Logging",
@@ -1500,6 +1503,31 @@ mod tests {
     }
 
     #[test]
+    fn mcp_tab_lists_enabled_globally_and_access_per_profile() {
+        let profile = ProfileConfig::default();
+        assert_eq!(
+            idents(&build(
+                SettingsCategory::Mcp,
+                SettingsScope::Global,
+                &profile
+            )),
+            ["mcp.enabled", "mcp.access"]
+        );
+        assert_eq!(
+            idents(&build(
+                SettingsCategory::Mcp,
+                SettingsScope::Profile,
+                &profile
+            )),
+            ["mcp.access"]
+        );
+        assert!(
+            build(SettingsCategory::Mcp, SettingsScope::Repo, &profile).is_empty(),
+            "a repo cannot set either"
+        );
+    }
+
+    #[test]
     fn systemd_tab_lists_its_global_only_fields_under_global_scope_only() {
         let profile = ProfileConfig::default();
         assert_eq!(
@@ -1510,9 +1538,9 @@ mod tests {
             )),
             [
                 "systemd.enabled",
-                "systemd.slice",
                 "systemd.survive_daemon_restart",
                 "__section.Advanced",
+                "systemd.slice",
                 "systemd.memory_max",
                 "systemd.tasks_max",
             ]
@@ -1879,7 +1907,7 @@ mod tests {
                     "session.agent_command_override",
                     "session.custom_agents",
                     "session.agent_detect_as",
-                    "session.agent_status_hooks",
+                    "session.agent_hooks",
                 ][..],
             ),
             (

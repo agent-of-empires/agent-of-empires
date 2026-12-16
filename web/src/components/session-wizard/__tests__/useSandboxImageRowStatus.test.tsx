@@ -65,7 +65,10 @@ describe("useSandboxImageRowStatus", () => {
   });
 
   it("re-checks every 2 s while the image downloads, slows once it ends, and stops when the dialog closes", async () => {
-    const running = status({ state: "current", pull: { state: "running", layers_done: 1, layers_known: 7 } });
+    const running = status({
+      state: "current",
+      pull: { state: "running", layers_done: 1, layers_known: 7 },
+    });
     fetchStatus.mockResolvedValue(running);
     const { result, unmount } = renderHook(() => useSandboxImageRowStatus("sb:1", true));
     await settle();

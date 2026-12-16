@@ -4,6 +4,8 @@ import { describe, expect, it } from "vitest";
 import type { RepoGroup, SessionResponse, SessionStatus, Workspace } from "../types";
 import {
   compareWorkspacesByCustomOrder,
+  compareWorkspacesByLastActivity,
+  headerTimeMs,
   compareWorkspacesByName,
   compareWorkspacesByPluginSort,
   repoGroupPluginSortValue,
@@ -20,6 +22,7 @@ import {
   workspaceIsSunk,
   workspaceLastActivityMs,
   workspaceTriageTier,
+  workspaceWaitingCount,
 } from "../sidebarSort";
 import type { PluginUiEntry } from "../api";
 import { pluginAttentionSessionIds } from "../pluginUi";
@@ -93,11 +96,11 @@ const ids = (list: Workspace[]) => list.map((w) => w.id);
 describe("activity timestamps", () => {
   it.each<[string, Partial<SessionResponse>[], number]>([
     [
-      "max across the three fields",
+      "max across created, accessed and idle",
       [
         {
           created_at: "2025-01-01T00:00:00Z",
-          idle_entered_at: "2025-03-01T00:00:00Z",
+          last_idle_at: "2025-03-01T00:00:00Z",
           last_accessed_at: "2025-02-01T00:00:00Z",
         },
       ],
@@ -106,7 +109,7 @@ describe("activity timestamps", () => {
     ["created_at fallback", [{ created_at: "2025-05-01T00:00:00Z" }], Date.parse("2025-05-01T00:00:00Z")],
     [
       "unparseable strings ignored",
-      [{ created_at: "2025-04-01T00:00:00Z", idle_entered_at: "not-a-date", last_accessed_at: "also-bad" }],
+      [{ created_at: "2025-04-01T00:00:00Z", last_idle_at: "not-a-date", last_accessed_at: "also-bad" }],
       Date.parse("2025-04-01T00:00:00Z"),
     ],
     [
@@ -206,6 +209,65 @@ describe("Name sort", () => {
   });
 });
 
+describe("Last activity sort", () => {
+  it("orders by the latest of created, accessed and idle, and headers skip archived rows", () => {
+    const used = workspace("used", [
+      session({ id: "u", created_at: "2025-01-01T00:00:00Z", last_accessed_at: "2025-03-01T00:00:00Z" }),
+    ]);
+    const fresh = workspace("fresh", [session({ id: "f", created_at: "2025-02-01T00:00:00Z" })]);
+    const idled = workspace("idled", [
+      session({ id: "i", created_at: "2025-01-01T00:00:00Z", last_idle_at: "2025-04-01T00:00:00Z" }),
+    ]);
+    expect(ids([fresh, used, idled].sort(compareWorkspacesByLastActivity))).toEqual(["idled", "used", "fresh"]);
+
+    const live = session({ id: "a", created_at: "2025-01-01T00:00:00Z" });
+    const archived = session({ id: "b", last_accessed_at: "2025-06-01T00:00:00Z", archived_at: TS });
+    expect(headerTimeMs([live, archived], "last_activity")).toBe(Date.parse("2025-01-01T00:00:00Z"));
+    expect(headerTimeMs([live, archived], "newest")).toBe(Date.parse("2025-01-01T00:00:00Z"));
+  });
+
+  it("puts a waiting session above a running one above idle ones, however old, and headers follow", () => {
+    const running = workspace("running", [session({ id: "r", created_at: "2024-01-01T00:00:00Z", status: "Running" })]);
+    const used = workspace("used", [
+      session({ id: "u", created_at: "2025-01-01T00:00:00Z", last_accessed_at: "2025-03-01T00:00:00Z" }),
+    ]);
+    const running2 = workspace("running2", [
+      session({ id: "r2", created_at: "2024-06-01T00:00:00Z", status: "Running" }),
+    ]);
+    const waiting = workspace("waiting", [session({ id: "w", created_at: "2023-01-01T00:00:00Z", status: "Waiting" })]);
+    expect(ids([used, running, waiting, running2].sort(compareWorkspacesByLastActivity))).toEqual([
+      "waiting",
+      "running2",
+      "running",
+      "used",
+    ]);
+
+    const idle = session({ id: "i", created_at: "2025-05-01T00:00:00Z" });
+    const busy = session({ id: "b", created_at: "2024-01-01T00:00:00Z", status: "Running" });
+    expect(headerTimeMs([busy], "last_activity")).toBeGreaterThan(headerTimeMs([idle], "last_activity"));
+    expect(headerTimeMs([busy], "newest")).toBeLessThan(headerTimeMs([idle], "newest"));
+  });
+
+  it("keeps dismissed sessions in the last tier and rows skip archived ones like headers", () => {
+    const old = "2023-01-01T00:00:00Z";
+    const used = workspace("used", [session({ id: "u", created_at: "2025-01-01T00:00:00Z" })]);
+    const snoozed = workspace("snoozed", [session({ id: "s", created_at: old, status: "Waiting", snoozed_until: TS })]);
+    const ignored = workspace("ignored", [
+      session({ id: "g", created_at: "2022-01-01T00:00:00Z", status: "Running", ignored_at: TS }),
+    ]);
+    const archivedUse = workspace("archived-use", [
+      session({ id: "o", created_at: "2024-01-01T00:00:00Z" }),
+      session({ id: "a", last_accessed_at: "2025-06-01T00:00:00Z", archived_at: TS }),
+    ]);
+    expect(ids([snoozed, ignored, archivedUse, used].sort(compareWorkspacesByLastActivity))).toEqual([
+      "used",
+      "archived-use",
+      "ignored",
+      "snoozed",
+    ]);
+  });
+});
+
 describe("Custom sort", () => {
   it("follows the shared order, with workspaces it does not list yet on top, newest first", () => {
     const list = [
@@ -267,21 +329,19 @@ describe("attention badges and jump", () => {
     expect(sessionNeedsAttention(session({ status: "Idle", unread: true }))).toBe(false);
   });
 
-  it("workspaceAttentionCount counts only attention-needing sessions", () => {
+  it("workspaceAttentionCount counts only attention-needing sessions, and workspaceWaitingCount the Waiting ones", () => {
     const statuses: Partial<SessionResponse>[] = [
       { status: "Waiting" },
       { status: "Running" },
       { status: "Error" },
       { status: "Waiting", ...archived },
     ];
-    expect(
-      workspaceAttentionCount(
-        workspace(
-          "w",
-          statuses.map((s, i) => session({ id: `s${i}`, ...s })),
-        ),
-      ),
-    ).toBe(2);
+    const w = workspace(
+      "w",
+      statuses.map((s, i) => session({ id: `s${i}`, ...s })),
+    );
+    expect(workspaceAttentionCount(w)).toBe(2);
+    expect(workspaceWaitingCount(w)).toBe(1);
     expect(workspaceAttentionCount(ws1("w"))).toBe(0);
   });
 

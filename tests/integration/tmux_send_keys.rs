@@ -29,7 +29,7 @@ impl Drop for KillSession<'_> {
 fn send_keys_keeps_a_trailing_semicolon() {
     let mut _env = agent_of_empires::server::test_support::RuntimeEnvGuard::read_lock();
     if Command::new("tmux").arg("-V").output().is_err() {
-        eprintln!("skipping: tmux not on PATH");
+        agent_of_empires::test_require::skip_or_fail("tmux not on PATH");
         return;
     }
     let home = tempfile::tempdir().expect("owned home");

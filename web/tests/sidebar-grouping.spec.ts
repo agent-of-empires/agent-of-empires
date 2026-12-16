@@ -88,8 +88,8 @@ test.describe("sidebar repo groups (#1220)", () => {
     await expect(page.getByText("repo-beta")).toBeVisible();
 
     await expect(page.locator(ROW)).toHaveCount(2);
-    await expect(page.locator('[data-tour="sidebar"]').getByText("alpha-session")).toBeVisible();
-    await expect(page.locator('[data-tour="sidebar"]').getByText("beta-session")).toBeVisible();
+    await expect(page.getByRole("navigation", { name: "Sessions sidebar" }).getByText("alpha-session")).toBeVisible();
+    await expect(page.getByRole("navigation", { name: "Sessions sidebar" }).getByText("beta-session")).toBeVisible();
 
     await page.getByTestId("sidebar-view-toggle").click();
     await page.getByTestId("sidebar-filter-toggle").click();
@@ -106,7 +106,7 @@ test.describe("sidebar repo groups (#1220)", () => {
     await expect(page.locator(HEADER)).toHaveCount(2);
 
     await filter.fill("nonexistent-repo-xyz");
-    await expect(page.getByText(/No matches for/)).toBeVisible();
+    await expect(page.getByText("No Sessions match")).toBeVisible();
     await expect(page.locator(ROW)).toHaveCount(0);
   });
 
@@ -125,7 +125,7 @@ test.describe("sidebar repo groups (#1220)", () => {
 
     // Collapsed, the header uses the projected token; border-brand-600 fails contrast on catppuccin-latte.
     await expandBtn.click();
-    await expect(page.locator('[data-tour="sidebar"]').getByText("alpha-session")).toBeHidden();
+    await expect(page.getByRole("navigation", { name: "Sessions sidebar" }).getByText("alpha-session")).toBeHidden();
     expect(await alphaHeader.getAttribute("class")).toContain("border-session-active");
     expect(await betaHeader.getAttribute("class")).not.toContain("border-session-active");
     // toHaveCSS polls past the color transition.
@@ -195,7 +195,7 @@ test.describe("sidebar group header + (#5498)", () => {
       .click();
 
     const w = wizard(page);
-    await expect(w.getByTestId("wizard-project-row")).toContainText("/tmp/remembered");
+    await expect(w.getByTestId("wizard-project-row")).toHaveAttribute("title", "/tmp/remembered");
     await launch(page);
     await expect.poll(() => created.length).toBe(1);
     expect(created[0]).toMatchObject({ path: "/tmp/remembered", group: "feature" });
@@ -310,7 +310,7 @@ test.describe("sidebar view menu and Groups slices (#5896)", () => {
     await expect(item("sidebar-view-group-project")).toBeFocused();
     await expect(item("sidebar-view-group-project")).toHaveAttribute("tabindex", "-1");
 
-    // One View options menu holds grouping, sorting and the filter; the arrows walk all of it.
+    // One List options menu holds grouping, sorting and the filter; the arrows walk all of it.
     await page.keyboard.press("ArrowDown");
     await expect(item("sidebar-view-group-group")).toBeFocused();
     await page.keyboard.press("End");

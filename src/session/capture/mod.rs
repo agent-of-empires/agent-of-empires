@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 mod claude;
 mod codex;
+mod container_env;
 mod gemini;
 mod hermes;
 mod kimi;
@@ -24,7 +25,9 @@ pub(crate) use claude::encode_claude_project_path;
 pub(crate) use claude::exports_claude_store;
 pub(crate) use claude::{
     claude_home_for_host_environment, claude_host_transcript_confirmed_absent,
-    is_default_claude_store, is_explicit_claude_store_route, ClaudeStorePin,
+    claude_host_transcript_lookup, claude_transcript_confirmed_absent_in,
+    claude_transcript_lookup_in, is_default_claude_store, is_explicit_claude_store_route,
+    ClaudeStorePin,
 };
 #[cfg(test)]
 pub(crate) use codex::with_codex_admission_scan_limit;
@@ -32,6 +35,7 @@ pub(crate) use codex::{
     codex_poll_fn_sandboxed_store, codex_rollout_records_container_cwd, codex_rollout_records_cwd,
     CodexRolloutScanLimit,
 };
+pub(crate) use container_env::{container_exec_command, read_container_environment};
 pub(crate) use gemini::{
     gemini_poll_fn_sandboxed_store, parse_gemini_session_json, project_hash,
     GEMINI_SCAN_MAX_CANDIDATES, GEMINI_SESSION_MAX_BYTES,

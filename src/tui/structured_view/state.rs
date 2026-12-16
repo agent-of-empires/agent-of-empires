@@ -12,12 +12,12 @@ use ratatui_textarea::TextArea;
 use super::input::{Focus, Intent};
 use super::queue::QueueMirror;
 use super::reducer::AcpTranscript;
-use super::slash;
+use super::{slash, PromptDraft};
 use crate::acp::client::{HttpClient, PluginCommandView, WsHandle};
 use crate::acp::session_paths::SessionPathRoots;
 use crate::acp::state::{AvailableCommand, SessionNotice};
 use crate::daemon::DaemonEndpoint;
-use crate::daemon::QueuedPromptEntry;
+use crate::daemon::QueuedPromptView;
 use crate::plugin::ui_state::{Notification, UiSnapshot};
 use crate::session::config::NoticePolicy;
 use crate::tui::components::hover::HoverState;
@@ -42,6 +42,8 @@ pub struct StructuredViewState {
     /// Row the last frame painted at the top of the transcript. Interior-mutable:
     /// the render borrows the state immutably.
     top_row: RefCell<Option<ScrollAnchor>>,
+    /// Row the last frame would paint at the top with the pane scrolled to the top.
+    head_row: RefCell<Option<ScrollAnchor>>,
     /// Row to find again after the projection changes height above the reader,
     /// set by a thought toggle taken while they are scrolled back.
     scroll_anchor: RefCell<Option<ScrollAnchor>>,
@@ -50,6 +52,9 @@ pub struct StructuredViewState {
     /// make the highlighted request diverge from the request the keys resolve.
     pub selected_approval: Option<String>,
     pub ws: Option<WsHandle>,
+    /// True once a reduced state has arrived since the socket last dropped or
+    /// lagged. Gates actions with side effects the Daemon may have outdated.
+    pub snapshot_fresh: bool,
     /// Toast banner that appears briefly above the composer, e.g.
     /// "prompt sent" or an HTTP error.
     pub toast: Option<ToastBanner>,
@@ -118,6 +123,10 @@ pub struct StructuredViewState {
     /// Clickable popup rows and buttons painted by the most recent draw.
     /// Interior-mutable because the render borrows the state immutably.
     pub mouse_targets: std::cell::RefCell<MouseTargets>,
+    /// Set by render: the open URL picker could not show its whole link.
+    pub link_clipped: std::cell::Cell<bool>,
+    /// Nonce whose URL elicitation link was already launched.
+    pub opened_link_nonce: Option<String>,
     /// The button under the pointer. Visual only; never moves keyboard focus.
     pub hover: HoverState,
     /// Floating single-choice picker: the permission-mode picker (Shift+Tab), or
@@ -149,7 +158,7 @@ pub struct StructuredViewState {
     /// The text that refusal restored. A replay claims the composer only while
     /// it still holds exactly that, so a later edit is never submitted as a
     /// refused segment.
-    pub restored_prompt: Option<String>,
+    pub(super) restored_prompt: Option<PromptDraft>,
     /// Test-only: submits to accept without a daemon, leaving the submit lock
     /// held as a real `Sent` response would until the turn-start echo clears it.
     #[cfg(test)]
@@ -212,15 +221,23 @@ pub struct ScrollAnchor {
 }
 
 impl StructuredViewState {
-    /// Remember the row the frame painted at the top of the transcript.
-    pub fn note_top_row(&self, row: Option<ScrollAnchor>) {
+    /// Remember the row the frame painted at the top of the pane, and the one it
+    /// would paint there scrolled to the top.
+    pub fn note_top_row(&self, row: Option<ScrollAnchor>, head: Option<ScrollAnchor>) {
         *self.top_row.borrow_mut() = row;
+        *self.head_row.borrow_mut() = head;
     }
 
-    /// Hold onto that row so the next projection can put it back under the
-    /// reader, for a toggle that grows the transcript above them.
+    /// Hold onto the top row so the next projection can put it back under the
+    /// reader. At offset 0 that is the head row: the scroll there may not have
+    /// painted yet.
     pub fn anchor_scroll_to_top_line(&self) {
-        *self.scroll_anchor.borrow_mut() = self.top_row.borrow().clone();
+        let row = if self.scroll_offset.get() == 0 {
+            &self.head_row
+        } else {
+            &self.top_row
+        };
+        *self.scroll_anchor.borrow_mut() = row.borrow().clone();
     }
 
     /// The row the next frame should scroll back to, if any.
@@ -257,6 +274,9 @@ pub enum ChoicePurpose {
     /// Accepting POSTs the approval with the chosen `option_id`, for a request
     /// whose options carry a question rather than an allow/deny vocabulary (#3741).
     Approval { nonce: String },
+    /// Accepting "open" launches the link and, only if that worked, answers the
+    /// URL elicitation; the other row declines it.
+    ElicitationUrl { nonce: String, url: String },
     /// Accepting records the answer and either advances to the next single-select
     /// question or, when `remaining` is empty, POSTs the accumulated answers.
     Elicitation {
@@ -336,13 +356,11 @@ pub struct PluginNotifyState {
     pub pending: VecDeque<Notification>,
 }
 
-/// In-progress shell-history-style browse of the prompt queue. `index` points at
-/// the queued entry loaded into the composer; `stashed_draft` holds the text from
-/// before browsing, restored when ArrowDown walks past the newest entry.
+/// Queue browse cursor and the draft it displaced.
 #[derive(Debug, Clone)]
 pub struct RecallState {
     pub index: usize,
-    pub stashed_draft: String,
+    stashed_draft: PromptDraft,
 }
 
 /// Build a composer textarea with the shared placeholder + cursor styling.
@@ -452,9 +470,11 @@ impl StructuredViewState {
             focus: Focus::Composer,
             scroll_offset: Cell::new(u16::MAX), // stick to bottom; render clamps to the last row
             top_row: RefCell::new(None),
+            head_row: RefCell::new(None),
             scroll_anchor: RefCell::new(None),
             selected_approval: None,
             ws,
+            snapshot_fresh: false,
             toast: None,
             dismissed_notices: HashSet::new(),
             notice_policy: NoticePolicy::default(),
@@ -479,6 +499,8 @@ impl StructuredViewState {
             last_pane_scroll_max: std::cell::Cell::new(0),
             layout: None,
             mouse_targets: Default::default(),
+            link_clipped: Default::default(),
+            opened_link_nonce: None,
             hover: HoverState::default(),
             choice: None,
             auto_presented_elicitation: None,
@@ -544,6 +566,15 @@ impl StructuredViewState {
         self.transcript.turn_active || self.in_flight || self.ws.is_none()
     }
 
+    /// Whether the status line shows the working banner: a turn in progress, or
+    /// a background sub-agent still running after the turn ended (#4001). A
+    /// dropped socket keeps those transcript flags, so it reports nothing live:
+    /// Disconnected wins the status line and the banner stops animating.
+    pub fn is_working(&self) -> bool {
+        self.ws.is_some()
+            && (self.transcript.turn_active || self.transcript.background_agent_active)
+    }
+
     /// Drain the composer's current text and clear it so the user can
     /// start the next prompt.
     pub fn take_composer_text(&mut self) -> String {
@@ -580,6 +611,13 @@ impl StructuredViewState {
         self.recall.is_some()
     }
 
+    pub(super) fn take_retry_id(&mut self, text: &str) -> Option<String> {
+        self.restored_prompt
+            .take()
+            .filter(|prompt| prompt.text == text)
+            .and_then(|prompt| prompt.id)
+    }
+
     /// Replace the composer contents with `text`, caret at the end.
     pub(crate) fn set_composer_text(&mut self, text: &str) {
         self.composer = new_composer_textarea();
@@ -605,7 +643,8 @@ impl StructuredViewState {
                 if delta >= 0 {
                     return;
                 }
-                let stashed_draft = self.composer.lines().join("\n");
+                let text = self.composer.lines().join("\n");
+                let id = self.take_retry_id(&text);
                 let index = len - 1;
                 // Own the recalled text so the `&self.queue` borrow ends before
                 // the `&mut self` set_composer_text call.
@@ -613,7 +652,7 @@ impl StructuredViewState {
                 self.set_composer_text(&recalled);
                 self.recall = Some(RecallState {
                     index,
-                    stashed_draft,
+                    stashed_draft: PromptDraft { text, id },
                 });
             }
             Some(mut r) => {
@@ -633,9 +672,7 @@ impl StructuredViewState {
                         self.set_composer_text(&recalled);
                         self.recall = Some(r);
                     } else {
-                        let draft = r.stashed_draft.clone();
-                        self.set_composer_text(&draft);
-                        self.recall = None;
+                        self.restore_recalled_draft(r.stashed_draft);
                     }
                 }
             }
@@ -646,7 +683,7 @@ impl StructuredViewState {
     /// browse pointed at the same entry across a server-side drain. The entry is
     /// tracked by stable id, so drains reindex it correctly; if it is gone the
     /// browse ends, leaving the composer text as a normal draft.
-    pub fn set_queue_snapshot(&mut self, entries: Vec<QueuedPromptEntry>) {
+    pub fn set_queue_snapshot(&mut self, entries: Vec<QueuedPromptView>) {
         let browsed_id = self
             .recall
             .as_ref()
@@ -670,9 +707,13 @@ impl StructuredViewState {
     /// composer before browsing began (the `Esc` while browsing).
     pub fn recall_cancel_restore(&mut self) {
         if let Some(r) = self.recall.take() {
-            let draft = r.stashed_draft;
-            self.set_composer_text(&draft);
+            self.restore_recalled_draft(r.stashed_draft);
         }
+    }
+
+    fn restore_recalled_draft(&mut self, draft: PromptDraft) {
+        self.set_composer_text(&draft.text);
+        self.restored_prompt = draft.id.is_some().then_some(draft);
     }
 
     /// The current single-line slash query (without the leading slash),

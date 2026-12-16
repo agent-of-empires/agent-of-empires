@@ -50,6 +50,13 @@ describe("PasskeySettings", () => {
     expect(screen.queryByRole("button", { name: "Add a passkey for this device" })).toBeNull();
   });
 
+  it("still offers adding in a supported browser when the list fails to load", async () => {
+    fetchPasskeys.mockResolvedValue(null);
+    render(<PasskeySettings />);
+    expect(await screen.findByText("Could not load passkeys")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Add a passkey for this device" })).toBeTruthy();
+  });
+
   it("offers Retry when the list fails to load", async () => {
     fetchPasskeys.mockResolvedValueOnce(null).mockResolvedValueOnce([phone]);
     render(<PasskeySettings />);

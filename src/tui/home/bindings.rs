@@ -28,6 +28,10 @@ use super::keybinds::{self, Keymap};
 use super::ViewMode;
 use crate::tui::dialogs::PaletteGroup;
 
+/// The sandbox image cancel prompt's confirming key, with no modifiers. Not configurable and not
+/// cancel-image-pull's, so holding the cancel key can't confirm it.
+pub(crate) const CONFIRM_CANCEL_PULL: KeyCode = KeyCode::Char('y');
+
 /// Logical action. Each variant is dispatched by `HomeView::run_action`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ActionId {
@@ -78,6 +82,10 @@ pub enum ActionId {
     ToggleDiagnostics,
     ToggleHideStopped,
     ToggleNeedsYou,
+    /// Open the Filter dialog, which keeps only the picked Statuses, Agents and Projects.
+    SessionFilter,
+    /// Clear the Filter dialog's picks from the list.
+    ClearSessionFilter,
     /// Open the read-only host and running-agent resource view.
     OpenSystemHealth,
     SortPicker,
@@ -112,12 +120,14 @@ pub enum ActionId {
     /// Dismiss the update, status or image banner for this session. `App` owns the
     /// banner state, so it executes this before the home view sees the key.
     DismissUpdateBanner,
+    CancelImagePull,
     /// Scroll the preview back or forward a page.
     PreviewScrollUp,
     PreviewScrollDown,
     /// Log the sandboxes in (palette only; no chord). Listed only while
     /// `sandbox.shared_credential = "separate_login"`.
     SandboxLogin,
+    McpLogin,
     /// Open the selected session the way `default_attach_mode` says, or toggle the
     /// group under the cursor.
     Activate,
@@ -286,6 +296,8 @@ pub enum Context {
     UnreadEnabled,
     /// Preview scrolling is available for live-send and visible retained history.
     PreviewScroll,
+    /// The Filter dialog keeps rows out, so `c` has a filter to clear.
+    SessionFilterActive,
     /// `App` dispatches the chord before the home view, so it never resolves here and the
     /// key still falls through to plugin bindings when `App` declines it.
     AppOnly,
@@ -330,6 +342,7 @@ pub struct Ctx {
     /// the pin toggle can claim its chord ahead of the projects-dialog binding.
     pub project_group_selected: bool,
     pub preview_scroll: bool,
+    pub session_filter_active: bool,
 }
 
 fn chord_matches(c: &Chord, key: &KeyEvent) -> bool {
@@ -354,6 +367,7 @@ fn context_holds(context: Context, ctx: &Ctx) -> bool {
         Context::ProjectGroupSelected => ctx.project_group_selected,
         Context::UnreadEnabled => crate::session::unread_enabled(),
         Context::PreviewScroll => ctx.preview_scroll,
+        Context::SessionFilterActive => ctx.session_filter_active,
         Context::AppOnly => false,
     }
 }
@@ -374,14 +388,27 @@ pub fn resolve(key: &KeyEvent, strict: bool, ctx: &Ctx) -> Option<ActionId> {
     keybinds::with_active(|km| resolve_in(km, key, strict, ctx))
 }
 
+/// Whether any Home binding uses this chord in some state, so a bare-key offer can't
+/// collide with a context-guarded binding that is not active yet.
+pub(super) fn binds_chord_in_any_context(key: &KeyEvent, strict: bool) -> bool {
+    keybinds::with_active(|km| {
+        BINDINGS
+            .iter()
+            .any(|b| b.context != Context::AppOnly && binding_matches(km, b, key, strict))
+    })
+}
+
 pub(super) fn resolve_in(km: &Keymap, key: &KeyEvent, strict: bool, ctx: &Ctx) -> Option<ActionId> {
     BINDINGS
         .iter()
-        .find(|b| {
-            context_holds(b.context, ctx)
-                && km.chords(b, strict).iter().any(|c| chord_matches(c, key))
-        })
+        .find(|b| context_holds(b.context, ctx) && binding_matches(km, b, key, strict))
         .map(|b| b.id)
+}
+
+fn binding_matches(km: &Keymap, binding: &Binding, key: &KeyEvent, strict: bool) -> bool {
+    km.chords(binding, strict)
+        .iter()
+        .any(|c| chord_matches(c, key))
 }
 
 /// A plugin-contributed action a key resolved to: a plugin id plus the command
@@ -780,6 +807,17 @@ pub static BINDINGS: &[Binding] = &[
         help: Some(HelpMeta {
             section: HelpSection::Other,
             desc: "Dismiss update bar (this session)",
+        }),
+        palette: None,
+    },
+    Binding {
+        id: ActionId::CancelImagePull,
+        non_strict: &[ctrl('e')],
+        strict: &[ctrl('e')],
+        context: Context::AppOnly,
+        help: Some(HelpMeta {
+            section: HelpSection::Other,
+            desc: "Cancel sandbox image download",
         }),
         palette: None,
     },
@@ -1271,6 +1309,33 @@ pub static BINDINGS: &[Binding] = &[
         }),
     },
     Binding {
+        id: ActionId::SessionFilter,
+        non_strict: &[k('F')],
+        strict: &[ctrl('f')],
+        context: Context::Always,
+        help: Some(HelpMeta {
+            section: HelpSection::Views,
+            desc: "Filter by status, agent and project",
+        }),
+        palette: Some(PaletteMeta {
+            title: "Filter sessions by status, agent and project",
+            keywords: &[
+                "filter", "status", "agent", "project", "hide", "show", "only",
+            ],
+            group: PaletteGroup::Views,
+        }),
+    },
+    // `c` clears the picks from the list; the dialog owns it while open, and the terminal view
+    // keeps it for the container toggle.
+    Binding {
+        id: ActionId::ClearSessionFilter,
+        non_strict: &[k('c')],
+        strict: &[k('C')],
+        context: Context::SessionFilterActive,
+        help: None,
+        palette: None,
+    },
+    Binding {
         id: ActionId::ToggleNeedsYou,
         non_strict: &[],
         strict: &[],
@@ -1453,6 +1518,18 @@ pub static BINDINGS: &[Binding] = &[
             group: PaletteGroup::Actions,
         }),
     },
+    Binding {
+        id: ActionId::McpLogin,
+        non_strict: &[],
+        strict: &[],
+        context: Context::Always,
+        help: None,
+        palette: Some(PaletteMeta {
+            title: "Log in to an MCP server",
+            keywords: &["mcp", "login", "log in", "oauth", "sign in", "server"],
+            group: PaletteGroup::Actions,
+        }),
+    },
     // The mnemonic keys (a/A, n/N, r/R, t/T) are taken and the home keyspace is saturated
     // (see Fork), so "Auto-name now" lands on the free v/V pair. Gated to a
     // still-default-named session by the daemon handler.
@@ -1539,6 +1616,8 @@ pub fn palette_id(id: ActionId) -> &'static str {
         ActionId::ToggleSplitTerminal => "toggle-split-terminal",
         ActionId::ToggleHideStopped => "toggle-hide-stopped",
         ActionId::ToggleNeedsYou => "toggle-needs-you",
+        ActionId::SessionFilter => "session-filter",
+        ActionId::ClearSessionFilter => "clear-session-filter",
         ActionId::ToggleDiagnostics => "toggle-diagnostics",
         ActionId::OpenSystemHealth => "open-system-health",
         ActionId::SortPicker => "pick-sort",
@@ -1563,9 +1642,11 @@ pub fn palette_id(id: ActionId) -> &'static str {
         ActionId::RetryTrash => "retry-trash",
         ActionId::OpenCommandPalette => "command-palette",
         ActionId::DismissUpdateBanner => "dismiss-update-banner",
+        ActionId::CancelImagePull => "cancel-image-pull",
         ActionId::PreviewScrollUp => "preview-scroll-up",
         ActionId::PreviewScrollDown => "preview-scroll-down",
         ActionId::SandboxLogin => "sandbox-login",
+        ActionId::McpLogin => "mcp-login",
         ActionId::Activate => "activate",
         ActionId::ActivateAlt => "activate-alt",
     }
@@ -1582,6 +1663,7 @@ mod tests {
             session_selected: true,
             project_group_selected: false,
             preview_scroll: false,
+            session_filter_active: false,
         }
     }
 
@@ -1856,6 +1938,24 @@ mod tests {
     }
 
     #[test]
+    fn mcp_login_is_a_palette_entry() {
+        let binding = BINDINGS
+            .iter()
+            .find(|b| b.id == ActionId::McpLogin)
+            .unwrap();
+        assert!(binding.non_strict.is_empty() && binding.strict.is_empty());
+        assert!(binding.help.is_none());
+        assert_eq!(
+            binding.palette.as_ref().map(|p| p.title),
+            Some("Log in to an MCP server")
+        );
+        assert_eq!(palette_id(ActionId::McpLogin), "mcp-login");
+        assert!(crate::tui::dialogs::builtin_commands(false)
+            .iter()
+            .any(|c| c.id == "mcp-login"));
+    }
+
+    #[test]
     fn labels_match_mode() {
         assert_eq!(label(ActionId::Diff, false), "D");
         assert_eq!(label(ActionId::Diff, true), "Ctrl+D");
@@ -1966,8 +2066,22 @@ mod tests {
             }
         }
         // App-owned: never resolves in Home (so plugins keep Ctrl+X), yet App still matches it.
-        for c in [ctx(), live] {
-            assert_eq!(resolve_action(&ctrl_key('x'), false, &c), None);
+        for c in [&ctx(), &live] {
+            assert_eq!(resolve_action(&ctrl_key('x'), false, c), None);
+        }
+        // Ctrl+E cancels a sandbox image pull in both modes, and nothing else claims it.
+        for strict in [false, true] {
+            for c in [&ctx(), &live] {
+                assert_eq!(resolve_action(&ctrl_key('e'), strict, c), None);
+            }
+            assert!(is_bound(ActionId::CancelImagePull, strict, &ctrl_key('e')));
+            assert_eq!(label(ActionId::CancelImagePull, strict), "Ctrl+E");
+            for b in BINDINGS
+                .iter()
+                .filter(|b| b.id != ActionId::CancelImagePull)
+            {
+                assert!(!is_bound(b.id, strict, &ctrl_key('e')), "{:?}", b.id);
+            }
         }
         assert!(is_bound(
             ActionId::DismissUpdateBanner,

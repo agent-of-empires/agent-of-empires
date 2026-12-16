@@ -30,6 +30,7 @@ pub mod serve;
 pub mod session;
 pub mod session_move;
 pub mod settings;
+pub mod setup;
 pub mod skill;
 pub mod sounds;
 pub mod status;
@@ -62,6 +63,7 @@ pub(crate) fn lifecycle_notice_line(indent: &str, notice: &str) -> String {
     }
 }
 
+use crate::daemon::{lookup_session, SessionRef};
 use crate::session::Instance;
 use anyhow::Result;
 
@@ -96,49 +98,6 @@ pub(crate) async fn runtime_write(
             }
         })
         .await?)
-}
-
-/// The fields `resolve_session` matches an identifier against.
-pub trait SessionRef {
-    fn id(&self) -> &str;
-    fn title(&self) -> &str;
-    fn project_path(&self) -> &str;
-}
-
-impl<T: SessionRef + ?Sized> SessionRef for &T {
-    fn id(&self) -> &str {
-        T::id(self)
-    }
-    fn title(&self) -> &str {
-        T::title(self)
-    }
-    fn project_path(&self) -> &str {
-        T::project_path(self)
-    }
-}
-
-impl SessionRef for Instance {
-    fn id(&self) -> &str {
-        &self.id
-    }
-    fn title(&self) -> &str {
-        &self.title
-    }
-    fn project_path(&self) -> &str {
-        &self.project_path
-    }
-}
-
-impl SessionRef for crate::daemon::SessionResponse {
-    fn id(&self) -> &str {
-        &self.id
-    }
-    fn title(&self) -> &str {
-        &self.title
-    }
-    fn project_path(&self) -> &str {
-        &self.project_path
-    }
 }
 
 pub fn resolve_session<'a, S: SessionRef>(identifier: &str, instances: &'a [S]) -> Result<&'a S> {
@@ -187,44 +146,6 @@ fn session_lookup_error_for_cli(
             )
         }
     }
-}
-
-pub(crate) fn lookup_session<'a, S: SessionRef + 'a>(
-    identifier: &str,
-    mut rows: impl Iterator<Item = (usize, &'a S)> + Clone,
-) -> std::result::Result<(usize, &'a S), crate::daemon::SessionLookupError> {
-    use crate::daemon::SessionLookupError;
-    if let Some(inst) = rows.clone().find(|(_, row)| row.id() == identifier) {
-        return Ok(inst);
-    }
-
-    let mut prefixes = rows
-        .clone()
-        .filter(|(_, row)| row.id().starts_with(identifier));
-    if let Some(first) = prefixes.next() {
-        let Some(second) = prefixes.next() else {
-            return Ok(first);
-        };
-        let candidates: Vec<_> = [first, second]
-            .into_iter()
-            .chain(prefixes)
-            .map(|(_, row)| (row.id().into(), row.title().into()))
-            .collect();
-        return Err(SessionLookupError::Ambiguous {
-            count: candidates.len(),
-            candidates,
-        });
-    }
-
-    if let Some(inst) = rows.clone().find(|(_, row)| row.title() == identifier) {
-        return Ok(inst);
-    }
-
-    if let Some(inst) = rows.find(|(_, row)| row.project_path() == identifier) {
-        return Ok(inst);
-    }
-
-    Err(SessionLookupError::NotFound)
 }
 
 pub fn truncate(s: &str, max: usize) -> String {

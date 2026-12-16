@@ -28,6 +28,8 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+      - name: Test PR steward queue follow-up
+        run: node --test tessl-plugins/aoe-maintainer/skills/pr-steward/*.test.cjs
       - uses: tesslio/setup-tessl@v2
         with:
           version: '0.123.0'

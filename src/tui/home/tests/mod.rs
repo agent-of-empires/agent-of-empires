@@ -126,6 +126,14 @@ pub(super) async fn apply_published(view: &mut HomeView, state: &Arc<AppState>) 
     assert!(view.session_feed.receipt_applied(&snapshot.cursor));
 }
 
+/// Pins Enter to tmux attach, for tests of that path now that live mode is the default.
+pub(super) fn pin_tmux_attach() {
+    crate::session::config::update_config(|config| {
+        config.session.default_attach_mode = crate::session::AttachMode::Tmux;
+    })
+    .unwrap();
+}
+
 pub(super) fn payload_bytes(profile: &str) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     fn bytes(path: &std::path::Path) -> Option<Vec<u8>> {
         match std::fs::read(path) {
@@ -217,6 +225,7 @@ mod local_write_guard;
 mod permission_response_dialog;
 mod pickers_groups_sort;
 pub(in crate::tui::home) use pickers_groups_sort::receipt_cursor;
+mod mcp_login_dialog;
 mod post_create_attach_mode;
 mod preview_drag_select;
 mod preview_links;
@@ -228,6 +237,7 @@ mod save_field_merge;
 mod scroll_pane_isolation;
 mod search;
 mod session_feed_tests;
+mod session_filter;
 mod settings_scroll_wiring;
 mod shortcut_bar;
 mod sidebar_position;
@@ -236,6 +246,7 @@ mod stacked_divider_drag;
 mod stacked_single_seam;
 mod status_rows_menu;
 mod suggested_group;
+mod welcome_result;
 
 fn setup_test_home(temp: &TempDir) -> AppDirGuard {
     isolate_app_dir_at(temp.path())
@@ -657,6 +668,7 @@ fn create_test_env_with_group_sessions() -> TestEnv {
         before_start_env: Vec::new(),
         before_start_hook_env: Vec::new(),
         container_workdir: None,
+        workspace_root_identity: None,
     });
     instances.push(inst3);
 
@@ -918,6 +930,7 @@ fn creation_data(project_dir: &std::path::Path, title: &str, group: &str) -> New
         sandbox: false,
         sandbox_image: String::new(),
         yolo_mode: false,
+        mcp_access: aoe_daemon_client::McpAccess::Inherit,
         extra_env: Vec::new(),
         hook_env: Vec::new(),
         extra_args: String::new(),

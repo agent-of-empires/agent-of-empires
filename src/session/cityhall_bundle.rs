@@ -698,6 +698,35 @@ mod tests {
     }
 
     #[test]
+    fn default_instructions_survive_export_and_toml_round_trip() {
+        let baseline = serde_json::to_value(Config::default()).unwrap();
+        let mut current = baseline.clone();
+        current["session"]["default_instructions"] = json!("Be terse.");
+
+        let mut settings = empty_object();
+        apply_changed_leaves(&mut settings, &baseline, &current);
+        retain_schema_fields(&mut settings);
+        strip_local_only(&mut settings);
+        strip_nulls(&mut settings);
+        assert_eq!(
+            settings,
+            json!({"session": {"default_instructions": "Be terse."}})
+        );
+        validate_patch(&settings, Scope::Global, true).expect("must validate");
+
+        let bundle = CityHallBundle {
+            schema_version: BASE_SCHEMA_VERSION,
+            meta: None,
+            settings,
+            projects: Vec::new(),
+            git: None,
+            mcp_servers: Vec::new(),
+        };
+        let parsed = CityHallBundle::from_toml(&bundle.to_toml().unwrap()).unwrap();
+        assert_eq!(parsed.settings, bundle.settings);
+    }
+
+    #[test]
     fn a_bad_settings_key_is_rejected_by_name() {
         let err = apply_settings(&json!({"acp": {"nope": 1}}))
             .unwrap_err()

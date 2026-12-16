@@ -17,10 +17,34 @@ pub fn detect_status_from_content_in(profile: &str, content: &str, tool: &str) -
     // A launch-only declaration hides the fallback from the agent list, but a
     // pane running that fallback still needs its detector: without it a Running
     // pane reads as Idle, and Smart rename would run its one-shot mid-turn.
-    crate::agents::get_agent(tool)
-        .or_else(|| crate::plugin::bundled_agents::definition(tool))
-        .map(|a| (a.detect_status)(&clean))
-        .unwrap_or(Status::Idle)
+    match crate::agents::get_agent(tool).or_else(|| crate::plugin::bundled_agents::definition(tool))
+    {
+        Some(agent) => (agent.detect_status)(&clean),
+        // A plugin-declared agent has no registry row, so its own pane rules
+        // are the only detector it has, and only while no custom command of that
+        // name replaces the program they describe.
+        None if detector_applies(profile, tool) => super::detect::declared_detection(tool, &clean)
+            .and_then(|detection| detection.status)
+            .unwrap_or(Status::Idle),
+        None => Status::Idle,
+    }
+}
+
+/// Whether `detect_status_from_content_in` has a detector for `tool`, rather than
+/// answering Idle for lack of one. Configured status rules are checked separately.
+pub(crate) fn has_pane_detector(profile: &str, tool: &str) -> bool {
+    crate::agents::get_agent(tool).is_some()
+        || crate::plugin::bundled_agents::definition(tool).is_some()
+        || detector_applies(profile, tool)
+}
+
+/// Whether a pane detector reads `agent` under `profile`'s configuration. A built-in
+/// manifest or agent always does; a plugin's declared rules stand aside when the profile
+/// launches its own command under that name, because they describe a different program.
+pub fn detector_applies(profile: &str, agent: &str) -> bool {
+    super::detect::has_manifest(agent)
+        || (super::detect::has_detector(agent)
+            && !crate::plugin::agent_integration::profile_launches_own_command(profile, agent))
 }
 
 /// One policy and detector selection shared by polling and CLI captures.
@@ -28,16 +52,22 @@ pub struct DetectionPlan<'a> {
     profile: &'a str,
     rules_tool: &'a str,
     detector: Option<&'static Detector>,
+    /// Reads the mode line even when configured rules decide the status.
+    mode_detector: &'static Detector,
 }
 
 impl<'a> DetectionPlan<'a> {
     /// `rules_tool` keys configured rules; `agent` follows the hook identity.
     pub fn for_manifest(profile: &'a str, rules_tool: &'a str, agent: &str) -> Option<Self> {
+        if !detector_applies(profile, agent) {
+            return None;
+        }
         let detector = super::detect::detector(agent)?;
         Some(Self {
             profile,
             rules_tool,
             detector: (!super::status_rules::has_rules(profile, rules_tool)).then_some(detector),
+            mode_detector: detector,
         })
     }
 
@@ -50,6 +80,12 @@ impl<'a> DetectionPlan<'a> {
     pub fn detector_id(&self) -> Option<usize> {
         self.detector
             .map(|detector| std::ptr::from_ref(detector) as usize)
+    }
+
+    /// True when a manifest rule other than a hook or the title can read idle; a sandboxed resume
+    /// is watched until it does, so adding one changes that agent's resume timing.
+    pub fn screen_can_read_idle(&self) -> bool {
+        self.detector.is_some_and(Detector::screen_can_read_idle)
     }
 
     pub fn capture_policy(&self) -> CapturePolicy {
@@ -68,7 +104,7 @@ impl<'a> DetectionPlan<'a> {
 
     pub fn observation_key(&self, observation: &Observation<'_>) -> Option<ObservationKey> {
         self.detector
-            .and_then(|detector| detector.observation_key(observation))
+            .map(|detector| detector.observation_key(observation))
     }
 
     /// `clean` is the original ANSI-stripped capture, before any surface masking.
@@ -83,12 +119,16 @@ impl<'a> DetectionPlan<'a> {
                 visible: true,
                 rule: "configured_status_rule",
                 diagnostic: None,
+                mode: self.mode_detector.mode_label(clean),
             };
         }
-        self.detector
-            .map_or_else(Detection::idle_by_default, |detector| {
-                detector.detect(clean, observation)
-            })
+        self.detector.map_or_else(
+            || Detection {
+                mode: self.mode_detector.mode_label(clean),
+                ..Detection::idle_by_default()
+            },
+            |detector| detector.detect(clean, observation),
+        )
     }
 }
 
@@ -174,6 +214,23 @@ mod tests {
             .detect(running, &Observation::new("", None, true));
         assert_eq!(detection.status, Some(Status::Waiting));
         assert_eq!(detection.rule, "configured_status_rule");
+
+        // Configured rules decide the status, never whether the mode line is read.
+        let rule = "\u{2500}".repeat(40);
+        let plan = DetectionPlan::for_manifest(PROFILE, "claude", "claude").unwrap();
+        for (body, status) in [
+            ("deploy to prod?", Status::Waiting),
+            ("turn over", Status::Idle),
+        ] {
+            let screen =
+                format!("{body}\n{rule}\n\u{276F} \n{rule}\n  \u{23F5}\u{23F5} auto mode on");
+            let detection = plan.detect(&screen, &Observation::new("", None, true));
+            assert_eq!(
+                (detection.status, detection.mode),
+                (Some(status), Some("auto mode on")),
+                "{body}"
+            );
+        }
 
         let idle_screen = "turn over\n";
         let titled =
@@ -2038,6 +2095,76 @@ report the issue.
         }
     }
 
+    /// A parallel MCP tool call's prompt: unnumbered options, `No` first.
+    const CLAUDE_UNNUMBERED_MCP_PROMPT: &str = "\
+ ⏺ Deleting the 132 artifacts in items 1–3 (A1–A24, B1–B86, U1–U22). You'll get a confirmation prompt
+   for each one. Starting with A.
+
+   Calling Claude Artifacts 8 times…
+
+ ─────────────────────────────────────────────────────────────────────────────────────────────────────
+  Tool use
+  Claude Artifacts — Delete this artifact Tool: (MCP)
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+  slug: \"073593ee-0b37-47d9-bad4-5ad1ddc76fff\"
+  artifact_title: \"What our data says about AI\"
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+  About the Claude Artifacts — Delete this artifact Tool:
+  │ Permanently delete an artifact the user owns. Every version and file is removed, and its link
+  │ stops working for everyone it was shared with. This cannot be undone. Call it only when the…
+  (ctrl+o to expand description)
+
+  Do you want to proceed?
+  ❯ No
+    Yes
+
+  tab to amend · ctrl+x r to report unwanted prompt · esc to cancel
+";
+
+    #[test]
+    fn claude_unnumbered_permission_prompt_reads_waiting() {
+        let hooks = [
+            None,
+            stale_wait(),
+            hook(Status::Running, secs(120)),
+            hook(Status::Idle, None),
+        ];
+        for observed in hooks {
+            for title in ["", "\u{2733} artifact cleanup"] {
+                assert_eq!(
+                    detect_via_manifest("claude", CLAUDE_UNNUMBERED_MCP_PROMPT, title, observed),
+                    Status::Waiting,
+                    "title {title:?}, hook {observed:?}"
+                );
+            }
+        }
+        let typed_reply = "\
+⏺ Do you want to merge it?\n\
+──────────────────────────────\n\
+❯ No, wait for CI\n\
+──────────────────────────────\n\
+  ? for shortcuts";
+        let quoted = "● The permission dialog reads:\n  Do you want to proceed?\n  ❯ No\n    Yes\n";
+        let cases = [
+            (typed_reply.to_string(), Status::Idle),
+            (
+                format!("{quoted}✶ Working… (4s · ↓ 88 tokens)\n  esc to interrupt"),
+                Status::Running,
+            ),
+            (
+                format!("{quoted}✻ Worked for 12s\n──────\n❯ \n──────\n  ? for shortcuts"),
+                Status::Idle,
+            ),
+            (
+                format!("{CLAUDE_UNNUMBERED_MCP_PROMPT}\n✶ Herding… (53s · ↓ 7.0k tokens)"),
+                Status::Waiting,
+            ),
+        ];
+        for (pane, expected) in cases {
+            assert_eq!(detect_claude_status(&pane), expected, "{pane}");
+        }
+    }
+
     const CLAUDE_FOLDER_TRUST_PROMPT: &str = "\
  Accessing workspace:
  /tmp/scratch/exp
@@ -2805,6 +2932,43 @@ enter to select · esc to cancel";
             detect_via_manifest("claude", &stale, "", idle_hook()),
             Status::Idle
         );
+    }
+
+    #[test]
+    fn test_claude_background_work_survives_focus_mode_suffix() {
+        for (rule, status) in [
+            (
+                "background_agent_wait",
+                "✻ Waiting for 1 background agent to finish",
+            ),
+            (
+                "background_monitor",
+                "✻ Sautéed for 39s · 1 monitor still running",
+            ),
+            (
+                "background_mcp_task",
+                "✻ Ran 3 tools · 2 MCP tasks still running",
+            ),
+        ] {
+            for suffix in [
+                " · 1 message hidden (/focus to show)",
+                " · 3 messages hidden (/focus to show)",
+            ] {
+                let pane = format!(
+                    "{status}{suffix}\n\
+──────────────────────────────\n\
+❯ \n\
+──────────────────────────────\n\
+  ⏵⏵ auto mode on (shift+tab to cycle) · ↓ to manage"
+                );
+                assert!(claude_rule_matches(rule, &pane), "{rule}: {pane}");
+                assert_eq!(
+                    detect_via_manifest("claude", &pane, "", hook(Status::Idle, None)),
+                    Status::Running,
+                    "{rule}: {pane}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -4875,7 +5039,7 @@ Final prose line.\n";
 
     #[test]
     fn hook_only_registry_ignores_unrelated_live_spinner() {
-        for agent in ["kiro", "settl", "kimi"] {
+        for agent in ["kiro", "kimi"] {
             let Some(definition) = crate::agents::get_agent(agent) else {
                 continue;
             };

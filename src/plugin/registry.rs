@@ -87,6 +87,11 @@ pub(super) fn grant_covers(
     manifest_hash: &str,
 ) -> bool {
     grant.manifest_hash == manifest_hash
+        && grant.env_policy
+            == super::agent_integration::inherited_env_policy(
+                manifest.id.as_str(),
+                &manifest.agent_integrations,
+            )
         && manifest
             .capabilities
             .iter()
@@ -360,12 +365,14 @@ capabilities = ["net", "fs.read"]
         let full = CapabilityGrant {
             manifest_hash: hash.to_string(),
             capabilities: vec!["net".into(), "fs.read".into()],
+            env_policy: None,
             granted_at: crate::time::Timestamp::now(),
         };
         assert!(grant_covers(&full, &manifest, hash));
 
         let stale = CapabilityGrant {
             manifest_hash: "sha256:old".to_string(),
+            env_policy: None,
             ..full.clone()
         };
         assert!(!grant_covers(&stale, &manifest, hash));
@@ -373,6 +380,7 @@ capabilities = ["net", "fs.read"]
         let partial = CapabilityGrant {
             manifest_hash: hash.to_string(),
             capabilities: vec!["net".into()],
+            env_policy: None,
             granted_at: crate::time::Timestamp::now(),
         };
         assert!(!grant_covers(&partial, &manifest, hash));

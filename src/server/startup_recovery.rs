@@ -33,6 +33,14 @@ pub(super) fn repair_startup_profile_ownership(
     }
     let _identity = crate::session::acquire_session_identity_lock()?;
     for (_, storage) in &storages {
+        for mut row in storage.load_complete_with_groups()?.0 {
+            if row.native_birth_checkpoint.is_some() {
+                if let Err(error) = row.recover_native_birth_in(storage) {
+                    tracing::warn!(target: "session.startup_recovery", session = %row.id, %error,
+                        "retained an unresolved terminal birth");
+                }
+            }
+        }
         let instances = storage.load_complete_with_groups()?.0;
         let now = crate::time::Timestamp::now();
         // Purge and Trash owners survive until their teardown completes.
@@ -673,6 +681,7 @@ mod tests {
     #[serial_test::serial]
     async fn failed_startup_repair_is_not_consumed_as_a_recovery_attempt() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _home = crate::session::test_support::isolate_app_dir();
@@ -917,7 +926,7 @@ mod tests {
     #[serial_test::serial]
     async fn daemon_recovery_ledger_and_scan_exclude_candidates() {
         if !crate::tmux::is_tmux_available() {
-            eprintln!("skipping daemon_recovery_ledger_and_scan_exclude_candidates: no tmux");
+            crate::test_require::skip_or_fail("no tmux");
             return;
         }
 

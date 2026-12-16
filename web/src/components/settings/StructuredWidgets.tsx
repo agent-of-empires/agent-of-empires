@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { resolvePluginOptions } from "../../lib/api";
+import { newRandomId } from "../../lib/randomId";
 import type { SettingsObjectField, SettingsOptionSource } from "../../lib/types";
 import { BUTTON_DANGER_GHOST_SM, BUTTON_GHOST_SM, FIELD_DESCRIPTION, FIELD_LABEL, INSET } from "../../lib/surfaces";
 import { PanelMessage } from "../panelParts";
@@ -15,13 +16,6 @@ type Item = Record<string, unknown>;
 
 const str = (v: unknown) => (typeof v === "string" ? v : "");
 const strings = (obj: Record<string, unknown>, keys: string[]) => keys.map((k) => str(obj[k]));
-
-/** A stable item id; the host only needs a unique non-empty string. */
-function newItemId(): string {
-  const c = globalThis.crypto;
-  if (c && typeof c.randomUUID === "function") return c.randomUUID();
-  return `id-${Math.random().toString(36).slice(2)}-${Date.now().toString(36)}`;
-}
 
 /** Host-resolved options, refetched when dependency values change; stale responses are dropped. */
 function useResolvedOptions(section: string, source: SettingsOptionSource, depends: string[]): Option[] {
@@ -136,7 +130,7 @@ export function CronField({
         mono
         placeholder="0 9 * * 1-5"
       />
-      {error && <div className="text-[13px] text-status-error-text mt-1">{error}</div>}
+      {error && <div className="text-[13px] md:text-body text-status-error-text mt-1">{error}</div>}
     </div>
   );
 }
@@ -276,7 +270,7 @@ export function ObjectListField({
     if (next.every(itemValid)) onChange(next);
   };
   const addItem = () => {
-    const item: Item = { [idField]: newItemId() };
+    const item: Item = { [idField]: newRandomId() };
     for (const f of fields) {
       if (f.default !== undefined) item[f.field] = f.default;
     }
@@ -305,7 +299,7 @@ export function ObjectListField({
       {working.map((item, index) => (
         <div key={String(item[idField] ?? index)} className={`${INSET} p-3 space-y-2`}>
           <div className="flex items-center justify-between">
-            <span className="text-[13px] text-text-dim">Item {index + 1}</span>
+            <span className="text-[13px] md:text-body text-text-secondary">Item {index + 1}</span>
             <div className="flex gap-1">
               {itemButtons(index).map((b) => (
                 <button

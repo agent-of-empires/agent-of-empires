@@ -80,7 +80,7 @@ test("checking it saves only this Agent's model, and the toast's link opens Agen
 
   await page.evaluate(() => ((window as unknown as { sameDocument: boolean }).sameDocument = true));
   await page.getByRole("button", { name: "Agent defaults ›" }).click();
-  await expect(page).toHaveURL(/\/settings\/structured-view\?profile=default&field=acp\.acp_defaults$/);
+  await expect(page).toHaveURL(/\/settings\/defaults\?profile=default&field=acp\.acp_defaults$/);
   expect(await page.evaluate(() => (window as unknown as { sameDocument?: boolean }).sameDocument)).toBe(true);
 });
 
@@ -112,7 +112,7 @@ test("a pinned model shows a link to Agent defaults instead", async ({ page }) =
   await expect(page.getByRole("menuitem", { name: "Pinned in Agent defaults ›" })).toBeVisible();
   await expect(checkbox(page)).toHaveCount(0);
   await page.getByRole("menuitem", { name: "Pinned in Agent defaults ›" }).click();
-  await expect(page).toHaveURL(/\/settings\/structured-view\?profile=default&field=acp\.acp_defaults$/);
+  await expect(page).toHaveURL(/\/settings\/defaults\?profile=default&field=acp\.acp_defaults$/);
 });
 
 test("a pin added after the picker opened refuses the save and says so", async ({ page }) => {

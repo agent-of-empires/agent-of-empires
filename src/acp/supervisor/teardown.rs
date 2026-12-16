@@ -5,16 +5,28 @@ use std::time::{Duration, Instant};
 
 use tracing::{debug, info, warn};
 
+use super::drain::{container_gone_error, probe_sandbox_container, ContainerState};
 use super::{
     lock_recover, BroadcastSink, RestartRequestGuard, Supervisor, SupervisorError, WorkerHandle,
     WorkerKind,
 };
 use crate::acp::acp_client::{AcpClient, DeleteSessionOutcome};
 use crate::acp::runner_lifecycle::{
-    Lease, LifecycleTable, PrimeOwnership, ProcessControl, RunnerIdentity, Settlement, StopDecision,
+    Lease, LifecycleTable, PrimeOwnership, ProcessControl, RunnerIdentity, Settlement,
+    StopDecision, StopTerminal, WorkerPhase,
 };
 use crate::acp::state::{BackgroundAgentStatus, Event};
 use crate::process::worker_registry;
+
+/// How a stop treats pending spawns and its closing `Stopped`.
+#[derive(Clone)]
+struct StopPolicy {
+    cancel_pending: bool,
+    terminal: StopTerminal,
+    /// A restart's own stop leaves the prompts it carries alone.
+    keeps_carried: bool,
+    initiator: Option<String>,
+}
 
 /// Grace after SIGTERM before SIGKILL, and after SIGKILL before parking the teardown.
 const TEARDOWN_TERM_GRACE: Duration = Duration::from_secs(2);
@@ -199,6 +211,9 @@ fn finish_stop_completion<S: BroadcastSink>(sink: &S, seqs: &super::SeqMap, leas
                 id,
                 &Event::BackgroundTaskFinished {
                     task_id,
+                    // Tracking ended; this does not prove the process died.
+                    status: Some(crate::acp::state::BackgroundTaskStatus::Stopped),
+                    exit_code: None,
                     ended_at: Some(crate::time::Timestamp::now()),
                 },
             )
@@ -237,14 +252,30 @@ fn finish_stop_completion<S: BroadcastSink>(sink: &S, seqs: &super::SeqMap, leas
                 return false;
             }
         }
-        if let Some(reason) = debt.reason {
-            if !super::publish_next_persisted(sink, seqs, id, &Event::Stopped { reason }).1 {
+        if let Some(reason) = debt
+            .reason
+            .clone()
+            .filter(|_| debt.terminal == StopTerminal::Publish)
+        {
+            if let Some(carried) = lease.carried_prompts() {
+                carried.close_and_clear();
+            }
+            if !super::publish_next_persisted(
+                sink,
+                seqs,
+                id,
+                &Event::Stopped {
+                    reason,
+                    initiator: debt.initiator.clone(),
+                },
+            )
+            .1
+            {
                 return false;
             }
         }
     }
-    lease.stop_completion_done();
-    true
+    lease.stop_completion_done_if(&debt)
 }
 
 pub(super) async fn tear_down_lease(
@@ -379,6 +410,9 @@ impl<S: BroadcastSink> Supervisor<S> {
                 session_id,
                 &Event::BackgroundTaskFinished {
                     task_id,
+                    // Tracking ended; this does not prove the process died.
+                    status: Some(crate::acp::state::BackgroundTaskStatus::Stopped),
+                    exit_code: None,
                     ended_at: Some(crate::time::Timestamp::now()),
                 },
             )
@@ -437,6 +471,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 session_id,
                 &Event::Stopped {
                     reason: "user_stopped".to_owned(),
+                    initiator: None,
                 },
             )
             .1
@@ -445,6 +480,19 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
         Ok(())
     }
+    /// A running lease for `session_id`, as a live worker would hold.
+    #[cfg(test)]
+    pub(crate) fn admit_running_for_test(&self, session_id: &str) -> Lease {
+        let mut lifecycle = lock_recover(&self.lifecycle);
+        let lease = lifecycle
+            .admit(session_id, crate::acp::runner_lifecycle::ResumeKind::Spawn)
+            .expect("admit a test lease");
+        lifecycle
+            .install(&lease, None)
+            .expect("install a test lease");
+        lease
+    }
+
     pub(crate) fn capture_retirement(
         &self,
         session_id: &str,
@@ -525,8 +573,19 @@ impl<S: BroadcastSink> Supervisor<S> {
         target: &RetirementTarget,
         deadline: Duration,
     ) -> Result<(), SupervisorError> {
+        self.shutdown_captured_and_wait_with_initiator(session_id, target, deadline, None)
+            .await
+    }
+
+    pub(crate) async fn shutdown_captured_and_wait_with_initiator(
+        &self,
+        session_id: &str,
+        target: &RetirementTarget,
+        deadline: Duration,
+        initiator: Option<String>,
+    ) -> Result<(), SupervisorError> {
         self.cancel_restart_request(session_id).await;
-        self.shutdown_and_wait_with_policy(session_id, deadline, false, Some(target))
+        self.shutdown_and_wait_with_policy(session_id, deadline, false, Some(target), initiator)
             .await
     }
 
@@ -541,10 +600,16 @@ impl<S: BroadcastSink> Supervisor<S> {
     ) -> Result<(), SupervisorError> {
         self.shutdown_and_wait_with_pending_cancellation(
             session_id,
+            "user_stopped",
             deadline,
             false,
             Some(target),
-            false,
+            StopPolicy {
+                cancel_pending: false,
+                terminal: StopTerminal::Publish,
+                keeps_carried: false,
+                initiator: None,
+            },
         )
         .await
     }
@@ -555,7 +620,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         deadline: Duration,
     ) -> Result<(), SupervisorError> {
         self.cancel_restart_request(session_id).await;
-        self.shutdown_and_wait_with_policy(session_id, deadline, true, Some(target))
+        self.shutdown_and_wait_with_policy(session_id, deadline, true, Some(target), None)
             .await
     }
     /// Stop a worker, keeping its agent-side transcript resumable.
@@ -607,7 +672,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         deadline: Duration,
     ) -> Result<(), SupervisorError> {
         self.cancel_restart_request(session_id).await;
-        self.shutdown_and_wait_with_policy(session_id, deadline, true, None)
+        self.shutdown_and_wait_with_policy(session_id, deadline, true, None, None)
             .await
     }
 
@@ -618,8 +683,32 @@ impl<S: BroadcastSink> Supervisor<S> {
         deadline: Duration,
     ) -> Result<(), SupervisorError> {
         self.cancel_restart_request(session_id).await;
-        self.shutdown_and_wait_with_policy(session_id, deadline, false, None)
+        self.shutdown_and_wait_with_policy(session_id, deadline, false, None, None)
             .await
+    }
+
+    /// [`Self::shutdown_and_wait`] for a session parked on a usage limit: the
+    /// closing `Stopped` is `rate_limited`, so the park stands.
+    pub(crate) async fn shutdown_parked_and_wait(
+        &self,
+        session_id: &str,
+        deadline: Duration,
+    ) -> Result<(), SupervisorError> {
+        self.cancel_restart_request(session_id).await;
+        self.shutdown_and_wait_with_pending_cancellation(
+            session_id,
+            "rate_limited",
+            deadline,
+            false,
+            None,
+            StopPolicy {
+                cancel_pending: true,
+                terminal: StopTerminal::Publish,
+                keeps_carried: false,
+                initiator: None,
+            },
+        )
+        .await
     }
 
     /// Internal restart teardown preserves the claim that protects the stop/start sequence.
@@ -628,6 +717,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         session_id: &str,
         deadline: Duration,
         restart: &RestartRequestGuard,
+        terminal: StopTerminal,
     ) -> Result<(), SupervisorError> {
         if restart.session_id() != session_id {
             return Err(SupervisorError::RestartInProgress(session_id.to_string()));
@@ -635,8 +725,20 @@ impl<S: BroadcastSink> Supervisor<S> {
         if restart.is_cancelled() {
             return Err(SupervisorError::spawn_cancelled(session_id));
         }
-        self.shutdown_and_wait_with_policy(session_id, deadline, false, None)
-            .await
+        self.shutdown_and_wait_with_pending_cancellation(
+            session_id,
+            "user_stopped",
+            deadline,
+            false,
+            None,
+            StopPolicy {
+                cancel_pending: true,
+                terminal,
+                keeps_carried: true,
+                initiator: None,
+            },
+        )
+        .await
     }
 
     async fn shutdown_and_wait_with_policy(
@@ -645,13 +747,20 @@ impl<S: BroadcastSink> Supervisor<S> {
         deadline: Duration,
         delete_adapter_state: bool,
         expected: Option<&RetirementTarget>,
+        initiator: Option<String>,
     ) -> Result<(), SupervisorError> {
         self.shutdown_and_wait_with_pending_cancellation(
             session_id,
+            "user_stopped",
             deadline,
             delete_adapter_state,
             expected,
-            true,
+            StopPolicy {
+                cancel_pending: true,
+                terminal: StopTerminal::Publish,
+                keeps_carried: false,
+                initiator,
+            },
         )
         .await
     }
@@ -659,10 +768,11 @@ impl<S: BroadcastSink> Supervisor<S> {
     async fn shutdown_and_wait_with_pending_cancellation(
         &self,
         session_id: &str,
+        stop_reason: &str,
         deadline: Duration,
         delete_adapter_state: bool,
         expected: Option<&RetirementTarget>,
-        cancel_pending: bool,
+        policy: StopPolicy,
     ) -> Result<(), SupervisorError> {
         let record_before = if expected.is_none() {
             worker_registry::load_strict(session_id).map_err(|error| {
@@ -677,11 +787,11 @@ impl<S: BroadcastSink> Supervisor<S> {
         let stopped = self
             .shutdown_with_reason_and_pending_cancellation(
                 session_id,
-                "user_stopped",
+                stop_reason,
                 delete_adapter_state,
                 expected,
                 None,
-                cancel_pending,
+                policy,
             )
             .await;
         // The existing synchronous teardown grace precedes the settlement wait.
@@ -757,7 +867,12 @@ impl<S: BroadcastSink> Supervisor<S> {
             delete_adapter_state,
             expected,
             observed,
-            true,
+            StopPolicy {
+                cancel_pending: true,
+                terminal: StopTerminal::Publish,
+                keeps_carried: false,
+                initiator: None,
+            },
         )
         .await
     }
@@ -769,8 +884,86 @@ impl<S: BroadcastSink> Supervisor<S> {
         delete_adapter_state: bool,
         expected: Option<&RetirementTarget>,
         observed: Option<(&Lease, u64)>,
-        cancel_pending: bool,
+        policy: StopPolicy,
     ) -> Result<(), SupervisorError> {
+        let StopPolicy {
+            cancel_pending,
+            terminal,
+            keeps_carried,
+            initiator,
+        } = policy;
+        // A real stop owns the Stopped of prompts a restart is still carrying.
+        // The winner claims it on the debt (a Handoff debt keeps its own) under
+        // the carrier's lock, so a stop arriving meanwhile publishes nothing; a
+        // failed write reopens the debt for the retry.
+        let lease = lock_recover(&self.lifecycle).current_lease(session_id);
+        let debt_publishes = lease
+            .as_ref()
+            .and_then(|lease| lease.pending_stop_completion())
+            .is_some_and(|debt| debt.terminal == StopTerminal::Publish);
+        let claim = |orphan: Option<&OrphanStop>| {
+            if let (false, Some(lease)) = (debt_publishes, &lease) {
+                lease.owe_stop_completion_with_initiator(
+                    Some("user_stopped"),
+                    orphan.map_or(initiator.as_deref(), |owed| {
+                        owed.initiator.as_deref().or(initiator.as_deref())
+                    }),
+                    StopTerminal::Published,
+                );
+            }
+        };
+        let (carried, orphan) =
+            if terminal == StopTerminal::Publish && observed.is_none() && !keeps_carried {
+                self.drop_carried_prompts(
+                    session_id,
+                    expected.and_then(|target| target.lease.as_ref()),
+                    true,
+                    claim,
+                )
+            } else {
+                (false, None)
+            };
+        let terminal = if carried && !debt_publishes {
+            let reason = "user_stopped";
+            let initiator = orphan
+                .as_ref()
+                .and_then(|owed| owed.initiator.clone())
+                .or_else(|| initiator.clone());
+            let persisted = super::publish_next_persisted(
+                self.sink.as_ref(),
+                &self.next_seqs,
+                session_id,
+                &Event::Stopped {
+                    reason: reason.into(),
+                    initiator: initiator.clone(),
+                },
+            )
+            .1;
+            if persisted {
+                StopTerminal::Published
+            } else {
+                #[cfg(test)]
+                if let Some(hook) = self.claim_reopen_hook.lock().unwrap().take() {
+                    hook();
+                }
+                // Reopen first, then see whether the lease retired: a retired
+                // lease has no retry, so whoever wins its debt owns the Stopped.
+                if let Some(lease) = &lease {
+                    lease.reopen_published_claim();
+                }
+                match &lease {
+                    Some(lease) => self.park_if_retired(session_id, lease),
+                    None => {
+                        lock_recover(&self.orphan_stops)
+                            .entry(session_id.to_string())
+                            .or_insert(OrphanStop::with_initiator(reason, initiator));
+                    }
+                }
+                terminal
+            }
+        } else {
+            terminal
+        };
         // Close the request lane before inspecting lifecycle state. Pending
         // spawns must observe the stop while they still wait on submission or
         // instance guards; admitted launches are cancelled by their Lease.
@@ -778,11 +971,13 @@ impl<S: BroadcastSink> Supervisor<S> {
             None
         } else if cancel_pending {
             Some(
-                self.begin_stop_request(
+                self.begin_stop_request_with(
                     session_id,
                     stop_reason,
                     expected.and_then(|target| target.lease.as_ref()),
                     expected.is_some(),
+                    terminal,
+                    initiator.as_deref(),
                 )
                 .await,
             )
@@ -819,7 +1014,13 @@ impl<S: BroadcastSink> Supervisor<S> {
                     }
                 }
             }
-            lifecycle.begin_stop(session_id, stop_reason, delete_adapter_state)
+            lifecycle.begin_stop_with_initiator(
+                session_id,
+                stop_reason,
+                initiator.as_deref(),
+                delete_adapter_state,
+                terminal,
+            )
         };
         match decision {
             StopDecision::TearDown { lease, identity } => {
@@ -911,7 +1112,13 @@ impl<S: BroadcastSink> Supervisor<S> {
                             }
                         }
                         // Adopt first, then record the same stop reason/deletion debt.
-                        let _ = table.begin_stop(session_id, stop_reason, delete_adapter_state);
+                        let _ = table.begin_stop_with_initiator(
+                            session_id,
+                            stop_reason,
+                            initiator.as_deref(),
+                            delete_adapter_state,
+                            terminal,
+                        );
                     }
                     lease
                 };
@@ -981,8 +1188,45 @@ impl<S: BroadcastSink> Supervisor<S> {
         .await;
     }
 
+    /// Publishes a `Stopped` owed with no lease. Admission settles it before
+    /// installing a replacement, so an entry met under a live lease belongs to
+    /// that lease's drain, which settles it before an in-place respawn: it
+    /// stays owed here. The caller holds the worker gate.
+    /// Returns false while the entry is still owed: a failed write, or a
+    /// settle in flight elsewhere that may yet fail.
+    pub(super) fn settle_orphan_stop(&self, session_id: &str) -> bool {
+        let owed = lock_recover(&self.orphan_stops).contains_key(session_id);
+        if owed && lock_recover(&self.lifecycle).phase(session_id) != WorkerPhase::Absent {
+            return false;
+        }
+        settle_orphan_entry(
+            &self.orphan_stops,
+            self.sink.as_ref(),
+            &self.next_seqs,
+            session_id,
+        )
+    }
+
+    /// Settles the `Stopped` owed for one session. False while it stays owed.
+    pub(crate) async fn settle_owed_stop(&self, session_id: &str) -> bool {
+        // The worker gate excludes admission between the lease check and the append.
+        let _workers = self.workers.lock().await;
+        self.settle_orphan_stop(session_id)
+    }
+
+    #[cfg(test)]
+    fn finish_orphan_stop(&self, session_id: &str, settled: bool) {
+        finish_orphan_entry(&self.orphan_stops, session_id, settled);
+    }
+
     /// Drive every parked teardown once more.
     pub async fn retry_pending_teardowns(&self) {
+        let owed: Vec<_> = lock_recover(&self.orphan_stops).keys().cloned().collect();
+        for id in owed {
+            // The worker gate excludes admission between the lease check and the append.
+            let _workers = self.workers.lock().await;
+            self.settle_orphan_stop(&id);
+        }
         let ids = lock_recover(&self.lifecycle).retry_ids_after(TEARDOWN_ORPHAN_GRACE);
         for id in ids {
             let claim = lock_recover(&self.lifecycle).claim_retry(&id, TEARDOWN_ORPHAN_GRACE);
@@ -1125,20 +1369,53 @@ impl<S: BroadcastSink> Supervisor<S> {
         restart_pending
     }
 
+    /// Candidates with their containers probed, outside both locks and side by side.
     async fn reap_candidates(&self) -> Vec<ReapCandidate> {
+        let candidates = self.disowned_candidates().await;
+        let probed =
+            futures_util::future::join_all(candidates.iter().map(|(_, container)| async {
+                match container {
+                    Some(name) => Some(probe_sandbox_container(name.clone()).await),
+                    None => None,
+                }
+            }))
+            .await;
+        candidates
+            .into_iter()
+            .zip(probed)
+            .map(|((candidate, _), container_state)| ReapCandidate {
+                container_state,
+                ..candidate
+            })
+            .collect()
+    }
+
+    /// Each candidate with the container worth probing: none when a stop or a restart of its
+    /// runner was asked for, since the answer would be ignored.
+    async fn disowned_candidates(&self) -> Vec<(ReapCandidate, Option<String>)> {
         let workers = self.workers.lock().await;
         let table = lock_recover(&self.lifecycle);
         workers
             .iter()
             .filter(|(_, h)| !is_test_worker(h))
-            .filter_map(|(id, _)| {
-                table.running(id).map(|(lease, identity)| ReapCandidate {
+            .filter_map(|(id, handle)| {
+                let (lease, identity) = table.running(id)?;
+                if !registry_disowns(id, identity) {
+                    return None;
+                }
+                let generation = identity.map_or(0, |identity| identity.generation);
+                let container = handle.container.clone().filter(|_| {
+                    !worker_registry::stop_requested(id)
+                        && worker_registry::peek_restart_marker(id) != Some(generation)
+                });
+                let candidate = ReapCandidate {
                     id: id.clone(),
                     lease,
                     identity,
-                })
+                    container_state: None,
+                };
+                Some((candidate, container))
             })
-            .filter(|c| registry_disowns(&c.id, c.identity))
             .collect()
     }
 
@@ -1148,6 +1425,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             id,
             lease,
             identity,
+            container_state,
         } = candidate;
         let is_restart = {
             let mut workers = self.workers.lock().await;
@@ -1182,6 +1460,17 @@ impl<S: BroadcastSink> Supervisor<S> {
         };
         info!(target: "acp.supervisor", session = %id, reason,
                 "registry entry gone while worker handle live; tearing down");
+        if !is_restart
+            && container_state == Some(ContainerState::Gone)
+            && !worker_registry::stop_requested(&id)
+        {
+            super::publish_next_persisted(
+                &*self.sink,
+                &self.next_seqs,
+                &id,
+                &container_gone_error(),
+            );
+        }
         retire_registered_clients(&self.lifecycle, &lease).await;
         let settlement = tear_down_lease(&*self.process_control, &lease, false).await;
         self.settle_sweeping_if_owed(&lease, settlement).await;
@@ -1211,6 +1500,7 @@ struct ReapCandidate {
     id: String,
     lease: Lease,
     identity: Option<RunnerIdentity>,
+    container_state: Option<ContainerState>,
 }
 
 fn registry_disowns(session_id: &str, identity: Option<RunnerIdentity>) -> bool {
@@ -1561,6 +1851,75 @@ pub(super) async fn settle_sweeping_if_owed<S: BroadcastSink>(
     notify.notify_waiters();
 }
 
+/// A `Stopped` owed with no lease. `in_flight` marks a settle claimed by one
+/// consumer; `reason` is what the settle publishes.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct OrphanStop {
+    pub(super) in_flight: bool,
+    pub(super) reason: &'static str,
+    pub(super) initiator: Option<String>,
+}
+
+impl OrphanStop {
+    pub(super) fn owed(reason: &'static str) -> Self {
+        Self::with_initiator(reason, None)
+    }
+
+    pub(super) fn with_initiator(reason: &'static str, initiator: Option<String>) -> Self {
+        Self {
+            in_flight: false,
+            reason,
+            initiator,
+        }
+    }
+}
+
+pub(super) type OrphanStops = std::sync::Mutex<std::collections::HashMap<String, OrphanStop>>;
+
+/// Claims and publishes the `Stopped` owed in `orphans` for `session_id`.
+/// False while it is still owed: a failed write, or a claim held elsewhere.
+pub(super) fn settle_orphan_entry<S: BroadcastSink + ?Sized>(
+    orphans: &OrphanStops,
+    sink: &S,
+    seqs: &super::SeqMap,
+    session_id: &str,
+) -> bool {
+    let (claimed, reason, initiator) = match lock_recover(orphans).get_mut(session_id) {
+        None => return true,
+        Some(owed) => (
+            !std::mem::replace(&mut owed.in_flight, true),
+            owed.reason,
+            owed.initiator.clone(),
+        ),
+    };
+    if !claimed {
+        return false;
+    }
+    let settled = super::publish_next_persisted(
+        sink,
+        seqs,
+        session_id,
+        &Event::Stopped {
+            reason: reason.into(),
+            initiator,
+        },
+    )
+    .1;
+    finish_orphan_entry(orphans, session_id, settled);
+    settled
+}
+
+/// Ends a claimed settle. A failed one re-parks only an entry a forget has
+/// not removed meanwhile.
+fn finish_orphan_entry(orphans: &OrphanStops, session_id: &str, settled: bool) {
+    let mut orphans = lock_recover(orphans);
+    if settled {
+        orphans.remove(session_id);
+    } else if let Some(owed) = orphans.get_mut(session_id) {
+        owed.in_flight = false;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::test_support::*;
@@ -1569,7 +1928,6 @@ mod tests {
     use super::*;
     use crate::acp::acp_client::{AcpError, SpawnConfig};
     use crate::acp::runner_lifecycle::test_support::FakeProcessControl;
-    use crate::acp::runner_lifecycle::WorkerPhase;
     use crate::acp::state::AcpSessionId;
     use std::sync::Arc;
 
@@ -1607,6 +1965,750 @@ mod tests {
         fn unresolved_background_agent_ids(&self, id: &str) -> Vec<String> {
             self.inner.unresolved_background_agent_ids(id)
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn carried_prompts_get_exactly_one_stopped_from_a_stop_and_a_pending_debt() {
+        let _home = isolate_home();
+        for debt_first in [true, false] {
+            let (sink, store, _rx, _store_tmp) = channel_sink();
+            let sup = Supervisor::new(sink);
+            let id = "one-owner-of-stopped";
+            let (client, _client_tx) =
+                crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
+            sup.test_install_handle(id, client, WorkerKind::Attached, None)
+                .await;
+            let lease = sup.test_current_lease(id).expect("worker installed");
+            let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["a"]);
+            lease.set_carried_prompts(carried.clone());
+            if debt_first {
+                lease.owe_stop_completion_with(Some("user_stopped"), StopTerminal::Publish);
+            }
+            sup.shutdown(id).await.unwrap();
+            sup.retry_pending_teardowns().await;
+            let stopped: Vec<_> = store
+                .replay_from(id, 0)
+                .into_iter()
+                .filter_map(|(_, event)| match event {
+                    Event::Stopped { reason, .. } => Some(reason),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(stopped, ["user_stopped"], "debt_first: {debt_first}");
+            assert!(carried.take().is_empty());
+        }
+    }
+
+    /// A second stop arriving while the first's `Stopped` write is paused
+    /// finds the claim, and a failed write is retried once from the orphans.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn a_second_stop_during_a_paused_stopped_write_leaves_one_stopped() {
+        enum Pause {
+            /// The inline `Stopped` write itself.
+            Write,
+            /// A failed write, before its claim is reopened.
+            ClaimReopen,
+        }
+        struct Case {
+            name: &'static str,
+            fail_write: bool,
+            pause: Pause,
+            /// A teardown pass runs while the write is paused.
+            retry_mid_write: bool,
+            retries_after: usize,
+        }
+        let cases = [
+            Case {
+                name: "second stop mid-write publishes nothing",
+                fail_write: false,
+                pause: Pause::Write,
+                retry_mid_write: true,
+                retries_after: 1,
+            },
+            Case {
+                name: "failed write after retirement is retried from the orphans",
+                fail_write: true,
+                pause: Pause::Write,
+                retry_mid_write: false,
+                retries_after: 1,
+            },
+            Case {
+                name: "lease retiring before the claim reopens",
+                fail_write: true,
+                pause: Pause::ClaimReopen,
+                retry_mid_write: false,
+                retries_after: 2,
+            },
+        ];
+        let _home = isolate_home();
+        for case in cases {
+            let (inner, store, _rx, _store_tmp) = channel_sink();
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let paused: Box<dyn FnOnce() + Send> = Box::new(move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            let (write_hook, reopen_hook): (Box<dyn FnOnce() + Send>, _) = match case.pause {
+                Pause::Write => (paused, None),
+                Pause::ClaimReopen => (Box::new(|| {}), Some(paused)),
+            };
+            let sink = Arc::new(StoppedHook {
+                inner,
+                hook: std::sync::Mutex::new(Some(write_hook)),
+                fail_hooked_write: case.fail_write,
+            });
+            let sup = Arc::new(Supervisor::new(sink));
+            let id = "paused-stopped-write";
+            let (client, _client_tx) =
+                crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
+            let lease = sup
+                .test_install_handle(id, client, WorkerKind::Attached, None)
+                .await;
+            lease.set_carried_prompts(crate::acp::acp_client::CarriedPrompts::for_test(&["a"]));
+            if let Some(hook) = reopen_hook {
+                *sup.claim_reopen_hook.lock().unwrap() = Some(hook);
+            }
+            let first = {
+                let sup = Arc::clone(&sup);
+                tokio::spawn(async move { sup.shutdown(id).await })
+            };
+            tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+                .await
+                .unwrap();
+            // The first stop is paused with its claim recorded.
+            sup.shutdown(id).await.unwrap();
+            if case.retry_mid_write {
+                sup.retry_pending_teardowns().await;
+            }
+            release_tx.send(()).unwrap();
+            // The second stop already tore the worker down.
+            let _ = first.await.unwrap();
+            for _ in 0..case.retries_after {
+                sup.retry_pending_teardowns().await;
+            }
+            let stopped: Vec<_> = store
+                .replay_from(id, 0)
+                .into_iter()
+                .filter_map(|(_, event)| match event {
+                    Event::Stopped { reason, .. } => Some(reason),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(stopped, ["user_stopped"], "{}", case.name);
+        }
+    }
+
+    /// A stop racing the abandon, mid-write, finds nothing left to own.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn abandoning_carried_prompts_excludes_a_concurrent_stop() {
+        let _home = isolate_home();
+        let (inner, store, _rx, _store_tmp) = channel_sink();
+        let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["a"]);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (raced_tx, raced_rx) = std::sync::mpsc::channel();
+        let racer = carried.clone();
+        let sink = Arc::new(StoppedHook {
+            inner,
+            hook: std::sync::Mutex::new(Some(Box::new(move || {
+                std::thread::spawn(move || {
+                    started_tx.send(()).unwrap();
+                    let _ = raced_tx.send(racer.close_and_clear());
+                });
+                // The racer is running; it can finish only after the write.
+                started_rx
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("the racing stop starts");
+            }))),
+            fail_hooked_write: false,
+        });
+        let sup = Supervisor::new(sink);
+        sup.abandon_carried_prompts("racing-stop", &carried);
+        let owned = raced_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the racing stop finishes once the write does");
+        assert!(!owned, "a second owner");
+        let stopped = store
+            .replay_from("racing-stop", 0)
+            .into_iter()
+            .filter(|(_, event)| matches!(event, Event::Stopped { .. }))
+            .count();
+        assert_eq!(stopped, 1);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_inline_published_stop_leaves_no_second_stopped_to_a_pending_debt() {
+        let _home = isolate_home();
+        let (sink, store, _rx, _store_tmp) = channel_sink();
+        let sup = Supervisor::new(sink);
+        let id = "inline-published";
+        let (client, _client_tx) =
+            crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
+        let lease = sup
+            .test_install_handle(id, client, WorkerKind::Attached, None)
+            .await;
+        lease.owe_stop_completion_with(Some("user_stopped"), StopTerminal::Publish);
+        lease.owe_stop_completion_with(Some("user_stopped"), StopTerminal::Published);
+        sup.shutdown(id).await.unwrap();
+        let stopped = store
+            .replay_from(id, 0)
+            .into_iter()
+            .filter(|(_, event)| matches!(event, Event::Stopped { .. }))
+            .count();
+        assert_eq!(stopped, 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_stale_stop_leaves_a_replacements_carried_prompts_alone() {
+        let _home = isolate_home();
+        for stale in [true, false] {
+            let (sink, store, _rx, _store_tmp) = channel_sink();
+            let sup = Supervisor::new(sink);
+            let id = "stale-stop";
+            let fake = || crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
+            let (client, _tx_a) = fake();
+            let retired = sup
+                .test_install_handle(id, client, WorkerKind::Attached, None)
+                .await;
+            sup.test_remove_worker(id).await;
+            let (client, _tx_b) = fake();
+            let current = sup
+                .test_install_handle(id, client, WorkerKind::Attached, None)
+                .await;
+            let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["a"]);
+            current.set_carried_prompts(carried.clone());
+            let target = RetirementTarget {
+                lease: Some(if stale { retired } else { current }),
+                identity: None,
+                scopes: Vec::new(),
+                prime: crate::acp::runner_lifecycle::PrimeOwnership::NotPrime,
+                journalled: false,
+            };
+            let result = sup
+                .shutdown_captured_and_wait(id, &target, std::time::Duration::from_secs(5))
+                .await;
+            let stopped = store
+                .replay_from(id, 0)
+                .into_iter()
+                .filter(|(_, event)| matches!(event, Event::Stopped { .. }))
+                .count();
+            if stale {
+                assert!(result.is_err(), "{result:?}");
+                assert!(!carried.is_empty());
+                assert_eq!(stopped, 0);
+            } else {
+                result.unwrap();
+                assert!(carried.is_empty());
+                assert_eq!(stopped, 1);
+            }
+        }
+    }
+
+    /// A failed abandon append is retried once: by the periodic pass with no
+    /// lease, or through the lease's stop debt.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_abandon_append_is_retried_once() {
+        let _home = isolate_home();
+        for with_lease in [false, true] {
+            let (inner, store, _rx, _store_tmp) = channel_sink();
+            let sink = Arc::new(CompletionAppendFailure {
+                inner,
+                fail_stopped: true,
+                failed: std::sync::atomic::AtomicBool::new(false),
+            });
+            let sup = Supervisor::new(sink);
+            let id = "abandoned-carried";
+            let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["a"]);
+            if with_lease {
+                let (client, _client_tx) =
+                    crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
+                let lease = sup
+                    .test_install_handle(id, client, WorkerKind::Attached, None)
+                    .await;
+                sup.abandon_carried_prompts(id, &carried);
+                let debt = lease.pending_stop_completion().expect("Stopped is owed");
+                assert_eq!(debt.terminal, StopTerminal::Publish);
+                sup.shutdown(id).await.unwrap();
+            } else {
+                sup.abandon_carried_prompts(id, &carried);
+            }
+            sup.retry_pending_teardowns().await;
+            let stopped = || {
+                store
+                    .replay_from(id, 0)
+                    .into_iter()
+                    .filter(|(_, event)| matches!(event, Event::Stopped { .. }))
+                    .count()
+            };
+            assert_eq!(stopped(), 1, "with_lease: {with_lease}");
+            assert!(carried.is_empty());
+            sup.retry_pending_teardowns().await;
+            assert_eq!(stopped(), 1, "with_lease: {with_lease}");
+        }
+    }
+
+    /// A lease retiring during a failed abandon write hands its Stopped debt
+    /// to the orphan retry, once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn a_lease_retiring_during_a_failed_abandon_write_is_retried_once() {
+        let _home = isolate_home();
+        let (inner, store, _rx, _store_tmp) = channel_sink();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let sink = Arc::new(StoppedHook {
+            inner,
+            hook: std::sync::Mutex::new(Some(Box::new(move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            }))),
+            fail_hooked_write: true,
+        });
+        let sup = Arc::new(Supervisor::new(sink));
+        let id = "abandon-retired";
+        let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["a"]);
+        let (client, _client_tx) =
+            crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
+        sup.test_install_handle(id, client, WorkerKind::Attached, None)
+            .await;
+        let abandon = {
+            let (sup, carried) = (Arc::clone(&sup), carried.clone());
+            tokio::task::spawn_blocking(move || sup.abandon_carried_prompts(id, &carried))
+        };
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+            .await
+            .unwrap();
+        sup.test_remove_worker(id).await;
+        release_tx.send(()).unwrap();
+        abandon.await.unwrap();
+        sup.retry_pending_teardowns().await;
+        sup.retry_pending_teardowns().await;
+        let stopped = store
+            .replay_from(id, 0)
+            .into_iter()
+            .filter_map(|(_, event)| match event {
+                Event::Stopped { reason, .. } => Some(reason),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(stopped, ["user_stopped"]);
+    }
+
+    /// Deleting a session drops its owed `Stopped`.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn forgetting_a_session_drops_its_orphaned_stopped() {
+        let _home = isolate_home();
+        let (inner, _store, _rx, _store_tmp) = channel_sink();
+        let sup = Supervisor::new(inner);
+        let id = "orphan-deleted";
+        lock_recover(&sup.orphan_stops).insert(id.into(), OrphanStop::owed("user_stopped"));
+        sup.forget_session(id).unwrap();
+        assert!(lock_recover(&sup.orphan_stops).is_empty());
+    }
+
+    /// A failed append of an orphaned `Stopped`, from a stop's inline write
+    /// or the periodic drain, stays owed for the next pass, which publishes
+    /// it once.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_orphan_append_keeps_the_stopped_owed() {
+        let _home = isolate_home();
+        for via_stop in [true, false] {
+            let (inner, store, _rx, _store_tmp) = channel_sink();
+            let sink = Arc::new(CompletionAppendFailure {
+                inner,
+                fail_stopped: true,
+                failed: std::sync::atomic::AtomicBool::new(false),
+            });
+            let sup = Supervisor::new(sink.clone());
+            let id = "orphan-append-failure";
+            lock_recover(&sup.orphan_stops).insert(
+                id.into(),
+                OrphanStop::with_initiator("user_stopped", Some("reaper".into())),
+            );
+            if via_stop {
+                let _ = sup.shutdown(id).await;
+            } else {
+                sup.retry_pending_teardowns().await;
+            }
+            assert!(
+                sink.failed.load(std::sync::atomic::Ordering::SeqCst),
+                "via_stop: {via_stop}"
+            );
+            assert!(lock_recover(&sup.orphan_stops).contains_key(id));
+            assert!(store.replay_from(id, 0).is_empty());
+            sup.retry_pending_teardowns().await;
+            assert!(lock_recover(&sup.orphan_stops).is_empty());
+            let stopped: Vec<_> = store
+                .replay_from(id, 0)
+                .into_iter()
+                .filter_map(|(_, event)| match event {
+                    Event::Stopped { initiator, .. } => Some(initiator),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(stopped, vec![Some("reaper".into())], "via_stop: {via_stop}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_user_stop_supersedes_a_non_user_orphan() {
+        let _home = isolate_home();
+        let (sink, store, _rx, _tmp) = channel_sink();
+        let sup = Supervisor::new(sink);
+        let id = "orphan-user-stop-supersedes-rate-limit";
+        lock_recover(&sup.orphan_stops).insert(id.into(), OrphanStop::owed("rate_limited"));
+
+        sup.shutdown_and_wait_with_policy(
+            id,
+            Duration::from_secs(5),
+            false,
+            None,
+            Some("cos-reaper".into()),
+        )
+        .await
+        .expect("workerless user stop");
+
+        assert!(store.replay_from(id, 0).iter().any(|(_, event)| {
+            matches!(
+                event,
+                Event::Stopped { reason, initiator }
+                    if reason == "user_stopped" && initiator.as_deref() == Some("cos-reaper")
+            )
+        }));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn force_end_does_not_discard_an_attributed_orphan() {
+        let _home = isolate_home();
+        let (sink, store, _rx, _tmp) = channel_sink();
+        let sup = Supervisor::new(sink);
+        let id = "orphan-force-end";
+        lock_recover(&sup.orphan_stops).insert(
+            id.into(),
+            OrphanStop::with_initiator("user_stopped", Some("reaper".into())),
+        );
+        sup.force_end_turn(id).await;
+        sup.retry_pending_teardowns().await;
+        assert!(store.replay_from(id, 0).iter().any(|(_, event)| matches!(
+            event,
+            Event::Stopped { reason, initiator }
+                if reason == "user_stopped" && initiator.as_deref() == Some("reaper")
+        )));
+    }
+
+    /// One consumer owns an orphan at a time, and a forget mid-settle sticks.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_orphaned_stopped_has_one_owner_and_a_forget_sticks() {
+        let _home = isolate_home();
+        let (inner, store, _rx, _store_tmp) = channel_sink();
+        let sup = Supervisor::new(inner);
+        let id = "orphan-owned";
+        lock_recover(&sup.orphan_stops).insert(
+            id.into(),
+            OrphanStop {
+                in_flight: true,
+                ..OrphanStop::owed("user_stopped")
+            },
+        );
+        // A settle is in flight: neither another drain nor a stop takes it.
+        sup.settle_orphan_stop(id);
+        let _ = sup.shutdown(id).await;
+        assert!(store.replay_from(id, 0).is_empty());
+        // A failed settle re-parks its entry, unless a forget removed it.
+        sup.finish_orphan_stop(id, false);
+        assert_eq!(
+            lock_recover(&sup.orphan_stops).get(id),
+            Some(&OrphanStop::owed("user_stopped"))
+        );
+        sup.forget_session(id).unwrap();
+        lock_recover(&sup.orphan_stops).insert(
+            id.into(),
+            OrphanStop {
+                in_flight: true,
+                ..OrphanStop::owed("user_stopped")
+            },
+        );
+        sup.forget_session(id).unwrap();
+        sup.finish_orphan_stop(id, false);
+        assert!(lock_recover(&sup.orphan_stops).is_empty());
+    }
+
+    /// Admission waits for the drain's lease check and append, so the old
+    /// `Stopped` never lands after the replacement exists.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn the_orphan_drain_holds_the_admission_gate_through_its_append() {
+        let _home = isolate_home();
+        let (inner, store, _rx, _store_tmp) = channel_sink();
+        let sup = Arc::new(Supervisor::new(inner));
+        let id = "orphan-admission";
+        lock_recover(&sup.orphan_stops).insert(id.into(), OrphanStop::owed("user_stopped"));
+        let gate = sup.workers.lock().await;
+        let drain = {
+            let sup = Arc::clone(&sup);
+            tokio::spawn(async move { sup.retry_pending_teardowns().await })
+        };
+        tokio::task::yield_now().await;
+        // Admission lands while the drain waits on the gate.
+        lock_recover(&sup.lifecycle)
+            .admit(id, ResumeKind::Spawn)
+            .unwrap();
+        drop(gate);
+        drain.await.unwrap();
+        assert!(store.replay_from(id, 0).is_empty());
+    }
+
+    /// An entry met under a live lease stays owed for that lease's drain: the
+    /// pass neither publishes it nor drops it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_teardown_pass_leaves_an_orphan_owed_under_a_live_lease() {
+        let _home = isolate_home();
+        let (inner, store, _rx, _store_tmp) = channel_sink();
+        let sup = Supervisor::new(inner);
+        let id = "orphan-live-lease";
+        lock_recover(&sup.orphan_stops).insert(id.into(), OrphanStop::owed("user_stopped"));
+        let (client, _client_tx) =
+            crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
+        sup.test_install_handle(id, client, WorkerKind::Attached, None)
+            .await;
+        sup.retry_pending_teardowns().await;
+        assert_eq!(
+            lock_recover(&sup.orphan_stops).get(id),
+            Some(&OrphanStop::owed("user_stopped"))
+        );
+        assert!(store.replay_from(id, 0).is_empty());
+    }
+
+    async fn admit_replacement(
+        sup: &Supervisor<impl BroadcastSink>,
+        id: &str,
+    ) -> super::super::ResumeReservation {
+        match sup
+            .begin_resume(
+                id,
+                ResumeKind::Spawn,
+                crate::process::worker_registry::ResumeAuthority::Automatic,
+            )
+            .await
+        {
+            Ok(ResumeReservationOutcome::Reserved(reservation)) => reservation,
+            other => panic!("expected an admission, got {:?}", other.map(|_| ())),
+        }
+    }
+
+    fn stopped_count(store: &crate::acp::event_store::EventStore, id: &str) -> usize {
+        store
+            .replay_from(id, 0)
+            .into_iter()
+            .filter(|(_, event)| matches!(event, Event::Stopped { .. }))
+            .count()
+    }
+
+    /// An idle replacement still gets the old turns' `Stopped` ahead of its
+    /// own first event, once, whether or not the drain runs afterwards.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn admitting_a_replacement_settles_the_orphaned_stopped_first() {
+        let _home = isolate_home();
+        let (inner, store, _rx, _store_tmp) = channel_sink();
+        let sup = Supervisor::new(inner);
+        let id = "orphan-admit";
+        lock_recover(&sup.orphan_stops).insert(id.into(), OrphanStop::owed("user_stopped"));
+        let _reservation = admit_replacement(&sup, id).await;
+        assert!(lock_recover(&sup.orphan_stops).is_empty());
+        sup.publish_next(id, &crate::acp::state::test_support::prompt("first turn"));
+        sup.retry_pending_teardowns().await;
+        let kinds: Vec<_> = store
+            .replay_from(id, 0)
+            .into_iter()
+            .map(|(_, event)| matches!(event, Event::Stopped { .. }))
+            .collect();
+        assert_eq!(kinds.first(), Some(&true), "{kinds:?}");
+        assert_eq!(stopped_count(&store, id), 1);
+    }
+
+    /// Admission and the drain contend for one gate: whichever wins, the
+    /// `Stopped` is published once.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn admission_racing_the_orphan_drain_publishes_one_stopped() {
+        let _home = isolate_home();
+        for drain_first in [true, false] {
+            let (inner, store, _rx, _store_tmp) = channel_sink();
+            let sup = Arc::new(Supervisor::new(inner));
+            let id = "orphan-race";
+            lock_recover(&sup.orphan_stops).insert(id.into(), OrphanStop::owed("user_stopped"));
+            let gate = sup.workers.lock().await;
+            let drain = {
+                let sup = Arc::clone(&sup);
+                async move { sup.retry_pending_teardowns().await }
+            };
+            let admit = {
+                let sup = Arc::clone(&sup);
+                async move { admit_replacement(&*sup, id).await }
+            };
+            let (drain, admit) = if drain_first {
+                let drain = tokio::spawn(drain);
+                tokio::task::yield_now().await;
+                (drain, tokio::spawn(admit))
+            } else {
+                let admit = tokio::spawn(admit);
+                tokio::task::yield_now().await;
+                (tokio::spawn(drain), admit)
+            };
+            tokio::task::yield_now().await;
+            drop(gate);
+            let (drained, reservation) = tokio::join!(drain, admit);
+            drained.unwrap();
+            let _reservation = reservation.unwrap();
+            assert_eq!(stopped_count(&store, id), 1, "drain_first: {drain_first}");
+            assert!(lock_recover(&sup.orphan_stops).is_empty());
+        }
+    }
+
+    /// Admission is refused, retryably, while the old `Stopped` is unsettled:
+    /// its write failed, or another settle holds the claim and may still
+    /// fail. No lease is installed and the entry stays owed. Once settled, a
+    /// retry admits and exactly one `Stopped` precedes the replacement.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn admission_is_refused_until_the_orphaned_stopped_is_settled() {
+        let _home = isolate_home();
+        for claim_held in [false, true] {
+            let (inner, store, _rx, _store_tmp) = channel_sink();
+            let sink = Arc::new(CompletionAppendFailure {
+                inner,
+                fail_stopped: !claim_held,
+                failed: std::sync::atomic::AtomicBool::new(false),
+            });
+            let sup = Supervisor::new(sink.clone());
+            let id = "orphan-admit-refused";
+            lock_recover(&sup.orphan_stops).insert(
+                id.into(),
+                OrphanStop {
+                    in_flight: claim_held,
+                    ..OrphanStop::owed("user_stopped")
+                },
+            );
+            let refused = sup
+                .begin_resume(
+                    id,
+                    ResumeKind::Spawn,
+                    crate::process::worker_registry::ResumeAuthority::Automatic,
+                )
+                .await;
+            assert!(
+                matches!(refused, Err(SupervisorError::TeardownPending(_))),
+                "claim_held: {claim_held}"
+            );
+            assert_eq!(
+                sink.failed.load(std::sync::atomic::Ordering::SeqCst),
+                !claim_held
+            );
+            assert!(lock_recover(&sup.lifecycle).current_lease(id).is_none());
+            assert_eq!(
+                lock_recover(&sup.orphan_stops).get(id),
+                Some(&OrphanStop {
+                    in_flight: claim_held,
+                    ..OrphanStop::owed("user_stopped")
+                }),
+                "claim_held: {claim_held}"
+            );
+            assert_eq!(stopped_count(&store, id), 0);
+            if claim_held {
+                // The holder's write failed and re-parked the entry.
+                sup.finish_orphan_stop(id, false);
+            }
+            let _reservation = admit_replacement(&sup, id).await;
+            sup.publish_next(id, &crate::acp::state::test_support::prompt("first turn"));
+            sup.retry_pending_teardowns().await;
+            let kinds: Vec<_> = store
+                .replay_from(id, 0)
+                .into_iter()
+                .map(|(_, event)| matches!(event, Event::Stopped { .. }))
+                .collect();
+            assert_eq!(kinds.first(), Some(&true), "{kinds:?}");
+            assert_eq!(stopped_count(&store, id), 1, "claim_held: {claim_held}");
+            assert!(lock_recover(&sup.orphan_stops).is_empty());
+        }
+    }
+
+    /// The winner's claim is reopened for the retry when its write fails.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_stopped_write_for_carried_prompts_is_retried() {
+        let _home = isolate_home();
+        let (inner, store, _rx, _store_tmp) = channel_sink();
+        let sink = Arc::new(CompletionAppendFailure {
+            inner,
+            fail_stopped: true,
+            failed: std::sync::atomic::AtomicBool::new(false),
+        });
+        let sup = Supervisor::new(sink.clone());
+        let id = "failed-carried-stopped";
+        let (client, _client_tx) =
+            crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
+        sup.test_install_handle(id, client, WorkerKind::Attached, None)
+            .await;
+        sup.test_current_lease(id)
+            .expect("worker installed")
+            .set_carried_prompts(crate::acp::acp_client::CarriedPrompts::for_test(&["a"]));
+        sup.shutdown(id).await.unwrap();
+        sup.retry_pending_teardowns().await;
+        assert!(sink.failed.load(std::sync::atomic::Ordering::SeqCst));
+        let stopped: Vec<_> = store
+            .replay_from(id, 0)
+            .into_iter()
+            .filter_map(|(_, event)| match event {
+                Event::Stopped { reason, .. } => Some(reason),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stopped, ["user_stopped"]);
+    }
+
+    /// A second stop finishing between the carrier's removal and the inline
+    /// write finds the claim and publishes nothing.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_second_stop_after_the_carrier_is_cleared_publishes_nothing() {
+        let _home = isolate_home();
+        let (inner, store, _rx, _store_tmp) = channel_sink();
+        let sup = Supervisor::new(inner.clone());
+        let id = "claimed-in-carrier-lock";
+        let (client, _client_tx) =
+            crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
+        let lease = sup
+            .test_install_handle(id, client, WorkerKind::Attached, None)
+            .await;
+        lease.set_carried_prompts(crate::acp::acp_client::CarriedPrompts::for_test(&["a"]));
+        let (seqs, racer_lease) = (Arc::clone(&sup.next_seqs), lease.clone());
+        *sup.carried_cleared_hook.lock().unwrap() = Some(Box::new(move || {
+            racer_lease.owe_stop_completion_with(Some("user_stopped"), StopTerminal::Publish);
+            assert!(finish_stop_completion(&*inner, &seqs, &racer_lease));
+        }));
+        sup.shutdown(id).await.unwrap();
+        sup.retry_pending_teardowns().await;
+        let stopped = store
+            .replay_from(id, 0)
+            .into_iter()
+            .filter(
+                |(_, event)| matches!(event, Event::Stopped { reason, .. } if reason == "user_stopped"),
+            )
+            .count();
+        assert_eq!(stopped, 1);
     }
 
     #[tokio::test]
@@ -1692,7 +2794,10 @@ mod tests {
             );
             let completed = replay_control_state(&store, id);
             assert!(!completed.turn_active && !completed.cancelling);
-            assert!(completed.background_tasks.is_empty());
+            assert!(completed
+                .background_tasks
+                .iter()
+                .all(|t| t.status == crate::acp::state::BackgroundTaskStatus::Stopped));
             assert!(completed
                 .background_agents
                 .iter()
@@ -1743,7 +2848,7 @@ mod tests {
                     status: BackgroundAgentStatus::Detached,
                     ..
                 } if agent_id == agent => Some(1),
-                Event::Stopped { reason: actual } if actual == reason => Some(2),
+                Event::Stopped { reason: actual, .. } if actual == reason => Some(2),
                 _ => None,
             };
             if let Some(index) = index {
@@ -1892,7 +2997,10 @@ mod tests {
         );
         let completed = replay_control_state(&p.store, id);
         assert!(!completed.turn_active && !completed.cancelling);
-        assert!(completed.background_tasks.is_empty());
+        assert!(completed
+            .background_tasks
+            .iter()
+            .all(|t| t.status == crate::acp::state::BackgroundTaskStatus::Stopped));
         assert!(completed
             .background_agents
             .iter()
@@ -1945,7 +3053,15 @@ mod tests {
         p.sup.retry_pending_teardowns().await;
         let current = replay_control_state(&p.store, id);
         assert!(current.turn_active);
-        assert_eq!(current.background_tasks, ["replacement-task"]);
+        assert_eq!(
+            current
+                .background_tasks
+                .iter()
+                .filter(|t| t.status == crate::acp::state::BackgroundTaskStatus::Running)
+                .map(|t| t.task_id.as_str())
+                .collect::<Vec<_>>(),
+            ["replacement-task"]
+        );
         assert!(control.is_alive(replacement));
         assert!(control
             .signals()
@@ -2281,7 +3397,7 @@ mod tests {
                 other => panic!("expected a Detached completion, got {other:?}"),
             }
         }
-        assert!(matches!(&mine[2].2, Event::Stopped { reason } if reason == "user_stopped"));
+        assert!(matches!(&mine[2].2, Event::Stopped { reason, .. } if reason == "user_stopped"));
         assert!(
             mine[0].1 < mine[1].1 && mine[1].1 < mine[2].1,
             "detach completions must be seq-ordered ahead of Stopped"
@@ -3052,7 +4168,7 @@ mod tests {
         assert!(matches!(&completed[1].1,
             Event::BackgroundTaskFinished { task_id, .. } if task_id == "open"));
         assert!(matches!(&completed[2].1,
-            Event::Stopped { reason } if reason == "user_stopped"));
+            Event::Stopped { reason, .. } if reason == "user_stopped"));
         assert_eq!(p.sup.worker_state(id).await, AcpWorkerState::Absent);
         p.sup.retry_pending_teardowns().await;
         assert_eq!(
@@ -4241,6 +5357,32 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_adopted_disk_only_stop_preserves_initiator() {
+        let _home = isolate_home();
+        let control = Arc::new(FakeProcessControl::default());
+        control.alive(5959);
+        let (sink, store, _rx, _tmp) = channel_sink();
+        let sup = Supervisor::new(sink).with_process_control(control);
+        let id = "s-adopted-attributed";
+        save_attested_test_record(id, 5959, 3);
+        let target = sup.capture_retirement(id).unwrap();
+        sup.shutdown_captured_and_wait_with_initiator(
+            id,
+            &target,
+            Duration::from_secs(5),
+            Some("reaper".into()),
+        )
+        .await
+        .unwrap();
+        assert!(store.replay_from(id, 0).iter().any(|(_, event)| matches!(
+            event,
+            Event::Stopped { reason, initiator }
+                if reason == "user_stopped" && initiator.as_deref() == Some("reaper")
+        )));
+    }
+
     #[tokio::test(start_paused = true)]
     #[serial_test::serial]
     async fn an_unreadable_record_retains_ownership_past_the_retry_cap() {
@@ -4315,5 +5457,36 @@ mod tests {
             replacement_bytes
         );
         assert!(worker_registry::is_record_live(&replacement.record));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn shutdown_captured_with_initiator_persists_initiator_on_stopped() {
+        let _home = isolate_home();
+        let (sink, store, _rx, _store_tmp) = channel_sink();
+        let sup = Supervisor::new(sink);
+        let id = "s-initiator";
+        let (client, _client_tx) =
+            crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
+        sup.test_install_handle(id, client, WorkerKind::Attached, None)
+            .await;
+        let target = sup.capture_retirement(id).expect("capture retirement");
+        sup.shutdown_captured_and_wait_with_initiator(
+            id,
+            &target,
+            Duration::from_secs(5),
+            Some("cos-reaper".into()),
+        )
+        .await
+        .expect("shutdown with initiator");
+        let events = store.replay_from(id, 0);
+        assert!(
+            events.iter().any(|(_, event)| matches!(
+                event,
+                Event::Stopped { reason, initiator }
+                    if reason == "user_stopped" && initiator.as_deref() == Some("cos-reaper")
+            )),
+            "expected Stopped with initiator=cos-reaper, got: {events:?}"
+        );
     }
 }

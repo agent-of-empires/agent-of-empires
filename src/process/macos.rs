@@ -9,6 +9,13 @@ pub(super) use super::unix::{
     restore_environment_value, terminate_process_group, try_wait_status_hook,
 };
 
+pub(super) fn supervisor_signals() -> super::SupervisorSignals {
+    super::SupervisorSignals {
+        xpc_service_name: std::env::var_os("XPC_SERVICE_NAME"),
+        ..Default::default()
+    }
+}
+
 /// A fixed-size disk image. The caller owns the recovery marker and must settle
 /// every Git writer before calling `close`. Deliberately no Drop cleanup: an
 /// interrupted attach or detach must leave its image available for recovery.
@@ -604,6 +611,23 @@ fn staging_image_identity(path: &std::path::Path) -> anyhow::Result<Option<(u64,
             Ok(metadata.is_file().then(|| metadata_identity(&metadata)))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        // Another account's image is in the inventory too, often in a folder closed to
+        // this one. Ours is in a folder of our own, so its identity resolves without opening it.
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            match std::fs::symlink_metadata(path) {
+                Ok(metadata) => Ok(metadata.is_file().then(|| metadata_identity(&metadata))),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    Ok(None)
+                }
+                Err(error) => Err(error)
+                    .with_context(|| format!("reading inventory image {}", path.display())),
+            }
+        }
         Err(error) => {
             Err(error).with_context(|| format!("opening inventory image {}", path.display()))
         }
@@ -1831,18 +1855,27 @@ pub(super) fn collect_pid_tree(pid: u32) -> Vec<u32> {
     pids
 }
 
-pub(super) fn build_children_map() -> HashMap<u32, Vec<u32>> {
+fn try_children_map(
+    timeout: std::time::Duration,
+    deadline: Option<std::time::Instant>,
+) -> Option<(HashMap<u32, Vec<u32>>, bool)> {
     let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
 
-    let Ok(output) = Command::new("ps").args(["-o", "pid=,ppid=", "-A"]).output() else {
-        return children_map;
+    let Ok(Some(output)) = crate::process::run_with_timeout(
+        Command::new("ps").args(["-o", "pid=,ppid=", "-A"]),
+        timeout,
+    ) else {
+        return None;
     };
 
     if !output.status.success() {
-        return children_map;
+        return None;
     }
 
     for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            return Some((children_map, false));
+        }
         let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.len() >= 2 {
             if let (Ok(child_pid), Ok(ppid)) = (parts[0].parse::<u32>(), parts[1].parse::<u32>()) {
@@ -1851,7 +1884,33 @@ pub(super) fn build_children_map() -> HashMap<u32, Vec<u32>> {
         }
     }
 
-    children_map
+    Some((children_map, true))
+}
+
+/// Capture holds audit tokens, not descriptors.
+pub(super) fn descriptor_budget() -> usize {
+    usize::MAX
+}
+
+pub(super) fn build_children_map() -> HashMap<u32, Vec<u32>> {
+    try_children_map(std::time::Duration::from_secs(5), None)
+        .map(|(map, _)| map)
+        .unwrap_or_default()
+}
+
+/// `pid`'s descendants, or `None` when the process table could not be read.
+pub(super) fn collect_descendant_pids(
+    pid: u32,
+    deadline: std::time::Instant,
+) -> Option<(Vec<u32>, bool)> {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let (children_map, parsed) = try_children_map(
+        remaining.min(std::time::Duration::from_secs(5)),
+        Some(deadline),
+    )?;
+    let mut pids = vec![pid];
+    let walked = super::collect_descendants_until(pid, &children_map, Some(deadline), &mut pids);
+    Some((pids, parsed && walked))
 }
 
 /// One `ps -A -ww -E -o command=` fork deciding, for each candidate `i`,
@@ -2252,6 +2311,24 @@ impl ProcessHandle {
         }))
     }
 
+    /// A handle on `pid`'s physical birth. Unlike [`Self::capture`], it survives an exec, which
+    /// changes the audit token's version but not the birth.
+    pub(super) fn capture_descendant(
+        pid: u32,
+        deadline: std::time::Instant,
+    ) -> anyhow::Result<Option<Self>> {
+        let Some(birth) = unique_identity(pid, false)?.map(|info| info.unique_id) else {
+            return Ok(None);
+        };
+        let Some(token) = owned_audit_token(pid, birth, deadline)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            initial_token: token,
+            owned_birth: Some(birth),
+        }))
+    }
+
     pub(super) fn capture_owned(
         identity: &super::PrimeProcessIdentity,
         root: &super::OwnedProcessGroup,
@@ -2348,13 +2425,18 @@ impl ProcessHandle {
     }
 
     pub(super) fn signal(&self, signal: i32) -> anyhow::Result<()> {
+        self.signal_delivered(signal).map(|_| ())
+    }
+
+    /// Whether the signal reached the live incarnation; false for a stale token or a gone process.
+    pub(super) fn signal_delivered(&self, signal: i32) -> anyhow::Result<bool> {
         match signal_audit_token(self.initial_token, signal) {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(true),
             Err(error)
                 if error.raw_os_error() == Some(libc::ESRCH)
                     || (error.raw_os_error() == Some(libc::EPERM) && self.exited()?) =>
             {
-                Ok(())
+                Ok(false)
             }
             Err(error) => Err(error).context("signalling owned audit token"),
         }
@@ -2407,6 +2489,10 @@ pub(super) fn process_group_id(pid: u32) -> anyhow::Result<Option<u32>> {
     } else {
         Err(error.into())
     }
+}
+
+pub(super) fn process_parent(pid: u32) -> anyhow::Result<Option<u32>> {
+    Ok(process_membership(pid)?.map(|info| info.pbi_ppid))
 }
 
 fn process_membership(pid: u32) -> anyhow::Result<Option<libc::proc_bsdinfo>> {
@@ -3329,6 +3415,40 @@ mod tests {
             .unwrap_err()
             .is::<StagingInventoryMissing>());
         assert!(staging_verify_unattached_inventory(&bundled_inventory, image_identity).is_ok());
+        // #6880: an image this account may not open, in a closed folder or by its own mode.
+        let set_mode = |path: &std::path::Path, mode| {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let closed = parent.path().join("closed");
+        std::fs::create_dir(&closed).unwrap();
+        let hidden_image = closed.join("volume.dmg");
+        std::fs::write(&hidden_image, b"another account's image").unwrap();
+        set_mode(&closed, 0o000);
+        // Root opens it all the same, and then nothing below covers the refusal.
+        let hidden_open = std::fs::File::open(&hidden_image);
+        let beside_hidden = snapshot(&[hidden_image, aliased_image.clone()], &root, "/dev/disk42");
+        let hidden = without_entities(&closed.join("volume.dmg"));
+        let hidden_detached = verify(&hidden, false);
+        let hidden_unattached = staging_verify_unattached_inventory(&hidden, image_identity);
+        let hidden_claims_mount = verify(&beside_hidden, true);
+        set_mode(&closed, 0o700);
+        assert!(hidden_open.is_err(), "run this test as a normal user");
+        hidden_detached.unwrap();
+        hidden_unattached.unwrap();
+        assert!(hidden_claims_mount
+            .unwrap_err()
+            .to_string()
+            .contains("another inventory image claims the staging mount"));
+        set_mode(&image, 0o000);
+        let unreadable_owned = verify(&inventory, false);
+        let unreadable_unattached = staging_verify_unattached_inventory(&inventory, image_identity);
+        set_mode(&image, 0o600);
+        assert!(unreadable_owned.is_err());
+        assert!(unreadable_unattached
+            .unwrap_err()
+            .to_string()
+            .contains("rejected staging image remains attached"));
         let incomplete_foreign = without_entities(&other_image);
         assert!(verify(&incomplete_foreign, true)
             .unwrap_err()

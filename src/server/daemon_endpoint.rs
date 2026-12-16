@@ -1,4 +1,5 @@
-//! Where the running daemon serves plugin MCP endpoints, for launch code that has no `AppState`.
+//! Where the running daemon serves plugin MCP endpoints and the OAuth proxy, for launch code
+//! that has no `AppState`.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -18,7 +19,12 @@ pub struct DaemonEndpoint {
     /// Set while the daemon serves the plugin socket: how a session's container reaches it.
     /// Blocking.
     pub sandbox_socket: Option<fn(&str) -> SandboxSocket>,
+    /// Whether the daemon serves `/mcp`, so sessions get the `aoe` server.
+    pub mcp: bool,
     pub secret: Arc<McpSessionSecret>,
+    pub plugin_endpoints: bool,
+    /// Behind the passphrase wall the OAuth proxy admits only local callers.
+    pub oauth_local_only: bool,
 }
 
 /// Whether a sandbox container can use the daemon's plugin socket.
@@ -113,12 +119,50 @@ pub fn plugin_route(
     endpoint: Option<&DaemonEndpoint>,
     sandbox: Option<SandboxSocket>,
 ) -> Result<(&McpSessionSecret, PluginRoute<'_>), NoRoute> {
+    session_route(
+        endpoint
+            .filter(|endpoint| endpoint.plugin_endpoints)
+            .ok_or(NoRoute::Endpoint)?,
+        sandbox,
+        false,
+    )
+}
+
+pub fn oauth_route(
+    endpoint: Option<&DaemonEndpoint>,
+    sandbox: Option<SandboxSocket>,
+) -> Result<(&McpSessionSecret, PluginRoute<'_>), NoRoute> {
     let endpoint = endpoint.ok_or(NoRoute::Endpoint)?;
+    session_route(endpoint, sandbox, endpoint.oauth_local_only)
+}
+
+pub(crate) fn loopback_url(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|url| {
+        let host = url.host_str().unwrap_or_default();
+        host.eq_ignore_ascii_case("localhost")
+            || host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.to_canonical().is_loopback())
+    })
+}
+
+fn session_route(
+    endpoint: &DaemonEndpoint,
+    sandbox: Option<SandboxSocket>,
+    local_only: bool,
+) -> Result<(&McpSessionSecret, PluginRoute<'_>), NoRoute> {
     let served = endpoint.sandbox_socket.is_some();
+    let host_url = endpoint
+        .host_url
+        .as_deref()
+        .filter(|url| !local_only || loopback_url(url));
+    let sandbox_url = endpoint.sandbox_url.as_deref().filter(|_| !local_only);
     let route = match sandbox {
-        None => PluginRoute::Http(endpoint.host_url.as_deref().ok_or(NoRoute::Host)?),
+        None => PluginRoute::Http(host_url.ok_or(NoRoute::Host)?),
         Some(SandboxSocket::Reachable) if served => PluginRoute::Socket,
-        Some(socket) => match endpoint.sandbox_url.as_deref() {
+        Some(socket) => match sandbox_url {
             Some(url) => PluginRoute::Http(url),
             None => {
                 return Err(match socket {
@@ -286,7 +330,10 @@ mod tests {
             sandbox_url: url.map(str::to_string),
             sandbox_socket: socket
                 .then_some((|_: &str| SandboxSocket::Reachable) as fn(&str) -> SandboxSocket),
+            mcp: false,
             secret: secret.clone(),
+            plugin_endpoints: true,
+            oauth_local_only: false,
         };
         let url = Some("http://host.containers.internal:1");
         let host = Ok(PluginRoute::Http("http://127.0.0.1:1"));
@@ -400,10 +447,85 @@ mod tests {
                 None,
                 Err(NoRoute::Host),
             ),
+            (
+                "oauth proxy only, no plugin endpoints",
+                Some(DaemonEndpoint {
+                    plugin_endpoints: false,
+                    ..endpoint(url, true)
+                }),
+                None,
+                Err(NoRoute::Endpoint),
+            ),
+            (
+                "sandbox, oauth proxy only",
+                Some(DaemonEndpoint {
+                    plugin_endpoints: false,
+                    ..endpoint(url, true)
+                }),
+                Some(SandboxSocket::Reachable),
+                Err(NoRoute::Endpoint),
+            ),
         ];
         for (case, endpoint, sandbox, want) in cases {
             let got = plugin_route(endpoint.as_ref(), sandbox).map(|(_, route)| route);
             assert_eq!(got, want, "{case}");
+            let oauth = oauth_route(endpoint.as_ref(), sandbox).map(|(_, route)| route);
+            match &endpoint {
+                Some(endpoint) if !endpoint.plugin_endpoints => {
+                    let served = DaemonEndpoint {
+                        host_url: endpoint.host_url.clone(),
+                        sandbox_url: endpoint.sandbox_url.clone(),
+                        sandbox_socket: endpoint.sandbox_socket,
+                        mcp: endpoint.mcp,
+                        secret: endpoint.secret.clone(),
+                        plugin_endpoints: true,
+                        oauth_local_only: false,
+                    };
+                    let want = plugin_route(Some(&served), sandbox).map(|(_, route)| route);
+                    assert_eq!(oauth, want, "{case}: oauth needs no plugin endpoints");
+                }
+                _ => assert_eq!(oauth, want, "{case}: oauth"),
+            }
+        }
+        let walled = |host: &str| DaemonEndpoint {
+            host_url: Some(host.to_string()),
+            oauth_local_only: true,
+            ..endpoint(url, false)
+        };
+        let walled_cases: [(
+            &str,
+            DaemonEndpoint,
+            Option<SandboxSocket>,
+            Result<PluginRoute, NoRoute>,
+        ); 4] = [
+            ("walled host", walled("http://127.0.0.1:1"), None, host),
+            (
+                "walled host on a non-loopback bind",
+                walled("http://192.0.2.7:1"),
+                None,
+                Err(NoRoute::Host),
+            ),
+            (
+                "walled sandbox without the socket ignores the sandbox url",
+                walled("http://127.0.0.1:1"),
+                Some(Reachable),
+                Err(no_socket),
+            ),
+            (
+                "walled sandbox over the socket",
+                DaemonEndpoint {
+                    oauth_local_only: true,
+                    ..endpoint(url, true)
+                },
+                Some(Reachable),
+                Ok(PluginRoute::Socket),
+            ),
+        ];
+        for (case, endpoint, sandbox, want) in walled_cases {
+            let oauth = oauth_route(Some(&endpoint), sandbox).map(|(_, route)| route);
+            assert_eq!(oauth, want, "{case}");
+            let plugin = plugin_route(Some(&endpoint), sandbox).map(|(_, route)| route);
+            assert!(plugin.is_ok(), "{case}: plugin entries are unchanged");
         }
         let causes = [
             NoRoute::Endpoint,

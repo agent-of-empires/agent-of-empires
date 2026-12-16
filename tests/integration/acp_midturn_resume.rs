@@ -21,15 +21,15 @@
 
 use std::time::{Duration, Instant};
 
-use agent_of_empires::acp::acp_client::AcpClient;
-use agent_of_empires::acp::state::{AcpSessionId, Event};
+use agent_of_empires::acp::acp_client::{AcpClient, CancelClaim};
+use agent_of_empires::acp::state::{AcpSessionId, Event, TurnIdentity};
 
 use crate::common::{shim_ready, spawn_runner_with_shim};
 
 async fn drain_for_stopped_reason(client: &mut AcpClient, deadline: Instant) -> Option<String> {
     while Instant::now() < deadline {
         match tokio::time::timeout(Duration::from_millis(200), client.next_event()).await {
-            Ok(Some(Event::Stopped { reason })) => return Some(reason),
+            Ok(Some(Event::Stopped { reason, .. })) => return Some(reason),
             Ok(Some(_)) => continue,
             Ok(None) => panic!("ACP stream closed during reattach observation"),
             Err(_) => continue,
@@ -72,19 +72,38 @@ async fn attach_in_flight_synthesizes_reattach_idle_stopped() {
         None,
         None,
         false,
+        None,
     )
     .await
     .expect("attach in_flight=true");
 
-    let stopped =
-        drain_for_stopped_reason(&mut client, Instant::now() + Duration::from_secs(3)).await;
+    let (identity, stopped) = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut identity = None;
+        loop {
+            match client.next_event().await.expect("reattach event stream") {
+                Event::TurnStarted {
+                    generation,
+                    ordinal,
+                } => {
+                    identity = Some(TurnIdentity {
+                        generation,
+                        ordinal,
+                    })
+                }
+                Event::Stopped { reason, .. } => {
+                    break (identity.expect("adopted turn started"), reason)
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("resume idle terminal");
+    let (claim, _) = client.turns().claim_stop(identity);
     let _ = client.shutdown().await;
 
-    assert_eq!(
-        stopped.as_deref(),
-        Some("reattach_idle"),
-        "resume-idle watchdog must synthesize a Stopped event"
-    );
+    assert_eq!(stopped, "reattach_idle");
+    assert_eq!(claim, CancelClaim::Stale);
 }
 
 #[tokio::test]
@@ -120,6 +139,7 @@ async fn attach_idle_session_does_not_synthesize_stopped() {
         None,
         None,
         false,
+        None,
     )
     .await
     .expect("attach in_flight=false");
@@ -188,6 +208,7 @@ async fn attach_in_flight_disarms_after_first_inbound_notification() {
         None,
         None,
         false,
+        None,
     )
     .await
     .expect("attach in_flight=true");
@@ -201,7 +222,7 @@ async fn attach_in_flight_disarms_after_first_inbound_notification() {
                 {
                     break
                 }
-                Event::Stopped { reason } => panic!("stopped before notification: {reason}"),
+                Event::Stopped { reason, .. } => panic!("stopped before notification: {reason}"),
                 _ => {}
             }
         }
@@ -346,6 +367,7 @@ async fn replay_completion_after_disconnect(session: &str, in_flight_turn: bool)
         None,
         None,
         false,
+        None,
     )
     .await
     .expect("resume after detached completion");
@@ -373,6 +395,7 @@ async fn replay_completion_after_disconnect(session: &str, in_flight_turn: bool)
         None,
         None,
         false,
+        None,
     )
     .await
     .expect("runner accepts a new daemon after clean shutdown");

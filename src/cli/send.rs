@@ -39,6 +39,7 @@ pub async fn run(profile: &str, args: SendArgs) -> Result<()> {
             .prompt(
                 &session.id,
                 &args.message,
+                None,
                 args.no_revive,
                 crate::daemon::PromptOrigin::Cli,
             )
@@ -47,6 +48,7 @@ pub async fn run(profile: &str, args: SendArgs) -> Result<()> {
                 PromptDispositionWire::Sent => "Sent",
                 PromptDispositionWire::Steered => "Steered into",
                 PromptDispositionWire::Queued => "Queued",
+                PromptDispositionWire::Replayed => "Already accepted",
             })
     } else {
         client
@@ -90,6 +92,10 @@ fn refusal(error: HttpError, identifier: &str) -> anyhow::Error {
             "Someone has typed text into {identifier}'s input box and not sent it. Send or clear \
              it in the terminal, then retry."
         ),
+        "agent_blocked" => anyhow::anyhow!(
+            "{identifier}'s agent is showing a dialog of its own. Answer it in the terminal, then \
+             retry."
+        ),
         "session_archived" => anyhow::anyhow!(StartBlocked::Archived),
         "session_trashed" => anyhow::anyhow!(StartBlocked::Trashed),
         _ => error.into(),
@@ -118,6 +124,9 @@ mod tests {
                         "Terminal session is not running",
                     ),
                     "drafted" => api_error_with_code_header(ApiErrorCode::InputLineBusy, "busy"),
+                    "blocked" => {
+                        api_error_with_code_header(ApiErrorCode::AgentBlocked, "agent blocked")
+                    }
                     _ => api_error_with_code_header(ApiErrorCode::StartFailed, "boom"),
                 }
             }),
@@ -141,6 +150,11 @@ mod tests {
                 "drafted",
                 "Someone has typed text into drafted's input box and not sent it. Send or clear \
                  it in the terminal, then retry.",
+            ),
+            (
+                "blocked",
+                "blocked's agent is showing a dialog of its own. Answer it in the terminal, then \
+                 retry.",
             ),
             ("archived", "session is archived; unarchive it first"),
             ("trashed", "session is in trash; restore it first"),

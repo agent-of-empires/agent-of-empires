@@ -224,10 +224,19 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
     {
         css.insert(format!("--color-brand-{step}"), hex(color));
     }
-    css.insert(
-        "--color-text-on-brand".into(),
-        hex(readable_on(brand_ramp[5])),
-    );
+    let on_brand = readable_on(brand_ramp[5]);
+    css.insert("--color-text-on-brand".into(), hex(on_brand));
+    // A primary button hovers to brand-500, unless its text-on-brand label would read under AA
+    // there (a mid-tone accent); then to whichever of brand-500 and brand-700 reads better.
+    let hover = if contrast_ratio(on_brand, brand_ramp[4]) >= TEXT_CONTRAST_RATIO {
+        brand_ramp[4]
+    } else {
+        [brand_ramp[4], brand_ramp[6]]
+            .into_iter()
+            .max_by(|a, b| contrast_ratio(on_brand, *a).total_cmp(&contrast_ratio(on_brand, *b)))
+            .unwrap()
+    };
+    css.insert("--color-brand-hover".into(), hex(hover));
 
     // Frame around the open session's sidebar row. It is a hairline over
     // the row fill, so it has to clear the WCAG 1.4.11 non-text floor
@@ -260,13 +269,23 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
         deeper,
         composite(theme.error, bg, 0.1),
     ];
-    let lifted_hint = hex(lift_until(
+    // Secondary stops short of the best primary the background allows, so a mid-tone
+    // background cannot push both roles to the same pole colour.
+    let primary_reach = worst_contrast(readable_on(bg), &text_surfaces);
+    let hint = lift_until(
         theme.hint,
         bg,
         &text_surfaces,
-        TEXT_CONTRAST_RATIO,
-    ));
-    css.insert("--color-text-primary".into(), hex(theme.text));
+        READING_TEXT_CONTRAST_RATIO.min(primary_reach - PRIMARY_TEXT_LEAD),
+    );
+    // Primary is lifted past wherever secondary landed.
+    let primary_floor =
+        READING_TEXT_CONTRAST_RATIO.max(contrast_ratio(hint, bg) + PRIMARY_TEXT_LEAD);
+    css.insert(
+        "--color-text-primary".into(),
+        hex(lift_until(theme.text, bg, &text_surfaces, primary_floor)),
+    );
+    let lifted_hint = hex(hint);
     css.insert("--color-text-secondary".into(), lifted_hint.clone());
     css.insert("--color-text-muted".into(), lifted_hint);
     let lifted_dimmed = hex(lift_until(
@@ -449,6 +468,10 @@ fn rgba(c: Color, alpha: f32) -> String {
 /// WCAG 1.4.11 floor for non-text UI indicators.
 const NON_TEXT_CONTRAST_RATIO: f32 = 3.0;
 const TEXT_CONTRAST_RATIO: f32 = 4.5;
+/// WCAG AAA floor for text people read (primary and secondary); decorative dim text keeps the AA floor.
+const READING_TEXT_CONTRAST_RATIO: f32 = 7.0;
+/// How far primary text's contrast stays above secondary's on the background.
+const PRIMARY_TEXT_LEAD: f32 = 1.0;
 
 /// Alpha of the multi-selection tint the sidebar lays under a row that is
 /// open and selected at once (`bg-brand-500/15` in
@@ -466,18 +489,13 @@ fn active_frame(accent: Color, bg: Color, fill: Color) -> Color {
     lift_until(accent, bg, &surfaces, NON_TEXT_CONTRAST_RATIO)
 }
 
-/// `color` mixed toward `bg`'s readable pole in 10% steps until it clears
+/// `color` mixed toward `bg`'s readable pole in 2% steps until it clears
 /// `floor` against every surface. When no step does (surfaces on both sides of
 /// mid-grey), it returns the step whose worst surface reads best.
 fn lift_until(color: Color, bg: Color, surfaces: &[Color], floor: f32) -> Color {
     let pole = readable_on(bg);
-    let worst = |c: Color| {
-        surfaces
-            .iter()
-            .map(|s| contrast_ratio(c, *s))
-            .fold(f32::INFINITY, f32::min)
-    };
-    let steps: [Color; 11] = std::array::from_fn(|step| mix(color, pole, step as f32 / 10.0));
+    let worst = |c: Color| worst_contrast(c, surfaces);
+    let steps: [Color; 51] = std::array::from_fn(|step| mix(color, pole, step as f32 / 50.0));
     steps
         .into_iter()
         .find(|c| worst(*c) >= floor)
@@ -485,8 +503,16 @@ fn lift_until(color: Color, bg: Color, surfaces: &[Color], floor: f32) -> Color 
             steps
                 .into_iter()
                 .max_by(|a, b| worst(*a).total_cmp(&worst(*b)))
-                .expect("eleven steps")
+                .expect("fifty-one steps")
         })
+}
+
+/// `c`'s lowest contrast against any of `surfaces`.
+fn worst_contrast(c: Color, surfaces: &[Color]) -> f32 {
+    surfaces
+        .iter()
+        .map(|s| contrast_ratio(c, *s))
+        .fold(f32::INFINITY, f32::min)
 }
 
 /// `fg` at `alpha` over an opaque `bg`, matching how the browser composites
@@ -656,6 +682,18 @@ mod tests {
                 contrast_ratio(var("--color-text-on-brand"), var("--color-brand-600")) >= 4.5,
                 "{name}: color-text-on-brand must remain readable on brand-600"
             );
+            // Primary buttons hover to brand-hover and keep their text-on-brand label. No builtin
+            // needs the brand-700 fallback.
+            let hover = contrast_ratio(var("--color-text-on-brand"), var("--color-brand-hover"));
+            assert!(
+                hover >= TEXT_CONTRAST_RATIO,
+                "{name}: color-text-on-brand on brand-hover (a primary button's hover) is {hover:.2}, below AA"
+            );
+            assert_eq!(
+                var("--color-brand-hover"),
+                var("--color-brand-500"),
+                "{name}: brand-hover left brand-500"
+            );
             // The startup error surfaces' primary button: label on a solid error fill,
             // the same at rest and on hover.
             assert!(
@@ -710,10 +748,11 @@ mod tests {
                     "{name}: {fg} on {label} is {ratio:.2}, below body-text AA"
                 );
             }
-            for fg in [
-                "--color-text-secondary",
-                "--color-text-muted",
-                "--color-text-dim",
+            for (fg, floor) in [
+                ("--color-text-primary", READING_TEXT_CONTRAST_RATIO),
+                ("--color-text-secondary", READING_TEXT_CONTRAST_RATIO),
+                ("--color-text-muted", READING_TEXT_CONTRAST_RATIO),
+                ("--color-text-dim", TEXT_CONTRAST_RATIO),
             ] {
                 for (surface, label) in [
                     (var("--color-surface-900"), "surface-900"),
@@ -724,11 +763,20 @@ mod tests {
                 ] {
                     let ratio = contrast_ratio(var(fg), surface);
                     assert!(
-                        ratio >= TEXT_CONTRAST_RATIO,
-                        "{name}: {fg} on {label} is {ratio:.2}, below body-text AA"
+                        ratio >= floor,
+                        "{name}: {fg} on {label} is {ratio:.2}, below {floor}"
                     );
                 }
             }
+            let canvas = var("--color-surface-900");
+            let (primary, secondary) = (
+                contrast_ratio(var("--color-text-primary"), canvas),
+                contrast_ratio(var("--color-text-secondary"), canvas),
+            );
+            assert!(
+                primary >= secondary + PRIMARY_TEXT_LEAD,
+                "{name}: text-primary ({primary:.2}) does not lead text-secondary ({secondary:.2})"
+            );
             // Dialog hints, such as the onboarding footer and the tour's Skip button, sit on the
             // modal surface.
             let subtle_on_modal =
@@ -776,6 +824,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn primary_text_stays_ahead_of_secondary_on_a_mid_tone_background() {
+        // Black on #aaaaaa reaches only about 9:1, so secondary must not take the pole as well.
+        let theme = Theme {
+            background: Color::Rgb(0xaa, 0xaa, 0xaa),
+            hint: Color::Rgb(0xee, 0xee, 0xee),
+            text: Color::Rgb(0, 0, 0),
+            ..Theme::default()
+        };
+        let projection = web_projection(&theme, ThemeAppearance::Light);
+        let var = |k: &str| color_from_hex(projection.css_vars.get(k).unwrap());
+        let bg = var("--color-surface-900");
+        let primary = contrast_ratio(var("--color-text-primary"), bg);
+        let secondary = contrast_ratio(var("--color-text-secondary"), bg);
+        assert!(
+            primary > secondary,
+            "primary {primary:.2} does not lead secondary {secondary:.2}"
+        );
     }
 
     #[test]
@@ -838,6 +906,13 @@ mod tests {
         assert!(
             contrast_ratio(fg, bg) >= 4.5,
             "custom amber text-on-brand must use the WCAG-readable foreground"
+        );
+        // White reads 3.76:1 on this accent's brand-500, so the hover falls back to brand-700.
+        let hover = color_from_hex(projection.css_vars.get("--color-brand-hover").unwrap());
+        let ratio = contrast_ratio(fg, hover);
+        assert!(
+            ratio >= TEXT_CONTRAST_RATIO,
+            "custom amber text-on-brand on brand-hover is {ratio:.2}, below AA"
         );
     }
 

@@ -3,10 +3,13 @@
 //! a matcher; the highest matching priority wins. The hook file is a rule too.
 
 mod adapter;
+mod declared;
 mod input_line;
 mod manifest;
 mod omp;
 mod region;
+
+pub use declared::DeclaredRule;
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -14,7 +17,7 @@ use std::sync::LazyLock;
 use crate::session::Status;
 use adapter::Adapter;
 pub use adapter::{CapturePolicy, CaptureScope};
-pub use input_line::InputLine;
+pub use input_line::{InputLine, InputLineWait};
 pub use manifest::HookObservation;
 use manifest::Manifest;
 use region::Rows;
@@ -81,6 +84,8 @@ pub struct Detection<'a> {
     pub rule: &'static str,
     /// Source text carried only by the selected Error rule's own evidence.
     pub diagnostic: Option<&'a str>,
+    /// The agent's mode as its manifest's `[mode]` line reads it, whatever the status.
+    pub mode: Option<&'a str>,
 }
 
 impl Detection<'_> {
@@ -90,6 +95,7 @@ impl Detection<'_> {
             visible: false,
             rule: "no_rule",
             diagnostic: None,
+            mode: None,
         }
     }
 }
@@ -111,11 +117,16 @@ impl<'a> Observation<'a> {
     }
 }
 
-/// Adapter-defined semantic identity of non-screen evidence.
+/// The detector and adapter-defined identity of non-screen evidence, which a cached
+/// verdict is only reusable under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ObservationKey {
     detector: &'static str,
-    token: u64,
+    /// The compiled detector itself, so replacing a plugin's declared rules invalidates a
+    /// cached verdict even though the agent name and evidence are unchanged.
+    identity: usize,
+    /// The adapter's semantic identity of the non-screen evidence, when it has one.
+    token: Option<u64>,
 }
 
 pub(super) struct Detector {
@@ -128,18 +139,24 @@ impl Detector {
         self.adapter.capture
     }
 
+    pub(super) fn screen_can_read_idle(&self) -> bool {
+        self.manifest.screen_can_read_idle()
+    }
+
     pub(super) fn hook_age_bounds(&self) -> impl Iterator<Item = std::time::Duration> + '_ {
         self.manifest.hook_age_bounds()
     }
 
-    pub(super) fn observation_key(
-        &'static self,
-        observation: &Observation<'_>,
-    ) -> Option<ObservationKey> {
-        (self.adapter.observation_token)(observation).map(|token| ObservationKey {
+    pub(super) fn observation_key(&'static self, observation: &Observation<'_>) -> ObservationKey {
+        ObservationKey {
             detector: &self.manifest.id,
-            token,
-        })
+            identity: std::ptr::from_ref(self) as usize,
+            token: (self.adapter.observation_token)(observation),
+        }
+    }
+
+    pub(super) fn mode_label<'a>(&self, screen: &'a str) -> Option<&'a str> {
+        self.manifest.mode_label(screen)
     }
 
     pub(super) fn detect<'a>(
@@ -147,10 +164,14 @@ impl Detector {
         screen: &'a str,
         observation: &Observation<'a>,
     ) -> Detection<'a> {
+        let mode = self.mode_label(screen);
         let Some(evaluation) =
             (self.adapter.evaluate)(&self.manifest, Rows::new(screen), observation)
         else {
-            return Detection::idle_by_default();
+            return Detection {
+                mode,
+                ..Detection::idle_by_default()
+            };
         };
         let rule = evaluation.rule;
         tracing::trace!(target: "tmux.status", "{} detection: rule {} matched", self.manifest.id, rule.id);
@@ -159,6 +180,7 @@ impl Detector {
             visible: rule.visible,
             rule: rule.id.as_str(),
             diagnostic: evaluation.diagnostic,
+            mode,
         }
     }
 }
@@ -180,15 +202,37 @@ static MANIFESTS: LazyLock<HashMap<&'static str, Detector>> = LazyLock::new(|| {
     map
 });
 
+/// A built-in manifest outranks a plugin's declared rules, so a fallback the
+/// host still ships keeps reading as it always did.
 pub(super) fn detector(agent: &str) -> Option<&'static Detector> {
-    MANIFESTS.get(agent)
+    MANIFESTS.get(agent).or_else(|| declared::detector(agent))
+}
+
+/// Replaces the pane rules plugins declared for their agents. An agent left out
+/// stops being read from its pane.
+pub fn install_declared_pane_rules(declarations: Vec<(String, Vec<DeclaredRule>)>) {
+    declared::install(declarations);
+}
+
+/// Detection from an agent's declared pane rules alone, `None` when it declares
+/// none, so a caller can keep its own detector for every other agent.
+pub fn declared_detection<'a>(agent: &str, screen: &'a str) -> Option<Detection<'a>> {
+    let detector = declared::detector(agent)?;
+    Some(detector.detect(screen, &Observation::new("", None, true)))
 }
 
 pub(super) fn plain_capture_policy() -> CapturePolicy {
     adapter::PLAIN.capture
 }
 
+/// Whether the host compiles a manifest for `agent`, which is what a prompt
+/// reading surface needs; [`has_detector`] also covers a plugin's declared rules.
 pub fn has_manifest(agent: &str) -> bool {
+    MANIFESTS.contains_key(agent)
+}
+
+/// Whether any pane detector reads `agent`, built-in or declared.
+pub fn has_detector(agent: &str) -> bool {
     detector(agent).is_some()
 }
 
@@ -228,16 +272,23 @@ pub struct FixtureDetection {
     pub diagnostic: Option<String>,
 }
 
+/// A fixture run: the deciding rule, `None` when no rule matches, and the `[mode]` reading,
+/// which does not depend on a rule.
+pub struct FixtureReport {
+    pub detection: Option<FixtureDetection>,
+    pub mode: Option<String>,
+}
+
 /// Evaluate manifest `source` over a capture with the plain surface adapter, so a manifest
-/// under development can be tried against a saved pane. `None` when no rule matches.
+/// under development can be tried against a saved pane.
 pub fn detect_with_manifest_source(
     source: &str,
     pane: &str,
     observation: &Observation<'_>,
-) -> anyhow::Result<Option<FixtureDetection>> {
+) -> anyhow::Result<FixtureReport> {
     let manifest = Manifest::parse(source, adapter::PLAIN.evidence_names)?;
     let screen = crate::tmux::utils::strip_ansi(pane);
-    Ok(
+    let detection =
         (adapter::PLAIN.evaluate)(&manifest, Rows::new(&screen), observation).map(|evaluation| {
             let rule = evaluation.rule;
             FixtureDetection {
@@ -246,8 +297,11 @@ pub fn detect_with_manifest_source(
                 visible: rule.visible,
                 diagnostic: evaluation.diagnostic.map(str::to_owned),
             }
-        }),
-    )
+        });
+    Ok(FixtureReport {
+        detection,
+        mode: manifest.mode_label(&screen).map(str::to_owned),
+    })
 }
 
 #[cfg(test)]
@@ -318,6 +372,7 @@ contains = ["draft"]
         let winner = |pane: &str| {
             detect_with_manifest_source(source, pane, &Observation::new("", None, true))
                 .expect("manifest compiles")
+                .detection
                 .map(|d| d.rule)
         };
         for (name, pane, expected) in [

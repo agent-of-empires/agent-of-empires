@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::acp::node::{NodeSource, ResolvedNode};
 
@@ -51,6 +51,18 @@ pub const BUNDLED_ADAPTERS: &[BundledAdapter] = &[
                 include_bytes!("../../acp-worker/aoe-agent/src/index.ts"),
             ),
             (
+                "src/aoeMeta.ts",
+                include_bytes!("../../acp-worker/aoe-agent/src/aoeMeta.ts"),
+            ),
+            (
+                "src/acpError.ts",
+                include_bytes!("../../acp-worker/aoe-agent/src/acpError.ts"),
+            ),
+            (
+                "src/model.ts",
+                include_bytes!("../../acp-worker/aoe-agent/src/model.ts"),
+            ),
+            (
                 "src/toolKind.ts",
                 include_bytes!("../../acp-worker/aoe-agent/src/toolKind.ts"),
             ),
@@ -63,8 +75,12 @@ pub const BUNDLED_ADAPTERS: &[BundledAdapter] = &[
                 include_bytes!("../../acp-worker/aoe-agent/src/transcript.ts"),
             ),
             (
-                "src/aoeMeta.ts",
-                include_bytes!("../../acp-worker/aoe-agent/src/aoeMeta.ts"),
+                "src/shell.ts",
+                include_bytes!("../../acp-worker/aoe-agent/src/shell.ts"),
+            ),
+            (
+                "src/stepBudget.ts",
+                include_bytes!("../../acp-worker/aoe-agent/src/stepBudget.ts"),
             ),
         ],
         entry: Some("src/index.ts"),
@@ -88,6 +104,8 @@ pub enum AdapterError {
     NpmUnavailable(PathBuf),
     #[error("npm ci exited with {0}")]
     NpmFailed(String),
+    #[error("npm ci did not finish within {}s", .0.as_secs())]
+    NpmTimedOut(std::time::Duration),
     #[error("adapter binary `{0}` missing after install")]
     BinaryMissing(String),
     #[error("`{adapter}` needs Node {major}.{minor} or newer to run its sources; found {found}")]
@@ -99,6 +117,26 @@ pub enum AdapterError {
     },
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// Each stream's last bytes kept in the log; lifecycle scripts can be verbose.
+const NPM_LOG_TAIL_BYTES: usize = 16 * 1024;
+
+fn log_npm_output(binary: &str, output: &std::process::Output) {
+    let tail = |raw: &[u8]| {
+        let text = String::from_utf8_lossy(raw);
+        let mut cut = text.len().saturating_sub(NPM_LOG_TAIL_BYTES);
+        while !text.is_char_boundary(cut) {
+            cut += 1;
+        }
+        text[cut..].trim().to_string()
+    };
+    let (stdout, stderr) = (tail(&output.stdout), tail(&output.stderr));
+    if output.status.success() {
+        debug!(target: "acp.adapters", adapter = binary, %stdout, %stderr, "npm ci output");
+    } else {
+        warn!(target: "acp.adapters", adapter = binary, status = %output.status, %stdout, %stderr, "npm ci failed");
+    }
 }
 
 pub fn lookup(binary: &str) -> Option<&'static BundledAdapter> {
@@ -119,21 +157,23 @@ fn adapter_dir(app_dir: &Path, binary: &str) -> PathBuf {
     bundled_adapters_dir(app_dir).join(binary)
 }
 
-fn bin_dir(app_dir: &Path, binary: &str) -> PathBuf {
-    adapter_dir(app_dir, binary)
+/// The path Install writes `binary` to, whether or not it exists yet.
+pub fn installed_bin_path(app_dir: &Path, binary: &str) -> PathBuf {
+    let base = adapter_dir(app_dir, binary)
         .join("node_modules")
         .join(".bin")
+        .join(binary);
+    if cfg!(windows) {
+        base.with_extension("cmd")
+    } else {
+        base
+    }
 }
 
 /// Absolute path to a bundled adapter binary if it exists on disk, else
 /// `None`.
 pub fn bundled_adapter_bin(app_dir: &Path, binary: &str) -> Option<PathBuf> {
-    let base = bin_dir(app_dir, binary).join(binary);
-    let candidate = if cfg!(windows) {
-        base.with_extension("cmd")
-    } else {
-        base
-    };
+    let candidate = installed_bin_path(app_dir, binary);
     candidate.is_file().then_some(candidate)
 }
 
@@ -163,6 +203,23 @@ fn sha256_hex(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0xF) as usize] as char);
     }
     out
+}
+
+/// Whether `binary` can start a turn here: installed and current, and its Node
+/// runtime can run in-tree sources. The readiness rule `aoe setup` and the
+/// wizard report is this one, so neither can call an adapter ready that launch
+/// would refuse.
+pub fn runtime_is_ready(app_dir: &Path, binary: &str) -> bool {
+    if !installation_is_current(app_dir, binary) {
+        return false;
+    }
+    if !ships_sources(binary) {
+        return true;
+    }
+    match crate::acp::node::resolve_for("", app_dir, true) {
+        Ok(node) => crate::acp::node::supports_strip_types(&node.version),
+        Err(_) => false,
+    }
 }
 
 /// The Node an in-tree adapter would launch with, when it cannot run the
@@ -200,8 +257,13 @@ pub fn installation_is_current(app_dir: &Path, binary: &str) -> bool {
 }
 
 /// Install (or upgrade) one pinned adapter into the data dir using `node`'s
-/// npm.
-pub fn install(app_dir: &Path, node: &ResolvedNode, binary: &str) -> Result<(), AdapterError> {
+/// npm. With `timeout`, npm's process group is killed once it passes.
+pub fn install(
+    app_dir: &Path,
+    node: &ResolvedNode,
+    binary: &str,
+    timeout: Option<std::time::Duration>,
+) -> Result<(), AdapterError> {
     static INSTALLING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _serialized = INSTALLING.lock().unwrap_or_else(|p| p.into_inner());
     let adapter = lookup(binary).ok_or_else(|| AdapterError::UnknownAdapter(binary.to_string()))?;
@@ -251,7 +313,23 @@ pub fn install(app_dir: &Path, node: &ResolvedNode, binary: &str) -> Result<(), 
     // The npm CLI itself is `#!/usr/bin/env node`; make sure the resolved
     // node is reachable when it is not already on PATH.
     prepend_dir_to_path(&mut cmd, node.path.parent());
-    let status = cmd.status().inspect_err(|_| {
+    let status = match timeout {
+        // The Daemon's install: npm's output goes to the aoe log, not the Daemon's stdio.
+        Some(limit) => crate::process::run_until_cancelled_process_group(
+            &mut cmd,
+            limit,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .map(|output| {
+            let output = output.ok_or(AdapterError::NpmTimedOut(limit))?;
+            log_npm_output(binary, &output);
+            Ok(output.status)
+        }),
+        None => cmd.status().map(Ok),
+    }
+    .map_err(AdapterError::from)
+    .and_then(std::convert::identity)
+    .inspect_err(|_| {
         let _ = std::fs::remove_dir_all(&tmp);
     })?;
     if !status.success() {
@@ -409,14 +487,9 @@ pub(crate) mod test_fixtures {
     use super::*;
 
     pub(crate) fn touch_bin(app_dir: &Path, binary: &str) {
-        let bin = bin_dir(app_dir, binary);
-        std::fs::create_dir_all(&bin).unwrap();
-        let name = if cfg!(windows) {
-            format!("{binary}.cmd")
-        } else {
-            binary.to_string()
-        };
-        std::fs::write(bin.join(name), b"#!/usr/bin/env node\n").unwrap();
+        let bin = installed_bin_path(app_dir, binary);
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(bin, b"#!/usr/bin/env node\n").unwrap();
     }
 
     /// Marks the install current, as a finished `install` does.
@@ -509,6 +582,78 @@ mod tests {
         assert_eq!(&args[1..], &["ci", "--no-audit", "--no-fund"]);
     }
 
+    /// A bounded install kills npm's whole process group past its timeout, a lifecycle
+    /// script's child included, and leaves no staging dir.
+    #[cfg(unix)]
+    #[test]
+    fn install_kills_npm_past_its_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+        struct KillOnDrop(i32);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                unsafe { libc::kill(self.0, libc::SIGKILL) };
+            }
+        }
+        let gone = |pid: i32| {
+            let out = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .unwrap();
+            let stat = String::from_utf8_lossy(&out.stdout);
+            stat.trim().is_empty() || stat.trim_start().starts_with('Z')
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("node");
+        let node_bin = root.join("bin").join("node");
+        let pid_file = tmp.path().join("grandchild.pid");
+        std::fs::create_dir_all(node_bin.parent().unwrap()).unwrap();
+        std::fs::write(
+            &node_bin,
+            format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > '{}'\nwait\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&node_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let npm_cli = root.join("lib/node_modules/npm/bin/npm-cli.js");
+        std::fs::create_dir_all(npm_cli.parent().unwrap()).unwrap();
+        std::fs::write(&npm_cli, b"").unwrap();
+        let node = ResolvedNode {
+            path: node_bin,
+            version: "v99.0.0".to_string(),
+            source: NodeSource::Bundled,
+        };
+        let app_dir = tmp.path().join("app");
+        let limit = std::time::Duration::from_secs(2);
+        let started = std::time::Instant::now();
+        let result = install(&app_dir, &node, "codex-acp", Some(limit));
+        let grandchild: i32 = std::fs::read_to_string(&pid_file)
+            .expect("the fake npm started its child before the timeout")
+            .trim()
+            .parse()
+            .unwrap();
+        let _reap = KillOnDrop(grandchild);
+        assert!(
+            matches!(result, Err(AdapterError::NpmTimedOut(d)) if d == limit),
+            "{result:?}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !gone(grandchild) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "grandchild {grandchild} outlived the install timeout"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let staged: Vec<_> = std::fs::read_dir(bundled_adapters_dir(&app_dir))
+            .unwrap()
+            .collect();
+        assert!(staged.is_empty(), "{staged:?}");
+    }
+
     #[test]
     fn publish_and_sweep_keep_the_live_install() {
         let tmp = tempfile::tempdir().unwrap();
@@ -554,6 +699,87 @@ mod tests {
         assert!(fresh_tmp.exists(), "a concurrent install's staging dir");
         assert!(fresh_old.exists(), "a concurrent install's backup dir");
         assert!(installed.exists(), "the real install must never be swept");
+    }
+
+    /// Every relative import reachable from an in-tree adapter's entry must be
+    /// in its `sources`, or the installed copy dies at import time while its
+    /// digest still reports itself current (#5834).
+    #[test]
+    fn bundled_sources_cover_every_relative_import() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("acp-worker");
+        for adapter in BUNDLED_ADAPTERS.iter().filter(|a| a.entry.is_some()) {
+            let entry = adapter.entry.unwrap();
+            let listed: Vec<&str> = adapter.sources.iter().map(|(path, _)| *path).collect();
+            let dir = root.join(adapter.binary);
+            let mut pending = vec![entry.to_string()];
+            let mut visited: Vec<String> = Vec::new();
+            while let Some(source) = pending.pop() {
+                if visited.contains(&source) {
+                    continue;
+                }
+                assert!(
+                    listed.contains(&source.as_str()),
+                    "{} reaches {source} but does not list it in `sources`",
+                    adapter.binary
+                );
+                let path = dir.join(&source);
+                let text = std::fs::read_to_string(&path)
+                    .unwrap_or_else(|e| panic!("{}: read {}: {e}", adapter.binary, path.display()));
+                pending.extend(relative_imports(&text, &source));
+                visited.push(source);
+            }
+        }
+    }
+
+    /// Relative import specifiers in `source`, resolved against the importing
+    /// file's path so a nested module maps onto the same key `sources` uses.
+    fn relative_imports(source: &str, importer: &str) -> Vec<String> {
+        let base = Path::new(importer).parent().unwrap_or(Path::new(""));
+        let mut found = Vec::new();
+        for needle in ["from \"", "import \""] {
+            let mut rest = source;
+            while let Some(start) = rest.find(needle) {
+                rest = &rest[start + needle.len()..];
+                let Some(end) = rest.find('"') else { break };
+                let specifier = &rest[..end];
+                rest = &rest[end..];
+                if !specifier.starts_with("./") && !specifier.starts_with("../") {
+                    continue;
+                }
+                found.push(normalise(&base.join(specifier)));
+            }
+        }
+        found
+    }
+
+    fn normalise(path: &Path) -> String {
+        let mut parts: Vec<std::ffi::OsString> = Vec::new();
+        for component in path.components() {
+            match component {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    parts.pop();
+                }
+                other => parts.push(other.as_os_str().to_os_string()),
+            }
+        }
+        parts
+            .iter()
+            .map(|p| p.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    #[test]
+    fn bundled_sources_are_all_embedded() {
+        for adapter in BUNDLED_ADAPTERS.iter().filter(|a| a.entry.is_some()) {
+            let entry = adapter.entry.unwrap();
+            assert!(
+                adapter.sources.iter().any(|(path, _)| *path == entry),
+                "{}: entry {entry} is not among its own sources",
+                adapter.binary
+            );
+        }
     }
 
     #[test]

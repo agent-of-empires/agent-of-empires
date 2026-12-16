@@ -62,3 +62,30 @@ describe("useTerminalInput Tab escape", () => {
     }
   });
 });
+
+describe("useTerminalInput keyboard proxy focus", () => {
+  it("reports App's proxy gaining and losing focus while this terminal receives its input", () => {
+    const proxy = document.createElement("textarea");
+    proxy.setAttribute("data-keyboard-proxy", "");
+    document.body.append(proxy);
+    proxy.focus();
+    const onProxyFocusChange = vi.fn();
+    const { unmount } = renderHook(() =>
+      useTerminalInput({
+        active: true,
+        inputRef: { current: null },
+        ctrlActiveRef: { current: false },
+        clearCtrl: () => {},
+        sendData: () => true,
+        sendPaste: () => true,
+        uploadPastedImage: async () => null,
+        captureWriteAdmission: () => () => true,
+        onProxyFocusChange,
+      }),
+    );
+    proxy.blur();
+    proxy.focus();
+    unmount();
+    expect(onProxyFocusChange.mock.calls.map(([f]) => f)).toEqual([true, false, true, false]);
+  });
+});

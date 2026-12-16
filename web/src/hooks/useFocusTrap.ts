@@ -3,11 +3,11 @@ import { useEffect, useEffectEvent, useState } from "react";
 const FOCUSABLE =
   'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
-/** A radio group is one stop: its checked radio, or its first one while none is checked. */
+/** A radio group is one stop: its checked radio, or its first enabled one while none is checked. */
 function radioStop(radio: HTMLInputElement, root: HTMLElement): boolean {
   if (radio.checked || !radio.name) return true;
   const group = Array.from(root.querySelectorAll<HTMLInputElement>('input[type="radio"]')).filter(
-    (other) => other.name === radio.name,
+    (other) => other.name === radio.name && !other.disabled,
   );
   return group[0] === radio && !group.some((other) => other.checked);
 }
@@ -23,6 +23,13 @@ export function tabStops(root: HTMLElement): HTMLElement[] {
   );
 }
 
+/** The modals on screen, in document order. A folded sheet stays mounted, hidden and inert, so it is left out. */
+export function shownModals(): Element[] {
+  return Array.from(document.querySelectorAll('[aria-modal="true"]')).filter(
+    (modal) => !modal.closest("[hidden], [inert]"),
+  );
+}
+
 /** Wraps a Tab at either end of `root`, and brings a Tab from outside it back in. */
 function trapTab(e: KeyboardEvent, root: HTMLElement | null) {
   if (!root || root.closest("[inert]")) return;
@@ -30,8 +37,8 @@ function trapTab(e: KeyboardEvent, root: HTMLElement | null) {
   // Another modal holding focus, such as a confirm over this one or the palette, owns the key.
   const overlay = holder?.closest('[aria-modal="true"]');
   if (overlay && overlay !== root && !overlay.contains(root)) return;
-  // Focus outside every modal belongs to the top one, the last opened.
-  const top = Array.from(document.querySelectorAll('[aria-modal="true"]')).at(-1);
+  // Focus outside every modal belongs to the top one, the last opened that is shown.
+  const top = shownModals().at(-1);
   if (!root.contains(holder) && top && !top.contains(root) && !root.contains(top)) return;
   const stops = tabStops(root);
   const first = stops.at(0);

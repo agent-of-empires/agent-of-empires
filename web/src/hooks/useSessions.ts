@@ -17,6 +17,7 @@ import {
 } from "../lib/api";
 import type { GroupMove, GroupOrder } from "../lib/groupOrder";
 import { noteDaemonChanged, setServerDown } from "../lib/connectionState";
+import { listen } from "./domEvents";
 import {
   applyViewPatch,
   DEFAULT_SIDEBAR_VIEW,
@@ -71,14 +72,23 @@ function mergeSession(session: SessionResponse, previous: SessionResponse): Sess
 interface PushedStatus {
   status: SessionResponse["status"];
   cursor: RuntimeCursor;
+  /** When the push moved the row into Idle, so Last activity keeps ranking it by that until a list read carries the Daemon's stamp. */
+  idleAt?: string;
 }
 
 /** A pushed status wins over a row observation of the same epoch only while it is newer than that observation. */
 const outranks = (held: PushedStatus, observed: RuntimeCursor) =>
   held.cursor.epoch === observed.epoch && held.cursor.revision > observed.revision;
 
+function applyHeld(row: SessionResponse, held: PushedStatus): SessionResponse {
+  if (!held.idleAt) return { ...row, status: held.status };
+  const last =
+    row.last_idle_at && Date.parse(row.last_idle_at) >= Date.parse(held.idleAt) ? row.last_idle_at : held.idleAt;
+  return { ...row, status: held.status, last_idle_at: last };
+}
+
 function withPushedStatus(row: SessionResponse, observed: RuntimeCursor, held: PushedStatus | undefined) {
-  return held && outranks(held, observed) ? { ...row, status: held.status } : row;
+  return held && outranks(held, observed) ? applyHeld(row, held) : row;
 }
 
 export function useSessions() {
@@ -421,63 +431,92 @@ export function useSessions() {
     void syncTrash();
   }, [syncTrash]);
 
-  // Published after the commit so no row sees the new ordinal beside the previous snapshot.
+  const refreshList = useRef<(() => void) | null>(null);
+  const retryList = useRef<(() => void) | null>(null);
   useEffect(() => {
-    let cancelled = false;
-    let generation = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let deadline: ReturnType<typeof setTimeout> | undefined;
     let controller: AbortController | undefined;
+    let refreshQueued = false;
     const scheduleNext = () => {
-      if (!cancelled) timer = setTimeout(() => void tick(), POLL_INTERVAL);
+      controller = undefined;
+      if (refreshQueued) {
+        refreshQueued = false;
+        void readList(false);
+      } else {
+        timer = setTimeout(() => void readList(true), POLL_INTERVAL);
+      }
     };
-    const tick = async () => {
-      const mine = ++generation;
+    const readList = async (poll: boolean) => {
       const request = new AbortController();
       controller = request;
-      const requestDeadline = setTimeout(() => {
-        if (cancelled || mine !== generation) return;
-        generation++;
+      deadline = setTimeout(() => {
         request.abort();
         applyResult(null);
         scheduleNext();
       }, POLL_DEADLINE_MS);
-      deadline = requestDeadline;
       const data = await fetchSessions(request.signal);
-      clearTimeout(requestDeadline);
-      if (cancelled || mine !== generation) return;
-      controller = undefined;
+      if (controller !== request) return;
+      clearTimeout(deadline);
       applyResult(data);
-      void syncTrash();
+      if (poll) void syncTrash();
       scheduleNext();
     };
-    void tick();
-    return () => {
-      cancelled = true;
-      generation++;
+    refreshList.current = () => {
+      if (controller) {
+        refreshQueued = true;
+      } else {
+        clearTimeout(timer);
+        void readList(false);
+      }
+    };
+    // A read still in flight may be the one hanging, so it is dropped rather than waited on.
+    const retry = () => {
+      refreshQueued = false;
       clearTimeout(timer);
       clearTimeout(deadline);
-      controller?.abort();
+      const active = controller;
+      controller = undefined;
+      active?.abort();
+      void readList(false);
+    };
+    retryList.current = retry;
+    // A read sent before the network dropped may never answer, so its return retries at once, banner shown or not.
+    const stopOnline = listen(retry, [window, "online"]);
+    void readList(true);
+    return () => {
+      stopOnline();
+      refreshList.current = null;
+      retryList.current = null;
+      clearTimeout(timer);
+      clearTimeout(deadline);
+      const active = controller;
+      controller = undefined;
+      active?.abort();
     };
   }, [applyResult, syncTrash]);
 
   // Refetches the authoritative list after the stream (re)connected or lost events.
   const refresh = useCallback(() => {
-    void fetchSessions().then(applyResult);
+    refreshList.current?.();
     void syncTrash();
-  }, [applyResult, syncTrash]);
+  }, [syncTrash]);
+
+  /** Reads the list now, dropping a read still in flight instead of queueing behind it. */
+  const retry = useCallback(() => retryList.current?.(), []);
 
   // The server sends a move only after publishing a snapshot that includes it, and stamps it with that cursor.
   const applyPushedStatus = useCallback((id: string, status: SessionResponse["status"], cursor: RuntimeCursor) => {
     if (abandonedEpochs.current.has(cursor.epoch)) return;
     const held = pushedRef.current.get(id);
     if (held && held.cursor.epoch === cursor.epoch && held.cursor.revision >= cursor.revision) return;
-    pushedRef.current.set(id, { status, cursor });
+    const pushed: PushedStatus = { status, cursor, idleAt: status === "Idle" ? new Date().toISOString() : undefined };
+    pushedRef.current.set(id, pushed);
     setState((prev) => {
       if (prev.epoch !== cursor.epoch) return prev;
       const observed = prev.observedById[id];
       if (observed?.epoch === cursor.epoch && observed.revision >= cursor.revision) return prev;
-      return { ...prev, sessions: prev.sessions.map((s) => (s.id === id ? { ...s, status } : s)) };
+      return { ...prev, sessions: prev.sessions.map((s) => (s.id === id ? applyHeld(s, pushed) : s)) };
     });
   }, []);
 
@@ -574,6 +613,7 @@ export function useSessions() {
     applySession,
     applySessionMutation,
     refresh,
+    retry,
     applyPushedStatus,
   };
 }

@@ -9,7 +9,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{caller_session_id, read_only_refusal, tool_error, McpServer};
+use super::{caller_session_id, read_only_refusal, scoped_caller_id, tool_error, McpServer};
 use crate::acp::dispatch::PromptDispatch;
 use crate::daemon::{CreateSessionBody, SessionResponse};
 use crate::server::api::sessions::{
@@ -17,7 +17,7 @@ use crate::server::api::sessions::{
     CreateOrigin, SendKeysError, SendPane,
 };
 use crate::server::api::{submit_prompt, PromptSubmission, PromptSubmitError, PromptSubmitted};
-use crate::server::session_service::{SendTurnError, SessionCaller};
+use crate::server::session_service::{SendTurnError, SessionCaller, TerminalPromptBlocker};
 use crate::session::{Instance, Status, View, CAPTURE_FAILED_RULE};
 
 /// Transcript events read per `read_output` call; the caller pages on with `next_since`.
@@ -40,10 +40,13 @@ type PromptOutcome = (bool, PromptDelivery, Option<String>, Option<&'static str>
 /// The code for a terminal pane whose input box holds a person's draft.
 const INPUT_LINE_BUSY: &str = "input_line_busy";
 
+/// The code for a terminal pane whose agent is showing a dialog of its own.
+const AGENT_BLOCKED: &str = "agent_blocked";
+
 /// Why a `create_session` prompt did not reach a session another one manages.
 const IGNORED_PROMPT: &str =
     "The session is ignored because another session manages it, so nothing was typed. Take \
-     ownership back, then `send` the prompt.";
+     ownership back, then send the prompt.";
 
 /// The create fields a model may set. Hook trust, callbacks, command and environment
 /// overrides, fork and import sources and UI-only fields stay with the dashboard and CLI.
@@ -54,14 +57,14 @@ pub(super) struct CreateSessionParams {
     /// Agent to launch, e.g. `claude` or `codex`.
     tool: String,
     title: Option<String>,
-    /// `terminal` (the default) or `structured`.
+    /// `terminal` or `structured`. Omit for the Agent's configured default view.
     #[serde(default)]
-    view: View,
+    view: Option<View>,
     /// The ACP agent for a structured session, when it differs from `tool`.
     agent_name: Option<String>,
     agent_model: Option<String>,
     agent_effort: Option<String>,
-    /// Group path. A parent's group replaces it.
+    /// Group path. Defaults to the parent's group.
     #[serde(default)]
     group: String,
     /// Work in a git worktree instead of `path` itself.
@@ -71,9 +74,9 @@ pub(super) struct CreateSessionParams {
     #[serde(default)]
     create_new_branch: bool,
     base_branch: Option<String>,
-    /// Run the agent in a sandbox container.
-    #[serde(default)]
-    sandbox: bool,
+    /// Run the agent in a sandbox container. Omit to follow the project's own setting, then the
+    /// configured default.
+    sandbox: Option<bool>,
     sandbox_image: Option<String>,
     /// Let the agent act without asking for approval.
     #[serde(default)]
@@ -81,10 +84,13 @@ pub(super) struct CreateSessionParams {
     profile: Option<String>,
     /// First prompt for the new session.
     prompt: Option<String>,
-    /// Make the session a sub-session of this top-level session, in the same profile.
-    /// Defaults to the calling session when it is top-level, in that profile, and no `group`
-    /// is given.
+    /// Make the session a sub-session of this session, in the same profile.
+    /// Defaults to the calling session when it is in that profile.
     parent_session_id: Option<String>,
+    /// How far the new session's own `aoe` tools reach: `tree`, `profile` or `full`. Defaults to
+    /// the calling session's level and cannot exceed it. A caller that is not a session
+    /// credential leaves it unset to inherit.
+    mcp_access: Option<aoe_daemon_client::McpAccess>,
     /// Retry key: a repeated create with the same key answers with the first one's session, and
     /// does nothing else (the prompt is not delivered again).
     idempotency_key: Option<String>,
@@ -103,7 +109,7 @@ enum PromptDelivery {
     /// The terminal session was not running, so nothing was typed.
     NotRunning,
     /// The terminal agent is waiting on a dialog (such as Claude's folder-trust question), so
-    /// nothing was typed; a person answers it in the terminal, then `send` the prompt.
+    /// nothing was typed; a person answers it in the terminal, then send the prompt.
     BlockedWaiting,
     /// The terminal agent did not reach its input prompt in time, so nothing was typed.
     NotReady,
@@ -132,6 +138,20 @@ pub(super) struct CreatedSession {
     /// draft, as `send` names it.
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt_error_code: Option<&'static str>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(super) struct SetMcpAccessParams {
+    session_id: String,
+    /// `tree`, `profile` or `full`; `inherit` defers to the session's project, profile or the
+    /// global setting. A session credential can set only what its own level covers.
+    mcp_access: aoe_daemon_client::McpAccess,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub(super) struct McpAccessOutcome {
+    session_id: String,
+    mcp_access: aoe_daemon_client::McpAccess,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -191,6 +211,9 @@ pub(super) struct SendOutcome {
     /// whose event was not recorded, in which case nothing marks where its turn began.
     #[serde(skip_serializing_if = "Option::is_none")]
     seq: Option<u64>,
+    /// `send_to_parent` only: the session the prompt went to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -226,7 +249,7 @@ impl McpServer {
         description = "Create a session, optionally with a first prompt. A structured session \
             stores the prompt and delivers it once its worker runs; a terminal session types it \
             once its agent is at its input prompt, and never into a dialog (`blocked_waiting`: \
-            a person answers the dialog, then `send` the prompt). Repository hooks that need trust are refused with \
+            a person answers the dialog, then send the prompt). Repository hooks that need trust are refused with \
             `hooks_need_trust`: a human must approve them in the AoE dashboard."
     )]
     async fn create_session(
@@ -237,29 +260,52 @@ impl McpServer {
         if let Some(refusal) = read_only_refusal(&self.state) {
             return Err(refusal);
         }
-        if params.parent_session_id.is_none() && params.group.is_empty() {
+        let level_elevated = self.level_elevated(&context).await;
+        let level_check: Option<crate::server::api::sessions::LevelCheck> =
+            scoped_caller_id(&context).map(|caller| {
+                let server = self.clone();
+                Box::new(move |level, parent: Option<String>| {
+                    Box::pin(async move {
+                        server
+                            .may_create_at(&caller, level, parent.as_deref())
+                            .await
+                    })
+                        as std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+                }) as crate::server::api::sessions::LevelCheck
+            });
+        if params.parent_session_id.is_none() {
             params.parent_session_id = self
                 .caller_as_parent(&context, params.profile.as_deref())
                 .await;
         }
-        let structured = params.view == View::Structured;
+        // An omitted view is the Daemon's to resolve from the Agent's configured default, so
+        // the prompt is delivered along the path the session it creates opened in.
         // A terminal prompt is typed into the pane once the agent starts, so it gets what
-        // `send` does to keys.
-        let prompt = if structured {
-            params.prompt.clone().filter(|p| !p.trim().is_empty())
-        } else {
-            params.prompt.clone().and_then(terminal_text)
+        // `send` does to keys; an omitted view may open either way, so it is normalized as a
+        // terminal prompt here, which refuses what a terminal would never type before the
+        // create keeps the session and the `idempotency_key` it consumed.
+        let prompt = match params.view {
+            Some(View::Structured) => params.prompt.clone().filter(|p| !p.trim().is_empty()),
+            Some(View::Terminal) | None => params.prompt.clone().and_then(terminal_text),
         };
         // `send` refuses the same input, so a create does not quietly drop it.
         if params.prompt.is_some() && prompt.is_none() {
             return Err(tool_error("invalid_request", "The prompt is empty"));
         }
         let body = create_body(&params).map_err(|e| tool_error("invalid_request", e))?;
-        let initial_turn = prompt
-            .clone()
-            .filter(|_| structured)
-            .map(|text| (text, crate::daemon::PromptOrigin::Mcp));
-        let wait_ready = !structured && prompt.is_some();
+        // Only a view the caller named keeps its prompt with the session it creates.
+        let stored_with_create = params.view == Some(View::Structured);
+        let initial_turn = prompt.clone().filter(|_| stored_with_create).map(|text| {
+            crate::server::session_spawn::InitialTurn {
+                origin_session: caller_session_id(&context),
+                ..crate::server::session_spawn::InitialTurn::new(
+                    text,
+                    crate::daemon::PromptOrigin::Mcp,
+                )
+            }
+        });
+        // The delivery below runs once the pane or worker is up, which an omitted view may need.
+        let wait_ready = prompt.is_some() && params.view != Some(View::Structured);
         // Names this create in failure logs and responses, as an HTTP request's id does.
         let reference = format!("mcp-{}", uuid::Uuid::new_v4());
         let response = create_session_with(
@@ -270,11 +316,30 @@ impl McpServer {
             body,
             CreateOrigin {
                 initial_turn,
+                level_elevated,
+                level_check,
+                sandbox_omitted: params.sandbox.is_none(),
                 ..CreateOrigin::wizard(crate::daemon::PromptOrigin::Mcp)
             },
         )
         .await;
         let (session, fresh) = success_body(response).await.map_err(|e| *e)?;
+        // A retried key answers with the session it created, which for a confined caller must
+        // still be in its tree; the check before the create cannot see a concurrent create.
+        if !fresh {
+            if let Some(caller) = scoped_caller_id(&context) {
+                let reach = self.reach_of(&caller).await;
+                if !reach.reaches(&self.state.instances.read().await, &session.id) {
+                    return Err(tool_error(
+                        "out_of_scope",
+                        "`idempotency_key` belongs to a session outside this tree.",
+                    ));
+                }
+            }
+        }
+        // The create judges an omitted view, so the session it made decides how the prompt is
+        // delivered, not the view the caller left unset.
+        let structured = session.view == View::Structured;
         // Ignore outranks the readiness wait: a person who ignores the new row while its pane
         // comes up did not ask for this prompt to land there.
         let ignored =
@@ -282,7 +347,13 @@ impl McpServer {
         let (prompt_sent, prompt_delivery, prompt_error, prompt_error_code) = match prompt {
             None => (false, PromptDelivery::None, None, None),
             Some(_) if !fresh => (false, PromptDelivery::Replayed, None, None),
-            Some(_) if structured => (true, PromptDelivery::PendingInitialTurn, None, None),
+            Some(_) if stored_with_create => (true, PromptDelivery::PendingInitialTurn, None, None),
+            // An omitted view that opened Structured has no stored turn to deliver the prompt,
+            // so it is submitted now that the session's view is known.
+            Some(text) if structured => {
+                self.deliver_structured_prompt(&session.id, text, &context)
+                    .await
+            }
             Some(_) if ignored => (
                 false,
                 PromptDelivery::Ignored,
@@ -320,7 +391,9 @@ impl McpServer {
     #[rmcp::tool(
         description = "Send a prompt to a session. A structured session starts a turn, joins \
             the running one, or queues it, and reports which, with the prompt's event seq. A \
-            terminal session gets it typed into its pane."
+            terminal session gets it typed into its pane. A session credential reaches the \
+            sessions its `mcp.access` level names: at `tree` itself, the sessions it started \
+            and its siblings; at `profile` every live session in its profile; at `full` any."
     )]
     async fn send(
         &self,
@@ -334,6 +407,46 @@ impl McpServer {
             .await
             .map(Json)
             .map_err(|e| *e)
+    }
+
+    #[rmcp::tool(
+        description = "Set a session's own `mcp.access` level: how far that session's `aoe` \
+            tools reach (`tree`, `profile` or `full`; `inherit` defers to its project, profile \
+            or the global setting). A session credential can set only a session its own level \
+            reaches, and only to a level its own covers."
+    )]
+    async fn set_mcp_access(
+        &self,
+        Parameters(params): Parameters<SetMcpAccessParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<Json<McpAccessOutcome>, CallToolResult> {
+        if let Some(refusal) = read_only_refusal(&self.state) {
+            return Err(refusal);
+        }
+        if let Some(refusal) = self.level_write_refusal(&context).await {
+            return Err(refusal);
+        }
+        let known = self
+            .state
+            .instances
+            .read()
+            .await
+            .iter()
+            .any(|i| i.id == params.session_id);
+        if !known {
+            return Err(tool_error("session_not_found", "No such session."));
+        }
+        let server = self.clone();
+        let scoped = scoped_caller_id(&context);
+        let (id, level) = (params.session_id.clone(), params.mcp_access);
+        tokio::spawn(async move { server.write_level(scoped, id, level).await })
+            .await
+            .map_err(|_| tool_error("internal", "The level write did not finish."))?
+            .map_err(|refusal| *refusal)?;
+        Ok(Json(McpAccessOutcome {
+            session_id: params.session_id,
+            mcp_access: params.mcp_access,
+        }))
     }
 
     #[rmcp::tool(
@@ -394,9 +507,14 @@ impl McpServer {
                 "The calling session has no live parent session to send to",
             ));
         };
-        self.send_to(parent, params.message, &sender_of(&context))
+        self.send_to(parent.clone(), params.message, &sender_of(&context))
             .await
-            .map(Json)
+            .map(|outcome| {
+                Json(SendOutcome {
+                    parent_session_id: Some(parent),
+                    ..outcome
+                })
+            })
             .map_err(|e| *e)
     }
 
@@ -484,6 +602,79 @@ fn sender_of(context: &RequestContext<RoleServer>) -> SessionCaller {
 }
 
 impl McpServer {
+    /// A caller without a scoped credential that sets a session's level needs the same recent
+    /// passphrase the HTTP routes ask of a login session; a scoped credential is held to its
+    /// own level by `scope_refusal` instead.
+    async fn level_elevated(&self, context: &RequestContext<RoleServer>) -> bool {
+        if scoped_caller_id(context).is_some() {
+            return true;
+        }
+        let Some(parts) = context.extensions.get::<axum::http::request::Parts>() else {
+            return true;
+        };
+        crate::server::auth::handler_elevated(
+            &self.state,
+            parts
+                .extensions
+                .get::<crate::server::auth::AuthenticatedBrowserSession>(),
+            crate::server::principal::authorize(
+                parts
+                    .extensions
+                    .get::<crate::server::principal::Principal>(),
+                crate::server::principal::Capability::SkipElevation,
+            ),
+        )
+        .await
+    }
+
+    async fn level_write_refusal(
+        &self,
+        context: &RequestContext<RoleServer>,
+    ) -> Option<CallToolResult> {
+        (!self.level_elevated(context).await).then(|| {
+            tool_error(
+                "elevation_required",
+                "Setting a session's aoe tools reach needs a recent passphrase.",
+            )
+        })
+    }
+
+    /// Runs to completion even if the request is dropped, so an in-flight write cannot land
+    /// after a later one that took the released locks.
+    async fn write_level(
+        &self,
+        scoped: Option<String>,
+        id: String,
+        level: aoe_daemon_client::McpAccess,
+    ) -> Result<(), Box<CallToolResult>> {
+        let mut locked = vec![id.as_str()];
+        locked.extend(scoped.as_deref());
+        let _held =
+            crate::server::api::sessions::lock_sessions_for_write(&self.state, &locked).await;
+        if let Some(caller) = &scoped {
+            if !self.may_set_access(caller, &id, level).await {
+                return Err(Box::new(tool_error(
+                    "out_of_scope",
+                    "The caller's access level changed and no longer allows this.",
+                )));
+            }
+        }
+        crate::server::api::sessions::commit_session_mcp_access_locked(&self.state, &id, level)
+            .await
+            .map_err(|response| {
+                if response.headers().get(crate::daemon::ERROR_CODE_HEADER)
+                    == Some(&axum::http::HeaderValue::from_static("outcome_unconfirmed"))
+                {
+                    Box::new(tool_error(
+                        "outcome_unconfirmed",
+                        "The level may have been saved. Check the session before retrying.",
+                    ))
+                } else {
+                    Box::new(tool_error("update_failed", "The level could not be saved."))
+                }
+            })
+    }
+
     async fn send_to(
         &self,
         id: String,
@@ -554,6 +745,7 @@ impl McpServer {
             reason: None,
             queued_id: None,
             seq: None,
+            parent_session_id: None,
         })
     }
 
@@ -589,12 +781,7 @@ impl McpServer {
         let instances = self.state.instances.read().await;
         instances
             .iter()
-            .find(|i| {
-                i.id == caller
-                    && i.source_profile == profile
-                    && !i.is_trashed()
-                    && i.ensure_can_parent().is_ok()
-            })
+            .find(|i| i.id == caller && i.source_profile == profile && !i.is_trashed())
             .map(|i| i.id.clone())
     }
 
@@ -620,6 +807,47 @@ impl McpServer {
             .map(|i| i.view)
     }
 
+    /// A create's prompt for the Structured session an omitted view opened: submitted now that
+    /// the session is known, as `send` submits one. A queued prompt is stored with it.
+    async fn deliver_structured_prompt(
+        &self,
+        id: &str,
+        text: String,
+        context: &RequestContext<RoleServer>,
+    ) -> PromptOutcome {
+        let submission = PromptSubmission {
+            text: &text,
+            uploads: &[],
+            prompt_id: None,
+            queued_prompt_id: None,
+            no_revive: false,
+            refuse_if_ignored: true,
+            origin: crate::daemon::PromptOrigin::Mcp,
+        };
+        match submit_prompt(&self.state, &sender_of(context), id, submission).await {
+            Ok(PromptSubmitted::Accepted { dispatch, .. }) => match dispatch {
+                PromptDispatch::Queued { .. } => {
+                    (true, PromptDelivery::PendingInitialTurn, None, None)
+                }
+                PromptDispatch::Sent | PromptDispatch::Steered => {
+                    (true, PromptDelivery::Sent, None, None)
+                }
+            },
+            Ok(PromptSubmitted::Replayed(_)) => unreachable!("MCP sends have no submission id"),
+            // The create stands; the caller can `send` the prompt to the session it made.
+            Err(error) => {
+                let refused = prompt_refusal(id, error);
+                let message = refused
+                    .structured_content
+                    .as_ref()
+                    .and_then(|content| content["message"].as_str())
+                    .unwrap_or("The prompt was not submitted")
+                    .to_string();
+                (false, PromptDelivery::Failed, Some(message), None)
+            }
+        }
+    }
+
     /// What a create tells its caller about its terminal prompt once the wait for the agent's
     /// input prompt has settled as `readiness` on `checked_pane`: whether it was sent, how, why
     /// not, and the code for a refused draft.
@@ -636,18 +864,24 @@ impl McpServer {
                 PromptDelivery::BlockedWaiting,
                 Some(
                     "The agent is waiting on a dialog in its terminal, such as a folder-trust \
-                     question. Nothing was typed: a person answers it there, then `send` the \
+                     question. Nothing was typed: a person answers it there, then send the \
                      prompt."
                         .to_string(),
                 ),
                 None,
+            ),
+            PaneReadiness::DeclaredBlock => (
+                false,
+                PromptDelivery::BlockedWaiting,
+                Some(TerminalPromptBlocker::DeclaredBlock.to_string()),
+                Some(AGENT_BLOCKED),
             ),
             PaneReadiness::NotYet | PaneReadiness::Unreadable => (
                 false,
                 PromptDelivery::NotReady,
                 Some(format!(
                     "The agent did not reach its input prompt within {} s, so nothing was \
-                     typed. `send` the prompt once it is ready.",
+                     typed. send the prompt once it is ready.",
                     PROMPT_READY_TIMEOUT.as_secs()
                 )),
                 None,
@@ -663,7 +897,7 @@ impl McpServer {
                 PromptDelivery::NotReady,
                 Some(
                     "This agent has no status rules that show its input prompt, so nothing \
-                     was typed. `send` the prompt instead."
+                     was typed. send the prompt instead."
                         .to_string(),
                 ),
                 None,
@@ -697,8 +931,11 @@ impl McpServer {
                     ),
                     SendKeysError::NotRunning => (false, PromptDelivery::NotRunning, None, None),
                     other => {
-                        let code = matches!(other, SendKeysError::InputLineBusy)
-                            .then_some(INPUT_LINE_BUSY);
+                        let code = match other {
+                            SendKeysError::InputLineBusy => Some(INPUT_LINE_BUSY),
+                            SendKeysError::AgentBlocked => Some(AGENT_BLOCKED),
+                            _ => None,
+                        };
                         let refusal = terminal_refusal(id, other).await;
                         let message = refusal
                             .structured_content
@@ -713,7 +950,8 @@ impl McpServer {
     }
 
     /// Why `send` refuses a terminal session's pane, read once, without waiting: its status rules
-    /// detect a dialog or question waiting on a person, or its input box holds a person's draft.
+    /// detect a dialog or question waiting on a person, its screen matches a blocked marker its
+    /// plugin integration declares, or its input box holds a person's draft.
     /// A check that fails to run counts as waiting, as does, for an agent with a status manifest,
     /// a pane that can't be captured. `send` is explicit, so an agent without one
     /// (`NoPromptRule`) is not refused. A session with no pane to check is refused as not
@@ -740,6 +978,10 @@ impl McpServer {
             PaneReadiness::Drafted => Err(Box::new(tool_error(
                 INPUT_LINE_BUSY,
                 crate::tmux::InputLine::BUSY_MESSAGE,
+            ))),
+            PaneReadiness::DeclaredBlock => Err(Box::new(tool_error(
+                AGENT_BLOCKED,
+                TerminalPromptBlocker::DeclaredBlock.to_string(),
             ))),
             readiness if refuses_send(readiness) => Err(Box::new(tool_error(
                 "waiting",
@@ -778,11 +1020,12 @@ fn create_body(params: &CreateSessionParams) -> Result<CreateSessionBody, String
         "worktree_branch": params.worktree_branch,
         "create_new_branch": params.create_new_branch,
         "base_branch": params.base_branch,
-        "sandbox": params.sandbox,
+        "sandbox": params.sandbox.unwrap_or_default(),
         "sandbox_image": params.sandbox_image,
         "yolo_mode": params.yolo_mode,
         "profile": params.profile,
         "parent_session_id": params.parent_session_id,
+        "mcp_access": params.mcp_access,
         "idempotency_key": params.idempotency_key,
     }))
     .map_err(|e| e.to_string())
@@ -812,6 +1055,9 @@ enum PaneReadiness {
     AtPrompt,
     /// A rule matched a dialog or question waiting for a person.
     Waiting,
+    /// The screen matched a blocked marker the agent's plugin integration declares, so the
+    /// input box is not what takes input, whatever its status rules say.
+    DeclaredBlock,
     /// The input box holds text a person typed and has not sent.
     Drafted,
     /// Neither yet: still starting, working, idle by a rule that does not see the prompt box, or
@@ -887,30 +1133,42 @@ fn readiness_in(
     let Some(pane) = pane else {
         return (PaneReadiness::Unreadable, None);
     };
-    let (detected, input_line) =
+    let (detected, input_line, screen) =
         instance.detect_pane_and_input_line_now(&instance.source_profile, session, &pane);
-    let readiness = readiness_of(detected, input_line);
+    let declared = screen.is_some_and(|screen| {
+        TerminalPromptBlocker::declared(&instance.blocked_markers(), &screen).is_some()
+    });
+    let readiness = readiness_of(detected, input_line, declared);
     #[cfg(test)]
     crate::tmux::test_helpers::after_input_check(&pane);
     (readiness, Some(pane))
 }
 
-/// MCP `send` refuses a pane whose status rules detect a dialog, one holding a draft, or one it
-/// could not read. An agent without status rules (`NoPromptRule`) gets no dialog check.
+/// MCP `send` refuses a pane whose status rules detect a dialog, one whose screen matches a
+/// declared blocked marker, one holding a draft, or one it could not read. An agent without
+/// status rules (`NoPromptRule`) gets no dialog check.
 fn refuses_send(readiness: PaneReadiness) -> bool {
     matches!(
         readiness,
-        PaneReadiness::Waiting | PaneReadiness::Drafted | PaneReadiness::Unreadable
+        PaneReadiness::Waiting
+            | PaneReadiness::DeclaredBlock
+            | PaneReadiness::Drafted
+            | PaneReadiness::Unreadable
     )
 }
 
 /// Only a rule that sees the prompt box counts as at the prompt: other idle rules (a finished
 /// turn, an interrupt banner, the pane title) also hold while a dialog is on screen.
-/// A dialog outranks a draft, which outranks the prompt box.
+/// A declared dialog outranks a rule's dialog, which outranks a draft, which outranks the
+/// prompt box.
 fn readiness_of(
     detected: Option<(Option<Status>, &str)>,
     input_line: crate::tmux::InputLine,
+    declared_block: bool,
 ) -> PaneReadiness {
+    if declared_block {
+        return PaneReadiness::DeclaredBlock;
+    }
     match detected {
         None => PaneReadiness::NoPromptRule,
         Some((_, CAPTURE_FAILED_RULE)) => PaneReadiness::Unreadable,
@@ -1016,9 +1274,10 @@ fn refusal(status: StatusCode, body: &[u8]) -> CallToolResult {
                 "on_destroy": v["on_destroy"],
             }))
         }
-        Some(code @ ("parent_not_found" | "parent_is_sub_session" | "read_only")) => {
-            tool_error(code, message)
-        }
+        Some(
+            code @ ("parent_not_found" | "parent_sandboxed" | "read_only" | "elevation_required"
+            | "out_of_scope"),
+        ) => tool_error(code, message),
         _ => {
             let code = match status {
                 StatusCode::NOT_FOUND => "not_found",
@@ -1042,7 +1301,15 @@ fn refusal(status: StatusCode, body: &[u8]) -> CallToolResult {
 }
 
 fn send_outcome(submitted: PromptSubmitted) -> SendOutcome {
-    let (disposition, reason) = match submitted.dispatch {
+    let PromptSubmitted::Accepted {
+        dispatch,
+        queued_id,
+        seq,
+    } = submitted
+    else {
+        unreachable!("MCP sends have no submission id");
+    };
+    let (disposition, reason) = match dispatch {
         PromptDispatch::Sent => (Disposition::Sent, None),
         PromptDispatch::Steered => (Disposition::Steered, None),
         PromptDispatch::Queued { reason } => (
@@ -1055,8 +1322,9 @@ fn send_outcome(submitted: PromptSubmitted) -> SendOutcome {
     SendOutcome {
         disposition,
         reason,
-        queued_id: submitted.queued_id,
-        seq: submitted.seq,
+        queued_id,
+        seq,
+        parent_session_id: None,
     }
 }
 
@@ -1104,16 +1372,22 @@ fn prompt_refusal(id: &str, error: PromptSubmitError) -> CallToolResult {
         | PromptSubmitError::Turn(SendTurnError::ModeApplication(e)) => {
             tool_error("send_failed", e.to_string())
         }
+        PromptSubmitError::InvalidPromptId(message) => tool_error("invalid_request", message),
+        PromptSubmitError::Turn(e @ SendTurnError::PromptReceipt { .. }) => {
+            tool_error("send_failed", e.to_string())
+        }
         // Unreachable for a user caller that names no queue row and allows revival, and
         // `StopFenced` only follows a foreground-origin prompt.
         PromptSubmitError::StopFenced
         | PromptSubmitError::RevivalRefused
         | PromptSubmitError::Turn(SendTurnError::RevivalRefused)
+        | PromptSubmitError::Turn(SendTurnError::ContainerMissing)
         | PromptSubmitError::Turn(SendTurnError::NotOwner)
         | PromptSubmitError::Turn(SendTurnError::LoginRequired(_))
         | PromptSubmitError::Turn(SendTurnError::HookFailed(_))
         | PromptSubmitError::QueuedPromptGone
         | PromptSubmitError::QueuedPromptChanged
+        | PromptSubmitError::QueueDeliveryUnknown
         | PromptSubmitError::QueuedAttachmentsMissing => {
             tool_error("send_failed", "The prompt was refused")
         }
@@ -1160,6 +1434,10 @@ async fn terminal_refusal(id: &str, error: SendKeysError) -> CallToolResult {
         SendKeysError::InputLineBusy => {
             tool_error(INPUT_LINE_BUSY, crate::tmux::InputLine::BUSY_MESSAGE)
         }
+        SendKeysError::AgentBlocked => tool_error(
+            AGENT_BLOCKED,
+            "The agent is showing a dialog of its own; answer it in the terminal and send again.",
+        ),
         SendKeysError::Tmux(error) => {
             tracing::warn!(target: "http.api.sessions", session = %id, %error, "terminal send failed");
             tool_error("send_failed", "Terminal send failed")
@@ -1183,6 +1461,7 @@ mod tests {
     async fn a_create_prompt_refused_for_a_draft_names_its_code() {
         use crate::tmux::test_helpers::{only_pane_id, TmuxTestSession, INPUT_BOX_SCRIPT};
         if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _guard = crate::session::test_support::isolate_app_dir();
@@ -1263,6 +1542,123 @@ mod tests {
         }
     }
 
+    /// A dialog the agent's integration declares stops a create's prompt wait at once, even for
+    /// an agent with no status rules to read its prompt box, and the create names
+    /// `agent_blocked` rather than reporting a readiness timeout.
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn a_create_prompt_refused_by_a_declared_dialog_names_agent_blocked() {
+        use crate::tmux::test_helpers::{only_pane_id, TmuxTestSession};
+        if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+            r#"
+id = "acme.blocked-mcp"
+name = "Blocked"
+version = "1.0.0"
+api_version = 36
+
+[[agent_integrations]]
+tool = "blocked-helper"
+command = "blocked-helper"
+
+[agent_integrations.launch]
+blocked_markers = ["reached the concurrent session limit"]
+"#,
+        )
+        .unwrap();
+        let _registry =
+            crate::plugin::install_test_registry(vec![crate::plugin::registry::LoadedPlugin {
+                manifest,
+                enabled: true,
+                trust: aoe_plugin_api::TrustLevel::Community,
+                validation: crate::plugin::registry::ValidationState::Local,
+                source: None,
+                dir: None,
+                manifest_hash: String::new(),
+                granted: true,
+            }]);
+        let mut instance = Instance::new("mcp-blocked", "/tmp/aoe-mcp-blocked");
+        instance.source_profile = "default".into();
+        instance.view = View::Terminal;
+        instance.status = Status::Idle;
+        instance.tool = "blocked-helper".into();
+        instance.command = "blocked-helper".into();
+        assert_eq!(
+            instance.blocked_markers(),
+            ["reached the concurrent session limit"]
+        );
+        let session = instance.tmux_session().unwrap();
+        let mut args: Vec<String> = ["new-session", "-d", "-s", session.name(), "sh", "-c"]
+            .map(str::to_string)
+            .to_vec();
+        args.push("echo 'You have reached the concurrent session limit.'; exec cat".to_string());
+        crate::tmux::utils::append_pane_base_index_args(&mut args, session.name());
+        assert!(crate::tmux::tmux_command()
+            .args(&args)
+            .status()
+            .unwrap()
+            .success());
+        let _cleanup = TmuxTestSession::from_name(session.name());
+        let pane = only_pane_id(session.name());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !session
+            .try_capture_pane_in(&pane, 0)
+            .is_ok_and(|screen| screen.contains("reached the concurrent session limit"))
+        {
+            assert!(std::time::Instant::now() < deadline, "the dialog shows");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        let (readiness, checked) = readiness_in(&instance, &session, Some(pane.clone()));
+        assert_eq!(readiness, PaneReadiness::DeclaredBlock);
+        assert_eq!(checked, Some(pane.clone()));
+
+        let state = crate::server::test_support::build_test_app_state(vec![instance.clone()]);
+        let (sent, _, error, code) = McpServer::new(state)
+            .deliver_terminal_prompt(
+                &instance.id,
+                "typed-by-create".into(),
+                readiness,
+                Some(pane.clone()),
+            )
+            .await;
+        assert!(!sent);
+        assert_eq!(code, Some(AGENT_BLOCKED));
+        let error = error.expect("the refusal is explained");
+        assert!(error.contains("dialog of its own"), "{error}");
+        let screen = crate::tmux::tmux_command()
+            .args(["capture-pane", "-p", "-t", &pane])
+            .output()
+            .unwrap();
+        assert!(
+            !String::from_utf8_lossy(&screen.stdout).contains("typed-by-create"),
+            "nothing was typed"
+        );
+
+        // `send` refuses the same screen at its preflight, rather than falling through to the
+        // send's later capture, which may no longer hold the marker.
+        let state = crate::server::test_support::build_test_app_state(vec![instance.clone()]);
+        let refusal = McpServer::new(state)
+            .terminal_pane_refusal(&instance.id)
+            .await
+            .expect_err("a declared dialog refuses the send");
+        assert_eq!(refusal.is_error, Some(true));
+        let content = refusal
+            .structured_content
+            .expect("the refusal is structured");
+        assert_eq!(content["code"], AGENT_BLOCKED);
+        assert!(
+            content["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("dialog of its own")),
+            "{content}"
+        );
+    }
+
     /// A pane the lookup didn't find is unreadable, even when the session's default target
     /// shows the agent at its prompt.
     #[test]
@@ -1270,6 +1666,7 @@ mod tests {
     fn readiness_without_a_looked_up_pane_is_unreadable() {
         use crate::tmux::test_helpers::{only_pane_id, TmuxTestSession, INPUT_BOX_SCRIPT};
         if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _guard = crate::session::test_support::isolate_app_dir();
@@ -1316,6 +1713,7 @@ mod tests {
     fn readiness_reads_status_and_draft_from_one_capture() {
         use crate::tmux::test_helpers::{only_pane_id, TmuxTestSession, INPUT_BOX_SCRIPT};
         if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _guard = crate::session::test_support::isolate_app_dir();
@@ -1428,7 +1826,7 @@ mod tests {
     fn only_a_prompt_box_rule_reads_as_at_the_prompt() {
         use crate::tmux::InputLine::{Draft, Empty, Unknown};
         use PaneReadiness::*;
-        // (detected, input line, readiness, whether MCP `send` refuses it)
+        // (detected, input line, readiness, whether MCP `send` refuses it before its own wait)
         let cases = [
             (None, Unknown, NoPromptRule, false),
             (
@@ -1501,11 +1899,38 @@ mod tests {
         ];
         for (detected, input_line, want, refused) in cases {
             assert_eq!(
-                readiness_of(detected, input_line),
+                readiness_of(detected, input_line, false),
                 want,
                 "{detected:?} {input_line:?}"
             );
             assert_eq!(refuses_send(want), refused, "{want:?}");
+        }
+    }
+
+    /// A screen the plugin declares blocked is refused even when a status rule reads it as a
+    /// dialog of its own, as the prompt box, or as still starting: the declaration knows the
+    /// agent's chrome, the rules do not.
+    #[test]
+    fn a_declared_block_outranks_every_other_readiness() {
+        use crate::tmux::InputLine::{Draft, Empty, Unknown};
+        use PaneReadiness::*;
+        // (detected, input line, what the same screen reads as undeclared)
+        let cases = [
+            (None, Unknown, NoPromptRule),
+            (
+                Some((Some(Status::Waiting), "trust_dialog")),
+                Unknown,
+                Waiting,
+            ),
+            (Some((Some(Status::Idle), "ready_prompt")), Empty, AtPrompt),
+            (Some((Some(Status::Running), "spinner")), Draft, Drafted),
+        ];
+        for (detected, input_line, undeclared) in cases {
+            assert_eq!(
+                readiness_of(detected, input_line, true),
+                DeclaredBlock,
+                "{detected:?} {input_line:?} reads as {undeclared:?} undeclared"
+            );
         }
     }
 
@@ -1530,6 +1955,12 @@ mod tests {
                 json!({"error": "parent_not_found", "message": "No session x"}).to_string(),
                 "parent_not_found",
                 "No session x",
+            ),
+            (
+                StatusCode::FORBIDDEN,
+                json!({"error": "out_of_scope", "message": "level changed"}).to_string(),
+                "out_of_scope",
+                "level changed",
             ),
             (
                 StatusCode::BAD_REQUEST,
@@ -1645,6 +2076,7 @@ mod tests {
             (SendKeysError::NotRunning, "not_running"),
             (SendKeysError::Ignored, "ignored"),
             (SendKeysError::InputLineBusy, "input_line_busy"),
+            (SendKeysError::AgentBlocked, "agent_blocked"),
             (SendKeysError::Gone, "not_found"),
         ];
         for (error, code) in cases {

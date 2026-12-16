@@ -2,7 +2,14 @@
 // 150ms touch hold with under 8px of movement.
 
 import { devices, type CDPSession, type Page } from "@playwright/test";
-import { test, expect, observeFor, publishedRequests, waitForResponseBody } from "./helpers/mockedTest";
+import {
+  test,
+  expect,
+  installDefaultMocks,
+  observeFor,
+  publishedRequests,
+  waitForResponseBody,
+} from "./helpers/mockedTest";
 import {
   installSidebarMocks,
   threeSessionsInOneRepo,
@@ -101,6 +108,7 @@ test.describe("desktop rows", () => {
       ["new-ws", "old-ws"],
     ]) {
       await page.unrouteAll({ behavior: "ignoreErrors" });
+      await installDefaultMocks(page);
       await openDesktop(page, sessions, {
         ordering: order.map((title) => workspaceId(sessions.find((s) => s.title === title)!)),
       });

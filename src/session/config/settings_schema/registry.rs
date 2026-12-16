@@ -2,9 +2,9 @@
 
 use super::FieldDescriptor;
 use crate::session::config::{
-    AcpConfig, AuthConfig, DiffConfig, LoggingConfig, SandboxConfig, ServeConfig, SessionConfig,
-    SkillsConfig, SystemdSettings, TelemetryConfig, ThemeConfig, TmuxConfig, UpdatesConfig,
-    WebConfig, WorktreeConfig,
+    AcpConfig, AuthConfig, DiffConfig, LoggingConfig, McpConfig, SandboxConfig, ServeConfig,
+    SessionConfig, SkillsConfig, SystemdSettings, TelemetryConfig, ThemeConfig, TmuxConfig,
+    UpdatesConfig, WebConfig, WorktreeConfig,
 };
 use crate::sound::SoundConfig;
 use crate::status_hooks::StatusHookConfig;
@@ -33,6 +33,7 @@ fn build_schema() -> Vec<FieldDescriptor> {
     out.extend(SoundConfig::settings_descriptors());
     out.extend(StatusHookConfig::settings_descriptors());
     out.extend(WebConfig::settings_descriptors());
+    out.extend(McpConfig::settings_descriptors());
     out.extend(AuthConfig::settings_descriptors());
     out.extend(ServeConfig::settings_descriptors());
     out.extend(AcpConfig::settings_descriptors());
@@ -159,19 +160,19 @@ mod tests {
         let cases = [
             ("enabled", WidgetKind::Toggle, ValidationKind::None, false),
             (
+                "survive_daemon_restart",
+                WidgetKind::Toggle,
+                ValidationKind::None,
+                false,
+            ),
+            (
                 "slice",
                 WidgetKind::Text {
                     multiline: false,
                     mono: false,
                 },
                 ValidationKind::SystemdSlice,
-                false,
-            ),
-            (
-                "survive_daemon_restart",
-                WidgetKind::Toggle,
-                ValidationKind::None,
-                false,
+                true,
             ),
             (
                 "memory_max",
@@ -197,7 +198,7 @@ mod tests {
             .filter(|d| d.section == "systemd")
             .map(|d| d.field.as_str())
             .collect();
-        // The web tags every systemd row "Linux only" by section.
+        // Idle & sleep lists the rows in this order, the two toggles first.
         assert_eq!(fields, cases.iter().map(|c| c.0).collect::<Vec<_>>());
         for (field, widget, validation, advanced) in cases {
             let d = descriptor("systemd", field).unwrap();
@@ -295,6 +296,7 @@ mod tests {
             "logging.output",
             "logging.rotation",
             "logging.show_spans",
+            "mcp.enabled",
             "session.session_id_poller_max_threads",
             "systemd.enabled",
             "systemd.memory_max",
@@ -302,7 +304,6 @@ mod tests {
             "systemd.survive_daemon_restart",
             "systemd.tasks_max",
             "tmux.socket_name",
-            "web.mcp_enabled",
             "web.notifications_enabled",
             "web.notify_on_error",
             "web.notify_on_idle",
@@ -316,6 +317,7 @@ mod tests {
                 "web.auto_open_diff_pane",
                 "web.auto_open_plugin_panes",
                 "web.auto_open_terminal_pane",
+                "web.mobile_key_bar",
             ]
         );
         assert!(paths_where(|d| d.web_only && d.tui_only).is_empty());
@@ -324,6 +326,97 @@ mod tests {
                 !d.label.to_lowercase().contains("restart req"),
                 "{}: the Needs restart tag replaces the label suffix",
                 d.path()
+            );
+        }
+    }
+
+    #[test]
+    fn worktree_folds_its_bare_repository_workspace_and_submodule_rows() {
+        // The Worktrees page draws the rest above its Advanced fold.
+        let folded: Vec<&str> = schema_ref()
+            .iter()
+            .filter(|d| d.section == "worktree" && d.advanced)
+            .map(|d| d.field.as_str())
+            .collect();
+        assert_eq!(
+            folded,
+            [
+                "bare_repo_path_template",
+                "delete_branch_on_cleanup",
+                "workspace_path_template",
+                "workspace_by_default",
+                "init_submodules",
+                "default_base_branch",
+            ]
+        );
+    }
+
+    #[test]
+    fn web_tab_fields_land_on_a_page_that_renders_their_section() {
+        // `web` fields render on Panels and Terminal, `session` on Worktrees, `session` and `acp` on Idle & sleep.
+        let tabbed = paths_where(|d| d.web_tab.is_some());
+        assert!(!tabbed.is_empty(), "no field carries web_tab");
+        for d in schema_ref().iter().filter(|d| d.web_tab.is_some()) {
+            assert!(
+                matches!(
+                    (d.section.as_str(), d.web_tab.as_deref()),
+                    ("web", Some("panels" | "terminal"))
+                        | ("session", Some("worktrees"))
+                        | ("session" | "acp", Some("idle-and-sleep"))
+                ),
+                "{}",
+                d.path()
+            );
+        }
+        for path in [
+            "session.tie_workdir_to_name",
+            "session.pre_trust_agent_folders",
+        ] {
+            assert_eq!(
+                served_row(path)["web_tab"],
+                "worktrees",
+                "{path} renders on Worktrees"
+            );
+        }
+        for path in [
+            "session.auto_stop_idle_secs",
+            "acp.auto_stop_idle_secs",
+            "session.prevent_sleep_when_active",
+            "session.prevent_sleep_idle_grace_minutes",
+        ] {
+            assert_eq!(
+                served_row(path)["web_tab"],
+                "idle-and-sleep",
+                "{path} renders on Idle & sleep"
+            );
+        }
+        assert!(served_row("web.notify_on_wake_fire")
+            .as_object()
+            .unwrap()
+            .get("web_tab")
+            .is_none());
+        assert_eq!(
+            served_row("web.mobile_key_bar")["web_tab"],
+            "terminal",
+            "Key bar renders on the Terminal tab"
+        );
+    }
+
+    #[test]
+    fn core_fields_serve_the_default_from_config_default() {
+        let config = serde_json::to_value(crate::session::Config::default()).unwrap();
+        for path in [
+            "web.auto_open_diff_pane",
+            "web.auto_open_terminal_pane",
+            "web.auto_open_plugin_panes",
+            "web.notify_on_wake_fire",
+            "session.sidebar_position",
+        ] {
+            let (section, field) = path.split_once('.').unwrap();
+            assert_eq!(
+                served_row(path)["default"],
+                config[section][field],
+                "{path}"
             );
         }
     }
@@ -356,6 +449,7 @@ mod tests {
             fields,
             [
                 "structured_view",
+                "structured_view_agents",
                 "default_agent",
                 "restrict_agents",
                 "allowed_agents",

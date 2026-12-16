@@ -7,16 +7,18 @@
 #
 # The attestation is about the source; a `tree_hash` only records which tree an
 # install must match, so a pin is only vetted by reading the release it names.
-# The pin PR opened by the `Featured pins` workflow lists
-# `https://github.com/<plugin repo>/tree/<tag>` for each one in its commit body
+# Each pin PR opened by the `Featured pins` workflow covers one plugin and lists
+# `https://github.com/<plugin repo>/tree/<tag>` for every pin in its commit body
 # and its description. Review those trees, diffed against that plugin's
 # previously pinned release, before approving that PR.
 #
 # Each entry lists one or more vetted releases as `version -> tree_hash`. An
-# install whose fetched source tree hashes to any listed value is
-# featured-verified; an install of the same id at an unlisted hash is treated as
-# an unvetted version (community), not a tamper-refuse (the reserved-namespace
-# gate still blocks an unvetted version of a reserved-namespace plugin).
+# install whose fetched manifest version is listed and whose source tree hashes
+# to that version's value is featured-verified; an install of the same id at an
+# unlisted version or tree is treated as an unvetted version (community), not a
+# tamper-refuse (the reserved-namespace gate still blocks an unvetted version of
+# a reserved-namespace plugin). `aoe plugin outdated` advertises only a strictly
+# newer release that is pinned here by both version and tree hash.
 #
 # A `tree_hash` is produced by `aoe plugin hash <plugin-dir>` on a clean
 # checkout. Generate it on a canonical platform with LF line endings; the hash
@@ -24,8 +26,9 @@
 # release-binary plugins cannot be featured yet). To pin a new release by hand,
 # run `aoe plugin hash` against the new tag and add a `"<version>" = "sha256:..."`
 # entry inside the `versions` map alongside the existing ones; the `Featured
-# pins` workflow runs `cargo run -p aoe-featured-pins` to do this for every
-# release above the newest pinned one (docs/development/releases.md).
+# pins` workflow runs `cargo run -p aoe-featured-pins -- --only <plugin id>` to
+# do this for every release above that plugin's newest pinned one
+# (docs/development/releases.md).
 #
 # Schema (one or more vetted releases per plugin id):
 #
@@ -148,4 +151,11 @@ versions = {"0.1.0" = "sha256:78526b6fae6810aaa8396b524af2209c23a5a390de6ac18412
 # plugin-reminders v0.1.1 @ https://github.com/agent-of-empires/plugin-reminders/tree/v0.1.1
 [plugins."agent-of-empires.reminders"]
 source = "gh:agent-of-empires/plugin-reminders"
-versions = {"0.1.1" = "sha256:ee58d2cd8b24b5fd3aa8ac7e3c385f3112ef7787f992e37050244ad53cf8b5c4"}
+versions = {"0.1.1" = "sha256:ee58d2cd8b24b5fd3aa8ac7e3c385f3112ef7787f992e37050244ad53cf8b5c4", "0.2.1" = "sha256:638894cadf1d4ce90ef9571aa98b0d93b423d48a728612dfc714bc9ee1e4e44b"}
+
+# 0.1.0 declares `api_version = 36` and an `aoe_version` floor of `>=1.28.0`.
+#
+# plugin-grok v0.1.0 @ https://github.com/agent-of-empires/plugin-grok/tree/v0.1.0
+[plugins."agent-of-empires.grok"]
+source = "gh:agent-of-empires/plugin-grok"
+versions = {"0.1.0" = "sha256:63b52264ea082b210ff4f31044586df289a89f11f814fd666918ece4cba10a47"}

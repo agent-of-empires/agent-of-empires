@@ -188,6 +188,12 @@ impl ConfirmDialog {
         self.focus = order[super::cycle_focus(i, order.len(), !forward)];
     }
 
+    fn step_focus(&mut self, forward: bool) {
+        let order = self.focus_order();
+        let i = order.iter().position(|f| *f == self.focus).unwrap_or(0);
+        self.focus = order[super::step_focus(i, order.len(), forward)];
+    }
+
     fn toggle_focused_checkbox(&mut self) {
         if let Focus::Checkbox(i) = self.focus {
             self.checkboxes[i].checked = !self.checkboxes[i].checked;
@@ -220,11 +226,11 @@ impl ConfirmDialog {
                 DialogResult::Continue
             }
             KeyCode::Left | KeyCode::Char('h') => {
-                self.focus = Focus::Yes;
+                self.step_focus(false);
                 DialogResult::Continue
             }
             KeyCode::Right | KeyCode::Char('l') => {
-                self.focus = Focus::No;
+                self.step_focus(true);
                 DialogResult::Continue
             }
             _ => DialogResult::Continue,
@@ -320,9 +326,13 @@ impl ConfirmDialog {
             Focus::No => ButtonFocus::No,
             Focus::Checkbox(_) => ButtonFocus::Neither,
         };
+        let footer = chunks[chunks.len() - 1];
         let (yes, no) = render_buttons_with_focus(
             frame,
-            chunks[chunks.len() - 1],
+            Rect {
+                height: footer.height.min(1),
+                ..footer
+            },
             theme,
             (&self.buttons.0, &self.buttons.1),
             button_focus,
@@ -330,6 +340,16 @@ impl ConfirmDialog {
         );
         self.yes_button_area = yes;
         self.no_button_area = no;
+        if rows > 0 && footer.height > 1 {
+            frame.render_widget(
+                super::checkbox_hint(theme, footer.width),
+                Rect {
+                    y: footer.y + 1,
+                    height: 1,
+                    ..footer
+                },
+            );
+        }
     }
 
     fn render_message(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
@@ -411,21 +431,29 @@ mod tests {
             DialogResult::Submit(())
         ));
 
-        // Left / h select Yes, Right / l select No.
-        for (code, want) in [
-            (KeyCode::Left, Focus::Yes),
-            (KeyCode::Right, Focus::No),
-            (KeyCode::Char('h'), Focus::Yes),
-            (KeyCode::Char('l'), Focus::No),
+        // Left / h and Right / l step along checkboxes, Yes, No without wrapping,
+        // so the arrows reach a checkbox the way Tab does.
+        for (checkboxes, start, code, want) in [
+            (0, Focus::No, KeyCode::Left, Focus::Yes),
+            (0, Focus::Yes, KeyCode::Right, Focus::No),
+            (0, Focus::No, KeyCode::Char('l'), Focus::No),
+            (0, Focus::Yes, KeyCode::Char('h'), Focus::Yes),
+            (1, Focus::Yes, KeyCode::Left, Focus::Checkbox(0)),
+            (
+                1,
+                Focus::Checkbox(0),
+                KeyCode::Char('h'),
+                Focus::Checkbox(0),
+            ),
+            (1, Focus::Checkbox(0), KeyCode::Right, Focus::Yes),
         ] {
             let mut d = dialog();
-            d.focus = if want == Focus::Yes {
-                Focus::No
-            } else {
-                Focus::Yes
-            };
+            if checkboxes > 0 {
+                d = d.offering_dont_ask_again();
+            }
+            d.focus = start;
             d.handle_key(key(code));
-            assert_eq!(d.focus, want, "{code:?}");
+            assert_eq!(d.focus, want, "{checkboxes} {start:?} {code:?}");
         }
         // Up/Down, j/k and Tab cycle checkboxes, then Yes, then No, wrapping.
         let mut d = dialog().checkbox("a", "A").checkbox("b", "B");
@@ -546,6 +574,13 @@ mod tests {
     fn clicking_the_rendered_checkbox_toggles_it_and_hover_lights_it() {
         let mut d = ConfirmDialog::new("Quit", "Quit?", "quit").offering_dont_ask_again();
         let (screen, _buf, _theme) = render_to(&mut d, 70, 14);
+        assert!(screen.contains("Tab or arrows move"), "{screen}");
+        // A narrow terminal gets a shorter hint rather than a clipped one.
+        for width in [26, 32, 40] {
+            let mut narrow = ConfirmDialog::new("Quit", "Quit?", "quit").offering_dont_ask_again();
+            let (screen, _, _) = render_to(&mut narrow, width, 14);
+            assert!(screen.contains("Space ticks"), "{width}:\n{screen}");
+        }
         let (y, line) = screen
             .lines()
             .enumerate()
@@ -561,9 +596,10 @@ mod tests {
             assert_eq!(d.dont_ask_again(), want);
         }
 
-        // Without the checkbox its row is inert.
+        // Without the checkbox its row is inert and there is nothing to explain.
         let mut plain = dialog();
-        render_to(&mut plain, 70, 14);
+        let (plain_screen, _, _) = render_to(&mut plain, 70, 14);
+        assert!(!plain_screen.contains("Tab or arrows move"));
         assert!(plain.handle_click(x, y).is_none());
         assert!(!plain.dont_ask_again());
     }

@@ -50,4 +50,24 @@ describe("MobileLiveTerminal keyboard-aware sizing latch", () => {
     expect(calls.length).toBeGreaterThan(0);
     for (const call of calls) expect(call).toEqual(GRID);
   });
+
+  it.each([
+    ["first measured with the key row up", true],
+    ["the key row toggled after a tall baseline", false],
+  ])("ignores a key row that comes and goes with the keyboard, %s", (name, startsUp) => {
+    const ROW = 80;
+    const place = (up: boolean) => {
+      clientHeight = up ? FULL_HEIGHT - ROW : FULL_HEIGHT;
+      return { transientRowHeight: up ? ROW : 0 };
+    };
+    const view = renderLiveTerminal({ frame: null, ...place(startsUp) });
+    observers.settle();
+    for (const up of [!startsUp, startsUp, !startsUp]) {
+      view.rerenderWith(place(up));
+      observers.settle();
+    }
+    const calls = (view.props.sendResize as ReturnType<typeof vi.fn>).mock.calls;
+    expect(calls.length, name).toBeGreaterThan(0);
+    for (const call of calls) expect(call, name).toEqual(GRID);
+  });
 });

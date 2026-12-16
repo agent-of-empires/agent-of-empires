@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { buildSettingsSearchIndex, type SettingsSearchHit } from "../settingsSearchIndex";
 import type { SettingsSearchRow } from "../settingsSearchRows";
 import type { SidebarItem } from "../settingsSidebar";
-import type { TabId } from "../../SettingsView";
+import type { TabId } from "../settingsRoutes";
 import { descriptor } from "./fixtures";
 
 const tab = (id: TabId, label: string, extra: Partial<SidebarItem> = {}): SidebarItem =>
@@ -13,10 +13,10 @@ const SIDEBAR: SidebarItem[] = [
   divider("Dashboard"),
   tab("theme", "Theme"),
   tab("notifications", "Notifications"),
-  tab("panels", "Panels"),
+  tab("layout", "Panels"),
+  tab("web-terminal", "Terminal"),
   divider("Sessions"),
-  tab("session", "Session"),
-  tab("structured-view", "Structured view"),
+  tab("defaults", "Defaults"),
   divider("Environment"),
   tab("sandbox", "Sandbox"),
   tab("tmux", "Tmux"),
@@ -32,7 +32,8 @@ describe("buildSettingsSearchIndex", () => {
           descriptor({ section: "sandbox", field: "enabled_by_default", label: "Enabled by Default" }),
           descriptor({ section: "acp", field: "show_tool_durations", label: "Show tool-call durations" }),
           descriptor({ section: "web", field: "notify_on_idle", label: "Notify on idle" }),
-          descriptor({ section: "web", field: "auto_open_diff_pane", label: "Open the diff panel" }),
+          descriptor({ section: "web", field: "auto_open_diff_pane", label: "Open the diff panel", web_tab: "panels" }),
+          descriptor({ section: "web", field: "mobile_key_bar", label: "Key bar", web_tab: "terminal" }),
         ],
         SIDEBAR,
       ),
@@ -43,11 +44,52 @@ describe("buildSettingsSearchIndex", () => {
       "acp.show_tool_durations",
       "web.notify_on_idle",
       "web.auto_open_diff_pane",
+      "web.mobile_key_bar",
     ]);
-    expect(index.find((h) => h.field === "auto_open_diff_pane")?.tab).toBe("panels");
-    expect(index.find((h) => h.section === "acp")?.tab).toBe("structured-view");
+    expect(index.find((h) => h.field === "auto_open_diff_pane")?.tab).toBe("layout");
+    expect(index.find((h) => h.field === "mobile_key_bar")?.tab).toBe("web-terminal");
+    expect(index.find((h) => h.section === "acp")?.tab).toBe("defaults");
     expect(index.find((h) => h.field === "notify_on_idle")?.tab).toBe("notifications");
     expect(index.find((h) => h.section === "sandbox")?.tab).toBe("sandbox");
+  });
+
+  it("omits diff, skills and telemetry fields: their pages render no schema control to focus", () => {
+    const index = settings(
+      buildSettingsSearchIndex(
+        [
+          descriptor({ section: "diff", field: "context_lines", label: "Context lines" }),
+          descriptor({ section: "skills", field: "auto_propagate", label: "Auto propagate" }),
+          descriptor({ section: "telemetry", field: "enabled", label: "Telemetry" }),
+        ],
+        [tab("layout", "Layout"), tab("skills", "Skills"), tab("usage-data", "Usage data")],
+      ),
+    );
+    expect(index).toEqual([]);
+  });
+
+  it("indexes plugin:<id> sections on the plugins tab", () => {
+    const index = settings(
+      buildSettingsSearchIndex(
+        [descriptor({ section: "plugin:demo", field: "api_url", label: "API URL" })],
+        [...SIDEBAR, tab("plugins", "Plugins")],
+      ),
+    );
+    expect(index.map((h) => `${h.section}:${h.tab}`)).toEqual(["plugin:demo:plugins"]);
+  });
+
+  it("honors a known web_tab and falls back to the section tab for an unknown one", () => {
+    const index = settings(
+      buildSettingsSearchIndex(
+        [
+          descriptor({ section: "web", field: "a", label: "A", web_tab: "panels" }),
+          descriptor({ section: "web", field: "b", label: "B", web_tab: "not-a-tab" }),
+          descriptor({ section: "web", field: "c", label: "C" }),
+          descriptor({ section: "serve", field: "d", label: "D" }),
+        ],
+        [...SIDEBAR, tab("updates", "Updates")],
+      ),
+    );
+    expect(index.map((h) => h.tab)).toEqual(["layout", "notifications", "notifications", "updates"]);
   });
 
   it("skips local_only fields and fields on a page the sidebar lacks, so every hit can jump", () => {
@@ -87,8 +129,9 @@ describe("buildSettingsSearchIndex", () => {
   });
 
   const ROWS: SettingsSearchRow[] = [
-    { id: "split", tab: "panels", label: "Split view", summary: "Two columns.", keywords: ["side by side"] },
+    { id: "split", tab: "layout", label: "Split view", summary: "Two columns.", keywords: ["side by side"] },
     { id: "devices", tab: "devices", label: "Connected devices", summary: "Signed-in browsers." },
+    { id: "hidden", tab: "layout", label: "Hidden here", summary: "Not rendered.", available: () => false },
   ];
 
   it("lists each sidebar page, and the rows and fields of pages it shows, located by its groups", () => {
@@ -96,13 +139,13 @@ describe("buildSettingsSearchIndex", () => {
       [descriptor({ section: "sandbox", field: "enabled_by_default", label: "Enabled by Default" })],
       [
         divider("Dashboard"),
-        tab("panels", "Panels", { blurb: "Side panels.", keywords: ["dock"] }),
-        ...SIDEBAR.slice(5),
+        tab("layout", "Panels", { blurb: "Side panels.", keywords: ["dock"] }),
+        ...SIDEBAR.slice(6),
       ],
       ROWS,
     );
     const by = (key: string) => index.find((h) => h.key === key);
-    expect(by("page:panels")).toMatchObject({
+    expect(by("page:layout")).toMatchObject({
       kind: "page",
       label: "Panels",
       location: "Dashboard",
@@ -112,12 +155,13 @@ describe("buildSettingsSearchIndex", () => {
     expect(by("row:split")).toMatchObject({
       kind: "row",
       anchor: "split",
-      tab: "panels",
+      tab: "layout",
       location: "Dashboard › Panels",
     });
     expect(by("sandbox.enabled_by_default")?.location).toBe("Environment › Sandbox");
-    // Devices is not in this sidebar, so its row has nowhere to jump.
+    // Devices is not in this sidebar, and the other row says its page won't render it: neither has anywhere to jump.
     expect(by("row:devices")).toBeUndefined();
+    expect(by("row:hidden")).toBeUndefined();
   });
 
   it("takes every location from the sidebar it is given, so renaming or regrouping a page moves its hits", () => {
@@ -127,10 +171,10 @@ describe("buildSettingsSearchIndex", () => {
         .filter((h) => h.kind !== "page")
         .map((h) => `${h.key}: ${h.location}`);
     expect(
-      locations([divider("New Sessions"), tab("sandbox", "Isolation"), divider("Look"), tab("panels", "Panes")]),
+      locations([divider("New Sessions"), tab("sandbox", "Isolation"), divider("Look"), tab("layout", "Panes")]),
     ).toEqual(["row:split: Look › Panes", "sandbox.enabled_by_default: New Sessions › Isolation"]);
     // A group named as its only page, and a sidebar with no dividers (CityHall's), show the page alone.
-    expect(locations([divider("Sandbox"), tab("sandbox", "Sandbox"), tab("panels", "Panels")])).toEqual([
+    expect(locations([divider("Sandbox"), tab("sandbox", "Sandbox"), tab("layout", "Panels")])).toEqual([
       "row:split: Sandbox › Panels",
       "sandbox.enabled_by_default: Sandbox",
     ]);

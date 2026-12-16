@@ -142,7 +142,7 @@ test("a failed about hides write actions behind a Retry notice, then the wizard 
   await openWizard(page);
   const w = wizard(page);
   await expect(w.getByRole("button", { name: "Retry server profile" })).toHaveCount(0);
-  // With no project chosen yet, the wizard opens on its project picker.
+  await openPanel(page, "Project");
   await w.getByRole("button", { name: "Recent", exact: true }).click();
   await selectProject(page, "/tmp/example");
   await openPanel(page, "Extra repos");
@@ -180,7 +180,11 @@ for (const origin of ["session", "profiles"] as const) {
       }
       return route.fulfill({ json: { profile: served } });
     });
-    await page.route("**/api/profiles", (route) => route.fulfill({ json: [{ name: served, is_default: true }] }));
+    // The Profiles page offers Rename once there is a second Profile to tell apart.
+    const others = origin === "profiles" ? [{ name: "Beta", is_default: false }] : [];
+    await page.route("**/api/profiles", (route) =>
+      route.fulfill({ json: [{ name: served, is_default: true }, ...others] }),
+    );
     await page.route("**/api/profiles/*/settings", (route) => route.fulfill({ json: {} }));
     await page.route("**/api/profiles/Alpha/rename", (route) => {
       expect(route.request().postDataJSON()).toEqual({ new_name: "Renamed" });
@@ -236,16 +240,18 @@ for (const origin of ["session", "profiles"] as const) {
       await expect(page.getByRole("heading", { name: "Profiles", exact: true })).toBeVisible();
       await expect(page.getByRole("heading", { name: "Alpha", exact: true })).toBeVisible();
     }
-    await page.getByRole("button", { name: "Rename", exact: true }).click();
-    await page.getByPlaceholder("New name", { exact: true }).fill("Renamed");
-    await page.getByPlaceholder("New name", { exact: true }).press("Enter");
+    const nameInput =
+      origin === "session" ? page.getByPlaceholder("New name", { exact: true }) : page.getByLabel("Profile name");
+    await page.getByRole("button", { name: origin === "session" ? "Rename" : "Rename Alpha", exact: true }).click();
+    await nameInput.fill("Renamed");
+    await nameInput.press("Enter");
     await expect.poll(() => held.length).toBeGreaterThan(0);
     await page.getByRole("button", { name: "Go to dashboard" }).click();
     recordWizardReads = true;
     await openWizard(page);
     const w = wizard(page);
+    await openPanel(page, "Project");
     await w.getByRole("button", { name: "Scratch", exact: true }).click();
-    await w.getByRole("button", { name: "Use a scratch folder" }).click();
     await setTitle(page, "rename-dirty-title");
     await w.getByRole("switch", { name: "Yolo mode" }).click();
     await expect(w.getByRole("button", { name: /Launch session/ })).toBeDisabled();
@@ -254,12 +260,12 @@ for (const origin of ["session", "profiles"] as const) {
     for (const route of held.splice(0)) await failRead(page, route);
     await w.getByRole("button", { name: "Retry server profile" }).click();
     await expect(w.getByRole("button", { name: /Launch session/ })).toBeEnabled();
-    await expect(w.getByPlaceholder("Auto-generated if empty")).toHaveValue("rename-dirty-title");
+    await expect(w.locator("#wizard-title")).toHaveValue("rename-dirty-title");
     await expect(w.getByRole("switch", { name: "Yolo mode" })).toHaveAttribute("aria-checked", "true");
     await openPanel(page, "Project");
     await w.getByRole("button", { name: "Recent", exact: true }).click();
     await selectProject(page, "/tmp/example");
-    await expect(w.getByTestId("wizard-project-row")).toContainText("/tmp/example");
+    await expect(w.getByTestId("wizard-project-row")).toHaveAttribute("title", "/tmp/example");
     await expect(w.getByRole("button", { name: /Launch session/ })).toBeEnabled();
     await w.getByRole("button", { name: /Launch session/ }).click();
     await expect.poll(() => created.length).toBe(1);

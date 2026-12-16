@@ -6,6 +6,7 @@ export default defineConfig({
   testIgnore: ["**/live/**", "**/capture/**"],
   // `.test.ts` files under tests/ are Vitest.
   testMatch: "**/*.spec.ts",
+  forbidOnly: !!process.env.CI,
   timeout: 30000,
   retries: process.env.CI ? 1 : 0,
   fullyParallel: true,

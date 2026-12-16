@@ -3,7 +3,7 @@
 use tracing::info;
 
 use super::{
-    publish_next_persisted, publish_with_next_seq, BroadcastSink, PromptDisposition,
+    publish_next_persisted, publish_with_next_seq, BroadcastSink, Persisted, PromptDisposition,
     PublishedPrompt, SeqMap, Supervisor, WorkerKind,
 };
 use crate::acp::approvals::ApprovalDecision;
@@ -48,6 +48,49 @@ impl<S: BroadcastSink> Supervisor<S> {
         self.publish_next(session_id, &Event::AgentStartupError { message, cause });
     }
 
+    /// Allocate a startup error's seq and queue it while `claim` holds, checked under the
+    /// session's counter lock; `None` if it no longer does. The claim is released once the seq is
+    /// allocated, and queueing can wait on a full write queue. The receipt waits for the store,
+    /// which refuses the error if a purge retired this counter's life meanwhile.
+    pub(crate) fn queue_startup_error_for(
+        &self,
+        session_id: &str,
+        message: String,
+        cause: Option<StartupCause>,
+        claim: crate::server::acp_events::StartupErrorClaim<'_>,
+    ) -> Option<Persisted> {
+        let event = Event::AgentStartupError { message, cause };
+        #[cfg(test)]
+        super::sink::blocking_io(|| {
+            crate::server::acp_events::retry_test_gate::BlockingGate::wait(&format!(
+                "{session_id}#fetch"
+            ))
+        });
+        let counter = super::session_seq(&self.next_seqs, session_id);
+        super::sink::blocking_io(|| {
+            #[cfg(test)]
+            crate::server::acp_events::retry_test_gate::BlockingGate::wait(&format!(
+                "{session_id}#counter"
+            ));
+            let mut last = super::lock_recover(&counter.next);
+            let owned = claim.owned()?;
+            #[cfg(test)]
+            crate::server::acp_events::retry_test_gate::BlockingGate::wait(&format!(
+                "{session_id}#allocate"
+            ));
+            let seq = counter.allocate(&mut last);
+            drop(owned);
+            #[cfg(test)]
+            crate::server::acp_events::retry_test_gate::BlockingGate::wait(&format!(
+                "{session_id}#queue"
+            ));
+            Some(
+                self.sink
+                    .queue_persisted_in_life(session_id, seq, &event, counter.life),
+            )
+        })
+    }
+
     /// The startup error of a launch held for the sandbox login: the instruction, and the
     /// `command` and `profile` the recovery needs, as the 409 body carries them.
     pub fn publish_login_required(
@@ -75,6 +118,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             session_id,
             &Event::Stopped {
                 reason: reason.to_string(),
+                initiator: None,
             },
             expected_seq,
         )
@@ -143,6 +187,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             session_id,
             &Event::Stopped {
                 reason: reason.to_string(),
+                initiator: None,
             },
         );
         info!(
@@ -190,7 +235,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             None => self.profile_for_session(session_id, &text).await,
         };
         let is_clear = profile.is_clear_command(&text);
-        let disposition = if is_clear && profile.clear_requires_driven_reset {
+        let disposition = if profile.drives_reset(&text) {
             PromptDisposition::ResetContext
         } else {
             PromptDisposition::Forward
@@ -221,6 +266,8 @@ impl<S: BroadcastSink> Supervisor<S> {
         if !persisted.wait() {
             // Roll back so refs never point at blobs that were not published.
             self.sink.delete_attachments_for_seq(session_id, seq);
+            #[cfg(test)]
+            self.pass_prompt_publish_gate().await;
             return unrecorded;
         }
         let last_seq = if is_clear && disposition == PromptDisposition::Forward {
@@ -229,12 +276,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             seq
         };
         #[cfg(test)]
-        let gate = self.prompt_publish_gate.lock().unwrap().take();
-        #[cfg(test)]
-        if let Some(gate) = gate {
-            gate.wait().await;
-            gate.wait().await;
-        }
+        self.pass_prompt_publish_gate().await;
         PublishedPrompt {
             disposition,
             seq: Some(seq),
@@ -243,6 +285,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Publish a "Send diff comments" submission; never treated as a clear command.
+    /// Returns whether the event was journaled.
     pub async fn publish_user_diff_comments_prompt(
         &self,
         session_id: &str,
@@ -251,9 +294,11 @@ impl<S: BroadcastSink> Supervisor<S> {
         is_multi_repo: bool,
         comments: Vec<crate::acp::state::DiffComment>,
         assembled_markdown: String,
-    ) {
+    ) -> bool {
         let _admission = super::lock_recover(&self.lifecycle).note_admission(session_id);
-        self.publish_next(
+        let journaled = super::publish_next_persisted(
+            self.sink.as_ref(),
+            &self.next_seqs,
             session_id,
             &Event::UserDiffCommentsPrompt {
                 intro,
@@ -262,12 +307,16 @@ impl<S: BroadcastSink> Supervisor<S> {
                 comments,
                 assembled_markdown,
             },
-        );
+        )
+        .1;
+        #[cfg(test)]
+        self.pass_prompt_publish_gate().await;
+        journaled
     }
 
     /// The session's agent profile, read from its worker or registry record. A session with
     /// neither predates the key and runs `claude`.
-    async fn profile_for_session(
+    pub(crate) async fn profile_for_session(
         &self,
         session_id: &str,
         text: &str,
@@ -434,6 +483,9 @@ pub(super) fn detach_orphaned_background_agents_on<S: BroadcastSink>(
             session_id,
             &Event::BackgroundTaskFinished {
                 task_id,
+                // Tracking ended; this does not prove the process died.
+                status: Some(crate::acp::state::BackgroundTaskStatus::Stopped),
+                exit_code: None,
                 ended_at: Some(crate::time::Timestamp::now()),
             },
         );
@@ -555,6 +607,7 @@ pub(super) fn cancel_orphaned_requests_on<S: BroadcastSink>(
         }
         publish(Event::Stopped {
             reason: "approval_cancelled_on_restart".to_string(),
+            initiator: None,
         });
     }
     let elicitations = sink.unresolved_elicitation_nonces(session_id);
@@ -713,7 +766,7 @@ mod tests {
             "must land immediately after the observed seq"
         );
         assert!(
-            matches!(&frames[0].2, Event::Stopped { reason } if reason == "inferred_prompt_complete")
+            matches!(&frames[0].2, Event::Stopped { reason, .. } if reason == "inferred_prompt_complete")
         );
         assert!(!sup.publish_stopped_if_seq("s-1", "inferred_prompt_complete", 7));
     }
@@ -929,7 +982,7 @@ inherits-claude = "claude"
                     assert_eq!(*decision, ApprovalDecision::Cancelled);
                     format!("approval:{}", nonce.0)
                 }
-                Event::Stopped { reason } => format!("stopped:{reason}"),
+                Event::Stopped { reason, .. } => format!("stopped:{reason}"),
                 Event::ElicitationResolved { nonce, outcome, .. } => {
                     assert!(matches!(outcome, ElicitationOutcome::Cancelled));
                     format!("elicitation:{}", nonce.0)
@@ -1085,9 +1138,15 @@ inherits-claude = "claude"
     struct LockProbeSink {
         seqs: std::sync::OnceLock<std::sync::Arc<SeqMap>>,
         held: std::sync::Mutex<Vec<(u64, bool)>>,
+        notified: tokio::sync::Notify,
+        stale_nonces: std::sync::Mutex<Vec<Nonce>>,
     }
 
     impl BroadcastSink for LockProbeSink {
+        fn unresolved_approval_nonces(&self, _session_id: &str) -> Vec<Nonce> {
+            self.stale_nonces.lock().unwrap().clone()
+        }
+
         fn publish(&self, session_id: &str, seq: u64, _event: &Event) {
             let counter = super::super::session_seq(self.seqs.get().unwrap(), session_id);
             let held = matches!(
@@ -1095,6 +1154,7 @@ inherits-claude = "claude"
                 Err(std::sync::TryLockError::WouldBlock)
             );
             self.held.lock().unwrap().push((seq, held));
+            self.notified.notify_one();
         }
     }
 
@@ -1159,5 +1219,66 @@ inherits-claude = "claude"
             *sink.held.lock().unwrap(),
             [(1, true), (2, true), (3, true)]
         );
+    }
+
+    /// Every site below allocates through `publish_with_next_seq`; a site that took its seq from
+    /// the closure and published after it returned would broadcast with the counter free.
+    fn assert_all_held(sink: &LockProbeSink, site: &str) {
+        let held = sink.held.lock().unwrap();
+        assert!(!held.is_empty(), "{site} published nothing");
+        assert!(
+            held.iter().all(|(_, held)| *held),
+            "{site} broadcast without its seq lock: {held:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_worker_event_through_the_drain_runs_under_its_sessions_seq_lock() {
+        let sink = std::sync::Arc::new(LockProbeSink::default());
+        let sup = Supervisor::new(std::sync::Arc::clone(&sink));
+        sink.seqs
+            .set(std::sync::Arc::clone(&sup.next_seqs))
+            .unwrap();
+        sup.test_insert_worker("s-1").await;
+        let lease = sup.running_lease("s-1").unwrap();
+        let (events, inbound) = tokio::sync::mpsc::channel(1);
+        let drain = sup.start_drain_task("s-1".into(), lease, inbound, None);
+        events
+            .send(Event::AgentMessageChunk {
+                text: "hi".into(),
+                message_id: None,
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), sink.notified.notified())
+            .await
+            .expect("the drain never published");
+        drain.abort();
+        assert_all_held(&sink, "drain");
+    }
+
+    #[tokio::test]
+    async fn a_teardown_publish_runs_under_its_sessions_seq_lock() {
+        let sink = std::sync::Arc::new(LockProbeSink::default());
+        let sup = Supervisor::new(std::sync::Arc::clone(&sink)).with_native_admission();
+        sink.seqs
+            .set(std::sync::Arc::clone(&sup.next_seqs))
+            .unwrap();
+        sup.complete_unowned_fenced_handoff("s-1", false)
+            .await
+            .unwrap();
+        assert_all_held(&sink, "teardown");
+    }
+
+    #[tokio::test]
+    async fn an_orphan_cleanup_publish_runs_under_its_sessions_seq_lock() {
+        let sink = std::sync::Arc::new(LockProbeSink::default());
+        let sup = Supervisor::new(std::sync::Arc::clone(&sink));
+        sink.seqs
+            .set(std::sync::Arc::clone(&sup.next_seqs))
+            .unwrap();
+        *sink.stale_nonces.lock().unwrap() = vec![Nonce("n".into())];
+        sup.cancel_orphaned_requests("s-1");
+        assert_all_held(&sink, "orphan cleanup");
     }
 }

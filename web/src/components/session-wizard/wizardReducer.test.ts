@@ -41,7 +41,11 @@ describe("APPLY_PROFILE_DEFAULTS", () => {
   it("seeds the workspace toggle until it is edited, and a profile pick resets the edit", () => {
     const seed = defaults({ workspaceByDefault: true });
     expect(reducer(makeState(), seed).data.useWorkspace).toBe(true);
-    const edited = reducer(reducer(makeState(), seed), { type: "SET_FIELD", field: "useWorkspace", value: false });
+    const edited = reducer(reducer(makeState(), seed), {
+      type: "SET_FIELD",
+      field: "useWorkspace",
+      value: false,
+    });
     expect(reducer(edited, seed).data.useWorkspace).toBe(false);
     expect(reducer(edited, { ...seed, skipIfDirty: false }).data).toMatchObject({
       useWorkspace: true,
@@ -52,7 +56,12 @@ describe("APPLY_PROFILE_DEFAULTS", () => {
   it("seeds profile defaults and clears profileDirty", () => {
     const next = reducer(
       makeState(),
-      defaults({ yoloMode: true, sandboxEnabled: true, worktreeEnabled: true, extraEnv: ["FOO=1", "BAR=baz"] }),
+      defaults({
+        yoloMode: true,
+        sandboxEnabled: true,
+        worktreeEnabled: true,
+        extraEnv: ["FOO=1", "BAR=baz"],
+      }),
     );
     expect(next.data).toMatchObject({
       yoloMode: true,
@@ -86,7 +95,33 @@ describe("APPLY_PROFILE_DEFAULTS", () => {
     const edited = reducer(makeState(), set("yoloMode", true));
     expect(edited.data.profileDirty).toBe(true);
     const late = reducer(edited, defaults({ yoloMode: false, worktreeEnabled: true }));
-    expect(late.data).toMatchObject({ yoloMode: true, profileWorktreeDefault: true, useWorktree: true });
+    expect(late.data).toMatchObject({
+      yoloMode: true,
+      profileWorktreeDefault: true,
+      useWorktree: true,
+    });
+  });
+
+  it("a late skipIfDirty apply that names the edited fields seeds the rest of the profile", () => {
+    const seeded = { tool: "codex", extraEnv: ["A=1"], agentModel: "gpt", agentEffort: "high", yoloMode: false };
+    const yolo = reducer(makeState(), set("yoloMode", true));
+    expect(reducer(yolo, defaults({ ...seeded, edited: ["yoloMode"] })).data).toMatchObject({
+      yoloMode: true,
+      tool: "codex",
+      extraEnv: ["A=1"],
+      agentModel: "gpt",
+      agentEffort: "high",
+      profileDirty: true,
+    });
+    // A chosen agent keeps its own model; the profile's describes another agent.
+    const agent = reducer(reducer(makeState(), set("tool", "opencode")), set("agentModel", "mine"));
+    expect(reducer(agent, defaults({ ...seeded, yoloMode: true, edited: ["tool", "agentModel"] })).data).toMatchObject({
+      yoloMode: true,
+      tool: "opencode",
+      extraEnv: ["A=1"],
+      agentModel: "mine",
+      agentEffort: "",
+    });
   });
 
   it("a remembered tool the list drops is reset without blocking a late defaults apply", () => {
@@ -99,7 +134,12 @@ describe("APPLY_PROFILE_DEFAULTS", () => {
       agentsProject: "",
       resetTool: "claude",
     });
-    expect(reset.data).toMatchObject({ tool: "claude", agentModel: "", agentEffort: "", profileDirty: false });
+    expect(reset.data).toMatchObject({
+      tool: "claude",
+      agentModel: "",
+      agentEffort: "",
+      profileDirty: false,
+    });
     expect(reducer(reset, defaults({ yoloMode: true })).data.yoloMode).toBe(true);
   });
 
@@ -130,33 +170,78 @@ describe("APPLY_PROFILE_DEFAULTS", () => {
   // #3517: the configured view seeds past other dirty fields; a hand-set view survives mount-time
   // seeding but not a confirmed profile change; an import stays structured.
   it.each([
-    ["clean", {}, [], defaults({ useStructuredView: false }), false],
-    ["dirty yoloMode", {}, [set("yoloMode", true)], defaults({ useStructuredView: false }), false],
-    ["hand-set view", {}, [set("useStructuredView", true)], defaults({ useStructuredView: false }), true],
+    ["clean", {}, [], defaults({ profileStructuredDefault: false }), false],
+    ["dirty yoloMode", {}, [set("yoloMode", true)], defaults({ profileStructuredDefault: false }), false],
+    ["hand-set view", {}, [set("useStructuredView", true)], defaults({ profileStructuredDefault: false }), true],
     [
       "confirmed profile change",
       {},
       [set("useStructuredView", true), { type: "RESET_STRUCTURED_VIEW_DIRTY" }],
-      defaults({ useStructuredView: false, skipIfDirty: undefined }),
+      defaults({ profileStructuredDefault: false, skipIfDirty: undefined }),
       false,
     ],
     [
       "view edited after confirmed profile selection",
       {},
       [set("useStructuredView", false), { type: "RESET_STRUCTURED_VIEW_DIRTY" }, set("useStructuredView", true)],
-      defaults({ useStructuredView: false, skipIfDirty: undefined }),
+      defaults({ profileStructuredDefault: false, skipIfDirty: undefined }),
       true,
     ],
-    ["import", { importAcpSessionId: "abc" }, [], defaults({ useStructuredView: false }), true],
+    ["import", { importAcpSessionId: "abc" }, [], defaults({ profileStructuredDefault: false }), true],
     [
       "off outranks a hand-set view",
       {},
       [set("useStructuredView", true)],
-      defaults({ useStructuredView: false, structuredViewOffered: false }),
+      defaults({ profileStructuredDefault: false, structuredViewOffered: false }),
       false,
     ],
   ] as const)("seeds the configured view: %s", (_, data, edits, seed, view) => {
     expect(run(makeState(data), ...edits, seed).data.useStructuredView).toBe(view);
+  });
+});
+
+describe("acp.structured_view_agents", () => {
+  const seeded = (over: Partial<Extract<Action, { type: "APPLY_PROFILE_DEFAULTS" }>> = {}) =>
+    defaults({ profileStructuredDefault: false, structuredViewAgents: ["codex"], tool: "claude", ...over });
+
+  it("opens a listed Agent structured and leaves the others at the profile default", () => {
+    const initial = reducer(makeState(), seeded());
+    expect(initial.data.useStructuredView).toBe(false);
+    expect(reducer(initial, set("tool", "codex")).data.useStructuredView).toBe(true);
+    expect(reducer(reducer(initial, set("tool", "codex")), set("tool", "claude")).data.useStructuredView).toBe(false);
+  });
+
+  it("keeps the profile-wide default for an Agent the list does not name", () => {
+    const initial = reducer(makeState(), seeded({ profileStructuredDefault: true }));
+    expect(reducer(initial, set("tool", "claude")).data.useStructuredView).toBe(true);
+    // `off` still hides Structured view, and the list cannot bring it back.
+    const off = reducer(initial, defaults({ profileStructuredDefault: false, structuredViewOffered: false }));
+    expect(reducer(off, set("tool", "codex")).data.useStructuredView).toBe(false);
+  });
+
+  it("leaves a hand-set view alone when the Agent changes", () => {
+    const initial = reducer(reducer(makeState(), seeded()), set("useStructuredView", true));
+    expect(reducer(initial, set("tool", "claude")).data.useStructuredView).toBe(true);
+  });
+
+  it("matches a listed Agent whose name the config padded", () => {
+    const initial = reducer(makeState(), seeded({ structuredViewAgents: [" codex "] }));
+    expect(reducer(initial, set("tool", "codex")).data.useStructuredView).toBe(true);
+  });
+
+  it("seeds the view for the Agent the wizard keeps, not the one the settings name", () => {
+    const dirty = reducer(makeState({ tool: "claude" }), set("yoloMode", true));
+    const late = reducer(dirty, seeded({ tool: "codex" }));
+    expect(late.data.tool).toBe("claude");
+    expect(late.data.useStructuredView).toBe(false);
+  });
+
+  it("follows the project's Agent, which outranks the profile default one", () => {
+    const withProject = reducer(makeState({ path: "/repo" }), {
+      type: "SEED_PROJECT_OVERRIDES",
+      overrides: { default_tool: "codex" },
+    });
+    expect(reducer(withProject, seeded()).data.useStructuredView).toBe(true);
   });
 });
 
@@ -199,7 +284,10 @@ describe("SET_FIELD mutual exclusion", () => {
       agentModel: "",
       agentEffort: "",
     });
-    expect(reducer(seeded, set("tool", "pi")).data).toMatchObject({ agentModel: "p/m", agentEffort: "high" });
+    expect(reducer(seeded, set("tool", "pi")).data).toMatchObject({
+      agentModel: "p/m",
+      agentEffort: "high",
+    });
   });
 
   it("enabling scratch clears path sources, worktree, import id and a stale non-repo probe", () => {
@@ -221,7 +309,11 @@ describe("SET_FIELD mutual exclusion", () => {
   });
 
   it("adding extra repos turns attach-existing off, removing them leaves it alone", () => {
-    const attached = makeState({ attachExisting: true, worktreeBranch: "feat/x", worktreeBranchDirty: true });
+    const attached = makeState({
+      attachExisting: true,
+      worktreeBranch: "feat/x",
+      worktreeBranchDirty: true,
+    });
     expect(reducer(attached, set("extraRepoPaths", ["/lib"])).data).toMatchObject({
       attachExisting: false,
       worktreeBranch: "",
@@ -336,8 +428,17 @@ describe("tool ownership across profile loads", () => {
   it("drops a project's agent the list that arrives afterwards does not offer", () => {
     const state = makeState({ tool: "codex", baseTool: "ghost", projectToolOverride: "codex" });
     const claude = { name: "claude" } as WizardState["agents"][number];
-    const loaded = reducer(state, { type: "SET_AGENTS", agents: [claude], agentsFor: "", agentsProject: "" });
-    expect(loaded.data).toMatchObject({ tool: "claude", baseTool: "claude", projectToolOverride: undefined });
+    const loaded = reducer(state, {
+      type: "SET_AGENTS",
+      agents: [claude],
+      agentsFor: "",
+      agentsProject: "",
+    });
+    expect(loaded.data).toMatchObject({
+      tool: "claude",
+      baseTool: "claude",
+      projectToolOverride: undefined,
+    });
     expect(reducer(loaded, { type: "SEED_PROJECT_OVERRIDES", overrides: undefined }).data.tool).toBe("claude");
   });
 
@@ -348,8 +449,15 @@ describe("tool ownership across profile loads", () => {
       { type: "SET_AGENTS", agents: [claude], agentsFor: "", agentsProject: "" },
       defaults({ tool: "claude" }),
     );
-    const seeded = reducer(state, { type: "SEED_PROJECT_OVERRIDES", overrides: { default_tool: "codex" } });
-    expect(seeded.data).toMatchObject({ tool: "claude", baseTool: "claude", projectToolOverride: undefined });
+    const seeded = reducer(state, {
+      type: "SEED_PROJECT_OVERRIDES",
+      overrides: { default_tool: "codex" },
+    });
+    expect(seeded.data).toMatchObject({
+      tool: "claude",
+      baseTool: "claude",
+      projectToolOverride: undefined,
+    });
   });
 
   it("leaves Scratch on an agent the profile offers when the remembered one is gone", () => {
@@ -360,7 +468,12 @@ describe("tool ownership across profile loads", () => {
         tool: "claude",
       }),
     );
-    const loaded = reducer(state, { type: "SET_AGENTS", agents: [gemini], agentsFor: "", agentsProject: "" });
+    const loaded = reducer(state, {
+      type: "SET_AGENTS",
+      agents: [gemini],
+      agentsFor: "",
+      agentsProject: "",
+    });
     expect(loaded.data.baseTool).toBe("gemini");
     expect(reducer(loaded, set("scratch", true)).data.tool).toBe("gemini");
   });
@@ -401,13 +514,21 @@ describe("tool ownership across profile loads", () => {
       defaults({ tool: "claude" }),
     );
     const late = reducer(state, defaults({ tool: "gemini" }));
-    expect(late.data).toMatchObject({ tool: "claude", baseTool: "claude", profileToolDefault: "claude" });
+    expect(late.data).toMatchObject({
+      tool: "claude",
+      baseTool: "claude",
+      profileToolDefault: "claude",
+    });
   });
 
   it("drops a profile default the list that arrives afterwards does not offer", () => {
     const claude = { name: "claude" } as WizardState["agents"][number];
     const seeded = reducer(makeState({ path: "/repo" }), defaults({ tool: "gemini" }));
-    expect(seeded.data).toMatchObject({ tool: "gemini", baseTool: "gemini", profileToolDefault: "gemini" });
+    expect(seeded.data).toMatchObject({
+      tool: "gemini",
+      baseTool: "gemini",
+      profileToolDefault: "gemini",
+    });
     const loaded = reducer(seeded, {
       type: "SET_AGENTS",
       agents: [claude],
@@ -415,7 +536,11 @@ describe("tool ownership across profile loads", () => {
       agentsProject: "",
       resetTool: "claude",
     });
-    expect(loaded.data).toMatchObject({ tool: "claude", baseTool: "claude", profileToolDefault: "" });
+    expect(loaded.data).toMatchObject({
+      tool: "claude",
+      baseTool: "claude",
+      profileToolDefault: "",
+    });
     // A project with no agent of its own falls back to the profile default, not to `gemini`.
     expect(reducer(loaded, { type: "SEED_PROJECT_OVERRIDES", overrides: undefined }).data.tool).toBe("claude");
   });
@@ -429,8 +554,15 @@ describe("tool ownership across profile loads", () => {
       agentsFor: "work",
       agentsProject: "",
     });
-    const seeded = reducer(state, { type: "SEED_PROJECT_OVERRIDES", overrides: { default_tool: "custom-a" } });
-    expect(seeded.data).toMatchObject({ tool: "claude", baseTool: "claude", projectToolOverride: undefined });
+    const seeded = reducer(state, {
+      type: "SEED_PROJECT_OVERRIDES",
+      overrides: { default_tool: "custom-a" },
+    });
+    expect(seeded.data).toMatchObject({
+      tool: "claude",
+      baseTool: "claude",
+      projectToolOverride: undefined,
+    });
   });
 
   it("replaces a profile default the arriving list does not offer, with no remembered tool", () => {
@@ -439,9 +571,22 @@ describe("tool ownership across profile loads", () => {
       type: "SEED_PROJECT_OVERRIDES",
       overrides: undefined,
     });
-    expect(seeded.data).toMatchObject({ tool: "gemini", baseTool: "gemini", profileToolDefault: "gemini" });
-    const loaded = reducer(seeded, { type: "SET_AGENTS", agents: [claude], agentsFor: "", agentsProject: "" });
-    expect(loaded.data).toMatchObject({ tool: "claude", baseTool: "claude", profileToolDefault: "" });
+    expect(seeded.data).toMatchObject({
+      tool: "gemini",
+      baseTool: "gemini",
+      profileToolDefault: "gemini",
+    });
+    const loaded = reducer(seeded, {
+      type: "SET_AGENTS",
+      agents: [claude],
+      agentsFor: "",
+      agentsProject: "",
+    });
+    expect(loaded.data).toMatchObject({
+      tool: "claude",
+      baseTool: "claude",
+      profileToolDefault: "",
+    });
   });
 
   it("leaves a project for Scratch with a fallback a late settings response cannot poison", () => {
@@ -455,7 +600,10 @@ describe("tool ownership across profile loads", () => {
     );
     expect(state.data).toMatchObject({ tool: "codex", baseTool: "claude" });
     const late = reducer(state, defaults({ tool: "gemini" }));
-    expect(reducer(late, set("scratch", true)).data).toMatchObject({ scratch: true, tool: "claude" });
+    expect(reducer(late, set("scratch", true)).data).toMatchObject({
+      scratch: true,
+      tool: "claude",
+    });
   });
 });
 
@@ -554,7 +702,10 @@ describe("SEED_PROJECT_OVERRIDES sandbox", () => {
   it("keeps a manual sandbox choice across the move to scratch", () => {
     const manual = run(makeState(), defaults({ sandboxEnabled: true }), seed(true), set("sandboxEnabled", false));
     const scratch = reducer(manual, set("scratch", true));
-    expect(scratch.data).toMatchObject({ sandboxEnabled: false, projectSandboxOverride: undefined });
+    expect(scratch.data).toMatchObject({
+      sandboxEnabled: false,
+      projectSandboxOverride: undefined,
+    });
   });
 
   it("tracks the latest project while dirty, so a profile switch resolves from it", () => {
@@ -581,7 +732,10 @@ describe("SEED_PROJECT_OVERRIDES agent", () => {
     const project = run(makeState({ baseTool: "opencode" }), seed("codex"));
     expect(project.data).toMatchObject({ tool: "codex", profileToolDefault: "" });
     // Leaving the project must not keep its agent as the fallback.
-    expect(reducer(project, seed(undefined)).data).toMatchObject({ tool: "opencode", baseTool: "opencode" });
+    expect(reducer(project, seed(undefined)).data).toMatchObject({
+      tool: "opencode",
+      baseTool: "opencode",
+    });
   });
 
   it("clears another agent's model and effort when it changes the agent", () => {
@@ -595,7 +749,10 @@ describe("SEED_PROJECT_OVERRIDES agent", () => {
 
   it("keeps the seeded model and effort when the agent is unchanged", () => {
     const seeded = reducer(makeState(), defaults({ tool: "claude", agentModel: "opus", agentEffort: "high" }));
-    expect(reducer(seeded, seed("claude")).data).toMatchObject({ agentModel: "opus", agentEffort: "high" });
+    expect(reducer(seeded, seed("claude")).data).toMatchObject({
+      agentModel: "opus",
+      agentEffort: "high",
+    });
   });
 
   it("outranks a profile-defaults response in either order", () => {
@@ -654,7 +811,11 @@ describe("includeIssueText", () => {
 
 describe("agent list per profile and project", () => {
   const claude = { name: "claude", acp_create_ready: false } as WizardState["agents"][number];
-  const failed = (agentsFor: string, missing = false): Action => ({ type: "AGENTS_FAILED", agentsFor, missing });
+  const failed = (agentsFor: string, missing = false): Action => ({
+    type: "AGENTS_FAILED",
+    agentsFor,
+    missing,
+  });
   // Each row starts from a list loaded for alpha in /p. `ready` is the agent's acp_create_ready.
   it.each([
     ["alpha's list reads as itself for alpha", [], "alpha", "/p", "ready", 1, false],
@@ -677,7 +838,12 @@ describe("agent list per profile and project", () => {
 });
 
 describe("submit failures", () => {
-  const failure = { code: "hook_failed", message: "m", stage: "running_hooks" as const, reference: "r" };
+  const failure = {
+    code: "hook_failed",
+    message: "m",
+    stage: "running_hooks" as const,
+    reference: "r",
+  };
   it.each<[string, Action, Partial<WizardState>]>([
     ["a refused create is kept for the box", { type: "SUBMIT_FAILED", failure }, { failure, error: null }],
     ["a new Launch clears it", { type: "SUBMIT_START" }, { failure: null, isSubmitting: true }],
@@ -687,7 +853,11 @@ describe("submit failures", () => {
     expect(reducer(action.type === "SUBMIT_FAILED" ? makeState() : failed, action)).toMatchObject(expected);
   });
 
-  const field = (name: string, value: unknown): Action => ({ type: "SET_FIELD", field: name, value });
+  const field = (name: string, value: unknown): Action => ({
+    type: "SET_FIELD",
+    field: name,
+    value,
+  });
   it.each<[string, string, CreateStage | null, Action, boolean]>([
     [
       "a new Project clears a missing Working directory",

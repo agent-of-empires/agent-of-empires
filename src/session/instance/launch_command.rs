@@ -4,12 +4,18 @@ use super::execution::{UnattestedCodexPolicy, UnpinnedCodexLaunch};
 use super::*;
 use crate::session::capture::CodexRolloutScanLimit;
 
+#[cfg(test)]
+thread_local! {
+    static INVALIDATE_AFTER_HOST_BINARY_SELECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub(super) struct LaunchCommandParts {
     command: Option<String>,
     is_existing: bool,
     omp_capture_plan: Option<OmpCapturePlan>,
     launch_env: LaunchEnvironment,
     fork_mints_child: bool,
+    fork_child_capturable: bool,
     sandbox_launch: Option<super::SandboxLaunch>,
 }
 
@@ -24,6 +30,8 @@ pub(super) struct PreparedLaunch {
     pub(super) is_existing: bool,
     pub(super) omp_capture_plan: Option<OmpCapturePlan>,
     pub(super) fork_mints_child: bool,
+    /// Whether a minted child can be captured; if not, the launch spends the fork.
+    pub(super) fork_child_capturable: bool,
     pub(super) launch_env: LaunchEnvironment,
     pub(super) expected_conversation: ConversationState,
     pub(super) sandbox_context_reset: Option<(String, Vec<String>)>,
@@ -264,9 +272,11 @@ fn apply_first_launch_agent_name(
     }
     // Only an attested direct host executable admits name injection.
     let Some(execution) = execution.filter(|execution| {
-        execution
-            .inputs
-            .runs_host_path_binary(agent.binary, &execution.program)
+        agent.candidate_binaries().any(|bin| {
+            execution
+                .inputs
+                .runs_host_path_binary(bin, &execution.program)
+        })
     }) else {
         return;
     };
@@ -300,7 +310,11 @@ fn apply_no_daemon_flag(
     let Some(invocation) = parse_launch_command(&inst.get_tool_command()) else {
         return;
     };
-    if invocation.words.first().map(String::as_str) != Some(agent.binary) {
+    if !invocation
+        .words
+        .first()
+        .is_some_and(|word| agent.matches_binary(word))
+    {
         return;
     }
     insert_no_daemon_flag(cmd, agent, program, &probe);
@@ -814,6 +828,85 @@ fn wrap_native_container_command(
     ))
 }
 
+/// Resolves the first available candidate binary inside an unpinned container.
+fn resolve_unpinned_sandbox_binary(
+    agent: &crate::agents::AgentDef<'_>,
+    runtime: &crate::containers::RuntimeExecutionSnapshot,
+    container: &str,
+    environment: &crate::session::environment::DockerExecEnv,
+    cwd: &str,
+) -> Option<String> {
+    resolve_unpinned_sandbox_binary_with_timeout(
+        agent,
+        runtime,
+        container,
+        environment,
+        cwd,
+        std::time::Duration::from_secs(5),
+    )
+}
+
+fn resolve_unpinned_sandbox_binary_with_timeout(
+    agent: &crate::agents::AgentDef<'_>,
+    runtime: &crate::containers::RuntimeExecutionSnapshot,
+    container: &str,
+    environment: &crate::session::environment::DockerExecEnv,
+    cwd: &str,
+    timeout: std::time::Duration,
+) -> Option<String> {
+    if agent.fallback_binaries.is_empty() {
+        return None;
+    }
+    let env_file = crate::session::environment::container_env_file(
+        environment
+            .env
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str())),
+    )
+    .ok()?;
+    let mut args = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        r#"for bin in "$@"; do command -v "$bin" >/dev/null 2>&1 && { printf '%s' "$bin"; exit 0; }; done; exit 1"#.to_owned(),
+        "aoe-sandbox-program".to_owned(),
+    ];
+    args.extend(agent.candidate_binaries().map(str::to_owned));
+    let mut command = runtime.exec_with_env_file(container, cwd, &args, env_file.path());
+    command.stdin(std::process::Stdio::null());
+    let output = match crate::process::run_with_timeout(&mut command, timeout) {
+        Ok(Some(output)) => output,
+        Ok(None) => {
+            tracing::warn!(
+                target: "session.store",
+                tool = agent.name,
+                container,
+                timeout_ms = timeout.as_millis() as u64,
+                "timed out resolving sandbox fallback binary; falling back to primary binary"
+            );
+            return None;
+        }
+        Err(error) => {
+            tracing::warn!(
+                target: "session.store",
+                tool = agent.name,
+                container,
+                %error,
+                "failed to probe sandbox fallback binary; falling back to primary binary"
+            );
+            return None;
+        }
+    };
+    if !output.status.success() {
+        return None;
+    }
+    let found = String::from_utf8(output.stdout).ok()?;
+    let found = found.trim();
+    agent
+        .candidate_binaries()
+        .find(|candidate| *candidate == found)
+        .map(str::to_owned)
+}
+
 impl Instance {
     /// The record a launch with no execution leaves for a restart's container stop. Reading the
     /// container's id is best effort: without it the launch goes ahead unrecorded.
@@ -944,7 +1037,7 @@ impl Instance {
             return false;
         }
         crate::agents::execution_definition(&self.tool, &self.command)
-            .map(|a| self.command != a.binary)
+            .map(|a| !a.matches_binary(&self.command))
             .unwrap_or(true)
     }
 
@@ -952,10 +1045,27 @@ impl Instance {
         crate::tmux::utils::is_shell_command(&self.get_tool_command())
     }
 
+    /// As [`Self::expects_shell`], with the caller's declaration lookup.
+    pub(crate) fn expects_shell_with(
+        &self,
+        declared: Option<&crate::plugin::agent_integration::DeclaredAgent>,
+    ) -> bool {
+        if !self.command.is_empty() {
+            return crate::tmux::utils::is_shell_command(&self.command);
+        }
+        crate::tmux::utils::is_shell_command(&self.tool_command_with(declared))
+    }
+
     pub fn get_tool_command(&self) -> std::borrow::Cow<'_, str> {
         if !self.command.is_empty() {
             return std::borrow::Cow::Borrowed(&self.command);
         }
+        self.get_default_tool_command()
+    }
+
+    /// The command this session launches when it stores no override, which is also what a
+    /// restart that clears the command runs.
+    pub fn get_default_tool_command(&self) -> std::borrow::Cow<'_, str> {
         self.tool_command_with(self.declared_agent().as_ref())
     }
 
@@ -969,13 +1079,20 @@ impl Instance {
         {
             return std::borrow::Cow::Owned(command.clone());
         }
+        let sandboxed = self.is_sandboxed();
         std::borrow::Cow::Borrowed(
             crate::agents::get_agent(&self.tool)
                 .or_else(|| {
                     crate::plugin::bundled_agents::definitions()
                         .find(|agent| agent.name == self.tool)
                 })
-                .map(|a| a.binary)
+                .map(|a| {
+                    if sandboxed {
+                        a.binary
+                    } else {
+                        a.resolved_binary()
+                    }
+                })
                 .unwrap_or("bash"),
         )
     }
@@ -994,27 +1111,57 @@ impl Instance {
         }
     }
 
+    /// The command a Terminal launch runs: the override verbatim, else the declared plugin
+    /// agent's command, else the agent registry row, else the bundled definition. `None` when
+    /// nothing names one, which is the only case [`Self::get_launch_command`] falls back to a
+    /// shell.
+    fn resolved_launch_command(&self, selected_binary: Option<&str>) -> Option<String> {
+        if !self.command.is_empty() {
+            return Some(self.command.clone());
+        }
+        self.declared_agent()
+            .and_then(|declared| declared.contribution().command.clone())
+            .or_else(|| {
+                let sandboxed = self.is_sandboxed();
+                crate::agents::get_agent(&self.tool)
+                    .or_else(|| {
+                        crate::plugin::bundled_agents::definitions()
+                            .find(|agent| agent.name == self.tool)
+                    })
+                    .map(|agent| {
+                        if let Some(bin) = selected_binary {
+                            match agent.launch_subcommand {
+                                Some(sub) => format!("{} {}", bin, sub),
+                                None => bin.to_string(),
+                            }
+                        } else if sandboxed {
+                            agent.primary_launch_base_command()
+                        } else {
+                            agent.launch_base_command()
+                        }
+                    })
+            })
+    }
+
+    /// Whether a Terminal launch resolves a command of its own, rather than the bare-shell
+    /// fallback [`Self::get_launch_command`] takes when nothing names one. A blank command
+    /// resolves nothing.
+    pub(crate) fn terminal_launch_resolves_command(&self) -> bool {
+        self.resolved_launch_command(None)
+            .is_some_and(|command| !command.trim().is_empty())
+    }
+
     /// Launch command including any agent `launch_subcommand` (e.g.
     /// `kiro-cli chat`). A user command override takes precedence verbatim and
     /// the subcommand is not applied to it. Used when assembling the launch
     /// command so subcommand-scoped flags (yolo, resume) parse correctly.
     pub(super) fn get_launch_command(&self) -> String {
-        if self.command.is_empty() {
-            if let Some(declared) = self.declared_agent() {
-                if let Some(command) = &declared.contribution().command {
-                    return command.clone();
-                }
-            }
-            crate::agents::get_agent(&self.tool)
-                .or_else(|| {
-                    crate::plugin::bundled_agents::definitions()
-                        .find(|agent| agent.name == self.tool)
-                })
-                .map(|a| a.launch_base_command())
-                .unwrap_or_else(|| "bash".to_string())
-        } else {
-            self.command.clone()
-        }
+        self.launch_command_with_binary(None)
+    }
+
+    fn launch_command_with_binary(&self, selected_binary: Option<&str>) -> String {
+        self.resolved_launch_command(selected_binary)
+            .unwrap_or_else(|| "bash".to_string())
     }
 
     pub(super) fn resolve_launch_execution(
@@ -1022,6 +1169,32 @@ impl Instance {
     ) -> Result<Option<super::execution::NativeExecution>> {
         self.resolve_launch_routing()
             .map(|(execution, _)| execution)
+    }
+
+    /// Whether a Terminal launch can attest the conversation this row stores. The launch
+    /// refuses to replace one it cannot, so a switch checks this before it retires anything.
+    pub(crate) fn terminal_resume_attested(&self) -> bool {
+        let Ok((execution, _)) = self.resolve_launch_routing() else {
+            return false;
+        };
+        match execution {
+            Some(execution) if self.launch_validates_target() => self
+                .validate_conversation_target(
+                    &execution.binding,
+                    execution.target_session_id.as_deref(),
+                )
+                .is_ok(),
+            _ => true,
+        }
+    }
+
+    /// Whether the launch checks the stored conversation's binding against its execution.
+    fn launch_validates_target(&self) -> bool {
+        !matches!(self.resume_intent, ResumeIntent::Default)
+            || self
+                .conversation_target()
+                .and_then(|(_, binding, _)| binding)
+                .is_some_and(ConversationBinding::is_known)
     }
 
     /// The unpinned routing a verified rollout admits despite `error`, if any.
@@ -1131,11 +1304,7 @@ impl Instance {
                     self.apply_conversation_observation(&observation);
                 }
             }
-            let validate_target = !matches!(self.resume_intent, ResumeIntent::Default)
-                || self
-                    .conversation_target()
-                    .and_then(|(_, binding, _)| binding)
-                    .is_some_and(ConversationBinding::is_known);
+            let validate_target = self.launch_validates_target();
             let managed = !matches!(self.resume_intent, ResumeIntent::Cleared)
                 && (self.agent_session_id.is_some()
                     || matches!(
@@ -1210,6 +1379,7 @@ impl Instance {
                 omp_capture_plan,
                 mut launch_env,
                 fork_mints_child,
+                fork_child_capturable,
                 sandbox_launch,
             },
             mut execution,
@@ -1248,6 +1418,7 @@ impl Instance {
             omp_capture_plan,
             launch_env,
             fork_mints_child,
+            fork_child_capturable,
             expected_conversation,
             canonical_conversation,
             expected_prior_omp_generation,
@@ -1319,6 +1490,81 @@ impl Instance {
             None,
             expected,
         )
+    }
+
+    /// The effective agent definition: a declaration answers for its tool, otherwise the
+    /// native definition, then the legacy selector one. Managed validation resolves the same
+    /// way, so launch filtering and validation read one agent.
+    fn effective_agent<R>(
+        &self,
+        use_agent: impl FnOnce(&crate::agents::AgentDef<'_>) -> R,
+    ) -> Option<R> {
+        if let Some(declared) = self.declared_agent() {
+            return declared.with_definition(use_agent);
+        }
+        self.resolved_agent()
+            .or_else(|| self.legacy_default_selector_agent())
+            .map(use_agent)
+    }
+
+    /// Whether this launch follows OMP's argv contract, by the predicate
+    /// `managed_argument_policy` is keyed on. Only such a launch reads a positional
+    /// word as a turn, so only it strips one or owes a replacement.
+    pub(crate) fn launches_omp_argv(&self) -> bool {
+        self.effective_agent(super::execution::follows_omp_argv_contract)
+            .unwrap_or(false)
+    }
+
+    /// The stored command with a positional startup prompt removed, for a relaunch that
+    /// replays a conversation which already received it. A declaration or override can carry
+    /// the prompt in its own argv (`omp --model haiku 'review this patch'`), not only in
+    /// `extra_args`, and the frozen command would otherwise send that turn again.
+    ///
+    /// With `command_delivered_turns` set, only those leading words drop.
+    fn launch_base_command(&self, supplied: String) -> String {
+        if !self.conversation_state().replays_startup_prompt() {
+            return supplied;
+        }
+        let stripped = self.effective_agent(|agent| {
+            super::execution::follows_omp_argv_contract(agent)
+                .then(|| {
+                    crate::session::capture::strip_startup_prompt(
+                        &supplied,
+                        agent.binary,
+                        self.command_delivered_turns.as_deref(),
+                    )
+                })
+                .flatten()
+        });
+        stripped.flatten().unwrap_or(supplied)
+    }
+
+    /// Launch arguments for this launch. `omp` sends a bare word as a turn, so a
+    /// positional startup prompt is dropped only when this launch replays the
+    /// conversation that already received it. With `extra_args_delivered_turns` set, only
+    /// those leading words drop.
+    fn launch_extra_args(&self) -> String {
+        if !self.launches_omp_argv() || !self.conversation_state().replays_startup_prompt() {
+            return self.extra_args.clone();
+        }
+        let Ok(command) = shell_words::split(&self.get_launch_command()) else {
+            return self.extra_args.clone();
+        };
+        let Some(stripped) = crate::session::capture::strip_startup_messages(
+            &command,
+            &self.extra_args,
+            self.extra_args_delivered_turns.as_deref(),
+        ) else {
+            return self.extra_args.clone();
+        };
+        if stripped != self.extra_args {
+            tracing::info!(
+                target: "session.store",
+                instance = %self.id,
+                "relaunched conversation already received this OMP startup prompt; not sending it again"
+            );
+        }
+        stripped
     }
 
     /// `unpinned` applies to a host launch only when `execution` is absent.
@@ -1474,6 +1720,8 @@ impl Instance {
             );
             let fork_mints_child =
                 prepared_fork_mints_child(agent, &self.resume_intent, launch_context);
+            let fork_child_capturable =
+                agent.is_some_and(|agent| agent.captures_minted_child_in(true));
             let yolo = self
                 .is_yolo_mode()
                 .then(|| agent.and_then(|agent| resolved_yolo(agent, launch_context)))
@@ -1488,14 +1736,33 @@ impl Instance {
                     )
                 });
 
+            // Resolve fallback binaries inside unpinned containers (e.g. Apple Container) for default commands.
+            let selected_sandbox_binary = if execution.is_none() && self.command.is_empty() {
+                agent
+                    .filter(|a| !a.fallback_binaries.is_empty())
+                    .and_then(|agent| {
+                        resolve_unpinned_sandbox_binary(
+                            agent,
+                            runtime,
+                            container,
+                            env_info,
+                            container_cwd,
+                        )
+                    })
+            } else {
+                None
+            };
             // The guard is about the text the user or declaration wrote, before
             // AoE renders and pins it: quoting AoE adds for a model value or a
             // program path is not a shell construct.
-            let supplied = self.get_launch_command();
+            let supplied = self.launch_base_command(
+                self.launch_command_with_binary(selected_sandbox_binary.as_deref()),
+            );
             let guarded = appended_flag_invocation(&supplied, &self.extra_args);
             let launch_cmd =
                 self.freeze_native_invocation(supplied.clone(), execution, None, launch_context)?;
-            let base_cmd = if self.extra_args.is_empty() {
+            let extra_args = self.launch_extra_args();
+            let base_cmd = if extra_args.is_empty() {
                 launch_cmd
             } else if self.command.is_empty() {
                 // Default agent binary: quote a shell-active --model/-m value
@@ -1505,10 +1772,10 @@ impl Instance {
                 format!(
                     "{} {}",
                     launch_cmd,
-                    crate::session::config::quote_model_value_in_args(&self.extra_args)
+                    crate::session::config::quote_model_value_in_args(&extra_args)
                 )
             } else {
-                format!("{} {}", launch_cmd, self.extra_args)
+                format!("{} {}", launch_cmd, extra_args)
             };
             let mut tool_cmd = if self.is_yolo_mode() {
                 match yolo {
@@ -1619,6 +1886,7 @@ impl Instance {
                 is_existing,
                 omp_capture_plan,
                 fork_mints_child,
+                fork_child_capturable,
                 launch_env: LaunchEnvironment {
                     pane: Vec::new(),
                     container: fallback_environment
@@ -1732,6 +2000,8 @@ impl Instance {
             &super::execution::AgentLaunchContext::host(agent, host_command.as_ref());
         let fork_mints_child =
             prepared_fork_mints_child(agent, &self.resume_intent, launch_context);
+        let fork_child_capturable =
+            agent.is_some_and(|agent| agent.captures_minted_child_in(false));
         let yolo = self
             .is_yolo_mode()
             .then(|| {
@@ -1751,14 +2021,41 @@ impl Instance {
             fallback_profile = self.effective_profile();
             &fallback_profile
         };
-        let program = parse_launch_command(&self.get_tool_command()).and_then(|parsed| {
-            parsed.words.first().and_then(|word| {
-                Path::new(word)
-                    .file_name()
+        // Capture the fallback binary once so a concurrent refresh cannot clear it before launch.
+        let selected_host_binary = if self.command.is_empty() && execution.is_none() {
+            agent
+                .filter(|a| !a.fallback_binaries.is_empty())
+                .and_then(crate::tmux::probe_agent_discovered_binary)
+        } else {
+            None
+        };
+        #[cfg(test)]
+        if INVALIDATE_AFTER_HOST_BINARY_SELECT.with(|flag| flag.replace(false)) {
+            crate::tmux::invalidate_agent_availability();
+        }
+        let supplied = self.launch_base_command(if self.command.is_empty() {
+            self.launch_command_with_binary(selected_host_binary.as_deref())
+        } else {
+            self.command.clone()
+        });
+        let program = execution
+            .map(|execution| execution.program.as_path())
+            .or_else(|| unpinned.map(|unpinned| unpinned.program.as_path()))
+            .and_then(|path| {
+                path.file_name()
                     .and_then(|name| name.to_str())
                     .map(str::to_owned)
             })
-        });
+            .or_else(|| {
+                parse_launch_command(&supplied).and_then(|parsed| {
+                    parsed.words.first().and_then(|word| {
+                        Path::new(word)
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .map(str::to_owned)
+                    })
+                })
+            });
         let mut env_prefix = self.with_hook_agent(|this, agent| {
             host_launch_env_prefix(profile, &this.id, agent, program.as_deref())
         });
@@ -1776,7 +2073,6 @@ impl Instance {
                     // A blank stored command can still select an approved
                     // declaration whose command carries an assignment and fixed
                     // arguments; the binary alone would drop them.
-                    let supplied = self.get_launch_command();
                     let guarded = appended_flag_invocation(&supplied, &self.extra_args);
                     let mut cmd = self.freeze_native_invocation(
                         supplied.clone(),
@@ -1787,14 +2083,15 @@ impl Instance {
                     if let Some((ref flag, _)) = identity_extension {
                         cmd.push_str(flag);
                     }
-                    if !self.extra_args.is_empty() {
+                    let extra_args = self.launch_extra_args();
+                    if !extra_args.is_empty() {
                         // A model id carrying shell metacharacters (a
                         // context-window suffix such as `[1m]`) would abort the
                         // launch line before the agent starts.
                         cmd = format!(
                             "{} {}",
                             cmd,
-                            crate::session::config::quote_model_value_in_args(&self.extra_args)
+                            crate::session::config::quote_model_value_in_args(&extra_args)
                         );
                     }
                     if host_command.is_none() {
@@ -1872,6 +2169,7 @@ impl Instance {
                         is_existing,
                         omp_capture_plan,
                         fork_mints_child,
+                        fork_child_capturable,
                         launch_env: LaunchEnvironment::default(),
                         sandbox_launch: None,
                     })
@@ -1881,12 +2179,12 @@ impl Instance {
                     is_existing: false,
                     omp_capture_plan,
                     fork_mints_child,
+                    fork_child_capturable,
                     launch_env: LaunchEnvironment::default(),
                     sandbox_launch: None,
                 }),
             }
         } else {
-            let supplied = self.command.clone();
             let guarded = appended_flag_invocation(&supplied, &self.extra_args);
             let mut cmd = self.freeze_native_invocation(
                 supplied.clone(),
@@ -1897,8 +2195,9 @@ impl Instance {
             if let Some((ref flag, _)) = identity_extension {
                 cmd.push_str(flag);
             }
-            if !self.extra_args.is_empty() {
-                cmd = format!("{} {}", cmd, self.extra_args);
+            let extra_args = self.launch_extra_args();
+            if !extra_args.is_empty() {
+                cmd = format!("{} {}", cmd, extra_args);
             }
             if host_command.is_none() {
                 if let Some(yolo) = yolo {
@@ -1972,6 +2271,7 @@ impl Instance {
                 is_existing,
                 omp_capture_plan,
                 fork_mints_child,
+                fork_child_capturable,
                 launch_env: LaunchEnvironment::default(),
                 sandbox_launch: None,
             })
@@ -2054,6 +2354,7 @@ sandbox = "unsupported"
                             manifest.as_bytes(),
                         ),
                         capabilities: Vec::new(),
+                        env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -3174,7 +3475,7 @@ sandbox = "unsupported"
                 false,
                 &["fresh", "use", "fork", "default", "fallback"][..],
             ),
-            ("2.0.27", true, &["use", "fork"][..]),
+            ("2.0.27", true, &["use", "fork", "default"][..]),
             ("distro-build", true, &["use", "fork"][..]),
         ] {
             std::fs::write(
@@ -3573,6 +3874,177 @@ sandbox = "unsupported"
         assert!(matches!(&child.resume_intent, ResumeIntent::Fork { from } if from == parent_sid));
     }
 
+    /// The container's SessionStart writer must publish the leaf a sandboxed launch reads (#5960),
+    /// with or without an execution, and a launch's own leaf outranks a plain one.
+    #[test]
+    #[serial_test::serial]
+    fn sandboxed_claude_sidecar_reaches_its_launch() {
+        use std::io::Write;
+        if which::which("jq").is_err() {
+            eprintln!("skipping: jq not on PATH");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        // Its own hook base, never the per-user one.
+        let (_hooks, _, _hook_tmp) = crate::hooks::test_support::BaseGuard::ready();
+        let _app = crate::session::test_support::isolate_app_dir_at(&temp.path().join("app"));
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let profile = "sandbox-sidecar-leaf";
+        super::super::test_helpers::declare_execution_aliases(
+            profile,
+            &[("claude", "claude")],
+            temp.path(),
+        );
+        let mut inst = Instance::new("claude-sidecar", project.to_str().unwrap());
+        inst.tool = "claude".into();
+        inst.command = "claude".into();
+        inst.source_profile = profile.into();
+        inst.sandbox_info = Some(crate::session::SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "fixture".into(),
+            container_name: "claude-sidecar".into(),
+            extra_env: None,
+            custom_instruction: None,
+            container_workdir: Some("/workspace/project".into()),
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            workspace_root_identity: None,
+        });
+        let config = inst.build_container_config_for_test().unwrap();
+        let _transport = super::super::test_helpers::install_container_transport(
+            temp.path(),
+            "claude-sidecar",
+            &config.volumes,
+        );
+        std::fs::copy(
+            temp.path().join("native-bin/prime-agent"),
+            temp.path().join("native-bin/claude"),
+        )
+        .unwrap();
+        let execution = inst.resolve_native_execution(None).unwrap();
+        let source = execution
+            .routing
+            .iter()
+            .find(|(key, _)| key == crate::hooks::SESSION_SOURCE_ENV)
+            .and_then(|(_, value)| value.clone())
+            .expect("a sandboxed launch exports its source");
+        let active = super::super::execution::ActiveExecution {
+            launch_id: execution.inputs.launch_id.clone(),
+            binding: execution.binding.clone(),
+            capture: execution.capture.clone(),
+            container: execution.inputs.container.clone(),
+            container_cwd: None,
+        };
+        let mounted = config
+            .volumes
+            .iter()
+            .find(|mount| {
+                mount
+                    .container_path
+                    .starts_with(crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER)
+            })
+            .expect("hook dir is bind-mounted");
+        let host_base = std::path::Path::new(&mounted.host_path).parent().unwrap();
+        let writer = crate::hooks::hook_command_session_id(
+            crate::hooks::HookInstallTarget::Sandbox,
+            crate::agents::HookIdentityField::SessionId,
+            None,
+        )
+        .replace(
+            crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER,
+            host_base.to_str().unwrap(),
+        );
+        let write = |source: Option<&str>, sid: &str| {
+            let mut command = std::process::Command::new("sh");
+            command
+                .args(["-c", &writer])
+                .env("AOE_INSTANCE_ID", &inst.id)
+                .env_remove(crate::hooks::SESSION_SOURCE_ENV)
+                .env_remove("AOE_AGENT_BIN")
+                .stdin(std::process::Stdio::piped());
+            if let Some(source) = source {
+                command.env(crate::hooks::SESSION_SOURCE_ENV, source);
+            }
+            let mut child = command.spawn().unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(format!(r#"{{"session_id":"{sid}"}}"#).as_bytes())
+                .unwrap();
+            assert!(child.wait().unwrap().success());
+        };
+        let leaves = || {
+            let mut leaves: Vec<String> = std::fs::read_dir(host_base.join(&inst.id))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            leaves.sort();
+            leaves
+        };
+        // A launch without an execution exports an id of its own as #5858's restart marker.
+        let launch = super::super::SandboxLaunch {
+            launch_id: "5f0e1d2c-3b4a-4968-8776-655443322110".into(),
+            container: execution.inputs.container.clone().unwrap(),
+        };
+        let marker = launch.launch_id.as_str();
+        let minted = "22222222-2222-4222-8222-222222222222";
+        let older = "33333333-3333-4333-8333-333333333333";
+        // (case, the writes in order as (source, id), the leaves left, the row's records, what it reads)
+        for (case, writes, want_leaves, (row_execution, row_launch), want) in [
+            (
+                "execution",
+                vec![(Some(source.as_str()), minted)],
+                vec![format!("session_id.{source}")],
+                (Some(&active), None),
+                minted,
+            ),
+            (
+                "execution-less",
+                vec![(Some(marker), minted)],
+                vec![format!("session_id.{marker}")],
+                (None, Some(&launch)),
+                minted,
+            ),
+            // A pane whose hook predates the launch leaf still writes the plain one.
+            (
+                "plain-fallback",
+                vec![(None, minted)],
+                vec!["session_id".to_owned()],
+                (None, Some(&launch)),
+                minted,
+            ),
+            (
+                "launch-leaf-wins",
+                vec![(None, older), (Some(marker), minted)],
+                vec!["session_id".to_owned(), format!("session_id.{marker}")],
+                (None, Some(&launch)),
+                minted,
+            ),
+        ] {
+            let _ = std::fs::remove_dir_all(host_base.join(&inst.id));
+            for (source, sid) in writes {
+                write(source, sid);
+            }
+            assert_eq!(leaves(), want_leaves, "{case}");
+            let observed = super::super::execution::hook_session_observation(
+                &inst.id,
+                row_execution,
+                row_launch,
+                None,
+            );
+            assert_eq!(
+                observed.map(|observation| observation.sid).as_deref(),
+                Some(want),
+                "{case}"
+            );
+        }
+        crate::hooks::cleanup_hook_status_dir(&inst.id);
+    }
+
     #[test]
     #[serial_test::serial]
     fn sandboxed_assertion_keeps_the_native_container_store() {
@@ -3601,6 +4073,7 @@ sandbox = "unsupported"
             container_workdir: Some("/workspace/project".into()),
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
+            workspace_root_identity: None,
         });
         let config = inst.build_container_config_for_test().unwrap();
         let _transport = super::super::test_helpers::install_container_transport(
@@ -3640,24 +4113,78 @@ sandbox = "unsupported"
                 .as_deref(),
             Some("/root/.claude")
         );
-        inst.resume_intent = ResumeIntent::Default;
-        inst.resume_binding = None;
-        inst.set_agent_conversation(
-            Some(sid.into()),
-            Some(crate::session::ConversationBinding::unknown(sid)),
-            None,
+        // A carried id resumes only when the container's store holds its transcript (#5960).
+        let transcript = resumed.binding.stores[0]
+            .join("projects")
+            .join(crate::session::capture::encode_claude_project_path(
+                "/workspace/project",
+            ))
+            .join(format!("{sid}.jsonl"));
+        for (written, want, other) in [
+            (false, "--session-id", "--resume"),
+            (true, "--resume", "--session-id"),
+        ] {
+            if written {
+                std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+                std::fs::write(&transcript, "").unwrap();
+            }
+            inst.resume_intent = ResumeIntent::Default;
+            inst.resume_binding = None;
+            inst.set_agent_conversation(
+                Some(sid.into()),
+                Some(crate::session::ConversationBinding::unknown(sid)),
+                None,
+            );
+            let carried = inst
+                .prepare_launch_command(inst.conversation_state())
+                .unwrap();
+            let command = carried.command.unwrap();
+            assert!(
+                command.contains(&format!("{want} {sid}")),
+                "{written}: {command}"
+            );
+            assert!(
+                !command.contains(&format!("{other} {sid}")),
+                "{written}: only {want}: {command}"
+            );
+            assert_eq!(inst.agent_session_id.as_deref(), Some(sid), "{written}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn terminal_resume_needs_the_stored_binding_to_match_the_launch() {
+        let root = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(root.path());
+        let _config = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+        let _agent = crate::session::test_support::install_login_shell_path_command(
+            root.path(),
+            "claude",
+            "#!/bin/sh\nexit 0\n",
         );
-        let carried = inst
-            .prepare_launch_command(inst.conversation_state())
-            .unwrap();
-        assert!(carried
-            .command
-            .unwrap()
-            .contains(&format!("--resume {sid}")));
-        assert_eq!(
-            inst.agent_session_binding,
-            Some(crate::session::ConversationBinding::unknown(sid))
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let sid = "11111111-2222-4333-8444-555555555555";
+        let mut inst = tool_instance("claude", project.to_str().unwrap());
+        let execution = inst.resolve_native_execution(None).unwrap().binding;
+        let bound = |execution: ExecutionBinding| ConversationBinding {
+            session_id: sid.into(),
+            execution: Some(execution),
+            provenance: ConversationProvenance::Observed,
+            transcript_path: None,
+        };
+
+        inst.set_agent_conversation(Some(sid.into()), Some(bound(execution.clone())), None);
+        assert!(inst.terminal_resume_attested());
+
+        let mut moved = execution;
+        moved.cwd_filesystem = "elsewhere".into();
+        inst.set_agent_conversation(Some(sid.into()), Some(bound(moved)), None);
+        assert!(
+            inst.resolve_launch_routing().is_ok(),
+            "routing alone still resolves"
         );
+        assert!(!inst.terminal_resume_attested());
     }
 
     #[test]
@@ -3743,6 +4270,162 @@ sandbox = "unsupported"
                 assert_eq!(inst.conversation_state(), before);
             }
         }
+    }
+
+    /// A positional OMP argument is a turn. The pane that opened the conversation
+    /// sends it once; a relaunch resumes instead of sending it again.
+    #[test]
+    #[serial_test::serial]
+    fn omp_relaunch_keeps_its_flags_but_not_the_startup_prompt() {
+        let root = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(&root.path().join("app"));
+        let _omp_env = crate::session::test_support::EnvGuard::unset(
+            &crate::session::capture::OMP_STORE_ENV_KEYS,
+        );
+        let _env =
+            crate::session::test_support::EnvGuard::set(&[("HOME", root.path().to_path_buf())]);
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let _omp = crate::session::test_support::install_login_shell_path_command(
+            root.path(),
+            "omp",
+            "#!/bin/sh\nexit 0\n",
+        );
+        let sid = "11111111-2222-4333-8444-555555555555";
+        let extra_args = "--model haiku 'Reply with exactly: ok'";
+
+        let mut fresh = tool_instance("omp", project.to_str().unwrap());
+        fresh.extra_args = extra_args.into();
+        let command = fresh
+            .prepare_launch_command(fresh.conversation_state())
+            .unwrap()
+            .command
+            .expect("fresh launch command");
+        assert!(command.contains("Reply with exactly"), "{command}");
+
+        let mut resumed = tool_instance("omp", project.to_str().unwrap());
+        resumed.extra_args = extra_args.into();
+        let native = resumed.resolve_native_execution(None).unwrap();
+        let transcript = native.binding.stores[0].join(format!("original/time_{sid}.jsonl"));
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(
+            &transcript,
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"session","id":sid,"cwd":project})
+            ),
+        )
+        .unwrap();
+        let binding = resumed
+            .asserted_resume_binding(sid, Some(&transcript))
+            .unwrap();
+        // A custom command that ends on a value-taking option keeps the value
+        // that this session supplies in its extra args.
+        let mut custom = resumed.clone();
+        custom.command = "omp --model".into();
+        custom.extra_args = "haiku 'Reply with exactly: ok'".into();
+        custom.set_agent_conversation(
+            Some(sid.into()),
+            Some(
+                resumed
+                    .asserted_resume_binding(sid, Some(&transcript))
+                    .unwrap(),
+            ),
+            None,
+        );
+        assert_eq!(custom.launch_extra_args(), "haiku");
+        // A command whose last word is a consumed value leaves no pending option,
+        // so the message here is still a message.
+        let mut consumed = custom.clone();
+        consumed.command = "omp --system-prompt --model".into();
+        consumed.extra_args = "'Reply with exactly: ok'".into();
+        assert_eq!(consumed.launch_extra_args(), "");
+        // A trailing optional value does not swallow the next option's own value.
+        let mut planned = custom.clone();
+        planned.command = "omp --plan".into();
+        planned.extra_args = "--model haiku 'Reply with exactly: ok'".into();
+        assert_eq!(planned.launch_extra_args(), "--model haiku");
+        let mut replaced = custom.clone();
+        replaced.extra_args_delivered_turns = Some(Vec::new());
+        assert_eq!(
+            replaced.launch_extra_args(),
+            "haiku 'Reply with exactly: ok'"
+        );
+        // An explicit target has not received this prompt yet, so its turn is new.
+        for intent in [
+            ResumeIntent::Fork { from: sid.into() },
+            ResumeIntent::Use(sid.into()),
+        ] {
+            let mut explicit = custom.clone();
+            explicit.resume_intent = intent.clone();
+            assert_eq!(
+                explicit.launch_extra_args(),
+                "haiku 'Reply with exactly: ok'",
+                "{intent:?}"
+            );
+            // Once the one-shot fork is consumed, the restart strips it.
+            explicit.resume_intent = ResumeIntent::Default;
+            assert_eq!(explicit.launch_extra_args(), "haiku");
+        }
+
+        resumed.set_agent_conversation(Some(sid.into()), Some(binding), None);
+        let prepared = resumed
+            .prepare_launch_command(resumed.conversation_state())
+            .unwrap();
+        assert!(prepared.is_existing);
+        let command = prepared.command.expect("resume command");
+        assert!(command.contains(&format!("--resume {sid}")), "{command}");
+        assert!(command.contains("--model haiku"), "{command}");
+        assert!(!command.contains("Reply with exactly"), "{command}");
+
+        // A stored command can carry the turn itself, not only the appended arguments: the
+        // first launch sends it and a relaunch that replays the conversation does not.
+        let mut stored = resumed.clone();
+        stored.command = "omp --model haiku 'Reply with exactly: ok'".into();
+        stored.extra_args = String::new();
+        let command = stored
+            .prepare_launch_command(stored.conversation_state())
+            .unwrap()
+            .command
+            .expect("resume command");
+        assert!(command.contains(&format!("--resume {sid}")), "{command}");
+        assert!(command.contains("--model haiku"), "{command}");
+        assert!(!command.contains("Reply with exactly"), "{command}");
+
+        let mut supplied = stored.clone();
+        supplied.command = "omp --model haiku 'Reply with exactly: ok' 'and then stop'".into();
+        supplied.command_delivered_turns = Some(vec!["Reply with exactly: ok".into()]);
+        let command = supplied
+            .prepare_launch_command(supplied.conversation_state())
+            .unwrap()
+            .command
+            .expect("resume command");
+        assert!(command.contains(&format!("--resume {sid}")), "{command}");
+        assert!(command.contains("--model haiku"), "{command}");
+        assert!(command.contains("and then stop"), "{command}");
+        assert!(!command.contains("Reply with exactly"), "{command}");
+
+        let mut appended = resumed.clone();
+        appended.extra_args = "--model haiku 'Reply with exactly: ok' 'and then stop'".into();
+        appended.extra_args_delivered_turns = Some(vec!["Reply with exactly: ok".into()]);
+        let command = appended
+            .prepare_launch_command(appended.conversation_state())
+            .unwrap()
+            .command
+            .expect("resume command");
+        assert!(command.contains(&format!("--resume {sid}")), "{command}");
+        assert!(command.contains("--model haiku"), "{command}");
+        assert!(command.contains("and then stop"), "{command}");
+        assert!(!command.contains("Reply with exactly"), "{command}");
+
+        let mut first = tool_instance("omp", project.to_str().unwrap());
+        first.command = "omp --model haiku 'Reply with exactly: ok'".into();
+        let command = first
+            .prepare_launch_command(first.conversation_state())
+            .unwrap()
+            .command
+            .expect("fresh launch command");
+        assert!(command.contains("Reply with exactly"), "{command}");
     }
 
     #[test]
@@ -5208,6 +5891,7 @@ sandbox = "unsupported"
             container_workdir: Some("/workspace/project".into()),
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
+            workspace_root_identity: None,
         });
         let config = inst.build_container_config_for_test().unwrap();
         let _transport = super::super::test_helpers::install_container_transport(
@@ -5231,5 +5915,338 @@ sandbox = "unsupported"
             "the session flags were applied, so the launch line was really built: {command}"
         );
         assert!(!command.contains("--name"), "{command}");
+    }
+
+    /// After a daemon restart, `DISCOVERED_AGENT_BINARIES` is cold. Launching a
+    /// host Cursor session when `cursor-agent` exists only on the login-shell
+    /// PATH must probe before building the launch command so it runs
+    /// `cursor-agent` rather than falling back to `agent`.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn cold_cache_cursor_launch_probes_login_shell_fallback_binary() {
+        if crate::tmux::tests::run_probe_test_in_subprocess() {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_home(temp.path());
+        let _app = crate::session::test_support::isolate_app_dir_at(&temp.path().join("app"));
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+
+        let login_bin = temp.path().join("login-bin");
+        std::fs::create_dir_all(&login_bin).unwrap();
+        let cursor_agent = login_bin.join("cursor-agent");
+        std::fs::write(&cursor_agent, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&cursor_agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let shell_bin = temp.path().join("shell-bin");
+        std::fs::create_dir_all(&shell_bin).unwrap();
+        let login_shell = shell_bin.join("login-shell");
+        std::fs::write(
+            &login_shell,
+            format!(
+                "#!/bin/sh\nexport PATH={}:$PATH\nexec /bin/sh -c \"$2\"\n",
+                shell_escape(login_bin.to_str().unwrap())
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&login_shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Daemon PATH has neither `agent` nor `cursor-agent`; only the login shell has `cursor-agent`.
+        let _env = EnvGuard::set(&[
+            ("PATH", "/usr/bin:/bin"),
+            ("SHELL", login_shell.to_str().unwrap()),
+        ]);
+        let memo = crate::tmux::AgentAvailabilityGuard::capture();
+        memo.clear();
+
+        let mut inst = tool_instance("cursor", project.to_str().unwrap());
+        let prepared = inst
+            .prepare_launch_command(inst.conversation_state())
+            .expect("cold-cache cursor launch should succeed");
+        assert!(
+            prepared.execution.is_none(),
+            "login-shell-only cursor-agent should take the unmanaged host branch"
+        );
+        let command = prepared.command.expect("host launch command");
+        assert!(
+            command.contains("cursor-agent"),
+            "expected cold-cache launch to resolve cursor-agent: {command}"
+        );
+        assert!(
+            !command.contains("exec env agent\n") && !command.ends_with(" agent"),
+            "launch must not fall back to bare `agent`: {command}"
+        );
+    }
+
+    /// When the daemon PATH and the session's prepared PATH select different
+    /// Cursor binaries (`agent` vs `cursor-agent`), host hook identity metadata
+    /// (`AOE_AGENT_PROGRAM`) must follow the pinned launch executable.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn host_cursor_hook_identity_aligns_with_selected_pane_path_binary() {
+        if crate::tmux::tests::run_probe_test_in_subprocess() {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_home(temp.path());
+        let _app = crate::session::test_support::isolate_app_dir_at(&temp.path().join("app"));
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+
+        let daemon_bin = temp.path().join("daemon-bin");
+        let pane_bin = temp.path().join("pane-bin");
+        std::fs::create_dir_all(&daemon_bin).unwrap();
+        std::fs::create_dir_all(&pane_bin).unwrap();
+        let install = |dir: &std::path::Path, name: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+
+        // Case 1: Daemon PATH has `agent`, pane PATH has only `cursor-agent`.
+        let daemon_agent = install(&daemon_bin, "agent");
+        let pane_cursor_agent = install(&pane_bin, "cursor-agent");
+        let _env = EnvGuard::set(&[("PATH", format!("{}:/usr/bin:/bin", daemon_bin.display()))]);
+        write_profile_environment(
+            "cursor-pane-fallback",
+            &format!("PATH={}:/usr/bin:/bin", pane_bin.display()),
+        );
+        let mut inst = tool_instance("cursor", project.to_str().unwrap());
+        inst.source_profile = "cursor-pane-fallback".into();
+        let prepared = inst
+            .prepare_launch_command(inst.conversation_state())
+            .expect("pane PATH cursor-agent launch should succeed");
+        assert_eq!(
+            prepared.execution.as_ref().map(|e| e.program.as_path()),
+            Some(pane_cursor_agent.as_path())
+        );
+        let command = prepared.command.expect("host command");
+        assert!(
+            command.contains(&format!(
+                "AOE_AGENT_PROGRAM={}",
+                shell_escape("cursor-agent")
+            )),
+            "hook identity must name the pinned cursor-agent binary: {command}"
+        );
+
+        // Case 2: Daemon PATH has only `cursor-agent`, pane PATH has `agent`.
+        std::fs::remove_file(&daemon_agent).unwrap();
+        std::fs::remove_file(&pane_cursor_agent).unwrap();
+        let _daemon_cursor_agent = install(&daemon_bin, "cursor-agent");
+        let pane_agent = install(&pane_bin, "agent");
+        let mut inst = tool_instance("cursor", project.to_str().unwrap());
+        inst.source_profile = "cursor-pane-fallback".into();
+        let prepared = inst
+            .prepare_launch_command(inst.conversation_state())
+            .expect("pane PATH primary agent launch should succeed");
+        assert_eq!(
+            prepared.execution.as_ref().map(|e| e.program.as_path()),
+            Some(pane_agent.as_path())
+        );
+        let command = prepared.command.expect("host command");
+        assert!(
+            !command.contains("AOE_AGENT_PROGRAM="),
+            "hook identity must omit AOE_AGENT_PROGRAM when pinned binary is primary agent: {command}"
+        );
+    }
+
+    /// Clearing availability discovery between fallback selection and command /
+    /// hook construction (e.g. a concurrent Recheck) must not cause a
+    /// login-shell-only `cursor-agent` launch to fall back to missing `agent`.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn cursor_fallback_selection_survives_concurrent_refresh_during_launch_prep() {
+        if crate::tmux::tests::run_probe_test_in_subprocess() {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_home(temp.path());
+        let _app = crate::session::test_support::isolate_app_dir_at(&temp.path().join("app"));
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+
+        let login_bin = temp.path().join("login-bin");
+        std::fs::create_dir_all(&login_bin).unwrap();
+        let cursor_agent = login_bin.join("cursor-agent");
+        std::fs::write(&cursor_agent, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&cursor_agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let shell_bin = temp.path().join("shell-bin");
+        std::fs::create_dir_all(&shell_bin).unwrap();
+        let login_shell = shell_bin.join("login-shell");
+        std::fs::write(
+            &login_shell,
+            format!(
+                "#!/bin/sh\nexport PATH={}:$PATH\nexec /bin/sh -c \"$2\"\n",
+                shell_escape(login_bin.to_str().unwrap())
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&login_shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let _env = EnvGuard::set(&[
+            ("PATH", "/usr/bin:/bin"),
+            ("SHELL", login_shell.to_str().unwrap()),
+        ]);
+        let memo = crate::tmux::AgentAvailabilityGuard::capture();
+        memo.clear();
+
+        INVALIDATE_AFTER_HOST_BINARY_SELECT.with(|flag| flag.set(true));
+        let mut inst = tool_instance("cursor", project.to_str().unwrap());
+        let prepared = inst
+            .prepare_launch_command(inst.conversation_state())
+            .expect("launch should keep selected cursor-agent across refresh");
+        assert!(
+            crate::tmux::discovered_agent_binary("cursor").is_none(),
+            "precondition: refresh cleared discovery between selection and use"
+        );
+        let command = prepared.command.expect("host launch command");
+        assert!(
+            command.contains(&format!(
+                "AOE_AGENT_PROGRAM={}",
+                shell_escape("cursor-agent")
+            )),
+            "hook identity must keep selected cursor-agent: {command}"
+        );
+        assert!(
+            command.contains("cursor-agent\n") || command.contains("cursor-agent '"),
+            "launch command must keep selected cursor-agent: {command}"
+        );
+    }
+
+    /// Fresh Apple Container launches skip pinned native execution; implicit
+    /// Cursor launches must still resolve `cursor-agent` inside the container
+    /// when `agent` is absent, prefer `agent` when present, and preserve
+    /// explicit user commands verbatim.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn apple_container_fresh_cursor_launch_resolves_fallback_and_preserves_explicit_command() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_home(temp.path());
+        let _app = crate::session::test_support::isolate_app_dir_at(&temp.path().join("app"));
+        crate::session::config::update_config(|c| {
+            c.sandbox.container_runtime =
+                crate::session::config::ContainerRuntimeName::AppleContainer;
+        })
+        .unwrap();
+
+        let project = temp.path().join("project");
+        let host_bin = temp.path().join("host-bin");
+        let container_bin = temp.path().join("container-bin");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&host_bin).unwrap();
+        std::fs::create_dir_all(&container_bin).unwrap();
+
+        let make_exec = |path: &std::path::Path, content: &str| {
+            std::fs::write(path, content).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        make_exec(&container_bin.join("cursor-agent"), "#!/bin/sh\nexit 0\n");
+        make_exec(
+            &host_bin.join("container"),
+            &format!(
+                "#!/bin/sh\ncmd=\"$1\"; shift\nif [ \"$cmd\" = inspect ]; then\n  printf '[{{\"id\":\"apple-cursor\",\"configuration\":{{\"id\":\"apple-cursor\",\"mounts\":[]}}}}]'\n  exit 0\nfi\nif [ \"$cmd\" = exec ]; then\n  while [ $# -gt 0 ]; do\n    case \"$1\" in\n      -w|--env-file|-e) shift 2 ;;\n      -*) shift ;;\n      *) shift; break ;;\n    esac\n  done\n  PATH={}:/usr/bin:/bin exec \"$@\"\nfi\nexit 1\n",
+                shell_escape(container_bin.to_str().unwrap())
+            ),
+        );
+        let _env = EnvGuard::set(&[("PATH", format!("{}:/usr/bin:/bin", host_bin.display()))]);
+
+        let new_apple_cursor = || {
+            let mut inst = tool_instance("cursor", project.to_str().unwrap());
+            inst.sandbox_info = Some(super::super::test_helpers::test_sandbox(
+                "apple-cursor",
+                Some("/workspace"),
+            ));
+            inst
+        };
+
+        // 1. Only `cursor-agent` exists in the container -> launches `cursor-agent`.
+        let mut inst = new_apple_cursor();
+        let prepared = inst
+            .prepare_launch_command(inst.conversation_state())
+            .expect("fresh Apple Container Cursor launch should resolve cursor-agent");
+        let command = prepared.command.expect("sandbox launch command");
+        assert!(
+            command.contains("cursor-agent"),
+            "expected cursor-agent in Apple Container launch command: {command}"
+        );
+
+        // 2. Both `agent` and `cursor-agent` exist in the container -> prefers `agent`.
+        make_exec(&container_bin.join("agent"), "#!/bin/sh\nexit 0\n");
+        let mut inst = new_apple_cursor();
+        let prepared = inst
+            .prepare_launch_command(inst.conversation_state())
+            .expect("fresh Apple Container Cursor launch should prefer agent");
+        let command = prepared.command.expect("sandbox launch command");
+        assert!(
+            !command.contains("cursor-agent"),
+            "expected primary agent instead of cursor-agent: {command}"
+        );
+
+        // 3. Explicit custom command is preserved verbatim.
+        std::fs::remove_file(container_bin.join("agent")).unwrap();
+        let mut inst = new_apple_cursor();
+        inst.command = "custom-cursor --flag".into();
+        let prepared = inst
+            .prepare_launch_command(inst.conversation_state())
+            .expect("explicit command in Apple Container should be preserved");
+        let command = prepared.command.expect("sandbox launch command");
+        assert!(
+            command.contains("custom-cursor --flag") && !command.contains("cursor-agent"),
+            "expected explicit command preserved verbatim: {command}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_unpinned_sandbox_binary_logs_warning_on_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let slow_runtime = temp.path().join("slow-container");
+        std::fs::write(&slow_runtime, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::set_permissions(&slow_runtime, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let runtime = crate::containers::RuntimeExecutionSnapshot {
+            kind: crate::session::ContainerRuntimeName::AppleContainer,
+            program: slow_runtime,
+            cwd: temp.path().to_path_buf(),
+            endpoint: String::new(),
+            local_mounts: true,
+            routing: Vec::new(),
+            global_arguments: Vec::new(),
+        };
+        let environment = crate::session::environment::DockerExecEnv {
+            docker_args: String::new(),
+            env: Vec::new(),
+        };
+        let cursor = crate::agents::get_agent("cursor").unwrap();
+        let capture = crate::session::test_support::LogCapture::start();
+
+        let resolved = resolve_unpinned_sandbox_binary_with_timeout(
+            cursor,
+            &runtime,
+            "slow-cursor",
+            &environment,
+            "/workspace",
+            std::time::Duration::from_millis(50),
+        );
+        assert!(resolved.is_none());
+
+        let logs = capture.contents();
+        assert!(
+            logs.contains("WARN session.store:")
+                && logs.contains("timed out resolving sandbox fallback binary"),
+            "expected timeout warning in logs, got: {logs}"
+        );
     }
 }

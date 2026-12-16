@@ -355,6 +355,9 @@ impl SettingsView {
         }
         push_tab(&mut rows, SettingsCategory::Diff);
         push_tab(&mut rows, SettingsCategory::Acp);
+        if scope == SettingsScope::Global {
+            push_tab(&mut rows, SettingsCategory::Mcp);
+        }
 
         push_section(&mut rows, "Hooks");
         push_tab(&mut rows, SettingsCategory::Hooks);
@@ -1674,6 +1677,7 @@ mod dirty_tracking_tests {
             a.grant = Some(crate::session::CapabilityGrant {
                 manifest_hash: "sha256:abc".into(),
                 capabilities: vec!["net".into()],
+                env_policy: None,
                 granted_at: crate::time::Timestamp::now(),
             });
         })

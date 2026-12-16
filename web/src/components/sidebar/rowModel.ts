@@ -1,6 +1,6 @@
 import type { SessionStatus, Workspace } from "../../lib/types";
 import { getStatusTextClass, isSessionActive } from "../../lib/session";
-import { workspaceAttentionCount, workspaceLabel } from "../../lib/sidebarSort";
+import { workspaceAttentionCount, workspaceLabel, workspaceWaitingCount } from "../../lib/sidebarSort";
 import {
   effectiveArchivedOf,
   effectivePinnedOf,
@@ -109,9 +109,11 @@ export function deriveRowModel(
     // The unread dot replaces only a resting glyph; live status outranks it.
     showUnreadGlyph: isUnread && (status === "Idle" || status === "Unknown"),
     needsAttention,
+    // Any of its Sessions, as the group's waiting count has it; `status` names only one.
+    hasWaiting: workspaceWaitingCount(workspace) > 0,
     attentionHint:
       status === "Waiting"
-        ? "waiting for your input"
+        ? "waiting for you"
         : status === "Error"
           ? "needs attention (error)"
           : "needs your attention",

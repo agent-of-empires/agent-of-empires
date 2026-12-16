@@ -79,12 +79,101 @@ pub(crate) fn is_tcc_protected_home_dir(parent: &Path, name: &str, home: Option<
     }
 }
 
+/// What this process can see of a supervisor that would lose it if it forked away.
+#[derive(Debug, Default)]
+pub(super) struct SupervisorSignals {
+    /// systemd `Type=notify` waits for readiness from its main PID.
+    pub(super) notify_socket: bool,
+    /// A container stops when its init exits.
+    pub(super) container_init: bool,
+    /// launchd sets this to a job's label. Terminal shells carry `0`, and apps
+    /// opened through LaunchServices (and their terminals) an `application.` name.
+    pub(super) xpc_service_name: Option<std::ffi::OsString>,
+}
+
+/// Whether reading stdin's terminal won't stop this process with SIGTTIN: it is in the
+/// terminal's foreground process group. False when stdin is no terminal.
+pub(crate) fn stdin_terminal_is_foreground() -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        unix::stdin_terminal_is_foreground()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        true
+    }
+}
+
+/// Whether stdin has input, or its end, within `timeout`, so one read then won't block.
+pub(crate) fn stdin_readable_within(timeout: std::time::Duration) -> std::io::Result<bool> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        unix::stdin_readable_within(timeout)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = timeout;
+        Ok(true)
+    }
+}
+
+/// One read of whatever stdin holds, without waiting for a full line; empty at end of
+/// input.
+pub(crate) fn read_stdin_chunk() -> std::io::Result<Vec<u8>> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        unix::read_stdin_chunk()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        use std::io::Read;
+        let mut buf = [0u8; 256];
+        let read = std::io::stdin().read(&mut buf)?;
+        Ok(buf[..read].to_vec())
+    }
+}
+
+/// The service manager or container init that owns this process, if any, so a
+/// server must stay in the foreground rather than detach from it.
+pub(crate) fn supervisor() -> Option<&'static str> {
+    let mut signals = platform::supervisor_signals();
+    #[cfg(unix)]
+    {
+        signals.notify_socket = systemd::notify::requested();
+    }
+    supervised_by(&signals)
+}
+
+/// The inherited env [`supervisor`] reads, for a child the user started by hand that
+/// must not stay in the foreground on its account.
+pub(crate) const SUPERVISOR_ENV_MARKERS: &[&str] = &["NOTIFY_SOCKET", "XPC_SERVICE_NAME"];
+
+fn supervised_by(signals: &SupervisorSignals) -> Option<&'static str> {
+    let launchd_job = signals.xpc_service_name.as_deref().is_some_and(|name| {
+        let name = name.to_string_lossy();
+        !name.is_empty() && name != "0" && !name.starts_with("application.")
+    });
+    if signals.notify_socket {
+        Some("NOTIFY_SOCKET is set")
+    } else if signals.container_init {
+        Some("it runs as PID 1")
+    } else if launchd_job {
+        Some("XPC_SERVICE_NAME names a launchd job")
+    } else {
+        None
+    }
+}
+
 #[cfg(target_os = "linux")]
 use linux as platform;
 #[cfg(target_os = "macos")]
 use macos as platform;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod platform {
+    pub(super) fn supervisor_signals() -> super::SupervisorSignals {
+        super::SupervisorSignals::default()
+    }
+
     pub(super) fn configure_process_group(_: &mut std::process::Command) {}
 
     pub(super) fn kill_process_group(_: &std::process::Child) {}
@@ -1179,21 +1268,36 @@ pub fn reset_signals_on_exec(cmd: &mut Command) {
     }
 }
 
-/// Recursively collect all descendant PIDs of `pid` using a pre-built
-/// parent -> children map. Shared by the per-OS `collect_pid_tree`
-/// implementations, which each build the map their own way (a `/proc`
-/// scan on Linux, a `ps` parse on macOS).
+/// Collect all descendant PIDs of `pid` using a pre-built parent -> children map.
+/// Shared by the per-OS `collect_pid_tree` implementations, which each build the map
+/// their own way (a `/proc` scan on Linux, a `ps` parse on macOS).
 fn collect_descendants_from_map(
     pid: u32,
     children_map: &HashMap<u32, Vec<u32>>,
     pids: &mut Vec<u32>,
 ) {
-    if let Some(children) = children_map.get(&pid) {
-        for &child_pid in children {
-            pids.push(child_pid);
-            collect_descendants_from_map(child_pid, children_map, pids);
+    collect_descendants_until(pid, children_map, None, pids);
+}
+
+/// Parent-first walk that stops at `deadline`, keeping what it found.
+/// False when the deadline cut it short.
+fn collect_descendants_until(
+    pid: u32,
+    children_map: &HashMap<u32, Vec<u32>>,
+    deadline: Option<Instant>,
+    pids: &mut Vec<u32>,
+) -> bool {
+    let mut stack = vec![pid];
+    while let Some(parent) = stack.pop() {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return false;
+        }
+        for &child in children_map.get(&parent).into_iter().flatten().rev() {
+            pids.push(child);
+            stack.push(child);
         }
     }
+    true
 }
 
 /// The live shell PID in the exact session’s first pane, the agent pane.
@@ -1522,6 +1626,22 @@ mod captured_process_tests {
     }
 
     #[test]
+    fn a_handle_reports_delivery_only_to_a_live_incarnation() {
+        let mut child = waiting_child();
+        let pid = child.0.id();
+        let handle = platform::ProcessHandle::capture_descendant(
+            pid,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(handle.signal_delivered(libc::SIGCONT).unwrap());
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        assert!(!handle.signal_delivered(libc::SIGCONT).unwrap());
+    }
+
+    #[test]
     fn single_process_capture_refuses_another_birth() {
         let child = waiting_child();
         let pid = child.0.id();
@@ -1584,6 +1704,77 @@ pub(crate) struct RunnerProcessGuard {
     members: parking_lot::Mutex<RunnerMembers>,
     #[cfg(target_os = "linux")]
     group_anchor: Option<platform::ProcessHandle>,
+}
+
+/// Upper bound on handles kept for escaped descendants.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const MAX_DESCENDANT_HANDLES: usize = 256;
+/// One deadline for the whole pre-signal descendant scan, so TERM is never delayed past it.
+const DESCENDANT_CAPTURE_BUDGET: Duration = Duration::from_secs(2);
+
+/// A captured descendant: its pid only filters who the group signal already reached; every
+/// signal goes through the incarnation-bound handle.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct Descendant {
+    pid: u32,
+    handle: platform::ProcessHandle,
+}
+
+/// Capture handles reserved by settlements in flight, so concurrent ones share the
+/// daemon-wide descriptor headroom instead of each spending all of it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+static RESERVED_HANDLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A claim on `RESERVED_HANDLES`, held until the captured handles are released.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct HandleReservation<'a> {
+    granted: usize,
+    pool: &'a std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl<'a> HandleReservation<'a> {
+    /// Up to `wanted` handles from what `budget` leaves after the claims already held.
+    fn take(pool: &'a std::sync::atomic::AtomicUsize, wanted: usize, budget: usize) -> Self {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut granted = 0;
+        let _ = pool.try_update(SeqCst, SeqCst, |held| {
+            granted = wanted.min(budget.saturating_sub(held));
+            Some(held + granted)
+        });
+        Self { granted, pool }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for HandleReservation<'_> {
+    fn drop(&mut self) {
+        self.pool
+            .fetch_sub(self.granted, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Whether `pid` still sits in the runner's process group. An unreadable group reads as
+/// "not in it", so the descendant is signalled directly.
+#[cfg(target_os = "linux")]
+fn in_runner_group(pid: u32, runner: u32) -> bool {
+    i32::try_from(pid).is_ok_and(|pid| unsafe { libc::getpgid(pid) } == runner as i32)
+}
+
+/// A failed discovery is an incomplete census, not a reason to skip group settlement.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn discovery_or_incomplete(
+    pid: u32,
+    result: anyhow::Result<(Vec<Descendant>, bool)>,
+) -> (Vec<Descendant>, bool) {
+    result.unwrap_or_else(|error| {
+        tracing::warn!(
+            target: "process.reap",
+            pid,
+            "descendant discovery failed; settling the group without it: {error:#}"
+        );
+        (Vec::new(), true)
+    })
 }
 
 impl RunnerProcessGuard {
@@ -1768,42 +1959,200 @@ impl RunnerProcessGuard {
     }
 
     pub(crate) fn signal(&self, signal: i32) -> anyhow::Result<()> {
+        self.signal_reporting(signal).map(|_| ())
+    }
+
+    /// Signals the runner and returns the pids the per-process fallback actually delivered
+    /// to. Empty on the group path, which reports no per-process delivery.
+    fn signal_reporting(&self, signal: i32) -> anyhow::Result<Vec<u32>> {
+        let mut delivered = Vec::new();
         if self.obsolete {
-            return Ok(());
+            return Ok(delivered);
         }
         #[cfg(target_os = "linux")]
         if let Some(anchor) = &self.group_anchor {
-            return anchor.signal_group(signal);
+            anchor.signal_group(signal)?;
+            return Ok(delivered);
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let mut members = self.members.lock();
             self.refresh(&mut members)?;
-            for (_, handle) in &members.processes {
-                handle.signal(signal)?;
+            for (identity, handle) in &members.processes {
+                if handle.signal_delivered(signal)? {
+                    delivered.push(identity.pid);
+                }
             }
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         anyhow::bail!("incarnation-bound runner signalling unsupported: {signal}");
-        Ok(())
+        Ok(delivered)
+    }
+
+    /// Whether the group TERM already reached `pid`. The group path reports no delivery, so
+    /// it counts a child still in the group; a child that leaves while handling the TERM can
+    /// still get a second one. The fallback counts only pids it delivered to.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn signal_covers(&self, pid: u32, delivered: &[u32]) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.group_anchor.is_some() {
+            return in_runner_group(pid, self.pid);
+        }
+        delivered.contains(&pid)
+    }
+
+    /// Parent-PID descendants of the attested runner, bound to their start identity. Taken
+    /// before any signal: once the group dies, a `setsid` child is reparented and no walk finds
+    /// it. Best effort: a process forked after this snapshot is missed.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn capture_descendants(&self, budget: usize) -> anyhow::Result<(Vec<Descendant>, bool)> {
+        let attested = !self.obsolete
+            && self.fingerprint.is_some()
+            && runner_birth_identity(self.pid)?
+                .is_some_and(|birth| Some(process_birth_fingerprint(&birth)) == self.fingerprint);
+        if !attested {
+            return Ok((Vec::new(), false));
+        }
+        let mut handles: Vec<Descendant> = Vec::new();
+        // Each accepted PID maps to its handle; the runner (`None`) is held by its attestation.
+        let mut owned: std::collections::HashMap<u32, Option<usize>> =
+            std::collections::HashMap::from([(self.pid, None)]);
+        let mut unproven = false;
+        let deadline = Instant::now() + DESCENDANT_CAPTURE_BUDGET;
+        // The walk is in parent-first order, so a parent is accepted before its children.
+        let Some((tree, complete)) = platform::collect_descendant_pids(self.pid, deadline) else {
+            return Ok((handles, true));
+        };
+        // An incomplete table still yields candidates; each passes the identity checks below.
+        unproven |= !complete;
+        for pid in tree {
+            if pid == self.pid {
+                continue;
+            }
+            if handles.len() >= budget || Instant::now() >= deadline {
+                unproven = true;
+                break;
+            }
+            let handle = match platform::ProcessHandle::capture_descendant(pid, deadline) {
+                Ok(Some(handle)) => handle,
+                Ok(None) => continue,
+                Err(_) => {
+                    unproven = true;
+                    continue;
+                }
+            };
+            let (Ok(parent), Ok(exited)) =
+                (platform::process_parent(pid), handle.physically_exited())
+            else {
+                unproven = true;
+                continue;
+            };
+            if exited {
+                continue;
+            }
+            // The edge holds only if the parent incarnation is still alive after the read: a
+            // reused PID, or an orphan whose parent exited, fails it and is not signalled.
+            let parent_alive = match parent.and_then(|parent| owned.get(&parent)) {
+                Some(Some(index)) => handles[*index].handle.physically_exited().map(|gone| !gone),
+                Some(None) => runner_birth_identity(self.pid).map(|birth| {
+                    birth.is_some_and(|birth| {
+                        Some(process_birth_fingerprint(&birth)) == self.fingerprint
+                    })
+                }),
+                None => Ok(false),
+            };
+            match parent_alive {
+                Ok(true) => {
+                    owned.insert(pid, Some(handles.len()));
+                    handles.push(Descendant { pid, handle });
+                }
+                _ => unproven = true,
+            }
+        }
+        Ok((handles, unproven))
     }
 
     pub(crate) fn settle(&self, grace: Duration) -> anyhow::Result<()> {
-        self.signal(libc::SIGTERM)?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let reservation = HandleReservation::take(
+            &RESERVED_HANDLES,
+            MAX_DESCENDANT_HANDLES,
+            platform::descriptor_budget(),
+        );
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let (descendants, descendants_unproven) =
+            discovery_or_incomplete(self.pid, self.capture_descendants(reservation.granted));
+        // Descendants are best effort: an error on one never skips the group's KILL escalation.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let term_covered = std::cell::RefCell::new(Vec::<bool>::new());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let signal_descendants = |signal: i32| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            for (index, descendant) in descendants.iter().enumerate() {
+                // A second TERM can cut short a shutdown the group TERM already started.
+                let covered = term_covered.borrow().get(index).copied().unwrap_or(false);
+                if signal == libc::SIGTERM && covered {
+                    continue;
+                }
+                let _ = descendant.handle.signal_owned(signal, deadline);
+            }
+        };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let descendants_executing = || {
+            descendants
+                .iter()
+                .any(|descendant| !descendant.handle.physically_exited().unwrap_or(false))
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let (signal_descendants, descendants_executing) = (|_: i32| (), || false);
+        let term_delivered = self.signal_reporting(libc::SIGTERM)?;
+        // Skip the direct TERM only for descendants the signal path just reached.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            *term_covered.borrow_mut() = descendants
+                .iter()
+                .map(|descendant| self.signal_covers(descendant.pid, &term_delivered))
+                .collect();
+        }
+        signal_descendants(libc::SIGTERM);
         let term_deadline = Instant::now() + grace;
         let kill_deadline = term_deadline + Duration::from_secs(5);
         let mut killed = false;
-        while self.executing()? {
+        loop {
+            let runner_up = self.executing()?;
+            let descendants_up = descendants_executing();
+            if !runner_up && !descendants_up {
+                break;
+            }
             let now = Instant::now();
             if now >= term_deadline && !killed {
                 self.signal(libc::SIGKILL)?;
+                signal_descendants(libc::SIGKILL);
                 killed = true;
             }
-            anyhow::ensure!(
-                now < kill_deadline,
-                "runner termination unproven; retained incarnation-bound ownership"
-            );
+            if now >= kill_deadline {
+                anyhow::ensure!(
+                    !runner_up,
+                    "runner termination unproven; retained incarnation-bound ownership"
+                );
+                // The group is gone; failing now would send recovery to a dead runner.
+                tracing::warn!(
+                    target: "process.reap",
+                    pid = self.pid,
+                    "runner group stopped but a captured descendant outlived SIGKILL"
+                );
+                return Ok(());
+            }
             std::thread::sleep(Duration::from_millis(25));
+        }
+        // The runner group is stopped; failing here would make the retry find a dead runner.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if descendants_unproven {
+            tracing::warn!(
+                target: "process.reap",
+                pid = self.pid,
+                "runner group stopped but some descendants could not be captured; a setsid child may survive"
+            );
         }
         Ok(())
     }
@@ -2658,6 +3007,233 @@ fn signal_process_tree(pid: u32, signal: Signal) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Settles a runner whose Agent started a perl child in a session of its own, and says
+    /// whether that child is still executing afterwards. The child runs `setup`, prints
+    /// `ready`, then runs `block`; settlement starts only after `ready`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn escapee_survives_settle(setup: &str, block: &str, grace: Duration) -> bool {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        /// Kills the child through its incarnation-bound handle, so a reused PID is never hit.
+        struct KillOnDrop(Option<platform::ProcessHandle>);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                if let Some(handle) = &self.0 {
+                    if matches!(handle.physically_exited(), Ok(false)) {
+                        let _ = handle
+                            .signal_owned(libc::SIGKILL, Instant::now() + Duration::from_secs(2));
+                    }
+                }
+            }
+        }
+        struct Reap(std::process::Child);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut runner = Reap(
+            Command::new("sh")
+                .arg("-c")
+                .arg(r#"perl -MPOSIX -e "$1" & echo $!; exec cat"#)
+                .arg("sh")
+                .arg(format!(
+                    r#"$|=1; POSIX::setsid(); {setup} print "ready\n"; {block}"#
+                ))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        );
+        // The shell prints the child's pid and the child prints `ready`, in either order.
+        let stdout = runner.0.stdout.take().unwrap();
+        let (sender, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let ready_deadline = Instant::now() + Duration::from_secs(10);
+        let (mut child, mut ready) = (None, false);
+        // Armed as soon as the pid is read, so a readiness timeout cannot leak the child.
+        let mut child_guard = None;
+        while child.is_none() || !ready {
+            let line = lines
+                .recv_timeout(ready_deadline.saturating_duration_since(Instant::now()))
+                .expect("runner output ended or timed out before ready");
+            match line.trim() {
+                "ready" => ready = true,
+                pid => {
+                    let pid = pid.parse::<u32>().unwrap();
+                    child_guard = Some(KillOnDrop(
+                        platform::ProcessHandle::capture_descendant(
+                            pid,
+                            Instant::now() + Duration::from_secs(2),
+                        )
+                        .ok()
+                        .flatten(),
+                    ));
+                    child = Some(pid);
+                }
+            }
+        }
+        let child = child.unwrap();
+        let _child_guard = child_guard;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let group = platform::process_group_id(child).unwrap();
+            if group.is_some_and(|group| group != runner.0.id())
+                && process_executing(child).unwrap()
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the child never ran in its own group"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // The runner's exec changes its macOS identity, so capture only after it.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let comm = Command::new("ps")
+                .args(["-o", "comm=", "-p", &runner.0.id().to_string()])
+                .output()
+                .unwrap();
+            if String::from_utf8_lossy(&comm.stdout)
+                .trim()
+                .ends_with("cat")
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the runner never exec'd cat");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let birth = runner_birth_identity(runner.0.id()).unwrap().unwrap();
+        let guard =
+            RunnerProcessGuard::capture(runner.0.id(), Some(process_birth_fingerprint(&birth)))
+                .unwrap();
+        guard.settle(grace).unwrap();
+        let _ = runner.0.wait();
+        process_executing(child).unwrap()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn settle_stops_a_setsid_descendant_outside_the_runner_group() {
+        assert!(
+            !escapee_survives_settle("", r#"exec "sleep", "600""#, Duration::from_secs(2)),
+            "setsid child survived"
+        );
+    }
+
+    /// An exec changes macOS's audit token, which once read as the descendant exiting.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn settle_kills_a_descendant_that_execs_instead_of_dying_on_term() {
+        let handler = r#"$SIG{TERM} = sub { exec "sleep", "600" };"#;
+        assert!(
+            !escapee_survives_settle(handler, "sleep 600", Duration::from_secs(1)),
+            "a descendant that execed on TERM survived"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_member_of_the_runner_group_skips_the_direct_term() {
+        use std::os::unix::process::CommandExt as _;
+        let group = unsafe { libc::getpgrp() } as u32;
+        let mut member = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let mut escaped = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let (member_in, escaped_in) = (
+            in_runner_group(member.id(), group),
+            in_runner_group(escaped.id(), group),
+        );
+        let _ = (member.kill(), escaped.kill());
+        let _ = (member.wait(), escaped.wait());
+        assert!(member_in && !escaped_in);
+        assert!(!in_runner_group(u32::MAX, group));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn concurrent_settlements_share_the_descriptor_headroom() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let pool = AtomicUsize::new(0);
+        let first = HandleReservation::take(&pool, 256, 300);
+        let second = HandleReservation::take(&pool, 256, 300);
+        let third = HandleReservation::take(&pool, 256, 300);
+        assert_eq!((first.granted, second.granted, third.granted), (256, 44, 0));
+        drop(first);
+        let fourth = HandleReservation::take(&pool, 256, 300);
+        assert_eq!(fourth.granted, 256);
+        drop((second, third, fourth));
+        assert_eq!(pool.load(SeqCst), 0);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_failed_descendant_discovery_is_an_incomplete_census() {
+        let (handles, unproven) = discovery_or_incomplete(1, Err(anyhow::anyhow!("probe failed")));
+        assert!(handles.is_empty() && unproven);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn process_parent_reports_the_parent_and_none_once_gone() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("600")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        assert_eq!(
+            platform::process_parent(pid).unwrap(),
+            Some(std::process::id())
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(platform::process_parent(pid).unwrap(), None);
+    }
+
+    #[test]
+    fn supervised_by_systemd_container_init_or_a_launchd_job() {
+        // (notify_socket, container_init, xpc_service_name, supervised)
+        for (notify_socket, container_init, xpc, want) in [
+            (false, false, None, false),
+            (true, false, None, true),
+            (false, true, None, true),
+            (false, false, Some("com.example.aoe"), true),
+            (false, false, Some("0"), false),
+            (false, false, Some(""), false),
+            (
+                false,
+                false,
+                Some("application.com.googlecode.iterm2.1234"),
+                false,
+            ),
+            (true, false, Some("0"), true),
+        ] {
+            let signals = SupervisorSignals {
+                notify_socket,
+                container_init,
+                xpc_service_name: xpc.map(Into::into),
+            };
+            assert_eq!(supervised_by(&signals).is_some(), want, "{signals:?}");
+        }
+    }
 
     #[test]
     fn environment_entry_must_match_a_whole_word() {
@@ -3610,6 +4186,32 @@ finally:
             pids.sort_unstable();
             assert_eq!(pids, expected, "{edges:?}");
         }
+    }
+
+    #[test]
+    fn an_expired_deadline_stops_the_descendant_walk_as_incomplete() {
+        let children_map: HashMap<u32, Vec<u32>> =
+            HashMap::from([(100, vec![101, 102]), (101, vec![103])]);
+        let mut pids = vec![100];
+        let walked = collect_descendants_until(
+            100,
+            &children_map,
+            Some(Instant::now() - Duration::from_secs(1)),
+            &mut pids,
+        );
+        assert!(!walked);
+        assert_eq!(pids, [100]);
+
+        let mut pids = vec![100];
+        let far = Some(Instant::now() + Duration::from_secs(60));
+        assert!(collect_descendants_until(
+            100,
+            &children_map,
+            far,
+            &mut pids
+        ));
+        pids.sort_unstable();
+        assert_eq!(pids, [100, 101, 102, 103]);
     }
 
     #[test]

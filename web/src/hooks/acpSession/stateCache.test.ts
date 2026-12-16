@@ -10,19 +10,26 @@ import {
   type AcpState,
   type ActivityRow,
   type BackgroundAgent,
-  type BackgroundShell,
+  type BackgroundTask,
 } from "../../lib/acpTypes";
-import { PENDING_DONE_KEY_PREFIX, PENDING_KEY_PREFIX, STORAGE_KEY_PREFIX } from "../../lib/acpStateStorage";
+import {
+  PENDING_DONE_KEY_PREFIX,
+  PENDING_KEY_PREFIX,
+  QUEUE_CLEAR_PAUSE_KEY_PREFIX,
+  STORAGE_KEY_PREFIX,
+} from "../../lib/acpStateStorage";
 import {
   cacheGet,
   cacheSet,
   clearAcpCache,
   evictOldestPersistedAcpState,
   flushPersist,
+  isQueuedReplayBlocked,
   loadPersistedState,
+  persistQueueClearPause,
   persistState,
   useBackgroundAgents,
-  useBackgroundShells,
+  useBackgroundTasks,
 } from "./stateCache";
 
 const key = (id: string) => STORAGE_KEY_PREFIX + id;
@@ -48,8 +55,39 @@ describe("loadPersistedState", () => {
     });
   });
 
+  it("drops background task ids an older bundle stored", () => {
+    writeEntry("ids", { ...emptyAcpState(), backgroundTasks: ["t-1"] });
+    expect(loadPersistedState("ids")?.backgroundTasks).toEqual([]);
+  });
+
+  it("resets background tasks that are not valid records and keeps valid ones", () => {
+    const valid = {
+      taskId: "t-1",
+      command: "sleep",
+      status: "running",
+      exitCode: null,
+      startedAt: null,
+      endedAt: null,
+    };
+    for (const [id, tasks, expected] of [
+      ["null", [null], []],
+      ["status", [{ ...valid, status: "bogus" }], []],
+      ["taskId", [{ ...valid, taskId: 1 }], []],
+      ["valid", [valid], [valid]],
+    ] as const) {
+      writeEntry(`bt-${id}`, { ...emptyAcpState(), backgroundTasks: tasks });
+      expect(loadPersistedState(`bt-${id}`)?.backgroundTasks).toEqual(expected);
+    }
+  });
+
+  it("tags a cached elicitation without a mode as a form", () => {
+    const { mode: _mode, ...legacy } = { mode: "form", nonce: "e-old", message: "Pick", questions: [], resolved: null };
+    writeEntry("legacy-mode", { ...emptyAcpState(), pendingElicitations: [legacy] });
+    expect(loadPersistedState("legacy-mode")?.pendingElicitations).toEqual([{ ...legacy, mode: "form" }]);
+  });
+
   it("preserves stored values", () => {
-    const elicitation = { nonce: "e-1", message: "Pick", questions: [], resolved: null };
+    const elicitation = { mode: "form", nonce: "e-1", message: "Pick", questions: [], resolved: null };
     const activity = [{ id: "u", kind: "user_prompt", text: "u", at: "t" }];
     writeEntry("seq", { ...emptyAcpState(), oldestSeq: 42, activity, pendingElicitations: [elicitation] });
     const loaded = loadPersistedState("seq");
@@ -332,6 +370,83 @@ describe("pending queued rows", () => {
     expect(pendingKeys("pr-tabs")).toEqual(["b", "c"]);
   });
 
+  it("releases only the refused Clear's pause and retires a pause once its rows finish", () => {
+    const sessionId = "pr-overlapping-clears";
+    cacheSet(sessionId, withRows(row("a"), row("b"), row("c")));
+    const release = persistQueueClearPause(sessionId, ["a", "c"]);
+    const other = persistQueueClearPause(sessionId, ["a", "b"]);
+    expect(release).not.toBeNull();
+    expect(other).not.toBeNull();
+
+    release!();
+    const pauses = () =>
+      Object.keys(localStorage).filter((k) => k.startsWith(`${QUEUE_CLEAR_PAUSE_KEY_PREFIX}${sessionId}:`));
+    const storage = vi.spyOn(Storage.prototype, "key").mockImplementation(() => {
+      throw new DOMException("Denied", "SecurityError");
+    });
+    try {
+      expect(isQueuedReplayBlocked(sessionId, "a")).toBe(true);
+      expect(isQueuedReplayBlocked(sessionId, "c")).toBe(false);
+    } finally {
+      storage.mockRestore();
+    }
+    expect(pauses()).toHaveLength(1);
+    cacheSet(sessionId, withRows(row("b"), row("c")));
+    expect(isQueuedReplayBlocked(sessionId, "b")).toBe(true);
+    expect(pauses()).toHaveLength(1);
+    cacheSet(sessionId, withRows(row("c")));
+    expect(pauses()).toEqual([]);
+    expect(isQueuedReplayBlocked(sessionId, "a")).toBe(true);
+    expect(isQueuedReplayBlocked(sessionId, "b")).toBe(true);
+  });
+
+  it("removes queue Clear pauses with the deleted Session's cache", () => {
+    persistQueueClearPause("deleted", ["a"]);
+    persistQueueClearPause("active", ["a"]);
+    clearAcpCache("deleted");
+    expect(isQueuedReplayBlocked("deleted", "a")).toBe(false);
+    expect(isQueuedReplayBlocked("active", "a")).toBe(true);
+  });
+
+  it("remembers restored pauses and drops the one released by another tab", async () => {
+    const sessionId = "pr-restored-clears";
+    const release = persistQueueClearPause(sessionId, ["a"]);
+    persistQueueClearPause(sessionId, ["b"]);
+    vi.resetModules();
+    const reloaded = await import("./stateCache");
+    expect(reloaded.isQueuedReplayBlocked(sessionId, "a")).toBe(true);
+
+    release!();
+    expect(reloaded.isQueuedReplayBlocked(sessionId, "a")).toBe(false);
+    const storage = vi.spyOn(Storage.prototype, "key").mockImplementation(() => {
+      throw new DOMException("Denied", "SecurityError");
+    });
+    try {
+      expect(reloaded.isQueuedReplayBlocked(sessionId, "a")).toBe(false);
+      expect(reloaded.isQueuedReplayBlocked(sessionId, "b")).toBe(true);
+    } finally {
+      storage.mockRestore();
+    }
+  });
+
+  it("keeps an unconfirmed Clear paused while a later edit can still replay", async () => {
+    cacheSet("edited", withRows(row("a")));
+    cacheSet("expired", withRows(row("a")));
+    persistQueueClearPause("edited", ["a"]);
+    persistQueueClearPause("expired", ["a"]);
+    vi.setSystemTime(T + DAY_MS);
+    cacheSet("edited", withRows(row("a", { text: "edited" })));
+    vi.setSystemTime(T + 7 * DAY_MS + 1);
+
+    vi.resetModules();
+    const reloaded = await import("./stateCache");
+    reloaded.sweepExpiredStorage();
+    expect(reloaded.loadPersistedState("edited")?.queuedPrompts).toMatchObject([{ id: "a", text: "edited" }]);
+    expect(reloaded.isQueuedReplayBlocked("edited", "a")).toBe(true);
+    expect(reloaded.loadPersistedState("expired")).toBeUndefined();
+    expect(reloaded.isQueuedReplayBlocked("expired", "a")).toBe(false);
+  });
+
   it("persists an edit to a pending row, without recreating a row another tab removed", () => {
     cacheSet("pr-edit", withRows(row("a")));
     cacheSet("pr-edit", withRows(row("a", { text: "edited" })));
@@ -476,8 +591,8 @@ describe("persistState (#1833)", () => {
       optimisticRows: [row],
       inflightPromptIds: ["o1"],
       restartInFlight: true,
-      restartStoppedSent: true,
       restartFailure: "Server returned 500.",
+      restartFailedStart: true,
       retriedError: "boom",
     });
     const { state } = JSON.parse(localStorage.getItem(key("overlay"))!) as { state: AcpState };
@@ -485,10 +600,10 @@ describe("persistState (#1833)", () => {
       state.optimisticRows,
       state.inflightPromptIds,
       state.restartInFlight,
-      state.restartStoppedSent,
       state.restartFailure,
+      state.restartFailedStart,
       state.retriedError,
-    ]).toEqual([[], [], false, false, null, null]);
+    ]).toEqual([[], [], false, null, false, null]);
   });
 
   it("drops what a failed Retry retried, so a reload reads as a first failure", () => {
@@ -535,15 +650,15 @@ describe("useBackgroundAgents", () => {
   });
 });
 
-describe("useBackgroundShells", () => {
+describe("useBackgroundTasks", () => {
   it("follows cache writes for its session without a socket", () => {
-    const { result, unmount } = renderHook(() => useBackgroundShells("sess-sh"));
+    const { result, unmount } = renderHook(() => useBackgroundTasks("sess-sh"));
     expect(result.current).toEqual([]);
-    const shells: BackgroundShell[] = [
-      { taskId: "t1", command: "sleep 9", startedAt: null, endedAt: null, finished: false },
+    const tasks: BackgroundTask[] = [
+      { taskId: "t1", command: "sleep 9", status: "running", exitCode: null, startedAt: null, endedAt: null },
     ];
-    act(() => cacheSet("sess-sh", { ...emptyAcpState(), backgroundShells: shells }));
-    expect(result.current).toBe(shells);
+    act(() => cacheSet("sess-sh", { ...emptyAcpState(), backgroundTasks: tasks }));
+    expect(result.current).toBe(tasks);
     unmount();
     clearAcpCache("sess-sh");
   });

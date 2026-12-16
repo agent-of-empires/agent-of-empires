@@ -50,7 +50,7 @@ const SCHEMA = [
     widget: { kind: "select", options: ["file", "stdout"].map((v) => ({ value: v, label: v })) },
     restart: true,
     summary:
-      "The console only works when you run aoe serve in a terminal. The terminal app and the background Daemon always use the file.",
+      "The console only works when aoe serve stays in the foreground: with --foreground, or under a service manager or container. The terminal app and the background Daemon always use the file.",
   },
   {
     section: "logging",
@@ -77,6 +77,11 @@ const SETTINGS = {
 
 async function open(page: Page, tab: string) {
   await mockSettingsApis(page, { schema: SCHEMA, settings: () => SETTINGS });
+  // The Logs page also tails the log file.
+  await page.route(
+    (url) => url.pathname === "/api/system/logs",
+    (r) => r.fulfill({ json: { status: "missing", content: "", lineCount: 0, truncated: false } }),
+  );
   await page.goto(`/settings/${tab}`);
 }
 
@@ -140,7 +145,7 @@ test.describe("on a phone", () => {
     for (const [tab, key] of [
       ["session", "session.show_tips"],
       ["sandbox", "sandbox.enabled_by_default"],
-      ["logging", "logging.rotation"],
+      ["logs", "logging.rotation"],
     ]) {
       await open(page, tab);
       await expect(keyText(page, key)).toBeVisible();

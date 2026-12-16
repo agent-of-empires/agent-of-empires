@@ -25,15 +25,15 @@ export function SettingRow({
   descriptor: d,
   placement,
   group = false,
-  hideKey = false,
+  note,
   children,
 }: {
   descriptor: SettingsFieldDescriptor;
   placement: ControlPlacement;
   /** A composite control with no one element to focus: the row names it as a group instead of labelling it. */
   group?: boolean;
-  /** The setup wizard leaves out config keys. */
-  hideKey?: boolean;
+  /** A line under the summary that describes the control too, such as a preview of its value. */
+  note?: ReactNode;
   children: (row: RowLabel) => ReactNode;
 }) {
   const id = useId();
@@ -41,7 +41,8 @@ export function SettingRow({
   const locked = d.web_write.policy === "requires_elevation";
   const metaId = `${id}-meta`;
   const summaryId = `${id}-summary`;
-  const describedBy = [tags.length > 0 || locked ? metaId : null, d.summary ? summaryId : null]
+  const noteId = `${id}-note`;
+  const describedBy = [tags.length > 0 || locked ? metaId : null, d.summary ? summaryId : null, note ? noteId : null]
     .filter(Boolean)
     .join(" ");
   const row: RowLabel = {
@@ -64,7 +65,7 @@ export function SettingRow({
             {tags.map((tag) => (
               <span
                 key={tag}
-                className="whitespace-nowrap rounded border border-dashed border-surface-700 px-1 font-mono text-[11px] leading-4 text-text-dim"
+                className="whitespace-nowrap rounded border border-dashed border-surface-700 px-1 font-mono text-[11px] md:text-meta leading-4 text-text-secondary"
               >
                 {tag}
               </span>
@@ -75,27 +76,32 @@ export function SettingRow({
           </span>
         </span>
         {d.summary && (
-          <span id={summaryId} className="mt-0.5 block text-[13px] leading-normal text-text-secondary">
+          <span id={summaryId} className="mt-0.5 block text-[13px] md:text-body leading-normal text-text-secondary">
             {d.summary}
           </span>
         )}
-      </Text>
-      {!hideKey && (
-        <div className={`col-start-1 flex items-center gap-1.5 font-mono text-[11.5px] text-text-dim ${KEY_REVEAL}`}>
-          <span className="truncate">{key}</span>
-          <button
-            type="button"
-            aria-label="Copy config key"
-            onClick={() => void copy(key)}
-            className={COMPACT_COPY_BUTTON_CLASS}
-          >
-            {copied ? <Check className="h-3 w-3" aria-hidden /> : <Copy className="h-3 w-3" aria-hidden />}
-          </button>
-          <span aria-live="polite" className="sr-only">
-            {copied ? "Copied" : ""}
+        {note && (
+          <span id={noteId} className="mt-1 block text-[13px] md:text-body leading-normal text-text-secondary">
+            {note}
           </span>
-        </div>
-      )}
+        )}
+      </Text>
+      <div
+        className={`col-start-1 flex items-center gap-1.5 font-mono text-[11.5px] md:text-meta text-text-dim ${KEY_REVEAL}`}
+      >
+        <span className="truncate">{key}</span>
+        <button
+          type="button"
+          aria-label="Copy config key"
+          onClick={() => void copy(key)}
+          className={COMPACT_COPY_BUTTON_CLASS}
+        >
+          {copied ? <Check className="h-3 w-3" aria-hidden /> : <Copy className="h-3 w-3" aria-hidden />}
+        </button>
+        <span aria-live="polite" className="sr-only">
+          {copied ? "Copied" : ""}
+        </span>
+      </div>
       <div className={CONTROL_CLASS[placement]}>{children(row)}</div>
     </div>
   );

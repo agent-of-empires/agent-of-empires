@@ -48,7 +48,6 @@ pub struct PluginCommandView {
 #[derive(Clone, Copy)]
 enum ReplayKind {
     Live,
-    Rows,
     /// Retained pages pinned to one history identity; an append is a 409.
     Retained,
     /// Retained pages bounded by the first page's high-water mark; appends
@@ -78,6 +77,7 @@ pub struct PromptDispatchWire {
     /// The queue row's id, present only on `queued`.
     #[serde(default)]
     pub queued_id: Option<String>,
+    pub(crate) outcome: Option<PromptReplayOutcome>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
@@ -87,6 +87,16 @@ pub enum PromptDispositionWire {
     Sent,
     Steered,
     Queued,
+    Replayed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PromptReplayOutcome {
+    Queued,
+    Delivered,
+    Cleared,
+    DeliveryUnknown,
 }
 
 /// Page size requested by [`HttpClient::replay_paged`]. Stays at or
@@ -119,6 +129,8 @@ pub enum HttpError {
     Transport,
     #[error("structured view session {0} not found on the daemon")]
     SessionNotFound(String),
+    #[error("structured view session {0} not found on the daemon, or the daemon predates cancelling a named turn; check the id or restart it with `aoe serve --restart`")]
+    NamedCancelNotFound(String),
     #[error("approval already resolved")]
     ApprovalGone,
     #[error("daemon is read-only (started with --read-only); request refused")]
@@ -127,12 +139,28 @@ pub enum HttpError {
     LocalPluginSourceRequired,
     #[error("plugin preview failed; check the source, manifest, host compatibility and GitHub access on the Daemon host")]
     PluginPreviewFailed,
+    #[error("plugin id uses a reserved namespace (aoe.* / agent-of-empires.*) and is not featured-verified; only a featured-verified plugin may claim one")]
+    PluginReservedNamespace,
+    #[error("plugin release is not pinned in this build's featured index; upgrade aoe before installing it")]
+    PluginVersionUnpinned,
+    #[error("plugin source tree does not match its pinned featured release; the release may have been replaced")]
+    PluginTreeHashMismatch,
     #[error("another plugin operation is running; wait for its outcome and inspect the plugin state before submitting again")]
     PluginJobActive,
     #[error("plugin is already installed; run `aoe plugin update <id>` or `aoe plugin uninstall <id>` on the same Daemon endpoint")]
     PluginAlreadyInstalled,
     #[error("subagent cannot be cancelled")]
     SubagentNotCancellable,
+    #[error("the daemon does not support clearing selected queued prompts; upgrade or restart it")]
+    ScopedQueueClearUnsupported,
+    #[error(
+        "that turn is no longer running (current turn_seq: {}, highest_seq: {highest_seq}); nothing was changed",
+        turn_seq.map_or_else(|| "none".to_string(), |s| s.to_string())
+    )]
+    StaleTarget {
+        turn_seq: Option<u64>,
+        highest_seq: u64,
+    },
     #[error("reviving the session is required to accept this prompt; retry without --no-revive")]
     RevivalRequired,
     #[error("Auto-name skipped: the session changed or no title could be applied")]
@@ -148,6 +176,85 @@ pub enum HttpError {
     Server { status: StatusCode, body: String },
     #[error(transparent)]
     Daemon(#[from] crate::daemon::DaemonClientError),
+}
+
+/// `GET /api/sandbox/image-status`, the fields a client reads.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct SandboxImageStatus {
+    pub image: String,
+    #[serde(flatten)]
+    pub state: SandboxImageAvailability,
+    pub dismissed: bool,
+    pub checks_enabled: bool,
+    pub sandbox_in_use: bool,
+    pub pull: crate::containers::image_pull::PullState,
+    /// The running pull's id, which a cancel names; absent from a Daemon that has none.
+    #[serde(default)]
+    pub flight: Option<u64>,
+    /// The id of the pull an outcome in `pull` is of; absent from a Daemon that has none.
+    #[serde(default)]
+    pub outcome_flight: Option<u64>,
+    /// Why this Daemon won't pull; `pull_command` is then what to run instead.
+    pub pull_blocked: Option<String>,
+    pub pull_command: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum SandboxImageAvailability {
+    Available {
+        remote_digest: String,
+    },
+    Current,
+    Unknown {
+        reason: String,
+    },
+    CheckFailed {
+        error: String,
+    },
+    /// A state a newer Daemon reports that this client doesn't know. Not `Unknown`, which is
+    /// the Daemon's own "no answer from the check".
+    #[serde(other)]
+    Unrecognized,
+}
+
+/// What `image-pull` and `image-pull/cancel` answer.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct SandboxPullReply {
+    pub pull: crate::containers::image_pull::PullState,
+    /// The pull this request started or joined, or a cancel's pull while it still runs.
+    #[serde(default)]
+    pub flight: Option<u64>,
+    /// A cancel's pull once it ended, as in [`SandboxImageStatus::outcome_flight`].
+    #[serde(default)]
+    pub outcome_flight: Option<u64>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CodedError {
+    #[error("daemon returned HTTP {status}")]
+    Api {
+        status: StatusCode,
+        code: Option<crate::daemon::ApiErrorCode>,
+        text: String,
+    },
+    #[error(transparent)]
+    Http(#[from] HttpError),
+}
+
+impl CodedError {
+    pub fn into_http(self) -> HttpError {
+        match self {
+            Self::Http(error) => error,
+            Self::Api { status, code, text } => match classify_code(status, code, None, false) {
+                HttpError::Server { status, body } => HttpError::Server {
+                    status,
+                    body: brief_body(status, body, &text),
+                },
+                other => other,
+            },
+        }
+    }
 }
 
 impl From<reqwest::Error> for HttpError {
@@ -240,9 +347,7 @@ impl HttpClient {
         let mut any_lost = false;
         let mut expected_identity: Option<String> = None;
         loop {
-            let page = if matches!(kind, ReplayKind::Rows) {
-                self.replay_rows_page(session_id, cursor, page_size).await?
-            } else if matches!(kind, ReplayKind::RetainedSnapshot) {
+            let page = if matches!(kind, ReplayKind::RetainedSnapshot) {
                 self.replay_retained_page(session_id, cursor, page_size, None)
                     .await?
             } else if matches!(kind, ReplayKind::Retained) {
@@ -320,45 +425,24 @@ impl HttpClient {
         })
     }
 
-    /// Fetch one page of server-folded transcript rows through the same
-    /// authenticated, path-encoded and deadline-bounded path as raw replay.
-    async fn replay_rows_page(
+    /// One page of folded rows ending below seq `before` (`u64::MAX` for the
+    /// newest). `next_cursor` is the `before` for the next older page.
+    pub async fn replay_rows_before(
         &self,
         session_id: &str,
-        since: u64,
+        before: u64,
         limit: u64,
     ) -> Result<ReplayResponse, HttpError> {
         let url = format!(
-            "{}/api/sessions/{}/acp/replay?since={}&limit={}&view=rows",
+            "{}/api/sessions/{}/acp/replay?before={}&limit={}&view=rows",
             self.endpoint.base_url,
             path_segment(session_id)?,
-            since,
+            before,
             limit
         );
         let res = self.execute(self.http.get(&url)).await?;
         let res = check_status(res, session_id)?;
         decode_replay(res).await
-    }
-
-    /// Reconcile server-folded rows by ID across page seams, retaining the
-    /// snapshot cap and reporting gaps without dropping later retained pages.
-    pub async fn replay_rows_paged(
-        &self,
-        session_id: &str,
-        since: u64,
-        page_size: u64,
-    ) -> Result<(Vec<crate::acp::transcript::TranscriptRow>, bool), HttpError> {
-        let mut rows = Vec::new();
-        let (_, _, lost) = self
-            .replay_pages(session_id, since, page_size, ReplayKind::Rows, |page, _| {
-                if let Some(page_rows) = page.rows {
-                    for row in page_rows {
-                        crate::acp::transcript::upsert_transcript_row(&mut rows, row);
-                    }
-                }
-            })
-            .await?;
-        Ok((rows, lost))
     }
 
     /// Fold retained raw events once, preserving reducer state across pages.
@@ -448,6 +532,7 @@ impl HttpClient {
         &self,
         session_id: &str,
         text: &str,
+        prompt_id: Option<&str>,
         no_revive: bool,
         origin: crate::daemon::PromptOrigin,
     ) -> Result<PromptDispatchWire, HttpError> {
@@ -459,7 +544,7 @@ impl HttpClient {
         let body = PromptRequest {
             text: text.to_string(),
             attachments: Vec::new(),
-            prompt_id: None,
+            prompt_id: prompt_id.map(str::to_owned),
             no_revive,
             queued_prompt_id: None,
         };
@@ -502,6 +587,77 @@ impl HttpClient {
         let res = self.execute(self.http.get(&url)).await?;
         let res = check_global_status(res)?;
         Ok(crate::daemon::decode_json::<UiSnapshot>(res).await?)
+    }
+
+    /// `GET /api/sandbox/image-status` for the configured image. `fresh` skips the cached
+    /// registry check.
+    /// `image` empty: the Daemon's configured default.
+    pub async fn sandbox_image_status(
+        &self,
+        fresh: bool,
+        image: &str,
+    ) -> Result<SandboxImageStatus, HttpError> {
+        let url = format!("{}/api/sandbox/image-status", self.endpoint.base_url);
+        let mut request = self.http.get(&url).query(&[("fresh", fresh)]);
+        if !image.is_empty() {
+            request = request.query(&[("image", image)]);
+        }
+        let res = self.execute(request).await?;
+        let res = check_global_status(res)?;
+        Ok(crate::daemon::decode_json(res).await?)
+    }
+
+    /// `POST /api/sandbox/image-pull`: starts `image`'s pull, or joins it; empty is the
+    /// Daemon's configured default.
+    pub async fn sandbox_image_pull(&self, image: &str) -> Result<SandboxPullReply, HttpError> {
+        self.sandbox_pull_request("/api/sandbox/image-pull", image, None)
+            .await
+    }
+
+    /// `POST /api/sandbox/image-pull/cancel`: the state `image`'s cancelled pull ended in. With
+    /// `flight`, the Daemon refuses (`409 pull_replaced`) if another pull has replaced it.
+    pub async fn sandbox_image_cancel(
+        &self,
+        image: &str,
+        flight: Option<u64>,
+    ) -> Result<SandboxPullReply, HttpError> {
+        self.sandbox_pull_request("/api/sandbox/image-pull/cancel", image, flight)
+            .await
+    }
+
+    /// `POST /api/sandbox/image-dismiss`: the Daemon keeps the dismissal, and its image status
+    /// then reports the update as dismissed.
+    pub async fn sandbox_image_dismiss(&self, digest: &str) -> Result<(), HttpError> {
+        let url = format!("{}/api/sandbox/image-dismiss", self.endpoint.base_url);
+        let request = self
+            .http
+            .post(&url)
+            .json(&serde_json::json!({ "digest": digest }));
+        check_global_status(self.execute(request).await?)?;
+        Ok(())
+    }
+
+    async fn sandbox_pull_request(
+        &self,
+        path: &str,
+        image: &str,
+        flight: Option<u64>,
+    ) -> Result<SandboxPullReply, HttpError> {
+        let url = format!("{}{path}", self.endpoint.base_url);
+        let mut request = self.http.post(&url);
+        let mut body = serde_json::Map::new();
+        if !image.is_empty() {
+            body.insert("image".into(), image.into());
+        }
+        if let Some(flight) = flight {
+            body.insert("flight".into(), flight.into());
+        }
+        if !body.is_empty() {
+            request = request.json(&body);
+        }
+        let res = self.execute(request).await?;
+        let res = check_global_status(res)?;
+        Ok(crate::daemon::decode_json::<SandboxPullReply>(res).await?)
     }
 
     /// `GET /api/plugins/commands`. The daemon's active plugin commands with
@@ -643,30 +799,109 @@ impl HttpClient {
         path: &str,
         shape: impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
     ) -> Result<serde_json::Value, HttpError> {
+        self.mutate_coded_with(method, path, shape)
+            .await
+            .map_err(CodedError::into_http)
+    }
+
+    pub async fn mutate_coded(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, CodedError> {
+        self.mutate_coded_with(method, path, |request| match &body {
+            Some(body) => request.json(body),
+            None => request,
+        })
+        .await
+    }
+
+    pub async fn mutate_coded_within(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+        timeout: std::time::Duration,
+    ) -> Result<serde_json::Value, CodedError> {
+        self.mutate_coded_with(method, path, |request| {
+            let request = request.timeout(timeout);
+            match &body {
+                Some(body) => request.json(body),
+                None => request,
+            }
+        })
+        .await
+    }
+
+    async fn mutate_coded_with(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        shape: impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+    ) -> Result<serde_json::Value, CodedError> {
         let url = format!("{}{path}", self.endpoint.base_url);
         let res = self
             .execute_elevated(|| shape(self.http.request(method.clone(), &url)))
             .await?;
         if !res.status().is_success() {
-            return Err(brief_server_error(status_error(&res, None, false), res).await);
+            let status = res.status();
+            let code = crate::daemon::ApiErrorCode::from_headers(status, res.headers(), false);
+            let text = match classify_code(status, code, None, false) {
+                HttpError::Server { .. } => res.text().await.unwrap_or_default(),
+                _ => String::new(),
+            };
+            return Err(CodedError::Api { status, code, text });
         }
-        let text = res.text().await?;
+        let text = res.text().await.map_err(HttpError::from)?;
         if text.trim().is_empty() {
             return Ok(serde_json::Value::Null);
         }
-        serde_json::from_str(&text).map_err(|_| HttpError::Transport)
+        serde_json::from_str(&text).map_err(|_| CodedError::Http(HttpError::Transport))
     }
 
-    /// `POST /api/sessions/{id}/acp/cancel`.
-    pub async fn cancel(&self, session_id: &str) -> Result<(), HttpError> {
-        let url = format!(
-            "{}/api/sessions/{}/acp/cancel",
-            self.endpoint.base_url,
-            path_segment(session_id)?
-        );
+    /// `POST /api/sessions/{id}/acp/cancel`. With `if_turn_seq` the cancel
+    /// applies only while that turn is live, else [`HttpError::StaleTarget`].
+    /// Returns the daemon's disposition, `requested` when it names none.
+    pub async fn cancel(
+        &self,
+        session_id: &str,
+        if_turn_seq: Option<u64>,
+    ) -> Result<String, HttpError> {
+        // A named cancel has its own route: a Daemon that predates it answers 404
+        // instead of cancelling whatever turn is live.
+        let url = match if_turn_seq {
+            Some(seq) => format!(
+                "{}/api/sessions/{}/acp/cancel/{seq}",
+                self.endpoint.base_url,
+                path_segment(session_id)?
+            ),
+            None => format!(
+                "{}/api/sessions/{}/acp/cancel",
+                self.endpoint.base_url,
+                path_segment(session_id)?
+            ),
+        };
         let res = self.execute(self.http.post(&url)).await?;
-        check_status(res, session_id)?;
-        Ok(())
+        if res.status() == StatusCode::CONFLICT
+            && crate::daemon::ApiErrorCode::from_headers(res.status(), res.headers(), false)
+                == Some(crate::daemon::ApiErrorCode::StaleTarget)
+        {
+            let body: serde_json::Value = crate::daemon::decode_json(res).await.unwrap_or_default();
+            return Err(HttpError::StaleTarget {
+                turn_seq: body["turn_seq"].as_u64(),
+                highest_seq: body["highest_seq"].as_u64().unwrap_or(0),
+            });
+        }
+        if if_turn_seq.is_some() && res.status() == StatusCode::NOT_FOUND {
+            return Err(HttpError::NamedCancelNotFound(session_id.to_owned()));
+        }
+        let res = check_status(res, session_id)?;
+        let body: serde_json::Value = crate::daemon::decode_json(res).await.unwrap_or_default();
+        Ok(body["disposition"]
+            .as_str()
+            .unwrap_or("requested")
+            .to_owned())
     }
 
     /// `POST /api/sessions/{id}/acp/spawn`: start the worker, resuming the stored conversation.
@@ -709,7 +944,7 @@ impl HttpClient {
     pub async fn queue_list(
         &self,
         session_id: &str,
-    ) -> Result<Vec<crate::daemon::QueuedPromptEntry>, HttpError> {
+    ) -> Result<Vec<crate::daemon::QueuedPromptView>, HttpError> {
         let url = format!(
             "{}/api/sessions/{}/queue",
             self.endpoint.base_url,
@@ -746,14 +981,19 @@ impl HttpClient {
         Ok(())
     }
 
-    /// `DELETE /api/sessions/{id}/queue`: drop every queued prompt.
-    pub async fn queue_clear(&self, session_id: &str) -> Result<(), HttpError> {
+    /// `PATCH /api/sessions/{id}/queue`: remove the supplied row ids.
+    pub async fn queue_clear(&self, session_id: &str, ids: &[&str]) -> Result<(), HttpError> {
         let url = format!(
             "{}/api/sessions/{}/queue",
             self.endpoint.base_url,
             path_segment(session_id)?
         );
-        let res = self.execute(self.http.delete(&url)).await?;
+        // A legacy Daemon can only clear the whole queue via DELETE.
+        let body = serde_json::json!({ "remove_ids": ids });
+        let res = self.execute(self.http.patch(&url).json(&body)).await?;
+        if res.status() == StatusCode::METHOD_NOT_ALLOWED {
+            return Err(HttpError::ScopedQueueClearUnsupported);
+        }
         check_status(res, session_id)?;
         Ok(())
     }
@@ -1379,7 +1619,14 @@ async fn brief_server_error(error: HttpError, res: reqwest::Response) -> HttpErr
         return error;
     };
     let text = res.text().await.unwrap_or_default();
-    let body = match serde_json::from_str::<serde_json::Value>(&text)
+    HttpError::Server {
+        status,
+        body: brief_body(status, body, &text),
+    }
+}
+
+fn brief_body(status: StatusCode, code_body: String, text: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(text)
         .ok()
         .and_then(|v| v.get("message")?.as_str().map(str::to_string))
     {
@@ -1388,10 +1635,9 @@ async fn brief_server_error(error: HttpError, res: reqwest::Response) -> HttpErr
             "the running daemon does not support this command; restart it with `aoe serve --restart`"
                 .to_string()
         }
-        None if !text.trim().is_empty() => text,
-        None => body,
-    };
-    HttpError::Server { status, body }
+        None if !text.trim().is_empty() => text.to_string(),
+        None => code_body,
+    }
 }
 
 fn check_global_status(res: reqwest::Response) -> Result<reqwest::Response, HttpError> {
@@ -1442,6 +1688,9 @@ fn classify_code(
         (_, Some(ApiErrorCode::ReadOnly)) => HttpError::ReadOnly,
         (_, Some(ApiErrorCode::LocalPluginSourceRequired)) => HttpError::LocalPluginSourceRequired,
         (_, Some(ApiErrorCode::PluginPreviewFailed)) => HttpError::PluginPreviewFailed,
+        (_, Some(ApiErrorCode::PluginReservedNamespace)) => HttpError::PluginReservedNamespace,
+        (_, Some(ApiErrorCode::PluginVersionUnpinned)) => HttpError::PluginVersionUnpinned,
+        (_, Some(ApiErrorCode::PluginTreeHashMismatch)) => HttpError::PluginTreeHashMismatch,
         (_, Some(ApiErrorCode::PluginJobActive)) => HttpError::PluginJobActive,
         (_, Some(ApiErrorCode::PluginAlreadyInstalled)) => HttpError::PluginAlreadyInstalled,
         (_, Some(ApiErrorCode::NoRevive)) => HttpError::RevivalRequired,
@@ -1469,10 +1718,76 @@ mod tests {
         DaemonEndpoint::new(base.to_string(), token.map(str::to_string), Source::Env)
     }
 
+    /// A named cancel goes to its own route, never the unconditional one, so a
+    /// Daemon without it cannot cancel the wrong turn; a stale turn maps to its
+    /// own error.
+    #[tokio::test]
+    async fn named_cancel_uses_its_own_route_and_maps_stale_target() {
+        use axum::{
+            extract::Path, http::StatusCode, response::IntoResponse, routing::post, Router,
+        };
+        let paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (plain, named) = (paths.clone(), paths.clone());
+        let app = Router::new()
+            .route(
+                "/api/sessions/{id}/acp/cancel",
+                post(move || async move {
+                    plain.lock().unwrap().push("plain".into());
+                    (
+                        StatusCode::ACCEPTED,
+                        axum::Json(serde_json::json!({"disposition": "cancelling"})),
+                    )
+                }),
+            )
+            .route(
+                "/api/sessions/{id}/acp/cancel/{seq}",
+                post(move |Path((_, seq)): Path<(String, u64)>| async move {
+                    named.lock().unwrap().push(format!("named {seq}"));
+                    (
+                        StatusCode::CONFLICT,
+                        [("aoe-error-code", "stale_target")],
+                        axum::Json(serde_json::json!({
+                            "error": "stale_target", "turn_seq": 9, "highest_seq": 12
+                        })),
+                    )
+                        .into_response()
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = HttpClient::new(endpoint(&base, Some("cancel-token"))).unwrap();
+
+        assert_eq!(client.cancel("abc", None).await.unwrap(), "cancelling");
+        let stale = client.cancel("abc", Some(4)).await.unwrap_err();
+        assert!(matches!(
+            stale,
+            HttpError::StaleTarget {
+                turn_seq: Some(9),
+                highest_seq: 12
+            }
+        ));
+        assert_eq!(*paths.lock().unwrap(), ["plain", "named 4"]);
+
+        // A daemon without the named route answers 404; that is not "no such session".
+        let older = Router::new().route(
+            "/api/sessions/{id}/acp/cancel",
+            post(|| async { StatusCode::ACCEPTED }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let older_server = tokio::spawn(async move { axum::serve(listener, older).await.unwrap() });
+        let client = HttpClient::new(endpoint(&base, Some("cancel-token"))).unwrap();
+        let missing = client.cancel("abc", Some(4)).await.unwrap_err();
+        assert!(matches!(missing, HttpError::NamedCancelNotFound(_)));
+        assert!(missing.to_string().contains("aoe serve --restart"));
+        older_server.abort();
+        server.abort();
+    }
+
     #[tokio::test]
     async fn replay_streams_large_pages_and_individual_tool_rows() {
         use crate::acp::state::{Event, ToolOutputBlock};
-        use crate::acp::transcript::TranscriptRowKind;
         use axum::{middleware, response::IntoResponse, routing::get, Router};
         use futures_util::StreamExt;
 
@@ -1502,6 +1817,7 @@ mod tests {
                 65,
                 &Event::Stopped {
                     reason: "prompt_complete".into(),
+                    initiator: None,
                 },
             )
             .unwrap();
@@ -1585,18 +1901,9 @@ mod tests {
             }
             assert_eq!(replay.frames[64].seq, 65);
             assert!(
-                matches!(&*replay.frames[64].event, Event::Stopped { reason } if reason == "prompt_complete")
+                matches!(&*replay.frames[64].event, Event::Stopped { reason, .. } if reason == "prompt_complete")
             );
             drop(replay);
-            let (rows, lost) = client.replay_rows_paged(&baseline_id, 0, 64).await.unwrap();
-            assert!(!lost);
-            assert_eq!(rows.len(), 64);
-            for (index, row) in rows.iter().enumerate() {
-                assert_eq!(row.id, format!("msg-{}", index + 1));
-                assert_eq!(row.text, text);
-            }
-
-            drop(rows);
             let replay = client.replay_page(&large_id, 0, 1).await.unwrap();
             assert_eq!(replay.frames.len(), 1);
             assert_eq!(replay.frames[0].seq, 1);
@@ -1619,18 +1926,6 @@ mod tests {
             assert_eq!(*actual_time, completed_at);
             assert!(!async_subagent);
             drop(replay);
-            let (rows, lost) = client.replay_rows_paged(&large_id, 0, 1).await.unwrap();
-            assert!(!lost);
-            let row = rows
-                .iter()
-                .find(|row| row.kind == TranscriptRowKind::ToolComplete)
-                .unwrap();
-            assert_eq!(row.text, content);
-            assert_eq!(row.output, output);
-            assert_eq!(row.tool_call_id.as_deref(), Some("tool"));
-            assert_eq!(row.at, completed_at);
-
-            drop(rows);
             let response = client
                 .execute(client.http.get(format!(
                     "http://{address}/api/sessions/{baseline_id}/acp/replay?since=0&limit=64"
@@ -1652,49 +1947,6 @@ mod tests {
             server.abort();
             let _ = server.await;
         }
-    }
-
-    #[tokio::test]
-    async fn row_replay_keeps_later_pages_after_retention_gap() {
-        use crate::acp::state::Event;
-        use axum::{routing::get, Router};
-        let mut inst = crate::session::Instance::new("retained", "/tmp");
-        inst.trashed_at = Some(crate::time::Timestamp::now());
-        let id = inst.id.clone();
-        let state = crate::server::test_support::build_test_app_state(vec![inst]);
-        for seq in 10..=16 {
-            state
-                .acp_event_store
-                .record(
-                    &id,
-                    seq,
-                    &Event::AgentMessageChunk {
-                        text: format!("retained-{seq}"),
-                        message_id: None,
-                    },
-                )
-                .unwrap();
-        }
-        let app = Router::new()
-            .route(
-                "/api/sessions/{id}/acp/replay",
-                get(crate::server::api::acp_replay),
-            )
-            .with_state(state);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = HttpClient::new(endpoint(&base, Some("replay-fixture-token"))).unwrap();
-        let (rows, lost) = client.replay_rows_paged(&id, 0, 2).await.unwrap();
-        assert!(lost);
-        assert_eq!(
-            rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
-            (10..=16)
-                .map(|seq| format!("retained-{seq}"))
-                .collect::<Vec<_>>()
-        );
-        server.abort();
-        let _ = server.await;
     }
 
     #[tokio::test]
@@ -1797,7 +2049,9 @@ mod tests {
                     title: None,
                     description: None,
                     tool_call_id: Some("question".into()),
-                    questions: Vec::new(),
+                    kind: crate::acp::elicitations::ElicitationKind::Form {
+                        questions: Vec::new(),
+                    },
                     requested_at: at,
                     resolved: None,
                 },
@@ -2470,6 +2724,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_coded_mutation_refusal_does_not_read_a_stalled_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let read = stream.read(&mut request).await.unwrap();
+            assert!(read > 0, "the client must send its request");
+            stream.write_all(b"HTTP/1.1 403 Forbidden\r\nAoE-Error-Code: read_only\r\nContent-Length: 100\r\n\r\n").await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let client =
+            HttpClient::new(endpoint(&format!("http://{address}"), Some("secret"))).unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            client.mutate_coded(reqwest::Method::POST, "/api/x", None),
+        )
+        .await;
+        server.abort();
+        assert!(matches!(
+            result.unwrap(),
+            Err(CodedError::Api {
+                code: Some(crate::daemon::ApiErrorCode::ReadOnly),
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
     async fn smart_rename_reports_fixed_errors_without_reflecting_daemon_content() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         for (status, code) in [
@@ -2605,6 +2889,9 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         for (status, code) in [
             (502, "preview_failed"),
+            (502, "plugin_reserved_namespace"),
+            (502, "plugin_version_unpinned"),
+            (502, "plugin_tree_hash_mismatch"),
             (409, "plugin_job_active"),
             (409, "plugin_already_installed"),
             (502, "plugin_already_installed"),
@@ -2649,6 +2936,17 @@ mod tests {
                 | (409, "plugin_already_installed", HttpError::PluginAlreadyInstalled) => {}
                 (502, "plugin_already_installed", HttpError::Server { body, .. }) => {
                     assert!(body.is_empty());
+                }
+                // Each refusal keeps its own reason, so the Client never falls
+                // back to the generic "check GitHub access" preview hint.
+                (502, "plugin_reserved_namespace", HttpError::PluginReservedNamespace) => {
+                    assert!(error.to_string().contains("reserved namespace"));
+                }
+                (502, "plugin_version_unpinned", HttpError::PluginVersionUnpinned) => {
+                    assert!(error.to_string().contains("not pinned"));
+                }
+                (502, "plugin_tree_hash_mismatch", HttpError::PluginTreeHashMismatch) => {
+                    assert!(error.to_string().contains("does not match its pinned"));
                 }
                 other => panic!("unexpected refusal classification: {other:?}"),
             }
@@ -2748,7 +3046,7 @@ mod tests {
             });
             let client =
                 HttpClient::new(endpoint(&format!("http://{address}"), Some("secret"))).unwrap();
-            let _ = client.prompt("session", "hello", false, origin).await;
+            let _ = client.prompt("session", "hello", None, false, origin).await;
             let request = server.await.unwrap();
             let sent = request
                 .lines()
@@ -2774,7 +3072,13 @@ mod tests {
             HttpClient::new(endpoint(&format!("http://{address}"), Some("secret"))).unwrap();
         let result = tokio::time::timeout(
             Duration::from_secs(1),
-            client.prompt("session", "hello", true, crate::daemon::PromptOrigin::Cli),
+            client.prompt(
+                "session",
+                "hello",
+                None,
+                true,
+                crate::daemon::PromptOrigin::Cli,
+            ),
         )
         .await;
         server.abort();
@@ -3077,5 +3381,208 @@ mod tests {
             body,
             &serde_json::json!({"config_id": "reasoning_effort", "value": "high"})
         );
+    }
+
+    /// The three sandbox image calls against the real router, naming the watched image after the
+    /// machine default moved on. A stand-in flight is the pull, so no runtime is run.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn sandbox_image_status_pull_and_cancel_round_trip() {
+        use crate::containers::image_pull::{self, PullState};
+        use crate::server::test_support;
+        const IMAGE: &str = "aoe-test/http-client-pull:latest";
+        const OTHER: &str = "aoe-test/http-client-other:latest";
+        let _app = crate::session::test_support::isolate_app_dir();
+        crate::session::update_config(|c| {
+            c.updates.update_check_mode = crate::session::config::UpdateCheckMode::Off;
+            c.sandbox.allow_image_pull = true;
+            c.sandbox.default_image = Some(IMAGE.into());
+        })
+        .unwrap();
+        let serve = |state: std::sync::Arc<crate::server::AppState>| async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let app = test_support::build_router_for_test(state.clone());
+            let shutdown = state.shutdown.clone();
+            let server = tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                )
+                .with_graceful_shutdown(shutdown.cancelled_owned())
+                .await
+                .unwrap();
+            });
+            (HttpClient::new(endpoint(&base, None)).unwrap(), server)
+        };
+
+        let state = test_support::build_test_app_state(Vec::new());
+        let (client, server) = serve(state.clone()).await;
+        let status = client.sandbox_image_status(false, "").await.unwrap();
+        assert_eq!(status.image, IMAGE);
+        assert_eq!(status.pull, PullState::Idle);
+        assert_eq!(status.pull_blocked, None);
+        assert!(
+            status.pull_command.contains(IMAGE),
+            "{}",
+            status.pull_command
+        );
+
+        let runtime = crate::containers::ContainerRuntime::from(
+            crate::session::ContainerRuntimeName::default(),
+        );
+        let key = image_pull::PullKey {
+            runtime: runtime.display_name(),
+            image: IMAGE.into(),
+        };
+        // Ends by itself at the deadline, so a broken cancel fails the test instead of leaving
+        // the router's waiter blocked through the runtime's shutdown.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let flight = image_pull::join_with(key, move |pull| {
+            while !pull.kill.is_cancelled() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(crate::containers::error::DockerError::Cancelled(
+                "pull".into(),
+            ))
+        });
+        let id = flight.flight_id();
+        let started = client.sandbox_image_pull("").await.unwrap();
+        assert_eq!(started.pull, PullState::Running(Default::default()));
+        assert_eq!(
+            started.flight,
+            Some(id),
+            "the reply names the pull it joined"
+        );
+        // The default moves on; a profile still uses the watched image, so it stays configured.
+        crate::session::create_profile("work").unwrap();
+        crate::session::update_profile_config("work", |p| {
+            p.overrides.insert(
+                "sandbox".into(),
+                serde_json::json!({ "default_image": IMAGE }),
+            );
+            Ok(())
+        })
+        .unwrap();
+        crate::session::update_config(|c| c.sandbox.default_image = Some(OTHER.into())).unwrap();
+        assert_eq!(
+            client.sandbox_image_status(false, "").await.unwrap().pull,
+            PullState::Idle,
+            "the default image isn't pulling"
+        );
+        let status = client.sandbox_image_status(false, IMAGE).await.unwrap();
+        assert!(matches!(status.pull, PullState::Running(_)));
+        assert_eq!(status.flight, Some(id));
+        // A cancel naming another flight is refused, and this pull runs on.
+        assert!(matches!(
+            client.sandbox_image_cancel(IMAGE, Some(id + 1)).await,
+            Err(HttpError::Server { status, ref body })
+                if status == reqwest::StatusCode::CONFLICT && body == "pull_replaced"
+        ));
+        assert_eq!(
+            client
+                .sandbox_image_cancel(IMAGE, Some(id))
+                .await
+                .unwrap()
+                .pull,
+            PullState::Cancelled
+        );
+        assert!(matches!(
+            client.sandbox_image_pull("aoe-test/not-configured:latest").await,
+            Err(HttpError::Server { status, ref body })
+                if status == reqwest::StatusCode::BAD_REQUEST && body.contains("unknown_image")
+        ));
+        assert!(flight
+            .wait(&tokio_util::sync::CancellationToken::new())
+            .is_err());
+        state.shutdown.cancel();
+        server.await.unwrap();
+
+        let read_only =
+            test_support::build_test_app_state_configured(Vec::new(), |s| s.read_only = true);
+        let (client, server) = serve(read_only.clone()).await;
+        assert_eq!(
+            client
+                .sandbox_image_status(false, "")
+                .await
+                .unwrap()
+                .pull_blocked
+                .as_deref(),
+            Some("read_only")
+        );
+        assert!(matches!(
+            client.sandbox_image_pull("").await,
+            Err(HttpError::ReadOnly)
+        ));
+        read_only.shutdown.cancel();
+        server.await.unwrap();
+    }
+
+    /// A newer Daemon's values in `image-status` decode to each enum's catch-all, so one new
+    /// variant can't fail the whole poll.
+    #[test]
+    fn a_newer_daemons_image_status_values_decode() {
+        use crate::containers::image_pull::{PullFailureReason, PullState};
+        use crate::containers::pull_progress::{ProgressSnapshot, PullPhase};
+        let status = |state: &str, pull: serde_json::Value| {
+            serde_json::from_value::<SandboxImageStatus>(serde_json::json!({
+                "image": "ghcr.io/example/sandbox:latest",
+                "state": state,
+                "dismissed": false,
+                "checks_enabled": true,
+                "sandbox_in_use": true,
+                "pull": pull,
+                "flight": null,
+                "pull_blocked": null,
+                "pull_command": "docker pull ghcr.io/example/sandbox:latest",
+            }))
+        };
+        let idle = serde_json::json!({ "state": "idle" });
+        for (label, state, pull, want_state, want_pull) in [
+            (
+                "SandboxImageAvailability",
+                "stale",
+                idle.clone(),
+                SandboxImageAvailability::Unrecognized,
+                PullState::Idle,
+            ),
+            (
+                "PullState",
+                "current",
+                serde_json::json!({ "state": "verifying" }),
+                SandboxImageAvailability::Current,
+                PullState::Unknown,
+            ),
+            (
+                "PullPhase",
+                "current",
+                serde_json::json!({ "state": "running", "phase": "verifying", "layers_done": 1, "layers_known": 2 }),
+                SandboxImageAvailability::Current,
+                PullState::Running(ProgressSnapshot {
+                    phase: Some(PullPhase::Unknown),
+                    layers_done: Some(1),
+                    layers_known: Some(2),
+                }),
+            ),
+            (
+                "PullFailureReason",
+                "current",
+                serde_json::json!({ "state": "failed", "reason": "quota", "message": "m", "error": "e" }),
+                SandboxImageAvailability::Current,
+                PullState::Failed {
+                    reason: PullFailureReason::Other,
+                    message: "m".into(),
+                    error: "e".into(),
+                },
+            ),
+        ] {
+            let status = status(state, pull)
+                .unwrap_or_else(|e| panic!("{label}: a newer Daemon's value failed the poll: {e}"));
+            assert_eq!(
+                (status.state, status.pull),
+                (want_state, want_pull),
+                "{label}"
+            );
+        }
     }
 }

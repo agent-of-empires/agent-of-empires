@@ -9,14 +9,6 @@
 
 use crate::session::config::NarrowLayout;
 
-/// Default width below which the home view stacks (list above preview) instead
-/// of side-by-side, and the preview drops its info header for the session title
-/// and status icon in the block title. `SessionConfig::narrow_breakpoint`
-/// overrides it; 80 is the conventional narrow-terminal boundary, where at the
-/// default list_width of 35 a side-by-side preview is 45 cols and a full-width
-/// stacked one reads better. Phone widths live in this range.
-pub const STACKED_BREAKPOINT: u16 = 80;
-
 /// Minimum width the preview pane needs to render a tmux capture
 /// without hash-soup wrapping. Used as the side-by-side preview floor.
 pub const PREVIEW_MIN_WIDTH: u16 = 40;
@@ -128,6 +120,7 @@ pub fn stacked_list_height(main_height: u16, requested: Option<u16>) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::config::SessionConfig;
 
     #[test]
     fn dialog_width_and_stacked_height_clamp() {
@@ -151,9 +144,9 @@ mod tests {
 
     #[test]
     fn configured_breakpoint_moves_the_narrow_boundary() {
-        // Default boundary: 79 is narrow, 80 is not.
-        assert!(is_narrow(79, STACKED_BREAKPOINT));
-        assert!(!is_narrow(80, STACKED_BREAKPOINT));
+        let default_breakpoint = SessionConfig::default().narrow_breakpoint;
+        assert!(is_narrow(79, default_breakpoint));
+        assert!(!is_narrow(80, default_breakpoint));
         // A configured 100 moves it: 99 is narrow, 100 is side by side.
         assert!(is_narrow(99, 100));
         assert!(!is_narrow(100, 100));

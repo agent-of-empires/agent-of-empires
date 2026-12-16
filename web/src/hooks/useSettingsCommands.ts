@@ -2,23 +2,18 @@ import { useEffect, useMemo, useState } from "react";
 import { fetchProfiles, fetchSettings, getSettingsSchema, updateSettings } from "../lib/api";
 import { reportError, reportInfo } from "../lib/toastBus";
 import type { CommandAction } from "../components/command-palette/types";
-import { PANEL_SETTING_FIELDS } from "../lib/panelDefaults";
+import { fieldShownOn, pageForTabId, tabOf } from "../components/settings/settingsRoutes";
 import type { SettingsFieldDescriptor } from "../lib/types";
 
 interface Args {
   open: boolean;
   readOnly: boolean;
+  /** The Daemon's OS from `/api/about`: fields in a section it doesn't apply to are left out. */
+  daemonPlatform?: string;
   onOpenSettingsTab: (tab: string) => void;
 }
 
-function tabFor({ section, field }: SettingsFieldDescriptor): string {
-  if (section === "web")
-    return (PANEL_SETTING_FIELDS as readonly string[]).includes(field) ? "panels" : "notifications";
-  if (section === "acp") return "structured-view";
-  return section;
-}
-
-export function useSettingsCommands({ open, readOnly, onOpenSettingsTab }: Args): CommandAction[] {
+export function useSettingsCommands({ open, readOnly, daemonPlatform, onOpenSettingsTab }: Args): CommandAction[] {
   const [schema, setSchema] = useState<SettingsFieldDescriptor[]>([]);
   const [values, setValues] = useState<Record<string, unknown>>({});
   const [defaultProfile, setDefaultProfile] = useState("default");
@@ -50,7 +45,9 @@ export function useSettingsCommands({ open, readOnly, onOpenSettingsTab }: Args)
   return useMemo(() => {
     const actions: CommandAction[] = [];
     for (const f of schema) {
-      if (f.web_write.policy === "local_only") continue;
+      if (f.web_write.policy === "local_only" || !fieldShownOn(f, daemonPlatform)) continue;
+      // Bespoke pages (diff, skills, telemetry) are not in the search index but the palette still opens them.
+      const tab = tabOf(f) ?? pageForTabId(f.section, false);
 
       const sectionValues = (values[f.section] ?? {}) as Record<string, unknown>;
       const current = sectionValues[f.field];
@@ -95,15 +92,16 @@ export function useSettingsCommands({ open, readOnly, onOpenSettingsTab }: Args)
         continue;
       }
 
+      if (!tab) continue;
       actions.push({
         id,
         title: f.label,
         subtitle: `Opens settings · ${f.category}`,
         group: "Settings",
         keywords,
-        perform: () => onOpenSettingsTab(tabFor(f)),
+        perform: () => onOpenSettingsTab(tab),
       });
     }
     return actions;
-  }, [schema, values, defaultProfile, readOnly, onOpenSettingsTab, loadedRequest, request]);
+  }, [schema, values, defaultProfile, readOnly, daemonPlatform, onOpenSettingsTab, loadedRequest, request]);
 }

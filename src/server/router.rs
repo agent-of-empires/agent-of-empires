@@ -23,6 +23,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/runtime/snapshot",
             get(super::runtime::get_runtime_snapshot),
         )
+        .route(
+            "/api/runtime/set-base-selection",
+            get(api::select_session_diff_base),
+        )
         .route("/api/runtime/ws", get(super::runtime::runtime_ws))
         // Explicit browser visibility heartbeat. Ordinary API requests do not
         // imply the dashboard is foregrounded, so they must not suppress push.
@@ -38,6 +42,7 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/sessions/creation-trust",
             post(api::review_creation_trust).layer(read_only.clone()),
         )
+        .route("/api/sessions/{id}/creation", get(api::creation_outcome))
         .route(
             "/api/sessions/{id}/creation/cancel",
             post(api::cancel_creation).layer(read_only.clone()),
@@ -84,6 +89,31 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/mcp/servers/{name}/drop",
             post(api::drop_mcp_server).layer(read_only.clone()),
         )
+        .route("/api/mcp/toggles", get(api::get_mcp_toggles))
+        .route(
+            "/api/mcp/toggles/{layer}",
+            put(api::put_mcp_toggle).layer(read_only.clone()),
+        )
+        .route("/api/mcp/auth", get(api::list_mcp_logins))
+        .route(
+            "/api/mcp/auth/start",
+            post(api::start_mcp_login).layer(read_only.clone()),
+        )
+        .route(
+            "/api/mcp/auth/complete",
+            post(api::complete_mcp_login).layer(read_only.clone()),
+        )
+        .route("/api/mcp/auth/callback", get(api::mcp_login_callback))
+        .route(
+            "/api/mcp/auth/attempts/{attempt_id}",
+            get(api::mcp_login_attempt)
+                .delete(api::cancel_mcp_login_attempt)
+                .layer(read_only.clone()),
+        )
+        .route(
+            "/api/mcp/auth/{id}",
+            delete(api::delete_mcp_login).layer(read_only.clone()),
+        )
         // Unified skills management surface (#3050).
         .route("/api/skills", get(api::list_skills).post(api::create_skill))
         // Static, so it wins over `/api/skills/{directory}` and a managed skill
@@ -111,6 +141,19 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/sessions/{id}/group",
             patch(api::update_session_group).layer(read_only.clone()),
+        )
+        .route("/api/sessions/{id}/surfaces", get(api::session_surfaces))
+        .route(
+            "/api/sessions/{id}/mcp-access",
+            patch(api::update_session_mcp_access).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/{id}/access-request",
+            post(api::resolve_access_request).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/{id}/mcp-links/{peer}",
+            delete(api::remove_session_link).layer(read_only.clone()),
         )
         .route(
             "/api/sessions/{id}/diff/files",
@@ -158,7 +201,9 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         )
         .route(
             "/api/sessions/{id}/diff-base",
-            patch(api::update_session_diff_base).layer(read_only.clone()),
+            patch(api::update_session_diff_base)
+                .post(api::set_session_diff_base)
+                .layer(read_only.clone()),
         )
         .route(
             "/api/sessions/{id}/worktree-name",
@@ -205,7 +250,14 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/sessions/{id}/unread",
             patch(api::update_session_unread).layer(read_only.clone()),
         )
-        .route("/api/sessions/{id}/stop", post(api::stop_session))
+        .route(
+            "/api/sessions/{id}/stop",
+            post(api::stop_session).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/{id}/stop-terminal",
+            post(api::stop_terminal_session).layer(read_only.clone()),
+        )
         .route(
             "/api/sessions/{id}/smart-rename",
             post(api::force_smart_rename),
@@ -284,10 +336,6 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/git/branches", get(api::list_branches))
         .route("/api/git/worktrees", get(api::list_worktrees))
         .route("/api/git/is-repo", get(api::is_git_repo))
-        .route(
-            "/api/git/clone",
-            post(api::clone_repo).layer(read_only.clone()),
-        )
         .route(
             "/api/groups",
             get(api::list_groups)
@@ -487,16 +535,12 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             post(api::dismiss_plugin_update).layer(read_only.clone()),
         )
         .route(
-            "/api/app-state/web-tour-seen",
-            post(api::mark_web_tour_seen),
-        )
-        .route(
             "/api/setup",
             get(api::get_setup)
                 .patch(api::patch_setup)
                 .layer(read_only.clone()),
         )
-        .route("/api/setup/runtimes", get(api::get_setup_runtimes))
+        .route("/api/hooks/approve", post(api::approve_agent_hooks))
         .route(
             "/api/app-state/dismiss-update",
             post(api::dismiss_update).layer(read_only.clone()),
@@ -650,6 +694,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             post(api::restart_acp).layer(read_only.clone()),
         )
         .route(
+            "/api/acp/agents/{agent}/install",
+            post(api::install_adapter),
+        )
+        .route(
             "/api/sessions/{id}/acp/install-agent",
             post(api::install_agent),
         )
@@ -682,7 +730,14 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/sessions/{id}/acp/prompt/diff-comments",
             post(api::acp_prompt_diff_comments).layer(read_only.clone()),
         )
-        .route("/api/sessions/{id}/acp/cancel", post(api::acp_cancel))
+        .route(
+            "/api/sessions/{id}/acp/cancel",
+            post(api::acp_cancel).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/{id}/acp/cancel/{if_turn_seq}",
+            post(api::acp_cancel_turn).layer(read_only.clone()),
+        )
         .route(
             "/api/sessions/{id}/acp/tasks/{task_id}/output",
             get(api::acp_task_output),
@@ -726,7 +781,7 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/sessions/{id}/queue",
             post(api::queue_enqueue)
                 .get(api::queue_list)
-                .delete(api::queue_clear)
+                .patch(api::queue_clear)
                 .layer(read_only.clone()),
         )
         .route(
@@ -746,20 +801,32 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/acp/agents", get(api::list_acp_agents))
         .route("/api/acp/option-catalog", get(api::get_option_catalog))
         .route(
+            "/api/acp/quickstart",
+            post(api::apply_quickstart).layer(read_only.clone()),
+        )
+        .route(
             "/api/importable-sessions",
             get(api::list_importable_sessions),
         );
 
-    let app = if state.web_config.mcp_enabled {
+    let app = if state.mcp_config.enabled {
         app.route_service("/mcp", super::mcp::service(state.clone()))
     } else {
         app
     };
     // Served without `/mcp` whenever the secret exists, which a serving plugin implies.
-    let app = if state.web_config.mcp_enabled || state.mcp_session_secret.is_some() {
+    let app = if state.mcp_config.enabled || state.mcp_session_secret.is_some() {
         app.route_service(
             "/mcp/plugins/{plugin}/{server}",
             super::mcp_plugins::service(state.clone()),
+        )
+    } else {
+        app
+    };
+    let app = if state.mcp_oauth_proxy_secret.is_some() {
+        app.route_service(
+            "/mcp/oauth/{key_id}",
+            super::mcp_oauth_proxy::service(state.clone()),
         )
     } else {
         app

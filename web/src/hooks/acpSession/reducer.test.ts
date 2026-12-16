@@ -48,6 +48,7 @@ describe("classifyResolveResponse", () => {
 describe("locally resolved cards", () => {
   const approval = (nonce: string) => ({ nonce }) as unknown as Approval;
   const elicitation = (nonce: string, withQuestion = false): Elicitation => ({
+    mode: "form",
     nonce,
     message: "Pick",
     tool_call_id: null,
@@ -192,7 +193,7 @@ describe("prompt queue", () => {
       { kind: "dequeue_prompt", id: "a" },
     );
     expect(s.queuedPrompts).toMatchObject([{ id: "b", text: "edited", pending: false }]);
-    expect(reducer(s, { kind: "clear_queue" }).queuedPrompts).toEqual([]);
+    expect(reducer(s, { kind: "clear_queue", ids: new Set(["b"]) }).queuedPrompts).toEqual([]);
   });
 
   it("server prompt rows settle their own and merged ids when the live frame was missed (#5401)", () => {
@@ -434,7 +435,7 @@ describe("a restart of a start in progress", () => {
   });
   const stop = (seq: number, reason = "user_stopped") => frame(seq, { Stopped: { reason } });
   // Acknowledges a restart requested before any of these frames.
-  const restarted: Action = { kind: "restart_started", epoch: 0, stoppedSent: false };
+  const restarted: Action = { kind: "restart_started", epoch: 0 };
   const assigned = (seq: number) => frame(seq, { AcpSessionAssigned: { acp_session_id: "acp-2" } });
   it.each<[string, Action[], boolean, boolean]>([
     ["its stop applied first doesn't read as a stopped Worker", [stop(1), restarted], false, true],
@@ -469,26 +470,7 @@ describe("a restart of a start in progress", () => {
     expect([state.workerStopped, state.restartInFlight]).toEqual([workerStopped, restartInFlight]);
   });
 
-  const stoppedSent: Action = { kind: "restart_started", epoch: 0, stoppedSent: true };
-  const failed: Action = { kind: "restart_failed", epoch: 0, message: "Server returned 500.", stoppedSent: true };
-  it.each<[string, Action[], boolean]>([
-    ["a restart that stopped the sent prompt remembers it", [stop(1), stoppedSent], true],
-    ["a later restart that stopped nothing keeps it", [stoppedSent, restarted], true],
-    ["sending again clears it", [stoppedSent, frame(1, { UserPromptSent: { text: "hi" } })], false],
-    [
-      "an acknowledgement after a startup error still records it",
-      [stop(1), frame(2, { AgentStartupError: { message: "boom" } }), stoppedSent],
-      true,
-    ],
-    [
-      "a failure after a startup error still records it",
-      [stop(1), frame(2, { AgentStartupError: { message: "boom" } }), failed],
-      true,
-    ],
-  ])("%s", (_label, actions, expected) => {
-    expect(run(empty(), ...actions).restartStoppedSent).toBe(expected);
-  });
-
+  const failed: Action = { kind: "restart_failed", epoch: 0, message: "Server returned 500." };
   it.each<[string, Action[], string | null, boolean]>([
     ["a failure after its stop keeps the stop and names the reason", [stop(1), failed], "Server returned 500.", true],
     ["a failure after the restart already ended is ignored", [stop(1), assigned(2), failed], null, false],
@@ -499,6 +481,23 @@ describe("a restart of a start in progress", () => {
     const state = run(empty(), ...actions);
     expect([state.restartFailure, state.workerStopped]).toEqual([restartFailure, workerStopped]);
   });
+
+  const startupError = (seq: number) => frame(seq, { AgentStartupError: { message: "boom" } });
+  it.each<[string, Action[], boolean]>([
+    ["a replacement's startup error after the acknowledgement", [restarted, startupError(1)], true],
+    ["a failure answered after the replacement's startup error", [stop(1), startupError(2), failed], true],
+    ["a startup error with no restart", [startupError(1)], false],
+    ["a failure after the restart already ended without an error", [stop(1), assigned(2), failed], false],
+    [
+      "a failed Retry",
+      [startupError(1), { kind: "restart_started", epoch: 1, retriedError: "boom" }, startupError(2)],
+      false,
+    ],
+    ["sending again clears it", [restarted, startupError(1), frame(2, { UserPromptSent: { text: "hi" } })], false],
+    ["the next restart clears it", [restarted, startupError(1), { kind: "restart_started", epoch: 1 }], false],
+  ])("%s", (_label, actions, expected) => {
+    expect(run(empty(), ...actions).restartFailedStart).toBe(expected);
+  });
 });
 
 describe("a Retry of a startup error", () => {
@@ -507,7 +506,7 @@ describe("a Retry of a startup error", () => {
     frame: { session_id: "s", seq, event },
   });
   const failed = (seq: number, message: string) => frame(seq, { AgentStartupError: { message } });
-  const retry = (epoch = 1): Action => ({ kind: "restart_started", epoch, stoppedSent: false, retriedError: "boom" });
+  const retry = (epoch = 1): Action => ({ kind: "restart_started", epoch, retriedError: "boom" });
   // [startupError, retriedError, restartInFlight] after a first failure, then these.
   it.each<[string, Action[], [string | null, string | null, boolean]]>([
     ["starting it hides the error and keeps what it retries", [retry()], [null, "boom", true]],
@@ -522,12 +521,12 @@ describe("a Retry of a startup error", () => {
     ["a new error ends it and keeps what it retried", [retry(), failed(2, "worse")], ["worse", "boom", false]],
     [
       "a refusal fails like the start it retried",
-      [retry(), { kind: "restart_failed", epoch: 1, message: "capacity full", stoppedSent: false }],
+      [retry(), { kind: "restart_failed", epoch: 1, message: "capacity full" }],
       ["capacity full", "boom", false],
     ],
     [
       "a startup line restart's error isn't a Retry's",
-      [{ kind: "restart_started", epoch: 1, stoppedSent: false }, failed(2, "worse")],
+      [{ kind: "restart_started", epoch: 1 }, failed(2, "worse")],
       ["worse", null, false],
     ],
     [
@@ -559,7 +558,7 @@ describe("a diagnosed startup cause", () => {
   const gone = (seq: number) =>
     frame(seq, { AgentStartupError: { message: "removed", cause: { kind: "container_missing" } } });
   const failed = (seq: number) => frame(seq, { AgentStartupError: { message: "boom" } });
-  const retry: Action = { kind: "restart_started", epoch: 1, stoppedSent: false, retriedError: "boom" };
+  const retry: Action = { kind: "restart_started", epoch: 1, retriedError: "boom" };
   // [cause kind, startupError, retriedError, restartInFlight] after these.
   it.each<[string, Action[], [string | null, string | null, string | null, boolean]]>([
     ["the typed event sets it", [gone(1)], ["container_missing", "removed", null, false]],
@@ -582,11 +581,7 @@ describe("a diagnosed startup cause", () => {
     ],
     [
       "a refused restart after it is untyped",
-      [
-        gone(1),
-        { ...retry, retriedError: "removed" },
-        { kind: "restart_failed", epoch: 1, message: "no", stoppedSent: false },
-      ],
+      [gone(1), { ...retry, retriedError: "removed" }, { kind: "restart_failed", epoch: 1, message: "no" }],
       [null, "no", "removed", false],
     ],
     ["sending clears it", [gone(1), { kind: "user_prompt", text: "hi" }], [null, null, null, false]],
@@ -686,5 +681,39 @@ describe("reconnect cursor", () => {
   it("advances from raw frames, so chunks without a reduced_state keep it current", () => {
     const next = run(empty(), { kind: "frame", frame: chunk(5) }, { kind: "frame", frame: chunk(6) });
     expect(next.lastSeq).toBe(6);
+  });
+});
+
+describe("bounded reset rows (#6787)", () => {
+  const msg = (seq: number, text: string): ActivityRow => ({ id: `msg-${seq}`, kind: "message", text, at: "t" });
+  const texts = (s: AcpState) => s.activity.map((r) => `${r.id}:${r.text}`);
+  // A message straddling base_seq is one row per chunk, so the snapshot never holds half of a row.
+  const older = [msg(9, "Hel"), msg(10, "lo ")];
+  const snapshotRows = [msg(11, "wor"), msg(12, "ld")];
+  const whole = ["msg-9:Hel", "msg-10:lo ", "msg-11:wor", "msg-12:ld"];
+
+  it.each([
+    ["snapshot, then the older page", true],
+    ["older page, then the snapshot", false],
+  ])("assembles a message across base_seq: %s", (_label, snapshotFirst) => {
+    const start = empty();
+    const next = snapshotFirst
+      ? run(start, { kind: "transcript_snapshot", rows: snapshotRows }, { kind: "prepend", rows: older, oldestSeq: 9 })
+      : run(
+          start,
+          { kind: "frames", frames: [], rows: [...older, msg(11, "wor")], oldestSeq: 9 },
+          { kind: "transcript_snapshot", rows: snapshotRows },
+        );
+    expect(texts(next)).toEqual(whole);
+  });
+
+  it("drop_rows clears the rows and their cursor but keeps control state", () => {
+    const held: AcpState = { ...empty(), activity: older, oldestSeq: 9, lastSeq: 12, serverTurnActive: true };
+    expect(run(held, { kind: "drop_rows" })).toMatchObject({
+      activity: [],
+      oldestSeq: 0,
+      lastSeq: 12,
+      serverTurnActive: true,
+    });
   });
 });

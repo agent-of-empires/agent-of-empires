@@ -25,6 +25,7 @@ describe("terminalSwitchPlan", () => {
     ["continues", null, "continue", /continues in the terminal/],
     ["continues", "earlier_conversation", "continue", /earlier conversation/],
     ["starts_fresh", "agent_not_resumable", "fresh", /new conversation starts/],
+    ["starts_fresh", "resume_unverifiable", "fresh", /can't be verified in the agent's saved history/],
     ["command_decides", "command_selects_conversation", undefined, /command picks which conversation/],
   ] as const)("%s (%s) is confirmable and sends %s", (context, reason, conversation, body) => {
     const plan = terminalSwitchPlan(check(context, reason));

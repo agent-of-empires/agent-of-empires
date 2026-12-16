@@ -353,6 +353,13 @@ impl Instance {
             self.capture_poller.stop();
         }
         self.capture_poller.drop_handle();
+        if self
+            .capture_poller
+            .retry_after()
+            .is_some_and(|deadline| std::time::Instant::now() < deadline)
+        {
+            return Ok(PollerStart::Deferred);
+        }
         let Some((capture, context)) = self.source_session_support() else {
             return Ok(PollerStart::NotApplicable);
         };
@@ -381,14 +388,10 @@ impl Instance {
                     .map_or(prime_options.is_some(), |active| {
                         matches!(active.capture, Some(CaptureContext::Prime { .. }))
                     }),
-                crate::agents::SessionCaptureBackend::Omp => {
-                    self.active_execution.as_ref().map_or_else(
-                        || self.omp_capture_options().is_some(),
-                        |active| matches!(active.capture, Some(CaptureContext::Omp(_))),
-                    )
-                }
+                crate::agents::SessionCaptureBackend::Omp => false,
                 crate::agents::SessionCaptureBackend::Pi => self.pi_sidecar_source().is_some(),
                 crate::agents::SessionCaptureBackend::Claude
+                | crate::agents::SessionCaptureBackend::ExtensionSidecar
                 | crate::agents::SessionCaptureBackend::HookSidecar => true,
                 crate::agents::SessionCaptureBackend::OpenCode => false,
             };
@@ -473,22 +476,6 @@ impl Instance {
                 self.id);
             return Ok(PollerStart::NotApplicable);
         };
-        let omp_metadata = if backend == crate::agents::SessionCaptureBackend::Omp {
-            if let Some(active) = &self.active_execution {
-                match &active.capture {
-                    Some(CaptureContext::Omp(metadata)) => Some(metadata.clone()),
-                    _ => None,
-                }
-            } else {
-                let Some(options) = self.omp_capture_options() else {
-                    return Ok(PollerStart::NotApplicable);
-                };
-                self.omp_capture_metadata(&tmux_session_name, &options, None)
-            }
-        } else {
-            None
-        };
-
         let mut poller = SessionPoller::new(
             tmux_session_name,
             self.tool.clone(),
@@ -501,43 +488,6 @@ impl Instance {
                 .is_some_and(ConversationBinding::is_known)
         });
         let extra_excludes = self.retroactive_capture_excludes.clone();
-
-        if backend == crate::agents::SessionCaptureBackend::Omp {
-            let Some(metadata) = omp_metadata.as_ref() else {
-                return Ok(PollerStart::NotApplicable);
-            };
-            let container_name = match &self.active_execution {
-                Some(active) => active
-                    .container
-                    .as_ref()
-                    .map(|container| container.id.clone()),
-                None => self
-                    .sandbox_info
-                    .as_ref()
-                    .filter(|sandbox| sandbox.enabled)
-                    .map(|sandbox| sandbox.container_name.clone()),
-            };
-            let poll_fn: crate::session::poller::SessionIdPollFn =
-                if let Some(container_name) = container_name {
-                    Box::new(omp_poll_fn_sandboxed(
-                        container_name,
-                        self.id.clone(),
-                        Some(metadata.launch_marker.clone()),
-                        extra_excludes,
-                        self.active_execution.clone(),
-                    ))
-                } else {
-                    Box::new(omp_poll_fn(
-                        self.id.clone(),
-                        extra_excludes,
-                        self.active_execution.clone(),
-                    ))
-                };
-            let on_change = log_observed_session_id(&self.id);
-            let initial = initial_known.map(|sid| metadata.session_observation(sid));
-            let spawn = poller.start_observations(instance_id, poll_fn, on_change, initial);
-            return Ok(self.install_poller(poller, spawn));
-        }
 
         if backend == crate::agents::SessionCaptureBackend::Pi {
             let Some(source) = self.pi_sidecar_source() else {
@@ -561,11 +511,13 @@ impl Instance {
         if reads_sidecar {
             let sidecar_id = self.id.clone();
             let active = self.active_execution.clone();
+            let launch = self.sandbox_launch.clone();
             let reserved = super::execution::ReservedClaudeConfirmation::for_instance(self);
             let poll_fn: crate::session::poller::SessionIdPollFn = Box::new(move |_| {
                 let sidecar = super::execution::hook_session_observation(
                     &sidecar_id,
                     active.as_ref(),
+                    launch.as_ref(),
                     Some(std::time::Duration::from_secs(300)),
                 );
                 match &reserved {
@@ -573,6 +525,7 @@ impl Instance {
                         super::execution::hook_session_observation(
                             &sidecar_id,
                             active.as_ref(),
+                            launch.as_ref(),
                             None,
                         )
                     }),
@@ -671,6 +624,7 @@ impl Instance {
                 ))
             }
             crate::agents::SessionCaptureBackend::Claude
+            | crate::agents::SessionCaptureBackend::ExtensionSidecar
             | crate::agents::SessionCaptureBackend::HookSidecar
             | crate::agents::SessionCaptureBackend::OpenCode
             | crate::agents::SessionCaptureBackend::Pi
@@ -1167,6 +1121,117 @@ mod tests {
         inst.capture_poller.stop();
         super::try_acquire_managed_capture_lease(backend, &store)
             .expect("stopping the poller releases the store lease");
+    }
+
+    #[cfg(feature = "web")]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn tmux_applied_reload_preserves_a_real_managed_capture_lease_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(root.path());
+        let _budget = crate::session::poller::test_support::IsolatedBudget::with_ceiling(1);
+        let mut prior = Instance::new("boot-store-contention", root.path().to_str().unwrap());
+        prior.source_profile = "default".into();
+        prior.tool = "prime-agent".into();
+        prior.status = Status::Starting;
+        prior.sandbox_info = Some(test_sandbox("boot-store-contention", None));
+        admit_sandbox_fixture(&prior);
+        let store = prior.sandbox_capture_store_dir().unwrap();
+        std::fs::create_dir_all(&store).unwrap();
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        prior
+            .prime_agent_capture_plan_in(
+                prior
+                    .prime_agent_capture_options()
+                    .expect("Prime fixture has valid capture arguments"),
+                crate::session::CaptureStorage::Scoped(&storage),
+            )
+            .expect("the fixture must reach real lease contention, not configuration refusal");
+        let backend = crate::agents::SessionCaptureBackend::PrimeAgent;
+        let lease = super::try_acquire_managed_capture_lease(backend, &store).unwrap();
+        assert!(
+            prior.last_start_time.is_none(),
+            "a boot-loaded row has no launch stamp"
+        );
+        assert!(prior.active_execution.is_none());
+        assert_eq!(prior.maybe_start_poller(), PollerStart::Deferred);
+        let deadline = prior
+            .capture_poller
+            .retry_after()
+            .expect("the real contended store lease must arm its retry deadline");
+        assert!(prior.capture_poller.handle().is_none());
+        storage
+            .update(|rows, _| {
+                rows.push(prior.clone());
+                Ok(())
+            })
+            .unwrap();
+        let mut fresh = storage.load().unwrap().remove(0);
+        fresh.status = Status::Running;
+        assert!(
+            fresh.capture_poller.retry_after().is_none(),
+            "disk has no runtime pacing"
+        );
+        let state = crate::server::test_support::build_test_app_state(vec![prior]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        crate::server::test_support::reload_tmux_applied_for_test(&state, vec![fresh], Vec::new())
+            .await;
+        // A transient API snapshot offers neither a watcher nor a repair outcome.
+        // It must not erase the canonical deadline earned from real store contention,
+        // whether it still describes this tool or describes a stale different tool.
+        for foreign_tool in [false, true] {
+            let mut snapshot = state.instances.read().await[0].clone();
+            snapshot.capture_poller = Default::default();
+            if foreign_tool {
+                snapshot.tool = "claude".into();
+            }
+            let publish = state.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::server::session_store::NativeSessionStore::open(
+                    publish,
+                    "default",
+                    Some(snapshot.id.clone()),
+                )
+                .unwrap()
+                .adopt_runtime_fields(&snapshot)
+                .unwrap();
+            })
+            .await
+            .unwrap();
+            let rows = state.instances.read().await;
+            assert_eq!(rows[0].tool, "prime-agent");
+            assert!(rows[0].capture_poller.handle().is_none());
+            assert_eq!(rows[0].capture_poller.retry_after(), Some(deadline));
+        }
+        let mut rows = state.instances.write().await;
+        let reloaded = &mut rows[0];
+        assert_eq!(
+            reloaded.status,
+            Status::Running,
+            "fresh tmux status must win"
+        );
+        assert_eq!(
+            reloaded.capture_poller.retry_after(),
+            Some(deadline),
+            "a status-poll reload must not discard the real store-contention deadline"
+        );
+        drop(lease);
+        assert_eq!(reloaded.maybe_start_poller(), PollerStart::Deferred);
+        assert!(
+            reloaded.capture_poller.handle().is_none(),
+            "no attempt before the deadline"
+        );
+        reloaded.capture_poller.set_retry_after(Some(
+            std::time::Instant::now() - std::time::Duration::from_millis(1),
+        ));
+        assert_eq!(reloaded.maybe_start_poller(), PollerStart::Started);
+        assert!(reloaded.capture_poller.is_running());
+        assert_eq!(
+            super::try_acquire_managed_capture_lease(backend, &store).unwrap_err(),
+            super::LeaseRefusal::Contended,
+            "the resumed watcher must actually own the physical store lease"
+        );
+        reloaded.capture_poller.stop();
     }
 
     // Every teardown path must flush the last published conversation.
@@ -1742,6 +1807,7 @@ mod tests {
                     cwd: "/workspace".into(),
                 }),
                 container: None,
+                container_cwd: None,
             });
         };
         bind(&mut current, &shared_store);
@@ -2292,6 +2358,7 @@ mod tests {
             },
             capture: None,
             container: None,
+            container_cwd: None,
         };
         let mut inst = Instance::new("foreign-poller", "/tmp/foreign-poller");
         let mut poller = crate::session::poller::SessionPoller::new(

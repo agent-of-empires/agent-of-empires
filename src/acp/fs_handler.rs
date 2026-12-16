@@ -10,7 +10,7 @@ use nix::errno::Errno;
 use thiserror::Error;
 use tracing::info;
 
-use crate::session::AnchoredDir;
+use crate::session::{AnchoredDir, DirectoryIdentity};
 
 #[derive(Debug, Error)]
 pub enum FsError {
@@ -22,6 +22,8 @@ pub enum FsError {
     NotAbsolute(PathBuf),
     #[error("path contains invalid utf-8")]
     NonUtf8Path,
+    #[error("fs root is not the directory the container was created against")]
+    RootIdentityMismatch,
     #[error("refusing to write through symlink: {0}")]
     SymlinkInPath(PathBuf),
 }
@@ -100,6 +102,22 @@ impl FsPolicy {
             allowed_roots: roots,
             pinned,
             sandbox_map: None,
+        }
+    }
+
+    /// Fails unless the first root's pinned descriptor is `expected`: the pin
+    /// can land on a path swapped before it was taken.
+    pub fn verify_root(&self, expected: &DirectoryIdentity) -> Result<(), FsError> {
+        let pinned = self.pinned.first().ok_or(FsError::RootIdentityMismatch)?;
+        let actual = pinned
+            .dir
+            .as_ref()
+            .and_then(|dir| dir.directory_identity().ok())
+            .ok_or(FsError::RootIdentityMismatch)?;
+        if actual == *expected {
+            Ok(())
+        } else {
+            Err(FsError::RootIdentityMismatch)
         }
     }
 
@@ -257,6 +275,36 @@ mod tests {
             policy.resolve_inside(Path::new("relative/file.txt")),
             Err(FsError::NotAbsolute(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_root_refuses_a_root_that_is_not_the_recorded_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().canonicalize().unwrap();
+        let root = parent.join("wt");
+        std::fs::create_dir(&root).unwrap();
+        let recorded = AnchoredDir::open_traversal(&root)
+            .unwrap()
+            .directory_identity()
+            .unwrap();
+
+        FsPolicy::new(vec![root.clone()])
+            .verify_root(&recorded)
+            .unwrap();
+
+        // Swapped before the pin: the path opens a different directory.
+        std::fs::rename(&root, parent.join("moved")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        let swapped = FsPolicy::new(vec![root.clone()]);
+        assert!(matches!(
+            swapped.verify_root(&recorded),
+            Err(FsError::RootIdentityMismatch)
+        ));
+
+        // A recorded identity with a root that no longer opens also fails.
+        std::fs::remove_dir(&root).unwrap();
+        assert!(FsPolicy::new(vec![root]).verify_root(&recorded).is_err());
     }
 
     #[cfg(unix)]

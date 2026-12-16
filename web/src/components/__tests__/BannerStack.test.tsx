@@ -74,10 +74,10 @@ vi.mock("../../lib/platform", async (importOriginal) => ({
 import { BannerStack as Stack } from "../BannerStack";
 import { SandboxImageProvider } from "../SandboxImageProvider";
 
-function BannerStack(props: Parameters<typeof Stack>[0]) {
+function BannerStack(props: Partial<Parameters<typeof Stack>[0]>) {
   return (
     <SandboxImageProvider>
-      <Stack {...props} />
+      <Stack onRetryConnection={() => {}} {...props} />
     </SandboxImageProvider>
   );
 }
@@ -140,20 +140,19 @@ afterEach(() => {
 });
 
 describe("BannerStack", () => {
-  it("puts the install banner last, and hides it while Disconnected or during the tour", () => {
-    // (connection, tour running, banners top to bottom)
-    const cases: [ConnectionBannerState | null, boolean, string[]][] = [
-      [null, false, ["push", "install"]],
-      ["reconnected", false, ["reconnected", "push", "install"]],
-      [null, true, ["push"]],
-      ["down", false, ["disconnected"]],
+  it("puts the install banner last, and hides it while Disconnected", () => {
+    // (connection, banners top to bottom)
+    const cases: [ConnectionBannerState | null, string[]][] = [
+      [null, ["push", "install"]],
+      ["reconnected", ["reconnected", "push", "install"]],
+      ["down", ["disconnected"]],
     ];
     hint = "push";
     pushHealth = "revoked";
-    for (const [connection, tourActive, want] of cases) {
+    for (const [connection, want] of cases) {
       forced = { connection, dashboard: false, update: false, sandbox: false };
-      const { container, unmount } = render(<BannerStack tourActive={tourActive} />, { wrapper: MemoryRouter });
-      expect(shown(container), JSON.stringify({ connection, tourActive })).toEqual(want);
+      const { container, unmount } = render(<BannerStack />, { wrapper: MemoryRouter });
+      expect(shown(container), JSON.stringify({ connection })).toEqual(want);
       unmount();
     }
   });
@@ -199,6 +198,24 @@ describe("BannerStack", () => {
     render(<BannerStack onRetryServerSettings={retry} />);
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(retry).toHaveBeenCalledTimes(1);
+  });
+
+  it("passes the Disconnected banner's Try again to its handler, and leaves a returning network to the poll", () => {
+    try {
+      forced = { connection: "down", dashboard: false, update: false, sandbox: false };
+      let online = false;
+      vi.spyOn(navigator, "onLine", "get").mockImplementation(() => online);
+      const retry = vi.fn();
+      render(<BannerStack onRetryConnection={retry} />);
+      fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+      expect(retry).toHaveBeenCalledTimes(1);
+      // useSessions retries on online itself; the banner adding its own would read twice.
+      online = true;
+      act(() => window.dispatchEvent(new Event("online")));
+      expect(retry).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 
   it("re-checks both updates once on reconnect, and a new bundle replaces the stale offer", async () => {

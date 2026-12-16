@@ -111,7 +111,7 @@ export function ConnectedDevices() {
     return (
       <div>
         <Heading />
-        <p className="font-body text-[13px] text-status-error">Could not load devices</p>
+        <p className="font-body text-[13px] md:text-body text-status-error">Could not load devices</p>
       </div>
     );
   }
@@ -120,7 +120,7 @@ export function ConnectedDevices() {
     return (
       <div>
         <Heading />
-        <p className="font-mono text-[11px] text-text-muted">Loading...</p>
+        <p className="font-mono text-[11px] md:text-meta text-text-muted">Loading...</p>
       </div>
     );
   }
@@ -144,7 +144,7 @@ export function ConnectedDevices() {
             />
           </svg>
           <p className="font-body text-[16px] text-text-muted">No signed-in devices</p>
-          <p className="font-body text-[13px] text-text-muted mt-1">
+          <p className="font-body text-[13px] md:text-body text-text-muted mt-1">
             Devices appear here after they sign in with the passphrase
           </p>
         </div>
@@ -174,17 +174,17 @@ export function ConnectedDevices() {
                         : "bg-status-waiting"
                   }`}
                 />
-                <span className="font-body text-[13px] font-medium text-text-primary">
+                <span className="font-body text-[13px] md:text-body font-medium text-text-primary">
                   {parseUserAgent(device.user_agent)}
                 </span>
                 {device.current && (
-                  <span className="font-mono text-[11px] uppercase tracking-wider text-text-secondary">
+                  <span className="font-mono text-[11px] md:text-meta uppercase tracking-wider text-text-secondary">
                     this device
                   </span>
                 )}
               </div>
-              <p className="font-body text-[11px] text-text-secondary ml-3.5">{device.created_ip}</p>
-              <p className="font-body text-[11px] text-text-muted ml-3.5">
+              <p className="font-body text-[11px] md:text-meta text-text-secondary ml-3.5">{device.created_ip}</p>
+              <p className="font-body text-[11px] md:text-meta text-text-muted ml-3.5">
                 last seen: {relativeTime(device.last_seen)}
               </p>
             </div>
@@ -193,7 +193,7 @@ export function ConnectedDevices() {
                 type="button"
                 onClick={() => onRevoke(device.session_id)}
                 disabled={busy !== null}
-                className="shrink-0 font-mono text-[11px] uppercase tracking-wider text-status-error border border-status-error/40 rounded px-2 py-1 hover:bg-status-error/10 disabled:opacity-50"
+                className="shrink-0 font-mono text-[11px] md:text-meta uppercase tracking-wider text-status-error border border-status-error/40 rounded px-2 py-1 hover:bg-status-error/10 disabled:opacity-50"
               >
                 {busy === device.session_id ? "..." : "Revoke"}
               </button>
@@ -205,7 +205,7 @@ export function ConnectedDevices() {
         type="button"
         onClick={onSignOutAll}
         disabled={busy !== null}
-        className="mt-4 font-mono text-[11px] uppercase tracking-wider text-status-error border border-status-error/40 rounded px-3 py-1.5 hover:bg-status-error/10 disabled:opacity-50"
+        className="mt-4 font-mono text-[11px] md:text-meta uppercase tracking-wider text-status-error border border-status-error/40 rounded px-3 py-1.5 hover:bg-status-error/10 disabled:opacity-50"
       >
         {busy === "__all__" ? "Signing out..." : "Sign out all devices"}
       </button>
