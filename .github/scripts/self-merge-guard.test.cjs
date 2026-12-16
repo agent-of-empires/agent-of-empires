@@ -361,6 +361,10 @@ test('rerun keeps a trusted guard result on the head', async () => {
       checks: [{ id: 20, run: 2, unstarted: hourAgo, jobStatus: 'queued' }], noted: /is busy; the next sweep/ },
     { name: 'warns when an unstarted re-run cannot be cancelled', ...relay,
       checks: [{ id: 20, run: 2, unstarted: hourAgo, cancelRefused: true }], warned: /neither starts nor cancels guard run 2 for #1/ },
+    { name: 're-runs a run that finished before the cancel', ...relay,
+      checks: [{ id: 20, run: 2, unstarted: hourAgo, cancelRefused: 'finished' }], rerun: [20] },
+    { name: 'a sweep moves on when a cancelled run does not settle', ...sweep, ...stale,
+      checks: [{ id: 20, run: 2, unstarted: hourAgo, unsettled: true }], cancel: [2], polls: 3, noted: /is busy; the next sweep/ },
     { name: 'fails after the deadline', ...relay, checks: [{ id: 20, run: 2, busy: 99 }], failed: /did not settle/ },
     { name: 'no PR at the head', ...relay, prHead: old, checks: [{ id: 20, run: 2 }] },
     { name: 'CI refreshes a stale head', ...ci, ...stale, checks: [{ id: 20, run: 2 }], rerun: [20] },
@@ -429,7 +433,7 @@ test('rerun keeps a trusted guard result on the head', async () => {
       reads[runId] = (reads[runId] ?? 0) + 1;
       const done = !c.busy || reads[runId] > c.busy;
       const attempt = 1 + (c.attemptBehind && reads[runId] <= c.attemptBehind ? 1 : 0);
-      if (c.unstarted && !cancelledRuns.includes(runId)) {
+      if (c.unstarted && (c.unsettled || !cancelledRuns.includes(runId)) && !c.finished) {
         return { id: runId, ...runs[runId], status: 'queued', run_attempt: 1, run_started_at: c.unstarted };
       }
       return { id: runId, ...runs[runId], status: done ? 'completed' : 'in_progress', run_attempt: attempt };
@@ -464,7 +468,9 @@ test('rerun keeps a trusted guard result on the head', async () => {
             return { data: { id: job_id, run_id: c.run, run_attempt: 1, status: c.jobStatus ?? 'completed' } };
           },
           cancelWorkflowRun: async ({ run_id }) => {
-            if (checks.find(c => c.run === run_id).cancelRefused) {
+            const c = checks.find(x => x.run === run_id);
+            if (c.cancelRefused) {
+              c.finished = c.cancelRefused === 'finished';
               throw Object.assign(new Error('Cannot cancel a workflow run that is completed.'), { status: 409 });
             }
             cancelledRuns.push(run_id);

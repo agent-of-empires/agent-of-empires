@@ -35,6 +35,8 @@ const RERUN_DEADLINE_MS = 4 * 60 * 1000;
 const RERUN_POLL_MS = 10 * 1000;
 // A re-run GitHub has not started by then never starts; they take seconds.
 const UNSTARTED_MS = 10 * 60 * 1000;
+// How long a sweep waits for a cancelled run to settle before it moves on.
+const CANCEL_SETTLE_MS = 30 * 1000;
 // A sweep stops starting refreshes past this, under the job's 10-minute limit.
 const SWEEP_BUDGET_MS = 8 * 60 * 1000;
 // What a guard result depends on besides the PR; a result older than their
@@ -385,7 +387,8 @@ async function warnIfStuck(core, refreshing) {
 // with no job of a new attempt. Cancelling it makes it re-runnable.
 async function refresh({ github, context, core, number, sha, wait, now, sleep, end = Infinity }) {
   const deadline = Math.min(now() + RERUN_DEADLINE_MS, end);
-  let cancelled = false;
+  let settleBy = null;
+  let refusal = null;
   for (;;) {
     const { job, run } = await trustedGuard(github, context, sha);
     if (!job) throw stuck(`#${number} has no guard job at ${sha} to re-run`);
@@ -401,19 +404,21 @@ async function refresh({ github, context, core, number, sha, wait, now, sleep, e
         }
       }
     }
-    if (!cancelled && run.status === 'queued' && job.status === 'completed' &&
+    if (settleBy === null && run.status === 'queued' && job.status === 'completed' &&
         now() - Date.parse(run.run_started_at) > UNSTARTED_MS) {
+      if (refusal) throw stuck(`GitHub neither starts nor cancels guard run ${run.id} for #${number}: ${refusal}`);
       try {
         await github.rest.actions.cancelWorkflowRun({ ...context.repo, run_id: run.id });
       } catch (error) {
         if (![403, 409, 422].includes(error.status)) throw error;
-        throw stuck(`GitHub neither starts nor cancels guard run ${run.id} for #${number}: ${error.message}`);
+        // The run may have finished since it was read, so read it again.
+        refusal = error.message;
+        continue;
       }
       core.info(`Cancelled guard run ${run.id} for #${number}, which GitHub never started.`);
-      cancelled = true;
-      wait = true;
+      settleBy = Math.min(now() + CANCEL_SETTLE_MS, deadline);
     }
-    if (!wait) {
+    if (!wait && now() >= (settleBy ?? -Infinity)) {
       core.info(`Guard run ${run.id} for #${number} is busy; the next sweep revisits it.`);
       return;
     }
