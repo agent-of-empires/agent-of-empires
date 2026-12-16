@@ -14,6 +14,22 @@ const LOOKUP_SQL: &str = "SELECT transcript_grouping FROM acp_events
      WHERE session_id = ?1 AND transcript_grouping IS NOT NULL AND seq < ?2
      ORDER BY seq DESC LIMIT 1";
 
+const NEWEST_SEQ_SQL: &str = "SELECT MAX(seq) FROM acp_events
+     WHERE session_id = ?1 AND discriminant = ?2 AND seq < ?3";
+
+const NEWEST_CAPABILITIES_SQL: &str = "SELECT event_json FROM acp_events
+     WHERE session_id = ?1 AND discriminant = 'PromptCapabilities' AND seq < ?2
+     ORDER BY seq DESC LIMIT 1";
+
+const TURN_BOUNDARIES: [(&str, bool); 6] = [
+    ("UserPromptSent", true),
+    ("UserDiffCommentsPrompt", true),
+    ("ThinkingStarted", true),
+    ("Stopped", false),
+    ("IncompatibleAgent", false),
+    ("AgentStartupError", false),
+];
+
 const MARK_UNKNOWN_SQL: &str = "UPDATE acp_events
      SET transcript_grouping = CASE WHEN seq = ?2 THEN ?3 END
      WHERE session_id = ?1 AND seq >= ?2 AND seq < ?4
@@ -105,19 +121,86 @@ fn is_prompt(event: &Event) -> bool {
     )
 }
 
-/// Stores the state `event` leaves at `seq` where it changes, or on a prompt.
-/// Never fails the event.
-pub(super) fn record(conn: &Connection, session_id: &str, seq: u64, event: &Event) {
-    if let Err(e) = write(conn, session_id, seq, event) {
-        warn!(target: "acp.event_store", session = %session_id, seq, "write transcript grouping: {e}");
+fn newest_seq(
+    conn: &Connection,
+    session_id: &str,
+    discriminant: &str,
+    before: u64,
+) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        NEWEST_SEQ_SQL,
+        params![
+            session_id,
+            discriminant,
+            i64::try_from(before).unwrap_or(i64::MAX)
+        ],
+        |row| row.get(0),
+    )
+}
+
+fn turn_running_before(conn: &Connection, session_id: &str, before: u64) -> Result<bool> {
+    let mut newest: Option<(i64, bool)> = None;
+    for (discriminant, running) in TURN_BOUNDARIES {
+        if let Some(seq) = newest_seq(conn, session_id, discriminant, before)? {
+            if newest.is_none_or(|(newest_seq, _)| seq > newest_seq) {
+                newest = Some((seq, running));
+            }
+        }
     }
+    Ok(newest.is_some_and(|(_, running)| running))
+}
+
+fn steering_before(conn: &Connection, session_id: &str, before: u64) -> Result<bool> {
+    let raw: Option<String> = conn
+        .query_row(
+            NEWEST_CAPABILITIES_SQL,
+            params![session_id, i64::try_from(before).unwrap_or(i64::MAX)],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match raw {
+        Some(raw) => match serde_json::from_str(&raw)? {
+            Event::PromptCapabilities { steering, .. } => Ok(steering),
+            _ => Ok(false),
+        },
+        None => Ok(false),
+    }
+}
+
+/// A model for a prompt with no stored state below it, or `None` while a
+/// steering turn is running, since the prompt then continues that turn.
+fn restart_model(conn: &Connection, session_id: &str, seq: u64) -> Result<Option<TranscriptModel>> {
+    let running = turn_running_before(conn, session_id, seq)?;
+    let steering = steering_before(conn, session_id, seq)?;
+    Ok((!(running && steering)).then(|| TranscriptModel::with_steering(steering)))
+}
+
+/// Stores the state `event` leaves at `seq` where it changes, or on a prompt.
+/// A failed write marks the row unknown; the event fails only when that fails too.
+pub(super) fn record(conn: &Connection, session_id: &str, seq: u64, event: &Event) -> Result<()> {
+    let Err(e) = write(conn, session_id, seq, event) else {
+        return Ok(());
+    };
+    conn.execute(
+        "UPDATE acp_events SET transcript_grouping = ?1 WHERE session_id = ?2 AND seq = ?3",
+        params![encode(None), session_id, seq as i64],
+    )
+    .with_context(|| {
+        format!("mark transcript grouping of {session_id} seq {seq} unknown after: {e}")
+    })?;
+    warn!(target: "acp.event_store", session = %session_id, seq, "write transcript grouping: {e}");
+    Ok(())
 }
 
 fn write(conn: &Connection, session_id: &str, seq: u64, event: &Event) -> Result<()> {
     let previous = newest_before(conn, session_id, seq)?;
     let mut model = match &previous {
         Some(previous) => TranscriptModel::from_grouping(previous.clone(), seq - 1),
-        None if is_prompt(event) || seq == 1 => TranscriptModel::new(),
+        None if seq == 1 => TranscriptModel::new(),
+        None if is_prompt(event) => match restart_model(conn, session_id, seq)? {
+            Some(model) => model,
+            None => return Ok(()),
+        },
         None => return Ok(()),
     };
     model.observe_prior(seq, event);
@@ -132,13 +215,36 @@ fn write(conn: &Connection, session_id: &str, seq: u64, event: &Event) -> Result
     Ok(())
 }
 
+fn clear_session(conn: &Connection, session_id: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE acp_events SET transcript_grouping = NULL
+         WHERE session_id = ?1 AND transcript_grouping IS NOT NULL",
+        params![session_id],
+    )?;
+    Ok(())
+}
+
+fn clear_after_failure(
+    conn: &Connection,
+    session_id: &str,
+    doing: &str,
+    failure: &rusqlite::Error,
+) -> Result<()> {
+    clear_session(conn, session_id).with_context(|| {
+        format!("clear transcript grouping of {session_id} after {doing}: {failure}")
+    })?;
+    warn!(target: "acp.event_store", session = %session_id, "{doing}: {failure}; cleared the session's transcript grouping");
+    Ok(())
+}
+
 /// The progress rows `replace_run_progress` is about to delete that carry a
-/// stored state, lowest first, with that state.
+/// stored state, lowest first, with that state. A failed read clears the
+/// session's stored states.
 pub(super) fn stored_states_to_delete(
     conn: &Connection,
     session_id: &str,
     run_id: &str,
-) -> Vec<(u64, String)> {
+) -> Result<Vec<(u64, String)>> {
     let read = || -> rusqlite::Result<Vec<(u64, String)>> {
         conn.prepare(
             "SELECT seq, transcript_grouping FROM acp_events WHERE session_id = ?1
@@ -155,19 +261,33 @@ pub(super) fn stored_states_to_delete(
         })?
         .collect()
     };
-    read().unwrap_or_else(|e| {
-        warn!(target: "acp.event_store", session = %session_id, "read transcript grouping of replaced progress: {e}");
-        Vec::new()
-    })
-}
-
-/// Repairs the stored states after the rows in `deleted` are gone.
-pub(super) fn carry_over_deleted(conn: &Connection, session_id: &str, deleted: &[(u64, String)]) {
-    for (seq, state) in deleted {
-        if let Err(e) = carry_over(conn, session_id, *seq, state) {
-            warn!(target: "acp.event_store", session = %session_id, seq, "carry over transcript grouping: {e}");
+    match read() {
+        Ok(states) => Ok(states),
+        Err(e) => {
+            clear_after_failure(
+                conn,
+                session_id,
+                "read transcript grouping of replaced progress",
+                &e,
+            )?;
+            Ok(Vec::new())
         }
     }
+}
+
+/// Repairs the stored states after the rows in `deleted` are gone. A failed
+/// repair clears the session's stored states.
+pub(super) fn carry_over_deleted(
+    conn: &Connection,
+    session_id: &str,
+    deleted: &[(u64, String)],
+) -> Result<()> {
+    for (seq, state) in deleted {
+        if let Err(e) = carry_over(conn, session_id, *seq, state) {
+            return clear_after_failure(conn, session_id, "carry over transcript grouping", &e);
+        }
+    }
+    Ok(())
 }
 
 struct Neighbour {

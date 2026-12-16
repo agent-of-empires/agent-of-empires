@@ -205,6 +205,9 @@ pub struct TranscriptGrouping {
     open_thought_group: Option<String>,
     last_thought_id: Option<String>,
     thought_start_pending: bool,
+    turn_active: bool,
+    turn_has_output: bool,
+    steering: bool,
 }
 
 /// Folds the ACP `Event` stream into an ordered [`TranscriptRow`] list.
@@ -248,6 +251,13 @@ pub struct TranscriptModel {
 impl TranscriptModel {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn with_steering(steering: bool) -> Self {
+        Self {
+            steering,
+            ..Self::default()
+        }
     }
 
     pub fn rows(&self) -> &[TranscriptRow] {
@@ -345,9 +355,9 @@ impl TranscriptModel {
             last_thought_id,
             thought_start_pending,
             last_seq: _,
-            turn_active: _,
-            turn_has_output: _,
-            steering: _,
+            turn_active,
+            turn_has_output,
+            steering,
             prior_rows_unseen: _,
         } = self;
         TranscriptGrouping {
@@ -357,6 +367,9 @@ impl TranscriptModel {
             open_thought_group: open_thought_group.clone(),
             last_thought_id: last_thought_id.clone(),
             thought_start_pending: *thought_start_pending,
+            turn_active: *turn_active,
+            turn_has_output: *turn_has_output,
+            steering: *steering,
         }
     }
 
@@ -370,6 +383,9 @@ impl TranscriptModel {
             open_thought_group,
             last_thought_id,
             thought_start_pending,
+            turn_active,
+            turn_has_output,
+            steering,
         } = grouping;
         Self {
             open_message_group,
@@ -378,6 +394,9 @@ impl TranscriptModel {
             open_thought_group,
             last_thought_id,
             thought_start_pending,
+            turn_active,
+            turn_has_output,
+            steering,
             last_seq,
             ..Self::default()
         }

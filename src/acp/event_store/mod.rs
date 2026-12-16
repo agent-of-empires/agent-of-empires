@@ -421,7 +421,7 @@ impl EventStore {
                 replace_run_progress(&tx, &self.schema, session_id, run_id)?;
             }
             if self.max_events_per_session == 0 {
-                transcript_grouping::record(&tx, session_id, seq, event);
+                transcript_grouping::record(&tx, session_id, seq, event)?;
             }
         }
         tx.commit()?;
@@ -627,7 +627,7 @@ fn replace_run_progress(
     session_id: &str,
     run_id: &str,
 ) -> Result<()> {
-    let stateful = transcript_grouping::stored_states_to_delete(conn, session_id, run_id);
+    let stateful = transcript_grouping::stored_states_to_delete(conn, session_id, run_id)?;
     if conn.is_autocommit() {
         anyhow::bail!("transaction ended while reading transcript grouping for {session_id}");
     }
@@ -644,8 +644,7 @@ fn replace_run_progress(
         rusqlite::params![session_id, run_id],
     )
     .with_context(|| format!("replace progress of {run_id} for {session_id}"))?;
-    transcript_grouping::carry_over_deleted(conn, session_id, &stateful);
-    Ok(())
+    transcript_grouping::carry_over_deleted(conn, session_id, &stateful)
 }
 
 /// Deletes every `TurnStarted` past the retention cutoff except the newest,
