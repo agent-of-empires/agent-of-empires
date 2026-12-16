@@ -56,8 +56,8 @@ function listValidator(validation: SettingsValidation): ((value: string) => stri
   }
 }
 
-/** Custom widgets that edit a map or many values, so they need the row's full width. */
-const WIDE_CUSTOM_WIDGETS = new Set(["logging-targets", "smart-rename-model", "acp-defaults"]);
+/** Custom widgets that edit a map or many values, or lay out many choices, so they need the row's full width. */
+const WIDE_CUSTOM_WIDGETS = new Set(["logging-targets", "smart-rename-model", "acp-defaults", "theme-name"]);
 
 /** Composites the row names as a group: they have no single control for the label to focus. */
 function isGroup(d: SettingsFieldDescriptor): boolean {

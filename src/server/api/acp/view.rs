@@ -253,6 +253,7 @@ async fn commit_structured_view(
             slot.idle_dormant_since = None;
             slot.set_idle_entry(None);
             slot.last_error.clear();
+            slot.last_error_evidence = None;
             slot.lifecycle_generation = generation;
             slot.acp_load_session_capable = None;
             Ok(slot.lifecycle_generation)
@@ -1338,10 +1339,12 @@ fn record_retired_handoff_in(
         );
         if let Some(event) = final_context_event.as_ref() {
             let change = crate::server::acp_events::derive_acp_session_change(event);
+            // The matched handoff owns this final context from the original retired worker.
             crate::server::acp_events::apply_acp_session_change(
                 row,
                 session_id,
                 change.as_ref(),
+                true,
                 true,
             );
         }
@@ -7267,11 +7270,15 @@ mod tests {
             switch(&unborn, b"").await.into_response().status(),
             StatusCode::OK
         );
+        // The fake agent creates the file before it writes the line, so wait for the line.
+        let launched = "--resume old-id\n";
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !argv.exists() && std::time::Instant::now() < deadline {
+        while std::fs::read_to_string(&argv).unwrap_or_default() != launched
+            && std::time::Instant::now() < deadline
+        {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        assert_eq!(std::fs::read_to_string(&argv)?, "--resume old-id\n");
+        assert_eq!(std::fs::read_to_string(&argv)?, launched);
         let switched = stored(&unborn)?;
         assert_eq!(switched.view, View::Terminal);
         assert!(switched.agent_session_id.is_none());

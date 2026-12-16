@@ -307,7 +307,7 @@ pub(crate) fn memory(event: &Event) -> View<'_, Memory> {
             text,
         },
         Event::SessionContextReset { reason } => View::SessionContextReset { reason },
-        Event::PromptRuntimeError { message } => View::PromptRuntimeError { message },
+        Event::PromptRuntimeError { message, .. } => View::PromptRuntimeError { message },
         Event::ModeSwitchFailed { mode_id, reason } => View::ModeSwitchFailed { mode_id, reason },
         Event::SessionNotice {
             severity,

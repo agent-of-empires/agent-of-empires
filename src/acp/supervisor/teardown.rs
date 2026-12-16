@@ -49,6 +49,10 @@ struct RetiringClient {
 /// Original connections and their publisher stay owned across request cancellation.
 pub(crate) struct RetirementResources {
     gate: tokio::sync::Mutex<()>,
+    pub(super) detaching: std::sync::atomic::AtomicBool,
+    pub(super) detach: tokio_util::sync::CancellationToken,
+    pub(super) drain_event: tokio::sync::Mutex<()>,
+    pub(crate) assigned_seq: std::sync::atomic::AtomicU64,
     clients: std::sync::Mutex<[Option<Arc<RetiringClient>>; 2]>,
     drain: std::sync::Mutex<Option<RetiringDrain>>,
     emit_events: std::sync::atomic::AtomicBool,
@@ -58,6 +62,10 @@ impl Default for RetirementResources {
     fn default() -> Self {
         Self {
             gate: tokio::sync::Mutex::new(()),
+            detaching: std::sync::atomic::AtomicBool::new(false),
+            detach: tokio_util::sync::CancellationToken::new(),
+            drain_event: tokio::sync::Mutex::new(()),
+            assigned_seq: std::sync::atomic::AtomicU64::new(0),
             clients: std::sync::Mutex::new([None, None]),
             drain: std::sync::Mutex::new(None),
             emit_events: std::sync::atomic::AtomicBool::new(true),
@@ -125,6 +133,17 @@ impl RetirementResources {
             "one worker handle may retire only once per construction"
         );
         *slot = Some(Arc::new(tokio::sync::Mutex::new(Some(handle.drain_task))));
+    }
+
+    /// The captured original drainer remains owned while retained or joined.
+    /// Never await its slot: that drainer can itself be publishing during join.
+    pub(super) fn has_retained_drain(&self) -> bool {
+        lock_recover(&self.drain)
+            .as_ref()
+            .is_some_and(|drain| match drain.try_lock() {
+                Ok(slot) => slot.is_some(),
+                Err(_) => true,
+            })
     }
 
     pub(crate) fn clear(&self) {
@@ -1144,7 +1163,11 @@ impl<S: BroadcastSink> Supervisor<S> {
                     let lease = handle.lease.clone();
                     let client = Arc::clone(&handle.client);
                     let identity = lease.spawned_runner().or_else(|| lease.previous_runner());
-                    // Ownership only: no begin_stop, completion debt, signal, or scope release.
+                    // Suppress EOF recovery now; stop receiving only after this client closes.
+                    lease
+                        .retirement()
+                        .detaching
+                        .store(true, std::sync::atomic::Ordering::Release);
                     retain_worker(&lease, handle, identity);
                     (id, lease, client)
                 })
@@ -1156,6 +1179,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             debug!(target: "acp.supervisor", session = %id, "detaching");
             let _driver = lease.retirement().gate.lock().await;
             let _ = client.shutdown().await;
+            lease.retirement().detach.cancel();
             let clients = lock_recover(&lease.retirement().clients).clone();
             if let Some(owned) = clients
                 .iter()
@@ -1166,6 +1190,8 @@ impl<S: BroadcastSink> Supervisor<S> {
                     .shutdown_done
                     .store(true, std::sync::atomic::Ordering::Release);
             }
+            // Wait for the event already removed from inbound, not for EOF recovery.
+            drop(lease.retirement().drain_event.lock().await);
             mark_adapter_route_retired(&lease);
             quiesce_retained_drain(&lease).await;
         }
@@ -1930,6 +1956,85 @@ mod tests {
     use crate::acp::runner_lifecycle::test_support::FakeProcessControl;
     use crate::acp::state::AcpSessionId;
     use std::sync::Arc;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn detach_keeps_workers_publishing_until_their_clients_close() {
+        let (_home, _temp) = isolate_home();
+        let (sink, store, mut frames, _db) = channel_sink();
+        let supervisor = Supervisor::new(sink);
+        let mut sources = Vec::new();
+        for id in ["s-detach-first", "s-detach-second"] {
+            let lease = supervisor.test_install_stdio(id).await;
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let task = supervisor.start_drain_task(id.into(), lease.clone(), rx, None);
+            supervisor
+                .workers
+                .lock()
+                .await
+                .get_mut(id)
+                .unwrap()
+                .drain_task = task;
+            sources.push((id, lease, tx));
+        }
+        let mut closing = Vec::new();
+        for (_, lease, _) in &sources {
+            closing.push(lease.retirement().gate.lock().await);
+        }
+        let detach = supervisor.detach_all();
+        tokio::pin!(detach);
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(detach.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(supervisor.workers.lock().await.is_empty());
+
+        for (id, _, tx) in &sources {
+            tx.try_send(Event::AgentMessageChunk {
+                text: (*id).into(),
+                message_id: None,
+            })
+            .unwrap();
+            let frame = tokio::time::timeout(Duration::from_secs(5), frames.recv())
+                .await
+                .expect("a worker still waiting for shutdown must publish")
+                .unwrap();
+            assert_eq!(frame.session_id, *id);
+            assert!(matches!(
+                store.replay_from(id, 0).as_slice(),
+                [(1, Event::AgentMessageChunk { text, .. })] if text == *id
+            ));
+        }
+        drop(closing);
+        tokio::time::timeout(Duration::from_secs(5), detach)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn retained_drain_custody_ends_when_the_join_slot_is_quiesced() {
+        let resources = RetirementResources::default();
+        assert!(!resources.has_retained_drain());
+        let task = tokio::spawn(std::future::pending::<()>());
+        let retained = Arc::new(tokio::sync::Mutex::new(Some(task)));
+        *lock_recover(&resources.drain) = Some(retained.clone());
+        assert!(resources.has_retained_drain());
+        let mut joining = retained.lock().await;
+        assert!(
+            resources.has_retained_drain(),
+            "joining cannot block the original publisher"
+        );
+        let task = joining.as_mut().unwrap();
+        task.abort();
+        let _ = task.await;
+        joining.take();
+        drop(joining);
+        assert!(
+            !resources.has_retained_drain(),
+            "an empty retained slot is not publication custody"
+        );
+    }
 
     struct CompletionAppendFailure {
         inner: Arc<super::super::ChannelSink>,
@@ -2904,27 +3009,43 @@ mod tests {
                 workflow: None,
             },
         );
-        let (inbound_tx, inbound_rx) = tokio::sync::mpsc::channel(16);
-        let drain = p
-            .sup
-            .start_drain_task(id.into(), lease.clone(), inbound_rx, None);
+        let original_task = Event::BackgroundTaskStarted {
+            task_id: "original-task".into(),
+            tool_call_id: None,
+            description: Some("work".into()),
+            workflow: None,
+            started_at: None,
+        };
+        // Park drain joining only after the worker event is durable.
+        super::super::publish_with_next_seq(&p.sup.next_seqs, id, |seq| {
+            p.sup.sink.inner.publish(id, seq, &original_task)
+        });
+        assert_eq!(
+            p.store.unresolved_background_task_ids(id),
+            ["original-task"]
+        );
+        let sink = Arc::clone(&p.sup.sink);
+        let drain = tokio::spawn(async move {
+            // Non-cooperative work keeps abort+join pending, so cancelling the
+            // shutdown must retain this exact JoinHandle for the retry.
+            assert!(sink.park(&original_task));
+            let _ = sink.done.send(());
+        });
         let previous = {
             let mut workers = p.sup.workers.lock().await;
             std::mem::replace(&mut workers.get_mut(id).unwrap().drain_task, drain)
         };
         previous.abort();
         let _ = previous.await;
-        inbound_tx
-            .send(Event::BackgroundTaskStarted {
-                task_id: "original-task".into(),
-                tool_call_id: None,
-                description: Some("work".into()),
-                workflow: None,
-                started_at: None,
-            })
-            .await
-            .unwrap();
         p.entered().await;
+        assert!(
+            p.sup.workers.try_lock().is_ok(),
+            "join-only gate holds no worker fence"
+        );
+        assert!(
+            p.sup.lifecycle.try_lock().is_ok(),
+            "join-only gate holds no lifecycle fence"
+        );
         let shutdown = {
             let sup = Arc::clone(&p.sup);
             tokio::spawn(async move { sup.shutdown(id).await })
@@ -3710,8 +3831,6 @@ mod tests {
         entered: tokio::sync::mpsc::UnboundedSender<()>,
         release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
         done: tokio::sync::mpsc::UnboundedSender<()>,
-        /// Signalled once a teardown has queried the open work to finish.
-        swept: tokio::sync::mpsc::UnboundedSender<()>,
     }
 
     impl GatedSink {
@@ -3750,9 +3869,7 @@ mod tests {
             }
         }
         fn unresolved_background_task_ids(&self, session_id: &str) -> Vec<String> {
-            let ids = self.inner.unresolved_background_task_ids(session_id);
-            let _ = self.swept.send(());
-            ids
+            self.inner.unresolved_background_task_ids(session_id)
         }
         fn unresolved_workflow_run_ids(&self, session_id: &str) -> Vec<String> {
             self.inner.unresolved_workflow_run_ids(session_id)
@@ -3768,7 +3885,6 @@ mod tests {
         store: Arc<crate::acp::event_store::EventStore>,
         entered: tokio::sync::mpsc::UnboundedReceiver<()>,
         done: tokio::sync::mpsc::UnboundedReceiver<()>,
-        swept: tokio::sync::mpsc::UnboundedReceiver<()>,
         release: std::sync::mpsc::Sender<()>,
         _keep: (
             tokio::sync::broadcast::Receiver<crate::server::AcpBroadcastFrame>,
@@ -3780,7 +3896,6 @@ mod tests {
         let (inner, store, rx, store_tmp) = channel_sink();
         let (entered_tx, entered) = tokio::sync::mpsc::unbounded_channel();
         let (done_tx, done) = tokio::sync::mpsc::unbounded_channel();
-        let (swept_tx, swept) = tokio::sync::mpsc::unbounded_channel();
         let (release, release_rx) = std::sync::mpsc::channel();
         let sup = Arc::new(Supervisor::new(Arc::new(GatedSink {
             inner,
@@ -3788,14 +3903,12 @@ mod tests {
             entered: entered_tx,
             release: std::sync::Mutex::new(release_rx),
             done: done_tx,
-            swept: swept_tx,
         })));
         Parked {
             sup,
             store,
             entered,
             done,
-            swept,
             release,
             _keep: (rx, store_tmp),
         }
@@ -3822,14 +3935,7 @@ mod tests {
         }
     }
 
-    /// A start the drain is publishing when the reaper runs must not land
-    /// after the final sweep, or the stopped session stays busy for good.
-    /// Checkpoints before the gate opens: the drain is parked mid-publish, and
-    /// the reaper took the teardown (handle removed, entry `Stopping`) and is
-    /// still running. A reaper that does not wait for the drain then sweeps
-    /// while the drain is parked, which the sink reports. The reaper is waiting
-    /// on the drain when no sweep shows within the observation window. The
-    /// assertion follows the acknowledgment that the parked publish returned.
+    /// Publication holds its owner through persistence, before the reaper's final sweep.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[serial_test::serial]
     async fn a_start_in_flight_in_the_drain_cannot_outlive_the_reap_sweep() {
@@ -3861,36 +3967,28 @@ mod tests {
             .await
             .unwrap();
         p.entered().await;
+        assert!(
+            p.sup.workers.try_lock().is_err(),
+            "publication retains its installed worker"
+        );
+        assert!(
+            p.sup.lifecycle.try_lock().is_err(),
+            "publication retains its lifecycle fence"
+        );
 
         let reaper = {
             let sup = Arc::clone(&p.sup);
             tokio::spawn(async move { sup.reap_user_stopped().await })
         };
-        // Checkpoint: the reaper owns the teardown. The deadline only bounds a
-        // failure.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while lock_recover(&p.sup.lifecycle).phase(id) != WorkerPhase::Stopping {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the reaper never took the teardown"
-            );
-            tokio::task::yield_now().await;
-        }
-        assert!(
-            !p.sup.workers.lock().await.contains_key(id),
-            "the reaper removed the worker handle"
-        );
-        // Observation window: a reaper that skips the drain wait sweeps now.
-        let swept_while_parked = tokio::time::timeout(Duration::from_millis(300), p.swept.recv())
-            .await
-            .is_ok();
         p.release_and_wait().await;
-        reaper.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), reaper)
+            .await
+            .unwrap()
+            .unwrap();
 
         assert!(
             p.store.unresolved_background_task_ids(id).is_empty(),
-            "a start published after the sweep stays open for good \
-             (swept while the drain was parked: {swept_while_parked})"
+            "the final sweep must finish the already-persisted start"
         );
         assert!(
             p.store

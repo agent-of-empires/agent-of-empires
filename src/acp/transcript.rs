@@ -953,6 +953,7 @@ mod tests {
             (
                 Event::PromptRuntimeError {
                     message: "stream died".into(),
+                    evidence: None,
                 },
                 "notice-1",
                 TranscriptRowKind::Notice,
@@ -2290,6 +2291,7 @@ mod tests {
         };
         let runtime_error = Event::PromptRuntimeError {
             message: "boom".into(),
+            evidence: None,
         };
         // (events between the prompt and its stop, notice expected)
         let cases = [

@@ -862,7 +862,7 @@ pub async fn acp_prompt_diff_comments(
     }
     // Publish only once a worker exists, or the card strands on "running" (#3172).
     if let Err(e) = state.acp_supervisor.wait_until_ready(&id).await {
-        return worker_not_ready_response(format!("worker_not_ready: {e}"));
+        return resume_failed_response(&e);
     }
     let journaled = state
         .acp_supervisor

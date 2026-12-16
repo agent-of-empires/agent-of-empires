@@ -133,11 +133,13 @@ fn session_not_found() -> Response {
     (StatusCode::NOT_FOUND, "session not found").into_response()
 }
 
-fn worker_not_ready_response(body: impl IntoResponse) -> Response {
+/// 503 for a worker that did not come up or was lost. The dashboard matches the body,
+/// which must start with `worker_not_ready`; native clients read the header.
+fn worker_not_ready_response(body: impl Into<String>) -> Response {
     (
         StatusCode::SERVICE_UNAVAILABLE,
         crate::daemon::ApiErrorCode::WorkerNotReady.header(),
-        body,
+        body.into(),
     )
         .into_response()
 }
@@ -464,7 +466,6 @@ mod tests {
             crate::daemon::ApiErrorCode::from_headers(response.status(), response.headers(), false),
             Some(crate::daemon::ApiErrorCode::WorkerNotReady)
         );
-        // The dashboard still relies on the body prefix.
         let bytes = axum::body::to_bytes(response.into_body(), 4096)
             .await
             .unwrap();
