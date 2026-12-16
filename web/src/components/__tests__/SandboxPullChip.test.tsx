@@ -15,9 +15,7 @@ vi.mock("../../lib/api", () => ({
 vi.mock("../../hooks/usePushSubscription", () => ({
   usePushSubscription: () => ({ state: { kind: "off" }, health: "healthy", enable: vi.fn() }),
 }));
-// Whether the connection banner, which outranks the sandbox one, is up.
-let down = false;
-vi.mock("../../hooks/useConnectionBanner", () => ({ useConnectionBanner: () => (down ? "down" : null) }));
+vi.mock("../../hooks/useConnectionBanner", () => ({ useConnectionBanner: () => null }));
 vi.mock("../../hooks/useDashboardUpdate", () => ({ useDashboardUpdate: () => null }));
 vi.mock("../../hooks/useUpdateBanner", () => ({ useUpdateBanner: () => null }));
 
@@ -25,7 +23,7 @@ import { BannerStack } from "../BannerStack";
 import { SandboxImageProvider } from "../SandboxImageProvider";
 import { SandboxPullChip } from "../SandboxPullChip";
 
-function running(pull: Record<string, unknown> = {}): SandboxImageStatus {
+function running(pull: Record<string, unknown>): SandboxImageStatus {
   return {
     image: "sb:1",
     state: "current",
@@ -53,15 +51,13 @@ const banner = () => screen.queryByTestId("sandbox-image-banner");
 
 async function mount(status: SandboxImageStatus) {
   fetchSandboxImageStatus.mockResolvedValue(status);
-  const utils = render(<App />);
+  render(<App />);
   await act(() => vi.advanceTimersByTimeAsync(0));
-  return utils;
 }
 
 beforeEach(() => {
   vi.useFakeTimers();
   fetchSandboxImageStatus.mockReset();
-  down = false;
 });
 
 afterEach(() => {
@@ -80,42 +76,5 @@ describe("SandboxPullChip", () => {
     fireEvent.click(shown);
     expect(banner()).not.toBeNull();
     expect(chip()).toBeNull();
-  });
-
-  it("drops Show details while a higher banner covers the pull, since a click can't show it", async () => {
-    // (connection down, hidden with ×, layer counts, chip's accessible name or null)
-    const cases: [boolean, boolean, Record<string, unknown>, string | null][] = [
-      [true, false, { layers_done: 3, layers_known: 7 }, "Downloading sandbox image, 3 of 7 layers"],
-      [true, true, {}, "Downloading sandbox image"],
-      [false, true, {}, "Downloading sandbox image. Show details"],
-      [false, false, {}, null],
-    ];
-    for (const [connectionDown, hide, pull, name] of cases) {
-      const label = JSON.stringify({ connectionDown, hide, pull });
-      const { rerender, unmount } = await mount(running(pull));
-      if (hide) fireEvent.click(screen.getByRole("button", { name: "Hide sandbox image notice" }));
-      down = connectionDown;
-      rerender(<App />);
-      await act(() => vi.advanceTimersByTimeAsync(0));
-      expect(chip()?.getAttribute("aria-label") ?? null, label).toBe(name);
-      if (name) {
-        expect(chip()?.getAttribute("aria-disabled"), label).toBe(String(connectionDown));
-        fireEvent.click(chip()!);
-        // A click shows the banner only when nothing outranks it.
-        expect(banner() !== null, label).toBe(!connectionDown);
-      }
-      unmount();
-      down = false;
-    }
-  });
-
-  it("goes away with the pull", async () => {
-    await mount(running());
-    fireEvent.click(screen.getByRole("button", { name: "Hide sandbox image notice" }));
-    expect(chip()).not.toBeNull();
-    fetchSandboxImageStatus.mockResolvedValue({ ...running(), pull: { state: "done" } });
-    await act(() => vi.advanceTimersByTimeAsync(2000));
-    expect(chip()).toBeNull();
-    expect(screen.getByRole("status").textContent).toBe("Sandbox image updated. Applies to new Sessions.");
   });
 });

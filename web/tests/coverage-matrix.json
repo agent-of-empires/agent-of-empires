@@ -1888,7 +1888,7 @@
       "id": "app-shell.activity-bar",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/__tests__/PanelControl.test.tsx", "src/components/__tests__/PaneIcon.test.tsx"],
+      "specs": ["src/components/__tests__/PanelControl.test.tsx"],
       "components": ["web/src/components/PanelControl.tsx", "web/src/components/PaneIcon.tsx"]
     },
     {

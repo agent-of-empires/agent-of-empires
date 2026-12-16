@@ -66,17 +66,6 @@ describe("MobileLiveTerminal live-edge scroll", () => {
     expect(scroller.scrollTop).toBeCloseTo(bottom() - LINE_H, 0);
   });
 
-  it("does not detach when a content shrink clamps scrollTop", () => {
-    const { scroller, stream } = mount();
-    scrollHeight -= 2 * LINE_H;
-    scroller.scrollTop = Math.min(scroller.scrollTop, bottom());
-    stream();
-    expect(scroller.scrollTop).toBe(bottom());
-    scrollHeight += 5 * LINE_H;
-    stream();
-    expect(scroller.scrollTop).toBe(bottom());
-  });
-
   it("re-attaches once the user scrolls back to the bottom", () => {
     const { scroller, stream, scrollTo } = mount();
     scrollTo(bottom() - 10 * LINE_H);

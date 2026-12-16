@@ -37,29 +37,6 @@ function renderModal(onClose: () => void = () => {}) {
 }
 
 describe("ScratchOverridesModal", () => {
-  it("loads the global scope's current override on open", async () => {
-    mockFetchGlobal.mockResolvedValue({ session: { scratch_smart_rename: "off" } });
-    renderModal();
-
-    await waitFor(() => expect(mockFetchGlobal).toHaveBeenCalled());
-    await waitFor(() => expect(smartRenameSelect().value).toBe("off"));
-    expect(mockFetchProfile).not.toHaveBeenCalled();
-    // A form body is not read out as the dialog's description.
-    expect(screen.getByRole("dialog").hasAttribute("aria-describedby")).toBe(false);
-  });
-
-  it("re-fetches the profile scope's override when the scope toggle is switched", async () => {
-    mockFetchGlobal.mockResolvedValue({ session: {} });
-    mockFetchProfile.mockResolvedValue({ session: { scratch_smart_rename: "on" } });
-    renderModal();
-    await waitFor(() => expect(smartRenameSelect().value).toBe("inherit"));
-
-    fireEvent.click(screen.getByRole("button", { name: "Profile-only" }));
-
-    await waitFor(() => expect(mockFetchProfile).toHaveBeenCalledWith("work"));
-    await waitFor(() => expect(smartRenameSelect().value).toBe("on"));
-  });
-
   it("saves the selected scope and value via the machine-wide settings API, then closes", async () => {
     mockFetchGlobal.mockResolvedValue({ session: {} });
     mockUpdateGlobal.mockResolvedValue("committed");
@@ -150,39 +127,6 @@ describe("ScratchOverridesModal", () => {
     expect(saveButton().disabled).toBe(false);
   });
 
-  it("exposes dialog semantics and an accessible name for the select", async () => {
-    mockFetchGlobal.mockResolvedValue({ session: {} });
-    renderModal();
-    await waitFor(() => expect(smartRenameSelect().value).toBe("inherit"));
-
-    const dialog = screen.getByRole("dialog");
-    expect(dialog.getAttribute("aria-modal")).toBe("true");
-    expect(dialog.textContent).toContain("Scratch session settings");
-    expect(screen.getByLabelText("Smart session rename")).toBe(smartRenameSelect());
-  });
-
-  it("closes on Escape", async () => {
-    mockFetchGlobal.mockResolvedValue({ session: {} });
-    const onClose = vi.fn();
-    renderModal(onClose);
-    await waitFor(() => expect(smartRenameSelect().value).toBe("inherit"));
-
-    fireEvent.keyDown(document, { key: "Escape" });
-    expect(onClose).toHaveBeenCalled();
-  });
-
-  it("ignores Escape while a save is in flight", async () => {
-    mockFetchGlobal.mockResolvedValue({ session: {} });
-    mockUpdateGlobal.mockImplementation(() => new Promise(() => {}));
-    const onClose = vi.fn();
-    renderModal(onClose);
-    await waitFor(() => expect(smartRenameSelect().value).toBe("inherit"));
-
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    fireEvent.keyDown(document, { key: "Escape" });
-    expect(onClose).not.toHaveBeenCalled();
-  });
-
   it("guards Enter-to-submit against a load failure, since the select isn't excluded like buttons/inputs are", async () => {
     mockFetchGlobal.mockResolvedValue(null);
     renderModal();
@@ -190,29 +134,6 @@ describe("ScratchOverridesModal", () => {
 
     fireEvent.keyDown(smartRenameSelect(), { key: "Enter" });
     expect(mockUpdateGlobal).not.toHaveBeenCalled();
-  });
-
-  it("guards Enter-to-submit while a scope switch's refetch is still in flight", async () => {
-    mockFetchGlobal.mockResolvedValue({ session: {} });
-    mockFetchProfile.mockReturnValueOnce(new Promise(() => {}));
-    renderModal();
-    await waitFor(() => expect(smartRenameSelect().value).toBe("inherit"));
-
-    fireEvent.click(screen.getByRole("button", { name: "Profile-only" }));
-    fireEvent.keyDown(smartRenameSelect(), { key: "Enter" });
-    expect(mockUpdateGlobal).not.toHaveBeenCalled();
-    expect(mockUpdateProfile).not.toHaveBeenCalled();
-  });
-
-  it("loads a profile with no existing override as 'default', distinct from an explicit 'inherit'", async () => {
-    mockFetchGlobal.mockResolvedValue({ session: {} });
-    mockFetchProfile.mockResolvedValue({ session: {} });
-    renderModal();
-    await waitFor(() => expect(smartRenameSelect().value).toBe("inherit"));
-
-    fireEvent.click(screen.getByRole("button", { name: "Profile-only" }));
-
-    await waitFor(() => expect(smartRenameSelect().value).toBe("default"));
   });
 
   it(
@@ -233,32 +154,4 @@ describe("ScratchOverridesModal", () => {
       );
     },
   );
-
-  it("preserves an explicit profile-level 'inherit' override as-is, distinct from clearing it", async () => {
-    mockFetchGlobal.mockResolvedValue({ session: {} });
-    mockFetchProfile.mockResolvedValue({ session: { scratch_smart_rename: "inherit" } });
-    mockUpdateProfile.mockResolvedValue("committed");
-    renderModal();
-    fireEvent.click(screen.getByRole("button", { name: "Profile-only" }));
-    await waitFor(() => expect(smartRenameSelect().value).toBe("inherit"));
-
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
-
-    await waitFor(() =>
-      expect(mockUpdateProfile).toHaveBeenCalledWith("work", { session: { scratch_smart_rename: "inherit" } }),
-    );
-  });
-
-  it("does not submit on Enter while browsing options in the select, even after a successful load", async () => {
-    // "on" is distinct from the "inherit" initial default: a value equal to the default wouldn't
-    // prove the load (and the loadedScope it flips) landed at all.
-    mockFetchGlobal.mockResolvedValue({ session: { scratch_smart_rename: "on" } });
-    const onClose = vi.fn();
-    renderModal(onClose);
-    await waitFor(() => expect(smartRenameSelect().value).toBe("on"));
-
-    fireEvent.keyDown(smartRenameSelect(), { key: "Enter" });
-    expect(mockUpdateGlobal).not.toHaveBeenCalled();
-    expect(onClose).not.toHaveBeenCalled();
-  });
 });

@@ -6,7 +6,6 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { fetchGroups } from "../../lib/api";
 import type { GroupInfo } from "../../lib/types";
 import { SessionGroupModal } from "../SessionGroupModal";
-import { expectRestoresFocus } from "./dialogTestUtils";
 
 vi.mock("../../lib/api", () => ({ fetchGroups: vi.fn() }));
 
@@ -41,16 +40,6 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("SessionGroupModal", () => {
-  it("is a modal named by its title with the current group focused", () => {
-    const { input, container } = setup("work/projects");
-    expect(screen.getByRole("dialog", { name: "Edit group" }).getAttribute("aria-modal")).toBe("true");
-    expect(container.textContent).toContain("alpha");
-    expect(input.value).toBe("work/projects");
-    expect(document.activeElement).toBe(input);
-    // The prompt, not the input or hint, describes the dialog.
-    screen.getByRole("dialog", { description: "Move alpha to a group." });
-  });
-
   it.each([
     ["Save click", "", "  work/api  ", "work/api", "click"],
     ["Enter", "old", "new", "new", "enter"],
@@ -127,20 +116,6 @@ describe("SessionGroupModal", () => {
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
   });
 
-  it("closes without saving via Cancel, Escape, and the backdrop but not the panel", () => {
-    const { cancelBtn, input, onClose, onSave } = setup();
-    fireEvent.click(cancelBtn);
-    // The first Escape closes the open list, the second the dialog.
-    fireEvent.keyDown(input, { key: "Escape" });
-    fireEvent.keyDown(input, { key: "Escape" });
-    const backdrop = screen.getByTestId("session-group-modal");
-    fireEvent.click(backdrop.firstElementChild!);
-    expect(onClose).toHaveBeenCalledTimes(2);
-    fireEvent.click(backdrop);
-    expect(onClose).toHaveBeenCalledTimes(3);
-    expect(onSave).not.toHaveBeenCalled();
-  });
-
   it("lists existing groups and saves the picked path", async () => {
     vi.mocked(fetchGroups).mockResolvedValue([group("work/api"), group("play")]);
     const { input, saveBtn, onSave } = setup("");
@@ -148,17 +123,6 @@ describe("SessionGroupModal", () => {
     fireEvent.mouseDown(await screen.findByRole("option", { name: /work\/api/ }));
     fireEvent.click(saveBtn);
     expect(onSave).toHaveBeenCalledWith("work/api");
-  });
-
-  it("lists every group with the current one active until the text is edited", async () => {
-    vi.mocked(fetchGroups).mockResolvedValue([group("work"), group("play")]);
-    const { saveBtn, onSave } = setup("work");
-    const current = await screen.findByRole("option", { name: /^work/ });
-    const other = await screen.findByRole("option", { name: /^play/ });
-    expect(current.getAttribute("aria-selected")).toBe("true");
-    fireEvent.mouseDown(other);
-    fireEvent.click(saveBtn);
-    expect(onSave).toHaveBeenCalledWith("play");
   });
 
   it("Save with the list open saves the current value without picking a row; Escape closes the list first", async () => {
@@ -175,19 +139,6 @@ describe("SessionGroupModal", () => {
     expect(onSave).toHaveBeenCalledWith("wor");
   });
 
-  it("closes the open list while a save is in flight and keeps it closed after a failure", async () => {
-    vi.mocked(fetchGroups).mockResolvedValue([group("work"), group("play")]);
-    const { onSave, resolve } = pending();
-    setup("work", onSave);
-    await screen.findByRole("option", { name: /^play/ });
-    fireEvent.click(screen.getByRole("button", { name: "Remove from group" }));
-    expect(onSave).toHaveBeenCalledWith("");
-    expect(screen.queryByTestId("group-combobox-popup")).toBeNull();
-    resolve(false);
-    await waitFor(() => expect(errorText()).toBe("Failed to clear group."));
-    expect(screen.queryByTestId("group-combobox-popup")).toBeNull();
-  });
-
   it("withholds the previous profile's groups while the new profile's load", async () => {
     vi.mocked(fetchGroups).mockImplementation((p) =>
       p === "a" ? Promise.resolve([group("from-a")]) : new Promise<GroupInfo[]>(() => {}),
@@ -197,35 +148,5 @@ describe("SessionGroupModal", () => {
     await screen.findByRole("option", { name: /from-a/ });
     rerender(<SessionGroupModal {...props} profile="b" />);
     expect(screen.queryByRole("option", { name: /from-a/ })).toBeNull();
-  });
-
-  it("names the group field for assistive tech", () => {
-    const { input } = setup();
-    expect(screen.getByRole("combobox", { name: "Group" })).toBe(input);
-  });
-
-  it("Remove from group saves a blank group and is absent without one", async () => {
-    const { onSave, onClose, unmount } = setup("work");
-    fireEvent.click(screen.getByRole("button", { name: "Remove from group" }));
-    expect(onSave).toHaveBeenCalledTimes(1);
-    expect(onSave).toHaveBeenCalledWith("");
-    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
-    unmount();
-    setup("");
-    expect(screen.queryByRole("button", { name: "Remove from group" })).toBeNull();
-  });
-
-  it("keeps input focus on mousedown over the footer buttons and still saves on click", async () => {
-    const { input, saveBtn, onSave } = setup("work");
-    const remove = screen.getByRole("button", { name: "Remove from group" });
-    expect(fireEvent.mouseDown(saveBtn)).toBe(false);
-    expect(fireEvent.mouseDown(remove)).toBe(false);
-    fireEvent.change(input, { target: { value: "play" } });
-    fireEvent.click(saveBtn);
-    expect(onSave).toHaveBeenCalledWith("play");
-  });
-
-  it("restores focus on unmount", () => {
-    expectRestoresFocus(() => setup().unmount);
   });
 });

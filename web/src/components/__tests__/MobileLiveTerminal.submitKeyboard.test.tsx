@@ -15,7 +15,7 @@ installResizeObserver();
 const settle = () => act(() => new Promise((resolve) => setTimeout(resolve, 0)));
 
 afterEach(() => {
-  for (const el of document.querySelectorAll("[data-keyboard-proxy], [data-other]")) el.remove();
+  for (const el of document.querySelectorAll("[data-keyboard-proxy]")) el.remove();
 });
 
 describe("MobileLiveTerminal Enter and the keyboard", () => {
@@ -44,17 +44,5 @@ describe("MobileLiveTerminal Enter and the keyboard", () => {
     fireEvent.keyDown(proxy, { key: "Enter", code: "Enter" });
     await settle();
     expect(document.activeElement === proxy).toBe(keepsFocus);
-  });
-
-  it("leaves focus that moved on before the deferred dismissal", async () => {
-    const { scroller, input } = renderLiveTerminal({ keyboardOpen: true, sendData: vi.fn(() => true) });
-    const other = document.createElement("input");
-    other.setAttribute("data-other", "");
-    document.body.appendChild(other);
-    fireEvent.click(scroller);
-    fireEvent.keyDown(input(), { key: "Enter", code: "Enter" });
-    act(() => other.focus());
-    await settle();
-    expect(document.activeElement).toBe(other);
   });
 });

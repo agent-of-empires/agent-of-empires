@@ -1,6 +1,5 @@
 // @vitest-environment jsdom
 // Settings tab intros (#4594): shown until folded, folds kept in synced web UI state, reopen from "About".
-// Persistence through the Daemon runs live in tests/live/onboarding.spec.ts.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
