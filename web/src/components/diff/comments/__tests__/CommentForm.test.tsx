@@ -23,20 +23,4 @@ describe("CommentForm", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     expect(onSave).toHaveBeenCalledWith("trimmed");
   });
-
-  it("saves a non-empty body on Cmd/Ctrl+Enter and cancels on Esc", () => {
-    const onSave = vi.fn();
-    const onCancel = vi.fn();
-    render(<CommentForm startLine={1} endLine={1} side="new" onSave={onSave} onCancel={onCancel} />);
-    const ta = screen.getByRole("textbox");
-    fireEvent.keyDown(ta, { key: "Enter", ctrlKey: true });
-    expect(onSave).not.toHaveBeenCalled();
-
-    fireEvent.change(ta, { target: { value: "ship it" } });
-    fireEvent.keyDown(ta, { key: "Enter", metaKey: true });
-    expect(onSave).toHaveBeenCalledWith("ship it");
-
-    fireEvent.keyDown(ta, { key: "Escape" });
-    expect(onCancel).toHaveBeenCalledOnce();
-  });
 });

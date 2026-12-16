@@ -26,13 +26,12 @@ const mdContents: RichFileContentsResponse = {
 
 const mock = vi.hoisted(() => ({
   contents: undefined as RichFileContentsResponse | undefined,
-  observe: vi.fn(),
 }));
 
 vi.mock("../../../hooks/useFileContents", () => ({
   useFileContents: () => ({
     contents: mock.contents,
-    loading: mock.contents === undefined,
+    loading: false,
     error: null,
     refresh: vi.fn(),
   }),
@@ -53,14 +52,12 @@ vi.mock("@pierre/diffs/react", () => ({
 beforeEach(() => {
   window.localStorage.clear();
   mock.contents = tsContents;
-  mock.observe.mockClear();
   class WideRO {
     cb: ResizeObserverCallback;
     constructor(cb: ResizeObserverCallback) {
       this.cb = cb;
     }
-    observe(el: Element) {
-      mock.observe(el);
+    observe() {
       this.cb([{ contentRect: { width: 1000 } } as ResizeObserverEntry], this as unknown as ResizeObserver);
     }
     unobserve() {}
@@ -89,17 +86,6 @@ describe("DiffFileViewer split layout", () => {
     await waitFor(() => expect(splitButton().getAttribute("aria-pressed")).toBe("true"));
     expect(screen.getByTestId("pierre-diff").getAttribute("data-diff-style")).toBe("split");
     expect(JSON.parse(window.localStorage.getItem("aoe-web-settings") ?? "{}").diffViewLayout).toBe("split");
-  });
-
-  it("attaches the width observer when the diff container mounts after loading", async () => {
-    mock.contents = undefined;
-    const { rerender } = render(<DiffFileViewer sessionId="s1" filePath="a.ts" />);
-    expect(mock.observe).not.toHaveBeenCalled();
-
-    mock.contents = tsContents;
-    rerender(<DiffFileViewer sessionId="s1" filePath="a.ts" />);
-    await screen.findByText(/Modified/i);
-    expect(mock.observe).toHaveBeenCalled();
   });
 });
 

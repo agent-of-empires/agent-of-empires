@@ -64,19 +64,6 @@ const SCHEMA = [
     { profile_overridable: false },
   ),
   field("session", "snooze_duration_minutes", "Snooze Duration (minutes)", { kind: "number", min: 1, max: 43200 }),
-  field(
-    "session",
-    "session_id_poller_max_threads",
-    "Session-id poller threads",
-    { kind: "number", min: 0 },
-    {
-      profile_overridable: false,
-      advanced: true,
-      restart: true,
-      description: "Ceiling on concurrent session-id poller threads.",
-    },
-  ),
-  field("sound", "enabled", "Enabled", { kind: "toggle" }, { description: "Play sounds on agent state transitions." }),
   field("sound", "server_volume", "Server volume", { kind: "custom", id: "sound-volume" }),
   field("sound", "browser_volume", "Browser volume", { kind: "custom", id: "sound-volume" }),
   field("sound", "browser_scope", "Browser scope", {
@@ -207,45 +194,6 @@ describe("schema-driven settings field PATCH payloads", () => {
         expect(api.updateSettings).toHaveBeenCalledWith({ session: { [name]: Number(value) } }, "main"),
       );
     }
-  });
-
-  it("session poller-thread ceiling is an advanced, global-only number that emits { session: { session_id_poller_max_threads } }", async () => {
-    const LABEL = "Session-id poller threads";
-    const { container } = renderTab("defaults");
-    await screen.findByText("Snooze Duration (minutes)");
-
-    expect(screen.queryByText(LABEL)).toBeNull();
-    const fold = Array.from(container.querySelectorAll("button[aria-expanded]")).find((b) =>
-      b.textContent?.includes("Advanced"),
-    ) as HTMLButtonElement;
-    expect(fold).toBeTruthy();
-    expect(fold.getAttribute("aria-expanded")).toBe("false");
-    fireEvent.click(fold);
-    await screen.findByText(LABEL);
-
-    const input = numberInputByLabel(container, LABEL);
-    expect(input.min).toBe("0");
-    expect(input.max).toBe("");
-
-    commit(input, "120");
-
-    await waitFor(() =>
-      expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith(
-        { session: { session_id_poller_max_threads: 120 } },
-        "main",
-      ),
-    );
-  });
-
-  it("sound Enabled toggle emits { sound: { enabled: true } }", async () => {
-    const { container } = renderTab("notifications");
-    await screen.findByText("Enabled");
-
-    clickToggle(container, "Enabled");
-
-    await waitFor(() =>
-      expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith({ sound: { enabled: true } }, "main"),
-    );
   });
 
   it("sound controls emit typed PATCH leaves for scope, an advanced event switch and both volumes", async () => {

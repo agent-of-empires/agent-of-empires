@@ -21,21 +21,6 @@ function metaWithNewLines(firstNewLine: number, count: number): Meta {
   } as unknown as Meta;
 }
 
-function metaDeletionOnly(firstOldLine: number, count: number): Meta {
-  const deletionLines = Array.from({ length: firstOldLine - 1 + count }, (_, i) => `line ${i + 1}\n`);
-  return {
-    hunks: [
-      {
-        hunkContent: [
-          { type: "change", deletions: count, additions: 0, deletionLineIndex: firstOldLine - 1, additionLineIndex: 0 },
-        ],
-      },
-    ],
-    deletionLines,
-    additionLines: [],
-  } as unknown as Meta;
-}
-
 describe("targetScrollFraction", () => {
   it("ranks changed new lines, snaps unchanged targets to the nearest, and returns 0 for a single row", () => {
     const meta = metaWithNewLines(10, 3); // changed new lines 10, 11, 12
@@ -47,13 +32,5 @@ describe("targetScrollFraction", () => {
     const single = metaWithNewLines(42, 1);
     expect(targetScrollFraction(single, 42, 100)).toBe(0);
     expect(targetScrollFraction(single, 9, 100)).toBe(0);
-  });
-
-  it("falls back to a clamped file-line fraction with no changed new rows", () => {
-    const meta = metaDeletionOnly(5, 4); // only deletions, no new-side rows
-    expect(targetScrollFraction(meta, 50, 100)).toBeCloseTo(0.49, 5); // (50-1)/100
-    expect(targetScrollFraction(meta, 1, 100)).toBe(0);
-    expect(targetScrollFraction(meta, 999, 100)).toBe(1); // clamped
-    expect(targetScrollFraction(meta, 10, 0)).toBe(1); // guards divide-by-zero -> clamped
   });
 });

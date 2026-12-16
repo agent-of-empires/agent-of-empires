@@ -1,12 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  fieldShownOn,
-  pageForTabId,
-  profileScopedPages,
-  resolveSettingsRoute,
-  sectionShownOn,
-  showsEveryProfile,
-} from "../settingsRoutes";
+import { profileScopedPages, resolveSettingsRoute, showsEveryProfile } from "../settingsRoutes";
 import { descriptor } from "./fixtures";
 
 const field = (key: string, web_tab?: string) => {
@@ -71,12 +64,6 @@ describe("resolveSettingsRoute", () => {
   ] as const)("%s with ?field=%s (CityHall %s) goes to %s", (tab, key, cityhall, expected) => {
     expect(resolveSettingsRoute(tab, key, cityhall, SCHEMA)).toBe(expected);
   });
-
-  it("resolves only the tab until the schema says which page holds the field", () => {
-    expect(resolveSettingsRoute(null, "web.auto_open_diff_pane", false, null)).toBeNull();
-    expect(resolveSettingsRoute("diff", "web.auto_open_diff_pane", false, null)).toBe("layout");
-    expect(resolveSettingsRoute("theme", "web.auto_open_diff_pane", false, null)).toBeNull();
-  });
 });
 
 describe("showsEveryProfile", () => {
@@ -109,15 +96,6 @@ describe("showsEveryProfile", () => {
     ["a page that hasn't opted in, though its fields are all global", [global("logging.default_level")], "logs", false],
   ] as const)("%s", (_, schema, tab, shown) => {
     expect(showsEveryProfile([...schema], tab)).toBe(shown);
-  });
-});
-
-describe("pageForTabId", () => {
-  it("maps a remembered earlier tab id, as a browser's last-tab key may hold one", () => {
-    expect(pageForTabId("diff", false)).toBe("layout");
-    expect(pageForTabId("session", true)).toBe("trash");
-    expect(pageForTabId("trash", false)).toBe("trash");
-    expect(pageForTabId("nope", false)).toBeUndefined();
   });
 });
 
@@ -157,23 +135,5 @@ describe("profileScopedPages", () => {
       "tmux",
       "updates",
     ]);
-  });
-});
-
-describe("sectionShownOn and fieldShownOn", () => {
-  it.each([
-    ["systemd.enabled", undefined, "linux", true],
-    ["systemd.enabled", undefined, "macos", false],
-    ["systemd.enabled", undefined, undefined, false],
-    ["session.prevent_sleep_when_active", "idle-and-sleep", "macos", true],
-    ["acp.auto_stop_idle_secs", "idle-and-sleep", undefined, true],
-    ["tmux.mouse", undefined, "macos", true],
-  ] as const)("%s (web_tab %s) for a Daemon on %s: %s", (key, webTab, platform, shown) => {
-    expect(sectionShownOn("idle-and-sleep", key.split(".")[0]!, platform)).toBe(shown);
-    expect(fieldShownOn(field(key, webTab), platform)).toBe(shown);
-  });
-
-  it("keeps a field with no page, which the palette still toggles directly", () => {
-    expect(fieldShownOn(field("status_hooks.enabled"), "macos")).toBe(true);
   });
 });

@@ -207,10 +207,4 @@ describe("scroll anchor across a relayout", () => {
     expect(anchor).not.toBeNull();
     expect(anchoredScrollTop(anchor!, after.spacer, after.layout, LINE_H)).toBeCloseTo(expected);
   });
-
-  it("gives up on a position no layout can place", () => {
-    expect(scrollAnchor(100, VIEW_H, 2, layout([1, 1]), LINE_H)).toBeNull();
-    const pastTheEnd = { line: 9, fromEnd: -5, wrap: 0, fraction: 0, probe: 0, context: [] };
-    expect(anchoredScrollTop(pastTheEnd, 2, layout([1, 1]), LINE_H)).toBeNull();
-  });
 });

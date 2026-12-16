@@ -212,8 +212,7 @@ test.describe("Diff multi-repo subfolder folding", () => {
 });
 
 // #970: the `vs <ref>` chip in the file-list header opens a branch typeahead and
-// selecting one PATCHes /diff-base. Typeahead filtering and reset are pinned in
-// DiffFileList.test.tsx.
+// selecting one PATCHes /diff-base. Reset is pinned in DiffFileList.test.tsx.
 test.describe("Diff base override (#970)", () => {
   const chip = (page: Page, base?: string) =>
     page.getByRole("button", {

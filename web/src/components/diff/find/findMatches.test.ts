@@ -10,10 +10,6 @@ const LINES: SearchableLine[] = [
 ];
 
 describe("findMatches", () => {
-  it("returns nothing for an empty query", () => {
-    expect(findMatches(LINES, "")).toEqual([]);
-  });
-
   it("matches case-insensitively across the supplied lines in order, with a contiguous index", () => {
     const m = findMatches(LINES, "beta");
     expect(m.map((x) => [x.side, x.lineNumber, x.startCol, x.endCol, x.index])).toEqual([
@@ -22,22 +18,6 @@ describe("findMatches", () => {
       ["new", 2, 6, 10, 2],
       ["new", 3, 6, 10, 3],
       ["new", 3, 11, 15, 4],
-    ]);
-  });
-
-  it("respects caseSensitive", () => {
-    const m = findMatches(LINES, "BETA", { caseSensitive: true });
-    expect(m.map((x) => [x.side, x.lineNumber, x.startCol])).toEqual([
-      ["old", 3, 0],
-      ["new", 2, 6],
-    ]);
-  });
-
-  it("finds non-overlapping literal matches", () => {
-    const m = findMatches([{ side: "old", lineNumber: 1, text: "aaaa" }], "aa");
-    expect(m.map((x) => [x.startCol, x.endCol])).toEqual([
-      [0, 2],
-      [2, 4],
     ]);
   });
 

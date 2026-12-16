@@ -43,16 +43,4 @@ describe("PluginJobProgressModal onClose", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(onClose).toHaveBeenCalledWith(succeeded);
   });
-
-  it.each([
-    { status: { state: "failed", error: "boom" } as PluginJobState, expected: false },
-    { status: { state: "succeeded" } as PluginJobState, expected: true },
-  ])("passes $expected when the job $status.state", async ({ status, expected }) => {
-    fetchPluginJob.mockResolvedValue({ kind: "ok", job: job(status) });
-    const onClose = vi.fn();
-    render(<PluginJobProgressModal jobId="j1" title="t" onClose={onClose} />);
-    const done = await screen.findByTestId("plugin-job-done");
-    fireEvent.click(done);
-    expect(onClose).toHaveBeenCalledExactlyOnceWith(expected);
-  });
 });

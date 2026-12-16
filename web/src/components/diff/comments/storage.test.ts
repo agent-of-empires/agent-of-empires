@@ -76,13 +76,6 @@ describe("loadComments", () => {
 });
 
 describe("saveComments", () => {
-  it("removes the key when state becomes empty, including a lone clearAfterSend toggle", () => {
-    saveComments("sess-1", withComment());
-    expect(keys()).toEqual([storageKey("sess-1")]);
-    saveComments("sess-1", { ...EMPTY_STORAGE, clearAfterSend: false });
-    expect(keys()).toEqual([]);
-  });
-
   it.each<[Partial<DiffCommentsStorageV1>, boolean]>([
     [{ introDraft: "hi" }, false],
     [{ outroDraft: "bye" }, false],

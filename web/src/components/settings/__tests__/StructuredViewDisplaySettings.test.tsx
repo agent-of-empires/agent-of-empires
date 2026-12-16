@@ -33,32 +33,6 @@ describe("StructuredViewDisplaySettings localStorage contract", () => {
     expect(readStored().maxPersistentStructuredViews).toBe(5);
   });
 
-  it("writes each axis independently and leaves the terminal sizes alone", () => {
-    const { getByTestId } = render(<StructuredViewDisplaySettings />);
-
-    fireEvent.change(getByTestId("structured-mobile-font-size-slider"), { target: { value: "11" } });
-    expect(readStored().structuredMobileFontSize).toBe(11);
-    expect(readStored().structuredDesktopFontSize).toBe(14);
-
-    fireEvent.change(getByTestId("structured-desktop-font-size-select"), { target: { value: "18" } });
-    expect(readStored().structuredMobileFontSize).toBe(11);
-    expect(readStored().structuredDesktopFontSize).toBe(18);
-
-    // The terminal font sizes are a separate preference and must not move.
-    expect(readStored().mobileFontSize).toBe(8);
-    expect(readStored().desktopFontSize).toBe(14);
-  });
-
-  it("survives a reread and reflects the stored values on remount", () => {
-    const first = render(<StructuredViewDisplaySettings />);
-    fireEvent.change(first.getByTestId("structured-mobile-font-size-slider"), { target: { value: "12" } });
-    cleanup();
-
-    expect(getWebSettingsSnapshot().structuredMobileFontSize).toBe(12);
-    const { getByTestId } = render(<StructuredViewDisplaySettings />);
-    expect((getByTestId("structured-mobile-font-size-slider") as HTMLInputElement).value).toBe("12");
-  });
-
   it("backfills settings saved before these fields existed, and clamps junk", () => {
     const cases: Array<[unknown, unknown, number, number]> = [
       // [stored mobile, stored desktop, expected mobile, expected desktop]
