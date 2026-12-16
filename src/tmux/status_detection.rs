@@ -16,6 +16,12 @@ fn has_builtin_pane_detector(agent: &crate::agents::AgentDef) -> bool {
     )
 }
 
+/// Whether `tool` is a bundled launch fallback with no pane parser of its own.
+pub(crate) fn is_bundled_fallback_without_pane_detector(tool: &str) -> bool {
+    crate::plugin::bundled_agents::definition(tool)
+        .is_some_and(|agent| !has_builtin_pane_detector(agent))
+}
+
 /// Configured rules for `(profile, tool)` outrank the built-in detector.
 pub fn detect_status_from_content_in(profile: &str, content: &str, tool: &str) -> Status {
     // capture-pane runs with -e, so colors would split plain substring matches.
@@ -3190,6 +3196,16 @@ Final prose line.\n";
     #[serial_test::serial(hook_base)]
     fn declared_rules_reach_a_bundled_fallback_without_a_pane_parser() {
         use crate::tmux::detect::DeclaredRule;
+        let _app = crate::session::test_support::isolate_app_dir();
+        struct RestoreDeclared(Option<Vec<(String, Vec<DeclaredRule>)>>);
+        impl Drop for RestoreDeclared {
+            fn drop(&mut self) {
+                if let Some(previous) = self.0.take() {
+                    crate::tmux::detect::install_declared_pane_rules(previous);
+                }
+            }
+        }
+        let _restore = RestoreDeclared(Some(crate::tmux::detect::declared_pane_rules()));
         assert!(!has_pane_detector("pane-rules-test", "omp"));
         assert_eq!(
             detect_status_from_content_in("pane-rules-test", "Working (5s)", "omp"),
@@ -3208,7 +3224,6 @@ Final prose line.\n";
             detect_status_from_content_in("pane-rules-test", "Working (5s)", "omp"),
             Status::Running
         );
-        crate::tmux::detect::install_declared_pane_rules(Vec::new());
     }
 
     #[test]

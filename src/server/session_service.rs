@@ -3729,15 +3729,22 @@ fn pane_accepts_automatic_input(
     let markers = instance.ready_markers();
     if markers.is_empty() {
         // No marker says the box is drawn, but a status rule can still show the
-        // agent parked on a question for a person: never type into that. Without
-        // any pane detector, a dialog cannot be ruled out, so hold the prompt too.
+        // agent parked on a question for a person: never type into that. A bundled
+        // fallback without a pane detector cannot rule out a dialog either, so hold
+        // its prompt; a launch-only plugin agent keeps the documented allowance.
         match instance.detect_pane_now(
             &instance.source_profile,
             tmux,
             Some((&capture, 0)),
             Some(pane),
         ) {
-            Some((Some(crate::session::Status::Waiting), _)) | None => {
+            Some((Some(crate::session::Status::Waiting), _)) => {
+                return Err(TerminalPromptBlocker::AgentWaiting.into());
+            }
+            None if crate::tmux::status_detection::is_bundled_fallback_without_pane_detector(
+                &instance.tool,
+            ) =>
+            {
                 return Err(TerminalPromptBlocker::AgentWaiting.into());
             }
             _ => {}
