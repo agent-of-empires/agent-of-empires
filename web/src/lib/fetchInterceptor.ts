@@ -15,14 +15,21 @@ export const LOGIN_REQUIRED_EVENT = "aoe:login-required";
 /** A sensitive route needs a fresh passphrase (`403 elevation_required`). */
 export const ELEVATION_REQUIRED_EVENT = "aoe:elevation-required";
 
-/** Classify a 401 body without consuming it. Non-401 returns null. */
+/** Classify a 401 body without consuming it. Null for another status, or a body that was cut off. */
 export async function classifyAuthError(res: Response): Promise<"login_required" | "unauthorized" | null> {
   if (res.status !== 401) return null;
+  let body: string;
   try {
-    const data = (await res.clone().json()) as { error?: unknown };
-    if (data && data.error === "login_required") return "login_required";
+    body = await res.clone().text();
   } catch {
-    // Not JSON or already consumed: unauthorized.
+    // Showing LoginPage aborts the dashboard's reads; an unread reason must not count as a dead token.
+    return null;
+  }
+  try {
+    const data = JSON.parse(body) as { error?: unknown } | null;
+    if (data?.error === "login_required") return "login_required";
+  } catch {
+    // Not JSON: unauthorized.
   }
   return "unauthorized";
 }
