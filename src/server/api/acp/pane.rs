@@ -133,18 +133,22 @@ impl PaneApprovals {
     }
 
     /// Recover the decision a durable reply file carries when the record written with
-    /// it was lost. The reply is already durable, so only memory needs the entry.
-    fn recover(&self, session: &str, nonce: &str, choice: IntegrationApprovalChoice) -> Settled {
+    /// it was lost. The reply is already durable, so only memory needs the entry. If
+    /// the Session already holds another prompt's settled decision, the newer prompt
+    /// wins and nothing is recovered.
+    fn recover(
+        &self,
+        session: &str,
+        nonce: &str,
+        choice: IntegrationApprovalChoice,
+    ) -> Option<Settled> {
         let at_ms = u64::try_from(crate::time::Timestamp::now().as_millis()).unwrap_or(0);
         let mut settled = self
             .settled
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = settled
-            .get(session)
-            .filter(|settled| settled.nonce == nonce)
-        {
-            return existing.clone();
+        if let Some(existing) = settled.get(session) {
+            return (existing.nonce == nonce).then(|| existing.clone());
         }
         let entry = Settled {
             nonce: nonce.to_string(),
@@ -153,7 +157,7 @@ impl PaneApprovals {
             at_ms,
         };
         settled.insert(session.to_string(), entry.clone());
-        entry
+        Some(entry)
     }
 
     /// Mark the accepted decision's wake as delivered, so its prompt leaves the row.
@@ -260,10 +264,15 @@ pub(crate) fn published(instance: &Instance, approvals: &PaneApprovals) -> Optio
         return None;
     };
     let nonce = agent_integration::prompt_nonce(&snapshot, &prompt);
-    let settled = approvals.entry(&instance.id, &nonce).or_else(|| {
-        let choice = agent_integration::published_reply_choice(instance, &snapshot, &prompt)?;
-        Some(approvals.recover(&instance.id, &nonce, choice))
-    });
+    let settled = match approvals.entry(&instance.id, &nonce) {
+        Some(settled) => Some(settled),
+        None => {
+            let choice = agent_integration::published_reply_choice(instance, &snapshot, &prompt)?;
+            // A newer prompt's decision recorded in the meantime wins; do not show
+            // the older reply over it.
+            Some(approvals.recover(&instance.id, &nonce, choice)?)
+        }
+    };
     let (accepted_decision, retry) = match settled {
         Some(settled) if settled.woken => return None,
         Some(settled) => (Some(decision_value(settled.choice).to_string()), true),
@@ -328,7 +337,7 @@ pub(crate) fn resolve(
     let answering = approvals.answering();
     let settled = approvals.entry(&instance.id, nonce).or_else(|| {
         let accepted = agent_integration::published_reply_choice(instance, &snapshot, &prompt)?;
-        Some(approvals.recover(&instance.id, nonce, accepted))
+        approvals.recover(&instance.id, nonce, accepted)
     });
     if let Some(settled) = settled {
         if settled.choice != choice {
@@ -500,6 +509,29 @@ mod tests {
         assert_eq!(
             kept, MAX_SETTLED,
             "the file keeps a bounded number of answers"
+        );
+    }
+
+    #[test]
+    fn recovering_an_older_reply_never_replaces_a_newer_prompt() {
+        let approvals = PaneApprovals::default();
+        approvals.record("s-1", "pane-bbb", IntegrationApprovalChoice::Allow);
+        assert!(
+            approvals
+                .recover("s-1", "pane-aaa", IntegrationApprovalChoice::Deny)
+                .is_none(),
+            "the older reply must not overwrite the newer prompt"
+        );
+        assert_eq!(
+            approvals.settled("s-1", "pane-bbb"),
+            Some(IntegrationApprovalChoice::Allow)
+        );
+        assert_eq!(approvals.settled("s-1", "pane-aaa"), None);
+        assert!(
+            approvals
+                .recover("s-1", "pane-bbb", IntegrationApprovalChoice::Allow)
+                .is_some(),
+            "the same prompt's recovery is returned"
         );
     }
 

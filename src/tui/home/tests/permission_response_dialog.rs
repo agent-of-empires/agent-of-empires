@@ -129,6 +129,31 @@ fn structured_session_reuses_the_permission_dialog() {
 
 #[test]
 #[serial]
+fn a_wake_retry_offers_only_the_accepted_choice() {
+    let mut env = create_test_env_empty();
+    let id = add_session_with_tool(&mut env.view, "session-one", "claude");
+    env.view
+        .mutate_instance(&id, |inst| inst.view = crate::session::View::Structured);
+    let nonce = test_nonce();
+    let mut approval = pending(&nonce);
+    approval[0].accepted_decision = Some("Deny".to_string());
+    approval[0].retry = true;
+    env.view
+        .structured_pending_approvals
+        .insert(id.clone(), approval);
+    env.view.selected_session = Some(id.clone());
+
+    let _ = env.view.handle_key(key(KeyCode::Char('a')), None);
+    assert!(env.view.permission_response_dialog.is_some());
+    // Allow is not an offered choice for a Deny retry.
+    let _ = env.view.handle_key(key(KeyCode::Char('a')), None);
+    assert!(env.view.permission_response_dialog.is_some());
+    let _ = env.view.handle_key(key(KeyCode::Enter), None);
+    assert!(env.view.permission_response_dialog.is_none());
+}
+
+#[test]
+#[serial]
 fn choice_list_approval_is_routed_to_the_structured_view() {
     let mut env = create_test_env_empty();
     let id = add_session_with_tool(&mut env.view, "session-one", "claude");

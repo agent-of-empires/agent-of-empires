@@ -8098,13 +8098,24 @@ impl HomeView {
                 return;
             }
             self.session_dialog_target = self.selected_dialog_target();
-            self.permission_response_dialog =
-                Some(crate::tui::dialogs::PermissionResponseDialog::structured(
+            let dialog = match (approval.retry, approval.accepted_decision.as_deref()) {
+                (true, Some(accepted)) => {
+                    crate::tui::dialogs::PermissionResponseDialog::structured_retry(
+                        &title,
+                        &approval.tool_name,
+                        &approval.target,
+                        approval.destructive,
+                        accepted,
+                    )
+                }
+                _ => crate::tui::dialogs::PermissionResponseDialog::structured(
                     &title,
                     &approval.tool_name,
                     &approval.target,
                     approval.destructive,
-                ));
+                ),
+            };
+            self.permission_response_dialog = Some(dialog);
             self.pending_permission_response = Some(PermissionResponseTarget::Structured {
                 session_id: id,
                 nonce: approval.nonce,

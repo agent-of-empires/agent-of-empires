@@ -91,8 +91,6 @@ pub struct PermissionResponseDialog {
     session_title: String,
     choices: Vec<(&'static str, PermissionResponseChoice)>,
     focused: usize,
-    /// Whether `choices` includes `AllowAlways`, computed once in `new`.
-    supports_allow_always: bool,
     detail: Option<ApprovalDetail>,
     /// Horizontal cell offset into an integration title.
     title_scroll: usize,
@@ -141,6 +139,37 @@ impl PermissionResponseDialog {
         )
     }
 
+    /// A wake retry for the decision already accepted, so only that choice is offered.
+    pub fn structured_retry(
+        session_title: &str,
+        tool_name: &str,
+        target: &str,
+        destructive: bool,
+        accepted: &str,
+    ) -> Self {
+        let choices = match accepted {
+            "Allow" => vec![("Allow", PermissionResponseChoice::Allow)],
+            "AllowAlways" => vec![("Allow Always", PermissionResponseChoice::AllowAlways)],
+            "Deny" => vec![("Deny", PermissionResponseChoice::Deny)],
+            _ => ALL_CHOICES.to_vec(),
+        };
+        let mut dialog = Self::build(
+            session_title,
+            false,
+            Some(ApprovalDetail::Structured {
+                tool_name: tool_name.to_owned(),
+                target: target.to_owned(),
+                destructive,
+            }),
+        );
+        dialog.choices = choices;
+        dialog
+    }
+
+    fn offers(&self, choice: PermissionResponseChoice) -> bool {
+        self.choices.iter().any(|(_, offered)| *offered == choice)
+    }
+
     fn build(
         session_title: &str,
         supports_allow_always: bool,
@@ -156,7 +185,6 @@ impl PermissionResponseDialog {
             session_title: session_title.to_string(),
             choices,
             focused: 0,
-            supports_allow_always,
             detail,
             title_scroll: 0,
             title_page_size: 1,
@@ -216,12 +244,16 @@ impl PermissionResponseDialog {
                 DialogResult::Continue
             }
             // a/d mirror structured_view/input.rs; A offered only when the
-            // agent has allow_always.
-            KeyCode::Char('a') => DialogResult::Submit(PermissionResponseChoice::Allow),
-            KeyCode::Char('A') if self.supports_allow_always => {
+            // agent has allow_always, and a retry offers only its accepted choice.
+            KeyCode::Char('a') if self.offers(PermissionResponseChoice::Allow) => {
+                DialogResult::Submit(PermissionResponseChoice::Allow)
+            }
+            KeyCode::Char('A') if self.offers(PermissionResponseChoice::AllowAlways) => {
                 DialogResult::Submit(PermissionResponseChoice::AllowAlways)
             }
-            KeyCode::Char('d') | KeyCode::Char('D') => {
+            KeyCode::Char('d') | KeyCode::Char('D')
+                if self.offers(PermissionResponseChoice::Deny) =>
+            {
                 DialogResult::Submit(PermissionResponseChoice::Deny)
             }
             _ => DialogResult::Continue,
@@ -322,11 +354,18 @@ impl PermissionResponseDialog {
             paint_hover_bg(frame, rect, theme.selection);
         }
 
-        let mut hint = String::from("a=allow");
-        if self.supports_allow_always {
-            hint.push_str("  A=always");
+        let mut keys = Vec::new();
+        if self.offers(PermissionResponseChoice::Allow) {
+            keys.push("a=allow");
         }
-        hint.push_str("  d=deny  Esc=cancel");
+        if self.offers(PermissionResponseChoice::AllowAlways) {
+            keys.push("A=always");
+        }
+        if self.offers(PermissionResponseChoice::Deny) {
+            keys.push("d=deny");
+        }
+        keys.push("Esc=cancel");
+        let mut hint = keys.join("  ");
         if can_page_title {
             hint.push_str("  PgUp/Dn:title");
         }
@@ -388,6 +427,38 @@ mod tests {
         assert!(matches!(
             dialog().handle_key(key(KeyCode::Esc)),
             DialogResult::Cancel
+        ));
+    }
+
+    #[test]
+    fn a_wake_retry_offers_only_its_accepted_choice() {
+        let mut retry =
+            PermissionResponseDialog::structured_retry("test", "Bash", "echo hi", false, "Deny");
+        assert_eq!(retry.choices.len(), 1);
+        assert_eq!(retry.choices[0].1, PermissionResponseChoice::Deny);
+        assert!(matches!(
+            retry.handle_key(key(KeyCode::Char('a'))),
+            DialogResult::Continue
+        ));
+        assert!(matches!(
+            retry.handle_key(key(KeyCode::Char('d'))),
+            DialogResult::Submit(PermissionResponseChoice::Deny)
+        ));
+        assert!(matches!(
+            retry.handle_key(key(KeyCode::Enter)),
+            DialogResult::Submit(PermissionResponseChoice::Deny)
+        ));
+
+        let mut retry =
+            PermissionResponseDialog::structured_retry("test", "Bash", "echo hi", false, "Allow");
+        assert_eq!(retry.choices.len(), 1);
+        assert!(matches!(
+            retry.handle_key(key(KeyCode::Char('d'))),
+            DialogResult::Continue
+        ));
+        assert!(matches!(
+            retry.handle_key(key(KeyCode::Enter)),
+            DialogResult::Submit(PermissionResponseChoice::Allow)
         ));
     }
 

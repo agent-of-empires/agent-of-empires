@@ -1454,7 +1454,7 @@ answers one. A `plugin` approval is published on the Session row's
 `pending_approvals` under a nonce, and answered with
 `POST /api/sessions/{id}/acp/approvals/{nonce}`: the Daemon writes the plugin's
 reply file and sends its declared keys into the pane. That answer is `204` when
-the reply is written, `404` with `pending_target_gone` when nothing is pending
+the reply is published and the plugin's wake keys reach the pane, `404` with `pending_target_gone` when nothing is pending
 under the nonce, `409` when the prompt cannot take that answer, and `503` when
 the plugin's report cannot be read, which writes nothing and can be retried.
 A prompt takes one answer: the Daemon records the decision it published and
