@@ -289,10 +289,13 @@ manifest declares pane rules for activity, pinned errors and blocking dialogs,
 including question dialogs that stay waiting while paging hides the selected
 option. Without that integration, AoE keeps OMP's launch contract but reads no
 pane-derived status for OMP, and the session shows the fallback definition's
-default status. Working state that appears only in the terminal title is not
-represented by declared pane rules, so it is not available while the plugin's
-report is missing or stale. Use the explicit status rules above when a custom
-OMP setup needs different matching.
+default status. A markerless OMP session can still launch without the plugin,
+but when the Daemon cannot obtain a detector result, an initial Prompt is
+recorded as `agent_waiting` and is not retried: submit the retained Prompt
+directly in the Terminal view once OMP is ready. Working state that appears only
+in the terminal title is not represented by declared pane rules, so it is not
+available while the plugin's report is missing or stale. Use the explicit status
+rules above when a custom OMP setup needs different matching.
 
 ### Running a custom agent in the structured view
 

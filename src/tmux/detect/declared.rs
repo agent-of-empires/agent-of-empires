@@ -27,6 +27,17 @@ struct Registry {
 
 static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
 
+/// The declared rules currently installed, for tests that restore prior state.
+#[cfg(test)]
+pub(super) fn snapshot() -> Vec<(String, Vec<DeclaredRule>)> {
+    let registry = REGISTRY.lock().unwrap_or_else(|error| error.into_inner());
+    registry
+        .agents
+        .iter()
+        .map(|(agent, (rules, _))| (agent.clone(), rules.clone()))
+        .collect()
+}
+
 /// Replaces every declared agent's detector. An agent left out stops being read
 /// from its pane, and one whose rules do not compile keeps no detector.
 pub fn install(declarations: Vec<(String, Vec<DeclaredRule>)>) {

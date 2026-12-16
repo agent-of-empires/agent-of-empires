@@ -209,6 +209,12 @@ pub fn install_declared_pane_rules(declarations: Vec<(String, Vec<DeclaredRule>)
     declared::install(declarations);
 }
 
+/// The declared pane rules currently installed, for tests that restore them.
+#[cfg(test)]
+pub fn declared_pane_rules() -> Vec<(String, Vec<DeclaredRule>)> {
+    declared::snapshot()
+}
+
 /// Detection from an agent's declared pane rules alone, `None` when it declares
 /// none, so a caller can keep its own detector for every other agent.
 pub fn declared_detection<'a>(agent: &str, screen: &'a str) -> Option<Detection<'a>> {
