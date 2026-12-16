@@ -4750,9 +4750,8 @@ async fn prepare_agent_session_inner(
                         generation,
                         None,
                     );
-                }
-                if let Some(refused) = outcome.as_ref().err().and_then(|error| {
-                    error.downcast_ref::<crate::session::storage::RefusedLaunchRelease>()
+                } else if let Some(refused) = outcome.as_ref().err().and_then(|error| {
+                    error.downcast_ref::<crate::session::RefusedLaunchRelease>()
                 }) {
                     native.defer_lifecycle_release(
                         started.id.clone(),

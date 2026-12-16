@@ -2276,7 +2276,9 @@ fn dispatch_batch(
             break;
         }
         let is_resize = matches!(action, TmuxAction::Resize { .. });
-        match dispatch_input(tmux_name, &action, input_pane, Some(resize_owner), lease) {
+        match dispatch_input(tmux_name, &action, input_pane, Some(resize_owner), || {
+            lease.is_valid()
+        }) {
             Ok(()) if is_resize => resize_result = ResizeDispatchResult::Succeeded,
             Ok(()) => {}
             Err(err) => {
@@ -2321,7 +2323,7 @@ fn dispatch_input(
     action: &TmuxAction,
     pane: Option<&crate::session::LegacyToolObservation>,
     resize_owner: Option<&str>,
-    lease: &crate::tui::session_feed::NativeLease,
+    lease_valid: impl Fn() -> bool,
 ) -> anyhow::Result<()> {
     use crate::tmux::Session;
     if let TmuxAction::Resize { cols, rows } = action {
@@ -2337,7 +2339,7 @@ fn dispatch_input(
     let pane = pane.ok_or(crate::session::LifecycleReservationError::Superseded)?;
     let authorize = || {
         anyhow::ensure!(
-            lease.is_valid(),
+            lease_valid(),
             crate::session::LifecycleReservationError::Superseded
         );
         Ok(())
@@ -2410,7 +2412,7 @@ pub(super) fn send_key_oneshot(
                 if !lease.is_valid() {
                     return Ok(());
                 }
-                dispatch_input(&tmux_name, &action, Some(&pane), None, &lease)
+                dispatch_input(&tmux_name, &action, Some(&pane), None, || lease.is_valid())
             });
             if let Err(err) = sent {
                 tracing::warn!(
@@ -2606,14 +2608,14 @@ mod tests {
             &TmuxAction::Literal("FRESH".into()),
             Some(&fresh),
             None,
-            &lease,
+            || lease.is_valid(),
         )?;
         dispatch_input(
             guard.name(),
             &TmuxAction::Named("Enter".into()),
             Some(&fresh),
             None,
-            &lease,
+            || lease.is_valid(),
         )?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
@@ -2659,13 +2661,7 @@ mod tests {
                 count: 3,
             },
         ] {
-            dispatch_input(
-                guard.name(),
-                &action,
-                Some(&receipt),
-                None,
-                &crate::tui::session_feed::NativeLease::valid_for_test(),
-            )?;
+            dispatch_input(guard.name(), &action, Some(&receipt), None, || true)?;
         }
         wait_until("raw input received", timeout, || {
             session
@@ -3711,14 +3707,7 @@ mod tests {
         let name = "aoe_test_missing_live_resize";
         let action = TmuxAction::Resize { cols: 80, rows: 24 };
         assert!(
-            dispatch_input(
-                name,
-                &action,
-                None,
-                Some("test-owner"),
-                &crate::tui::session_feed::NativeLease::valid_for_test()
-            )
-            .is_err(),
+            dispatch_input(name, &action, None, Some("test-owner"), || true,).is_err(),
             "the bounded resize path must expose failure"
         );
 
