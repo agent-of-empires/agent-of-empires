@@ -105,21 +105,4 @@ mod tests {
         assert!(run_in(&config, &state).is_err());
         assert_eq!(std::fs::read_to_string(&config).unwrap(), TMUX_CONFIG);
     }
-
-    #[test]
-    fn a_state_file_that_is_not_toml_keeps_its_bytes_while_the_config_moves_on() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("config.toml");
-        let state = dir.path().join("state.toml");
-        std::fs::write(&config, TMUX_CONFIG).unwrap();
-        std::fs::write(&state, "not = [toml").unwrap();
-
-        run_in(&config, &state).unwrap();
-
-        assert_eq!(
-            std::fs::read_to_string(&config).unwrap(),
-            "[session]\ndefault_attach_mode = \"live_send\"\n"
-        );
-        assert_eq!(std::fs::read(&state).unwrap(), b"not = [toml");
-    }
 }

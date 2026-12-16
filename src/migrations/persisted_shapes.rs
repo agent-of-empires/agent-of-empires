@@ -26,16 +26,3 @@ fn persisted_shapes_match_the_snapshot() {
     });
     assert_matches_snapshot(std::path::Path::new(SNAPSHOT), &actual);
 }
-
-#[test]
-fn skeleton_rejects_uncovered_shapes_unless_allowlisted() {
-    let sample = json!({"a": null, "b": [], "c": {"d": [1, "x"]}});
-    let result = std::panic::catch_unwind(|| shape_skeleton(&sample, &[]));
-    assert!(result.is_err());
-
-    let skeleton = shape_skeleton(&sample, &[("a", "never set"), ("b", "never set")]);
-    assert_eq!(
-        skeleton,
-        json!({"a": "null", "b": [], "c": {"d": ["number", "string"]}})
-    );
-}

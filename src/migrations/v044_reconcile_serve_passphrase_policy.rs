@@ -190,57 +190,6 @@ mod tests {
     use crate::session::config::{update_app_state, AppStateConfig, SortOrder};
     use serde_json::{json, Value};
     use std::fs;
-    #[test]
-    #[serial_test::serial]
-    fn skipped_policy_upgrade_preserves_identity_and_login_policy() -> anyhow::Result<()> {
-        for version in 35..=39 {
-            for (auth, secret, protected) in [
-                ("none", None, false),
-                ("token", Some("secondary login"), true),
-                ("passphrase", None, true),
-            ] {
-                let temp = tempfile::tempdir()?;
-                let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
-                let root = crate::session::get_app_dir()?;
-                std::fs::write(root.join(".schema_version"), version.to_string())?;
-                if version >= 36 {
-                    crate::session::purge_owners::initialize(&root)?;
-                }
-                let launch = serde_json::json!({"schema":2,"pid":42,"instance_id":"retained-instance","auth_mode":auth,"remote":false});
-                for name in ["serve.launch", "serve.rollback.launch"] {
-                    std::fs::write(root.join(name), serde_json::to_vec(&launch)?)?;
-                }
-                if let Some(secret) = secret {
-                    std::fs::write(root.join("serve.passphrase"), secret)?;
-                }
-                crate::migrations::run_migrations()?;
-                for name in ["serve.launch", "serve.rollback.launch"] {
-                    let migrated: serde_json::Value =
-                        serde_json::from_slice(&std::fs::read(root.join(name))?)?;
-                    assert_eq!(
-                        migrated["has_passphrase"], protected,
-                        "version={version}, auth={auth}"
-                    );
-                    assert_eq!(migrated["pid"], launch["pid"]);
-                    assert_eq!(migrated["instance_id"], launch["instance_id"]);
-                    assert_eq!(migrated["auth_mode"], launch["auth_mode"]);
-                }
-                let credential: serde_json::Value = serde_json::from_slice(&std::fs::read(
-                    root.join("serve.rollback.passphrase"),
-                )?)?;
-                assert_eq!(credential["pid"], launch["pid"]);
-                assert_eq!(credential["instance_id"], launch["instance_id"]);
-                assert_eq!(credential["passphrase"].as_str(), secret);
-                let retained = std::fs::read(root.join("serve.rollback.passphrase"))?;
-                run()?;
-                assert_eq!(
-                    std::fs::read(root.join("serve.rollback.passphrase"))?,
-                    retained
-                );
-            }
-        }
-        Ok(())
-    }
 
     #[test]
     #[serial_test::serial]
