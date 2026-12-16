@@ -209,7 +209,16 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs, editTabsError =
     });
   };
 
-  const reload = async () => setProfiles(await fetchProfiles());
+  // Each action's list read is numbered, and one answered after a newer read was asked for is dropped: it would bring
+  // back what the newer action removed. The first load and its Try again come before any action, so they aren't.
+  const listReads = useRef(0);
+  const readProfiles = async () => {
+    const read = ++listReads.current;
+    const list = await fetchProfiles();
+    if (read === listReads.current) setProfiles(list);
+    return list;
+  };
+  const reload = async () => void (await readProfiles());
 
   // Try again after a failed first load selects as the first load does: the Profile a reload reopens, else the default.
   const showLoaded = (list: ProfileInfo[]) => {
@@ -271,6 +280,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs, editTabsError =
     setError(null);
   };
 
+  const submission = useRef(0);
   const closeInput = () => {
     setNameInput(null);
     setError(null);
@@ -283,6 +293,8 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs, editTabsError =
     if (trimmed === from) return closeInput();
     const invalid = validateProfileName(trimmed);
     if (invalid) return setError(invalid);
+    // A submission that finishes after a newer one leaves the form, and its error, to that one.
+    const mine = ++submission.current;
     await once(from !== null ? `rename:${from}` : `create:${trimmed}`, () =>
       leave(from !== null ? `${refusedSave(from)}wasn't renamed.` : stillOpen(), async (here) => {
         if (!(await (from !== null ? renameProfile(from, trimmed) : createProfile(trimmed)))) {
@@ -290,7 +302,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs, editTabsError =
         }
         profileNamed(trimmed);
         if (from !== null) await onRenamed();
-        closeInput();
+        if (submission.current === mine) closeInput();
         await reload();
         selectAfter(here, from, trimmed);
         if (!here()) return;
@@ -311,8 +323,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs, editTabsError =
         }
         setError(null);
         forgetDeletedProfile(name);
-        const list = await fetchProfiles();
-        setProfiles(list);
+        const list = await readProfiles();
         selectAfter(here, name, list.find((p) => p.is_default)?.name ?? list[0]?.name ?? "");
         // The history entry names the deleted Profile at any width, so step back to the list as a phone's Back would.
         if (named && here()) navigate(-1);

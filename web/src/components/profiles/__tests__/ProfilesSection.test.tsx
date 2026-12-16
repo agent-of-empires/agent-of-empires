@@ -1421,6 +1421,70 @@ describe("ProfilesSection", () => {
     expect(api.queryByText(/Couldn't delete/)).toBeNull();
   });
 
+  /** Holds each list read with the list as it stood when asked for; `answer` resolves one. */
+  function holdListReads() {
+    const reads: Array<{ answer: () => void }> = [];
+    const others = fetchSpy.getMockImplementation()!;
+    fetchSpy.mockImplementation((input, init) => {
+      if (String(input) !== "/api/profiles" || (init?.method ?? "GET") !== "GET") return others(input, init);
+      const list = profileList;
+      return new Promise((resolve) => reads.push({ answer: () => resolve(jsonResponse(list)) }));
+    });
+    return reads;
+  }
+
+  it("keeps a second delete's list when the first delete's older list read answers after it", async () => {
+    wide();
+    const qa = { name: "qa", is_default: false, description: "" };
+    const ops = { name: "ops", is_default: false, description: "" };
+    profileList = [...TWO_PROFILES, qa, ops];
+    const api = await mountAndSelectWork();
+    const reads = holdListReads();
+    fireEvent.click(api.getByRole("button", { name: "Delete" }));
+    profileList = [TWO_PROFILES[0], qa, ops];
+    fireEvent.click(api.getByRole("button", { name: "Delete work" }));
+    await waitFor(() => expect(reads).toHaveLength(1));
+    fireEvent.click(within(profilesGroup(api)).getByRole("button", { name: "qa" }));
+    await waitFor(() => api.getByRole("button", { name: "Rename qa" }));
+    fireEvent.click(api.getByRole("button", { name: "Delete" }));
+    profileList = [TWO_PROFILES[0], ops];
+    fireEvent.click(api.getByRole("button", { name: "Delete qa" }));
+    await waitFor(() => expect(reads).toHaveLength(2));
+    await act(async () => reads[1]!.answer());
+    await waitFor(() => expect(within(profilesGroup(api)).queryByRole("button", { name: "qa" })).toBeNull());
+    await act(async () => reads[0]!.answer());
+    await act(async () => {});
+    expect(
+      within(profilesGroup(api)).queryByRole("button", { name: "qa" }),
+      "the older read brought qa back",
+    ).toBeNull();
+  });
+
+  it("keeps a newer Create's form and error when an older Create succeeds after it", async () => {
+    let created: () => void = () => {};
+    const others = fetchSpy.getMockImplementation()!;
+    fetchSpy.mockImplementation((input, init) => {
+      if (String(input) !== "/api/profiles" || init?.method !== "POST") return others(input, init);
+      const { name } = JSON.parse(init.body as string) as { name: string };
+      if (name === "main") return Promise.resolve(jsonResponse({ error: "exists" }, 409));
+      return new Promise((resolve) => (created = () => resolve(jsonResponse({ ok: true }))));
+    });
+    const api = await mountAndSelectWork();
+    fireEvent.click(api.getByRole("button", { name: "New Profile" }));
+    const field = api.getByLabelText("New Profile name");
+    fireEvent.change(field, { target: { value: "clients" } });
+    fireEvent.click(api.getByRole("button", { name: "Create" }));
+    await expectBody("/api/profiles", "POST", { name: "clients" });
+    fireEvent.change(field, { target: { value: "main" } });
+    fireEvent.click(api.getByRole("button", { name: "Create" }));
+    await waitFor(() => api.getByText("Couldn't create main."));
+    profileList = [...TWO_PROFILES, { name: "clients", is_default: false, description: "" }];
+    await act(async () => created());
+    await waitFor(() => within(profilesGroup(api)).getByRole("button", { name: "clients" }));
+    expect(api.getByText("Couldn't create main.")).toBeTruthy();
+    expect((api.getByLabelText("New Profile name") as HTMLInputElement).value).toBe("main");
+  });
+
   it("opens a Profile once on a phone when it is tapped twice while a save holds the pick", async () => {
     profileList = [...TWO_PROFILES, { name: "qa", is_default: false, description: "" }];
     let release: () => void = () => {};
