@@ -4,6 +4,7 @@ import { useIsCoarsePointer } from "../hooks/useIsCoarsePointer";
 import { frameLines, useLiveTerminal } from "../hooks/useLiveTerminal";
 import { useMobileKeyboard } from "../hooks/useMobileKeyboard";
 import { useMobileKeyBar } from "../lib/mobileKeyBar";
+import { visibleToolbarKeys } from "../lib/terminalToolbarKeys";
 import { MobileTerminalToolbar } from "./MobileTerminalToolbar";
 import { TerminalComposeSheet } from "./TerminalComposeSheet";
 import { composeDraftKey, useComposeDraftSaved } from "../lib/terminalComposeDrafts";
@@ -176,9 +177,14 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   // iOS can drop the keyboard and keep the focus, as after an app switch.
   const typingInTerminal = terminalFocused && (keyboardOpen || !keyboardSeen);
   const showKeyBar = mobileKeyBar === "always" || keyboardOpen || (terminalFocused && !keyboardSeen);
-  // Mounted before the socket opens, like the typing bar, so the first resize counts it. With no keys the toolbar
-  // renders nothing, so the bar keeps the bottom edge.
-  const keyRowShown = !readOnly && coarse && showKeyBar && webSettings.mobileToolbarKeys.length > 0;
+  // Mounted before the socket opens so the first resize counts it. Ctrl shows only while typing; with none
+  // left the toolbar renders nothing, so the bar keeps the bottom edge. Always mode keeps a saved Ctrl.
+  const toolbarKeys = visibleToolbarKeys(webSettings.mobileToolbarKeys, typingInTerminal, mobileKeyBar === "always");
+  // includes() here, not in the bar props: that call makes the compiler reject clearCtrl's memo.
+  const toolbarHasCompose = toolbarKeys.includes("compose");
+  const keyRowShown = !readOnly && coarse && showKeyBar && toolbarKeys.length > 0;
+  // A hidden toggle is never armed. Hide, OS dismiss, and blur all drop the latch when Ctrl unmounts.
+  const ctrlShown = keyRowShown && toolbarKeys.includes("ctrl");
   // Under Only with keyboard the row comes and goes like the keyboard, so tmux's grid ignores it, whichever state the
   // first measurement sees. Hiding it gives the pane its height less the bottom gap the typing bar then takes. Under
   // Always the row is part of the layout and counts.
@@ -234,6 +240,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   const [ctrlActive, setCtrlActive] = useState(false);
   const ctrlActiveRef = useRef(false);
   const clearCtrl = useCallback(() => setCtrlActive(false), []);
+  if (!ctrlShown && ctrlActive) setCtrlActive(false);
   useEffect(() => {
     ctrlActiveRef.current = ctrlActive;
   }, [ctrlActive]);
@@ -736,7 +743,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           secretPrompt={secretPrompt}
           onOpen={openKeyboard}
           onClose={closeKeyboard}
-          onCompose={keyRowShown && webSettings.mobileToolbarKeys.includes("compose") ? undefined : openCompose}
+          onCompose={keyRowShown && toolbarHasCompose ? undefined : openCompose}
           joystick={
             webSettings.showArrowJoystick ? (
               // Same rule as the key row: a hidden terminal stays mounted, so going inactive ends a drag in progress.
@@ -750,7 +757,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
 
       {keyRowShown && (
         <MobileTerminalToolbar
-          keys={webSettings.mobileToolbarKeys}
+          keys={toolbarKeys}
           // A hidden terminal stays mounted, so going inactive must end a hold in progress too.
           disabled={!live.state.connected || !active}
           captureWriteAdmission={captureWriteAdmission}
