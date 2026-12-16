@@ -1189,6 +1189,17 @@
       "components": ["web/src/components/settings/LogsSettings.tsx", "web/src/components/SettingsView.tsx"]
     },
     {
+      "id": "settings.live-debug-overlay",
+      "kind": "vitest",
+      "risk": "low",
+      "specs": [
+        "src/components/settings/__tests__/LiveDebugSetting.test.tsx",
+        "src/components/__tests__/SettingsView.navigation.test.tsx"
+      ],
+      "components": ["web/src/components/settings/LiveDebugSetting.tsx"],
+      "notes": "Settings > Logs shows the terminal debug overlay switch. It applies without a reload, its saved choice is read on load, input typed while it is off is never traced, and it stays usable while the server is down. Not covered: the live terminal's own use of it, and ?livedebug=1."
+    },
+    {
       "id": "settings.logs-endpoint-access",
       "kind": "live-playwright",
       "risk": "high",
