@@ -4421,7 +4421,7 @@ exec sleep 60
                     "the same public ensure must revive a newly observed exclusive corpse: {result:?}");
                 assert_ne!(only_pane_id(&name), old.identity.pane_id);
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                while !argv.exists() {
+                while std::fs::read(&argv).unwrap_or_default().is_empty() {
                     assert!(
                         std::time::Instant::now() < deadline,
                         "the resumed real Agent did not start"
