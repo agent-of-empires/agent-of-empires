@@ -4236,7 +4236,15 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir();
         let dir = tempfile::tempdir()?;
         let sink = dir.path().join("sink");
-        let pane = sink_pane("aoe_test_ws_bound_frames", &sink);
+        let pane = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_ws_bound_frames");
+        let session = crate::tmux::Session::from_name(pane.name());
+        session.create(
+            "/tmp",
+            Some(&format!("stty raw -echo; exec cat > '{}'", sink.display())),
+            "default",
+        )?;
+        let target = crate::tmux::test_helpers::only_pane_id(pane.name());
+        crate::tmux::test_helpers::wait_for_pane_command(&target, "cat");
         let mut row = crate::session::Instance::new("ws bound frames", "/tmp");
         row.source_profile = "default".into();
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
@@ -4246,14 +4254,16 @@ mod tests {
             .build()?;
         runtime.block_on(async {
             let timeout = crate::tmux::TMUX_COMMAND_TIMEOUT * 3;
-            for (fresh, stale) in [
+            for (fresh, stale, expected) in [
                 (
                     Ws::Binary(b"FRESH-KEY".to_vec().into()),
                     Ws::Binary(b"STALE-KEY\r".to_vec().into()),
+                    b"FRESH-KEY".as_slice(),
                 ),
                 (
                     Ws::Text(r#"{"type":"paste","text":"FRESH-PASTE","submit":false}"#.into()),
                     Ws::Text(r#"{"type":"paste","text":"STALE-PASTE","submit":false}"#.into()),
+                    b"FRESH-KEYFRESH-PASTE".as_slice(),
                 ),
             ] {
                 let mut server =
@@ -4263,9 +4273,15 @@ mod tests {
                         .await?;
                 assert!(resize_owner(&mut client, timeout).await);
                 ws_send(&mut client, fresh).await;
-                ws_send(&mut client, Ws::Binary(b"\r".to_vec().into())).await;
-                // Processing the next frame proves that the input handler returned.
-                assert!(resize_owner(&mut client, timeout).await);
+                let deadline = tokio::time::Instant::now() + timeout;
+                loop {
+                    let landed = std::fs::read(&sink).unwrap_or_default();
+                    if landed == expected {
+                        break;
+                    }
+                    assert!(tokio::time::Instant::now() < deadline, "{landed:?}");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
 
                 row.lifecycle_generation += 1;
                 storage.update(|rows, _| {
@@ -4291,16 +4307,7 @@ mod tests {
                 tokio::time::timeout(timeout, server.server).await??;
             }
 
-            let deadline = tokio::time::Instant::now() + timeout;
-            loop {
-                let landed = std::fs::read_to_string(&sink).unwrap_or_default();
-                if landed.contains("FRESH-KEY") && landed.contains("FRESH-PASTE") {
-                    assert!(!landed.contains("STALE"), "{landed:?}");
-                    break;
-                }
-                assert!(tokio::time::Instant::now() < deadline, "{landed:?}");
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+            assert_eq!(std::fs::read(&sink)?, b"FRESH-KEYFRESH-PASTE");
             Ok(())
         })
     }

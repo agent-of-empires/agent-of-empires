@@ -5095,13 +5095,22 @@ mod tests {
             return Ok(());
         }
         let deadline = crate::tmux::TmuxCommandDeadline::new();
-        if !tmux_supports_pipe_pane_io(&deadline) {
-            crate::test_require::skip_or_fail("tmux VT transport not available");
-            return Ok(());
-        }
         let guard = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_vt_reorder");
-        crate::tmux::Session::from_name(guard.name()).create("/tmp", Some("cat"), "default")?;
-        let before = VtChannel::acquire(guard.name()).expect("arm the original pane");
+        let session = crate::tmux::Session::from_name(guard.name());
+        session.create("/tmp", Some("cat"), "default")?;
+        let pane = crate::tmux::test_helpers::only_pane_id(guard.name());
+        let receipt = session.observe_input_pane(&pane)?;
+        let dir = tempfile::tempdir()?;
+        let (mut before, lifecycle) = dummy_channel_with_input(guard.name(), dir.path(), false);
+        let channel = Arc::get_mut(&mut before).expect("fresh channel");
+        channel.target = pane;
+        channel.server_pid = receipt.server.pid.to_string();
+        channel.physical = Some(receipt);
+        VtLifecycle::Live.store(&lifecycle);
+        REGISTRY
+            .lock()
+            .unwrap()
+            .insert(guard.name().to_owned(), Arc::downgrade(&before));
         let output = crate::tmux::tmux_command()
             .args(["split-window", "-b", "-d", "-t", &before.target, "cat"])
             .output()?;
