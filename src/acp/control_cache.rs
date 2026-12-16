@@ -984,6 +984,46 @@ mod tests {
     }
 
     #[test]
+    fn legacy_checkpoint_replays_the_failed_prompt_before_late_progress() {
+        let store = EventStore::temporary_for_test(0).unwrap();
+        let id = "s-1";
+        store.record(id, 1, &prompt("first")).unwrap();
+        store.record(id, 2, &stopped("prompt_rejected")).unwrap();
+        let startup_error = Event::startup_error("runner lost connection");
+        let assigned = Event::AcpSessionAssigned {
+            acp_session_id: "native-id".into(),
+        };
+        store.record(id, 3, &startup_error).unwrap();
+        store.record(id, 4, &assigned).unwrap();
+        let mut legacy = seed();
+        legacy.apply_event(1, prompt("first")).unwrap();
+        legacy.apply_event(2, stopped("end_turn")).unwrap();
+        legacy.apply_event(3, startup_error).unwrap();
+        legacy.apply_event(4, assigned).unwrap();
+        store.write_checkpoint(id, 4, Status::Idle, &legacy.to_checkpoint().unwrap());
+        store
+            .hold_writer()
+            .execute_batch("UPDATE acp_control_checkpoint SET fold_version = 3")
+            .unwrap();
+        store.record(id, 5, &Event::ThinkingStarted).unwrap();
+        let (fold, _) = hydrate(
+            &store,
+            id,
+            AgentName("claude".into()),
+            None,
+            None,
+            &CheckpointGate::default(),
+        );
+        assert_eq!(fold.state.sidebar_status(), Status::Error);
+        assert!(!fold.state.turn_active);
+        assert!(fold.state.thinking.is_none());
+        assert_eq!(
+            store.checkpoint_heads()[id].sidebar_status,
+            Some(Status::Error)
+        );
+    }
+
+    #[test]
     fn hydrate_resumes_from_a_checkpoint_and_replays_everything_without_a_usable_one() {
         let store = EventStore::temporary_for_test(0).unwrap();
         let claude = || AgentName("claude".into());

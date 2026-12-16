@@ -90,6 +90,7 @@ function toPersistedState(state: AcpState, durable: (id: string) => boolean): Ac
     state.inflightPromptIds.length > 0 ||
     state.restartInFlight ||
     state.restartFailure !== null ||
+    state.interactionError ||
     state.restartFailedStart ||
     state.retriedError !== null
       ? {
@@ -98,6 +99,7 @@ function toPersistedState(state: AcpState, durable: (id: string) => boolean): Ac
           inflightPromptIds: [],
           restartInFlight: false,
           restartFailure: null,
+          interactionError: null,
           restartFailedStart: false,
           retriedError: null,
         }

@@ -191,6 +191,10 @@ struct SessionState {
     /// Holding its write lock stalls every cancel send.
     #[cfg(test)]
     cancel_send_gate: Arc<tokio::sync::RwLock<()>>,
+    #[cfg(test)]
+    terminal_publication_waiting: Arc<tokio::sync::Notify>,
+    #[cfg(test)]
+    transport_settlement_waiting: Arc<tokio::sync::Notify>,
 }
 
 impl SessionState {
@@ -240,6 +244,10 @@ impl Default for SessionState {
             turns: Arc::default(),
             #[cfg(test)]
             cancel_send_gate: Arc::default(),
+            #[cfg(test)]
+            terminal_publication_waiting: Arc::default(),
+            #[cfg(test)]
+            transport_settlement_waiting: Arc::default(),
         }
     }
 }

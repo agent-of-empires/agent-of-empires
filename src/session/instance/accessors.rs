@@ -125,6 +125,7 @@ impl Instance {
             pi_extension_launched: false,
             identity_publisher_launched: false,
             pi_session_path: None,
+            last_error_evidence: None,
             last_error: LastError::default(),
             capture_poller: Default::default(),
             retroactive_capture_excludes: HashSet::new(),

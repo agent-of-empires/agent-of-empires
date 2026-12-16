@@ -253,6 +253,7 @@ async fn commit_structured_view(
             slot.idle_dormant_since = None;
             slot.set_idle_entry(None);
             slot.last_error.clear();
+            slot.last_error_evidence = None;
             slot.lifecycle_generation = generation;
             slot.acp_load_session_capable = None;
             Ok(slot.lifecycle_generation)
@@ -1338,10 +1339,12 @@ fn record_retired_handoff_in(
         );
         if let Some(event) = final_context_event.as_ref() {
             let change = crate::server::acp_events::derive_acp_session_change(event);
+            // The matched handoff owns this final context from the original retired worker.
             crate::server::acp_events::apply_acp_session_change(
                 row,
                 session_id,
                 change.as_ref(),
+                true,
                 true,
             );
         }
