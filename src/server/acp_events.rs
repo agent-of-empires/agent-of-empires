@@ -144,6 +144,17 @@ impl PendingRequest<'_> {
     }
 }
 
+/// Puts back the waiting a pending request holds, which a replayed `Running` may have replaced.
+async fn reassert_held_waiting(state: &AppState) {
+    let mut instances = state.instances.write().await;
+    for inst in instances.iter_mut() {
+        let held = state.access_requests.hold(&inst.id, inst.status);
+        if held != inst.status {
+            apply_status_intent(inst, StatusPolicy::Authoritative, held, &state.status_tx);
+        }
+    }
+}
+
 /// Attempts at reading the fold after the window, and the pause between them.
 const PENDING_READ_ATTEMPTS: u32 = 3;
 const PENDING_READ_RETRY: Duration = Duration::from_millis(100);
@@ -252,6 +263,7 @@ async fn recover_after_lag(state: &AppState, skipped: u64) {
         &state.boot_seeds,
     )
     .await;
+    reassert_held_waiting(state).await;
     if recovered > 0 {
         tracing::info!(
             target: "acp.event_listener",
@@ -718,6 +730,7 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
                 live_worker
                     && !retired_before_retry(&state.retry_starting, inst, frame.seq, retired)
             }) {
+                let projected = state.access_requests.hold(&inst.id, projected);
                 apply_status_intent(inst, policy, projected, &state.status_tx);
                 settle_retry_starting(&state.retry_starting, inst, old_status);
             }
@@ -2687,6 +2700,7 @@ mod tests {
                     1,
                     &crate::acp::Event::Stopped {
                         reason: "prompt_complete".into(),
+                        initiator: None,
                     },
                 )
                 .expect("record stopped");
@@ -2761,6 +2775,7 @@ mod tests {
         };
         let stopped = || Event::Stopped {
             reason: "prompt_complete".into(),
+            initiator: None,
         };
         let cases: [(&str, Vec<Event>); 2] = [
             (
@@ -3114,6 +3129,7 @@ mod tests {
         // Events are persisted before they are broadcast.
         let stopped = crate::acp::Event::Stopped {
             reason: "prompt_complete".into(),
+            initiator: None,
         };
         state
             .acp_event_store
@@ -3227,6 +3243,7 @@ mod tests {
         };
         let stopped = Event::Stopped {
             reason: "prompt_complete".into(),
+            initiator: None,
         };
         let log = [
             crate::acp::state::test_support::prompt("go"),
@@ -3327,6 +3344,7 @@ mod tests {
             };
             let stopped = Event::Stopped {
                 reason: "prompt_complete".into(),
+                initiator: None,
             };
             // Hydrate, then fold the whole window ahead of the listener: the answer
             // at seq 3, `content_frames` content frames, then the stop.
@@ -3476,6 +3494,7 @@ mod tests {
             };
             let retired = Event::Stopped {
                 reason: "user_stopped".into(),
+                initiator: None,
             };
             for frame in [
                 frame(5, retired, Some(Status::Stopped)),
@@ -3517,6 +3536,7 @@ mod tests {
         };
         let stopped = || crate::acp::Event::Stopped {
             reason: "user_stopped".into(),
+            initiator: None,
         };
         // (watermark, events after the retired worker's Stopped at seq 1, how many of them the
         // control cache folded before the rest reached the store, status after recovery)
@@ -3620,6 +3640,7 @@ mod tests {
         };
         let turn_end = || Event::Stopped {
             reason: "end_turn".into(),
+            initiator: None,
         };
         // (the new worker's events after the retired worker's turn end at seq 1, errored pushes)
         let cases = [
@@ -4681,6 +4702,7 @@ mod tests {
         };
         let stopped = Event::Stopped {
             reason: "prompt_complete".into(),
+            initiator: None,
         };
         let cases: [(&str, Event); 2] = [
             ("mid-turn completion", completed),
@@ -5110,7 +5132,8 @@ mod tests {
         );
         assert_eq!(
             derive_acp_session_change(&Event::Stopped {
-                reason: "prompt_complete".into()
+                reason: "prompt_complete".into(),
+                initiator: None,
             }),
             None
         );
@@ -5390,6 +5413,7 @@ mod tests {
             (
                 Event::Stopped {
                     reason: "prompt_complete".into(),
+                    initiator: None,
                 },
                 Status::Stopped,
             ),
@@ -5916,6 +5940,7 @@ mod tests {
             if !main_running {
                 events.push(crate::acp::Event::Stopped {
                     reason: "prompt_complete".into(),
+                    initiator: None,
                 });
             }
             for (index, event) in events.iter().enumerate() {

@@ -468,7 +468,7 @@ fn record_auth_failure(
     id: &str,
     since_ms: i64,
 ) {
-    let Some((message, at_ms)) = store.unassigned_startup_error(id) else {
+    let Some((message, at_ms, _)) = store.unassigned_startup_error(id) else {
         return;
     };
     if at_ms >= since_ms && is_auth_failure(&message) {

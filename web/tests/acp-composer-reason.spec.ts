@@ -1,5 +1,5 @@
 // The line under the phone composer that says what Send will do (#6872, slice A).
-// Each state's sentence and the precedence are pinned in composerReason.test.ts.
+// Each state's sentence and the precedence are pinned in sessionState.test.ts.
 
 import { devices, type Page } from "@playwright/test";
 
@@ -101,7 +101,7 @@ test("a running Worker never assigned an Agent session names Send by the wait", 
   await expect(composer(page).getByRole("button", { name: waiting })).toBeVisible();
 });
 
-test("with the Daemon unreachable, neither Send nor the stopped banner promises a send", async ({ page }) => {
+test("with the Daemon unreachable, neither Send nor the Stopped card promises a send", async ({ page }) => {
   const mock = await mockAcpSession(page, {
     title: "unreachable",
     workerState: "absent",
@@ -111,13 +111,13 @@ test("with the Daemon unreachable, neither Send nor the stopped banner promises 
   });
   await openStructuredSession(page, mock);
   await expect(page.getByTestId("composer-reason")).toHaveText(STOPPED);
-  const banner = page.getByText(/^The agent was terminated via/);
-  await expect(banner).toContainText("Sending a message starts it again");
+  const card = page.locator('[data-testid="state-card"][data-state="stopped"]');
+  await expect(card).toContainText("Send a message to start it again");
   // The list poller marks the Daemon unreachable when its read fails.
   await page.route(/\/api\/sessions(\?.*)?$/, (r) => r.fulfill({ status: 503, body: "" }));
   await expect(page.getByTestId("composer-reason")).toHaveCount(0, { timeout: 15_000 });
-  await expect(banner).toBeVisible();
-  await expect(banner).not.toContainText("Sending a message");
+  await expect(card).toBeVisible();
+  await expect(card).not.toContainText("Send a message");
 
   await composer(page).locator("textarea").fill("pick up where we left off");
   const send = composer(page).getByRole("button", { name: "Send message" });

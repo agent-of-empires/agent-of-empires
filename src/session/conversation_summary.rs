@@ -240,7 +240,7 @@ mod serve {
         session_id: &str,
         inflight: &HashSet<String>,
     ) -> bool {
-        matches!(event, Event::Stopped { reason } if reason == "prompt_complete")
+        matches!(event, Event::Stopped { reason, .. } if reason == "prompt_complete")
             && !inflight.contains(session_id)
     }
 

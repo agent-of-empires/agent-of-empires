@@ -215,9 +215,11 @@ impl Drop for PersistedMutation {
     }
 }
 
-/// A queue mutation could not be written to disk and was undone.
 #[derive(Debug)]
-pub(crate) struct QueuePersistFailed;
+pub(crate) enum QueuePersistFailed {
+    RolledBack,
+    Unconfirmed,
+}
 
 /// Cap on queue depth per session. The queue lives on the `Instance` and every mutation
 /// rewrites the whole profile session file, so depth costs disk I/O on each enqueue rather
@@ -506,6 +508,8 @@ pub(crate) enum SendTurnError {
     /// Pre-publish: `no_revive` was set and delivering this turn would have
     /// required resuming a worker that is not currently running.
     RevivalRefused,
+    /// Pre-publish: the sandbox container is gone, or whether it is can't be read.
+    ContainerMissing,
     /// Post-publish: the forward found the resumed worker gone.
     WorkerLostAfterPublish,
     /// Pre-publish: resuming the worker needs the sandbox login first.
@@ -589,6 +593,7 @@ impl std::fmt::Display for SendTurnError {
             Self::WorkerNotReady | Self::WorkerLostAfterPublish => write!(f, "worker not ready"),
             Self::AgentChanged => write!(f, "the ready worker runs another agent"),
             Self::RevivalRefused => write!(f, "no_revive: reviving a stopped worker is required"),
+            Self::ContainerMissing => write!(f, "the session waits for its sandbox container"),
             Self::LoginRequired(blocked) => write!(f, "{blocked}"),
             Self::HookFailed(message) => write!(f, "{message}"),
             Self::PromptReceipt { published: false } => {
@@ -1350,6 +1355,9 @@ impl SessionService {
         if no_revive && needs_resume {
             return Err(SendTurnError::RevivalRefused);
         }
+        if needs_resume && self.waits_on_missing_container(id).await != Some(false) {
+            return Err(SendTurnError::ContainerMissing);
+        }
         if needs_resume {
             let origin = match caller {
                 SessionCaller::User | SessionCaller::Session { .. } => {
@@ -1704,7 +1712,7 @@ impl SessionService {
                 )
             })
             .await;
-        if !(eligible && matches!(claim, Some((true, true)))) {
+        if !(eligible && matches!(claim, Some((true, Ok(()))))) {
             return text.to_string();
         }
         let loaded = tokio::task::spawn_blocking(move || {
@@ -1753,7 +1761,7 @@ impl SessionService {
                     ((), None)
                 })
                 .await,
-                Some(((), true))
+                Some(((), Ok(())))
             )
         {
             self.unpersisted_instruction_claims
@@ -2005,7 +2013,7 @@ impl SessionService {
                 ((), None)
             })
             .await;
-        if matches!(outcome, Some(((), false))) {
+        if matches!(outcome, Some(((), Err(_)))) {
             tracing::warn!(
                 target: "tmux.command",
                 "failed to persist initial prompt error; a daemon restart retries the prompt"
@@ -2245,7 +2253,7 @@ impl SessionService {
                     ((), None)
                 })
                 .await;
-            if !matches!(outcome, Some(((), false))) {
+            if !matches!(outcome, Some(((), Err(_)))) {
                 return;
             }
         }
@@ -2300,7 +2308,7 @@ impl SessionService {
         id: &str,
         clear_pending_turn_on_disk: bool,
         mutate: F,
-    ) -> Option<(T, bool)>
+    ) -> Option<(T, Result<(), QueuePersistFailed>)>
     where
         T: Send + 'static,
         F: FnOnce(&mut crate::session::Instance) -> (T, Option<Undo>),
@@ -2403,10 +2411,10 @@ impl SessionService {
                     service.invalidate_disk_snapshots();
                 }
             }
-            written
+            written.then_some(()).ok_or(QueuePersistFailed::RolledBack)
         })
         .await
-        .unwrap_or(false);
+        .unwrap_or(Err(QueuePersistFailed::Unconfirmed));
         Some((result, persisted))
     }
 
@@ -2433,8 +2441,8 @@ impl SessionService {
         QueueRoom::Available
     }
 
-    /// Internal enqueue with the session's submission guard already held.
-    /// The queue write advances recency without waking the session.
+    /// Test enqueue that ignores a failed write; callers use [`Self::enqueue_prompt_durably`].
+    #[cfg(test)]
     pub(crate) async fn enqueue_prompt(
         self: &Arc<Self>,
         id: &str,
@@ -2450,7 +2458,7 @@ impl SessionService {
         .await
     }
 
-    /// [`Self::enqueue_prompt`] for a fresh prompt that supersedes a queued rate-limit
+    /// [`Self::enqueue_prompt_durably`] for a fresh prompt that supersedes a queued rate-limit
     /// continuation (#3028). The row and the continuation's removal land in one durable
     /// write, so a restart cannot recover both. When the write fails the queue and the
     /// continuation are restored and the error is reported, so an accepted prompt is never
@@ -2524,8 +2532,8 @@ impl SessionService {
             .await;
         match outcome {
             None => Ok(None),
-            Some((entry, true)) => Ok(Some(entry)),
-            Some((_, false)) => Err(QueuePersistFailed),
+            Some((entry, Ok(()))) => Ok(Some(entry)),
+            Some((_, Err(error))) => Err(error),
         }
     }
 
@@ -2596,7 +2604,7 @@ impl SessionService {
             })
             .await;
         match outcome {
-            Some((EditQueuedOutcome::Updated, false)) => EditQueuedOutcome::PersistFailed,
+            Some((EditQueuedOutcome::Updated, Err(_))) => EditQueuedOutcome::PersistFailed,
             Some((outcome, _)) => outcome,
             None => EditQueuedOutcome::NotFound,
         }
@@ -2612,34 +2620,35 @@ impl SessionService {
             return Ok(false);
         };
         self.flush_prompt_outcome(id).await?;
-        if !self
-            .instances
-            .read()
-            .await
-            .iter()
-            .any(|inst| inst.id == id && inst.queued_prompts.iter().any(|row| row.id == prompt_id))
-        {
-            return Ok(false);
-        }
+        let present = {
+            let instances = self.instances.read().await;
+            let Some(inst) = instances.iter().find(|inst| inst.id == id) else {
+                return Ok(false);
+            };
+            let present = inst.queued_prompts.iter().any(|row| row.id == prompt_id);
+            if !present && prompt_receipt(inst, &prompt_id).is_some() {
+                return Ok(false);
+            }
+            present
+        };
+        // A single removal can reach the Daemon before the pending enqueue.
         self.clear_prompt_ids(id, &[prompt_id]).await?;
-        Ok(true)
+        Ok(present)
     }
 
-    /// Drop the current queue and remember those IDs in the same write.
+    /// A selected enqueue from another tab may still be in transit.
     pub(crate) async fn clear_queued_prompts(
         self: &Arc<Self>,
         id: &str,
+        ids: Vec<String>,
     ) -> Result<(), QueuePersistFailed> {
+        if ids.is_empty() {
+            return Ok(());
+        }
         let Some(_submission) = self.prompt_submission_for_session(id).await else {
             return Ok(());
         };
         self.flush_prompt_outcome(id).await?;
-        let ids: Vec<String> = self
-            .queued_prompts_snapshot(id)
-            .await
-            .into_iter()
-            .map(|row| row.id)
-            .collect();
         self.clear_prompt_ids(id, &ids).await
     }
 
@@ -2774,12 +2783,8 @@ impl SessionService {
                 for id in ids {
                     let key = prompt_receipt_key(id);
                     let previous = match receipt {
-                        // Removing a held row does not establish its delivery outcome.
-                        Some(PromptReceipt::Cleared)
-                            if receipts.get(&key) == Some(&PromptReceipt::DeliveryUnknown) =>
-                        {
-                            continue
-                        }
+                        // Clear may retire a held row, but cannot change an earlier outcome.
+                        Some(PromptReceipt::Cleared) if receipts.contains_key(&key) => continue,
                         Some(receipt) => receipts.insert(key.clone(), receipt),
                         None => receipts.remove(&key),
                     };
@@ -2820,8 +2825,8 @@ impl SessionService {
             })
             .await;
         match outcome {
-            Some((removed, true)) => Ok(removed),
-            _ => Err(QueuePersistFailed),
+            Some((removed, persisted)) => persisted.map(|()| removed),
+            None => Err(QueuePersistFailed::RolledBack),
         }
     }
 
@@ -3503,6 +3508,33 @@ impl SessionService {
             None => next,
         };
         Some(agent.classify(&source_profile, &project_path).await)
+    }
+
+    /// The session's container is gone, so it waits for an explicit start or for the container
+    /// to exist again (#6971). `None` when the log can't be read.
+    pub(crate) async fn waits_on_missing_container(&self, id: &str) -> Option<bool> {
+        let container = self
+            .instances
+            .read()
+            .await
+            .iter()
+            .find(|i| i.id == id)
+            .and_then(|i| crate::acp::supervisor::enabled_container(i.sandbox_info.as_ref()));
+        let Some(container) = container else {
+            return Some(false);
+        };
+        let logged = crate::server::acp_reconciler::query_flushed(
+            &self.acp_supervisor,
+            &self.acp_event_store,
+            id,
+            "missing container",
+            |store, id| store.logged_missing_container(id),
+        )
+        .await??;
+        if !logged {
+            return Some(false);
+        }
+        Some(crate::acp::supervisor::container_remains(&container).await != Some(true))
     }
 
     /// See [`crate::acp::dispatch::WorkerLiveness::rate_limit_parked`].
@@ -6687,7 +6719,12 @@ mod tests {
         assert_eq!(claims.try_recv().expect("holder claim"), "sess-mut");
         let clear = {
             let service = Arc::clone(&service);
-            async move { service.clear_queued_prompts("sess-mut").await.unwrap() }
+            async move {
+                service
+                    .clear_queued_prompts("sess-mut", vec!["q1".into()])
+                    .await
+                    .unwrap()
+            }
         };
         tokio::pin!(clear);
         assert!(
@@ -7365,6 +7402,8 @@ mod tests {
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let inst = terminal_turn_instance("sess-pane", "term-pane", "unused");
         let pane = start_terminal_pane(&inst, READY_AGENT_SCRIPT, false);
+        let target = crate::tmux::test_helpers::only_pane_id(pane.name());
+        crate::tmux::test_helpers::wait_for_pane_command(&target, "cat");
         let tmux = crate::tmux::Session::from_name(pane.name());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let pane_id = loop {
@@ -7610,6 +7649,27 @@ mod tests {
             let inst = terminal_turn_instance(&id, &format!("term-{case}"), "must-not-be-typed");
             let pane =
                 (!script.is_empty()).then(|| start_terminal_pane(&inst, script, remain_on_exit));
+            if let Some(pane) = &pane {
+                let target = crate::tmux::test_helpers::only_pane_id(pane.name());
+                if remain_on_exit {
+                    crate::tmux::test_helpers::wait_for_pane_dead(&target);
+                } else {
+                    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                        while !pane_text(pane).contains("login banner, nothing is running here")
+                            || !crate::tmux::utils::is_shell_command(
+                                &crate::tmux::test_helpers::pane_field(
+                                    &target,
+                                    "#{pane_current_command}",
+                                ),
+                            )
+                        {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("the login shell is observable");
+                }
+            }
             let service = crate::server::test_support::build_test_app_state(vec![inst.clone()])
                 .session_service
                 .clone();
@@ -10029,7 +10089,10 @@ blocked_markers = ["reached the concurrent session limit"]
         let snap = service.queued_prompts_snapshot("sess-q").await;
         assert_eq!(snap.len(), 1);
         assert_eq!(snap[0].text, "second edited");
-        service.clear_queued_prompts("sess-q").await.unwrap();
+        service
+            .clear_queued_prompts("sess-q", vec!["b".into()])
+            .await
+            .unwrap();
         assert!(service.queued_prompts_snapshot("sess-q").await.is_empty());
 
         // A gone session is a None/no-op, never a panic.
@@ -10044,6 +10107,89 @@ blocked_markers = ["reached the concurrent session limit"]
             )
             .await
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn clear_queued_prompts_keeps_rows_and_blobs_if_persistence_fails() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut inst = Instance::new("clear", "/tmp/aoe-clear");
+        inst.view = crate::session::View::Structured;
+        let id = inst.id.clone();
+        let profile = inst.source_profile.clone();
+        crate::server::test_support::seed_instances_on_disk_for_test(&profile, vec![inst.clone()]);
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+        let service = &state.session_service;
+        let blob = |id: &str| crate::acp::event_store::AttachmentBlob {
+            id: id.into(),
+            kind: crate::daemon::PromptAttachmentKind::Resource,
+            mime_type: "text/plain".into(),
+            name: None,
+            data: b"keep until persisted".to_vec(),
+        };
+        for prompt in ["a", "b"] {
+            let blob = blob(prompt);
+            service
+                .enqueue_prompt(
+                    &id,
+                    prompt.into(),
+                    prompt.into(),
+                    vec![blob.to_ref()],
+                    None,
+                    QueueSender::default(),
+                )
+                .await
+                .unwrap();
+            assert!(state
+                .acp_event_store
+                .record_pending_attachment(&id, prompt, &blob));
+        }
+        let storage = crate::session::Storage::new_unwatched(&profile).unwrap();
+        let disk_ids = || {
+            storage.load().unwrap()[0]
+                .queued_prompts
+                .iter()
+                .map(|row| row.id.clone())
+                .collect::<Vec<_>>()
+        };
+        let fail_writes = storage.fail_writes_for_test();
+        let failed = service.clear_queued_prompts(&id, vec!["a".into()]).await;
+        drop(fail_writes);
+
+        assert!(matches!(failed, Err(QueuePersistFailed::RolledBack)));
+        assert!(matches!(
+            service.prompt_admission(&id, "a").await,
+            Some(PromptAdmission::Queued(_))
+        ));
+        assert_eq!(disk_ids(), ["a", "b"]);
+        let memory = service.queued_prompts_snapshot(&id).await;
+        assert_eq!(
+            memory.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        assert_eq!(
+            state
+                .acp_event_store
+                .load_pending_attachments_for_ref(&id, "a")[0]
+                .data,
+            blob("a").data
+        );
+
+        service
+            .clear_queued_prompts(&id, vec!["a".into()])
+            .await
+            .unwrap();
+        assert_eq!(disk_ids(), ["b"]);
+        assert!(state
+            .acp_event_store
+            .load_pending_attachments_for_ref(&id, "a")
+            .is_empty());
+        assert_eq!(
+            state
+                .acp_event_store
+                .load_pending_attachments_for_ref(&id, "b")[0]
+                .data,
+            blob("b").data
+        );
     }
 
     /// A session sender reaches the published prompt on an immediate send, a queue drain and

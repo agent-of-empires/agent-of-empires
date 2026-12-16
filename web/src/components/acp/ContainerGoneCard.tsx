@@ -7,6 +7,7 @@ import { RecreateContainerDialog } from "../sidebar/RecreateContainerDialog";
 import type { RecreateContainer } from "../sidebar/sessionActionTargets";
 import { containerGoneRemedy, REMEDY_LINE } from "./containerGone";
 import { RecoveryActionRow, type RecoveryAction } from "./RecoveryActionRow";
+import { StateCard } from "./StateCard";
 import { BUTTON_INLINE } from "../../lib/surfaces";
 
 export interface NewSessionLike {
@@ -18,7 +19,7 @@ export interface NewSessionLike {
 const NO_INSTALL = { error: null, output: null };
 
 /** The startup error for a sandboxed Session whose container is gone. Retry isn't offered: Recreate is the fix. */
-export function ContainerGoneBanner({
+export function ContainerGoneCard({
   sessionId,
   message,
   canRestart,
@@ -96,54 +97,55 @@ export function ContainerGoneBanner({
   const [primary, ...secondary] = actions;
 
   return (
-    <section
-      aria-label="Structured view startup error"
-      data-testid="container-gone-banner"
-      className="border-b border-status-error/40 bg-status-error/10 px-4 py-3 text-text-primary"
-    >
-      <div role="alert">
-        <h2 className="text-sm font-semibold">{name} couldn&apos;t start in Structured view</h2>
-        <p data-testid="container-gone-line" className="mt-1 text-meta text-text-secondary">
-          This Session&apos;s sandbox container is gone.{remedy !== "none" && ` ${REMEDY_LINE[remedy]}`}
-        </p>
-      </div>
-      {primary && <RecoveryActionRow primary={primary} secondary={secondary} install={NO_INSTALL} />}
-      <div className="mt-3 border-t border-status-error/30 pt-2">
-        <button
-          type="button"
-          data-testid="container-gone-details"
-          aria-expanded={detailsOpen}
-          onClick={() => setDetailsOpen(!detailsOpen)}
-          className={BUTTON_INLINE}
-        >
-          Details
-        </button>
-        {detailsOpen && (
-          <div className="mt-2">
-            <pre className="whitespace-pre-wrap break-all font-mono text-xs md:text-meta text-text-secondary">
-              {message}
-            </pre>
+    <StateCard
+      kind="container-gone"
+      tone="error"
+      title={`${name} couldn't start in Structured view`}
+      footer={
+        <>
+          {primary && <RecoveryActionRow primary={primary} secondary={secondary} install={NO_INSTALL} />}
+          <div className="mt-1 border-t border-status-error/30 pt-2">
             <button
               type="button"
-              onClick={() => void writeClipboard(message).then(setCopied)}
-              className={`${BUTTON_INLINE} mt-1`}
+              data-testid="container-gone-details"
+              aria-expanded={detailsOpen}
+              onClick={() => setDetailsOpen(!detailsOpen)}
+              className={BUTTON_INLINE}
             >
-              {copied ? "Copied" : "Copy"}
+              Details
             </button>
+            {detailsOpen && (
+              <div className="mt-2">
+                <pre className="whitespace-pre-wrap break-all font-mono text-xs md:text-meta text-text-secondary">
+                  {message}
+                </pre>
+                <button
+                  type="button"
+                  onClick={() => void writeClipboard(message).then(setCopied)}
+                  className={`${BUTTON_INLINE} mt-1`}
+                >
+                  {copied ? "Copied" : "Copy"}
+                </button>
+              </div>
+            )}
           </div>
-        )}
-      </div>
-      {recreating &&
-        recreateContainer.block === null &&
-        createPortal(
-          <RecreateContainerDialog
-            sessionId={sessionId}
-            sessionTitle={recreateContainer.title}
-            onClose={() => setRecreating(false)}
-            onRecreated={onRecreated}
-          />,
-          document.body,
-        )}
-    </section>
+          {recreating &&
+            recreateContainer.block === null &&
+            createPortal(
+              <RecreateContainerDialog
+                sessionId={sessionId}
+                sessionTitle={recreateContainer.title}
+                onClose={() => setRecreating(false)}
+                onRecreated={onRecreated}
+              />,
+              document.body,
+            )}
+        </>
+      }
+    >
+      <p role="alert" data-testid="container-gone-line">
+        This Session&apos;s sandbox container is gone.{remedy !== "none" && ` ${REMEDY_LINE[remedy]}`}
+      </p>
+    </StateCard>
   );
 }
