@@ -208,7 +208,7 @@ impl Instance {
             turn_key: turn_key.to_string(),
             delivered: false,
             started: false,
-            pane_activity: None,
+            delivered_at: None,
         });
     }
 
@@ -216,6 +216,7 @@ impl Instance {
     pub(crate) fn mark_first_turn_delivered(&mut self) {
         if let Some(handoff) = self.first_turn_handoff.as_mut() {
             handoff.delivered = true;
+            handoff.delivered_at = Some(std::time::Instant::now());
         }
     }
 
@@ -227,20 +228,6 @@ impl Instance {
             .is_some_and(|handoff| handoff.turn_key == turn_key)
         {
             self.first_turn_handoff = None;
-        }
-    }
-
-    pub(crate) fn record_first_turn_pane_activity(
-        &mut self,
-        turn_key: &str,
-        activity: Option<i64>,
-    ) {
-        if let Some(handoff) = self
-            .first_turn_handoff
-            .as_mut()
-            .filter(|handoff| handoff.turn_key == turn_key)
-        {
-            handoff.pane_activity = activity;
         }
     }
 
@@ -268,13 +255,11 @@ impl Instance {
     }
 
     /// Fold a terminal poll into the first-turn claim. An `Idle` ends the claim
-    /// only after the turn was observed working, or when the pane produced output
-    /// after delivery; an early idle-looking poll before the turn starts keeps it.
-    pub(crate) fn note_terminal_first_turn_status(
-        &mut self,
-        previous: Status,
-        activity: Option<i64>,
-    ) {
+    /// after the turn was observed working, after a `Running`/`Waiting` baseline,
+    /// or once the delivery bound expires; an early idle-looking poll before the
+    /// turn starts keeps it. Statuses the poll cannot classify expire at the same
+    /// bound.
+    pub(crate) fn note_terminal_first_turn_status(&mut self, previous: Status) {
         let Some(handoff) = self.first_turn_handoff.as_ref() else {
             return;
         };
@@ -282,10 +267,7 @@ impl Instance {
             return;
         }
         let started = handoff.started;
-        let output_after_delivery = match (activity, handoff.pane_activity) {
-            (Some(now), Some(delivered_at)) => now > delivered_at,
-            _ => false,
-        };
+        let expired = handoff.expired();
         match self.status {
             Status::Running | Status::Waiting => {
                 if let Some(handoff) = self.first_turn_handoff.as_mut() {
@@ -293,17 +275,18 @@ impl Instance {
                 }
             }
             Status::Idle => {
-                let completed = started
-                    || matches!(previous, Status::Running | Status::Waiting)
-                    || output_after_delivery;
-                if completed {
+                if started || matches!(previous, Status::Running | Status::Waiting) || expired {
                     self.first_turn_handoff = None;
                 }
             }
             Status::Stopped | Status::Error | Status::Deleting => {
                 self.first_turn_handoff = None;
             }
-            _ => {}
+            _ => {
+                if expired {
+                    self.first_turn_handoff = None;
+                }
+            }
         }
     }
 

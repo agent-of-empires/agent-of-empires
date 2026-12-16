@@ -1991,7 +1991,7 @@ async fn an_auto_start_holds_its_project_until_its_first_turn_begins() {
                 Some(crate::session::PendingInitialTurn::for_test("Fix it"));
         } else {
             live.pending_initial_turn = None;
-            live.note_terminal_first_turn_status(previous, Some(100));
+            live.note_terminal_first_turn_status(previous);
         }
     }
 
@@ -2020,7 +2020,6 @@ async fn an_auto_start_holds_its_project_until_its_first_turn_begins() {
         live.idle_entered_at = Some(crate::time::Timestamp::now());
         live.arm_first_turn_handoff("admitted-turn");
         live.mark_first_turn_delivered();
-        live.record_first_turn_pane_activity("admitted-turn", Some(100));
     }
     super::suggestions::sweep_auto_start(&f.state).await;
     held("with its task just handed off");

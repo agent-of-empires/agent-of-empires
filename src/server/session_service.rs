@@ -1886,68 +1886,57 @@ impl SessionService {
         let mut target = current.clone();
         let probed = (current.lifecycle_generation, current.title.clone());
         let native_state = self.native_state().ok();
-        let delivered =
-            tokio::task::spawn_blocking(move || -> anyhow::Result<(bool, Option<i64>)> {
-                // The cached row can predate an archive, trash or relaunch another
-                // process wrote to disk. The lifecycle locks and a reload decide
-                // ownership, and stay held until the text is typed.
-                let mut _held = None;
-                if let Some(state) = native_state {
-                    let native = crate::server::session_store::NativeSessionStore::open(
-                        state,
-                        &target.source_profile,
-                        None,
-                    )?;
-                    match target.acquire_auxiliary_locks_in(&native) {
-                        Ok(locks) => _held = Some(locks),
-                        Err(error) => {
-                            tracing::debug!(
-                                target: "acp.supervisor",
-                                session = %target.id,
-                                "terminal initial turn held back: {error:#}"
-                            );
-                            return Ok((false, None));
-                        }
-                    }
-                    if (target.lifecycle_generation, &target.title) != (probed.0, &probed.1)
-                        || target.is_snoozed()
-                        || !target
-                            .pending_initial_turn
-                            .as_ref()
-                            .is_some_and(|turn| turn.error.is_none() && turn.text == typed)
-                    {
-                        return Ok((false, None));
+        let delivered = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+            // The cached row can predate an archive, trash or relaunch another
+            // process wrote to disk. The lifecycle locks and a reload decide
+            // ownership, and stay held until the text is typed.
+            let mut _held = None;
+            if let Some(state) = native_state {
+                let native = crate::server::session_store::NativeSessionStore::open(
+                    state,
+                    &target.source_profile,
+                    None,
+                )?;
+                match target.acquire_auxiliary_locks_in(&native) {
+                    Ok(locks) => _held = Some(locks),
+                    Err(error) => {
+                        tracing::debug!(
+                            target: "acp.supervisor",
+                            session = %target.id,
+                            "terminal initial turn held back: {error:#}"
+                        );
+                        return Ok(false);
                     }
                 }
-                let pane =
-                    crate::server::api::sessions::ready_agent_pane_for_automatic_input(&target)?
-                        .ok_or_else(|| anyhow::anyhow!("the agent is no longer running"))?;
-                // The waits ran before these guards; what is on screen now decides.
-                // Check, capture and type address the pane the process check saw.
-                let tmux = target.tmux_session()?;
-                if !pane_accepts_automatic_input(&target, &tmux, &pane)? {
-                    return Ok((false, None));
-                }
-                tmux.send_keys_to_pane(&pane, &typed, target.send_keys_enter_delay())?;
-                let activity = crate::tmux::batch_pane_metadata()
-                    .ok()
-                    .and_then(|panes| panes.get(tmux.name()).and_then(|pane| pane.window_activity));
-                Ok((true, activity))
-            })
-            .await
-            .map_err(anyhow::Error::from)
-            .and_then(|result| result);
-        match delivered {
-            Ok((true, activity)) => {
+                if (target.lifecycle_generation, &target.title) != (probed.0, &probed.1)
+                    || target.is_snoozed()
+                    || !target
+                        .pending_initial_turn
+                        .as_ref()
+                        .is_some_and(|turn| turn.error.is_none() && turn.text == typed)
                 {
-                    let mut instances = self.instances.write().await;
-                    if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
-                        inst.record_first_turn_pane_activity(&turn_key, activity);
-                    }
+                    return Ok(false);
                 }
+            }
+            let pane = crate::server::api::sessions::ready_agent_pane_for_automatic_input(&target)?
+                .ok_or_else(|| anyhow::anyhow!("the agent is no longer running"))?;
+            // The waits ran before these guards; what is on screen now decides.
+            // Check, capture and type address the pane the process check saw.
+            let tmux = target.tmux_session()?;
+            if !pane_accepts_automatic_input(&target, &tmux, &pane)? {
+                return Ok(false);
+            }
+            tmux.send_keys_to_pane(&pane, &typed, target.send_keys_enter_delay())?;
+            Ok(true)
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|result| result);
+        match delivered {
+            Ok(true) => {
                 self.clear_pending_initial_turn(id).await;
             }
-            Ok((false, _)) => {
+            Ok(false) => {
                 let mut instances = self.instances.write().await;
                 if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
                     inst.abandon_first_turn_handoff(&turn_key);

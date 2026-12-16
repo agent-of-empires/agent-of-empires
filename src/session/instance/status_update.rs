@@ -207,7 +207,7 @@ impl Instance {
                 // last_accessed_at is deliberately NOT restamped here.
                 self.set_idle_entry((self.status == Status::Idle).then(Timestamp::now));
             }
-            self.note_terminal_first_turn_status(prev, self.detection.activity);
+            self.note_terminal_first_turn_status(prev);
         }
         self.live_status_baseline = Some(self.status);
     }

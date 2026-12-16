@@ -181,7 +181,7 @@ fn handed_off_first_turn(instance: &crate::session::Instance) -> bool {
     instance
         .first_turn_handoff
         .as_ref()
-        .is_some_and(|handoff| handoff.delivered)
+        .is_some_and(|handoff| handoff.delivered && !handoff.expired())
         && matches!(
             instance.status,
             crate::session::Status::Idle
@@ -736,10 +736,10 @@ mod tests {
             "a handed-off turn holds the slot until it finishes"
         );
 
-        // An early idle-looking poll before the turn starts keeps the slot.
-        idle.record_first_turn_pane_activity("turn", Some(10));
+        // An early idle-looking poll before the turn starts keeps the slot until
+        // the delivery bound expires.
         idle.status = crate::session::Status::Idle;
-        idle.note_terminal_first_turn_status(crate::session::Status::Starting, Some(10));
+        idle.note_terminal_first_turn_status(crate::session::Status::Starting);
         assert_eq!(
             held(&settled, std::slice::from_ref(&idle)),
             one,
@@ -748,27 +748,56 @@ mod tests {
 
         // The turn began and ended.
         idle.status = crate::session::Status::Running;
-        idle.note_terminal_first_turn_status(crate::session::Status::Idle, None);
+        idle.note_terminal_first_turn_status(crate::session::Status::Idle);
         idle.status = crate::session::Status::Idle;
-        idle.note_terminal_first_turn_status(crate::session::Status::Running, None);
+        idle.note_terminal_first_turn_status(crate::session::Status::Running);
         assert_eq!(
             held(&settled, std::slice::from_ref(&idle)),
             HashMap::new(),
             "the turn's own completion frees the slot"
         );
 
-        // A turn that starts and ends between terminal polls still frees it.
+        // A turn that starts and ends between terminal polls still frees it once
+        // the delivery bound expires.
         let mut missed = running_instance("s", None);
         missed.status = crate::session::Status::Idle;
         missed.arm_first_turn_handoff("turn");
         missed.mark_first_turn_delivered();
-        missed.record_first_turn_pane_activity("turn", Some(10));
-        missed.note_terminal_first_turn_status(crate::session::Status::Idle, Some(11));
+        missed.first_turn_handoff.as_mut().unwrap().delivered_at = Some(
+            std::time::Instant::now()
+                .checked_sub(crate::session::FirstTurnHandoff::MAX_AGE)
+                .unwrap(),
+        );
         assert_eq!(
             held(&settled, std::slice::from_ref(&missed)),
             HashMap::new(),
-            "pane output after delivery releases a turn the poll never saw active"
+            "the expired claim frees a turn the poll never saw active"
         );
+        missed.note_terminal_first_turn_status(crate::session::Status::Idle);
+        assert!(missed.first_turn_handoff.is_none());
+
+        // An unclassifiable status releases the claim at the same bound.
+        let mut unknown = running_instance("s", None);
+        unknown.status = crate::session::Status::Unknown;
+        unknown.arm_first_turn_handoff("turn");
+        unknown.mark_first_turn_delivered();
+        assert_eq!(
+            held(&settled, std::slice::from_ref(&unknown)),
+            one,
+            "a fresh Unknown claim holds the slot"
+        );
+        unknown.first_turn_handoff.as_mut().unwrap().delivered_at = Some(
+            std::time::Instant::now()
+                .checked_sub(crate::session::FirstTurnHandoff::MAX_AGE)
+                .unwrap(),
+        );
+        assert_eq!(
+            held(&settled, std::slice::from_ref(&unknown)),
+            HashMap::new(),
+            "an expired Unknown claim releases the slot"
+        );
+        unknown.note_terminal_first_turn_status(crate::session::Status::Unknown);
+        assert!(unknown.first_turn_handoff.is_none());
 
         // A completed structured turn releases its marker on the Idle event.
         let mut structured = running_instance("s", None);

@@ -259,7 +259,8 @@ pub struct DetectionState {
 
 /// The auto-start slot's claim while a Session's first turn is in delivery or running.
 /// Armed before the turn reaches the agent so a completion event can clear it, and
-/// cleared when delivery fails, the turn completes, or the Session is stopped.
+/// cleared when delivery fails, the turn completes, the Session is stopped, or a
+/// terminal poll cannot classify the turn within [`FirstTurnHandoff::MAX_AGE`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FirstTurnHandoff {
     /// Identity of the delivered `PendingInitialTurn`.
@@ -268,9 +269,19 @@ pub(crate) struct FirstTurnHandoff {
     pub(crate) delivered: bool,
     /// The agent was observed working on the turn (`Running` or `Waiting`).
     pub(crate) started: bool,
-    /// tmux window activity when a terminal turn was typed, so a poll can see
-    /// output produced after delivery even when it missed the active state.
-    pub(crate) pane_activity: Option<i64>,
+    /// When delivery was recorded, used to bound a terminal turn the status poll
+    /// cannot classify.
+    pub(crate) delivered_at: Option<std::time::Instant>,
+}
+
+impl FirstTurnHandoff {
+    /// Bound for a delivered terminal turn whose completion polling cannot see.
+    pub(crate) const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+
+    pub(crate) fn expired(&self) -> bool {
+        self.delivered_at
+            .is_some_and(|at| at.elapsed() >= Self::MAX_AGE)
+    }
 }
 
 /// A turn queued for delivery once the (resumed) worker is live. See
@@ -823,6 +834,10 @@ pub struct Instance {
     /// The first turn delivered to the agent, held until its completion is observed.
     #[serde(skip)]
     pub(crate) first_turn_handoff: Option<FirstTurnHandoff>,
+    /// Snapshot of `first_turn_handoff` seeded before a poll, so the merge accepts
+    /// poll updates only for the same claim.
+    #[serde(skip)]
+    pub(crate) first_turn_handoff_baseline: Option<FirstTurnHandoff>,
 
     /// A turn persisted with the session and not yet delivered to the agent:
     /// either the initial prompt from session create (#2897), or a

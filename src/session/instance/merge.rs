@@ -210,6 +210,7 @@ impl Instance {
         self.last_start_time = previous.last_start_time;
         self.plugin_revival_pending = previous.plugin_revival_pending;
         self.first_turn_handoff = previous.first_turn_handoff.clone();
+        self.first_turn_handoff_baseline = None;
         self.capture_poller.adopt_reload(
             &previous.capture_poller,
             previous.held(),
@@ -680,7 +681,6 @@ mod tests {
         let mut previous = inst();
         previous.arm_first_turn_handoff("turn");
         previous.mark_first_turn_delivered();
-        previous.record_first_turn_pane_activity("turn", Some(42));
         let handoff = previous.first_turn_handoff.clone();
 
         let mut reloaded = inst();
