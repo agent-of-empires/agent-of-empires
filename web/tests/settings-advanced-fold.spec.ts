@@ -149,7 +149,7 @@ test("sandbox advanced knob edits persist after expanding the fold", async ({ pa
     .click();
 
   const cpuInput = fieldByLabel(page, /^CPU Limit$/)
-    .locator("..")
+    .locator("xpath=ancestor::*[@data-settings-field][1]")
     .locator('input[type="text"]');
   await expect(cpuInput).toBeVisible();
 

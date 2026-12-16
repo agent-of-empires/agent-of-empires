@@ -236,9 +236,14 @@ export async function openStructuredView(
   return box;
 }
 
-/** The `<select>` sibling of a FormFields label. */
+/** The `<select>` of a settings row, or the sibling of a FormFields label (the Profile picker). */
 export function settingsSelectByLabel(page: Page, labelText: string): Locator {
-  return page.locator("label").filter({ hasText: labelText }).locator("xpath=..").locator("select").first();
+  return page
+    .locator("label")
+    .filter({ hasText: labelText })
+    .locator("xpath=ancestor::*[@data-settings-field][1] | ..")
+    .locator("select")
+    .first();
 }
 
 export async function openSettingsTab(page: Page, label: string): Promise<void> {

@@ -3,6 +3,11 @@ import type { ReactNode } from "react";
 import { RESTART_TAG } from "../../lib/settingRow";
 import { SECTION_DESCRIPTION, SECTION_HEADING, SETTING_TAG } from "../../lib/surfaces";
 
+/** At 1440px and wider a titled section is two columns: its heading and notes, then its rows. Untitled content
+ *  keeps the page's full width. */
+const WIDE_SECTION =
+  "min-[1440px]:grid min-[1440px]:grid-cols-[240px_minmax(0,640px)] min-[1440px]:gap-x-10 min-[1440px]:space-y-0";
+
 /** One Settings section: a heading, an optional line under it and a "Needs restart" tag, then its rows. */
 export function SettingsGroup({
   title,
@@ -19,7 +24,7 @@ export function SettingsGroup({
   children: ReactNode;
 }) {
   return (
-    <section className="space-y-2.5" data-testid={testId} data-settings-group={title}>
+    <section className={`space-y-2.5 ${WIDE_SECTION}`} data-testid={testId}>
       <div className="space-y-1">
         <h3 className={SECTION_HEADING}>
           {title}
@@ -27,7 +32,7 @@ export function SettingsGroup({
         </h3>
         {description && <p className={SECTION_DESCRIPTION}>{description}</p>}
       </div>
-      {children}
+      <div className="min-w-0 space-y-4">{children}</div>
     </section>
   );
 }

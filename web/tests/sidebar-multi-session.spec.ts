@@ -173,7 +173,7 @@ test.describe("Sidebar multi-session (#956)", () => {
     await page.goto("/settings/defaults");
     const rowTagSelect = page
       .locator("label", { hasText: /^Row Tag$/ })
-      .locator("..")
+      .locator("xpath=ancestor::*[@data-settings-field][1]")
       .getByRole("combobox");
     await expect(rowTagSelect).toHaveValue("branch");
     const savedSettings = page.waitForResponse((response) => {

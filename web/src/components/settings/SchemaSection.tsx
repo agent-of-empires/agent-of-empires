@@ -300,7 +300,8 @@ export function SchemaSection({
     <div className="space-y-4" data-settings-section={section}>
       {primary.length > 0 && (
         // One raised card of rows split by hairlines, as a phone groups its settings; the folds below match it.
-        <div className={CARD}>
+        // overflow-hidden keeps a row's edge-to-edge hover tint inside the card's corners.
+        <div className={`${CARD} overflow-hidden`}>
           <div className="divide-y divide-surface-700/40">
             {primary.map((d) => wrap(d, (row) => renderField(d, values, makeSave(d), row, onDraftFor(d)), true))}
           </div>
