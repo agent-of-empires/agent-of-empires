@@ -136,7 +136,8 @@ content. It is denser and quieter than the marketing site.
   agent pane and each dock group are `surface-900` cards with a 12px radius, a
   faint border and 8px gaps, as in Claude Code desktop. The header and sidebar
   sit on the canvas without borders. Tabs are plain text, the active one
-  brighter; a count follows its label (`Diff 3`).
+  brighter; a count follows its label (`Diff 3`). A plugin page's tabs in the
+  header follow this too, and sit in the title's pill on a phone.
 - The sidebar reads like Claude Code desktop's: **New session** and **Search**
   rows first, one List options button by the Sessions label, quiet sentence-case
   section labels, inset rounded rows, and the open session as a soft filled

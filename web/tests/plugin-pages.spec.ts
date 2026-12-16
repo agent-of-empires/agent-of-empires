@@ -515,6 +515,7 @@ test.describe("Plugin pages (#4460)", () => {
           bridgeVersion: 1,
           link: null,
           inputBridge: true,
+          headerTabs: true,
           inlineMedia: true,
         },
       },
