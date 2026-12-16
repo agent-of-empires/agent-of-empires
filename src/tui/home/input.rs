@@ -8139,6 +8139,8 @@ impl HomeView {
                 return;
             };
             if let Some(prompt) = snapshot.prompt.clone() {
+                let expected_nonce =
+                    crate::plugin::agent_integration::prompt_nonce(&snapshot, &prompt);
                 match prompt {
                     aoe_plugin_api::agent_integration::AgentIntegrationPrompt::Approval {
                         title: prompt_title,
@@ -8149,7 +8151,7 @@ impl HomeView {
                             .integration_pending_approvals
                             .get(&id)
                             .and_then(|approvals| approvals.first())
-                            .filter(|approval| approval.retry)
+                            .filter(|approval| approval.nonce == expected_nonce && approval.retry)
                             .and_then(|approval| approval.accepted_decision.as_deref());
                         self.pending_permission_response =
                             Some(PermissionResponseTarget::Integration {
