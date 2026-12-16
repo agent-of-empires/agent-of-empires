@@ -103,6 +103,15 @@ while True:
     return segment;
   };
 
+  await test.step("Ctrl then Enter consumes the modifier and leaves a closed keyboard closed", async () => {
+    await expect(input).not.toBeFocused();
+    await ctrl.click();
+    await expect(ctrl).toHaveAttribute("aria-pressed", "true");
+    await page.getByRole("button", { name: "Enter", exact: true }).click();
+    await expect(ctrl).toHaveAttribute("aria-pressed", "false");
+    expect(await received()).toEqual(Buffer.from("\r"));
+    await expect(input).not.toBeFocused();
+  });
   await test.step("Ctrl then Enter consumes the modifier while the keyboard is open", async () => {
     await page
       .getByRole("button", { name: "Type in terminal. Opens the keyboard; keys go straight to story-mobile-keys" })
