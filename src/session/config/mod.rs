@@ -3152,9 +3152,8 @@ pub struct ThemeConfig {
     pub color_mode: ColorMode,
     /// Off by default (0). Set a positive value to opt in: a freshly-stopped
     /// Idle session keeps a fresh-idle tint and an animated breathe icon for
-    /// this many minutes before snapping back to the static look, and is
-    /// treated as actionable by the `w` keybind. The time-since-stop column
-    /// is the separate "Show Session age" setting.
+    /// this many minutes before snapping back to the static look. The
+    /// time-since-stop column is the separate "Show Session age" setting.
     #[serde(default = "default_idle_decay_minutes")]
     #[setting(
         label = "Highlight Sessions that just finished",
@@ -3162,7 +3161,7 @@ pub struct ThemeConfig {
         min = 0,
         tui_only,
         web_tab = "layout",
-        summary = "In the terminal app, newly Idle Sessions keep a soft highlight and a breathing icon for the set time, and w jumps to them."
+        summary = "In the terminal app, newly Idle Sessions keep a soft highlight and a breathing icon for the set time."
     )]
     pub idle_decay_minutes: u64,
 }

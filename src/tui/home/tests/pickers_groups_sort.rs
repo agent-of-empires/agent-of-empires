@@ -2115,183 +2115,6 @@ async fn test_non_strict_h_snoozes_a_session_and_collapses_a_group() {
 
 #[test]
 #[serial]
-fn test_non_strict_w_jumps_to_next_waiting() {
-    // #1524: in non-strict mode `w` must jump to the next waiting/idle session (#796) rather
-    // than snoozing the cursor's session. Snooze lives on `h`/`H`.
-    use crate::session::Status;
-
-    let (mut env, running, _waiting) = env_running_then_waiting();
-    env.view.cursor = running;
-    env.view.update_selected();
-
-    env.view.handle_key(key(KeyCode::Char('w')), None);
-
-    assert!(
-        env.view.snooze_duration_dialog.is_none(),
-        "`w` must jump, not open the snooze dialog"
-    );
-    let landed = match env.view.flat_items.get(env.view.cursor) {
-        Some(Item::Session { id, .. }) => env.view.get_instance(id).map(|i| i.status),
-        _ => None,
-    };
-    assert_eq!(
-        landed,
-        Some(Status::Waiting),
-        "`w` should land the cursor on the Waiting session"
-    );
-}
-
-#[test]
-#[serial]
-fn test_non_strict_w_on_running_jumps_to_idle() {
-    use crate::session::Status;
-
-    let (mut env, running, _idle) = env_running_then_idle();
-    env.view.cursor = running;
-    env.view.update_selected();
-
-    env.view.handle_key(key(KeyCode::Char('w')), None);
-
-    assert!(
-        env.view.snooze_duration_dialog.is_none(),
-        "`w` on a Running session must jump, not open the snooze dialog"
-    );
-    let landed = match env.view.flat_items.get(env.view.cursor) {
-        Some(Item::Session { id, .. }) => env.view.get_instance(id).map(|i| i.status),
-        _ => None,
-    };
-    assert_eq!(
-        landed,
-        Some(Status::Idle),
-        "`w` should fall back to the available Idle session"
-    );
-}
-
-#[test]
-#[serial]
-fn test_non_strict_w_cycles_through_all_idle_sessions() {
-    use crate::session::config::GroupByMode;
-    use crate::session::Status;
-
-    let mut env = create_test_env_empty();
-    env.view.strict_hotkeys = false;
-    env.view.group_by = GroupByMode::Group;
-    env.view.idle_decay_window = std::time::Duration::ZERO;
-
-    for (index, minutes_ago) in [5, 10, 15, 20].into_iter().enumerate() {
-        let title = format!("idle-{index}");
-        let path = format!("/tmp/idle-{index}");
-        let mut inst = Instance::new(&title, &path);
-        inst.source_profile = "test".to_string();
-        inst.status = Status::Idle;
-        inst.last_accessed_at =
-            Some(crate::time::Timestamp::now() - crate::time::Duration::minutes(minutes_ago));
-        env.view.add_instance(inst);
-    }
-    env.view.flat_items = env.view.build_flat_items();
-    env.view.update_selected();
-
-    let session_ids: Vec<String> = env
-        .view
-        .flat_items
-        .iter()
-        .filter_map(|item| match item {
-            Item::Session { id, .. } => Some(id.clone()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(session_ids.len(), 4);
-
-    let start = session_ids[0].clone();
-    env.view.select_session_by_id(&start);
-    let mut expected = session_ids[1..].to_vec();
-    expected.push(start);
-
-    let mut visited = Vec::new();
-    for _ in 0..expected.len() {
-        env.view.handle_key(key(KeyCode::Char('w')), None);
-        visited.push(
-            env.view
-                .selected_session
-                .clone()
-                .expect("w should select an idle session"),
-        );
-    }
-
-    assert_eq!(
-        visited, expected,
-        "repeated w presses must walk idle rows in list order"
-    );
-}
-
-#[test]
-#[serial]
-fn test_non_strict_w_on_collapsed_project_group_reveals_idle() {
-    use crate::session::config::GroupByMode;
-    use crate::session::Status;
-
-    let temp = TempDir::new().unwrap();
-    let _guard = setup_test_home(&temp);
-    let storage = Storage::new_unwatched("test").unwrap();
-
-    let mut alpha_idle = Instance::new("alpha-idle", "/repos/alpha");
-    alpha_idle.status = Status::Idle;
-    let alpha_id = alpha_idle.id.clone();
-    let mut beta_running = Instance::new("beta-running", "/repos/beta");
-    beta_running.status = Status::Running;
-    let instances = vec![alpha_idle, beta_running];
-    storage
-        .update(|i, g| {
-            *i = instances.to_vec();
-            *g = GroupTree::new_with_groups(&instances, &[]).get_all_groups();
-            Ok(())
-        })
-        .unwrap();
-
-    let mut view = HomeView::new_for_test(
-        Some("test".to_string()),
-        AvailableTools::with_tools(&["claude"]),
-        crate::file_watch::FileWatchService::noop(),
-    )
-    .unwrap();
-    view.strict_hotkeys = false;
-    view.group_by = GroupByMode::Project;
-    view.project_group_collapsed
-        .insert("alpha".to_string(), true);
-    view.flat_items = view.build_flat_items();
-
-    let alpha_group = view
-        .flat_items
-        .iter()
-        .position(|item| matches!(item, Item::Group { name, collapsed, .. } if name == "alpha" && *collapsed))
-        .expect("collapsed alpha project group");
-    assert!(
-        !view
-            .flat_items
-            .iter()
-            .any(|item| matches!(item, Item::Session { id, .. } if id == &alpha_id)),
-        "precondition: alpha idle session should be hidden by the collapsed group"
-    );
-    view.cursor = alpha_group;
-    view.update_selected();
-
-    view.handle_key(key(KeyCode::Char('w')), None);
-
-    assert!(
-        view.snooze_duration_dialog.is_none(),
-        "`w` on a collapsed group must jump, not open the snooze dialog"
-    );
-    assert_eq!(view.selected_session.as_deref(), Some(alpha_id.as_str()));
-    assert!(
-        view.flat_items
-            .iter()
-            .any(|item| matches!(item, Item::Session { id, .. } if id == &alpha_id)),
-        "jumping to a hidden idle session should reveal its project group"
-    );
-}
-
-#[test]
-#[serial]
 fn test_strict_mode_ctrl_g_opens_group_picker() {
     // The GroupBy binding is Ctrl+G in strict mode and must open the group picker, while
     // bare 'g' still falls into the typing-guard and lands in pending_paste.
@@ -3036,62 +2859,6 @@ fn flash_text(view: &HomeView) -> Option<&str> {
     view.status_flash.as_ref().map(|flash| flash.text.as_str())
 }
 
-/// Alt+Down and Alt+Up walk the sessions the theme paints as attention-worthy: `Running`
-/// (green) and the ones that just finished a turn (Idle inside the decay window). A session
-/// that went idle long ago is skipped.
-#[test]
-#[serial]
-fn test_alt_arrows_jump_between_just_finished_sessions() {
-    use crate::session::Status;
-    use crate::time::{Duration as SignedDuration, Timestamp};
-
-    let mut env = create_test_env_with_mixed_sessions();
-    env.view.idle_decay_window = std::time::Duration::from_secs(30 * 60);
-    let ids: Vec<String> = env
-        .view
-        .flat_items
-        .iter()
-        .filter_map(|i| match i {
-            Item::Session { id, .. } => Some(id.clone()),
-            _ => None,
-        })
-        .collect();
-    assert!(ids.len() >= 3);
-
-    // One finished a minute ago and one is working; the one between them went idle yesterday.
-    let fresh = Timestamp::now() - SignedDuration::minutes(1);
-    let stale = Timestamp::now() - SignedDuration::days(1);
-    for (idx, status, entered) in [
-        (0, Status::Idle, Some(fresh)),
-        (1, Status::Idle, Some(stale)),
-        (2, Status::Running, None),
-    ] {
-        env.view.mutate_instance(&ids[idx], |inst| {
-            inst.status = status;
-            inst.idle_entered_at = entered;
-        });
-    }
-    env.view.rebuild_flat_items();
-    env.view.cursor = 0;
-    env.view.update_selected();
-
-    env.view
-        .handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT), None);
-    assert_eq!(
-        env.view.selected_session,
-        Some(ids[2].clone()),
-        "walked past the stale row onto the working one"
-    );
-
-    env.view
-        .handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT), None);
-    assert_ne!(
-        env.view.selected_session,
-        Some(ids[1].clone()),
-        "the session idle since yesterday is skipped"
-    );
-}
-
 /// Under Groups, a session at the edge of its group is carried into the neighbouring one.
 #[tokio::test]
 #[serial]
@@ -3279,48 +3046,6 @@ async fn test_ctrl_down_stops_at_the_last_group() {
         env.view.get_instance(&last.1).map(|i| i.group_path.clone()),
         Some("beta".to_string()),
         "stayed in the last real group"
-    );
-}
-
-/// Inside a session the relay swallows every key until the exit chord, except the jump
-/// keys: they mean "take me elsewhere", so they leave live mode and land on the next
-/// working or just-finished session.
-#[test]
-#[serial]
-fn test_alt_arrows_leave_live_send_before_jumping() {
-    use crate::session::Status;
-    use crate::time::{Duration as SignedDuration, Timestamp};
-
-    let mut env = create_test_env_with_mixed_sessions();
-    env.view.idle_decay_window = std::time::Duration::from_secs(30 * 60);
-    let ids: Vec<String> = env
-        .view
-        .flat_items
-        .iter()
-        .filter_map(|i| match i {
-            Item::Session { id, .. } => Some(id.clone()),
-            _ => None,
-        })
-        .collect();
-    assert!(ids.len() >= 3);
-
-    env.view.mutate_instance(&ids[2], |inst| {
-        inst.status = Status::Idle;
-        inst.idle_entered_at = Some(Timestamp::now() - SignedDuration::minutes(1));
-    });
-    env.view.rebuild_flat_items();
-    env.view.cursor = 0;
-    env.view.update_selected();
-    env.view.live_send = Some(live_send_state(&ids[0], "relaying", "aoe_test_live_jump"));
-
-    env.view
-        .handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT), None);
-
-    assert!(env.view.live_send.is_none(), "left the relay");
-    assert_eq!(
-        env.view.selected_session,
-        Some(ids[2].clone()),
-        "and landed on the just-finished session"
     );
 }
 
@@ -4191,17 +3916,14 @@ async fn test_a_hidden_destination_moves_the_selection_to_its_header() {
     assert!(env.view.selected_session.is_none());
 }
 
-/// Ctrl+Alt+arrow is nobody's chord here, so it must not act as the jump keys do: the jump is
-/// Alt alone, and treating Ctrl+Alt as one would move the cursor off a session whose relay was
-/// meant to receive the keystroke.
+/// Alt+arrow belongs to the agent in live mode, with or without Ctrl, so it must not move the
+/// cursor off the session whose relay was meant to receive the keystroke.
 #[test]
 #[serial]
-fn test_ctrl_alt_arrows_do_not_jump_out_of_live_send() {
+fn test_alt_arrows_do_not_leave_live_send() {
     use crate::session::Status;
-    use crate::time::{Duration as SignedDuration, Timestamp};
 
     let mut env = create_test_env_with_mixed_sessions();
-    env.view.idle_decay_window = std::time::Duration::from_secs(30 * 60);
     let ids: Vec<String> = env
         .view
         .flat_items
@@ -4212,32 +3934,25 @@ fn test_ctrl_alt_arrows_do_not_jump_out_of_live_send() {
         })
         .collect();
     assert!(ids.len() >= 3);
-
-    // The same fixture the Alt+Down jump lands on, so a jump here would be unmistakable.
-    env.view.mutate_instance(&ids[2], |inst| {
-        inst.status = Status::Idle;
-        inst.idle_entered_at = Some(Timestamp::now() - SignedDuration::minutes(1));
-    });
+    for id in &ids {
+        env.view
+            .mutate_instance(id, |inst| inst.status = Status::Running);
+    }
     env.view.rebuild_flat_items();
-    env.view.cursor = 0;
-    env.view.update_selected();
-    let before = env.view.selected_session.clone();
-    env.view.live_send = Some(live_send_state(&ids[0], "relaying", "aoe_test_ctrl_alt"));
+    env.view.select_session_by_id(&ids[0]);
 
-    env.view.handle_key(
-        KeyEvent::new(KeyCode::Down, KeyModifiers::ALT | KeyModifiers::CONTROL),
-        None,
-    );
-
-    assert_eq!(
-        env.view.selected_session, before,
-        "Ctrl+Alt+Down is not the jump chord, so the cursor stays put"
-    );
-    assert_ne!(
-        env.view.selected_session,
-        Some(ids[2].clone()),
-        "and in particular it did not land on the just-finished session"
-    );
+    for code in [KeyCode::Up, KeyCode::Down] {
+        for modifiers in [KeyModifiers::ALT, KeyModifiers::ALT | KeyModifiers::CONTROL] {
+            env.view.info_dialog = None;
+            env.view.live_send = Some(live_send_state(&ids[0], "relaying", "aoe_test_alt"));
+            env.view.handle_key(KeyEvent::new(code, modifiers), None);
+            assert_eq!(
+                env.view.selected_session.as_deref(),
+                Some(ids[0].as_str()),
+                "{modifiers:?} {code:?} stays on the session"
+            );
+        }
+    }
 }
 
 /// A session alone in `parent/child`, with no stored group rows at all: the tree still draws
