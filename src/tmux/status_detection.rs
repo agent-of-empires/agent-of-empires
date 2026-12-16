@@ -1635,6 +1635,42 @@ path: /workspace/secrets.env
         ));
     }
 
+    /// An answer can quote a spinner line on a row of its own. A completion line under it ends the
+    /// turn; rows under a live spinner do not.
+    #[test]
+    fn claude_spinner_quoted_above_a_completion_line_is_idle() {
+        let quote = "✽ Reviewing the status rules… (1m 3s · ↓ 2.1k tokens · thinking)";
+        for quoted in [quote.to_string(), format!("● It shows:\n\n  {quote}")] {
+            for completion in ["✻ Worked for 25s", "✻ Worked for 21m 25s · done 1:08 PM"] {
+                let pane = claude_parked(&format!("{quoted}\n\n{completion}"));
+                for hook in [
+                    None,
+                    hook(Status::Idle, secs(5)),
+                    hook(Status::Running, secs(60)),
+                ] {
+                    assert_eq!(
+                        detect_via_manifest("claude", &pane, "✳ Status rules", hook),
+                        Status::Idle,
+                        "{hook:?}: {pane}"
+                    );
+                }
+            }
+        }
+        for live in [
+            quote.to_string(),
+            quote.replace("Reviewing the status rules", "Wait for 30s timers"),
+            format!("{quote}\n\n  ⎿  ◼ Review the status rules\n     ◻ Write results"),
+            format!("{quote}\n  ⎿  Tip: Use /memory to view and manage Claude memory"),
+        ] {
+            let pane = claude_parked(&format!("✻ Worked for 25s\n\n❯ next\n\n{live}"));
+            assert_eq!(
+                detect_via_manifest("claude", &pane, "", hook(Status::Running, secs(60))),
+                Status::Running,
+                "{pane}"
+            );
+        }
+    }
+
     /// Pane shape against the hook's last word, for Claude Code.
     #[test]
     fn claude_hook_reconciliation_table() {
