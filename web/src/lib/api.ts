@@ -1008,6 +1008,7 @@ export interface PluginAgentKey {
 export interface PluginAgentLaunch {
   aliases?: string[];
   oneshot_flag?: string;
+  oneshot_flag_takes_prompt?: boolean;
   instruction_flag?: string;
   model_flag?: string;
   yolo?: { kind: "flag"; flag: string } | { kind: "always" } | { kind: "env"; key: string; value: string };
