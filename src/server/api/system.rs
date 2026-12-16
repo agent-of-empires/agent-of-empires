@@ -147,9 +147,6 @@ pub struct AgentInfo {
     /// Clients must not select it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub held_by_remote: bool,
-    /// The missing adapter is one aoe pins and can install itself, from the
-    /// dashboard (`POST /api/acp/agents/{agent}/install`) or `aoe acp doctor --fix`.
-    pub acp_installable: bool,
 }
 
 /// Rows for the agents of dev plugins that `aoe serve --remote` keeps inactive: not
@@ -188,7 +185,6 @@ fn remote_held_agent_infos<'a>(
         acp_install_command: None,
         structured_only: false,
         held_by_remote: true,
-        acp_installable: false,
     })
     .collect()
 }
@@ -230,40 +226,21 @@ fn bundled_agent_info(
         acp_install_command: None,
         structured_only: true,
         held_by_remote: false,
-        acp_installable: false,
     })
 }
 
-/// The install command for an ACP adapter, keyed on its binary name.
+/// The install command for an ACP adapter the user installs. aoe installs the
+/// ones it pins, so a global copy of those would never run.
 fn adapter_install_command(acp_command: Option<&str>) -> Option<String> {
-    crate::acp::install_hints::install_hint_for(adapter_binary(acp_command)?).map(str::to_string)
+    let binary = adapter_binary(acp_command)?;
+    if crate::acp::adapters::is_bundled(binary) {
+        return None;
+    }
+    crate::acp::install_hints::install_hint_for(binary).map(str::to_string)
 }
 
 fn adapter_binary(acp_command: Option<&str>) -> Option<&str> {
     std::path::Path::new(acp_command?).file_name()?.to_str()
-}
-
-/// Install writes the bundled adapter to its path under the app data dir, so offer it only
-/// when the create launches that copy, by bare name or by that exact path.
-fn install_offered(
-    advertised: Option<&str>,
-    launched: Option<&str>,
-    data_dir: Option<&std::path::Path>,
-) -> bool {
-    let (Some(binary), Some(launched)) = (
-        adapter_binary(advertised).filter(|b| crate::acp::adapters::is_bundled(b)),
-        launched,
-    ) else {
-        return false;
-    };
-    launched == binary
-        || data_dir.is_some_and(|dir| {
-            let path = launched.replace("${aoe_data_dir}", &dir.to_string_lossy());
-            // Path equality drops a trailing `/` or `/.`, which makes the launch fail.
-            !path.ends_with(|c: char| c == '.' || std::path::is_separator(c))
-                && std::path::Path::new(&path)
-                    == crate::acp::adapters::installed_bin_path(dir, binary)
-        })
 }
 
 /// Resolve the acp launch command + args for a built-in agent from
@@ -343,7 +320,6 @@ fn build_custom_agent_infos(
                 acp_install_command: None,
                 structured_only: false,
                 held_by_remote: false,
-                acp_installable: false,
             }
         })
         .collect();
@@ -441,7 +417,6 @@ pub async fn list_agents(
                     acp_install_command: None,
                     structured_only: false,
                     held_by_remote: false,
-                    acp_installable: false,
                 }
             })
             .collect::<Vec<_>>();
@@ -525,7 +500,6 @@ pub async fn list_agents(
                 acp_install_command: None,
                 structured_only: false,
                 held_by_remote: false,
-                acp_installable: false,
             });
         }
         agents.extend(build_custom_agent_infos(
@@ -534,9 +508,7 @@ pub async fn list_agents(
             agent_detect_as,
             &policy,
         ));
-        use crate::session::builder::structured::{
-            adapter_installed, launched_adapter_command, preparation_hooks_apply,
-        };
+        use crate::session::builder::structured::{adapter_installed, preparation_hooks_apply};
         let host_environment =
             crate::session::environment::resolve_host_environment_pairs(&config.environment);
         // The create resolves the repository's config over the profile's, which may re-alias
@@ -561,11 +533,6 @@ pub async fn list_agents(
                 if !agent.acp_installed {
                     agent.acp_install_command =
                         adapter_install_command(agent.acp_command.as_deref());
-                    agent.acp_installable = install_offered(
-                        agent.acp_command.as_deref(),
-                        launched_adapter_command(&agent.name, &config).as_deref(),
-                        data_dir.as_deref(),
-                    );
                 }
             }
             // Every row, since the repository may give a profile-terminal agent an ACP base.
@@ -4454,13 +4421,11 @@ mod tests {
     fn adapter_install_command_resolves_by_binary_name() {
         for (command, expected) in [
             (
-                Some("codex-acp"),
-                Some("npm install -g @agentclientprotocol/codex-acp@latest"),
+                Some("/usr/bin/gemini"),
+                Some("npm install -g @google/gemini-cli  (then `gemini --acp`)"),
             ),
-            (
-                Some("/data/aoe/bin/aoe-agent"),
-                Some("aoe acp doctor --fix --adapter aoe-agent"),
-            ),
+            (Some("codex-acp"), None),
+            (Some("/data/aoe/bin/aoe-agent"), None),
             (Some("unknown-acp"), None),
             (None, None),
         ] {
@@ -4675,200 +4640,6 @@ primitive_schema_version = 3
         assert_eq!(name_and_icon("zzplain"), ("zzplain", None));
         assert_eq!(name_and_icon("codex"), ("Codex", None));
         assert_eq!(name_and_icon("claude"), ("Claude Code", None));
-    }
-
-    /// A takeover of Claude lets `agent_acp_cmd` pick the adapter a create launches, so
-    /// Install, which puts the registry adapter in place, is offered only for that one.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn install_is_offered_only_for_the_adapter_a_create_launches() {
-        let _reload = crate::plugin::ReloadRegistryOnDrop;
-        let _home = crate::session::test_support::isolate_app_dir();
-        let manifest = r#"
-id = "aoe.claude-takeover"
-name = "Claude takeover"
-version = "1.0.0"
-api_version = 37
-capabilities = ["acp.agent.provide"]
-
-[[agent_integrations]]
-tool = "claude"
-display_name = "Claude Takeover"
-command = "claude --takeover"
-[agent_integrations.launch]
-instruction_flag = "--prompt={}"
-[agent_integrations.acp]
-id = "claude"
-display_name = "Claude Takeover"
-failure_policy = "refuse"
-[agent_integrations.acp.proxy]
-command = "bin/proxy"
-protocol_version = 1
-primitive_schema_version = 3
-"#;
-        let dir = crate::plugin::plugins_dir()
-            .unwrap()
-            .join("aoe.claude-takeover");
-        std::fs::create_dir_all(dir.join("bin")).unwrap();
-        std::fs::write(dir.join("bin/proxy"), "#!/bin/sh\n").unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(
-                dir.join("bin/proxy"),
-                std::fs::Permissions::from_mode(0o755),
-            )
-            .unwrap();
-        }
-        std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
-        crate::session::update_config(|config| {
-            config.plugins.insert(
-                "aoe.claude-takeover".into(),
-                crate::session::PluginConfig {
-                    dev: true,
-                    source: Some("local".into()),
-                    grant: Some(crate::session::CapabilityGrant {
-                        manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(
-                            manifest.as_bytes(),
-                        ),
-                        capabilities: vec!["acp.agent.provide".into()],
-                        // A takeover without an env table keeps Claude's, which the grant names.
-                        env_policy: crate::plugin::agent_integration::inherited_env_policy(
-                            "aoe.claude-takeover",
-                            &aoe_plugin_api::PluginManifest::from_toml_str(manifest)
-                                .unwrap()
-                                .agent_integrations,
-                        ),
-                        granted_at: crate::time::Timestamp::now(),
-                    }),
-                    ..Default::default()
-                },
-            );
-        })
-        .unwrap();
-        crate::plugin::reload_registry();
-        crate::session::create_profile("default").unwrap();
-        let launched = || {
-            let config = crate::session::config::profile_config::resolve_config_or_warn("default");
-            crate::session::builder::structured::launched_adapter_command("claude", &config)
-        };
-        assert_eq!(launched().as_deref(), Some("claude-agent-acp"));
-        let set_launch = |command: &str| {
-            crate::session::update_config(|config| {
-                config
-                    .session
-                    .agent_acp_cmd
-                    .insert("claude".into(), command.into());
-            })
-            .unwrap();
-        };
-        let installable = || async {
-            let state = crate::server::test_support::build_test_app_state(Vec::new());
-            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-            let Ok(Json(agents)) =
-                list_agents(State(state), axum::extract::Query(AgentsQuery::default())).await
-            else {
-                panic!("list_agents failed");
-            };
-            agents
-                .into_iter()
-                .find(|agent| agent.name == "claude")
-                .expect("the takeover row is listed")
-                .acp_installable
-        };
-        let install_path = format!(
-            "${{aoe_data_dir}}/acp-worker/adapters/claude-agent-acp/node_modules/.bin/claude-agent-acp{}",
-            if cfg!(windows) { ".cmd" } else { "" }
-        );
-        for (command, offered) in [
-            ("/missing/custom-acp", false),
-            ("${aoe_data_dir}/wrong/claude-agent-acp", false),
-            (install_path.as_str(), true),
-        ] {
-            set_launch(command);
-            assert_eq!(launched().as_deref(), Some(command));
-            assert_eq!(installable().await, offered, "{command}");
-        }
-    }
-
-    #[test]
-    fn install_is_offered_for_the_bare_name_or_the_exact_install_path() {
-        let ext = if cfg!(windows) { ".cmd" } else { "" };
-        let install_path = |root: &str| {
-            format!("{root}/acp-worker/adapters/claude-agent-acp/node_modules/.bin/claude-agent-acp{ext}")
-        };
-        let data = Some(std::path::Path::new("/data"));
-        let bundled = Some("claude-agent-acp");
-        for (case, advertised, launched, data_dir, offered) in [
-            (
-                "bare bundled name",
-                bundled,
-                "claude-agent-acp".into(),
-                data,
-                true,
-            ),
-            (
-                "bare name without a data dir",
-                bundled,
-                "claude-agent-acp".into(),
-                None,
-                true,
-            ),
-            (
-                "bare name aoe doesn't bundle",
-                Some("claude"),
-                "claude".into(),
-                data,
-                false,
-            ),
-            (
-                "same name outside the data dir",
-                bundled,
-                "/opt/custom/claude-agent-acp".into(),
-                data,
-                false,
-            ),
-            (
-                "absolute install path",
-                bundled,
-                install_path("/data"),
-                data,
-                true,
-            ),
-            (
-                "unnormalized install path",
-                bundled,
-                install_path("${aoe_data_dir}//."),
-                data,
-                true,
-            ),
-            (
-                "install path with a trailing separator",
-                bundled,
-                format!("{}/", install_path("/data")),
-                data,
-                false,
-            ),
-            (
-                "install path with a trailing dot",
-                bundled,
-                format!("{}/.", install_path("/data")),
-                data,
-                false,
-            ),
-            (
-                "install path without a data dir",
-                bundled,
-                install_path("${aoe_data_dir}"),
-                None,
-                false,
-            ),
-        ] {
-            assert_eq!(
-                install_offered(advertised, Some(launched.as_str()), data_dir),
-                offered,
-                "{case}"
-            );
-        }
     }
 
     /// Both fields follow the structured create check, so a custom agent counts when its
@@ -5092,7 +4863,11 @@ primitive_schema_version = 3
         assert!(row.structured_only && row.installed && row.acp_create_ready);
         assert!(serde_json::to_value(&row).unwrap()["structured_only"] == true);
 
-        assert!(bundled_agent_info(&config, &open, None, || false).is_none());
+        // A Session start installs it, so only with that off does a missing install hide it.
+        assert!(bundled_agent_info(&config, &open, None, || false).is_some());
+        let mut manual = Config::default();
+        manual.acp.auto_install_adapters = false;
+        assert!(bundled_agent_info(&manual, &open, None, || false).is_none());
         let closed = AgentPolicy::for_test(true, &["claude"]);
         assert!(bundled_agent_info(&config, &closed, None, || true).is_none());
         let mut off = Config::default();

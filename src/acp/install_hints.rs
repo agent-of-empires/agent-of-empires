@@ -28,16 +28,14 @@ pub fn install_hint_for(binary: &str) -> Option<&'static str> {
     })
 }
 
-/// The npm package spec for an agent the daemon can install itself via a
-/// plain `npm install -g <pkg>`, or `None` for agents that need a different
-/// installer (curl|bash, brew, manual).
-pub fn npm_package_for(binary: &str) -> Option<&'static str> {
-    Some(match binary {
-        "claude-agent-acp" => "@agentclientprotocol/claude-agent-acp@latest",
-        "codex-acp" => "@agentclientprotocol/codex-acp@latest",
-        "gemini" => "@google/gemini-cli",
-        _ => return None,
-    })
+/// The npm package an install of `binary` runs, at aoe's pinned version for
+/// the adapters aoe pins, so a container gets the version a host runs.
+pub fn npm_package_for(binary: &str) -> Option<String> {
+    match binary {
+        "claude-agent-acp" | "codex-acp" => crate::acp::adapters::pinned_npm_spec(binary),
+        "gemini" => Some("@google/gemini-cli".into()),
+        _ => None,
+    }
 }
 
 /// Operator env vars to forward to a given ACP binary, on top of the

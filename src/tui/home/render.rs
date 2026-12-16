@@ -1079,6 +1079,7 @@ impl HomeView {
         self.tips_badge_rect = None;
         self.web_link_rect = None;
         self.telemetry_ask_targets.clear();
+        self.setting_notice_dismiss = None;
         self.update_bar_drawn = false;
         if !self.show_shortcut_bar {
             self.footer_hover = None;
@@ -1204,12 +1205,21 @@ impl HomeView {
         let has_update_bar = update_bar.is_some();
         // Live send relays `+` and `-` to the agent, so the question waits until it ends.
         let show_telemetry_ask = self.telemetry_ask && !self.is_live_send_capturing();
+        let setting_notice = if self.is_live_send_capturing() {
+            None
+        } else {
+            self.current_setting_notice_text()
+                .map(|text| self.setting_notice_rows(&text, area.width))
+        };
         let mut constraints = vec![Constraint::Min(0)];
         if last_prompt.is_some() {
             constraints.push(Constraint::Length(1)); // last-prompt footer
         }
         if show_telemetry_ask {
             constraints.push(Constraint::Length(1));
+        }
+        if let Some(rows) = &setting_notice {
+            constraints.push(Constraint::Length(rows.len() as u16));
         }
         if has_status_bar {
             constraints.push(Constraint::Length(1));
@@ -1229,6 +1239,11 @@ impl HomeView {
             i
         });
         let telemetry_ask_idx = show_telemetry_ask.then(|| {
+            let i = next_row;
+            next_row += 1;
+            i
+        });
+        let setting_notice_idx = setting_notice.as_ref().map(|_| {
             let i = next_row;
             next_row += 1;
             i
@@ -1340,6 +1355,9 @@ impl HomeView {
         }
         if let Some(idx) = telemetry_ask_idx {
             self.render_telemetry_ask(frame, main_chunks[idx], theme);
+        }
+        if let (Some(idx), Some(rows)) = (setting_notice_idx, setting_notice.as_deref()) {
+            self.render_setting_notice(frame, main_chunks[idx], theme, rows);
         }
         if let Some(idx) = status_idx {
             self.render_status_bar(frame, main_chunks[idx], theme);
@@ -5167,6 +5185,74 @@ impl HomeView {
         let bar = Paragraph::new(Line::from(Span::styled(text, update_style)))
             .style(Style::default().bg(theme.selection));
         frame.render_widget(bar, area);
+    }
+
+    fn setting_notice_dismiss_spans(&self, theme: &Theme) -> Vec<Span<'static>> {
+        let key = Style::default().fg(theme.accent).bold();
+        if self.home_takes_char('.') {
+            vec![Span::styled("dismiss", key)]
+        } else {
+            vec![
+                Span::styled(".", key),
+                Span::styled(" dismiss", Style::default().fg(theme.hint)),
+            ]
+        }
+    }
+
+    fn setting_notice_rows(&self, text: &str, width: u16) -> Vec<String> {
+        let dismiss_width = if self.home_takes_char('.') {
+            "dismiss"
+        } else {
+            ". dismiss"
+        }
+        .len();
+        let beside_dismiss = (width as usize).saturating_sub(dismiss_width + 3);
+        if beside_dismiss == 0 || rendered_width(text) <= beside_dismiss {
+            return vec![text.to_string()];
+        }
+        let head = prefix_within_width(text, (width as usize).saturating_sub(2));
+        match head.rfind(' ') {
+            Some(split) => vec![text[..split].to_string(), text[split + 1..].to_string()],
+            None => vec![text.to_string()],
+        }
+    }
+
+    fn render_setting_notice(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        theme: &Theme,
+        rows: &[String],
+    ) {
+        let row_style = Style::default().bg(theme.selection);
+        let text_style = Style::default().fg(theme.text);
+        let (last, above) = rows.split_last().expect("a notice has a row");
+        for (i, row) in above.iter().enumerate() {
+            let row_area = Rect::new(area.x, area.y + i as u16, area.width, 1).intersection(area);
+            let line = Line::from(Span::styled(format!(" {row}"), text_style));
+            frame.render_widget(Paragraph::new(line).style(row_style), row_area);
+        }
+        let area =
+            Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1).intersection(area);
+        let text = last.as_str();
+        let dismiss = self.setting_notice_dismiss_spans(theme);
+        let dismiss_width = (dismiss.iter().map(Span::width).sum::<usize>() as u16).min(area.width);
+        let dismiss_x = area.right().saturating_sub(dismiss_width + 1).max(area.x);
+        let dismiss_rect = Rect::new(dismiss_x, area.y, dismiss_width, 1).intersection(area);
+        if !dismiss_rect.is_empty() {
+            self.setting_notice_dismiss = Some(dismiss_rect);
+        }
+
+        let lead = (dismiss_x - area.x) as usize;
+        let text = if lead == 0 {
+            String::new()
+        } else {
+            format!(" {}", truncate_to_width(text, lead.saturating_sub(2)))
+        };
+        let gap = lead.saturating_sub(Span::raw(text.as_str()).width());
+        let mut spans = vec![Span::styled(text, text_style), Span::raw(" ".repeat(gap))];
+        spans.extend(dismiss);
+        frame.render_widget(Paragraph::new(Line::from(spans)).style(row_style), area);
     }
 
     fn render_telemetry_ask(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {

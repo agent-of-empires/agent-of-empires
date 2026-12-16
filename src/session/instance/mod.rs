@@ -89,7 +89,10 @@ mod tmux_session;
 mod types;
 
 pub(crate) use accessors::{resolved_agent_for, UNBOUND_STORE_HINT};
-pub use flags::{SandboxLoginRequired, SandboxLoginUnsupported, SessionBucket, StartBlocked};
+pub use flags::{
+    sandbox_login_command, SandboxLoginRequired, SandboxLoginUnsupported, SessionBucket,
+    StartBlocked,
+};
 pub(crate) use lifecycle::lifecycle_in_progress_reason;
 pub use lifecycle::{LifecycleOperation, LifecycleReservation, LifecycleReservationError};
 
@@ -115,7 +118,11 @@ pub(crate) use status::{
     reports_tmux_session_gone, REFUSED_RESTART, TMUX_SERVER_UNREACHABLE_LEAD,
     TMUX_SESSION_GONE_LEAD,
 };
-pub use status::{Status, TMUX_SERVER_UNREACHABLE_ERROR, TMUX_SESSION_GONE_ERROR};
+pub use status::{
+    ErrorBlockingScope, ErrorEvidenceGeneration, ErrorEvidenceSource, ErrorOperation, ErrorOrigin,
+    OperationErrorEvidence, RuntimeEvidence, Status, TMUX_SERVER_UNREACHABLE_ERROR,
+    TMUX_SESSION_GONE_ERROR,
+};
 pub(crate) use terminal::ToolLaunchUnavailable;
 #[cfg(test)]
 pub(crate) use test_helpers::install_aliases;
@@ -1206,6 +1213,8 @@ pub struct Instance {
 
     #[serde(skip)]
     pub last_error: LastError,
+    #[serde(skip)]
+    pub last_error_evidence: Option<OperationErrorEvidence>,
     #[serde(skip)]
     pub(crate) capture_poller: capture_slot::CapturePollerSlot,
     /// Session IDs invalidated at a fresh-generation boundary. Persisting this

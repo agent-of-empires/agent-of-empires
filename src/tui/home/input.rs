@@ -14,7 +14,6 @@ use super::{
 use crate::session::config::repo_config;
 use crate::session::config::{
     load_config, update_app_state, update_config, GroupByMode, SidebarPosition, SortOrder,
-    StructuredView,
 };
 use crate::session::{list_profiles_for_display, Instance, Item, LifecycleOperation, Status};
 use crate::tui::app::Action;
@@ -58,24 +57,24 @@ pub(super) fn web_plugin_disabled() -> bool {
 }
 
 impl HomeView {
-    /// Tools the new-session dialog offers. A runnable bundled adapter is
+    /// Tools the new-session dialog and the project form offer. A runnable bundled adapter is
     /// offered alongside the terminal agents, so a machine with none still gets
     /// a dialog rather than the no-agents pointer, and the wizard's choice stays
     /// selectable where native tools exist.
-    fn dialog_tools(&self) -> crate::tmux::AvailableTools {
+    pub(super) fn dialog_tools(&self) -> crate::tmux::AvailableTools {
         self.dialog_tools_with_bundle(self.bundle_ready())
     }
 
-    /// Whether the bundled adapter could start a turn here, under the same
-    /// setting the launch honors. The readiness itself comes from the detection
-    /// worker: probing node here would spawn a process on the UI thread every
-    /// time the dialog opens.
+    /// Whether the dialog offers the bundled adapter, by the rule the web form
+    /// uses. The readiness itself comes from the detection worker: probing node
+    /// here would spawn a process on the UI thread every time the dialog opens.
     fn bundle_ready(&self) -> bool {
-        if !self.bundled_ready {
-            return false;
-        }
         let config = load_config().ok().flatten().unwrap_or_default();
-        config.acp.structured_view != StructuredView::Off
+        crate::acp::quickstart::bundled_offered(
+            &config,
+            &crate::acp::agent_policy::AgentPolicy::load(),
+            || self.bundled_ready,
+        )
     }
 
     pub(super) fn dialog_tools_with_bundle(
@@ -983,11 +982,12 @@ impl HomeView {
         hit
     }
 
-    /// Whether a bare `c` runs something on Home first, so the usage-counts line can't
-    /// offer it as an answer.
+    /// Whether a bare `c` runs something on Home in some state, so a one-line prompt can't
+    /// offer it.
     pub(super) fn home_takes_char(&self, c: char) -> bool {
         let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
         self.match_tool_hotkey(&key).is_some()
+            || bindings::binds_chord_in_any_context(&key, self.strict_hotkeys)
             || bindings::resolve_action(&key, self.strict_hotkeys, &self.bindings_ctx(false))
                 .is_some()
     }
@@ -1001,6 +1001,20 @@ impl HomeView {
             return false;
         };
         self.answer_telemetry_ask(opt_in);
+        true
+    }
+
+    pub fn handle_setting_notice_click(&mut self, col: u16, row: u16) -> bool {
+        if self.has_non_live_send_overlay() {
+            return false;
+        }
+        let Some(dismiss) = self.setting_notice_dismiss else {
+            return false;
+        };
+        if !crate::tui::dialogs::contains(dismiss, col, row) {
+            return false;
+        }
+        self.dismiss_setting_notice();
         true
     }
 
@@ -3535,11 +3549,23 @@ impl HomeView {
             KeyCode::Char(c @ ('+' | '-'))
                 if self.telemetry_ask
                     && !self.telemetry_ask_targets.is_empty()
+                    && !self.home_takes_char(c)
                     && !key
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
                 self.answer_telemetry_ask(c == '+');
+            }
+            // After the registry, so a user binding on `.` still wins. Only a line on
+            // screen takes the key.
+            KeyCode::Char('.')
+                if self.setting_notice_dismiss.is_some()
+                    && !self.home_takes_char('.')
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.dismiss_setting_notice();
             }
             // Strict-mode typing guard: a bare lowercase letter bound to nothing opens
             // the compose dialog pre-filled with that character (the
@@ -3804,7 +3830,7 @@ impl HomeView {
             ActionId::Projects => {
                 let profile = self.config_profile();
                 self.projects_dialog =
-                    Some(ProjectsDialog::new(&profile).with_tools(&self.available_tools));
+                    Some(ProjectsDialog::new(&profile).with_tools(&self.dialog_tools()));
             }
             ActionId::Plugins => {
                 self.plugin_manager_dialog = Some(crate::tui::dialogs::PluginManagerDialog::new());

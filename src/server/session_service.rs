@@ -3116,7 +3116,9 @@ impl SessionService {
                 || inst.is_trashed()
                 || !matches!(
                     inst.status,
-                    crate::session::Status::Idle | crate::session::Status::Running
+                    crate::session::Status::Idle
+                        | crate::session::Status::Running
+                        | crate::session::Status::Error
                 )
             {
                 return;
@@ -10516,6 +10518,7 @@ blocked_markers = ["reached the concurrent session limit"]
         assert_eq!(
             *cause,
             Some(crate::acp::state::StartupCause::SandboxLoginRequired {
+                tool: Some(blocked.tool.clone()),
                 command: Some("claude".to_string()),
                 profile: Some(crate::session::config::effective_profile("")),
             })

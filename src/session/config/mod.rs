@@ -732,6 +732,20 @@ pub struct AcpConfig {
     )]
     pub allow_agent_install: bool,
 
+    /// Install or refresh aoe's pinned copy of an ACP adapter (with Node, when
+    /// none fits) the first time a Session needs it. Off for an offline or
+    /// air-gapped host, where `aoe acp doctor --fix` installs it instead.
+    #[serde(default = "default_true")]
+    #[setting(
+        label = "Install Agent adapters automatically",
+        widget = "toggle",
+        web = "local_only:downloads and runs npm on the host as the daemon user",
+        global_only,
+        advanced,
+        summary = "Set up the adapter an Agent needs the first time a Session starts it."
+    )]
+    pub auto_install_adapters: bool,
+
     /// Per-agent structured-view startup defaults, keyed by agent name
     /// (`{"<agent>": {"model": "...", "effort": "...", "mode": "...",
     /// "effort_by_model": {"<model>": "..."}}}`). `model` is forwarded at spawn;
@@ -796,6 +810,7 @@ impl Default for AcpConfig {
             rate_limit_failover: false,
             rate_limit_failover_accounts: Vec::new(),
             allow_agent_install: false,
+            auto_install_adapters: true,
             acp_defaults: HashMap::new(),
         }
     }
@@ -1036,6 +1051,17 @@ pub struct AppStateConfig {
     /// shape. See `GET`/`PATCH /api/app-state/web-ui-state`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub web_ui_state: std::collections::BTreeMap<String, String>,
+
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setting_notices: Vec<SettingNotice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingNotice {
+    pub key: String,
+    pub from: String,
+    pub to: String,
+    pub version: String,
 }
 
 /// Whether a scratch session (no repo, so never repo-config-overridden) follows the global

@@ -1,4 +1,4 @@
-import type { RateLimitInfo } from "./acpTypes";
+import type { OperationErrorEvidence, RateLimitInfo } from "./acpTypes";
 import type { AgentProfile } from "./agentProfile";
 import type { SchemaSettings } from "./generated/settingsKeys";
 
@@ -48,6 +48,7 @@ export interface SessionResponse {
   /** Latest transition into Idle, kept after leaving Idle; only moves forward. */
   last_idle_at?: string | null;
   last_error: string | null;
+  last_error_evidence?: OperationErrorEvidence | null;
   /** Why the initial prompt was not typed into this terminal session. */
   initial_prompt_error?: string | null;
   /** `agent_folder_not_trusted`, `agent_bypass_not_accepted`, or absent for other causes. */
@@ -376,8 +377,6 @@ export interface AgentInfo {
   acp_install_command?: string;
   /** No terminal UI: runs only in Structured view (the bundled `aoe-agent`). */
   structured_only?: boolean;
-  /** The missing adapter is one aoe pins and can install from the dashboard. */
-  acp_installable?: boolean;
 }
 
 export interface ProfileInfo {

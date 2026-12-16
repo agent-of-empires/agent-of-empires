@@ -36,9 +36,15 @@ const SETTING_PATH = 'TUI › Settings › Global › Acp › Advanced › "Let 
 const Code = InlineCode;
 
 /** install-info, re-read when the page regains focus so a setting turned on in
- *  the TUI unlocks the install without a reload. */
-function useInstallInfo(sessionId: string, detail: IncompatibleAgentDetail): AgentInstallInfo | null {
+ *  the TUI unlocks the install without a reload. `failed` while no read has answered
+ *  and the last one failed. */
+function useInstallInfo(
+  sessionId: string,
+  detail: IncompatibleAgentDetail,
+): { info: AgentInstallInfo | null; failed: boolean; reload: () => void } {
   const [info, setInfo] = useState<AgentInstallInfo | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   // A new detail means the adapter ran again, for example once its container started.
   useEffect(() => {
     let alive = true;
@@ -47,7 +53,9 @@ function useInstallInfo(sessionId: string, detail: IncompatibleAgentDetail): Age
     const load = () => {
       const seq = ++latest;
       void fetchAgentInstallInfo(sessionId).then((next) => {
-        if (alive && seq === latest && next) setInfo(next);
+        if (!alive || seq !== latest) return;
+        if (next) setInfo(next);
+        setFailed(!next);
       });
     };
     const onVisible = () => {
@@ -61,8 +69,8 @@ function useInstallInfo(sessionId: string, detail: IncompatibleAgentDetail): Age
       window.removeEventListener("focus", load);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [sessionId, detail]);
-  return info;
+  }, [sessionId, detail, attempt]);
+  return { info, failed: failed && info === null, reload: () => setAttempt((n) => n + 1) };
 }
 
 // As the Update banner gives it.
@@ -121,10 +129,12 @@ export function AdapterCard({
   onSwitchToTerminal,
   onLeaveWithFocus,
 }: Props) {
-  const info = useInstallInfo(sessionId, detail);
+  const { info, failed: infoFailed, reload: reloadInfo } = useInstallInfo(sessionId, detail);
   const side = protocolSide(detail);
   // Check again would restart the adapter against the same AoE, so a newer adapter's only fix is updating AoE.
   const adapterNewer = side === "adapter_newer";
+  // A host adapter may be one aoe installs itself, so its recovery waits for install-info to say who owns it.
+  const policyUnknown = !isSandboxed && info === null && !adapterNewer && detail.kind !== "invalid_proxy_hello";
   const aoeUpdate = useAoeUpdate(adapterNewer);
   const sandboxed = info?.sandboxed ?? isSandboxed;
   const name = info?.display_name ?? null;
@@ -146,16 +156,27 @@ export function AdapterCard({
     },
   }));
   const leaveWithFocus = useRef(onLeaveWithFocus);
+  // Recreate's dialog is portaled to the body, so focus in it is the card's too while it is open.
+  const dialogOpen = useRef(false);
   useLayoutEffect(() => {
     leaveWithFocus.current = onLeaveWithFocus;
+    dialogOpen.current = recreating;
   });
   // Runs before the card's nodes are removed, so it still sees whether focus was inside.
   useLayoutEffect(() => {
     const card = root.current;
     return () => {
-      if (card?.contains(document.activeElement)) leaveWithFocus.current?.();
+      const active = document.activeElement;
+      const inDialog = dialogOpen.current && !!active?.closest('[role="dialog"]');
+      if (card?.contains(active) || inDialog) leaveWithFocus.current?.();
     };
   }, []);
+  // Whether focus is on one of the card's controls. Removing the focused node doesn't reach onBlur, so the flag outlives
+  // an action a late answer moves under Details and focus follows it there. No deps: any render can move an action.
+  const holdsFocus = useRef(false);
+  useLayoutEffect(() => {
+    if (holdsFocus.current && document.activeElement === document.body) detailsToggle.current?.focus();
+  });
 
   const { state: respawnState, error: respawnError, respawn } = useRespawnSession(sessionId);
   // A version failure that arrives after a successful install is a new detail.
@@ -168,13 +189,17 @@ export function AdapterCard({
   // A refused Update, cleared by the next detail, which arrives once the started container runs the adapter again.
   const [containerDownFor, setContainerDownFor] = useState<IncompatibleAgentDetail | null>(null);
 
-  const hostCommand = ("install_command" in detail ? detail.install_command : null) ?? null;
+  // aoe runs its own copy, so a saved detail's global npm command no longer applies.
+  // Read separately from install_blocked, which a Read Only or CityHall dashboard fills instead.
+  const managedBy = info?.managed_by ?? null;
+  const managed = managedBy !== null;
+  const hostCommand = managed ? null : (("install_command" in detail ? detail.install_command : null) ?? null);
   const manualCommand = sandboxed ? (info?.container_install_command ?? null) : hostCommand;
   // A sandboxed adapter npm can't install has no Daemon-built command; its hint runs in the container.
   const containerHint = sandboxed && !manualCommand ? hostCommand : null;
   // Read-only and CityHall dashboards can neither install nor respawn.
   const observer = info?.install_blocked === "read_only" || info?.install_blocked === "cityhall";
-  const webInstall = !observer && "auto_install" in detail && detail.auto_install;
+  const webInstall = !observer && !managed && "auto_install" in detail && detail.auto_install;
   const allowed = info?.install_allowed === true;
   // Only the Update steps wait on the container; manual and protocol steps keep their own.
   const containerDown =
@@ -185,7 +210,7 @@ export function AdapterCard({
   const manualWaitsOnContainer = !webInstall && info?.install_blocked === "container_not_running";
   // Until install-info names the container's command, a sandboxed Session's fallback runs inside the container.
   const protocolCommand =
-    detail.kind === "unsupported_protocol_version" && detail.install_command
+    !managed && detail.kind === "unsupported_protocol_version" && detail.install_command
       ? (sandboxed && info?.container_install_command) || detail.install_command
       : null;
   const protocolInContainer = sandboxed && !info?.container_install_command;
@@ -238,7 +263,7 @@ export function AdapterCard({
   };
   const primary = containerDown ? startContainer : webInstall ? update : checkAgain;
   // AoE can't install this adapter itself, as opposed to a dashboard that may not.
-  const notInstallable = !observer && "auto_install" in detail && !detail.auto_install;
+  const notInstallable = !observer && !managed && "auto_install" in detail && !detail.auto_install;
   const allowStep = (
     <Step n={1} title="Allow installs from the Web dashboard">
       Turn on {SETTING_PATH}. The install runs <Code>npm install</Code> as the Daemon's user.
@@ -287,11 +312,13 @@ export function AdapterCard({
     ? aoeUpdate && !aoeUpdate.checksOff
       ? aoeUpdate.command
       : null
-    : detail.kind === "unsupported_protocol_version"
-      ? protocolCommand
-      : detail.kind === "invalid_proxy_hello"
-        ? null
-        : (manualCommand ?? containerHint);
+    : managed
+      ? (info?.doctor_command ?? null)
+      : detail.kind === "unsupported_protocol_version"
+        ? protocolCommand
+        : detail.kind === "invalid_proxy_hello"
+          ? null
+          : (manualCommand ?? containerHint);
   const copy: RecoveryAction | null = handCommand
     ? {
         label: copied === splitInstallHint(handCommand).command ? "Copied" : "Copy update command",
@@ -306,8 +333,19 @@ export function AdapterCard({
   const offered = offersTerminal ? [terminal] : [];
   // Two show: the fix from here then the command to run by hand, or, where the fix happens elsewhere, Terminal view
   // then the command. The rest wait behind Details.
+  const reread: RecoveryAction = {
+    label: "Try again",
+    onClick: reloadInfo,
+    testId: "startup-error-reread",
+  };
   const actions = (
-    offersTerminal && !webInstall ? [terminal, copy, ...fix, ...secondary] : [...fix, copy, ...offered, ...secondary]
+    policyUnknown
+      ? infoFailed
+        ? [reread]
+        : []
+      : offersTerminal && !webInstall
+        ? [terminal, copy, ...fix, ...secondary]
+        : [...fix, copy, ...offered, ...secondary]
   ).filter((a): a is RecoveryAction => a !== null);
   const [firstAction, ...moreActions] = actions;
   const shownActions = moreActions.slice(0, 1);
@@ -315,7 +353,16 @@ export function AdapterCard({
 
   return (
     // The alert wraps the whole card, so it is announced as the screen it replaced was.
-    <div ref={root} role="alert" aria-live="assertive" data-testid="startup-error-screen">
+    <div
+      ref={root}
+      role="alert"
+      aria-live="assertive"
+      data-testid="startup-error-screen"
+      onFocus={() => (holdsFocus.current = true)}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget)) holdsFocus.current = false;
+      }}
+    >
       <StateCard
         kind="adapter"
         tone="error"
@@ -355,6 +402,13 @@ export function AdapterCard({
               <p data-testid="startup-error-container-down" className="mt-3 text-sm text-status-error-text">
                 This Session's container isn't running, so the update has nowhere to run. Start the container, then
                 update the adapter.
+              </p>
+            )}
+            {policyUnknown && (
+              <p data-testid="startup-error-policy" className="mt-3 text-sm text-text-secondary">
+                {infoFailed
+                  ? `AoE couldn't check how ${agent}'s adapter is installed here, so it can't say how to fix it yet.`
+                  : `Checking how ${agent}'s adapter is installed here…`}
               </p>
             )}
             {needsAllow && (
@@ -403,7 +457,7 @@ export function AdapterCard({
               </button>
               {detailsOpen && (
                 <div data-testid="startup-error-details-body" className="mt-2 space-y-2 text-meta text-text-secondary">
-                  {updateFailed ? (
+                  {policyUnknown ? null : updateFailed ? (
                     <>
                       {/* Installs turned off since the failure: Try again is disabled until the setting is back on. */}
                       {!allowed && (
@@ -459,7 +513,7 @@ export function AdapterCard({
                             </div>
                           </Step>
                         </>
-                      ) : side === "adapter_older" && detail.kind === "unsupported_protocol_version" ? (
+                      ) : !managed && side === "adapter_older" && detail.kind === "unsupported_protocol_version" ? (
                         <>
                           {protocolWaitsOnContainer && <Step n={1} title="Click Check again to start the container" />}
                           <Step
@@ -472,7 +526,7 @@ export function AdapterCard({
                           </Step>
                           {!observer && <Step n={protocolWaitsOnContainer ? 3 : 2} title="Click Check again" />}
                         </>
-                      ) : detail.kind === "unsupported_protocol_version" ? (
+                      ) : !managed && detail.kind === "unsupported_protocol_version" ? (
                         <>
                           {protocolWaitsOnContainer && <Step n={1} title="Click Check again to start the container" />}
                           <Step
@@ -512,6 +566,30 @@ export function AdapterCard({
                             </Step>
                           )}
                         </>
+                      ) : managed ? (
+                        <Step n={1} title={observer ? "Restart the agent from the TUI" : "Click Check again"}>
+                          <div data-testid="startup-error-managed">
+                            {managedBy === "prebuilt" ? (
+                              <>
+                                AoE runs {agent}'s adapter from <Code>AOE_ACP_ADAPTERS_DIR</Code>. Replace it there, or
+                                unset the variable, first.
+                              </>
+                            ) : managedBy === "auto_install_off" ? (
+                              <>
+                                AoE runs its own copy of {agent}'s adapter, and <Code>acp.auto_install_adapters</Code>{" "}
+                                is off. Run this first:
+                                {info?.doctor_command && (
+                                  <CommandBlock command={info.doctor_command} testId="startup-error-doctor-command" />
+                                )}
+                              </>
+                            ) : (
+                              <>
+                                AoE installs its own copy of {agent}'s adapter when the Session starts, so there's
+                                nothing to install by hand.
+                              </>
+                            )}
+                          </div>
+                        </Step>
                       ) : manualWaitsOnContainer ? (
                         <>
                           <Step n={1} title="Click Check again to start the container" />

@@ -7096,6 +7096,8 @@ async fn create_takes_the_bundled_agent_only_in_structured_view() {
     // omitted view instead of taking the configured default.
     crate::session::config::update_config(|config| {
         config.acp.structured_view = crate::session::config::StructuredView::Terminal;
+        // Off, so a missing install refuses the create instead of being left to the start.
+        config.acp.auto_install_adapters = false;
     })
     .unwrap();
     let project = tempfile::tempdir().unwrap();
@@ -13735,6 +13737,7 @@ async fn a_link_records_whether_start_or_the_wizard_made_it() {
             auto_start: None,
             level_elevated: true,
             level_check: None,
+            sandbox_omitted: false,
         },
     )
     .await;
@@ -15383,12 +15386,14 @@ done
     .unwrap();
     crate::session::test_support::write_stub_adapter(&bin, "claude-agent-acp");
     let path = std::env::join_paths(
-        std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        std::iter::once(bin.clone())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
     )
     .unwrap();
     let _env = isolate_home(tmp.path())
         .and_set("CLAUDE_CONFIG_DIR", &claude)
-        .and_set("PATH", path);
+        .and_set("PATH", path)
+        .and_set("AOE_ACP_ADAPTERS_DIR", &bin);
     let store = claude.join("projects").join("-proj");
     std::fs::create_dir_all(&store).unwrap();
     std::fs::write(

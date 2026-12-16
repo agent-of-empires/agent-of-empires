@@ -58,6 +58,8 @@ const info = (over: Partial<AgentInstallInfo> = {}): AgentInstallInfo => ({
   install_blocked: "setting_off",
   sandboxed: false,
   container_install_command: null,
+  managed_by: null,
+  doctor_command: null,
   ...over,
 });
 const allowed = { install_allowed: true, install_blocked: null } as const;
@@ -254,6 +256,50 @@ describe("AdapterCard", () => {
     expect(getByTestId("startup-error-screen").getAttribute("role")).toBe("alert");
   });
 
+  const CODEX_DOCTOR = "aoe acp doctor --fix --adapter codex-acp";
+  const codexOff = {
+    agent: "codex",
+    display_name: "Codex",
+    install_blocked: "auto_install_off",
+    managed_by: "auto_install_off",
+    doctor_command: CODEX_DOCTOR,
+  };
+  const ours = { install_blocked: "managed", managed_by: "managed" } as const;
+  const prebuilt = { install_blocked: "prebuilt", managed_by: "prebuilt" } as const;
+  const readOnly = { install_blocked: "read_only", managed_by: "managed" } as const;
+  const olderWithNpm: IncompatibleAgentDetail = { ...ADAPTER_OLDER, install_command: CLAUDE_NPM };
+  const check = ["Check again"];
+  it.each([
+    ["managed", incompatible(true), ours, "AoE installs its own copy", null, check],
+    [
+      "auto-install off, Codex",
+      incompatible(true),
+      codexOff,
+      "acp.auto_install_adapters is off",
+      CODEX_DOCTOR,
+      ["Check again", "Copy update command"],
+    ],
+    ["prebuilt", incompatible(true), prebuilt, "Replace it there, or unset the variable", null, check],
+    ["managed, older protocol", olderWithNpm, ours, "AoE installs its own copy", null, check],
+    ["read-only, older protocol", olderWithNpm, readOnly, "AoE installs its own copy", null, []],
+  ] as const)(
+    "a saved failure for an adapter AoE runs itself (%s) drops the npm command, and copies doctor's where it's needed",
+    async (_label, detail, over, step, doctor, offered) => {
+      const managed = info({ install_command: null, npm_installable: false, ...over });
+      const { getByTestId, queryByTestId, container } = await renderScreen(detail, managed);
+      expect(getByTestId("startup-error-managed").textContent).toContain(step);
+      expect(queryByTestId("startup-error-doctor-command")?.textContent ?? null).toEqual(
+        doctor && expect.stringContaining(doctor),
+      );
+      expect(queryByTestId("startup-error-doctor-command")?.closest("p") ?? null).toBeNull();
+      expect(container.textContent).not.toContain(CLAUDE_NPM);
+      expect(queryByTestId("startup-error-install-command")).toBeNull();
+      expect(
+        buttons(getByTestId("startup-error-screen")).filter((b) => b !== "Use Terminal view" && b !== "Copy"),
+      ).toEqual(offered);
+    },
+  );
+
   it("copies only the command from a catalogue hint and shows its note beside it", async () => {
     const { getByTestId, getByRole } = await renderScreen(incompatible(false, OPENCODE), opencode);
     const block = getByTestId("startup-error-install-command").parentElement!.parentElement!;
@@ -283,6 +329,48 @@ describe("AdapterCard", () => {
     fetchAgentInstallInfo.mockReturnValue(new Promise(() => {}));
     const { getByRole } = render(<AdapterCard detail={incompatible()} sessionId="s1" isSandboxed={isSandboxed} />);
     expect(getByRole("heading").textContent).toBe(headline);
+  });
+
+  it.each([
+    ["saved npm failure", incompatible(true)],
+    ["older protocol", { ...ADAPTER_OLDER, install_command: CLAUDE_NPM }],
+  ] as const)("a host Session's %s offers no recovery while install-info is held", async (_label, detail) => {
+    let answer: (next: AgentInstallInfo | null) => void = () => {};
+    fetchAgentInstallInfo.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    const { getByTestId, queryByTestId, container } = render(<AdapterCard detail={detail} sessionId="s1" />);
+    await waitFor(() => expect(fetchAgentInstallInfo).toHaveBeenCalledWith("s1"));
+    expect(getByTestId("startup-error-policy").textContent).toContain("Checking how");
+    expect(container.textContent).not.toContain(CLAUDE_NPM);
+    expect(buttons(getByTestId("startup-error-screen"))).toEqual([]);
+    openDetails(getByTestId);
+    expect(queryByTestId("startup-error-steps")).toBeNull();
+    act(() =>
+      answer(
+        info({ install_command: null, npm_installable: false, install_blocked: "managed", managed_by: "managed" }),
+      ),
+    );
+    await waitFor(() => expect(queryByTestId("startup-error-policy")).toBeNull());
+    expect(getByTestId("startup-error-managed").textContent).toContain("AoE installs its own copy");
+    expect(container.textContent).not.toContain(CLAUDE_NPM);
+  });
+
+  it("a failed install-info read offers only Try again, which reads it again", async () => {
+    fetchAgentInstallInfo.mockResolvedValue(null);
+    const { getByTestId, getByRole, queryByTestId, container } = render(
+      <AdapterCard detail={incompatible(true)} sessionId="s1" />,
+    );
+    await waitFor(() => expect(getByTestId("startup-error-policy").textContent).toContain("couldn't check"));
+    expect(container.textContent).not.toContain(CLAUDE_NPM);
+    expect(buttons(getByTestId("startup-error-screen"))).toEqual(["Try again"]);
+    fetchAgentInstallInfo.mockResolvedValue(
+      info({ install_command: null, npm_installable: false, install_blocked: "managed", managed_by: "managed" }),
+    );
+    fireEvent.click(getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(queryByTestId("startup-error-policy")).toBeNull());
+    openDetails(getByTestId);
+    expect(getByTestId("startup-error-managed")).toBeTruthy();
+    expect(fetchAgentInstallInfo).toHaveBeenCalledTimes(2);
+    expect(buttons(getByTestId("startup-error-screen"))).toEqual(["Check again"]);
   });
 
   it.each<{
@@ -1201,6 +1289,42 @@ describe("AdapterCard across late answers and its own departure", () => {
     await waitFor(() => expect(view.getByTestId("startup-error-copy-command")).toBeTruthy());
     expect(view.queryByTestId("startup-error-recreate-container"), "Recreate moved under closed Details").toBeNull();
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(document.activeElement).toBe(view.getByTestId("startup-error-details"));
+  });
+
+  it("hands focus on when it leaves while its Recreate dialog holds focus", async () => {
+    const held = vi.fn();
+    const view = await renderScreen(
+      ADAPTER_NEWER,
+      info(sandbox),
+      { recreateContainer: { block: null, title: "api-server" }, onSwitchToTerminal: () => {}, onLeaveWithFocus: held },
+      { closed: true },
+    );
+    // With the update status known, Recreate waits under Details.
+    openDetails(view.getByTestId);
+    fireEvent.click(view.getByTestId("startup-error-recreate-container"));
+    const dialog = await view.findByRole("dialog");
+    await waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true));
+    // Another Device's restart clears the refusal, which removes the card and its dialog.
+    view.rerender(<></>);
+    expect(held).toHaveBeenCalledTimes(1);
+  });
+
+  it("moves focus to Details when a late update answer moves the focused Recreate there", async () => {
+    let answerUpdate: (status: unknown) => void = () => {};
+    fetchUpdateStatus.mockReturnValue(new Promise((resolve) => (answerUpdate = resolve)));
+    const view = await renderScreen(
+      ADAPTER_NEWER,
+      info(sandbox),
+      { recreateContainer: { block: null, title: "api-server" }, onSwitchToTerminal: () => {} },
+      { closed: true },
+    );
+    view.getByRole("button", { name: "Recreate container" }).focus();
+    await act(async () =>
+      answerUpdate({ update_command: "aoe update", update_check_mode: "notify", current_version: "1.0.0" }),
+    );
+    await waitFor(() => expect(view.getByTestId("startup-error-copy-command")).toBeTruthy());
+    expect(view.queryByTestId("startup-error-recreate-container"), "Recreate moved under closed Details").toBeNull();
     expect(document.activeElement).toBe(view.getByTestId("startup-error-details"));
   });
 
