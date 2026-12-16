@@ -594,6 +594,9 @@ pub struct HomeView {
     namespace_unknown_message: Option<String>,
     runtime_outcome_messages: Vec<String>,
     pub(super) structured_pending_approvals: HashMap<String, Vec<crate::daemon::PendingApproval>>,
+    /// Pending approvals for pane runtimes, which answer through the integration
+    /// dialog and need its `accepted_decision`/`retry` metadata.
+    pub(super) integration_pending_approvals: HashMap<String, Vec<crate::daemon::PendingApproval>>,
     pub(super) structured_approval_poller: super::approval_poller::StructuredApprovalPoller,
 
     // Daemon start reservations: the daemon runs the start and its canonical

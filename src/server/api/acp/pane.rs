@@ -8,7 +8,7 @@
 //! longer has to be the one that reads the snapshot and writes the pane.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use aoe_plugin_api::agent_integration::{
@@ -133,18 +133,22 @@ impl PaneApprovals {
     }
 
     /// Recover the decision a durable reply file carries when the record written with
-    /// it was lost. The reply is already durable, so only memory needs the entry.
-    fn recover(&self, session: &str, nonce: &str, choice: IntegrationApprovalChoice) -> Settled {
+    /// it was lost. The reply is already durable, so only memory needs the entry. If
+    /// the Session already holds another prompt's settled decision, the newer prompt
+    /// wins and nothing is recovered.
+    fn recover(
+        &self,
+        session: &str,
+        nonce: &str,
+        choice: IntegrationApprovalChoice,
+    ) -> Option<Settled> {
         let at_ms = u64::try_from(crate::time::Timestamp::now().as_millis()).unwrap_or(0);
         let mut settled = self
             .settled
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = settled
-            .get(session)
-            .filter(|settled| settled.nonce == nonce)
-        {
-            return existing.clone();
+        if let Some(existing) = settled.get(session) {
+            return (existing.nonce == nonce).then(|| existing.clone());
         }
         let entry = Settled {
             nonce: nonce.to_string(),
@@ -153,7 +157,7 @@ impl PaneApprovals {
             at_ms,
         };
         settled.insert(session.to_string(), entry.clone());
-        entry
+        Some(entry)
     }
 
     /// Mark the accepted decision's wake as delivered, so its prompt leaves the row.
@@ -193,7 +197,7 @@ impl PaneApprovals {
 }
 
 /// The accepted decisions a previous Daemon kept, newest first when over the cap.
-fn load_settled(path: &PathBuf) -> HashMap<String, Settled> {
+fn load_settled(path: &Path) -> HashMap<String, Settled> {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return HashMap::new();
     };
@@ -218,7 +222,7 @@ fn load_settled(path: &PathBuf) -> HashMap<String, Settled> {
     settled
 }
 
-fn save_settled(path: &PathBuf, settled: &HashMap<String, Settled>) -> anyhow::Result<()> {
+fn save_settled(path: &Path, settled: &HashMap<String, Settled>) -> anyhow::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -260,10 +264,23 @@ pub(crate) fn published(instance: &Instance, approvals: &PaneApprovals) -> Optio
         return None;
     };
     let nonce = agent_integration::prompt_nonce(&snapshot, &prompt);
-    let settled = approvals.entry(&instance.id, &nonce).or_else(|| {
-        let choice = agent_integration::published_reply_choice(instance, &snapshot, &prompt)?;
-        Some(approvals.recover(&instance.id, &nonce, choice))
-    });
+    let settled = match approvals.entry(&instance.id, &nonce) {
+        Some(settled) => Some(settled),
+        // The reply is durable, so publish its decision even when another prompt's
+        // record occupies the session entry. With no reply, publish it unanswered.
+        None => {
+            agent_integration::published_reply_choice(instance, &snapshot, &prompt).map(|choice| {
+                approvals
+                    .recover(&instance.id, &nonce, choice)
+                    .unwrap_or(Settled {
+                        nonce: nonce.clone(),
+                        choice,
+                        woken: false,
+                        at_ms: 0,
+                    })
+            })
+        }
+    };
     let (accepted_decision, retry) = match settled {
         Some(settled) if settled.woken => return None,
         Some(settled) => (Some(decision_value(settled.choice).to_string()), true),
@@ -326,10 +343,21 @@ pub(crate) fn resolve(
     // One answer at a time: two Clients must not both find this prompt unsettled and
     // then each write its reply.
     let answering = approvals.answering();
-    let settled = approvals.entry(&instance.id, nonce).or_else(|| {
-        let accepted = agent_integration::published_reply_choice(instance, &snapshot, &prompt)?;
-        Some(approvals.recover(&instance.id, nonce, accepted))
-    });
+    let settled = match approvals.entry(&instance.id, nonce) {
+        Some(settled) => Some(settled),
+        None => agent_integration::published_reply_choice(instance, &snapshot, &prompt).map(
+            |accepted| {
+                approvals
+                    .recover(&instance.id, nonce, accepted)
+                    .unwrap_or(Settled {
+                        nonce: nonce.to_string(),
+                        choice: accepted,
+                        woken: false,
+                        at_ms: 0,
+                    })
+            },
+        ),
+    };
     if let Some(settled) = settled {
         if settled.choice != choice {
             return PaneAnswer::Refused(format!(
@@ -337,13 +365,25 @@ pub(crate) fn resolve(
                 choice_label(settled.choice)
             ));
         }
+        if settled.woken {
+            return PaneAnswer::Answered;
+        }
         // The same decision again, which can only be a retry: the reply file already
-        // carries it, so deliver the wake that the first answer could not. A provider
-        // waiting on the key press must not be left waiting by a refusal.
-        drop(answering);
+        // carries it, so deliver the wake that the first answer could not. Revalidate
+        // ownership and the prompt before sending keys into a pane that may have moved
+        // on, and hold the answer lock until the wake is recorded so two retries cannot
+        // both send keys.
+        if agent_integration::published_reply_choice(instance, &snapshot, &prompt)
+            != Some(settled.choice)
+        {
+            return PaneAnswer::Refused(
+                "the provider integration no longer owns this reply".to_string(),
+            );
+        }
         return match agent_integration::wake_pane(instance, &snapshot.reply_keys) {
             Ok(()) => {
                 approvals.mark_woken(&instance.id, nonce);
+                drop(answering);
                 PaneAnswer::Answered
             }
             Err(error) => PaneAnswer::WakeFailed(error.to_string()),
@@ -360,7 +400,6 @@ pub(crate) fn resolve(
         return PaneAnswer::Refused(error.to_string());
     }
     approvals.record(&instance.id, nonce, choice);
-    drop(answering);
     if let Err(error) = agent_integration::wake_pane(instance, &snapshot.reply_keys) {
         // The decision stands and the reply file holds it, so say the wake failed rather
         // than answered: a Client that shows the prompt answered would hide a provider
@@ -368,6 +407,7 @@ pub(crate) fn resolve(
         return PaneAnswer::WakeFailed(error.to_string());
     }
     approvals.mark_woken(&instance.id, nonce);
+    drop(answering);
     PaneAnswer::Answered
 }
 
@@ -500,6 +540,29 @@ mod tests {
         assert_eq!(
             kept, MAX_SETTLED,
             "the file keeps a bounded number of answers"
+        );
+    }
+
+    #[test]
+    fn recovering_an_older_reply_never_replaces_a_newer_prompt() {
+        let approvals = PaneApprovals::default();
+        approvals.record("s-1", "pane-bbb", IntegrationApprovalChoice::Allow);
+        assert!(
+            approvals
+                .recover("s-1", "pane-aaa", IntegrationApprovalChoice::Deny)
+                .is_none(),
+            "the older reply must not overwrite the newer prompt"
+        );
+        assert_eq!(
+            approvals.settled("s-1", "pane-bbb"),
+            Some(IntegrationApprovalChoice::Allow)
+        );
+        assert_eq!(approvals.settled("s-1", "pane-aaa"), None);
+        assert!(
+            approvals
+                .recover("s-1", "pane-bbb", IntegrationApprovalChoice::Allow)
+                .is_some(),
+            "the same prompt's recovery is returned"
         );
     }
 
