@@ -42,9 +42,8 @@ pub fn detect_status_from_content_in(profile: &str, content: &str, tool: &str) -
 /// Whether `detect_status_from_content_in` has a detector for `tool`, rather than
 /// answering Idle for lack of one. Configured status rules are checked separately.
 pub(crate) fn has_pane_detector(profile: &str, tool: &str) -> bool {
-    crate::agents::get_agent(tool)
-        .or_else(|| crate::plugin::bundled_agents::definition(tool))
-        .is_some_and(has_builtin_pane_detector)
+    crate::agents::builtin_tool_names().any(|name| name == tool)
+        || crate::plugin::bundled_agents::definition(tool).is_some_and(has_builtin_pane_detector)
         || detector_applies(profile, tool)
 }
 
