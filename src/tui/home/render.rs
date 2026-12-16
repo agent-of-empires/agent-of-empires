@@ -5216,11 +5216,28 @@ impl HomeView {
         if beside_dismiss == 0 || rendered_width(text) <= beside_dismiss {
             return vec![text.to_string()];
         }
-        let head = prefix_within_width(text, (width as usize).saturating_sub(2));
-        match head.rfind(' ') {
-            Some(split) => vec![text[..split].to_string(), text[split + 1..].to_string()],
-            None => vec![text.to_string()],
+        let row_width = (width as usize).saturating_sub(2).max(1);
+        let mut rows = Vec::new();
+        let mut rest = text.trim();
+        while rendered_width(rest) > beside_dismiss {
+            let prefix = prefix_within_width(rest, row_width);
+            let split = prefix
+                .rfind(' ')
+                .filter(|&at| at > 0)
+                .unwrap_or(prefix.len());
+            if split == 0 || split >= rest.len() {
+                break;
+            }
+            rows.push(rest[..split].to_string());
+            rest = rest[split..].trim_start();
+            if rest.is_empty() {
+                break;
+            }
         }
+        if !rest.is_empty() {
+            rows.push(rest.to_string());
+        }
+        rows
     }
 
     fn render_setting_notice(

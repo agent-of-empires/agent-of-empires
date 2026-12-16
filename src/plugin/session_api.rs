@@ -48,7 +48,7 @@ const CAP_SESSION_PROMPT: &str = "session.prompt";
 const CAP_SESSION_UNATTENDED: &str = "session.unattended";
 const CAP_SESSION_MESSAGE: &str = "session.message";
 const CAP_SESSION_TRANSCRIPT_READ: &str = "session.transcript.read";
-const CAP_SESSION_TRANSCRIPT_PROVIDE: &str = "session.transcript.provide";
+pub(crate) const CAP_SESSION_TRANSCRIPT_PROVIDE: &str = "session.transcript.provide";
 
 /// Bounds on one appended turn, so a plugin cannot fill the log in a single call. A tool
 /// entry emits two events and every call ends the turn with one more, so the entry cap keeps
@@ -4149,7 +4149,8 @@ mod tests {
 id = "cron"
 name = "Cron"
 version = "1.0.0"
-api_version = 44
+api_version = 47
+capabilities = ["session.transcript.provide"]
 [[agent_integrations]]
 tool = "pane"
 command = "pane-cli"
@@ -4232,7 +4233,12 @@ command = "pane-cli"
         })
         .unwrap();
         let _registry = declaring_registry();
-        let (deps, _state, _dir) = test_deps(vec![declared_pane("pane")]);
+        let pane = declared_pane("pane");
+        assert!(
+            crate::plugin::agent_integration::transcript_provided(&pane),
+            "a wrapped pane is advertised as plugin-fed"
+        );
+        let (deps, _state, _dir) = test_deps(vec![pane]);
         let ctx = ctx_with(&["session.transcript.provide"]);
         let appended = dispatch(
             &deps,
