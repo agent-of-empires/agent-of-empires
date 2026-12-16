@@ -1063,6 +1063,50 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn an_unused_profile_that_is_not_utf8_waits_for_repair_after_startup() {
+        const CONFIG: &[u8] = b"[session.custom_agents]\ncursor = \"agent\" # caf\xe9\n";
+        const ROWS: &[u8] = b"[{\"title\": \"caf\xe9\"}]";
+        let temp = tempfile::tempdir().unwrap();
+        let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let app = crate::session::get_app_dir().unwrap();
+        let pending = app.join(".v081_cursor_command_pending");
+        let unused = app.join("profiles/unused");
+        let (config, rows) = (unused.join("config.toml"), unused.join("sessions.json"));
+        fs::create_dir_all(&unused).unwrap();
+        crate::session::purge_owners::initialize(&app).unwrap();
+        crate::tmux::tool_retirement::initialize(&app).unwrap();
+        fs::write(&config, CONFIG).unwrap();
+        fs::write(&rows, ROWS).unwrap();
+        fs::write(app.join(VERSION_FILE), "80").unwrap();
+
+        run_migrations_with(None).unwrap();
+        assert_eq!(get_current_version(), CURRENT_VERSION);
+        assert_eq!(fs::read(&config).unwrap(), CONFIG);
+        assert_eq!(fs::read(&rows).unwrap(), ROWS);
+        assert_eq!(
+            fs::read_to_string(&pending).unwrap(),
+            "profiles/unused/config.toml\nprofiles/unused/sessions.json"
+        );
+
+        fs::write(&config, "[session.custom_agents]\ncursor = \"agent\"\n").unwrap();
+        let mut row = crate::session::Instance::new("One", "/tmp/repo");
+        row.tool = "cursor".into();
+        row.command = "agent --model x".into();
+        fs::write(&rows, serde_json::to_vec(&[row]).unwrap()).unwrap();
+        run_migrations_announced(None).unwrap();
+
+        let moved: toml::Table = fs::read_to_string(&config).unwrap().parse().unwrap();
+        assert_eq!(
+            moved["session"]["custom_agents"]["cursor"].as_str(),
+            Some("cursor-agent")
+        );
+        let moved: serde_json::Value = serde_json::from_slice(&fs::read(&rows).unwrap()).unwrap();
+        assert_eq!(moved[0]["command"], "cursor-agent --model x");
+        assert!(!pending.exists());
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn a_profile_rename_or_delete_settles_the_cursor_commands_it_owes() {
         const PENDING: &str = ".v081_cursor_command_pending";
         let temp = tempfile::tempdir().unwrap();

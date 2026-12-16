@@ -265,8 +265,12 @@ fn resumes_cursor(row: &Map<String, Value>) -> bool {
         )
 }
 
-/// Move the `cursor` commands in one config, or answer false when it does not parse.
+/// Move the `cursor` commands in one config, or answer false when it is not UTF-8 or does not parse.
 fn move_config(path: &Path, state: &Path) -> Result<bool> {
+    // `rewrite` fails on such bytes: migrations with no record of a skipped file would lose its value.
+    if std::fs::read(path).is_ok_and(|bytes| std::str::from_utf8(&bytes).is_err()) {
+        return Ok(false);
+    }
     let mut parsed = false;
     let mut registered = Ok(());
     config_file::rewrite(path, |doc| {
@@ -508,6 +512,33 @@ mod tests {
 
         assert!(upgrade(app.path()).is_err());
         assert_eq!(std::fs::read_to_string(&config).unwrap(), CONFIG);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_that_cannot_be_written_fails_the_upgrade() {
+        use std::os::unix::fs::PermissionsExt;
+        const CONFIG: &str = "[session.custom_agents]\ncursor = \"agent\"\n";
+        // Root writes to a read-only directory.
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let app = tempfile::tempdir().unwrap();
+        let work = app.path().join("profiles/work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("config.toml"), CONFIG).unwrap();
+        let mode = |mode| std::fs::set_permissions(&work, std::fs::Permissions::from_mode(mode));
+
+        mode(0o555).unwrap();
+        let outcome = upgrade(app.path());
+        mode(0o755).unwrap();
+
+        assert!(outcome.is_err());
+        assert_eq!(
+            std::fs::read_to_string(work.join("config.toml")).unwrap(),
+            CONFIG
+        );
+        assert!(!app.path().join(PENDING_FILE).exists());
     }
 
     /// As in the other notice migrations, a broken `state.toml` costs the notice, not the move.
