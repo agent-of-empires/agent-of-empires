@@ -19,11 +19,13 @@ async function openToolCard(page: Page, about?: Record<string, unknown>) {
             id: "wrap-1",
             name: "mcp__demo__echo",
             kind: "other",
-            args_preview: JSON.stringify({ text: LONG }),
+            args_preview: JSON.stringify({ count: 1 }),
             started_at: new Date().toISOString(),
           },
         },
       },
+      // Plain text output follows the wrap setting; a long text field in the input would start wrapped regardless.
+      { ToolCallCompleted: { tool_call_id: "wrap-1", is_error: false, content: LONG } },
       stopped(),
     ],
   });

@@ -1,13 +1,10 @@
 import { useLayoutEffect, useRef } from "react";
-import { useLocation } from "react-router-dom";
 import type { PluginPage } from "../../lib/api";
 import { usePluginPages } from "../../lib/pluginUiContext";
-import { listedPluginPages, pluginPagePath } from "../../lib/pluginPages";
+import { inSidebar, listedPluginPages, pluginPagePath } from "../../lib/pluginPages";
 import { sessionRowChromeClass } from "../../lib/sessionRowChrome";
 import { requestNavigate } from "../../lib/sessionRoute";
 import { PluginIdentityIcon } from "../settings/PluginIdentityIcon";
-
-const inSidebar = (page: PluginPage) => page.placement === "sidebar";
 
 /** Idle color for a sidebar action row. The open page replaces it with the session row's active fill. */
 export const sidebarRowIdleClass = "text-text-secondary hover:bg-surface-800 hover:text-text-primary";
@@ -27,14 +24,27 @@ function armHandoff(path: string, to: HandoffTarget) {
   });
 }
 
+/** True when it moved focus to `el`, or tried to: a hidden `el` cannot take it. */
 function takeHandoff(path: string, to: HandoffTarget, el: HTMLButtonElement | null) {
-  if (!el || focusHandoff?.path !== path || focusHandoff.to !== to) return;
+  if (!el || focusHandoff?.path !== path || focusHandoff.to !== to) return false;
   focusHandoff = null;
   // Only fills focus the unmounted control lost; never takes it from where the user has since put it.
-  if (document.activeElement === document.body || document.activeElement === null) el.focus();
+  if (document.activeElement !== document.body && document.activeElement !== null) return false;
+  el.focus();
+  return true;
 }
 
-function PageButton({ page, current }: { page: PluginPage; current: boolean }) {
+/** A plugin page's TopBar button, marked while its page is open. `onFocusMissed` runs when the sidebar handed it
+ *  focus it could not take. */
+export function PluginPageButton({
+  page,
+  current,
+  onFocusMissed,
+}: {
+  page: PluginPage;
+  current: boolean;
+  onFocusMissed?: (el: HTMLButtonElement) => void;
+}) {
   const path = pluginPagePath(page);
   const sidebarPage = inSidebar(page);
   const ref = useRef<HTMLButtonElement | null>(null);
@@ -48,15 +58,17 @@ function PageButton({ page, current }: { page: PluginPage; current: boolean }) {
   }, [path, sidebarPage]);
   // After the row arms a handoff in this commit. A ref would run too early, before the row's.
   useLayoutEffect(() => {
-    if (!current) return;
-    takeHandoff(path, "header", ref.current);
-  }, [current, path]);
+    const el = ref.current;
+    if (!current || !el) return;
+    if (takeHandoff(path, "header", el) && document.activeElement !== el) onFocusMissed?.(el);
+  }, [current, path]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     <button
       ref={ref}
+      type="button"
       onClick={() => requestNavigate(path)}
-      className={`w-8 h-8 shrink-0 flex items-center justify-center rounded-md cursor-pointer transition-colors ${
+      className={`w-8 h-8 shrink-0 flex items-center justify-center rounded-md max-md:rounded-full cursor-pointer transition-colors ${
         current
           ? "text-text-primary bg-surface-700/60"
           : "text-text-muted hover:text-text-secondary hover:bg-surface-700/50"
@@ -67,22 +79,6 @@ function PageButton({ page, current }: { page: PluginPage; current: boolean }) {
     >
       <PluginIdentityIcon icon={page.icon} />
     </button>
-  );
-}
-
-/** One TopBar button per header page, beside the palette pill. Sidebar pages join them while the sidebar is hidden. */
-export function PluginPageButtons({ sidebarVisible }: { sidebarVisible: boolean }) {
-  const pages = listedPluginPages(usePluginPages()).filter((page) => !sidebarVisible || !inSidebar(page));
-  const { pathname } = useLocation();
-
-  if (!pages.length) return null;
-  // Bounded and scrollable, so many pages never push the palette pill out of the header.
-  return (
-    <div className="flex shrink-0 max-w-[40%] items-center gap-1 overflow-x-auto">
-      {pages.map((page) => (
-        <PageButton key={pluginPagePath(page)} page={page} current={pathname === pluginPagePath(page)} />
-      ))}
-    </div>
   );
 }
 
@@ -164,7 +160,7 @@ export function PluginPageSidebarRows({
   });
 }
 
-/** A phone's drawer lists the plugin pages above its footer controls, in place of the TopBar's buttons. */
+/** A phone's drawer lists every plugin page above its footer controls. */
 export function PluginPageDrawerRows() {
   const pages = listedPluginPages(usePluginPages());
   const pathname = window.location.pathname;

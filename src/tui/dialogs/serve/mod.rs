@@ -698,9 +698,7 @@ impl RestartEffect {
 
 /// Only token auth puts a token in the link, and a restart replays the recorded auth mode.
 fn effective_token_window(recorded: Option<&ServeLaunch>, window: TokenWindow) -> TokenWindow {
-    let token_auth = recorded.is_none_or(|launch| {
-        launch.core_only || launch.auth_mode == crate::cli::serve::AuthMode::Token
-    });
+    let token_auth = recorded.is_none_or(|launch| launch.core_only || launch.uses_token_auth());
     if token_auth {
         window
     } else {

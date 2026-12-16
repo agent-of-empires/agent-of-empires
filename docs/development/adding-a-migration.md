@@ -17,6 +17,8 @@ To add one:
 
 Migrations must be idempotent, use `tracing::info!`, gate platform-specific ones with `#[cfg(target_os = "...")]`, and be tested by hand-crafting the old state. Each stable release also adds the app dir it wrote under `tests/fixtures/app-dirs/`. The tests in `tests/integration/migration_pipeline.rs` are hard-coded to `v1.26.0`, so a new release's directory is not discovered: add a test case for it there.
 
+A migration that rewrites a settings key the user can see also registers a setting notice with `migrations::setting_notices::register`. Call it from inside the rewrite, before the config is written. The TUI shows the notice once on Home.
+
 Do not reuse a published migration number for a different transformation. When integrating divergent schema histories, preserve the published meaning and add idempotent reconciliation steps newer than both histories. Test upgrades from each history and a second run over the migrated state.
 
 Adding an optional field whose missing and null forms mean the same thing does not require rewriting existing rows.
