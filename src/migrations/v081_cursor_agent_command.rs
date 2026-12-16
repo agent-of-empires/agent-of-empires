@@ -11,7 +11,8 @@
 //! Under the `cursor` key the command is Cursor's by name: every Cursor install aoe detects provides
 //! `cursor-agent`, and an `agent` that is not Cursor's never ran Cursor. Under any other key `agent` can be
 //! Grok's. A config entry there stays as it is, as any later Session can pick an image with another `agent`.
-//! A row there moves only where `agent` is the same file as `cursor-agent`, as Cursor's installer links them.
+//! A row there moves only when the conversation it resumes was recorded as Cursor's: the host's `agent` can
+//! have changed since, and a profile's `PATH` or an image can find another one.
 //!
 //! A file that does not parse is left untouched and listed in `PENDING_FILE`. `aoe migrate` moves the
 //! commands in those files once they read again, and touches no other file, so a command chosen after the
@@ -23,9 +24,7 @@ use super::setting_notices::register;
 use crate::session::config::SettingNotice;
 use anyhow::{Context, Result};
 use serde_json::{Map, Value};
-use std::cell::OnceCell;
 use std::collections::BTreeSet;
-use std::ffi::OsString;
 use std::path::Path;
 use tracing::{info, warn};
 
@@ -34,13 +33,6 @@ const RETIRED: &str = "agent";
 const BINARY: &str = "cursor-agent";
 /// The files, relative to the app directory, that still owe the move, one per line.
 const PENDING_FILE: &str = ".v081_cursor_command_pending";
-/// Published images, whose `agent` Cursor's installer put there.
-const IMAGES: [&str; 4] = [
-    "ghcr.io/agent-of-empires/aoe-sandbox",
-    "ghcr.io/agent-of-empires/aoe-dev-sandbox",
-    "ghcr.io/njbrake/aoe-sandbox",
-    "ghcr.io/njbrake/aoe-dev-sandbox",
-];
 
 /// What a saved command that runs `agent`, in any quoting, becomes: the default (empty) for the bare name,
 /// else the same command on Cursor's binary, after any literal `NAME=value` before it. None for any other
@@ -99,21 +91,6 @@ fn literal_word(text: &str) -> Option<&str> {
     (quote.is_none() && !escaped && end > 0).then_some(&text[..end])
 }
 
-/// What `tool`'s saved command becomes, where `is_cursors` tells whether the `agent` it finds is Cursor's.
-/// A command that sets its own `PATH` finds another one.
-fn moved(tool: &str, command: &str, is_cursors: impl FnOnce() -> bool) -> Option<String> {
-    let command_moved = renamed(command)?;
-    if tool == TOOL {
-        return Some(command_moved);
-    }
-    let sets_path = shell_words::split(command)
-        .ok()?
-        .iter()
-        .take_while(|word| *word != RETIRED)
-        .any(|word| word.starts_with("PATH="));
-    (!sets_path && is_cursors()).then(|| or_binary(command_moved))
-}
-
 fn or_binary(command: String) -> String {
     if command.is_empty() {
         BINARY.into()
@@ -122,61 +99,13 @@ fn or_binary(command: String) -> String {
     }
 }
 
-/// Whether the host's `agent` is Cursor's. A Daemon's own `PATH` can be shorter than the login shell's, and
-/// either can launch a session, so every one of them that has an `agent` must agree.
-fn host_agent_is_cursors() -> bool {
-    links_both_names(
-        &[std::env::var_os("PATH"), login_shell_path()]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>(),
-    )
-}
-
-fn links_both_names(paths: &[OsString]) -> bool {
-    let file = |name, path| {
-        which::which_in(name, Some(path), "/")
-            .ok()?
-            .canonicalize()
-            .ok()
-    };
-    let mut found = paths
-        .iter()
-        .filter_map(|path| Some((file(RETIRED, path)?, path)))
-        .peekable();
-    found.peek().is_some() && found.all(|(agent, path)| file(BINARY, path) == Some(agent))
-}
-
-fn login_shell_path() -> Option<OsString> {
-    const MARKER: &str = "AOE_LOGIN_PATH=";
-    let mut command = std::process::Command::new(crate::session::user_shell());
-    command
-        .args(["-lc", &format!("printf '\\n{MARKER}%s\\n' \"$PATH\"")])
-        .stdin(std::process::Stdio::null());
-    let timeout = std::time::Duration::from_secs(15);
-    let output = crate::process::run_with_timeout_process_group(&mut command, timeout).ok()??;
-    String::from_utf8(output.stdout)
-        .ok()?
-        .lines()
-        .find_map(|line| line.strip_prefix(MARKER))
-        .map(OsString::from)
-}
-
 pub fn run() -> Result<()> {
-    run_in(
-        &crate::session::get_app_dir()?,
-        Pass::Upgrade,
-        &host_agent_is_cursors,
-    )
+    run_in(&crate::session::get_app_dir()?, Pass::Upgrade)
 }
 
 /// Move the commands in files the upgrade skipped, once they read again.
 pub(super) fn recover() -> Result<()> {
-    run_in(
-        &crate::session::get_app_dir()?,
-        Pass::Recovery,
-        &host_agent_is_cursors,
-    )
+    run_in(&crate::session::get_app_dir()?, Pass::Recovery)
 }
 
 #[derive(Clone, Copy)]
@@ -185,7 +114,7 @@ enum Pass {
     Recovery,
 }
 
-fn run_in(app_dir: &Path, pass: Pass, host_agent_is_cursors: &dyn Fn() -> bool) -> Result<()> {
+fn run_in(app_dir: &Path, pass: Pass) -> Result<()> {
     let pending_path = app_dir.join(PENDING_FILE);
     let pending = match std::fs::read_to_string(&pending_path) {
         Ok(pending) => Some(pending),
@@ -209,9 +138,6 @@ fn run_in(app_dir: &Path, pass: Pass, host_agent_is_cursors: &dyn Fn() -> bool) 
             .to_string_lossy()
             .into_owned()
     };
-    // Asking can start a login shell, so only a command that needs the answer asks, and once.
-    let answer = OnceCell::new();
-    let on_host = || *answer.get_or_init(host_agent_is_cursors);
     for path in sessions_file::session_files(app_dir)? {
         let name = relative(&path);
         if !every_file && !owed.contains(&name) {
@@ -229,14 +155,14 @@ fn run_in(app_dir: &Path, pass: Pass, host_agent_is_cursors: &dyn Fn() -> bool) 
         if !rows
             .iter()
             .filter_map(Value::as_object)
-            .any(|row| row_command(row, &on_host).is_some())
+            .any(|row| row_command(row).is_some())
         {
             continue;
         }
         crate::session::backup_before_migration(&path)
             .with_context(|| format!("Failed to back up {}", path.display()))?;
         let changed = sessions_file::heal_rows(&path, &content, |row| {
-            let Some(command) = row_command(row, &on_host) else {
+            let Some(command) = row_command(row) else {
                 return false;
             };
             row.insert("command".into(), Value::String(command));
@@ -288,26 +214,36 @@ pub(super) fn profile_renamed(app_dir: &Path, old: &str, new: &str) -> Result<()
     write_owed(&pending_path, owed)
 }
 
-fn row_command(row: &Map<String, Value>, on_host: &dyn Fn() -> bool) -> Option<String> {
+fn row_command(row: &Map<String, Value>) -> Option<String> {
     let text = |key| row.get(key).and_then(Value::as_str);
-    let sandbox = row
-        .get("sandbox_info")
-        .filter(|sandbox| sandbox.get("enabled").and_then(Value::as_bool) == Some(true));
-    moved(text("tool")?, text("command")?, || match sandbox {
-        Some(sandbox) => sandbox
-            .get("image")
-            .and_then(Value::as_str)
-            .is_some_and(is_published_image),
-        None => on_host(),
-    })
+    let command = renamed(text("command")?)?;
+    if text("tool")? == TOOL {
+        return Some(command);
+    }
+    resumes_cursor(row).then(|| or_binary(command))
 }
 
-fn is_published_image(image: &str) -> bool {
-    IMAGES.iter().any(|name| {
-        image
-            .strip_prefix(name)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '@']))
-    })
+/// Whether the conversation the row resumes, pinned or its own, has a binding that names Cursor.
+fn resumes_cursor(row: &Map<String, Value>) -> bool {
+    let pinned = row.get("resume_intent").and_then(|intent| {
+        let value = intent.get("value")?;
+        value.as_str().or_else(|| value.get("from")?.as_str())
+    });
+    let (target, binding) = match pinned {
+        Some(pinned) => (Some(pinned), row.get("resume_binding")),
+        None => (
+            row.get("agent_session_id").and_then(Value::as_str),
+            row.get("agent_session_binding"),
+        ),
+    };
+    let text = |path| binding.and_then(|binding| binding.pointer(path)?.as_str());
+    target.is_some()
+        && text("/session_id") == target
+        && text("/execution/agent") == Some(TOOL)
+        && matches!(
+            text("/provenance"),
+            Some("observed" | "asserted" | "imported")
+        )
 }
 
 /// Move the `cursor` commands in one config, or answer false when it does not parse.
@@ -353,8 +289,8 @@ mod tests {
     use crate::migrations::test_cases::assert_rewrites;
     use serde_json::json;
 
-    fn upgrade(app_dir: &Path, host_agent_is_cursors: bool) -> Result<()> {
-        run_in(app_dir, Pass::Upgrade, &|| host_agent_is_cursors)
+    fn upgrade(app_dir: &Path) -> Result<()> {
+        run_in(app_dir, Pass::Upgrade)
     }
 
     fn read_toml(path: &Path) -> toml::Table {
@@ -445,7 +381,7 @@ mod tests {
         )
         .unwrap();
 
-        upgrade(app.path(), false).unwrap();
+        upgrade(app.path()).unwrap();
         let read = || -> Value {
             serde_json::from_str(&std::fs::read_to_string(&sessions).unwrap()).unwrap()
         };
@@ -459,7 +395,7 @@ mod tests {
             ])
         );
         let before = std::fs::read(&sessions).unwrap();
-        upgrade(app.path(), false).unwrap();
+        upgrade(app.path()).unwrap();
         assert_eq!(std::fs::read(&sessions).unwrap(), before);
     }
 
@@ -501,7 +437,7 @@ mod tests {
         )
         .unwrap();
 
-        upgrade(app.path(), false).unwrap();
+        upgrade(app.path()).unwrap();
         let read = |path: &Path| -> Value {
             let doc: toml::Table = std::fs::read_to_string(path).unwrap().parse().unwrap();
             serde_json::to_value(doc).unwrap()
@@ -532,7 +468,7 @@ mod tests {
             let row = json!([{"id": "a", "tool": "cursor", "command": "agent"}]);
             std::fs::write(work.join("sessions.json"), row.to_string()).unwrap();
             for _ in 0..2 {
-                upgrade(app.path(), false).unwrap();
+                upgrade(app.path()).unwrap();
                 let got = std::fs::read_to_string(app.path().join("state.toml")).ok();
                 assert_eq!(
                     got.map(|s| s.parse::<toml::Table>().unwrap()),
@@ -551,7 +487,7 @@ mod tests {
         std::fs::write(&config, CONFIG).unwrap();
         std::fs::create_dir(app.path().join("state.toml")).unwrap();
 
-        assert!(upgrade(app.path(), false).is_err());
+        assert!(upgrade(app.path()).is_err());
         assert_eq!(std::fs::read_to_string(&config).unwrap(), CONFIG);
     }
 
@@ -568,7 +504,7 @@ mod tests {
         .unwrap();
         std::fs::write(path("state.toml"), STATE).unwrap();
 
-        upgrade(app.path(), false).unwrap();
+        upgrade(app.path()).unwrap();
         assert_eq!(
             read_toml(&path("config.toml"))["session"]["agent_command_override"]["cursor"].as_str(),
             Some(BINARY)
@@ -578,135 +514,82 @@ mod tests {
     }
 
     #[test]
-    fn another_tools_row_moves_only_where_agent_is_cursors_and_its_setting_stays() {
-        const OWN_PATH: &str = "PATH=/opt/grok agent";
-        for (ours, want) in [(true, "cursor-agent"), (false, "agent")] {
-            let app = tempfile::tempdir().unwrap();
-            let work = app.path().join("profiles/work");
-            std::fs::create_dir_all(&work).unwrap();
-            let global = app.path().join("config.toml");
-            std::fs::write(
-                &global,
-                format!(
-                    "[session.custom_agents]\ncursor = \"agent --model x\"\ncursor-work = \"agent\"\n\
-                     own-path = \"{OWN_PATH}\"\nother = \"my-agent\"\n"
-                ),
-            )
-            .unwrap();
-            let profile = work.join("config.toml");
-            std::fs::write(
-                &profile,
-                "[session.custom_agents]\ncursor = \"agent\"\n\
-                 [session.agent_command_override]\ncursor-work = \"K=1 agent --force\"\n",
-            )
-            .unwrap();
-            let sandbox = |image: &str, enabled: bool| json!({"enabled": enabled, "image": image});
-            let published = "ghcr.io/agent-of-empires/aoe-sandbox";
-            let rows = [
-                ("agent", json!(null), want),
-                ("agent --force", json!(null), &format!("{want} --force")),
-                (OWN_PATH, json!(null), OWN_PATH),
-                ("agent", sandbox(published, false), want),
-                // A host's files say nothing about the container's.
-                ("agent", sandbox(published, true), BINARY),
-                (
-                    "agent",
-                    sandbox(&format!("{published}:1.28.0"), true),
-                    BINARY,
-                ),
-                (
-                    "agent",
-                    sandbox(&format!("{published}-mine"), true),
-                    RETIRED,
-                ),
-                ("agent", sandbox("grok:latest", true), RETIRED),
-            ];
-            let row = |command: &str, sandbox: &Value| json!({"tool": "cursor-work", "command": command, "sandbox_info": sandbox});
-            let sessions = work.join("sessions.json");
-            let before: Vec<Value> = rows.iter().map(|(old, sb, _)| row(old, sb)).collect();
-            std::fs::write(&sessions, json!(before).to_string()).unwrap();
-
-            upgrade(app.path(), ours).unwrap();
-
-            let after: Vec<Value> = rows.iter().map(|(_, sb, new)| row(new, sb)).collect();
-            let got: Value =
-                serde_json::from_str(&std::fs::read_to_string(&sessions).unwrap()).unwrap();
-            assert_eq!(got, json!(after), "{ours}");
-            let agents = &read_toml(&global)["session"]["custom_agents"];
-            assert_eq!(agents["cursor"].as_str(), Some("cursor-agent --model x"));
-            assert_eq!(agents["cursor-work"].as_str(), Some(RETIRED));
-            assert_eq!(agents["own-path"].as_str(), Some(OWN_PATH));
-            assert_eq!(agents["other"].as_str(), Some("my-agent"));
-            let session = &read_toml(&profile)["session"];
-            assert_eq!(session["custom_agents"]["cursor"].as_str(), Some(BINARY));
-            assert_eq!(
-                session["agent_command_override"]["cursor-work"].as_str(),
-                Some("K=1 agent --force")
-            );
-            let notices = read_toml(&app.path().join("state.toml"));
-            let keys: Vec<_> = notices["setting_notices"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|notice| notice["key"].as_str().unwrap())
-                .collect();
-            assert_eq!(keys, ["session.custom_agents"]);
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
-    fn every_path_with_an_agent_must_link_it_to_cursor() {
-        use std::os::unix::fs::{symlink, PermissionsExt};
-        let root = tempfile::tempdir().unwrap();
-        let script = |path: &Path, text: &str| {
-            std::fs::write(path, text).unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fn another_tools_setting_stays_and_its_row_moves_only_with_a_cursor_conversation() {
+        const GLOBAL: &str = "[session.custom_agents]\ncursor-work = \"agent\"\n\
+             [session.agent_command_override]\ncursor-work = \"K=1 agent --force\"\n";
+        let app = tempfile::tempdir().unwrap();
+        let path = |name: &str| app.path().join(name);
+        std::fs::write(path("config.toml"), GLOBAL).unwrap();
+        let bound = |sid: &str, agent: &str, provenance: &str| json!({"session_id": sid, "provenance": provenance, "execution": {"agent": agent}});
+        let own = |command: &str, binding: Value| json!({"tool": "cursor-work", "command": command, "agent_session_id": "a", "agent_session_binding": binding});
+        let pin = |intent: Value, binding: Value| {
+            let mut row = own("agent", json!(null));
+            row["resume_intent"] = intent;
+            row["resume_binding"] = binding;
+            row
         };
-        for program in ["cursor", "grok"] {
-            script(&root.path().join(program), "#!/bin/sh\n");
+        let published =
+            json!({"enabled": true, "image": "ghcr.io/agent-of-empires/aoe-sandbox:1.28.0"});
+        let mut sandboxed = own("agent", json!(null));
+        sandboxed["sandbox_info"] = published;
+        let rows = [
+            (own("agent", bound("a", "cursor", "observed")), BINARY),
+            (
+                own("K=1 agent --x", bound("a", "cursor", "asserted")),
+                "K=1 cursor-agent --x",
+            ),
+            (own("agent", bound("b", "cursor", "observed")), RETIRED),
+            (own("agent", bound("a", "claude", "observed")), RETIRED),
+            (own("agent", bound("a", "cursor", "preallocated")), RETIRED),
+            (
+                own(
+                    "agent",
+                    json!({"session_id": "a", "provenance": "unknown", "execution": null}),
+                ),
+                RETIRED,
+            ),
+            (own("agent", json!(null)), RETIRED),
+            (sandboxed, RETIRED),
+            (
+                pin(
+                    json!({"kind": "Use", "value": "p"}),
+                    bound("p", "cursor", "asserted"),
+                ),
+                BINARY,
+            ),
+            (
+                pin(
+                    json!({"kind": "Fork", "value": {"from": "p"}}),
+                    bound("p", "cursor", "observed"),
+                ),
+                BINARY,
+            ),
+            (
+                pin(
+                    json!({"kind": "Use", "value": "p"}),
+                    bound("q", "cursor", "asserted"),
+                ),
+                RETIRED,
+            ),
+            (json!({"tool": "cursor-work", "command": "agent"}), RETIRED),
+        ];
+        let before: Vec<&Value> = rows.iter().map(|(row, _)| row).collect();
+        std::fs::write(path("sessions.json"), json!(before).to_string()).unwrap();
+
+        upgrade(app.path()).unwrap();
+
+        let got: Value =
+            serde_json::from_slice(&std::fs::read(path("sessions.json")).unwrap()).unwrap();
+        for (at, (row, want)) in rows.iter().enumerate() {
+            let mut moved = row.clone();
+            moved["command"] = json!(want);
+            assert_eq!(got[at], moved, "{row}");
         }
-        for (dir, links) in [
-            ("installed", &[(RETIRED, "cursor"), (BINARY, "cursor")][..]),
-            ("taken", &[(RETIRED, "grok"), (BINARY, "cursor")]),
-            ("grok-only", &[(RETIRED, "grok")]),
-            ("cursor-only", &[(BINARY, "cursor")]),
-            ("neither", &[]),
-        ] {
-            std::fs::create_dir(root.path().join(dir)).unwrap();
-            for (name, program) in links {
-                symlink(root.path().join(program), root.path().join(dir).join(name)).unwrap();
-            }
-        }
-        // Each row: the process's PATH, the login shell's (none when the shell fails), the answer.
-        for (process, login, want) in [
-            ("installed", Some("installed"), true),
-            ("neither", Some("installed"), true),
-            ("installed", Some("neither"), true),
-            ("installed", None, true),
-            ("neither", None, false),
-            ("installed", Some("taken"), false),
-            ("taken", Some("installed"), false),
-            ("grok-only", Some("grok-only"), false),
-            ("cursor-only", Some("cursor-only"), false),
-        ] {
-            let shell = root.path().join("shell");
-            script(
-                &shell,
-                &login.map_or("#!/bin/sh\nexit 1\n".into(), |dir| {
-                    format!(
-                        "#!/bin/sh\necho noise\nPATH='{}' exec /bin/sh -c \"$2\"\n",
-                        root.path().join(dir).display()
-                    )
-                }),
-            );
-            let _env = crate::session::test_support::EnvGuard::set(&[
-                ("PATH", root.path().join(process)),
-                ("SHELL", shell),
-            ]);
-            assert_eq!(host_agent_is_cursors(), want, "{process} {login:?}");
-        }
+        assert_eq!(
+            std::fs::read_to_string(path("config.toml")).unwrap(),
+            GLOBAL
+        );
+        assert!(!path("state.toml").exists());
     }
 
     #[test]
@@ -725,10 +608,10 @@ mod tests {
         std::fs::write(path(owed), "[{").unwrap();
         std::fs::write(path("profiles/broken/config.toml"), "[session").unwrap();
         std::fs::write(path(healthy), "[]").unwrap();
-        let recover = || run_in(app.path(), Pass::Recovery, &|| false).unwrap();
+        let recover = || run_in(app.path(), Pass::Recovery).unwrap();
         let read = |name: &str| std::fs::read_to_string(path(name)).unwrap();
 
-        upgrade(app.path(), false).unwrap();
+        upgrade(app.path()).unwrap();
         // Chosen after the upgrade, in files it read.
         std::fs::write(path(healthy), CHOSEN).unwrap();
         std::fs::write(path("config.toml"), CONFIG).unwrap();
@@ -768,9 +651,9 @@ mod tests {
         std::os::unix::fs::symlink(&mounted, app.path().join("profiles/work")).unwrap();
         std::fs::write(mounted.join("sessions.json"), "[{").unwrap();
         std::fs::write(mounted.join("config.toml"), "[session").unwrap();
-        let recover = || run_in(app.path(), Pass::Recovery, &|| false).unwrap();
+        let recover = || run_in(app.path(), Pass::Recovery).unwrap();
 
-        upgrade(app.path(), false).unwrap();
+        upgrade(app.path()).unwrap();
         std::fs::rename(&mounted, &unmounted).unwrap();
         recover();
         std::fs::rename(&unmounted, &mounted).unwrap();

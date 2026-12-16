@@ -3511,7 +3511,12 @@ mod tests {
                     shell_escape(&record.to_string_lossy()),
                 ),
             );
-            std::os::unix::fs::symlink("cursor-agent", temp.path().join("bin/agent")).unwrap();
+            // `agent` is another program by now, as after Grok's installer.
+            std::fs::copy(
+                temp.path().join("bin/cursor-agent"),
+                temp.path().join("bin/agent"),
+            )
+            .unwrap();
 
             let storage = crate::session::storage::Storage::new_unwatched(PROFILE).unwrap();
             let entry = format!("[session.custom_agents]\n{tool} = \"{command}\"\n");
