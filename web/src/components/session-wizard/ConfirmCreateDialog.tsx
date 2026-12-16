@@ -11,7 +11,8 @@ interface Props {
   busyLabel?: string;
   /** Defaults to Cancel. */
   cancelLabel?: string;
-  onConfirm: () => Promise<void> | void;
+  /** Returning false resets the confirm button while the dialog stays open. */
+  onConfirm: () => Promise<boolean | void> | boolean | void;
   onCancel: () => void;
   children: ReactNode;
 }
@@ -37,7 +38,8 @@ export function ConfirmCreateDialog({
   const handleConfirm = useCallback(async () => {
     setConfirming(true);
     try {
-      await onConfirm();
+      const keepOpen = await onConfirm();
+      if (keepOpen === false) setConfirming(false);
     } catch {
       setConfirming(false);
     }
@@ -75,6 +77,7 @@ export function ConfirmCreateDialog({
       title={title}
       titleClassName="text-status-warning"
       rootRef={dialogRef}
+      noBareShortcuts
       bodyClassName="space-y-3"
       onDismiss={onCancel}
       footer={

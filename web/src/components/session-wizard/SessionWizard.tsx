@@ -571,6 +571,7 @@ export function SessionWizard({
     body: CreateSessionRequest;
     sent?: WizardData;
   } | null>(null);
+  const [extensionOfferNotice, setExtensionOfferNotice] = useState<string | null>(null);
   const [hooksTrust, setHooksTrust] = useState<{
     info: HooksNeedTrust;
     body: CreateSessionRequest;
@@ -1256,6 +1257,7 @@ export function SessionWizard({
       sandbox: !!body.sandbox,
     });
     if (answer.ok && answer.offer) {
+      setExtensionOfferNotice(null);
       setExtensionOffer({ offer: answer.offer, body, sent });
       return false;
     }
@@ -1329,6 +1331,7 @@ export function SessionWizard({
   const cancelPending = () => {
     setGlobConfirm(null);
     setExtensionOffer(null);
+    setExtensionOfferNotice(null);
     setHooksTrust(null);
     dispatch({ type: "SUBMIT_CANCEL" });
   };
@@ -1344,18 +1347,25 @@ export function SessionWizard({
   };
 
   /** Sends the offer answer to the Daemon, then creates the session whatever the answer. */
-  const handleExtensionOfferDecision = async (install: boolean) => {
+  const handleExtensionOfferDecision = async (install: boolean): Promise<boolean | void> => {
     const pending = extensionOffer;
     if (!pending) return;
-    setExtensionOffer(null);
+    setExtensionOfferNotice(null);
     const result = await decideAgentExtension({
       plugin_id: pending.offer.plugin_id,
       plugin_version: pending.offer.plugin_version,
       tool: pending.offer.tool,
       profile: pending.body.profile ?? "",
       path: pending.body.path,
+      targets: pending.offer.targets,
       action: install ? "install" : "skip",
     });
+    if (!result.ok && result.code === "elevation_required") {
+      setExtensionOfferNotice("Confirm your passphrase, then try again.");
+      return false;
+    }
+    setExtensionOffer(null);
+    setExtensionOfferNotice(null);
     if (!result.ok) {
       toastBus.handler?.error(
         `Companion extension not ${install ? "installed" : "saved"}: ${result.message ?? "Unknown error"}`,
@@ -1994,6 +2004,7 @@ export function SessionWizard({
           {extensionOffer && (
             <AgentExtensionDialog
               offer={extensionOffer.offer}
+              notice={extensionOfferNotice}
               onInstall={() => handleExtensionOfferDecision(true)}
               onSkip={() => handleExtensionOfferDecision(false)}
             />

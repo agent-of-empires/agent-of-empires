@@ -171,6 +171,81 @@ pub(super) async fn resolve_cli_creation(
     Ok((body, warnings))
 }
 
+/// The canonical tool the creation path would launch for this selection.
+pub(crate) fn resolve_offer_tool(
+    explicit_tool: &str,
+    inherited_tool: Option<&str>,
+    config: &crate::session::Config,
+) -> String {
+    let bundled_tool = |name: &str| name.trim() == crate::acp::quickstart::BUNDLED_AGENT;
+    let normalize_tool = |name: &str| {
+        if bundled_tool(name) {
+            Some(crate::acp::quickstart::BUNDLED_AGENT.to_string())
+        } else {
+            crate::agents::resolve_tool_name(name).map(str::to_owned)
+        }
+    };
+    let plugin_registry = crate::plugin::registry();
+    let configured_custom_agents: Vec<&str> = config
+        .session
+        .custom_agents
+        .iter()
+        .filter(|(_, command)| !command.trim().is_empty())
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let plugin_tool = |command: &str| {
+        crate::plugin::agent_integration::resolve_declared_tool(
+            &plugin_registry,
+            command,
+            configured_custom_agents.iter().copied(),
+        )
+    };
+    let explicit = explicit_tool.trim();
+    if !explicit.is_empty() {
+        let resolved = if config
+            .session
+            .custom_agents
+            .get(explicit)
+            .is_some_and(|command| !command.trim().is_empty())
+        {
+            explicit.to_owned()
+        } else if let Some(tool) = plugin_tool(explicit) {
+            tool
+        } else if let Some(tool) = normalize_tool(explicit) {
+            tool
+        } else {
+            explicit.to_owned()
+        };
+        return resolved;
+    }
+    let available = crate::tmux::AvailableTools::detect_with_custom_agents(&config.session);
+    let mut resolved = inherited_tool
+        .map(str::to_owned)
+        .or_else(|| {
+            config.session.default_tool.as_deref().and_then(|name| {
+                if config
+                    .session
+                    .custom_agents
+                    .get(name)
+                    .is_some_and(|command| !command.trim().is_empty())
+                    || available.available_list().iter().any(|tool| tool == name)
+                {
+                    Some(name.to_owned())
+                } else {
+                    normalize_tool(name).or_else(|| plugin_tool(name))
+                }
+            })
+        })
+        .or_else(|| available.available_list().first().cloned())
+        .unwrap_or_else(|| "claude".to_owned());
+    if !config.session.custom_agents.contains_key(&resolved) {
+        if let Some(name) = normalize_tool(&resolved) {
+            resolved = name;
+        }
+    }
+    resolved
+}
+
 /// Whether a session in `path` is sandboxed when its caller did not say: the project's own
 /// setting, then the configured default, given an available runtime.
 pub(super) fn default_sandbox(profile: &str, path: &std::path::Path) -> Result<bool> {
@@ -369,8 +444,8 @@ fn resolve_host_creation(
     };
     let explicit_tool = !body.tool.trim().is_empty() || options.command.is_some();
     if let Some(command) = options.command.as_deref() {
-        body.tool = normalize_tool(command)
-            .or_else(|| plugin_tool(command))
+        body.tool = plugin_tool(command)
+            .or_else(|| normalize_tool(command))
             .with_context(|| unknown_tool(&format!("Unknown tool in command: {command}")))?;
         if command.trim().contains(' ')
             && body.command_override.is_empty()
@@ -402,9 +477,9 @@ fn resolve_host_creation(
                 );
             }
             body.tool = name.to_owned();
-        } else if let Some(tool) = normalize_tool(name) {
-            body.tool = tool;
         } else if let Some(tool) = plugin_tool(name) {
+            body.tool = tool;
+        } else if let Some(tool) = normalize_tool(name) {
             body.tool = tool;
         } else {
             anyhow::ensure!(

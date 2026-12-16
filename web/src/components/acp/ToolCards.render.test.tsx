@@ -341,13 +341,7 @@ describe("ToolCard expanded bodies", () => {
       fixtures.sendMessage,
       makeCompletion({ text: '{"success":true,"resumedAgentId":"ace246fde7e3ac073"}' }),
       { toolKey: "claude" },
-      [
-        "send message",
-        '"to": "ace246fde7e3ac073"',
-        '"summary": "Fix graph diff bug"',
-        "Follow-up fix details",
-        "resumedAgentId",
-      ],
+      ["send message", "toace246fde7e3ac073", "summaryFix graph diff bug", "Follow-up fix details", "resumedAgentId"],
       [],
     ],
     [
@@ -503,6 +497,115 @@ describe("ToolCard expanded bodies", () => {
       expect(links[0]!.getAttribute("href")).toBe(href);
       expect(links[0]!.textContent).toBe("the PR");
     }
+  });
+});
+
+describe("formatted tool input and output", () => {
+  const ghTool = makeToolCall({
+    name: "mcp__github__create_pull_request",
+    kind: "other",
+    args_preview: args({ owner: "acme", draft: true, body: "## Why\n\n- **bold** point" }),
+  });
+  const open = (tool: ToolCall, output: string) => {
+    const r = renderCard(tool, makeCompletion({ text: output }), { toolKey: "claude" });
+    r.toggle();
+    return r;
+  };
+
+  it("lays out short arguments as a table and a prose argument as markdown", () => {
+    const { container } = open(ghTool, "done");
+    const input = container.querySelector('[data-testid="tool-input"]')!;
+    expect([...input.querySelectorAll("dt")].map((n) => n.textContent)).toEqual(["owner", "draft"]);
+    const section = input.querySelector('[data-testid="tool-input-section"]')!;
+    expect(section.querySelector("h2")?.textContent).toBe("Why");
+    expect(section.querySelector("strong")?.textContent).toBe("bold");
+  });
+
+  it("lays out JSON output as a tree and shows the exact text under Raw", () => {
+    const { container, getAllByRole } = open(ghTool, '{"number":7,"labels":["bug","web"],"head":{"ref":"main"}}');
+    const output = container.querySelector('[data-testid="tool-output"]')!;
+    expect([...output.querySelectorAll("dt")].map((n) => n.textContent)).toEqual(["number", "labels", "head", "ref"]);
+    expect([...output.querySelectorAll('[data-testid="value-pill"]')].map((n) => n.textContent)).toEqual([
+      "bug",
+      "web",
+    ]);
+    fireEvent.click(getAllByRole("button", { name: "Raw" }).at(-1)!);
+    expect(output.textContent).toContain('{"number":7,"labels":["bug","web"],"head":{"ref":"main"}}');
+  });
+
+  it("keeps a large number's digits in the table, Raw and copy", () => {
+    const tool = makeToolCall({ name: "WeirdTool", kind: "other", args_preview: '{"id":9007199254740993}' });
+    const { container, getAllByRole } = open(tool, "ok");
+    const input = container.querySelector('[data-testid="tool-input"]')!;
+    expect(input.querySelector("dd")?.textContent).toBe("9007199254740993");
+    fireEvent.click(getAllByRole("button", { name: "Raw" })[0]!);
+    expect(input.textContent).toContain('{"id":9007199254740993}');
+    expect(input.querySelector('[aria-label="Copy input"], [title="Copy input"]')).not.toBeNull();
+  });
+
+  it("folds a long tree even when its values are empty objects", () => {
+    const empty = JSON.stringify(Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`k${i}`, {}])));
+    const { container } = open(fixtures.mcp, empty);
+    expect(container.querySelector('[data-testid="tool-output"]')?.textContent).toContain("Show all");
+  });
+
+  it("keeps focus on Raw when the header it sits in is swapped", () => {
+    const { getAllByRole } = open(ghTool, '{"a":1}');
+    const raw = getAllByRole("button", { name: "Raw" }).at(-1)!;
+    raw.focus();
+    fireEvent.click(raw);
+    const swapped = getAllByRole("button", { name: "Raw" }).at(-1)!;
+    expect(swapped).not.toBe(raw);
+    expect(document.activeElement).toBe(swapped);
+  });
+
+  it.each([
+    ["an MCP tool", fixtures.mcp],
+    ["fetch", fixtures.fetch],
+  ])("shows the output of %s as the plain text it is", (_label, tool) => {
+    const text = "<testsuite>\n  <testcase/>\n</testsuite>\n[ERROR]: timeout\ndef __init__(self):\n    pass";
+    const { container } = open(tool, text);
+    const output = container.querySelector('[data-testid="tool-output"]')!;
+    expect(output.querySelector('[data-testid="tool-markdown"]')).toBeNull();
+    expect(output.textContent).toContain(text);
+  });
+
+  it("puts a markdown table in a horizontal scroll container", () => {
+    const { container } = open(fixtures.skill, "| a | b |\n| - | - |\n| 1 | 2 |");
+    const table = container.querySelector('[data-testid="tool-output"] table')!;
+    expect(table.parentElement?.classList.contains("acp-table-wrap")).toBe(true);
+  });
+
+  it("shows an argv command as one shell line", () => {
+    const tool = makeToolCall({
+      name: "mcp__jobs__start_job",
+      kind: "other",
+      args_preview: args({ identifier: "build", command: ["bash", "/tmp/build then.sh"] }),
+    });
+    const { container } = open(tool, "started");
+    const section = container.querySelector('[data-testid="tool-input-section"]')!;
+    expect(section.textContent).toContain("bash '/tmp/build then.sh'");
+    expect(section.textContent).not.toContain("[");
+  });
+
+  it("renders markdown output without loading images or unsafe links", () => {
+    const { container } = open(
+      fixtures.skill,
+      "# Result\n\n![pixel](https://tracker.example/p.gif)\n\n[ok](https://example.com) [bad](javascript:alert(1))",
+    );
+    const output = container.querySelector('[data-testid="tool-output"]')!;
+    expect(output.querySelector("h1")?.textContent).toBe("Result");
+    expect(output.querySelector("img")).toBeNull();
+    expect(output.textContent).toContain("[image: pixel]");
+    expect([...output.querySelectorAll("a")].map((a) => a.getAttribute("href"))).toEqual(["https://example.com"]);
+    expect(output.textContent).toContain("bad");
+  });
+
+  it("shows raw HTML in markdown output as literal text, never as elements", () => {
+    const { container } = open(fixtures.skill, "before\n\n<script>alert(1)</script><b>x</b>\n\nafter");
+    const output = container.querySelector('[data-testid="tool-markdown"]')!;
+    expect(output.querySelector("script, b")).toBeNull();
+    expect(output.textContent).toContain("<script>alert(1)</script><b>x</b>");
   });
 });
 
