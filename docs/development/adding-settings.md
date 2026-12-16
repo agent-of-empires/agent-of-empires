@@ -69,4 +69,4 @@ Renaming or relocating a stored field is a breaking change to `config.toml`, so 
 
 ## Tests
 
-The schema, server policy, and validators have unit tests under `src/session/config/settings_schema/`. A custom widget needs a TUI round-trip test and a web contract test (`web/src/components/settings/__tests__/customWidgets.test.tsx`). A user-facing dashboard settings flow must also update `web/tests/coverage-matrix.json` and add or extend the matching test; see `web/AGENTS.md`.
+The schema, server policy, and validators have unit tests under `src/session/config/settings_schema/`. A setting on an existing widget needs no test of its own. A new custom widget needs one in the TUI and one on the web (`web/src/components/settings/__tests__/customWidgets.test.tsx`) that an edited value is saved in the stored shape. For anything else, see "When a test is worth having" in `AGENTS.md`; `web/AGENTS.md` says when `web/tests/coverage-matrix.json` changes.
