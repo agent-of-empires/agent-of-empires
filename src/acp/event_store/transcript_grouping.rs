@@ -379,10 +379,8 @@ impl EventStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::approvals::Nonce;
-    use crate::acp::elicitations::{Elicitation, ElicitationKind};
-    use crate::acp::state::test_support::{prompt, stopped};
-    use crate::acp::state::{StartupErrorDetail, ToolCall, WorkflowProgress};
+    use crate::acp::state::test_support::{form_elicitation, prompt, stopped, tool_started};
+    use crate::acp::state::{StartupErrorDetail, WorkflowProgress};
     use crate::time::Timestamp;
     use serde_json::json;
 
@@ -406,22 +404,6 @@ mod tests {
         }
     }
 
-    fn tool_started(id: &str) -> Event {
-        Event::ToolCallStarted {
-            tool_call: ToolCall {
-                prompt: None,
-                id: id.into(),
-                name: "Bash".into(),
-                kind: "execute".into(),
-                args_preview: "{}".into(),
-                started_at: at(100),
-                parent_tool_call_id: None,
-                memory_recall: None,
-                diffs: Vec::new(),
-            },
-        }
-    }
-
     fn tool_completed(id: &str) -> Event {
         Event::ToolCallCompleted {
             tool_call_id: id.into(),
@@ -430,23 +412,6 @@ mod tests {
             output: Vec::new(),
             completed_at: at(200),
             async_subagent: false,
-        }
-    }
-
-    fn elicitation(tool_call_id: &str) -> Event {
-        Event::ElicitationRequested {
-            elicitation: Elicitation {
-                nonce: Nonce("e-1".into()),
-                message: "Pick one".into(),
-                title: None,
-                description: None,
-                tool_call_id: Some(tool_call_id.into()),
-                kind: ElicitationKind::Form {
-                    questions: Vec::new(),
-                },
-                requested_at: at(50),
-                resolved: None,
-            },
         }
     }
 
@@ -594,7 +559,7 @@ mod tests {
             thought("x", Some("th-3")),
             tool_started("t-1"),
             message("p", None),
-            elicitation("t-1"),
+            form_elicitation("t-1"),
             message("q", None),
             switched(),
             message("r", None),
@@ -1034,8 +999,7 @@ mod tests {
         assert_eq!(stored_seqs(&store), stored_before);
     }
 
-    #[test]
-    fn an_unreadable_state_on_a_replaced_progress_row_clears_every_stored_state() {
+    fn store_with_an_unreadable_progress_state() -> EventStore {
         let store = store_with_a_stateful_progress_row();
         store
             .hold_writer()
@@ -1044,6 +1008,12 @@ mod tests {
                 [],
             )
             .unwrap();
+        store
+    }
+
+    #[test]
+    fn an_unreadable_state_on_a_replaced_progress_row_clears_every_stored_state() {
+        let store = store_with_an_unreadable_progress_state();
 
         store.record(SESSION, 4, &progress("run", 2)).unwrap();
 
@@ -1053,14 +1023,7 @@ mod tests {
 
     #[test]
     fn replacing_a_progress_row_rolls_back_when_an_unreadable_state_cannot_be_cleared() {
-        let store = store_with_a_stateful_progress_row();
-        store
-            .hold_writer()
-            .execute(
-                "UPDATE acp_events SET transcript_grouping = x'00' WHERE seq = 3",
-                [],
-            )
-            .unwrap();
+        let store = store_with_an_unreadable_progress_state();
         let stored_before = stored_seqs(&store);
         fail_updates(&store, "");
 

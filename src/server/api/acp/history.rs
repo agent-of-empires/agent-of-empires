@@ -1112,28 +1112,9 @@ done
         }
     }
 
-    use crate::acp::approvals::Nonce;
-    use crate::acp::elicitations::{Elicitation, ElicitationKind};
-    use crate::acp::state::test_support::{prompt, stopped};
-    use crate::acp::state::{ToolCall, WorkflowProgress};
+    use crate::acp::state::test_support::{form_elicitation, prompt, stopped, tool_started};
+    use crate::acp::state::WorkflowProgress;
     use crate::acp::transcript::{TranscriptModel, TranscriptRow, TranscriptRowKind};
-    use crate::time::Timestamp;
-
-    fn tool_started(id: &str) -> Event {
-        Event::ToolCallStarted {
-            tool_call: ToolCall {
-                prompt: None,
-                id: id.into(),
-                name: "Bash".into(),
-                kind: "execute".into(),
-                args_preview: "{}".into(),
-                started_at: Timestamp::default(),
-                parent_tool_call_id: None,
-                memory_recall: None,
-                diffs: Vec::new(),
-            },
-        }
-    }
 
     fn tool_updated(id: &str) -> Event {
         Event::ToolCallUpdated {
@@ -1143,23 +1124,6 @@ done
             prompt: None,
             started_at: None,
             diffs: None,
-        }
-    }
-
-    fn form_elicitation(tool_call_id: &str) -> Event {
-        Event::ElicitationRequested {
-            elicitation: Elicitation {
-                nonce: Nonce("e-1".into()),
-                message: "Pick one".into(),
-                title: None,
-                description: None,
-                tool_call_id: Some(tool_call_id.into()),
-                kind: ElicitationKind::Form {
-                    questions: Vec::new(),
-                },
-                requested_at: Timestamp::default(),
-                resolved: None,
-            },
         }
     }
 
@@ -1556,24 +1520,22 @@ done
                             })
                             .collect();
                         assert_eq!(empty_output_ids(&rows), fold_empty_outputs, "{context}");
-                        for row in rows
+                        let page_empty: Vec<TranscriptRow> = rows
                             .iter()
                             .filter(|r| r.kind == TranscriptRowKind::EmptyOutput)
-                        {
-                            let want =
-                                fold.rows()
-                                    .iter()
-                                    .find(|r| r.id == row.id)
-                                    .unwrap_or_else(|| {
-                                        panic!("{context}: the fold has no row {}", row.id)
-                                    });
-                            assert_eq!(
-                                without_clock(std::slice::from_ref(row)),
-                                without_clock(std::slice::from_ref(want)),
-                                "{context}: {}",
-                                row.id
-                            );
-                        }
+                            .cloned()
+                            .collect();
+                        let fold_empty: Vec<TranscriptRow> = fold
+                            .rows()
+                            .iter()
+                            .filter(|r| fold_empty_outputs.contains(&r.id))
+                            .cloned()
+                            .collect();
+                        assert_eq!(
+                            without_clock(&page_empty),
+                            without_clock(&fold_empty),
+                            "{context}"
+                        );
                     }
                     Stored::Corrupt => {
                         assert_eq!(without_clock(&rows), without_clock(&expected), "{context}")
