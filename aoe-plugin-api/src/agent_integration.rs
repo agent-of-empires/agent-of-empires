@@ -47,6 +47,10 @@ pub struct AgentIntegrationContribution {
     /// Requires API 37 and `acp.agent.provide`: the plugin supplies the agent's ACP adapter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp: Option<AcpDeclaration>,
+    /// Requires API 46: the companion extension files AoE installs into the
+    /// agent's own config directory, and only after the user asks for them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<AgentExtensionDeclaration>,
 }
 
 /// Proxy wire versions the host speaks; `AcpProxy` must declare exactly these.
@@ -598,6 +602,36 @@ impl AgentDetectionMode {
         matches!(self, Self::NativeOrPane)
     }
 }
+
+/// An agent-side extension the plugin ships and AoE installs on request.
+///
+/// The files run inside the agent process, so AoE treats them as the plugin's
+/// own: it writes them only into the agent's config directory, records what it
+/// wrote, replaces and removes only those files, and leaves any file it did not
+/// install untouched.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentExtensionDeclaration {
+    /// The agent's config directory under the home directory, such as `.omp/agent`.
+    pub config_dir: String,
+    /// Environment variable that relocates `config_dir` on the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir_env_var: Option<String>,
+    pub files: Vec<AgentExtensionFileDeclaration>,
+}
+
+/// One file, shipped in the plugin tree and written under the agent's config directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentExtensionFileDeclaration {
+    /// Plugin-relative path of the file AoE copies.
+    pub source: String,
+    /// Path under the agent's config directory the file is written to.
+    pub target: String,
+}
+
+pub const AGENT_EXTENSION_FILES_MAX: usize = 16;
+pub const AGENT_EXTENSION_PATH_MAX: usize = 256;
 
 /// One declared pane rule, matched against the whole ANSI-stripped capture in
 /// declaration order. The first match wins; no match reads `idle`.

@@ -243,10 +243,19 @@ mod tests {
         assert!(AppStateConfig::load().unwrap().has_acknowledged_agent_hooks);
     }
 
+    /// A Session start would install the bundled agent; these cases need it absent.
+    fn manual_adapter_installs() {
+        crate::session::config::update_config(|config| {
+            config.acp.auto_install_adapters = false;
+        })
+        .unwrap();
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn finishing_needs_an_agent_on_the_served_profile() {
         let _home = crate::session::test_support::isolate_app_dir();
+        manual_adapter_installs();
         let memo = crate::tmux::AgentAvailabilityGuard::capture();
         for agent in crate::agents::listed_agents() {
             memo.seed(agent.name, false);
@@ -312,6 +321,7 @@ mod tests {
     #[serial_test::serial]
     fn a_ready_bundle_counts_unless_the_profile_turns_structured_view_off() {
         let _home = crate::session::test_support::isolate_app_dir();
+        manual_adapter_installs();
         let memo = crate::tmux::AgentAvailabilityGuard::capture();
         for agent in crate::agents::listed_agents() {
             memo.seed(agent.name, false);

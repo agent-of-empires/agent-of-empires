@@ -211,7 +211,7 @@ pub struct PluginConfig {
     pub dismissed_update: Option<String>,
 
     /// Installed with `--dev` from a local directory: may claim a reserved
-    /// namespace, is never featured, and is refused under remote exposure.
+    /// namespace, is never featured, and stays inactive under remote exposure.
     #[serde(default, skip_serializing_if = "is_false")]
     pub dev: bool,
 }
@@ -732,6 +732,20 @@ pub struct AcpConfig {
     )]
     pub allow_agent_install: bool,
 
+    /// Install or refresh aoe's pinned copy of an ACP adapter (with Node, when
+    /// none fits) the first time a Session needs it. Off for an offline or
+    /// air-gapped host, where `aoe acp doctor --fix` installs it instead.
+    #[serde(default = "default_true")]
+    #[setting(
+        label = "Install Agent adapters automatically",
+        widget = "toggle",
+        web = "local_only:downloads and runs npm on the host as the daemon user",
+        global_only,
+        advanced,
+        summary = "Set up the adapter an Agent needs the first time a Session starts it."
+    )]
+    pub auto_install_adapters: bool,
+
     /// Per-agent structured-view startup defaults, keyed by agent name
     /// (`{"<agent>": {"model": "...", "effort": "...", "mode": "...",
     /// "effort_by_model": {"<model>": "..."}}}`). `model` is forwarded at spawn;
@@ -796,6 +810,7 @@ impl Default for AcpConfig {
             rate_limit_failover: false,
             rate_limit_failover_accounts: Vec::new(),
             allow_agent_install: false,
+            auto_install_adapters: true,
             acp_defaults: HashMap::new(),
         }
     }
@@ -2728,6 +2743,21 @@ pub struct WebConfig {
     )]
     pub notify_on_wake_fire: bool,
 
+    /// How long an approval or question waits for an answer in AoE before a push is
+    /// sent. 0 notifies immediately.
+    #[serde(default = "default_attention_wait_secs")]
+    #[setting(
+        label = "Wait before notifying",
+        widget = "number",
+        min = 0,
+        max = 600,
+        validate = "range:0:600",
+        restart,
+        global_only,
+        summary = "Give yourself this many seconds to answer an approval or question before a notification is sent. 0 notifies at once."
+    )]
+    pub notify_wait_for_response_secs: u64,
+
     /// Show the diff pane when a Session opens whose pane layout the user has
     /// not changed in this browser.
     #[serde(default)]
@@ -2797,6 +2827,7 @@ impl Default for WebConfig {
             notify_on_idle: false,
             notify_on_error: true,
             notify_on_wake_fire: true,
+            notify_wait_for_response_secs: default_attention_wait_secs(),
             auto_open_diff_pane: false,
             auto_open_terminal_pane: false,
             auto_open_plugin_panes: false,
@@ -3104,7 +3135,7 @@ pub struct ThemeConfig {
         label = "Theme",
         widget = "custom:theme-name",
         global_only,
-        summary = "Used by the Web dashboard and the terminal app. Applies to every Profile."
+        summary = "Used by the Web dashboard and the terminal app."
     )]
     pub name: String,
     /// Truecolor (24-bit RGB) or palette (xterm-256). Use palette if your
@@ -3113,7 +3144,8 @@ pub struct ThemeConfig {
     #[setting(
         label = "Terminal colors",
         widget = "select",
-        options = "truecolor:truecolor,palette:palette",
+        options = "truecolor:Full color,palette:256 colors",
+        tui_only,
         global_only,
         summary = "Full color works in most terminals. Use 256 colors if yours can't show full color, which can happen in older terminals or over some remote connections."
     )]
@@ -3128,6 +3160,8 @@ pub struct ThemeConfig {
         label = "Highlight Sessions that just finished",
         widget = "number",
         min = 0,
+        tui_only,
+        web_tab = "layout",
         summary = "In the terminal app, newly Idle Sessions keep a soft highlight and a breathing icon for the set time, and w jumps to them."
     )]
     pub idle_decay_minutes: u64,
@@ -3220,6 +3254,10 @@ pub struct UpdatesConfig {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_attention_wait_secs() -> u64 {
+    10
 }
 
 /// Cross-agent sharing of AoE-managed skills. Off by default, and deliberately

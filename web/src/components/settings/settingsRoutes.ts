@@ -5,6 +5,10 @@ interface RoutePage {
   label: string;
   /** One plain line saying what the page is for, shown by search. */
   blurb?: string;
+  /** A line under the page's heading, saying what its settings change. */
+  intro?: string;
+  /** Says it applies to every Profile in place of the Profile picker, while every field it shows does. */
+  everyProfile?: true;
   /** Other words people search for this page by. */
   keywords?: readonly string[];
   /** Earlier tab ids that now open this page. */
@@ -25,6 +29,8 @@ export const SETTINGS_GROUPS = [
         id: "theme",
         label: "Theme",
         blurb: "Colors for the Web dashboard and the terminal app.",
+        intro: "How the Web dashboard and the terminal app look.",
+        everyProfile: true,
         keywords: ["dark mode", "light mode", "colour", "appearance"],
       },
       {
@@ -255,6 +261,18 @@ export function profileScopedPages(schema: readonly SettingsFieldDescriptor[]): 
 /** Names of `section` fields rendered on `tab`. */
 export function fieldsOnTab(schema: SettingsFieldDescriptor[], section: string, tab: TabId): string[] {
   return schema.filter((d) => d.section === section && tabOf(d) === tab).map((d) => d.field);
+}
+
+/** Whether `tab` shows the Every Profile chip: the page opts in, and no field it shows can differ per Profile. */
+export function showsEveryProfile(schema: readonly SettingsFieldDescriptor[], tab: TabId): boolean {
+  if (!("everyProfile" in settingsPage(tab))) return false;
+  const shown = schema.filter((d) => d.web_write.policy !== "local_only" && tabOf(d) === tab);
+  return shown.length > 0 && shown.every((d) => !d.profile_overridable);
+}
+
+/** Sections with a field rendered on `tab`, in schema order. */
+export function sectionsOnTab(schema: readonly SettingsFieldDescriptor[], tab: TabId): string[] {
+  return [...new Set(schema.filter((d) => tabOf(d) === tab).map((d) => d.section))];
 }
 
 /** The page an id names: a current one as is, or an earlier tab's id mapped to the page that took it over. */
