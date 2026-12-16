@@ -116,7 +116,7 @@ test("in a light theme with a pale warning hue, Not confirmed and its banner use
   unconfirmed.fail();
   const rgb = `rgb(${[1, 3, 5].map((i) => parseInt(text.slice(i, i + 2), 16)).join(", ")})`;
   await expect(page.getByTestId("user-message-unconfirmed")).toHaveCSS("color", rgb);
-  await expect(page.getByText("Action did not complete.")).toHaveCSS("color", rgb);
+  await expect(page.getByText("Action did not complete", { exact: true })).toHaveCSS("color", rgb);
 });
 
 test("a send that may have reached the Daemon stays in the transcript, not confirmed, and nothing goes back", async ({

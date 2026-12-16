@@ -9,7 +9,7 @@ afterEach(cleanup);
 describe("WarningStrip", () => {
   it("sets its title and message in the warning text colour", () => {
     render(
-      <WarningStrip title="Action did not complete." onDismiss={() => {}} testId="strip">
+      <WarningStrip title="Action did not complete" onDismiss={() => {}} testId="strip">
         Could not send prompt (500).
       </WarningStrip>,
     );

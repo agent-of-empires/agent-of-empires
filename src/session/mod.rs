@@ -96,6 +96,7 @@ pub(crate) use instance::test_helpers::{
 #[cfg(test)]
 pub(crate) use instance::ActiveExecution;
 pub(crate) use instance::DestinationContainerDeferred;
+pub(crate) use instance::FirstTurnHandoff;
 pub use instance::LastError;
 pub use instance::{
     compose_initial_prompt, initial_prompt_title_text, AuxiliaryObservation, AuxiliaryTarget,
@@ -125,6 +126,10 @@ pub(crate) use instance::{
     ConversationState, LaunchFinalizationPending, LaunchReservation, ManagedResumeRefused,
     ResumeAttemptPolicy, ResumeLaunchOptions, ResumeProfileConfig,
     RevivalStateChangedBeforeRemoval, TerminalContextResume,
+};
+pub use instance::{
+    ErrorBlockingScope, ErrorEvidenceGeneration, ErrorEvidenceSource, ErrorOperation, ErrorOrigin,
+    OperationErrorEvidence, RuntimeEvidence,
 };
 pub(crate) use instance::{Held, SandboxPin, Unserved};
 pub(crate) use instance::{ModeEvidence, CAPTURE_FAILED_RULE};
