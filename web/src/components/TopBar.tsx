@@ -1,6 +1,7 @@
 import { useMemo } from "react";
 import { setHeaderPageSlot } from "../lib/headerSlot";
 import { ChevronLeft, Folder, LayoutGrid, Menu, type LucideIcon } from "lucide-react";
+import { pageBackRef } from "../lib/pageBackFocus";
 import { getStatusDotClass } from "../lib/session";
 import { useIdleDecayWindowMs } from "../lib/idleDecay";
 import type { RightPanelView } from "../lib/rightPanelView";
@@ -241,6 +242,7 @@ export function TopBar({
         {page && (
           <>
             <button
+              ref={pageBackRef}
               type="button"
               onClick={page.onBack}
               className="h-8 pl-1.5 pr-2.5 flex items-center gap-0.5 rounded-md text-[13px] md:text-body text-text-secondary hover:text-text-primary hover:bg-surface-800/60 cursor-pointer transition-colors"

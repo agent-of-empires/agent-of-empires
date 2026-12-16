@@ -20,6 +20,7 @@ import {
   themePayload,
   type BridgeCall,
 } from "../../lib/pluginBridge";
+import { pageBackRef } from "../../lib/pageBackFocus";
 import { isDeepLinkValue } from "../../lib/pluginHref";
 import { usePluginPages } from "../../lib/pluginUiContext";
 import type { SessionMenuRequest } from "./PluginSessionMenu";
@@ -486,6 +487,7 @@ function PageHeader({
   return (
     <div data-testid="plugin-page-header" className="shrink-0 bg-surface-900 flex items-center gap-3 px-4 py-3">
       <button
+        ref={pageBackRef}
         type="button"
         onClick={onBack}
         aria-label="Back"

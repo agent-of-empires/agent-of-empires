@@ -3451,6 +3451,19 @@
       "notes": "The fetch on open, the rendered content and the failed state are covered here; the refetch on a session UI revision change and an eager pane never fetching are covered by Vitest in src/components/plugin/__tests__/PluginSlots.test.tsx."
     },
     {
+      "id": "plugins.page-back-focus",
+      "kind": "mocked-playwright",
+      "risk": "low",
+      "specs": ["tests/plugin-pages.spec.ts"],
+      "components": [
+        "web/src/lib/pageBackFocus.ts",
+        "web/src/App.tsx",
+        "web/src/components/TopBar.tsx",
+        "web/src/components/plugin/PluginPageView.tsx"
+      ],
+      "notes": "Focus on a plugin page's Back moves to the Back of the other layout when the window crosses 768px, in both directions; focus on the page frame, or on nothing, is left alone."
+    },
+    {
       "id": "plugins.pages",
       "kind": "mocked-playwright",
       "risk": "high",
