@@ -23,6 +23,8 @@ export interface SkillEntry {
   description: string;
   /** Absolute path of the `SKILL.md` file. */
   path: string;
+  /** The root this skill was discovered under, for containment checks. */
+  root: string;
 }
 
 /** The roots to scan: `$AOE_AGENT_SKILLS_DIR` split on `:`, else `~/.agents/skills`. */
@@ -56,7 +58,7 @@ export function discoverSkills(roots: string[]): SkillEntry[] {
     for (const child of children) {
       if (child.name.startsWith(".") || !child.isDirectory()) continue;
       const file = path.join(root, child.name, "SKILL.md");
-      const content = readCapped(file);
+      const content = readContained(file, root);
       if (content === null) continue;
       const parsed = parseFrontmatter(content);
       if (!parsed || parsed.name.length === 0) continue;
@@ -64,6 +66,7 @@ export function discoverSkills(roots: string[]): SkillEntry[] {
         name: parsed.name,
         description: parsed.description,
         path: file,
+        root: path.resolve(root),
       });
     }
   }
@@ -77,7 +80,7 @@ export function discoverSkills(roots: string[]): SkillEntry[] {
  * file could not be read.
  */
 export function readSkill(entry: SkillEntry): string | null {
-  const content = readCapped(entry.path);
+  const content = readContained(entry.path, entry.root);
   if (content === null) return null;
   const body = splitFrontmatter(content)?.body ?? content;
   if (Buffer.byteLength(body, "utf8") <= MAX_INSTRUCTIONS_BYTES) return body;
@@ -96,11 +99,34 @@ export function readSkill(entry: SkillEntry): string | null {
  */
 export function readUnderRoots(roots: string[], file: string): string | null {
   const target = path.resolve(file);
-  const inside = roots.some((root) => {
-    const relative = path.relative(path.resolve(root), target);
-    return relative.length > 0 && !relative.startsWith("..") && !path.isAbsolute(relative);
-  });
-  return inside ? readCapped(target) : null;
+  let realTarget: string;
+  try {
+    realTarget = fs.realpathSync(target);
+  } catch {
+    return null;
+  }
+  for (const root of roots) {
+    let realRoot: string;
+    try {
+      realRoot = fs.realpathSync(path.resolve(root));
+    } catch {
+      continue;
+    }
+    const relative = path.relative(realRoot, realTarget);
+    if (
+      relative.length > 0 &&
+      !relative.startsWith("..") &&
+      !path.isAbsolute(relative)
+    ) {
+      return readCapped(realTarget);
+    }
+  }
+  return null;
+}
+
+/** Read `file` only when its resolved target is inside `root`. */
+function readContained(file: string, root: string): string | null {
+  return readUnderRoots([root], file);
 }
 
 interface Frontmatter {
@@ -132,8 +158,8 @@ function splitFrontmatter(
 
 /**
  * Read the top-level `name` and `description` scalars without a YAML parser.
- * Quoted values lose their quotes, a plain or folded value takes its first
- * non-empty line, and unknown keys are ignored.
+ * Quoted values lose their quotes, a plain value joins its continuation lines
+ * with spaces, block scalars keep their lines, and unknown keys are ignored.
  */
 function parseFrontmatter(content: string): Frontmatter | null {
   const split = splitFrontmatter(content);
@@ -147,8 +173,15 @@ function parseFrontmatter(content: string): Frontmatter | null {
     // Only the two scalars the catalog needs; a nested block is not a value.
     if (key !== "name" && key !== "description") continue;
     const raw: string[] = [match[2]];
-    while (i + 1 < lines.length && /^[ \t]+\S/.test(lines[i + 1])) {
-      raw.push(lines[(i += 1)]);
+    const blockScalar = /^[>|]/.test(match[2].trim());
+    while (i + 1 < lines.length) {
+      const next = lines[i + 1];
+      const indented = /^[ \t]+\S/.test(next);
+      if (indented || (blockScalar && next.trim().length === 0)) {
+        raw.push(lines[(i += 1)]);
+        continue;
+      }
+      break;
     }
     const value = parseScalar(raw);
     if (value !== null && !values.has(key)) values.set(key, value);
@@ -189,14 +222,15 @@ function parseScalar(raw: string[]): string | null {
       : lines.join("\n");
     return text.trim().length === 0 ? null : text.trim();
   }
-  // A plain value is its first non-empty line.
+  // A plain value joins its continuation lines with spaces.
+  const parts: string[] = [];
   for (const line of raw) {
     const text = line.trim();
-    if (text.length === 0) continue;
+    if (text.length === 0 || text.startsWith("#")) continue;
     const value = stripComment(text);
-    return value.length === 0 || value.startsWith("#") ? null : value;
+    if (value.length > 0) parts.push(value);
   }
-  return null;
+  return parts.length === 0 ? null : parts.join(" ");
 }
 
 /** Drop a trailing ` # comment` from a plain YAML value; a quoted one keeps it. */

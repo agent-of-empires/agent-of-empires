@@ -117,6 +117,40 @@ describe("useSettingsCommands", () => {
     expect(result.current[0].subtitle).toBe("On · Global");
   });
 
+  it.each([
+    [
+      "linux",
+      [
+        "setting:systemd.enabled",
+        "setting:systemd.slice",
+        "setting:session.prevent_sleep_when_active",
+        "setting:tmux.mouse",
+      ],
+    ],
+    ["macos", ["setting:session.prevent_sleep_when_active", "setting:tmux.mouse"]],
+    [undefined, ["setting:session.prevent_sleep_when_active", "setting:tmux.mouse"]],
+  ])("for a Daemon on %s, leaves out only the fields of a Linux-only section", async (daemonPlatform, ids) => {
+    vi.mocked(getSettingsSchema).mockResolvedValue([
+      field("systemd", "enabled", { kind: "toggle" }, { policy: "allow" }, false),
+      field("systemd", "slice", { kind: "text" }, { policy: "allow" }),
+      // On the same page as the systemd section, outside it.
+      field("session", "prevent_sleep_when_active", { kind: "toggle" }, { policy: "allow" }, false, "idle-and-sleep"),
+      field("tmux", "mouse", { kind: "toggle" }, { policy: "allow" }, false),
+    ]);
+    vi.mocked(fetchSettings).mockResolvedValue({
+      systemd: { enabled: true },
+      session: { prevent_sleep_when_active: false },
+      tmux: { mouse: false },
+    } as never);
+    const { result } = renderHook(() =>
+      useSettingsCommands({ open: true, readOnly: false, daemonPlatform, onOpenSettingsTab: vi.fn() }),
+    );
+    await waitFor(() =>
+      expect(result.current.find((a) => a.id === "setting:tmux.mouse")?.subtitle).toBe("Off · Global"),
+    );
+    expect(result.current.map((a) => a.id)).toEqual(ids);
+  });
+
   it("generates one Settings entry per writable field, omitting local_only", async () => {
     const { result } = await render();
     const ids = result.current.map((a) => a.id);

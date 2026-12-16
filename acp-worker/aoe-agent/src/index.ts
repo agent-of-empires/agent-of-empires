@@ -15,18 +15,26 @@
  */
 
 import * as acp from "@agentclientprotocol/sdk";
-import * as fs from "node:fs";
 import * as path from "node:path";
 import { Readable, Writable } from "node:stream";
-import { streamText, tool, stepCountIs, type ModelMessage } from "ai";
+import {
+  streamText,
+  tool,
+  stepCountIs,
+  type ModelMessage,
+  type FinishReason,
+  type StoppedBy,
+} from "ai";
 import { z } from "zod";
 import { appendTurn, createTranscript, loadTranscript } from "./transcript.ts";
 import { toolCallMeta } from "./aoeMeta.ts";
 import { classifyKind } from "./toolKind.ts";
+import { acpFailure } from "./acpError.ts";
 import { createAgentStream } from "./transport.ts";
 import { DEFAULT_MODEL, pickModel } from "./model.ts";
 import { shellInvocation } from "./shell.ts";
-import { applyEdit, type EditResult } from "./editTool.ts";
+import { budgetExhausted, cutoffNotice, maxSteps } from "./stepBudget.ts";
+import { EditError, applyEdit, type EditResult } from "./editTool.ts";
 import {
   discoverSkills,
   readSkill,
@@ -40,6 +48,7 @@ import {
   type StoredMessage,
   type TurnEvent,
 } from "./history.ts";
+import { fileKey, perFile, throwIfAborted } from "./fileQueue.ts";
 
 interface SessionState {
   pendingPrompt: AbortController | null;
@@ -58,46 +67,6 @@ interface SessionState {
 // module-level session map is equivalent to the old per-connection instance
 // state; no need to thread state through the connect handler.
 const sessions = new Map<string, SessionState>();
-
-/** One in-flight task per file, keyed by real path. */
-const fileLocks = new Map<string, Promise<unknown>>();
-
-/**
- * The file a path names, with symlinks resolved, so two spellings of one file
- * share a queue entry.
- */
-function fileKey(file: string): string {
-  const resolved = path.resolve(file);
-  try {
-    return fs.realpathSync(resolved);
-  } catch {
-    return resolved;
-  }
-}
-
-/** Stop a queued file operation whose turn is already cancelled. */
-function throwIfAborted(signal: AbortSignal): void {
-  if (signal.aborted) throw new Error("the turn was cancelled");
-}
-
-/**
- * Run `task` after any earlier task for the same key has settled.
- *
- * Edit reads a whole file and writes it back, so two calls for one file that
- * interleave lose the earlier write. ACP guards each `fs/*` request, not the
- * read-modify-write between them. `Write` takes the same queue: a full write
- * landing between an Edit's read and its write would be overwritten.
- */
-async function perFile<T>(key: string, task: () => Promise<T>): Promise<T> {
-  const previous = fileLocks.get(key) ?? Promise.resolve();
-  const current = previous.catch(() => undefined).then(task);
-  fileLocks.set(key, current);
-  try {
-    return await current;
-  } finally {
-    if (fileLocks.get(key) === current) fileLocks.delete(key);
-  }
-}
 
 async function handlePrompt(
   params: acp.PromptRequest,
@@ -123,6 +92,7 @@ async function handlePrompt(
 
   try {
     const model = pickModel(session.modelId);
+    const stepBudget = maxSteps();
     const result = streamText({
       model,
       // A system message is not a valid entry in `messages`, so the catalog
@@ -130,10 +100,10 @@ async function handlePrompt(
       instructions: session.instructions ?? undefined,
       messages: session.messages,
       tools,
-      // Allow up to ~16 tool-call rounds in a single user turn so the
-      // agent can compose multiple Read/Write/Bash steps before
-      // returning to the user.
-      stopWhen: stepCountIs(16),
+      // Model steps allowed in one user turn, so the agent can compose
+      // many Read/Write/Bash rounds before returning. Set with
+      // AOE_AGENT_MAX_STEPS; see stepBudget.ts.
+      stopWhen: stepCountIs(stepBudget),
       abortSignal,
     });
 
@@ -141,98 +111,118 @@ async function handlePrompt(
       client.notify("session/update", { sessionId: params.sessionId, update });
 
     let assistantBuffer = "";
+    let finishReason: FinishReason | undefined;
+    let stoppedBy: StoppedBy | undefined;
     const turnEvents: TurnEvent[] = [];
-    const namesById = new Map<string, string>();
     // The SDK names each model call's boundary, so a step's calls stay with
     // the step that made them instead of leaking into the next one.
     let step = 0;
-    for await (const part of result.fullStream) {
-      if (abortSignal.aborted) break;
-      switch (part.type) {
-        case "start-step": {
-          step += 1;
-          break;
-        }
-        case "text-delta": {
-          const delta =
-            (part as { text?: string }).text ??
-            (part as { textDelta?: string }).textDelta ??
-            "";
-          if (!delta) break;
-          assistantBuffer += delta;
-          turnEvents.push({ kind: "text", step, text: delta });
-          await update({
-            sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: delta },
-          });
-          break;
-        }
-        case "tool-call": {
-          const name = part.toolName;
-          turnEvents.push({
-            kind: "call",
-            step,
-            call: {
-              toolCallId: part.toolCallId,
-              toolName: name,
-              input: part.input,
-            },
-          });
-          namesById.set(part.toolCallId, name);
-          await update({
-            sessionUpdate: "tool_call",
-            toolCallId: part.toolCallId,
-            title: name,
-            kind: classifyKind(name),
-            status: "pending",
-            rawInput: part.input as Record<string, unknown>,
-            _meta: toolCallMeta(part.toolCallId, name),
-          });
-          break;
-        }
-        case "tool-result":
-        case "tool-error": {
-          const failed = part.type === "tool-error";
-          turnEvents.push({
-            kind: "result",
-            step,
-            result: {
-              toolCallId: part.toolCallId,
-              toolName: namesById.get(part.toolCallId) ?? "",
-              output: part.type === "tool-error" ? part.error : part.output,
-              failed,
-            },
-          });
-          await update({
-            sessionUpdate: "tool_call_update",
-            toolCallId: part.toolCallId,
-            status: failed ? "failed" : "completed",
-            rawOutput: failed
-              ? { error: String(part.error) }
-              : serialiseToolOutput(part.output),
-          });
-          break;
-        }
-        case "error": {
-          const err = (part as { error: unknown }).error;
-          throw err instanceof Error ? err : new Error(String(err));
-        }
-        default:
-          break;
+    let historyCommitted = false;
+    const commitHistory = () => {
+      if (historyCommitted) return;
+      historyCommitted = true;
+      // Keep the turn's tool calls and their results in the history, so a
+      // follow-up prompt builds on what this session read, ran and edited
+      // instead of re-exploring the repository. One message pair per tool
+      // step keeps the order the turn took them in. A cancelled or failed
+      // turn still keeps the calls and results it completed; unanswered
+      // calls are dropped.
+      for (const message of turnMessages(turnEvents)) {
+        session.messages.push(message as unknown as ModelMessage);
       }
-    }
+      session.messages = elideOldToolOutput(
+        session.messages as unknown as StoredMessage[],
+      ) as unknown as ModelMessage[];
+    };
 
-    // Keep the turn's tool calls and their results in the history, so a
-    // follow-up prompt builds on what this session read, ran and edited
-    // instead of re-exploring the repository. One message pair per tool step
-    // keeps the order the turn took them in. A cancelled turn still keeps the
-    // text the user already saw; its unanswered calls are dropped.
-    for (const message of turnMessages(turnEvents)) {
-      session.messages.push(message as unknown as ModelMessage);
+    try {
+      for await (const part of result.fullStream) {
+        if (abortSignal.aborted) break;
+        switch (part.type) {
+          case "start-step": {
+            step += 1;
+            break;
+          }
+          case "text-delta": {
+            const delta =
+              (part as { text?: string }).text ??
+              (part as { textDelta?: string }).textDelta ??
+              "";
+            if (!delta) break;
+            assistantBuffer += delta;
+            turnEvents.push({ kind: "text", step, text: delta });
+            await update({
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: delta },
+            });
+            break;
+          }
+          case "tool-call": {
+            const name = part.toolName;
+            turnEvents.push({
+              kind: "call",
+              step,
+              call: {
+                toolCallId: part.toolCallId,
+                toolName: name,
+                input: part.input,
+                invalid:
+                  (part as { invalid?: boolean }).invalid === true
+                    ? true
+                    : undefined,
+              },
+            });
+            await update({
+              sessionUpdate: "tool_call",
+              toolCallId: part.toolCallId,
+              title: name,
+              kind: classifyKind(name),
+              status: "pending",
+              rawInput: part.input as Record<string, unknown>,
+              _meta: toolCallMeta(part.toolCallId, name),
+            });
+            break;
+          }
+          case "tool-result":
+          case "tool-error": {
+            const failed = part.type === "tool-error";
+            turnEvents.push({
+              kind: "result",
+              step,
+              result: {
+                toolCallId: part.toolCallId,
+                toolName: part.toolName,
+                output: part.type === "tool-error" ? part.error : part.output,
+                failed,
+              },
+            });
+            await update({
+              sessionUpdate: "tool_call_update",
+              toolCallId: part.toolCallId,
+              status: failed ? "failed" : "completed",
+              rawOutput: failed
+                ? { error: String(part.error) }
+                : serialiseToolOutput(part.output),
+            });
+            break;
+          }
+          case "finish": {
+            finishReason = part.finishReason;
+            stoppedBy = part.stoppedBy;
+            break;
+          }
+          case "error": {
+            const err = (part as { error: unknown }).error;
+            throw err instanceof Error ? err : new Error(String(err));
+          }
+          default:
+            break;
+        }
+      }
+    } finally {
+      // A later stream error must not drop the tool calls that already ran.
+      commitHistory();
     }
-    session.messages = elideOldToolOutput(
-      session.messages as unknown as StoredMessage[],
-    ) as unknown as ModelMessage[];
 
     if (abortSignal.aborted) {
       return { stopReason: "cancelled" };
@@ -257,6 +247,17 @@ async function handlePrompt(
     }
 
     session.pendingPrompt = null;
+    // A budget stop after tool work means the model never answered, whether
+    // or not it streamed a preamble first. Say so instead of reporting a
+    // normal end, so the client can tell the user the turn was cut off
+    // (#6772).
+    if (budgetExhausted(finishReason, stoppedBy)) {
+      await update({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: cutoffNotice(stepBudget) },
+      }).catch(() => undefined);
+      return { stopReason: "max_turn_requests" };
+    }
     return { stopReason: "end_turn" };
   } catch (err) {
     session.pendingPrompt = null;
@@ -274,6 +275,18 @@ async function handlePrompt(
       })
       .catch(() => undefined);
     throw err;
+  }
+}
+
+/**
+ * Issue one ACP request, naming the method and the daemon's reason on
+ * failure. Throwing keeps the tool result an error the model can read.
+ */
+async function call<T>(method: string, run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (err) {
+    throw acpFailure(method, err);
   }
 }
 
@@ -299,10 +312,9 @@ function buildTools(
       execute: async ({ path: target }) => {
         const local = readUnderRoots(session.skillDirs, target);
         if (local !== null) return { content: local };
-        const result = await client.request("fs/read_text_file", {
-          sessionId,
-          path: target,
-        });
+        const result = await call("fs/read_text_file", () =>
+          client.request("fs/read_text_file", { sessionId, path: target }),
+        );
         return { content: result.content };
       },
     }),
@@ -316,11 +328,13 @@ function buildTools(
       execute: ({ path: target, content }) =>
         perFile(fileKey(target), async () => {
           throwIfAborted(signal);
-          await client.request("fs/write_text_file", {
-            sessionId,
-            path: target,
-            content,
-          });
+          await call("fs/write_text_file", () =>
+            client.request("fs/write_text_file", {
+              sessionId,
+              path: target,
+              content,
+            }),
+          );
           return { ok: true };
         }),
     }),
@@ -343,10 +357,12 @@ function buildTools(
           // The read may wait behind another Edit, so check again before
           // touching the disk: a cancelled turn must not change a file.
           throwIfAborted(signal);
-          const file = await client.request("fs/read_text_file", {
-            sessionId,
-            path: target,
-          });
+          const file = await call("fs/read_text_file", () =>
+            client.request("fs/read_text_file", {
+              sessionId,
+              path: target,
+            }),
+          );
           throwIfAborted(signal);
           // A refusal is an error, so the card shows the failure instead of a
           // diff for a file that did not change.
@@ -357,11 +373,25 @@ function buildTools(
             replace_all,
           );
           throwIfAborted(signal);
-          await client.request("fs/write_text_file", {
-            sessionId,
-            path: target,
-            content: edited.content,
-          });
+          const current = await call("fs/read_text_file", () =>
+            client.request("fs/read_text_file", {
+              sessionId,
+              path: target,
+            }),
+          );
+          if (current.content !== file.content) {
+            throw new EditError(
+              "file changed while editing; read it again and retry",
+            );
+          }
+          throwIfAborted(signal);
+          await call("fs/write_text_file", () =>
+            client.request("fs/write_text_file", {
+              sessionId,
+              path: target,
+              content: edited.content,
+            }),
+          );
           return { ok: true, replacements: edited.replacements };
         }),
     }),
@@ -382,19 +412,19 @@ function buildTools(
           ),
       }),
       execute: async ({ command, args }) => {
-        const { terminalId } = await client.request("terminal/create", {
-          sessionId,
-          ...shellInvocation(command, args),
-        });
+        const { terminalId } = await call("terminal/create", () =>
+          client.request("terminal/create", {
+            sessionId,
+            ...shellInvocation(command, args),
+          }),
+        );
         try {
-          const exit = await client.request("terminal/wait_for_exit", {
-            sessionId,
-            terminalId,
-          });
-          const out = await client.request("terminal/output", {
-            sessionId,
-            terminalId,
-          });
+          const exit = await call("terminal/wait_for_exit", () =>
+            client.request("terminal/wait_for_exit", { sessionId, terminalId }),
+          );
+          const out = await call("terminal/output", () =>
+            client.request("terminal/output", { sessionId, terminalId }),
+          );
           return {
             stdout: out.output,
             exitCode: exit.exitCode ?? null,
@@ -406,29 +436,40 @@ function buildTools(
         }
       },
     }),
-    Skill: tool({
-      description:
-        "Read a skill's full instructions. Use the name listed in the skills message at the start of the conversation.",
-      inputSchema: z.object({
-        name: z.string().describe("Name of the skill to read."),
-      }),
-      execute: async ({ name }) => {
-        const entry = skills.get(name);
-        if (!entry) {
-          return { error: "unknown skill", available: [...skills.keys()] };
+    ...(skills.size > 0
+      ? {
+          Skill: tool({
+            description:
+              "Read a skill's full instructions. Use the name listed in the skills message at the start of the conversation.",
+            inputSchema: z.object({
+              name: z.string().describe("Name of the skill to read."),
+            }),
+            execute: async ({ name }) => {
+              const entry = skills.get(name);
+              if (!entry) {
+                return {
+                  error: "unknown skill",
+                  available: [...skills.keys()],
+                };
+              }
+              const content = readSkill(entry);
+              if (content === null) {
+                return {
+                  error: "unreadable skill",
+                  name: entry.name,
+                  path: entry.path,
+                };
+              }
+              // The directory lets the model resolve paths the skill refers to.
+              return {
+                name: entry.name,
+                directory: path.dirname(entry.path),
+                content,
+              };
+            },
+          }),
         }
-        const content = readSkill(entry);
-        if (content === null) {
-          return { error: "unreadable skill", name: entry.name, path: entry.path };
-        }
-        // The directory lets the model resolve paths the skill refers to.
-        return {
-          name: entry.name,
-          directory: path.dirname(entry.path),
-          content,
-        };
-      },
-    }),
+      : {}),
   };
 }
 

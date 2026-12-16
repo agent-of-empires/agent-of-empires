@@ -2,6 +2,7 @@
 
 import { describe, expect, it, vi } from "vitest";
 import { renderHook } from "@testing-library/react";
+import { IS_MAC } from "../lib/shortcuts";
 import { useKeyboardShortcuts, type ShortcutActions } from "./useKeyboardShortcuts";
 
 function dispatch(target: EventTarget, init: KeyboardEventInit) {
@@ -210,6 +211,33 @@ describe("useKeyboardShortcuts", () => {
     expect(document.documentElement.dataset.shortcutsReady).toBeUndefined();
     rerender({ ready: true });
     expect(document.documentElement.dataset.shortcutsReady).toBe("true");
+    unmount();
+  });
+
+  it("runs a page chord and skips a bare key while the page is typing", () => {
+    const { actions, unmount } = mount();
+    const mod = IS_MAC ? { metaKey: true, ctrlKey: false } : { metaKey: false, ctrlKey: true };
+    window.dispatchEvent(
+      new CustomEvent("aoe-page-key", {
+        detail: { key: "k", code: "KeyK", altKey: false, shiftKey: false, repeat: false, typing: true, ...mod },
+      }),
+    );
+    window.dispatchEvent(
+      new CustomEvent("aoe-page-key", {
+        detail: {
+          key: "n",
+          code: "KeyN",
+          metaKey: false,
+          ctrlKey: false,
+          altKey: false,
+          shiftKey: false,
+          repeat: false,
+          typing: true,
+        },
+      }),
+    );
+    expect(actions.onPalette).toHaveBeenCalledOnce();
+    expect(actions.onNew).not.toHaveBeenCalled();
     unmount();
   });
 });

@@ -7,6 +7,7 @@ mod checkpoint;
 mod corpus;
 pub(crate) mod identity;
 mod rate_limit;
+pub(crate) mod read_stats;
 mod replay;
 mod search;
 mod transcript_checkpoint;
@@ -48,17 +49,36 @@ const NON_SUBSTANTIVE_EVENT_DISCRIMINANTS: &[&str] = &[
     "TurnStarted",
 ];
 
-/// Background work as its (start, end, id field) events. Teardown and cold
-/// folds find open work by pairing them, so the retention prune pins both
-/// halves, and [`prune_completed_background_work`] drops a pair once it ends.
+/// Paired lifecycle events as (start, start's id path, end, end's id path).
+/// Teardown, cold folds, and unanswered-request checks find open work and
+/// pending attention requests by pairing them, so the retention prune pins both
+/// halves, and [`prune_completed_pairs`] drops a pair once it ends.
 /// Background tasks are pruned by [`prune_background_tasks`] instead.
-const BACKGROUND_WORK_EVENTS: &[(&str, &str, &str)] = &[
+const PAIRED_RETENTION_EVENTS: &[(&str, &str, &str, &str)] = &[
     (
         "BackgroundAgentLaunched",
+        "BackgroundAgentLaunched.agent_id",
         "BackgroundAgentCompleted",
-        "agent_id",
+        "BackgroundAgentCompleted.agent_id",
     ),
-    ("WorkflowRunStarted", "WorkflowRunFinished", "run_id"),
+    (
+        "WorkflowRunStarted",
+        "WorkflowRunStarted.run_id",
+        "WorkflowRunFinished",
+        "WorkflowRunFinished.run_id",
+    ),
+    (
+        "ApprovalRequested",
+        "ApprovalRequested.approval.nonce",
+        "ApprovalResolved",
+        "ApprovalResolved.nonce",
+    ),
+    (
+        "ElicitationRequested",
+        "ElicitationRequested.elicitation.nonce",
+        "ElicitationResolved",
+        "ElicitationResolved.nonce",
+    ),
 ];
 
 /// How often (in seqs) a session's completed background work and superseded
@@ -86,6 +106,10 @@ const RETENTION_PINNED_EVENT_DISCRIMINANTS: &[&str] = &[
     "WorkflowRunFinished",
     "WorkflowRunProgress",
     "SubagentUpdated",
+    "ApprovalRequested",
+    "ApprovalResolved",
+    "ElicitationRequested",
+    "ElicitationResolved",
 ];
 
 /// Idle read connections kept open; concurrent reads beyond this open more.
@@ -165,6 +189,11 @@ impl EventStore {
         // Prefix "acp" maps to the existing acp_events / acp_attachments tables.
         let schema = events::Schema::new("acp")?;
         let mut conn = events::open(db_path, &schema)?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_acp_events_session_discriminant_created_at
+             ON acp_events(session_id, discriminant, created_at)",
+        )
+        .context("create background-agent probe index")?;
         identity::install(&mut conn)?;
         account_limits::ensure_schema(&conn).context("create account limits table")?;
         checkpoint::ensure_schema(&conn).context("create control checkpoint table")?;
@@ -258,25 +287,40 @@ impl EventStore {
         self.revision.fetch_add(1, Ordering::SeqCst);
     }
 
+    #[track_caller]
     fn conn(&self) -> MutexGuard<'_, Connection> {
-        self.conn.lock().unwrap_or_else(|p| p.into_inner())
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        read_stats::record("writer_conn");
+        conn
     }
 
+    #[track_caller]
     fn read_conn(&self) -> MutexGuard<'_, Connection> {
-        self.read_conn
-            .as_ref()
-            .unwrap_or(&self.conn)
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+        match self.read_conn.as_ref() {
+            Some(conn) => {
+                let conn = conn.lock().unwrap_or_else(|p| p.into_inner());
+                read_stats::record("shared_read_conn");
+                conn
+            }
+            None => {
+                let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+                read_stats::record("writer_conn");
+                conn
+            }
+        }
     }
     /// A connection for read-only queries that does not wait on writes.
+    #[track_caller]
     fn reader(&self) -> ReadConn<'_> {
         if self.read_conn.is_none() {
             return ReadConn::Writer(self.conn());
         }
         let idle = self.readers.lock().unwrap_or_else(|p| p.into_inner()).pop();
         match idle.map_or_else(|| open_reader(&self.db_path), Ok) {
-            Ok(conn) => ReadConn::Pooled(self, Some(conn)),
+            Ok(conn) => {
+                read_stats::record("pooled_read");
+                ReadConn::Pooled(self, Some(conn))
+            }
             Err(e) => {
                 warn!(target: "acp.event_store", "read handle unavailable; reading on the writer: {e:#}");
                 ReadConn::Writer(self.conn())
@@ -426,7 +470,7 @@ impl EventStore {
                 session_id,
                 self.max_events_per_session,
             ) {
-                prune_completed_background_work(&conn, &self.schema, session_id, cutoff);
+                prune_completed_pairs(&conn, &self.schema, session_id, cutoff);
                 prune_superseded_turn_starts(&conn, &self.schema, session_id, cutoff);
             }
         }
@@ -557,7 +601,7 @@ impl EventStore {
         )?;
         for json in rows {
             match serde_json::from_str::<Event>(&json?)? {
-                Event::Stopped { reason } if reason == "user_stopped" => return Ok(true),
+                Event::Stopped { reason, .. } if reason == "user_stopped" => return Ok(true),
                 Event::Stopped { .. } => {}
                 _ => anyhow::bail!("persisted Stopped discriminant has a different event payload"),
             }
@@ -635,10 +679,11 @@ fn prune_superseded_turn_starts(
     }
 }
 
-/// Deletes background work that has ended and fell past the retention cutoff,
-/// leaving open work pinned. Starts go first, so an end is never removed while
-/// its start survives (that start would then read as open).
-fn prune_completed_background_work(
+/// Deletes paired lifecycle events that have ended and fell past the retention
+/// cutoff, leaving open work and unanswered attention requests pinned. Starts go
+/// first, so an end is never removed while its start survives (that start would
+/// then read as open).
+fn prune_completed_pairs(
     conn: &Connection,
     schema: &events::Schema,
     session_id: &str,
@@ -661,7 +706,7 @@ fn prune_completed_background_work(
         warn!(target: "acp.event_store", "prune run progress {session_id}: {e}");
         return;
     }
-    for (start, end, id) in BACKGROUND_WORK_EVENTS {
+    for (start, start_id, end, end_id) in PAIRED_RETENTION_EVENTS {
         // An end closes only the starts before it: ids may be reused.
         let delete_started = format!(
             "DELETE FROM {events} AS started
@@ -671,8 +716,8 @@ fn prune_completed_background_work(
                    SELECT 1 FROM {events} AS ended
                    WHERE ended.session_id = ?1 AND ended.discriminant = '{end}'
                      AND ended.seq > started.seq
-                     AND json_extract(ended.event_json, '$.{end}.{id}') =
-                         json_extract(started.event_json, '$.{start}.{id}'))"
+                     AND json_extract(ended.event_json, '$.{end_id}') =
+                         json_extract(started.event_json, '$.{start_id}'))"
         );
         let delete_ended = format!(
             "DELETE FROM {events} AS ended
@@ -682,8 +727,8 @@ fn prune_completed_background_work(
                    SELECT 1 FROM {events} AS started
                    WHERE started.session_id = ?1 AND started.discriminant = '{start}'
                      AND started.seq < ended.seq
-                     AND json_extract(ended.event_json, '$.{end}.{id}') =
-                         json_extract(started.event_json, '$.{start}.{id}'))"
+                     AND json_extract(ended.event_json, '$.{end_id}') =
+                         json_extract(started.event_json, '$.{start_id}'))"
         );
         for sql in [delete_started, delete_ended] {
             if let Err(e) = conn.execute(&sql, rusqlite::params![session_id, cutoff]) {
@@ -1005,6 +1050,53 @@ pub(super) mod test_support {
             diffs: Vec::new(),
         }
     }
+
+    pub(in crate::acp::event_store) fn approval(nonce: &str) -> Event {
+        Event::ApprovalRequested {
+            approval: crate::acp::approvals::Approval {
+                nonce: crate::acp::approvals::Nonce(nonce.into()),
+                tool_call: tool_call("tc-approval"),
+                destructive: false,
+                options: Vec::new(),
+                choice: false,
+                plan: None,
+                requested_at: crate::time::Timestamp::now(),
+                resolved: None,
+            },
+        }
+    }
+
+    pub(in crate::acp::event_store) fn approval_resolved(nonce: &str) -> Event {
+        Event::ApprovalResolved {
+            nonce: crate::acp::approvals::Nonce(nonce.into()),
+            decision: crate::acp::approvals::ApprovalDecision::Allow,
+        }
+    }
+
+    pub(in crate::acp::event_store) fn elicitation(nonce: &str) -> Event {
+        Event::ElicitationRequested {
+            elicitation: crate::acp::elicitations::Elicitation {
+                nonce: crate::acp::approvals::Nonce(nonce.into()),
+                message: "Pick".into(),
+                title: None,
+                description: None,
+                tool_call_id: None,
+                kind: crate::acp::elicitations::ElicitationKind::Form {
+                    questions: Vec::new(),
+                },
+                requested_at: crate::time::Timestamp::now(),
+                resolved: None,
+            },
+        }
+    }
+
+    pub(in crate::acp::event_store) fn elicitation_resolved(nonce: &str) -> Event {
+        Event::ElicitationResolved {
+            nonce: crate::acp::approvals::Nonce(nonce.into()),
+            outcome: crate::acp::elicitations::ElicitationOutcome::Accepted,
+            answers: Vec::new(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1059,6 +1151,50 @@ mod tests {
                 assert_eq!(kept, vec![1, 4, 5], "{name} ({shape})");
             }
         }
+    }
+
+    /// An unanswered attention request survives the retention cap, and its
+    /// resolved pair is reclaimed at the next sweep so the pin stays bounded.
+    #[test]
+    fn attention_request_pairs_are_pinned_until_resolved_then_swept() {
+        use crate::acp::approvals::Nonce;
+
+        let (_tmp, store) = open_store(2);
+        record_from(&store, "s-1", 1, [approval("a"), elicitation("e")]);
+        record_from(
+            &store,
+            "s-1",
+            3,
+            (0..62).map(|i| agent_chunk(&format!("chunk-{i}"))),
+        );
+        assert_eq!(store.unresolved_approval_nonces("s-1"), [Nonce("a".into())]);
+        assert_eq!(
+            store.unresolved_elicitation_nonces("s-1"),
+            [Nonce("e".into())]
+        );
+
+        record_from(
+            &store,
+            "s-1",
+            65,
+            [approval_resolved("a"), elicitation_resolved("e")],
+        );
+        record_from(
+            &store,
+            "s-1",
+            67,
+            (0..62).map(|i| agent_chunk(&format!("later-{i}"))),
+        );
+
+        let kept = seqs(&store.replay_from("s-1", 0));
+        for gone in [1, 2, 65, 66] {
+            assert!(
+                !kept.contains(&gone),
+                "a resolved pair kept seq {gone}: {kept:?}"
+            );
+        }
+        assert!(store.unresolved_approval_nonces("s-1").is_empty());
+        assert!(store.unresolved_elicitation_nonces("s-1").is_empty());
     }
 
     #[test]
@@ -1295,6 +1431,10 @@ mod tests {
                 },
                 at: now(),
             },
+            "ApprovalRequested" => approval("a"),
+            "ApprovalResolved" => approval_resolved("a"),
+            "ElicitationRequested" => elicitation("e"),
+            "ElicitationResolved" => elicitation_resolved("e"),
             "TurnStarted" => Event::TurnStarted {
                 generation: 1,
                 ordinal: 1,

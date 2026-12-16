@@ -30,8 +30,10 @@ export interface AcpSessionMockOptions {
   startingAgent?: string;
   /** Overrides the reported `acp_worker_state`. */
   workerState?: "absent" | "resuming" | "running" | "stopping";
-  /** The Session's `acp_session_id`, set once its Agent session exists. */
+  /** The Session's `acp_session_id`, set once its Agent session exists. Defaults to one, so the Session is ready. */
   acpSessionId?: string;
+  /** No Agent session yet, as a new or `/new`-cleared Session: the client reads a running Worker as starting. */
+  unassigned?: boolean;
   /** An import whose history hasn't loaded yet; its `acp_session_id` is set from creation. */
   importPending?: boolean;
   /** The profile's rate-limit auto-resume setting; omitted means unknown. */
@@ -249,7 +251,9 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
               opts.workerState ??
               (opts.trashedAt || opts.archivedAt ? "stopped" : opts.workerStarting ? "resuming" : "running"),
             ...(opts.workerStarting ? { acp_agent: opts.startingAgent ?? "claude" } : {}),
-            ...(opts.acpSessionId ? { acp_session_id: opts.acpSessionId } : {}),
+            ...(opts.acpSessionId || !(opts.unassigned || opts.workerStarting)
+              ? { acp_session_id: opts.acpSessionId ?? "acp-mock" }
+              : {}),
             ...(opts.importPending ? { import_pending: true } : {}),
             ...(opts.rateLimitAutoResume === undefined ? {} : { rate_limit_auto_resume: opts.rateLimitAutoResume }),
             agent_profile: CLAUDE_PROFILE,

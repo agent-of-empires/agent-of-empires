@@ -375,7 +375,7 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
     ResumeOutcome::SpawnFinished
 }
 
-pub(crate) async fn seed_in_flight_status(state: &AppState, id: &str) {
+pub(crate) async fn seed_in_flight_status(state: &Arc<AppState>, id: &str) {
     crate::server::acp_events::seed_boot_status(state, id).await;
     let fold = state.session_service.fold_control_state(id).await;
     if fold.last_seq == 0 {
@@ -389,6 +389,7 @@ pub(crate) async fn seed_in_flight_status(state: &AppState, id: &str) {
     )
     .await
     else {
+        crate::server::acp_events::recover_missed_retry_assignment(state, id).await;
         return;
     };
     let mut instances = state.instances.write().await;
@@ -775,6 +776,7 @@ mod tests {
         let state = crate::server::test_support::build_test_app_state(vec![inst]);
         let stopped = || crate::acp::Event::Stopped {
             reason: "end_turn".into(),
+            initiator: None,
         };
         state.acp_event_store.record(&id, 1, &stopped()).unwrap();
         state.acp_supervisor.hydrate_seqs([(id.clone(), 1)]);
@@ -1003,7 +1005,7 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert!(matches!(
             &events[0],
-            crate::acp::state::Event::Stopped { reason } if reason == "runner_protocol_upgraded"
+            crate::acp::state::Event::Stopped { reason, .. } if reason == "runner_protocol_upgraded"
         ));
     }
 
@@ -1068,7 +1070,7 @@ mod tests {
 
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
             while !state.acp_event_store.replay_from(id, 0).into_iter().any(
-                |(_, e)| matches!(e, crate::acp::Event::Stopped { reason } if reason == "orphaned_at_restart"),
+                |(_, e)| matches!(e, crate::acp::Event::Stopped { reason, .. } if reason == "orphaned_at_restart"),
             ) {
                 assert!(tokio::time::Instant::now() < deadline, "orphaned turn was not closed: {opening:?}");
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1295,7 +1297,7 @@ mod tests {
         let reasons: Vec<_> = events
             .iter()
             .filter_map(|(_, event)| match event {
-                Event::Stopped { reason } => Some(reason.as_str()),
+                Event::Stopped { reason, .. } => Some(reason.as_str()),
                 _ => None,
             })
             .collect();
@@ -1349,6 +1351,7 @@ mod tests {
             },
             Event::Stopped {
                 reason: "prompt_complete".into(),
+                initiator: None,
             },
             Event::AgentMessageChunk {
                 text: "woken".into(),
@@ -1415,6 +1418,7 @@ mod tests {
                 1000,
                 &Event::Stopped {
                     reason: "agent_idle".into(),
+                    initiator: None,
                 },
             )
             .unwrap();

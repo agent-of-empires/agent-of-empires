@@ -16,6 +16,8 @@ export interface RecordedToolCall {
   toolCallId: string;
   toolName: string;
   input: unknown;
+  /** True when the SDK rejected the call's arguments against the schema. */
+  invalid?: boolean;
 }
 
 /** One tool result, paired with the call it answers. */
@@ -51,9 +53,9 @@ export interface ToolHistoryPart {
 }
 
 /**
- * A single tool result larger than this is replaced by a preview. Every stored
- * result is resent on each prompt, so a few large Reads would otherwise carry
- * the session past the model's context window.
+ * A single tool result or input string larger than this is replaced by a
+ * preview. Every stored result is resent on each prompt, so a few large Reads
+ * would otherwise carry the session past the model's context window.
  */
 export const MAX_TOOL_OUTPUT_CHARS = 4000;
 
@@ -76,7 +78,7 @@ export function assistantMessage(
       type: "tool-call",
       toolCallId: call.toolCallId,
       toolName: call.toolName,
-      input: call.input,
+      input: boundInput(call.input),
     });
   }
   return content.length ? { role: "assistant", content } : null;
@@ -137,11 +139,16 @@ export function turnMessages(events: TurnEvent[]): HistoryMessage[] {
 /**
  * A tool call is worth replaying only when its input reached the tool. The
  * SDK reports a schema failure as a `tool-error` whose input is the raw
- * argument text; every tool here takes an object.
+ * argument text, or marks the call `invalid`; every tool here takes an object.
  */
 function isReplayable(call: RecordedToolCall): boolean {
   const input: unknown = call.input;
-  return typeof input === "object" && input !== null && !Array.isArray(input);
+  return (
+    call.invalid !== true &&
+    typeof input === "object" &&
+    input !== null &&
+    !Array.isArray(input)
+  );
 }
 
 /**
@@ -173,7 +180,8 @@ export interface StoredMessage {
 
 /**
  * Replace the output of every tool result older than the last `keepLast`
- * tool steps with a short note, so a long session keeps a bounded context.
+ * tool steps with a short note, and compact the matching old tool-call
+ * inputs, so a long session keeps a bounded context.
  * Returns a new array; the caller replaces its own list.
  */
 export function elideOldToolOutput<T extends StoredMessage>(
@@ -185,20 +193,48 @@ export function elideOldToolOutput<T extends StoredMessage>(
     if (message.role === "tool") toolIndexes.push(index);
   });
   const keep = new Set(toolIndexes.slice(-keepLast));
+  const elideCallAssistants = new Set<number>();
+  for (const toolIndex of toolIndexes) {
+    if (keep.has(toolIndex)) continue;
+    for (let i = toolIndex - 1; i >= 0; i -= 1) {
+      if (messages[i].role === "assistant") {
+        elideCallAssistants.add(i);
+        break;
+      }
+      if (messages[i].role === "tool") break;
+    }
+  }
   return messages.map((message, index) => {
-    if (message.role !== "tool" || keep.has(index)) return message;
-    const parts = (message.content as ToolHistoryPart[]).map((part) => ({
-      ...part,
-      output:
-        part.output.type === "error-text"
-          ? { type: "error-text" as const, value: "[elided]" }
-          : { type: "json" as const, value: { elided: "[elided]" } },
-    }));
-    return { ...message, content: parts };
+    if (message.role === "tool") {
+      if (keep.has(index)) return message;
+      return {
+        ...message,
+        content: (message.content as ToolHistoryPart[]).map((part) => ({
+          ...part,
+          output:
+            part.output.type === "error-text"
+              ? { type: "error-text" as const, value: "[elided]" }
+              : { type: "json" as const, value: { elided: "[elided]" } },
+        })),
+      };
+    }
+    if (message.role === "assistant" && elideCallAssistants.has(index)) {
+      const parts = message.content as AssistantHistoryPart[];
+      if (!parts.some((part) => part.type === "tool-call")) return message;
+      return {
+        ...message,
+        content: parts.map((part) =>
+          part.type === "tool-call"
+            ? { ...part, input: elideInput(part.input) }
+            : part,
+        ),
+      };
+    }
+    return message;
   });
 }
 
-/** Keep a string under the cap by cutting it at a character boundary-free end. */
+/** Keep a string under the cap by cutting it at the cap and marking the cut. */
 function clip(text: string): string {
   return text.length <= MAX_TOOL_OUTPUT_CHARS
     ? text
@@ -214,4 +250,31 @@ function bound(value: unknown): unknown {
     chars: text.length,
     preview: text.slice(0, 1000),
   };
+}
+
+/** Keep a large string field under the cap, preserving the other fields. */
+function boundInput(value: unknown): unknown {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  let changed = false;
+  const out: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (typeof item === "string" && item.length > MAX_TOOL_OUTPUT_CHARS) {
+      changed = true;
+      out[key] = clip(item);
+    } else {
+      out[key] = item;
+    }
+  }
+  return changed ? out : value;
+}
+
+/** Replace an old tool-call input, keeping any path for context. */
+function elideInput(value: unknown): unknown {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return { elided: "[elided]" };
+  }
+  const path = (value as { path?: unknown }).path;
+  return typeof path === "string"
+    ? { path, elided: "[elided]" }
+    : { elided: "[elided]" };
 }

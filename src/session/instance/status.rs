@@ -17,6 +17,11 @@ pub enum Status {
     Creating,
 }
 
+pub use aoe_daemon_client::{
+    ErrorBlockingScope, ErrorEvidenceGeneration, ErrorEvidenceSource, ErrorOperation, ErrorOrigin,
+    OperationErrorEvidence, RuntimeEvidence,
+};
+
 impl Status {
     const ALL: [(Status, &'static str, &'static str); 9] = [
         (Status::Running, "running", "Running"),
@@ -134,12 +139,10 @@ impl Instance {
             &self.tool,
             &self.detect_as,
         );
-        let detected = tool == "prime-agent"
-            || crate::tmux::detect::has_manifest(&tool)
+        let detected = crate::tmux::has_pane_detector(&self.source_profile, &tool)
             || crate::tmux::status_rules::has_rules(&self.source_profile, &tool)
-            || crate::agents::get_agent(&tool).is_some()
-            || crate::plugin::bundled_agents::definition(&tool).is_some()
-            || crate::plugin::agent_integration::owns_status(self, &tool, status);
+            || crate::plugin::agent_integration::owns_status(self, &tool, status)
+            || crate::plugin::agent_integration::declares_hook_status(self);
         !detected
     }
 }

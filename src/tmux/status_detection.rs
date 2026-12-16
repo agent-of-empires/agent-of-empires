@@ -17,10 +17,34 @@ pub fn detect_status_from_content_in(profile: &str, content: &str, tool: &str) -
     // A launch-only declaration hides the fallback from the agent list, but a
     // pane running that fallback still needs its detector: without it a Running
     // pane reads as Idle, and Smart rename would run its one-shot mid-turn.
-    crate::agents::get_agent(tool)
-        .or_else(|| crate::plugin::bundled_agents::definition(tool))
-        .map(|a| (a.detect_status)(&clean))
-        .unwrap_or(Status::Idle)
+    match crate::agents::get_agent(tool).or_else(|| crate::plugin::bundled_agents::definition(tool))
+    {
+        Some(agent) => (agent.detect_status)(&clean),
+        // A plugin-declared agent has no registry row, so its own pane rules
+        // are the only detector it has, and only while no custom command of that
+        // name replaces the program they describe.
+        None if detector_applies(profile, tool) => super::detect::declared_detection(tool, &clean)
+            .and_then(|detection| detection.status)
+            .unwrap_or(Status::Idle),
+        None => Status::Idle,
+    }
+}
+
+/// Whether `detect_status_from_content_in` has a detector for `tool`, rather than
+/// answering Idle for lack of one. Configured status rules are checked separately.
+pub(crate) fn has_pane_detector(profile: &str, tool: &str) -> bool {
+    crate::agents::get_agent(tool).is_some()
+        || crate::plugin::bundled_agents::definition(tool).is_some()
+        || detector_applies(profile, tool)
+}
+
+/// Whether a pane detector reads `agent` under `profile`'s configuration. A built-in
+/// manifest or agent always does; a plugin's declared rules stand aside when the profile
+/// launches its own command under that name, because they describe a different program.
+pub fn detector_applies(profile: &str, agent: &str) -> bool {
+    super::detect::has_manifest(agent)
+        || (super::detect::has_detector(agent)
+            && !crate::plugin::agent_integration::profile_launches_own_command(profile, agent))
 }
 
 /// One policy and detector selection shared by polling and CLI captures.
@@ -35,6 +59,9 @@ pub struct DetectionPlan<'a> {
 impl<'a> DetectionPlan<'a> {
     /// `rules_tool` keys configured rules; `agent` follows the hook identity.
     pub fn for_manifest(profile: &'a str, rules_tool: &'a str, agent: &str) -> Option<Self> {
+        if !detector_applies(profile, agent) {
+            return None;
+        }
         let detector = super::detect::detector(agent)?;
         Some(Self {
             profile,
@@ -77,7 +104,7 @@ impl<'a> DetectionPlan<'a> {
 
     pub fn observation_key(&self, observation: &Observation<'_>) -> Option<ObservationKey> {
         self.detector
-            .and_then(|detector| detector.observation_key(observation))
+            .map(|detector| detector.observation_key(observation))
     }
 
     /// `clean` is the original ANSI-stripped capture, before any surface masking.

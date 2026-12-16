@@ -720,6 +720,17 @@ pub enum SidebarPhase {
     Active,
     Waiting,
     Error,
+    PromptFailed,
+    PromptFailedDisconnected,
+}
+
+impl SidebarPhase {
+    fn is_error(self) -> bool {
+        matches!(
+            self,
+            Self::Error | Self::PromptFailed | Self::PromptFailedDisconnected
+        )
+    }
 }
 
 /// One turn of one worker: the worker's lifecycle epoch and a per-turn ordinal.
@@ -763,6 +774,9 @@ pub struct AcpState {
     pub last_agent_switch: Option<AgentSwitchInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_error: Option<StartupErrorDetail>,
+    /// The diagnostic message stays in the event/transcript, independently of liveness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_error: Option<crate::session::OperationErrorEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integration_lost: Option<IntegrationLostReason>,
     /// Full snapshot of the adapter's per-session selectors.
@@ -830,7 +844,7 @@ pub struct AcpState {
 /// semantics or `AcpState`'s fields change: a checkpoint from another version
 /// is discarded and the log replayed from the start. Bump it too when
 /// `AcpState::sidebar_status` changes, since boot trusts the stored status.
-pub const FOLD_VERSION: u32 = 2;
+pub const FOLD_VERSION: u32 = 4;
 
 /// A fold as persisted: `AcpState`'s wire form omits fields the fold needs.
 #[derive(Serialize)]
@@ -873,6 +887,7 @@ impl AcpState {
             last_agent_switch: _,
             startup_error: _,
             integration_lost: _,
+            operation_error: _,
             config_options: _,
             config_option_switch_failed: _,
             session_notices: _,
@@ -1156,9 +1171,12 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ended_at: Option<Timestamp>,
     },
-    /// The adapter runtime failed a prompt before emitting any transcript.
+    /// A prompt operation failed, possibly after transcript or tool output.
+    /// This does not establish process death or invalidate conversation history.
     PromptRuntimeError {
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evidence: Option<crate::session::OperationErrorEvidence>,
     },
     AgentMessageChunk {
         text: String,
@@ -1179,6 +1197,8 @@ pub enum Event {
     },
     Stopped {
         reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initiator: Option<String>,
     },
     /// The agent failed to spawn or never completed `initialize`.
     AgentStartupError {
@@ -1367,8 +1387,12 @@ impl AcpState {
     /// Queue delivery ignores background work, but never overlaps a foreground turn.
     pub fn accepts_queue_drain(&self) -> bool {
         !self.turn_active
-            && self.sidebar_phase == SidebarPhase::Idle
+            && matches!(
+                self.sidebar_phase,
+                SidebarPhase::Idle | SidebarPhase::PromptFailed
+            )
             && !self.cancelling
+            && !self.has_pending_request()
             && !self.compacting
     }
 
@@ -1377,7 +1401,9 @@ impl AcpState {
     // A change to this fold's semantics needs a FOLD_VERSION bump.
     pub fn sidebar_status(&self) -> Status {
         match self.sidebar_phase {
-            SidebarPhase::Error => Status::Error,
+            SidebarPhase::Error
+            | SidebarPhase::PromptFailed
+            | SidebarPhase::PromptFailedDisconnected => Status::Error,
             SidebarPhase::Waiting => Status::Waiting,
             // Subagent and late parent events re-arm `Active` while a question is open.
             SidebarPhase::Active if self.has_pending_request() => Status::Waiting,
@@ -1385,6 +1411,13 @@ impl AcpState {
             SidebarPhase::Idle if self.has_active_background_agent() => Status::Running,
             SidebarPhase::Idle => Status::Idle,
         }
+    }
+
+    pub(crate) fn prompt_failed(&self) -> bool {
+        matches!(
+            self.sidebar_phase,
+            SidebarPhase::PromptFailed | SidebarPhase::PromptFailedDisconnected
+        )
     }
 
     fn has_pending_request(&self) -> bool {
@@ -1406,7 +1439,9 @@ impl AcpState {
             }
             Event::TodoListUpdated { todos } => self.todos = todos,
             Event::ToolCallStarted { tool_call } => {
-                self.sidebar_phase = SidebarPhase::Active;
+                if !self.sidebar_phase.is_error() {
+                    self.sidebar_phase = SidebarPhase::Active;
+                }
                 self.start_tool_call(tool_call)
             }
             Event::ToolCallCompleted { tool_call_id, .. } => {
@@ -1455,7 +1490,9 @@ impl AcpState {
                 }
             }
             Event::ApprovalRequested { approval } => {
-                self.sidebar_phase = SidebarPhase::Waiting;
+                if !self.sidebar_phase.is_error() {
+                    self.sidebar_phase = SidebarPhase::Waiting;
+                }
                 self.pending_approvals.push(approval)
             }
             Event::ApprovalResolved { nonce, .. } => {
@@ -1467,7 +1504,9 @@ impl AcpState {
                 if self.pending_approvals.remove(pos).resolved.is_some() {
                     return Err(StateError::ApprovalAlreadyResolved(nonce));
                 }
-                self.sidebar_phase = SidebarPhase::Active;
+                if !self.sidebar_phase.is_error() {
+                    self.sidebar_phase = SidebarPhase::Active;
+                }
             }
             Event::ElicitationRequested { elicitation } => {
                 // The asking tool call is now waiting on the user, not running.
@@ -1477,12 +1516,16 @@ impl AcpState {
                 {
                     self.in_flight_tool = None;
                 }
-                self.sidebar_phase = SidebarPhase::Waiting;
+                if !self.sidebar_phase.is_error() {
+                    self.sidebar_phase = SidebarPhase::Waiting;
+                }
                 self.pending_elicitations.push(elicitation)
             }
             Event::ElicitationResolved { nonce, .. } => {
                 self.pending_elicitations.retain(|e| e.nonce != nonce);
-                self.sidebar_phase = SidebarPhase::Active;
+                if !self.sidebar_phase.is_error() {
+                    self.sidebar_phase = SidebarPhase::Active;
+                }
             }
             Event::DiffEmitted { diff } => {
                 self.recent_diffs.push(diff);
@@ -1493,11 +1536,13 @@ impl AcpState {
                 self.recent_diffs.drain(..excess);
             }
             Event::ThinkingStarted | Event::AgentThoughtChunk { .. } => {
-                self.thinking = Some(ThinkingSignal {
-                    started_at: Timestamp::now(),
-                });
-                self.turn_active = true;
-                self.sidebar_phase = SidebarPhase::Active;
+                if !self.prompt_failed() {
+                    self.thinking = Some(ThinkingSignal {
+                        started_at: Timestamp::now(),
+                    });
+                    self.turn_active = true;
+                    self.sidebar_phase = SidebarPhase::Active;
+                }
             }
             Event::ThinkingEnded => self.thinking = None,
             Event::RateLimit { info } => self.rate_limit = Some(info),
@@ -1565,28 +1610,30 @@ impl AcpState {
                     reason,
                 });
             }
-            Event::PromptRuntimeError { .. } => {
+            Event::PromptRuntimeError { evidence, .. } => {
+                self.operation_error = evidence;
                 self.turn_active = false;
                 self.cancelling = false;
+                self.sidebar_phase = SidebarPhase::Error;
             }
             Event::AgentStartupError { .. } => {
                 self.turn_active = false;
                 self.clear_turn_token();
                 self.cancelling = false;
-                self.sidebar_phase = SidebarPhase::Error;
+                self.mark_connection_error();
             }
             Event::CancelRequested { .. } => self.cancelling = true,
-            Event::Stopped { reason } => self.end_turn(&reason),
+            Event::Stopped { reason, .. } => self.end_turn(&reason),
             Event::IncompatibleAgent { detail } => {
                 self.startup_error = Some(detail);
-                self.sidebar_phase = SidebarPhase::Error;
+                self.mark_connection_error();
             }
             Event::IntegrationLost { reason } => {
                 self.integration_lost = Some(reason);
                 self.turn_active = false;
                 self.clear_turn_token();
                 self.cancelling = false;
-                self.sidebar_phase = SidebarPhase::Error;
+                self.mark_connection_error();
             }
             Event::UserPromptSent { .. } | Event::UserDiffCommentsPrompt { .. } => self.open_turn(),
             Event::PromptCapabilities { steering, .. } => self.steering = steering,
@@ -1597,7 +1644,11 @@ impl AcpState {
                 // A degraded worker re-asserts the notice after assignment.
                 let degraded = notice_id(Some(PROXY_DEGRADED_NOTICE_KEY), 0);
                 self.session_notices.retain(|n| n.id != degraded);
-                self.heal_sidebar_phase();
+                if self.sidebar_phase == SidebarPhase::PromptFailedDisconnected {
+                    self.sidebar_phase = SidebarPhase::PromptFailed;
+                } else {
+                    self.heal_sidebar_phase();
+                }
             }
             Event::RateLimitAutoResumed { .. } => self.heal_sidebar_phase(),
             Event::SessionContextReset { .. } => {
@@ -1613,6 +1664,8 @@ impl AcpState {
                 self.pending_wakeup = None;
                 self.armed_monitor = None;
                 self.usage = None;
+                self.operation_error = None;
+                self.clear_failed_prompt();
                 self.current_plan = None;
                 self.mode = SessionMode::Default;
                 self.pending_approvals = Vec::new();
@@ -1815,8 +1868,11 @@ impl AcpState {
                     worked: false,
                 });
             }
-            // Titles live on `Instance`.
-            Event::AgentMessageChunk { .. } => self.sidebar_phase = SidebarPhase::Active,
+            Event::AgentMessageChunk { .. } => {
+                if !self.prompt_failed() {
+                    self.sidebar_phase = SidebarPhase::Active;
+                }
+            }
             Event::SessionTitleSuggested { .. }
             | Event::ToolCallContent { .. }
             | Event::ModeSwitchFailed { .. }
@@ -1867,6 +1923,7 @@ impl AcpState {
         self.turn_active = true;
         self.armed_monitor = None;
         self.sidebar_phase = SidebarPhase::Active;
+        self.operation_error = None;
         if !steered {
             self.cancelling = false;
         }
@@ -1880,6 +1937,22 @@ impl AcpState {
     pub(crate) fn clear_turn_token(&mut self) {
         self.turn_seq = None;
         self.turn_identity = None;
+    }
+
+    fn mark_connection_error(&mut self) {
+        self.sidebar_phase = if self.prompt_failed() {
+            SidebarPhase::PromptFailedDisconnected
+        } else {
+            SidebarPhase::Error
+        };
+    }
+
+    fn clear_failed_prompt(&mut self) {
+        self.sidebar_phase = match self.sidebar_phase {
+            SidebarPhase::PromptFailed => SidebarPhase::Idle,
+            SidebarPhase::PromptFailedDisconnected => SidebarPhase::Error,
+            phase => phase,
+        };
     }
 
     /// A fresh worker attached: a startup error no longer holds the row.
@@ -1896,9 +1969,21 @@ impl AcpState {
             self.armed_monitor = None;
         }
         self.clear_turn_token();
-        // A lost integration is an error until a new connection restores it.
-        if self.integration_lost.is_none() {
-            self.sidebar_phase = SidebarPhase::Idle;
+        // Only a new turn or a context change clears a failed prompt.
+        if matches!(reason, "prompt_failed" | "prompt_rejected") {
+            self.sidebar_phase = if self.integration_lost.is_some()
+                || self.sidebar_phase == SidebarPhase::PromptFailedDisconnected
+            {
+                SidebarPhase::PromptFailedDisconnected
+            } else {
+                SidebarPhase::PromptFailed
+            };
+        } else if self.integration_lost.is_none() && !self.prompt_failed() {
+            self.sidebar_phase = if reason == "session_reset_failed" {
+                SidebarPhase::Error
+            } else {
+                SidebarPhase::Idle
+            };
         }
         self.cancelling = false;
         self.compacting = false;
@@ -1914,6 +1999,8 @@ impl AcpState {
     fn switch_agent(&mut self, from: String, to: String, reason: String) {
         self.agent = AgentName(to.clone());
         self.rate_limit = None;
+        self.operation_error = None;
+        self.clear_failed_prompt();
         // The prior agent's advisories say nothing about the new one.
         self.session_notices.clear();
         self.in_flight_tool = None;
@@ -2121,6 +2208,7 @@ pub(crate) mod test_support {
     pub(crate) fn stopped(reason: &str) -> Event {
         Event::Stopped {
             reason: reason.into(),
+            initiator: None,
         }
     }
 
@@ -2152,6 +2240,129 @@ mod tests {
             s.apply_event(s.last_seq.saturating_add(1), event).unwrap();
         }
         s
+    }
+
+    #[test]
+    fn failed_operation_metadata_replays_without_erasing_owned_state() {
+        use crate::session::{
+            ErrorEvidenceSource, ErrorOperation, OperationErrorEvidence, RuntimeEvidence,
+        };
+        let evidence = OperationErrorEvidence::new(
+            ErrorEvidenceSource::LocalPromptResult,
+            ErrorOperation::Prompt,
+        );
+        let mut state = applied([prompt("work"), super::test_support::chunk("partial output")]);
+        state.usage = Some(SessionUsage {
+            used: 12,
+            size: 100,
+            cost: None,
+        });
+        let approval = crate::acp::permissions::build_approval(
+            ToolCall {
+                prompt: None,
+                id: "pending".into(),
+                name: "shell".into(),
+                kind: "execute".into(),
+                args_preview: "{}".into(),
+                started_at: crate::time::Timestamp::now(),
+                parent_tool_call_id: None,
+                memory_recall: None,
+                diffs: Vec::new(),
+            },
+            Vec::new(),
+        );
+        state.pending_approvals.push(approval);
+        state.pending_elicitations.push(Elicitation {
+            nonce: Nonce("pending-question".into()),
+            message: "Choose".into(),
+            title: None,
+            description: None,
+            tool_call_id: None,
+            kind: crate::acp::elicitations::ElicitationKind::Form {
+                questions: Vec::new(),
+            },
+            requested_at: crate::time::Timestamp::now(),
+            resolved: None,
+        });
+        for metadata in [Some(evidence), None] {
+            let mut replay = state.clone();
+            let event = Event::PromptRuntimeError {
+                message: "request failed".into(),
+                evidence: metadata,
+            };
+            let decoded: Event =
+                serde_json::from_str(&serde_json::to_string(&event).unwrap()).unwrap();
+            replay.apply_event(replay.last_seq + 1, decoded).unwrap();
+            replay
+                .apply_event(replay.last_seq + 1, stopped("prompt_failed"))
+                .unwrap();
+            replay
+                .apply_event(replay.last_seq + 1, Event::ThinkingStarted)
+                .unwrap();
+            replay
+                .apply_event(
+                    replay.last_seq + 1,
+                    super::test_support::chunk("late native output"),
+                )
+                .unwrap();
+            replay
+                .apply_event(
+                    replay.last_seq + 1,
+                    Event::BackgroundTaskStarted {
+                        task_id: "owned-background-work".into(),
+                        tool_call_id: Some("background-tool".into()),
+                        description: Some("background activity remains observed".into()),
+                        workflow: None,
+                        started_at: None,
+                    },
+                )
+                .unwrap();
+            assert!(
+                replay.has_active_background_agent(),
+                "background observations survive the failed main turn"
+            );
+            assert!(!replay.turn_active);
+            assert_eq!(replay.sidebar_status(), Status::Error);
+            assert_eq!(replay.operation_error, metadata);
+            assert_eq!(replay.pending_approvals.len(), 1);
+            assert_eq!(replay.pending_elicitations.len(), 1);
+            assert_eq!(
+                serde_json::to_value(&replay.usage).unwrap(),
+                serde_json::to_value(&state.usage).unwrap()
+            );
+            assert!(replay.startup_error.is_none());
+            if let Some(evidence) = replay.operation_error {
+                assert_eq!(evidence.runtime, RuntimeEvidence::Unknown);
+                assert_eq!(evidence.retryable, None);
+            }
+            replay
+                .apply_event(
+                    replay.last_seq + 1,
+                    Event::AcpSessionAssigned {
+                        acp_session_id: "same-native-history".into(),
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                replay.sidebar_status(),
+                Status::Error,
+                "reattach is not a new successful operation"
+            );
+            assert_eq!(replay.operation_error, metadata);
+            replay
+                .apply_event(replay.last_seq + 1, prompt("next explicit request"))
+                .unwrap();
+            assert!(replay.turn_active && replay.operation_error.is_none());
+        }
+        for json in [
+            r#"{"PromptRuntimeError":{"message":"old failure"}}"#,
+            r#"{"PromptRuntimeError":{"message":"old failure","evidence":null}}"#,
+        ] {
+            assert!(matches!(
+                serde_json::from_str::<Event>(json).unwrap(),
+                Event::PromptRuntimeError { evidence: None, .. }
+            ));
+        }
     }
 
     fn turn_started(ordinal: u64) -> Event {
@@ -2312,6 +2523,54 @@ mod tests {
                 assert_eq!(info.status, text.trim());
                 assert_eq!(info.resets_at, None);
             }
+        }
+    }
+
+    #[test]
+    fn failed_prompt_survives_transport_recovery_until_the_next_prompt() {
+        let startup_error = || Event::startup_error("runner lost connection");
+        for recovery in [
+            vec![startup_error()],
+            vec![
+                Event::IntegrationLost {
+                    reason: IntegrationLostReason::ProxyExited,
+                },
+                stopped("runner_control_lost"),
+            ],
+        ] {
+            let mut state = AcpState::default();
+            let assignment_index = 3 + recovery.len();
+            let events = [
+                prompt("first"),
+                Event::PromptRuntimeError {
+                    message: "first failed".into(),
+                    evidence: None,
+                },
+                stopped("prompt_failed"),
+            ]
+            .into_iter()
+            .chain(recovery)
+            .chain([Event::AcpSessionAssigned {
+                acp_session_id: "native-id".into(),
+            }]);
+            for (index, event) in events.enumerate() {
+                state.apply_event(index as u64 + 1, event).unwrap();
+                if index >= 2 {
+                    assert!(state.prompt_failed());
+                    assert_eq!(state.sidebar_status(), Status::Error);
+                    assert!(!state.turn_active);
+                    assert_eq!(
+                        state.accepts_queue_drain(),
+                        index == 2 || index == assignment_index
+                    );
+                }
+            }
+            let mut state = AcpState::from_checkpoint(&state.to_checkpoint().unwrap()).unwrap();
+            assert_eq!(state.sidebar_phase, SidebarPhase::PromptFailed);
+            state
+                .apply_event(state.last_seq + 1, prompt("explicit retry"))
+                .unwrap();
+            assert_eq!(state.sidebar_status(), Status::Running);
         }
     }
 
@@ -2920,6 +3179,7 @@ mod tests {
             Event::startup_error("boom"),
             Event::PromptRuntimeError {
                 message: "boom".into(),
+                evidence: None,
             },
             Event::PromptRejected {
                 reason: "agent_busy".into(),
@@ -4164,6 +4424,7 @@ mod tests {
         };
         let stopped = Event::Stopped {
             reason: "end_turn".into(),
+            initiator: None,
         };
         let assigned = Event::AcpSessionAssigned {
             acp_session_id: "s2".into(),

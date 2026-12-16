@@ -157,3 +157,67 @@ test("elides the output of older tool steps and keeps the recent ones", () => {
     { content: "old" },
   );
 });
+
+test("drops a call the SDK marked invalid", () => {
+  const messages = turnMessages([
+    {
+      kind: "call",
+      step: 1,
+      call: { toolCallId: "c1", toolName: "Read", input: { path: 123 }, invalid: true },
+    },
+    {
+      kind: "result",
+      step: 1,
+      result: { toolCallId: "c1", toolName: "Read", output: "bad input", failed: true },
+    },
+  ]);
+  assert.deepEqual(messages, []);
+});
+
+test("bounds a large tool-call input field", () => {
+  const huge = "x".repeat(MAX_TOOL_OUTPUT_CHARS * 2);
+  const message = assistantMessage("", [
+    { toolCallId: "c1", toolName: "Write", input: { path: "a.ts", content: huge } },
+  ]);
+  const part = message?.content[0];
+  assert.equal(part?.type, "tool-call");
+  assert.deepEqual(part?.input, {
+    path: "a.ts",
+    content: `${huge.slice(0, MAX_TOOL_OUTPUT_CHARS)} [truncated]`,
+  });
+});
+
+test("elides old tool-call inputs and keeps the recent ones", () => {
+  const assistant = (id: string) => ({
+    role: "assistant",
+    content: [
+      {
+        type: "tool-call" as const,
+        toolCallId: id,
+        toolName: "Write",
+        input: { path: `${id}.ts`, content: id },
+      },
+    ],
+  });
+  const tool = (id: string) => ({
+    role: "tool",
+    content: [
+      {
+        type: "tool-result" as const,
+        toolCallId: id,
+        toolName: "Write",
+        output: { type: "json" as const, value: { ok: true } },
+      },
+    ],
+  });
+  const messages = [assistant("old"), tool("old"), assistant("new"), tool("new")];
+  const bounded = elideOldToolOutput(messages, 1);
+  assert.deepEqual(
+    (bounded[0].content as { input: unknown }[])[0].input,
+    { path: "old.ts", elided: "[elided]" },
+  );
+  assert.deepEqual(
+    (bounded[2].content as { input: unknown }[])[0].input,
+    { path: "new.ts", content: "new" },
+  );
+});

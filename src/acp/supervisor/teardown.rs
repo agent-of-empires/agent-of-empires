@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use tracing::{debug, info, warn};
 
+use super::drain::{container_gone_error, probe_sandbox_container, ContainerState};
 use super::{
     lock_recover, BroadcastSink, RestartRequestGuard, Supervisor, SupervisorError, WorkerHandle,
     WorkerKind,
@@ -18,12 +19,13 @@ use crate::acp::state::{BackgroundAgentStatus, Event};
 use crate::process::worker_registry;
 
 /// How a stop treats pending spawns and its closing `Stopped`.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct StopPolicy {
     cancel_pending: bool,
     terminal: StopTerminal,
     /// A restart's own stop leaves the prompts it carries alone.
     keeps_carried: bool,
+    initiator: Option<String>,
 }
 
 /// Grace after SIGTERM before SIGKILL, and after SIGKILL before parking the teardown.
@@ -47,6 +49,10 @@ struct RetiringClient {
 /// Original connections and their publisher stay owned across request cancellation.
 pub(crate) struct RetirementResources {
     gate: tokio::sync::Mutex<()>,
+    pub(super) detaching: std::sync::atomic::AtomicBool,
+    pub(super) detach: tokio_util::sync::CancellationToken,
+    pub(super) drain_event: tokio::sync::Mutex<()>,
+    pub(crate) assigned_seq: std::sync::atomic::AtomicU64,
     clients: std::sync::Mutex<[Option<Arc<RetiringClient>>; 2]>,
     drain: std::sync::Mutex<Option<RetiringDrain>>,
     emit_events: std::sync::atomic::AtomicBool,
@@ -56,6 +62,10 @@ impl Default for RetirementResources {
     fn default() -> Self {
         Self {
             gate: tokio::sync::Mutex::new(()),
+            detaching: std::sync::atomic::AtomicBool::new(false),
+            detach: tokio_util::sync::CancellationToken::new(),
+            drain_event: tokio::sync::Mutex::new(()),
+            assigned_seq: std::sync::atomic::AtomicU64::new(0),
             clients: std::sync::Mutex::new([None, None]),
             drain: std::sync::Mutex::new(None),
             emit_events: std::sync::atomic::AtomicBool::new(true),
@@ -123,6 +133,17 @@ impl RetirementResources {
             "one worker handle may retire only once per construction"
         );
         *slot = Some(Arc::new(tokio::sync::Mutex::new(Some(handle.drain_task))));
+    }
+
+    /// The captured original drainer remains owned while retained or joined.
+    /// Never await its slot: that drainer can itself be publishing during join.
+    pub(super) fn has_retained_drain(&self) -> bool {
+        lock_recover(&self.drain)
+            .as_ref()
+            .is_some_and(|drain| match drain.try_lock() {
+                Ok(slot) => slot.is_some(),
+                Err(_) => true,
+            })
     }
 
     pub(crate) fn clear(&self) {
@@ -258,7 +279,17 @@ fn finish_stop_completion<S: BroadcastSink>(sink: &S, seqs: &super::SeqMap, leas
             if let Some(carried) = lease.carried_prompts() {
                 carried.close_and_clear();
             }
-            if !super::publish_next_persisted(sink, seqs, id, &Event::Stopped { reason }).1 {
+            if !super::publish_next_persisted(
+                sink,
+                seqs,
+                id,
+                &Event::Stopped {
+                    reason,
+                    initiator: debt.initiator.clone(),
+                },
+            )
+            .1
+            {
                 return false;
             }
         }
@@ -459,6 +490,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 session_id,
                 &Event::Stopped {
                     reason: "user_stopped".to_owned(),
+                    initiator: None,
                 },
             )
             .1
@@ -560,8 +592,19 @@ impl<S: BroadcastSink> Supervisor<S> {
         target: &RetirementTarget,
         deadline: Duration,
     ) -> Result<(), SupervisorError> {
+        self.shutdown_captured_and_wait_with_initiator(session_id, target, deadline, None)
+            .await
+    }
+
+    pub(crate) async fn shutdown_captured_and_wait_with_initiator(
+        &self,
+        session_id: &str,
+        target: &RetirementTarget,
+        deadline: Duration,
+        initiator: Option<String>,
+    ) -> Result<(), SupervisorError> {
         self.cancel_restart_request(session_id).await;
-        self.shutdown_and_wait_with_policy(session_id, deadline, false, Some(target))
+        self.shutdown_and_wait_with_policy(session_id, deadline, false, Some(target), initiator)
             .await
     }
 
@@ -584,6 +627,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 cancel_pending: false,
                 terminal: StopTerminal::Publish,
                 keeps_carried: false,
+                initiator: None,
             },
         )
         .await
@@ -595,7 +639,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         deadline: Duration,
     ) -> Result<(), SupervisorError> {
         self.cancel_restart_request(session_id).await;
-        self.shutdown_and_wait_with_policy(session_id, deadline, true, Some(target))
+        self.shutdown_and_wait_with_policy(session_id, deadline, true, Some(target), None)
             .await
     }
     /// Stop a worker, keeping its agent-side transcript resumable.
@@ -647,7 +691,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         deadline: Duration,
     ) -> Result<(), SupervisorError> {
         self.cancel_restart_request(session_id).await;
-        self.shutdown_and_wait_with_policy(session_id, deadline, true, None)
+        self.shutdown_and_wait_with_policy(session_id, deadline, true, None, None)
             .await
     }
 
@@ -658,7 +702,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         deadline: Duration,
     ) -> Result<(), SupervisorError> {
         self.cancel_restart_request(session_id).await;
-        self.shutdown_and_wait_with_policy(session_id, deadline, false, None)
+        self.shutdown_and_wait_with_policy(session_id, deadline, false, None, None)
             .await
     }
 
@@ -680,6 +724,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 cancel_pending: true,
                 terminal: StopTerminal::Publish,
                 keeps_carried: false,
+                initiator: None,
             },
         )
         .await
@@ -709,6 +754,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 cancel_pending: true,
                 terminal,
                 keeps_carried: true,
+                initiator: None,
             },
         )
         .await
@@ -720,6 +766,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         deadline: Duration,
         delete_adapter_state: bool,
         expected: Option<&RetirementTarget>,
+        initiator: Option<String>,
     ) -> Result<(), SupervisorError> {
         self.shutdown_and_wait_with_pending_cancellation(
             session_id,
@@ -731,6 +778,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 cancel_pending: true,
                 terminal: StopTerminal::Publish,
                 keeps_carried: false,
+                initiator,
             },
         )
         .await
@@ -842,6 +890,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 cancel_pending: true,
                 terminal: StopTerminal::Publish,
                 keeps_carried: false,
+                initiator: None,
             },
         )
         .await
@@ -860,6 +909,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             cancel_pending,
             terminal,
             keeps_carried,
+            initiator,
         } = policy;
         // A real stop owns the Stopped of prompts a restart is still carrying.
         // The winner claims it on the debt (a Handoff debt keeps its own) under
@@ -870,27 +920,41 @@ impl<S: BroadcastSink> Supervisor<S> {
             .as_ref()
             .and_then(|lease| lease.pending_stop_completion())
             .is_some_and(|debt| debt.terminal == StopTerminal::Publish);
-        let claim = || {
+        let claim = |orphan: Option<&OrphanStop>| {
             if let (false, Some(lease)) = (debt_publishes, &lease) {
-                lease.owe_stop_completion_with(Some("user_stopped"), StopTerminal::Published);
+                lease.owe_stop_completion_with_initiator(
+                    Some("user_stopped"),
+                    orphan.map_or(initiator.as_deref(), |owed| {
+                        owed.initiator.as_deref().or(initiator.as_deref())
+                    }),
+                    StopTerminal::Published,
+                );
             }
         };
-        let terminal = if terminal == StopTerminal::Publish
-            && observed.is_none()
-            && !keeps_carried
-            && self.drop_carried_prompts(
-                session_id,
-                expected.and_then(|target| target.lease.as_ref()),
-                claim,
-            )
-            && !debt_publishes
-        {
+        let (carried, orphan) =
+            if terminal == StopTerminal::Publish && observed.is_none() && !keeps_carried {
+                self.drop_carried_prompts(
+                    session_id,
+                    expected.and_then(|target| target.lease.as_ref()),
+                    true,
+                    claim,
+                )
+            } else {
+                (false, None)
+            };
+        let terminal = if carried && !debt_publishes {
+            let reason = "user_stopped";
+            let initiator = orphan
+                .as_ref()
+                .and_then(|owed| owed.initiator.clone())
+                .or_else(|| initiator.clone());
             let persisted = super::publish_next_persisted(
                 self.sink.as_ref(),
                 &self.next_seqs,
                 session_id,
                 &Event::Stopped {
-                    reason: "user_stopped".into(),
+                    reason: reason.into(),
+                    initiator: initiator.clone(),
                 },
             )
             .1;
@@ -911,7 +975,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                     None => {
                         lock_recover(&self.orphan_stops)
                             .entry(session_id.to_string())
-                            .or_insert(OrphanStop::owed("user_stopped"));
+                            .or_insert(OrphanStop::with_initiator(reason, initiator));
                     }
                 }
                 terminal
@@ -932,6 +996,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                     expected.and_then(|target| target.lease.as_ref()),
                     expected.is_some(),
                     terminal,
+                    initiator.as_deref(),
                 )
                 .await,
             )
@@ -968,7 +1033,13 @@ impl<S: BroadcastSink> Supervisor<S> {
                     }
                 }
             }
-            lifecycle.begin_stop_with(session_id, stop_reason, delete_adapter_state, terminal)
+            lifecycle.begin_stop_with_initiator(
+                session_id,
+                stop_reason,
+                initiator.as_deref(),
+                delete_adapter_state,
+                terminal,
+            )
         };
         match decision {
             StopDecision::TearDown { lease, identity } => {
@@ -1060,9 +1131,10 @@ impl<S: BroadcastSink> Supervisor<S> {
                             }
                         }
                         // Adopt first, then record the same stop reason/deletion debt.
-                        let _ = table.begin_stop_with(
+                        let _ = table.begin_stop_with_initiator(
                             session_id,
                             stop_reason,
+                            initiator.as_deref(),
                             delete_adapter_state,
                             terminal,
                         );
@@ -1091,7 +1163,11 @@ impl<S: BroadcastSink> Supervisor<S> {
                     let lease = handle.lease.clone();
                     let client = Arc::clone(&handle.client);
                     let identity = lease.spawned_runner().or_else(|| lease.previous_runner());
-                    // Ownership only: no begin_stop, completion debt, signal, or scope release.
+                    // Suppress EOF recovery now; stop receiving only after this client closes.
+                    lease
+                        .retirement()
+                        .detaching
+                        .store(true, std::sync::atomic::Ordering::Release);
                     retain_worker(&lease, handle, identity);
                     (id, lease, client)
                 })
@@ -1103,6 +1179,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             debug!(target: "acp.supervisor", session = %id, "detaching");
             let _driver = lease.retirement().gate.lock().await;
             let _ = client.shutdown().await;
+            lease.retirement().detach.cancel();
             let clients = lock_recover(&lease.retirement().clients).clone();
             if let Some(owned) = clients
                 .iter()
@@ -1113,6 +1190,8 @@ impl<S: BroadcastSink> Supervisor<S> {
                     .shutdown_done
                     .store(true, std::sync::atomic::Ordering::Release);
             }
+            // Wait for the event already removed from inbound, not for EOF recovery.
+            drop(lease.retirement().drain_event.lock().await);
             mark_adapter_route_retired(&lease);
             quiesce_retained_drain(&lease).await;
         }
@@ -1316,20 +1395,53 @@ impl<S: BroadcastSink> Supervisor<S> {
         restart_pending
     }
 
+    /// Candidates with their containers probed, outside both locks and side by side.
     async fn reap_candidates(&self) -> Vec<ReapCandidate> {
+        let candidates = self.disowned_candidates().await;
+        let probed =
+            futures_util::future::join_all(candidates.iter().map(|(_, container)| async {
+                match container {
+                    Some(name) => Some(probe_sandbox_container(name.clone()).await),
+                    None => None,
+                }
+            }))
+            .await;
+        candidates
+            .into_iter()
+            .zip(probed)
+            .map(|((candidate, _), container_state)| ReapCandidate {
+                container_state,
+                ..candidate
+            })
+            .collect()
+    }
+
+    /// Each candidate with the container worth probing: none when a stop or a restart of its
+    /// runner was asked for, since the answer would be ignored.
+    async fn disowned_candidates(&self) -> Vec<(ReapCandidate, Option<String>)> {
         let workers = self.workers.lock().await;
         let table = lock_recover(&self.lifecycle);
         workers
             .iter()
             .filter(|(_, h)| !is_test_worker(h))
-            .filter_map(|(id, _)| {
-                table.running(id).map(|(lease, identity)| ReapCandidate {
+            .filter_map(|(id, handle)| {
+                let (lease, identity) = table.running(id)?;
+                if !registry_disowns(id, identity) {
+                    return None;
+                }
+                let generation = identity.map_or(0, |identity| identity.generation);
+                let container = handle.container.clone().filter(|_| {
+                    !worker_registry::stop_requested(id)
+                        && worker_registry::peek_restart_marker(id) != Some(generation)
+                });
+                let candidate = ReapCandidate {
                     id: id.clone(),
                     lease,
                     identity,
-                })
+                    container_state: None,
+                };
+                Some((candidate, container))
             })
-            .filter(|c| registry_disowns(&c.id, c.identity))
             .collect()
     }
 
@@ -1339,6 +1451,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             id,
             lease,
             identity,
+            container_state,
         } = candidate;
         let is_restart = {
             let mut workers = self.workers.lock().await;
@@ -1373,6 +1486,17 @@ impl<S: BroadcastSink> Supervisor<S> {
         };
         info!(target: "acp.supervisor", session = %id, reason,
                 "registry entry gone while worker handle live; tearing down");
+        if !is_restart
+            && container_state == Some(ContainerState::Gone)
+            && !worker_registry::stop_requested(&id)
+        {
+            super::publish_next_persisted(
+                &*self.sink,
+                &self.next_seqs,
+                &id,
+                &container_gone_error(),
+            );
+        }
         retire_registered_clients(&self.lifecycle, &lease).await;
         let settlement = tear_down_lease(&*self.process_control, &lease, false).await;
         self.settle_sweeping_if_owed(&lease, settlement).await;
@@ -1402,6 +1526,7 @@ struct ReapCandidate {
     id: String,
     lease: Lease,
     identity: Option<RunnerIdentity>,
+    container_state: Option<ContainerState>,
 }
 
 fn registry_disowns(session_id: &str, identity: Option<RunnerIdentity>) -> bool {
@@ -1758,13 +1883,19 @@ pub(super) async fn settle_sweeping_if_owed<S: BroadcastSink>(
 pub(super) struct OrphanStop {
     pub(super) in_flight: bool,
     pub(super) reason: &'static str,
+    pub(super) initiator: Option<String>,
 }
 
 impl OrphanStop {
     pub(super) fn owed(reason: &'static str) -> Self {
+        Self::with_initiator(reason, None)
+    }
+
+    pub(super) fn with_initiator(reason: &'static str, initiator: Option<String>) -> Self {
         Self {
             in_flight: false,
             reason,
+            initiator,
         }
     }
 }
@@ -1779,9 +1910,13 @@ pub(super) fn settle_orphan_entry<S: BroadcastSink + ?Sized>(
     seqs: &super::SeqMap,
     session_id: &str,
 ) -> bool {
-    let (claimed, reason) = match lock_recover(orphans).get_mut(session_id) {
+    let (claimed, reason, initiator) = match lock_recover(orphans).get_mut(session_id) {
         None => return true,
-        Some(owed) => (!std::mem::replace(&mut owed.in_flight, true), owed.reason),
+        Some(owed) => (
+            !std::mem::replace(&mut owed.in_flight, true),
+            owed.reason,
+            owed.initiator.clone(),
+        ),
     };
     if !claimed {
         return false;
@@ -1792,6 +1927,7 @@ pub(super) fn settle_orphan_entry<S: BroadcastSink + ?Sized>(
         session_id,
         &Event::Stopped {
             reason: reason.into(),
+            initiator,
         },
     )
     .1;
@@ -1820,6 +1956,85 @@ mod tests {
     use crate::acp::runner_lifecycle::test_support::FakeProcessControl;
     use crate::acp::state::AcpSessionId;
     use std::sync::Arc;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn detach_keeps_workers_publishing_until_their_clients_close() {
+        let (_home, _temp) = isolate_home();
+        let (sink, store, mut frames, _db) = channel_sink();
+        let supervisor = Supervisor::new(sink);
+        let mut sources = Vec::new();
+        for id in ["s-detach-first", "s-detach-second"] {
+            let lease = supervisor.test_install_stdio(id).await;
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let task = supervisor.start_drain_task(id.into(), lease.clone(), rx, None);
+            supervisor
+                .workers
+                .lock()
+                .await
+                .get_mut(id)
+                .unwrap()
+                .drain_task = task;
+            sources.push((id, lease, tx));
+        }
+        let mut closing = Vec::new();
+        for (_, lease, _) in &sources {
+            closing.push(lease.retirement().gate.lock().await);
+        }
+        let detach = supervisor.detach_all();
+        tokio::pin!(detach);
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(detach.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(supervisor.workers.lock().await.is_empty());
+
+        for (id, _, tx) in &sources {
+            tx.try_send(Event::AgentMessageChunk {
+                text: (*id).into(),
+                message_id: None,
+            })
+            .unwrap();
+            let frame = tokio::time::timeout(Duration::from_secs(5), frames.recv())
+                .await
+                .expect("a worker still waiting for shutdown must publish")
+                .unwrap();
+            assert_eq!(frame.session_id, *id);
+            assert!(matches!(
+                store.replay_from(id, 0).as_slice(),
+                [(1, Event::AgentMessageChunk { text, .. })] if text == *id
+            ));
+        }
+        drop(closing);
+        tokio::time::timeout(Duration::from_secs(5), detach)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn retained_drain_custody_ends_when_the_join_slot_is_quiesced() {
+        let resources = RetirementResources::default();
+        assert!(!resources.has_retained_drain());
+        let task = tokio::spawn(std::future::pending::<()>());
+        let retained = Arc::new(tokio::sync::Mutex::new(Some(task)));
+        *lock_recover(&resources.drain) = Some(retained.clone());
+        assert!(resources.has_retained_drain());
+        let mut joining = retained.lock().await;
+        assert!(
+            resources.has_retained_drain(),
+            "joining cannot block the original publisher"
+        );
+        let task = joining.as_mut().unwrap();
+        task.abort();
+        let _ = task.await;
+        joining.take();
+        drop(joining);
+        assert!(
+            !resources.has_retained_drain(),
+            "an empty retained slot is not publication custody"
+        );
+    }
 
     struct CompletionAppendFailure {
         inner: Arc<super::super::ChannelSink>,
@@ -1881,7 +2096,7 @@ mod tests {
                 .replay_from(id, 0)
                 .into_iter()
                 .filter_map(|(_, event)| match event {
-                    Event::Stopped { reason } => Some(reason),
+                    Event::Stopped { reason, .. } => Some(reason),
                     _ => None,
                 })
                 .collect();
@@ -1983,7 +2198,7 @@ mod tests {
                 .replay_from(id, 0)
                 .into_iter()
                 .filter_map(|(_, event)| match event {
-                    Event::Stopped { reason } => Some(reason),
+                    Event::Stopped { reason, .. } => Some(reason),
                     _ => None,
                 })
                 .collect();
@@ -2183,7 +2398,7 @@ mod tests {
             .replay_from(id, 0)
             .into_iter()
             .filter_map(|(_, event)| match event {
-                Event::Stopped { reason } => Some(reason),
+                Event::Stopped { reason, .. } => Some(reason),
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -2219,7 +2434,10 @@ mod tests {
             });
             let sup = Supervisor::new(sink.clone());
             let id = "orphan-append-failure";
-            lock_recover(&sup.orphan_stops).insert(id.into(), OrphanStop::owed("user_stopped"));
+            lock_recover(&sup.orphan_stops).insert(
+                id.into(),
+                OrphanStop::with_initiator("user_stopped", Some("reaper".into())),
+            );
             if via_stop {
                 let _ = sup.shutdown(id).await;
             } else {
@@ -2233,13 +2451,64 @@ mod tests {
             assert!(store.replay_from(id, 0).is_empty());
             sup.retry_pending_teardowns().await;
             assert!(lock_recover(&sup.orphan_stops).is_empty());
-            let stopped = store
+            let stopped: Vec<_> = store
                 .replay_from(id, 0)
                 .into_iter()
-                .filter(|(_, event)| matches!(event, Event::Stopped { .. }))
-                .count();
-            assert_eq!(stopped, 1, "via_stop: {via_stop}");
+                .filter_map(|(_, event)| match event {
+                    Event::Stopped { initiator, .. } => Some(initiator),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(stopped, vec![Some("reaper".into())], "via_stop: {via_stop}");
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_user_stop_supersedes_a_non_user_orphan() {
+        let _home = isolate_home();
+        let (sink, store, _rx, _tmp) = channel_sink();
+        let sup = Supervisor::new(sink);
+        let id = "orphan-user-stop-supersedes-rate-limit";
+        lock_recover(&sup.orphan_stops).insert(id.into(), OrphanStop::owed("rate_limited"));
+
+        sup.shutdown_and_wait_with_policy(
+            id,
+            Duration::from_secs(5),
+            false,
+            None,
+            Some("cos-reaper".into()),
+        )
+        .await
+        .expect("workerless user stop");
+
+        assert!(store.replay_from(id, 0).iter().any(|(_, event)| {
+            matches!(
+                event,
+                Event::Stopped { reason, initiator }
+                    if reason == "user_stopped" && initiator.as_deref() == Some("cos-reaper")
+            )
+        }));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn force_end_does_not_discard_an_attributed_orphan() {
+        let _home = isolate_home();
+        let (sink, store, _rx, _tmp) = channel_sink();
+        let sup = Supervisor::new(sink);
+        let id = "orphan-force-end";
+        lock_recover(&sup.orphan_stops).insert(
+            id.into(),
+            OrphanStop::with_initiator("user_stopped", Some("reaper".into())),
+        );
+        sup.force_end_turn(id).await;
+        sup.retry_pending_teardowns().await;
+        assert!(store.replay_from(id, 0).iter().any(|(_, event)| matches!(
+            event,
+            Event::Stopped { reason, initiator }
+                if reason == "user_stopped" && initiator.as_deref() == Some("reaper")
+        )));
     }
 
     /// One consumer owns an orphan at a time, and a forget mid-settle sticks.
@@ -2508,7 +2777,7 @@ mod tests {
             .replay_from(id, 0)
             .into_iter()
             .filter_map(|(_, event)| match event {
-                Event::Stopped { reason } => Some(reason),
+                Event::Stopped { reason, .. } => Some(reason),
                 _ => None,
             })
             .collect();
@@ -2541,7 +2810,7 @@ mod tests {
             .replay_from(id, 0)
             .into_iter()
             .filter(
-                |(_, event)| matches!(event, Event::Stopped { reason } if reason == "user_stopped"),
+                |(_, event)| matches!(event, Event::Stopped { reason, .. } if reason == "user_stopped"),
             )
             .count();
         assert_eq!(stopped, 1);
@@ -2684,7 +2953,7 @@ mod tests {
                     status: BackgroundAgentStatus::Detached,
                     ..
                 } if agent_id == agent => Some(1),
-                Event::Stopped { reason: actual } if actual == reason => Some(2),
+                Event::Stopped { reason: actual, .. } if actual == reason => Some(2),
                 _ => None,
             };
             if let Some(index) = index {
@@ -2740,27 +3009,43 @@ mod tests {
                 workflow: None,
             },
         );
-        let (inbound_tx, inbound_rx) = tokio::sync::mpsc::channel(16);
-        let drain = p
-            .sup
-            .start_drain_task(id.into(), lease.clone(), inbound_rx, None);
+        let original_task = Event::BackgroundTaskStarted {
+            task_id: "original-task".into(),
+            tool_call_id: None,
+            description: Some("work".into()),
+            workflow: None,
+            started_at: None,
+        };
+        // Park drain joining only after the worker event is durable.
+        super::super::publish_with_next_seq(&p.sup.next_seqs, id, |seq| {
+            p.sup.sink.inner.publish(id, seq, &original_task)
+        });
+        assert_eq!(
+            p.store.unresolved_background_task_ids(id),
+            ["original-task"]
+        );
+        let sink = Arc::clone(&p.sup.sink);
+        let drain = tokio::spawn(async move {
+            // Non-cooperative work keeps abort+join pending, so cancelling the
+            // shutdown must retain this exact JoinHandle for the retry.
+            assert!(sink.park(&original_task));
+            let _ = sink.done.send(());
+        });
         let previous = {
             let mut workers = p.sup.workers.lock().await;
             std::mem::replace(&mut workers.get_mut(id).unwrap().drain_task, drain)
         };
         previous.abort();
         let _ = previous.await;
-        inbound_tx
-            .send(Event::BackgroundTaskStarted {
-                task_id: "original-task".into(),
-                tool_call_id: None,
-                description: Some("work".into()),
-                workflow: None,
-                started_at: None,
-            })
-            .await
-            .unwrap();
         p.entered().await;
+        assert!(
+            p.sup.workers.try_lock().is_ok(),
+            "join-only gate holds no worker fence"
+        );
+        assert!(
+            p.sup.lifecycle.try_lock().is_ok(),
+            "join-only gate holds no lifecycle fence"
+        );
         let shutdown = {
             let sup = Arc::clone(&p.sup);
             tokio::spawn(async move { sup.shutdown(id).await })
@@ -3233,7 +3518,7 @@ mod tests {
                 other => panic!("expected a Detached completion, got {other:?}"),
             }
         }
-        assert!(matches!(&mine[2].2, Event::Stopped { reason } if reason == "user_stopped"));
+        assert!(matches!(&mine[2].2, Event::Stopped { reason, .. } if reason == "user_stopped"));
         assert!(
             mine[0].1 < mine[1].1 && mine[1].1 < mine[2].1,
             "detach completions must be seq-ordered ahead of Stopped"
@@ -3546,8 +3831,6 @@ mod tests {
         entered: tokio::sync::mpsc::UnboundedSender<()>,
         release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
         done: tokio::sync::mpsc::UnboundedSender<()>,
-        /// Signalled once a teardown has queried the open work to finish.
-        swept: tokio::sync::mpsc::UnboundedSender<()>,
     }
 
     impl GatedSink {
@@ -3586,9 +3869,7 @@ mod tests {
             }
         }
         fn unresolved_background_task_ids(&self, session_id: &str) -> Vec<String> {
-            let ids = self.inner.unresolved_background_task_ids(session_id);
-            let _ = self.swept.send(());
-            ids
+            self.inner.unresolved_background_task_ids(session_id)
         }
         fn unresolved_workflow_run_ids(&self, session_id: &str) -> Vec<String> {
             self.inner.unresolved_workflow_run_ids(session_id)
@@ -3604,7 +3885,6 @@ mod tests {
         store: Arc<crate::acp::event_store::EventStore>,
         entered: tokio::sync::mpsc::UnboundedReceiver<()>,
         done: tokio::sync::mpsc::UnboundedReceiver<()>,
-        swept: tokio::sync::mpsc::UnboundedReceiver<()>,
         release: std::sync::mpsc::Sender<()>,
         _keep: (
             tokio::sync::broadcast::Receiver<crate::server::AcpBroadcastFrame>,
@@ -3616,7 +3896,6 @@ mod tests {
         let (inner, store, rx, store_tmp) = channel_sink();
         let (entered_tx, entered) = tokio::sync::mpsc::unbounded_channel();
         let (done_tx, done) = tokio::sync::mpsc::unbounded_channel();
-        let (swept_tx, swept) = tokio::sync::mpsc::unbounded_channel();
         let (release, release_rx) = std::sync::mpsc::channel();
         let sup = Arc::new(Supervisor::new(Arc::new(GatedSink {
             inner,
@@ -3624,14 +3903,12 @@ mod tests {
             entered: entered_tx,
             release: std::sync::Mutex::new(release_rx),
             done: done_tx,
-            swept: swept_tx,
         })));
         Parked {
             sup,
             store,
             entered,
             done,
-            swept,
             release,
             _keep: (rx, store_tmp),
         }
@@ -3658,14 +3935,7 @@ mod tests {
         }
     }
 
-    /// A start the drain is publishing when the reaper runs must not land
-    /// after the final sweep, or the stopped session stays busy for good.
-    /// Checkpoints before the gate opens: the drain is parked mid-publish, and
-    /// the reaper took the teardown (handle removed, entry `Stopping`) and is
-    /// still running. A reaper that does not wait for the drain then sweeps
-    /// while the drain is parked, which the sink reports. The reaper is waiting
-    /// on the drain when no sweep shows within the observation window. The
-    /// assertion follows the acknowledgment that the parked publish returned.
+    /// Publication holds its owner through persistence, before the reaper's final sweep.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[serial_test::serial]
     async fn a_start_in_flight_in_the_drain_cannot_outlive_the_reap_sweep() {
@@ -3697,36 +3967,28 @@ mod tests {
             .await
             .unwrap();
         p.entered().await;
+        assert!(
+            p.sup.workers.try_lock().is_err(),
+            "publication retains its installed worker"
+        );
+        assert!(
+            p.sup.lifecycle.try_lock().is_err(),
+            "publication retains its lifecycle fence"
+        );
 
         let reaper = {
             let sup = Arc::clone(&p.sup);
             tokio::spawn(async move { sup.reap_user_stopped().await })
         };
-        // Checkpoint: the reaper owns the teardown. The deadline only bounds a
-        // failure.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while lock_recover(&p.sup.lifecycle).phase(id) != WorkerPhase::Stopping {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the reaper never took the teardown"
-            );
-            tokio::task::yield_now().await;
-        }
-        assert!(
-            !p.sup.workers.lock().await.contains_key(id),
-            "the reaper removed the worker handle"
-        );
-        // Observation window: a reaper that skips the drain wait sweeps now.
-        let swept_while_parked = tokio::time::timeout(Duration::from_millis(300), p.swept.recv())
-            .await
-            .is_ok();
         p.release_and_wait().await;
-        reaper.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), reaper)
+            .await
+            .unwrap()
+            .unwrap();
 
         assert!(
             p.store.unresolved_background_task_ids(id).is_empty(),
-            "a start published after the sweep stays open for good \
-             (swept while the drain was parked: {swept_while_parked})"
+            "the final sweep must finish the already-persisted start"
         );
         assert!(
             p.store
@@ -4004,7 +4266,7 @@ mod tests {
         assert!(matches!(&completed[1].1,
             Event::BackgroundTaskFinished { task_id, .. } if task_id == "open"));
         assert!(matches!(&completed[2].1,
-            Event::Stopped { reason } if reason == "user_stopped"));
+            Event::Stopped { reason, .. } if reason == "user_stopped"));
         assert_eq!(p.sup.worker_state(id).await, AcpWorkerState::Absent);
         p.sup.retry_pending_teardowns().await;
         assert_eq!(
@@ -5193,6 +5455,32 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_adopted_disk_only_stop_preserves_initiator() {
+        let _home = isolate_home();
+        let control = Arc::new(FakeProcessControl::default());
+        control.alive(5959);
+        let (sink, store, _rx, _tmp) = channel_sink();
+        let sup = Supervisor::new(sink).with_process_control(control);
+        let id = "s-adopted-attributed";
+        save_attested_test_record(id, 5959, 3);
+        let target = sup.capture_retirement(id).unwrap();
+        sup.shutdown_captured_and_wait_with_initiator(
+            id,
+            &target,
+            Duration::from_secs(5),
+            Some("reaper".into()),
+        )
+        .await
+        .unwrap();
+        assert!(store.replay_from(id, 0).iter().any(|(_, event)| matches!(
+            event,
+            Event::Stopped { reason, initiator }
+                if reason == "user_stopped" && initiator.as_deref() == Some("reaper")
+        )));
+    }
+
     #[tokio::test(start_paused = true)]
     #[serial_test::serial]
     async fn an_unreadable_record_retains_ownership_past_the_retry_cap() {
@@ -5267,5 +5555,36 @@ mod tests {
             replacement_bytes
         );
         assert!(worker_registry::is_record_live(&replacement.record));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn shutdown_captured_with_initiator_persists_initiator_on_stopped() {
+        let _home = isolate_home();
+        let (sink, store, _rx, _store_tmp) = channel_sink();
+        let sup = Supervisor::new(sink);
+        let id = "s-initiator";
+        let (client, _client_tx) =
+            crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
+        sup.test_install_handle(id, client, WorkerKind::Attached, None)
+            .await;
+        let target = sup.capture_retirement(id).expect("capture retirement");
+        sup.shutdown_captured_and_wait_with_initiator(
+            id,
+            &target,
+            Duration::from_secs(5),
+            Some("cos-reaper".into()),
+        )
+        .await
+        .expect("shutdown with initiator");
+        let events = store.replay_from(id, 0);
+        assert!(
+            events.iter().any(|(_, event)| matches!(
+                event,
+                Event::Stopped { reason, initiator }
+                    if reason == "user_stopped" && initiator.as_deref() == Some("cos-reaper")
+            )),
+            "expected Stopped with initiator=cos-reaper, got: {events:?}"
+        );
     }
 }

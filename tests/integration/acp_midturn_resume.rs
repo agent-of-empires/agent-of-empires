@@ -29,7 +29,7 @@ use crate::common::{shim_ready, spawn_runner_with_shim};
 async fn drain_for_stopped_reason(client: &mut AcpClient, deadline: Instant) -> Option<String> {
     while Instant::now() < deadline {
         match tokio::time::timeout(Duration::from_millis(200), client.next_event()).await {
-            Ok(Some(Event::Stopped { reason })) => return Some(reason),
+            Ok(Some(Event::Stopped { reason, .. })) => return Some(reason),
             Ok(Some(_)) => continue,
             Ok(None) => panic!("ACP stream closed during reattach observation"),
             Err(_) => continue,
@@ -90,7 +90,7 @@ async fn attach_in_flight_synthesizes_reattach_idle_stopped() {
                         ordinal,
                     })
                 }
-                Event::Stopped { reason } => {
+                Event::Stopped { reason, .. } => {
                     break (identity.expect("adopted turn started"), reason)
                 }
                 _ => {}
@@ -222,7 +222,7 @@ async fn attach_in_flight_disarms_after_first_inbound_notification() {
                 {
                     break
                 }
-                Event::Stopped { reason } => panic!("stopped before notification: {reason}"),
+                Event::Stopped { reason, .. } => panic!("stopped before notification: {reason}"),
                 _ => {}
             }
         }

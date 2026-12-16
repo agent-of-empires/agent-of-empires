@@ -1483,6 +1483,8 @@ pub(crate) struct CreateOrigin {
     /// Asks whether the scoped caller may still create at this level under this parent, once the
     /// create holds its key lock.
     pub(crate) level_check: Option<LevelCheck>,
+    /// The caller did not choose a sandbox, so the body's `false` gives way to the default.
+    pub(crate) sandbox_omitted: bool,
 }
 
 pub(crate) type LevelCheck = Box<
@@ -1503,6 +1505,7 @@ impl CreateOrigin {
             auto_start: None,
             level_elevated: true,
             level_check: None,
+            sandbox_omitted: false,
         }
     }
 }
@@ -1525,6 +1528,7 @@ pub(crate) async fn create_session_with(
         auto_start,
         level_elevated,
         level_check,
+        sandbox_omitted,
     } = origin;
     if let Some(key) = body.idempotency_key.as_deref() {
         if key.is_empty() || key.len() > IDEMPOTENCY_KEY_MAX_LEN {
@@ -1693,6 +1697,26 @@ pub(crate) async fn create_session_with(
             return api_error(StatusCode::BAD_REQUEST, code, error.to_string());
         }
     };
+    if sandbox_omitted && !state.cityhall_mode {
+        let profile = body.profile.clone().unwrap_or(default_profile.clone());
+        let path = std::path::PathBuf::from(&body.path);
+        body.sandbox = match tokio::task::spawn_blocking(move || {
+            super::cli_create::default_sandbox(&profile, &path)
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .flatten()
+        {
+            Ok(sandbox) => sandbox,
+            Err(error) => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "validation_failed",
+                    error.to_string(),
+                )
+            }
+        };
+    }
 
     if state.cityhall_mode {
         // CityHall derives execution and outbound effects from operator policy.
@@ -1929,11 +1953,21 @@ pub(crate) async fn create_session_with(
         validation_profile,
         std::path::Path::new(&body.path),
     ) else {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "validation_failed",
-            format!("Unknown agent '{}'", body.tool),
+        // A configured custom agent of that name would have resolved above.
+        let registry = crate::plugin::registry();
+        // Create takes only a tool name, so match a held agent by tool alone.
+        let message = crate::plugin::agent_integration::remote_held_catalog(
+            &registry,
+            crate::agents::builtin_tool_names(),
+            std::iter::empty(),
+        )
+        .into_iter()
+        .find(|agent| agent.tool == body.tool)
+        .map_or_else(
+            || format!("Unknown agent '{}'", body.tool),
+            |agent| crate::plugin::agent_integration::remote_held_reason(&agent),
         );
+        return api_error(StatusCode::BAD_REQUEST, "validation_failed", message);
     };
     // A create that names no view opens in the Agent's configured default view, read
     // from the config the Daemon serves so every client resolves it the same way, while a
@@ -2436,7 +2470,9 @@ pub(crate) async fn create_session_with(
                     "Repository hook configuration changed; review it again",
                 );
             }
-            if e.is::<crate::session::NativeStoreUnavailable>() {
+            if e.is::<crate::session::NativeStoreUnavailable>()
+                || e.is::<crate::session::LaunchFinalizationPending>()
+            {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
             // A repo whose hooks need approval gets a distinct, structured
@@ -2599,6 +2635,8 @@ pub(super) fn create_failure(
         || e.downcast_ref::<crate::server::session_service::CreationCancelled>()
             .is_some()
         || e.downcast_ref::<crate::session::NativeStoreUnavailable>()
+            .is_some()
+        || e.downcast_ref::<crate::session::LaunchFinalizationPending>()
             .is_some()
     {
         return None;

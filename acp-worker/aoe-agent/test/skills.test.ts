@@ -178,3 +178,48 @@ test("reads a file only under a skill root", () => {
   assert.equal(readUnderRoots([root], path.join(os.tmpdir(), "elsewhere.md")), null);
   assert.equal(readUnderRoots([root], `${root}-other/x.md`), null);
 });
+
+test("rejects a symlink that escapes a skill root", () => {
+  const root = tempRoot();
+  const file = writeSkill(root, "with-refs", "name: with-refs\ndescription: Has refs");
+  const outside = path.join(tempRoot(), "private.md");
+  fs.writeFileSync(outside, "secret\n");
+  const link = path.join(path.dirname(file), "references", "key");
+  fs.mkdirSync(path.dirname(link), { recursive: true });
+  fs.symlinkSync(outside, link);
+
+  assert.equal(readUnderRoots([root], link), null);
+  assert.equal(readSkill({ ...discoverSkills([root])[0], path: link, root }), null);
+
+  const escapingDir = path.join(root, "escaping");
+  fs.mkdirSync(escapingDir, { recursive: true });
+  fs.symlinkSync(outside, path.join(escapingDir, "SKILL.md"));
+  assert.equal(
+    discoverSkills([root]).some((skill) => skill.path.includes("escaping")),
+    false,
+  );
+});
+
+test("keeps blank lines in a literal description and joins a plain multiline one", () => {
+  const root = tempRoot();
+  const literal = path.join(root, "literal");
+  fs.mkdirSync(literal, { recursive: true });
+  fs.writeFileSync(
+    path.join(literal, "SKILL.md"),
+    "---\nname: literal\ndescription: |\n  First paragraph.\n\n  Second paragraph.\n---\nbody\n",
+  );
+  writeSkill(
+    root,
+    "plain",
+    "name: plain\ndescription: Use this when the user\n  asks for a PDF",
+  );
+
+  const found = discoverSkills([root]);
+  const literalEntry = found.find((skill) => skill.name === "literal");
+  assert.equal(
+    literalEntry?.description,
+    "First paragraph.\n\nSecond paragraph.",
+  );
+  const plain = found.find((skill) => skill.name === "plain");
+  assert.equal(plain?.description, "Use this when the user asks for a PDF");
+});

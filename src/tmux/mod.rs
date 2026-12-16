@@ -27,7 +27,8 @@ pub use session::{
     VT_OWNER_TTL,
 };
 pub use status_bar::{get_session_info_for_current, get_status_for_current_session};
-pub use status_detection::{detect_status_from_content_in, DetectionPlan};
+pub(crate) use status_detection::has_pane_detector;
+pub use status_detection::{detect_status_from_content_in, detector_applies, DetectionPlan};
 pub use terminal_session::{ContainerTerminalSession, TerminalSession};
 pub use tool_session::ToolSession;
 pub(crate) use tool_session::{LegacyToolScope, LegacyToolUnavailable};
@@ -305,7 +306,7 @@ pub(crate) fn native_socket_locator() -> Option<PathBuf> {
     path.is_absolute().then_some(path)
 }
 
-fn tmux_query_command_for_socket(socket: &str) -> Command {
+pub(crate) fn tmux_query_command_for_socket(socket: &str) -> Command {
     let mut cmd = Command::new("tmux");
     cmd.args(["-S", socket, "-u"]);
     cmd.env_remove("TMUX");
@@ -500,7 +501,7 @@ impl TmuxCommandDeadline {
     }
 
     #[cfg(test)]
-    fn expiring_after_commands(commands: i64) -> Self {
+    pub(crate) fn expiring_after_commands(commands: i64) -> Self {
         Self {
             deadline: Instant::now() + TMUX_COMMAND_TIMEOUT,
             budget: Some(CommandBudget(std::sync::atomic::AtomicI64::new(commands))),
@@ -1362,6 +1363,57 @@ pub(crate) fn agent_pane_metadata_in<'a>(
     pane_metadata_for_shape(panes, &derived, &NameShape::agent(&id_suffix(id)))
 }
 
+/// Launch admission never treats multiple marked candidates as an absent
+/// title-derived name. Keep this stricter view separate from display resolution.
+fn with_unique_agent_session_name<T>(
+    id: &str,
+    read: impl FnOnce(Option<&str>) -> T,
+) -> anyhow::Result<T> {
+    use crate::session::LaunchIndeterminateCause;
+    match refresh_session_cache() {
+        SessionCacheRefresh::NoServer => return Ok(read(None)),
+        SessionCacheRefresh::Unknown => {
+            return Err(LaunchIndeterminateCause::ObservationFailed.into());
+        }
+        SessionCacheRefresh::Populated => {}
+    }
+    let cache = SESSION_CACHE
+        .read()
+        .map_err(|_| LaunchIndeterminateCause::ObservationFailed)?;
+    let sessions = cache
+        .data
+        .as_ref()
+        .ok_or(LaunchIndeterminateCause::ObservationFailed)?;
+    let suffix = id_suffix(id);
+    let shape = NameShape::agent(&suffix);
+    let mut candidates = sessions.iter().filter(|(name, session)| {
+        shape.matches_marked(name, session.kind.map(SessionKind::as_marker))
+    });
+    let selected = candidates.next();
+    anyhow::ensure!(
+        candidates.next().is_none(),
+        LaunchIndeterminateCause::OwnershipUnproven
+    );
+    Ok(read(selected.map(|(name, _)| name.as_str())))
+}
+
+/// Select a fresh, unique Agent candidate, including corpses; unknown or
+/// ambiguous inventory is an error, not absence or a readiness observation.
+pub(crate) fn unique_agent_session_name(id: &str) -> anyhow::Result<Option<String>> {
+    with_unique_agent_session_name(id, |name| name.map(str::to_owned))
+}
+
+/// Check the same launch-only uniqueness contract without copying a name.
+pub(crate) fn unique_agent_session_presence(id: &str) -> anyhow::Result<SessionExistence> {
+    with_unique_agent_session_name(id, |name| {
+        if name.is_some() {
+            SessionExistence::Present
+        } else {
+            SessionExistence::Absent
+        }
+    })
+}
+
 /// `resolve_session_name` for the agent pane, against names alone: with no
 /// kind marker every name falls back to its shape, which cannot separate an
 /// agent titled `term Foo` from a paired terminal. Callers reading the shared
@@ -1540,6 +1592,12 @@ fn stop_aoe_sessions<'a>(
 /// Other query failures return `Err`; recovery and status pollers must retain
 /// possibly-live resources until a later successful inventory.
 pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
+    batch_pane_metadata_before(&TmuxCommandDeadline::new())
+}
+
+pub(crate) fn batch_pane_metadata_before(
+    deadline: &TmuxCommandDeadline,
+) -> anyhow::Result<HashMap<String, PaneMetadata>> {
     let start = Instant::now();
     let format = concat!(
         "#{session_name}|#{session_id}|#{pane_id}|#{@aoe_kind}|#{pane_index}|#{window_index}|#{pane_dead}|#{window_width}|#{window_height}",
@@ -1548,7 +1606,7 @@ pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
     );
     let mut command = tmux_query_command();
     command.args(["list-panes", "-a", "-F", format]);
-    let output = run_tmux_command_with_timeout(&mut command);
+    let output = deadline.run(&mut command);
 
     let result: anyhow::Result<HashMap<String, PaneMetadata>> = match output {
         Ok(out) if out.status.success() => {
@@ -1593,14 +1651,16 @@ pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
             Ok(panes)
         }
         Ok(out) => {
-            let confirmed_empty = std::str::from_utf8(&out.stderr)
-                .is_ok_and(|stderr| stderr.trim() == "no current target")
-                && run_tmux_command_with_timeout(tmux_query_command().args([
+            let confirmed_empty = if out.stderr.trim_ascii() == b"no current target" {
+                let inventory = deadline.run(tmux_query_command().args([
                     "list-sessions",
                     "-F",
                     "#{session_name}",
-                ]))
-                .is_ok_and(|inventory| inventory.status.success() && inventory.stdout.is_empty());
+                ]))?;
+                inventory.status.success() && inventory.stdout.is_empty()
+            } else {
+                false
+            };
             if tmux_no_server_running(&out.stderr) || confirmed_empty {
                 tracing::trace!(target: "tmux.pane", "tmux inventory confirms no panes");
                 Ok(HashMap::new())
@@ -1619,7 +1679,7 @@ pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
         }
         Err(e) => {
             tracing::warn!(target: "tmux.pane", error = %e, "list-panes spawn failed");
-            Err(anyhow::anyhow!("tmux list-panes spawn failed: {}", e))
+            Err(anyhow::Error::new(e).context("tmux list-panes spawn failed"))
         }
     };
 
@@ -2169,6 +2229,7 @@ impl Drop for BlockedProbeWorker<'_> {
 #[cfg(test)]
 pub(crate) struct AgentAvailabilityGuard {
     prev: Option<HashMap<String, (bool, std::time::Instant)>>,
+    prev_binaries: HashMap<String, String>,
 }
 
 #[cfg(test)]
@@ -2179,6 +2240,11 @@ impl AgentAvailabilityGuard {
                 .read()
                 .expect("agent availability lock")
                 .clone(),
+            prev_binaries: DISCOVERED_AGENT_BINARIES
+                .read()
+                .expect("discovered agent binaries lock")
+                .clone()
+                .unwrap_or_default(),
         }
     }
 
@@ -2210,6 +2276,9 @@ impl AgentAvailabilityGuard {
         if let Ok(mut cache) = AGENT_AVAILABILITY.write() {
             *cache = None;
         }
+        if let Ok(mut binaries) = DISCOVERED_AGENT_BINARIES.write() {
+            *binaries = None;
+        }
     }
 
     /// Whether the memo currently holds any answer.
@@ -2227,6 +2296,13 @@ impl Drop for AgentAvailabilityGuard {
     fn drop(&mut self) {
         if let Ok(mut cache) = AGENT_AVAILABILITY.write() {
             *cache = self.prev.take();
+        }
+        if let Ok(mut binaries) = DISCOVERED_AGENT_BINARIES.write() {
+            *binaries = if self.prev_binaries.is_empty() {
+                None
+            } else {
+                Some(std::mem::take(&mut self.prev_binaries))
+            };
         }
     }
 }
@@ -3308,17 +3384,28 @@ fn agent_available_direct(
     use crate::agents::DetectionMethod;
     match &agent.detection {
         DetectionMethod::Which(binary) => {
-            if binary.contains('/') || binary.contains('\\') {
-                return Some(std::path::Path::new(binary).exists());
+            let mut all_paths = true;
+            for candidate in std::iter::once(*binary).chain(agent.fallback_binaries.iter().copied())
+            {
+                if candidate.contains('/') || candidate.contains('\\') {
+                    if std::path::Path::new(candidate).exists() {
+                        return Some(true);
+                    }
+                    continue;
+                }
+                all_paths = false;
+                let found = agent_probe_output(
+                    Command::new("which").arg(candidate),
+                    AGENT_PROBE_TIMEOUT,
+                    cancel,
+                )
+                .is_some_and(|output| output.status.success());
+                if found {
+                    return Some(true);
+                }
             }
-            let found = agent_probe_output(
-                Command::new("which").arg(binary),
-                AGENT_PROBE_TIMEOUT,
-                cancel,
-            )
-            .is_some_and(|output| output.status.success());
-            if found {
-                Some(true)
+            if all_paths {
+                Some(false)
             } else {
                 None
             }
@@ -3335,32 +3422,47 @@ fn agent_available_direct(
     }
 }
 
-/// One probe command per agent, chained with `;` so every probe runs
-/// regardless of earlier results. Each hit prints a `AOE_AGENT_OK <name>`
-/// marker line that [`parse_login_shell_probe`] picks out of whatever else
-/// the user's login shell prints (motd, nvm chatter, ...).
+/// One probe command per agent (or per candidate binary), chained with `;` so
+/// every probe runs regardless of earlier results. Each hit prints an
+/// `AOE_AGENT_OK <name>` marker line that [`parse_login_shell_probe`] picks
+/// out of whatever else the user's login shell prints (motd, nvm chatter, ...).
 fn login_shell_probe_script(agents: &[&crate::agents::AgentDef<'_>]) -> String {
     use crate::agents::DetectionMethod;
-    agents
-        .iter()
-        .map(|agent| {
-            let probe = match &agent.detection {
-                DetectionMethod::Which(binary) => {
-                    format!("which {}", shell_words::quote(binary))
+    let mut probes = Vec::new();
+    for agent in agents {
+        let quoted_name = shell_words::quote(agent.name);
+        match &agent.detection {
+            DetectionMethod::Which(binary) => {
+                if agent.fallback_binaries.is_empty() {
+                    probes.push(format!(
+                        "which {} >/dev/null 2>&1 && echo {} {}",
+                        shell_words::quote(binary),
+                        LOGIN_PROBE_MARKER,
+                        quoted_name
+                    ));
+                } else {
+                    for candidate in
+                        std::iter::once(*binary).chain(agent.fallback_binaries.iter().copied())
+                    {
+                        let quoted_candidate = shell_words::quote(candidate);
+                        probes.push(format!(
+                            "which {quoted_candidate} >/dev/null 2>&1 && echo {LOGIN_PROBE_MARKER} {quoted_name} {quoted_candidate}"
+                        ));
+                    }
                 }
-                DetectionMethod::RunWithArg(binary, arg) => {
-                    format!("{} {}", shell_words::quote(binary), shell_words::quote(arg))
-                }
-            };
-            format!(
-                "{} >/dev/null 2>&1 && echo {} {}",
-                probe,
-                LOGIN_PROBE_MARKER,
-                shell_words::quote(agent.name)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("; ")
+            }
+            DetectionMethod::RunWithArg(binary, arg) => {
+                probes.push(format!(
+                    "{} {} >/dev/null 2>&1 && echo {} {}",
+                    shell_words::quote(binary),
+                    shell_words::quote(arg),
+                    LOGIN_PROBE_MARKER,
+                    quoted_name
+                ));
+            }
+        }
+    }
+    probes.join("; ")
 }
 
 const LOGIN_PROBE_MARKER: &str = "AOE_AGENT_OK";
@@ -3369,9 +3471,26 @@ fn parse_login_shell_probe(stdout: &str) -> std::collections::HashSet<String> {
     stdout
         .lines()
         .filter_map(|line| line.trim().strip_prefix(LOGIN_PROBE_MARKER))
-        .map(|name| name.trim().to_string())
-        .filter(|name| !name.is_empty())
+        .filter_map(|rest| rest.split_whitespace().next())
+        .map(str::to_string)
         .collect()
+}
+
+fn parse_login_shell_probe_binaries(stdout: &str) -> HashMap<String, HashSet<String>> {
+    let mut matched: HashMap<String, HashSet<String>> = HashMap::new();
+    for line in stdout.lines() {
+        let Some(rest) = line.trim().strip_prefix(LOGIN_PROBE_MARKER) else {
+            continue;
+        };
+        let mut tokens = rest.split_whitespace();
+        if let (Some(name), Some(binary)) = (tokens.next(), tokens.next()) {
+            matched
+                .entry(name.to_string())
+                .or_default()
+                .insert(binary.to_string());
+        }
+    }
+    matched
 }
 
 /// One login shell for all agents, since profile startup is slow.
@@ -3383,19 +3502,50 @@ fn login_shell_probe(
         return std::collections::HashSet::new();
     }
     let shell = crate::session::user_shell();
-    agent_probe_output(
+    let Some(output) = agent_probe_output(
         Command::new(&shell).args(["-lc", &login_shell_probe_script(agents)]),
         LOGIN_SHELL_PROBE_TIMEOUT,
         cancel,
-    )
-    .map(|o| parse_login_shell_probe(&String::from_utf8_lossy(&o.stdout)))
-    .unwrap_or_default()
+    ) else {
+        return std::collections::HashSet::new();
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let matched_binaries = parse_login_shell_probe_binaries(&stdout);
+    if let Ok(mut binaries) = DISCOVERED_AGENT_BINARIES.write() {
+        let map = binaries.get_or_insert_with(HashMap::new);
+        for agent in agents {
+            if agent.fallback_binaries.is_empty() {
+                continue;
+            }
+            if let Some(found_bins) = matched_binaries.get(agent.name) {
+                if let Some(preferred) = agent
+                    .candidate_binaries()
+                    .find(|candidate| found_bins.contains(*candidate))
+                {
+                    map.insert(agent.name.to_string(), preferred.to_string());
+                }
+            } else {
+                map.remove(agent.name);
+            }
+        }
+    }
+    parse_login_shell_probe(&stdout)
 }
 
 /// Process-wide positive and negative availability cache. Startup warms it for
 /// settings and API callers; TTL expiry and Recheck refresh external installations.
 static AGENT_AVAILABILITY: RwLock<Option<HashMap<String, (bool, std::time::Instant)>>> =
     RwLock::new(None);
+
+/// Executable names discovered via login-shell probe for agents with fallback binaries.
+static DISCOVERED_AGENT_BINARIES: RwLock<Option<HashMap<String, String>>> = RwLock::new(None);
+
+pub(crate) fn discovered_agent_binary(agent_name: &str) -> Option<String> {
+    DISCOVERED_AGENT_BINARIES
+        .read()
+        .ok()
+        .and_then(|cache| cache.as_ref()?.get(agent_name).cloned())
+}
 
 /// Refresh external installations without charging every settings keystroke for a probe.
 const AGENT_AVAILABILITY_TTL: std::time::Duration = std::time::Duration::from_secs(60);
@@ -3406,6 +3556,9 @@ static AGENT_PROBE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
 thread_local! {
     static AGENT_PROBE_MISS_GATE: std::cell::RefCell<Option<(
+        std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>,
+    )>> = const { std::cell::RefCell::new(None) };
+    static AGENT_PROBE_WARM_READ_GATE: std::cell::RefCell<Option<(
         std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>,
     )>> = const { std::cell::RefCell::new(None) };
     static AGENT_PROBE_LOCK_CONTENDED: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::RefCell::new(None) };
@@ -3429,6 +3582,9 @@ pub(crate) fn invalidate_agent_availability() {
     let _probe_guard = lock_agent_probe();
     if let Ok(mut cache) = AGENT_AVAILABILITY.write() {
         *cache = None;
+    }
+    if let Ok(mut binaries) = DISCOVERED_AGENT_BINARIES.write() {
+        *binaries = None;
     }
 }
 
@@ -3461,21 +3617,74 @@ fn partition_cached_agents<'a>(
 pub(crate) fn probe_agents_available(
     agents: &[&crate::agents::AgentDef<'_>],
 ) -> std::collections::HashSet<String> {
-    probe_agents_available_inner(agents, None, false)
+    probe_agents_available_inner(agents, None, false).0
+}
+
+fn snapshot_discovered_binaries(
+    agents: &[&crate::agents::AgentDef<'_>],
+    found: &HashSet<String>,
+) -> HashMap<String, String> {
+    let mut discovered = HashMap::new();
+    if let Ok(cache) = DISCOVERED_AGENT_BINARIES.read() {
+        if let Some(map) = cache.as_ref() {
+            for name in found {
+                if let Some(bin) = map.get(name) {
+                    discovered.insert(name.clone(), bin.clone());
+                }
+            }
+        }
+    }
+    for agent in agents {
+        if found.contains(agent.name)
+            && !agent.fallback_binaries.is_empty()
+            && !discovered.contains_key(agent.name)
+        {
+            if let Some(bin) = agent
+                .candidate_binaries()
+                .find(|candidate| which::which(candidate).is_ok())
+            {
+                discovered.insert(agent.name.to_string(), bin.to_string());
+            }
+        }
+    }
+    discovered
 }
 
 fn probe_agents_available_inner(
     agents: &[&crate::agents::AgentDef<'_>],
     cancel: Option<&tokio_util::sync::CancellationToken>,
     force: bool,
-) -> std::collections::HashSet<String> {
-    let (mut found, uncached) = if force {
+) -> (std::collections::HashSet<String>, HashMap<String, String>) {
+    let (mut found, mut uncached) = if force {
         (HashSet::new(), agents.to_vec())
     } else {
         partition_cached_agents(agents)
     };
+    #[cfg(test)]
+    if let Some((entered, resume)) =
+        AGENT_PROBE_WARM_READ_GATE.with(|gate| gate.borrow_mut().take())
+    {
+        let _ = entered.send(());
+        let _ = resume.recv();
+    }
     if uncached.is_empty() {
-        return found;
+        let discovered = snapshot_discovered_binaries(agents, &found);
+        let inconsistent: Vec<_> = agents
+            .iter()
+            .copied()
+            .filter(|agent| {
+                found.contains(agent.name)
+                    && !agent.fallback_binaries.is_empty()
+                    && !discovered.contains_key(agent.name)
+            })
+            .collect();
+        if inconsistent.is_empty() {
+            return (found, discovered);
+        }
+        for agent in inconsistent {
+            found.remove(agent.name);
+            uncached.push(agent);
+        }
     }
 
     #[cfg(test)]
@@ -3488,7 +3697,8 @@ fn probe_agents_available_inner(
     let _probe_guard = if let Some(cancel) = cancel {
         loop {
             if cancel.is_cancelled() {
-                return found;
+                let discovered = snapshot_discovered_binaries(agents, &found);
+                return (found, discovered);
             }
             match AGENT_PROBE_LOCK.try_lock() {
                 Ok(guard) => break guard,
@@ -3505,11 +3715,24 @@ fn probe_agents_available_inner(
         *AGENT_AVAILABILITY
             .write()
             .unwrap_or_else(|error| error.into_inner()) = None;
+        *DISCOVERED_AGENT_BINARIES
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = None;
     }
-    let (already_found, uncached) = partition_cached_agents(&uncached);
+    let (already_found, mut uncached) = partition_cached_agents(&uncached);
     found.extend(already_found);
+    let discovered = snapshot_discovered_binaries(agents, &found);
+    for agent in agents {
+        if found.contains(agent.name)
+            && !agent.fallback_binaries.is_empty()
+            && !discovered.contains_key(agent.name)
+        {
+            found.remove(agent.name);
+            uncached.push(*agent);
+        }
+    }
     if uncached.is_empty() {
-        return found;
+        return (found, discovered);
     }
 
     // Pass 1 is cheap per agent (`which` / a version run on the inherited
@@ -3518,7 +3741,8 @@ fn probe_agents_available_inner(
     let mut needs_shell: Vec<&crate::agents::AgentDef<'_>> = Vec::new();
     for agent in uncached {
         if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
-            return found;
+            let discovered = snapshot_discovered_binaries(agents, &found);
+            return (found, discovered);
         }
         match agent_available_direct(agent, cancel) {
             Some(ok) => results.push((agent.name, ok)),
@@ -3527,7 +3751,8 @@ fn probe_agents_available_inner(
     }
     let shell_found = login_shell_probe(&needs_shell, cancel);
     if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
-        return found;
+        let discovered = snapshot_discovered_binaries(agents, &found);
+        return (found, discovered);
     }
     for agent in needs_shell {
         results.push((agent.name, shell_found.contains(agent.name)));
@@ -3545,11 +3770,30 @@ fn probe_agents_available_inner(
             found.insert(name.to_string());
         }
     }
-    found
+    let discovered = snapshot_discovered_binaries(agents, &found);
+    (found, discovered)
 }
 
 pub(crate) fn is_agent_available(agent: &crate::agents::AgentDef<'_>) -> bool {
     probe_agents_available(&[agent]).contains(agent.name)
+}
+
+/// Resolve and capture the host executable name for an agent with fallback binaries.
+pub(crate) fn probe_agent_discovered_binary(agent: &crate::agents::AgentDef<'_>) -> Option<String> {
+    if agent.fallback_binaries.is_empty() {
+        return None;
+    }
+    if let Some(found) = agent
+        .candidate_binaries()
+        .find(|bin| which::which(bin).is_ok())
+    {
+        return Some(found.to_string());
+    }
+    let (found, mut discovered) = probe_agents_available_inner(&[agent], None, false);
+    found
+        .contains(agent.name)
+        .then(|| discovered.remove(agent.name))
+        .flatten()
 }
 
 /// A nonblocking UI snapshot: cached answers, with local PATH lookups for misses.
@@ -3569,22 +3813,25 @@ pub(crate) fn agent_availability_snapshot(
             }
         }
     }
-    found.extend(
-        uncached
-            .into_iter()
-            .filter_map(|agent| match agent.detection {
-                crate::agents::DetectionMethod::Which(binary) if which::which(binary).is_ok() => {
-                    Some(agent.name.to_string())
-                }
-                _ => None,
-            }),
-    );
+    found.extend(uncached.into_iter().filter_map(|agent| {
+        match agent.detection {
+            crate::agents::DetectionMethod::Which(binary)
+                if std::iter::once(binary)
+                    .chain(agent.fallback_binaries.iter().copied())
+                    .any(|candidate| which::which(candidate).is_ok()) =>
+            {
+                Some(agent.name.to_string())
+            }
+            _ => None,
+        }
+    }));
     found
 }
 
 #[derive(Debug, Clone)]
 pub struct AvailableTools {
     available: Vec<String>,
+    global_custom: Vec<String>,
 }
 
 impl AvailableTools {
@@ -3626,7 +3873,7 @@ impl AvailableTools {
         force: bool,
     ) -> Self {
         let refs: Vec<_> = crate::agents::listed_agents().collect();
-        let found = probe_agents_available_inner(&refs, Some(cancel), force);
+        let (found, _) = probe_agents_available_inner(&refs, Some(cancel), force);
         let session = crate::session::config::Config::load()
             .ok()
             .map(load_session);
@@ -3648,26 +3895,14 @@ impl AvailableTools {
         let custom_agents = session_config
             .map(|config| &config.custom_agents)
             .unwrap_or(&empty_custom_agents);
-        let mut custom: Vec<_> = custom_agents
-            .iter()
-            .filter(|(name, command)| {
-                !name.is_empty()
-                    && !command.trim().is_empty()
-                    && !available.iter().any(|available| available == *name)
-            })
-            .map(|(name, _)| name.clone())
-            .collect();
-        custom.sort();
-        available.extend(custom);
+        let mut global_custom = unlisted_custom_names(custom_agents, &available);
+        available.extend(global_custom.iter().cloned());
 
         let registry = crate::plugin::registry();
         let plugin_agents = crate::plugin::agent_integration::catalog(
             &registry,
             crate::agents::builtin_tool_names(),
-            custom_agents
-                .iter()
-                .filter(|(_, command)| !command.trim().is_empty())
-                .map(|(name, _)| name.as_str()),
+            [],
         );
         let found_plugins = if login_shell {
             plugin_agents_available(&plugin_agents, true, cancel, force)
@@ -3681,36 +3916,102 @@ impl AvailableTools {
         available.extend(
             plugin_agents
                 .iter()
-                .filter(|agent| found_plugins.contains(agent.tool))
+                .filter(|agent| {
+                    found_plugins.contains(agent.tool)
+                        && !global_custom.iter().any(|name| name == agent.tool)
+                })
                 .map(|agent| agent.tool.to_string()),
         );
-        Self { available }
+        global_custom.retain(|name| !found_plugins.contains(name));
+        Self {
+            available,
+            global_custom,
+        }
     }
 
     pub fn any_available(&self) -> bool {
         !self.available.is_empty()
     }
 
-    /// This set plus `tool`, for a surface that has another way to start a
-    /// session besides a terminal command.
-    pub(crate) fn with_tool(&self, tool: &str) -> Self {
-        let mut available = self.available.clone();
-        if !available.iter().any(|name| name == tool) {
-            available.push(tool.to_string());
+    pub(crate) fn for_session(&self, session: &crate::session::config::SessionConfig) -> Self {
+        let has_command = |name: &String| {
+            session
+                .custom_agents
+                .get(name)
+                .is_some_and(|command| !command.trim().is_empty())
+        };
+        let mut available: Vec<String> = self
+            .available
+            .iter()
+            .filter(|name| !self.global_custom.contains(name) || has_command(name))
+            .cloned()
+            .collect();
+        available.extend(unlisted_custom_names(&session.custom_agents, &available));
+        Self {
+            available,
+            global_custom: self.global_custom.clone(),
         }
-        Self { available }
+    }
+
+    pub(crate) fn for_profile(&self, profile: &str) -> Self {
+        self.for_session(
+            &crate::session::config::profile_config::resolve_config_or_warn(profile).session,
+        )
+    }
+
+    pub(crate) fn any_in_profiles(&self) -> bool {
+        self.any_available()
+            || crate::session::list_profiles().is_ok_and(|profiles| {
+                profiles
+                    .iter()
+                    .any(|profile| self.for_profile(profile).any_available())
+            })
+    }
+
+    /// This set plus `tool`, for a surface that has another way to start a
+    /// session besides a terminal command. `tool` stays listed in a profile
+    /// that blanks its custom command.
+    pub(crate) fn with_tool(&self, tool: &str) -> Self {
+        let mut tools = self.clone();
+        if !tools.available.iter().any(|name| name == tool) {
+            tools.available.push(tool.to_string());
+        }
+        tools.global_custom.retain(|name| name != tool);
+        tools
     }
 
     #[cfg(test)]
     pub fn with_tools(tools: &[&str]) -> Self {
         Self {
             available: tools.iter().map(|s| s.to_string()).collect(),
+            global_custom: Vec::new(),
         }
     }
 
     pub fn available_list(&self) -> &[String] {
         &self.available
     }
+
+    pub(crate) fn into_list(self) -> Vec<String> {
+        self.available
+    }
+}
+
+fn unlisted_custom_names(
+    custom_agents: &std::collections::HashMap<String, String>,
+    available: &[String],
+) -> Vec<String> {
+    let mut names: Vec<_> = custom_agents
+        .iter()
+        .filter(|(name, command)| {
+            !name.is_empty()
+                && !command.trim().is_empty()
+                && !available.iter().any(|available| available == *name)
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    names.sort();
+    names
 }
 
 /// Load the effective session config once and surface its misconfiguration
@@ -3721,7 +4022,7 @@ fn load_session(config: crate::session::config::Config) -> crate::session::confi
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     /// Invalidation must clear after an in-flight probe publishes, not before.
     #[test]
     #[serial_test::serial]
@@ -3761,7 +4062,7 @@ mod tests {
 
     // Isolate process-wide probe and socket state from unrelated tests.
     #[cfg(unix)]
-    pub(super) fn run_probe_test_in_subprocess() -> bool {
+    pub(crate) fn run_probe_test_in_subprocess() -> bool {
         const CHILD_ENV: &str = "AOE_AGENT_PROBE_TEST_CHILD";
         let thread = std::thread::current();
         let test = thread.name().expect("named test thread");
@@ -4383,6 +4684,204 @@ mod tests {
             captured.contains("has an empty command"),
             "misconfigured custom agent must be surfaced once: {captured}"
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[serial_test::serial]
+    fn for_session_merges_profile_custom_agents_onto_the_cached_list() {
+        if run_probe_test_in_subprocess() {
+            return;
+        }
+        let found = HashSet::from(["claude".to_owned(), "codex".to_owned()]);
+        let global = crate::session::config::SessionConfig {
+            custom_agents: [
+                ("alpha-global", "alpha-cmd"),
+                ("zeta-global", "zeta-cmd"),
+                ("claude", "claude-wrapper"),
+            ]
+            .into_iter()
+            .map(|(name, command)| (name.to_owned(), command.to_owned()))
+            .collect(),
+            ..Default::default()
+        };
+        let cached = AvailableTools::from_detected(found, false, None, false, Some(&global))
+            .with_tool("plugin-agent");
+        assert_eq!(
+            cached.available_list(),
+            [
+                "claude",
+                "codex",
+                "alpha-global",
+                "zeta-global",
+                "plugin-agent"
+            ]
+        );
+
+        type Case<'a> = (
+            &'a str,
+            &'a [(&'a str, &'a str)],
+            &'a [&'a str],
+            &'a [&'a str],
+        );
+        let cases: [Case; 7] = [
+            (
+                "profile-only agents go last, sorted",
+                &[("new-b", "b-cmd"), ("aaa-new", "a-cmd")],
+                &[],
+                &["aaa-new", "new-b"],
+            ),
+            (
+                "global agents blanked by the profile are dropped",
+                &[("alpha-global", ""), ("zeta-global", "   ")],
+                &["alpha-global", "zeta-global"],
+                &[],
+            ),
+            (
+                "built-in name is listed once",
+                &[("codex", "my-codex"), ("claude", "my-claude")],
+                &[],
+                &[],
+            ),
+            (
+                "global custom name is listed once",
+                &[("alpha-global", "other-cmd")],
+                &[],
+                &[],
+            ),
+            (
+                "plugin name is listed once",
+                &[("plugin-agent", "plugin-cmd")],
+                &[],
+                &[],
+            ),
+            (
+                "entries with an empty name or a blank command are ignored",
+                &[("", "cmd"), ("blank-cmd", ""), ("spaces-cmd", "  ")],
+                &[],
+                &[],
+            ),
+            (
+                "built-in found on PATH stays listed when the profile blanks its name",
+                &[("claude", ""), ("codex", "  ")],
+                &[],
+                &[],
+            ),
+        ];
+        let mut mismatches = Vec::new();
+        for (case, overrides, dropped, added) in cases {
+            let mut profile = global.clone();
+            profile.custom_agents.extend(
+                overrides
+                    .iter()
+                    .map(|(name, command)| ((*name).to_owned(), (*command).to_owned())),
+            );
+            let expected: Vec<&str> = cached
+                .available_list()
+                .iter()
+                .map(String::as_str)
+                .filter(|name| !dropped.contains(name))
+                .chain(added.iter().copied())
+                .collect();
+            let listed = cached.for_session(&profile);
+            if listed.available_list() != expected {
+                mismatches.push(format!(
+                    "{case}: expected {expected:?}, got {:?}",
+                    listed.available_list()
+                ));
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+
+        let removed_since_the_probe = crate::session::config::SessionConfig::default();
+        assert_eq!(
+            cached
+                .for_session(&removed_since_the_probe)
+                .available_list(),
+            ["claude", "codex", "plugin-agent"]
+        );
+
+        let bundle = crate::acp::quickstart::BUNDLED_AGENT;
+        let custom = |command: &str| crate::session::config::SessionConfig {
+            custom_agents: [bundle, "other"]
+                .map(|name| (name.to_owned(), command.to_owned()))
+                .into(),
+            ..Default::default()
+        };
+        let cached =
+            AvailableTools::from_detected(HashSet::new(), false, None, false, Some(&custom("cmd")));
+        let blanked = custom("");
+        assert!(!cached.for_session(&blanked).any_available());
+        assert_eq!(
+            cached
+                .with_tool(bundle)
+                .for_session(&blanked)
+                .available_list(),
+            [bundle]
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[serial_test::serial]
+    fn blanking_a_custom_agent_lists_the_plugin_it_shadowed_only_when_it_runs() {
+        if run_probe_test_in_subprocess() {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let _env = probe_environment(home.path());
+        let _registry = crate::plugin::ReloadRegistryOnDrop;
+        crate::session::test_support::install_host_only_agent_plugin();
+        let session = |command: &str| crate::session::config::SessionConfig {
+            custom_agents: ["hostplug", "zz-custom-only"]
+                .map(|name| (name.to_owned(), command.to_owned()))
+                .into(),
+            ..Default::default()
+        };
+        let executable = home.path().join("bin/hostplug");
+        for (on_path, blanked) in [(false, &[][..]), (true, &["hostplug"][..])] {
+            if on_path {
+                std::fs::write(&executable, "#!/bin/sh\n").unwrap();
+                std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+            let cached = AvailableTools::from_detected(
+                HashSet::new(),
+                false,
+                None,
+                false,
+                Some(&session("wrapper")),
+            );
+            assert_eq!(
+                cached.available_list(),
+                ["hostplug", "zz-custom-only"],
+                "plugin on PATH: {on_path}"
+            );
+            assert_eq!(
+                cached.for_session(&session("")).available_list(),
+                blanked,
+                "plugin on PATH: {on_path}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn any_in_profiles_needs_one_profile_that_declares_an_agent() {
+        use crate::session::test_support::declare_profile_agents;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        declare_profile_agents("alpha", &[], None);
+        declare_profile_agents("beta", &[], None);
+        let cached = AvailableTools::with_tools(&[]);
+        assert!(!cached.any_in_profiles());
+
+        declare_profile_agents("beta", &["beta-agent"], None);
+        assert!(cached.any_in_profiles());
+
+        let _fail = crate::session::FailNextListProfilesGuard::new();
+        assert!(!cached.any_in_profiles());
     }
 
     // Session names embed `SESSION_PREFIX`, which differs between release
@@ -6293,5 +6792,164 @@ AOE_AGENT_OK\n";
             ["kimi", "omp"].iter().map(|s| s.to_string()).collect(),
             "markers parse through profile noise; mid-line and empty markers are ignored"
         );
+    }
+
+    #[test]
+    fn login_shell_probe_script_includes_fallback_binaries() {
+        let claude = crate::agents::get_agent("claude").unwrap();
+        let cursor = crate::agents::get_agent("cursor").unwrap();
+        let script = login_shell_probe_script(&[claude, cursor]);
+        assert_eq!(
+            script,
+            "which claude >/dev/null 2>&1 && echo AOE_AGENT_OK claude; \
+             which agent >/dev/null 2>&1 && echo AOE_AGENT_OK cursor agent; \
+             which cursor-agent >/dev/null 2>&1 && echo AOE_AGENT_OK cursor cursor-agent"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[serial_test::serial]
+    fn cursor_detected_via_cursor_agent_fallback_on_clean_path() {
+        if run_probe_test_in_subprocess() {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join("bin");
+        let login_bin = home.path().join("login-bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&login_bin).unwrap();
+
+        let make_exec = |path: &std::path::Path, content: &str| {
+            std::fs::write(path, content).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        // Hermetic `which` checking only the current PATH directories.
+        make_exec(
+            &bin.join("which"),
+            "#!/bin/sh\nIFS=:; for d in $PATH; do [ -x \"$d/$1\" ] && exit 0; done; exit 1\n",
+        );
+        make_exec(&bin.join("login-shell"), "#!/bin/sh\nexit 0\n");
+
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", home.path().to_path_buf()),
+            ("PATH", bin.clone()),
+            ("SHELL", bin.join("login-shell")),
+        ]);
+        let memo = AgentAvailabilityGuard::capture();
+        let cursor = crate::agents::get_agent("cursor").unwrap();
+
+        // Neither `agent` nor `cursor-agent` present.
+        memo.clear();
+        assert!(!agent_availability_snapshot(&[cursor]).contains("cursor"));
+        assert!(!probe_agents_available(&[cursor]).contains("cursor"));
+        assert_eq!(cursor.resolved_binary(), "agent");
+
+        // Only `cursor-agent` present on PATH.
+        let cursor_agent = bin.join("cursor-agent");
+        make_exec(&cursor_agent, "#!/bin/sh\nexit 0\n");
+        memo.clear();
+        assert!(agent_availability_snapshot(&[cursor]).contains("cursor"));
+        assert!(probe_agents_available(&[cursor]).contains("cursor"));
+        assert_eq!(cursor.resolved_binary(), "cursor-agent");
+
+        // Only `agent` present on PATH.
+        std::fs::remove_file(&cursor_agent).unwrap();
+        let agent_bin = bin.join("agent");
+        make_exec(&agent_bin, "#!/bin/sh\nexit 0\n");
+        memo.clear();
+        assert!(agent_availability_snapshot(&[cursor]).contains("cursor"));
+        assert!(probe_agents_available(&[cursor]).contains("cursor"));
+        assert_eq!(cursor.resolved_binary(), "agent");
+
+        // Only `cursor-agent` present on login shell PATH.
+        std::fs::remove_file(&agent_bin).unwrap();
+        make_exec(&login_bin.join("cursor-agent"), "#!/bin/sh\nexit 0\n");
+        make_exec(
+            &bin.join("login-shell"),
+            &format!(
+                "#!/bin/sh\nexport PATH={}:$PATH\nexec /bin/sh -c \"$2\"\n",
+                shell_words::quote(login_bin.to_str().unwrap())
+            ),
+        );
+        memo.clear();
+        assert!(!agent_availability_snapshot(&[cursor]).contains("cursor"));
+        assert!(probe_agents_available(&[cursor]).contains("cursor"));
+        assert_eq!(cursor.resolved_binary(), "cursor-agent");
+        assert_eq!(cursor.launch_base_command(), "cursor-agent");
+
+        // Both `agent` and `cursor-agent` on login shell PATH: primary `agent` wins.
+        make_exec(&login_bin.join("agent"), "#!/bin/sh\nexit 0\n");
+        memo.clear();
+        assert!(probe_agents_available(&[cursor]).contains("cursor"));
+        assert_eq!(cursor.resolved_binary(), "agent");
+    }
+
+    /// A concurrent refresh clearing discovery between the warm availability read
+    /// and the discovered-binary read must re-probe under `AGENT_PROBE_LOCK`
+    /// rather than returning `None` and falling back to the missing primary name.
+    #[test]
+    #[cfg(unix)]
+    #[serial_test::serial]
+    fn warm_cache_probe_reprobes_when_refresh_clears_discovery_between_reads() {
+        if run_probe_test_in_subprocess() {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join("bin");
+        let login_bin = home.path().join("login-bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&login_bin).unwrap();
+
+        let make_exec = |path: &std::path::Path, content: &str| {
+            std::fs::write(path, content).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        make_exec(
+            &bin.join("which"),
+            "#!/bin/sh\nIFS=:; for d in $PATH; do [ -x \"$d/$1\" ] && exit 0; done; exit 1\n",
+        );
+        make_exec(&login_bin.join("cursor-agent"), "#!/bin/sh\nexit 0\n");
+        make_exec(
+            &bin.join("login-shell"),
+            &format!(
+                "#!/bin/sh\nexport PATH={}:$PATH\nexec /bin/sh -c \"$2\"\n",
+                shell_words::quote(login_bin.to_str().unwrap())
+            ),
+        );
+
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", home.path().to_path_buf()),
+            ("PATH", bin.clone()),
+            ("SHELL", bin.join("login-shell")),
+        ]);
+        let memo = AgentAvailabilityGuard::capture();
+        memo.clear();
+        let cursor = crate::agents::get_agent("cursor").unwrap();
+
+        // Warm both availability and discovered-binary caches.
+        assert_eq!(
+            probe_agent_discovered_binary(cursor).as_deref(),
+            Some("cursor-agent")
+        );
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            AGENT_PROBE_WARM_READ_GATE.with(|gate| {
+                *gate.borrow_mut() = Some((entered_tx, resume_rx));
+            });
+            probe_agent_discovered_binary(cursor)
+        });
+
+        // Wait until the warm caller has read availability, then clear discovery
+        // before it reads `DISCOVERED_AGENT_BINARIES`.
+        entered_rx.recv().expect("warm read gate entered");
+        invalidate_agent_availability();
+        resume_tx.send(()).expect("warm read gate resumed");
+
+        assert_eq!(handle.join().unwrap().as_deref(), Some("cursor-agent"));
     }
 }

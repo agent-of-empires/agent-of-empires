@@ -983,11 +983,12 @@ impl HomeView {
         hit
     }
 
-    /// Whether a bare `c` runs something on Home first, so the usage-counts line can't
-    /// offer it as an answer.
+    /// Whether a bare `c` runs something on Home in some state, so a one-line prompt can't
+    /// offer it.
     pub(super) fn home_takes_char(&self, c: char) -> bool {
         let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
         self.match_tool_hotkey(&key).is_some()
+            || bindings::binds_chord_in_any_context(&key, self.strict_hotkeys)
             || bindings::resolve_action(&key, self.strict_hotkeys, &self.bindings_ctx(false))
                 .is_some()
     }
@@ -1001,6 +1002,20 @@ impl HomeView {
             return false;
         };
         self.answer_telemetry_ask(opt_in);
+        true
+    }
+
+    pub fn handle_setting_notice_click(&mut self, col: u16, row: u16) -> bool {
+        if self.has_non_live_send_overlay() {
+            return false;
+        }
+        let Some(dismiss) = self.setting_notice_dismiss else {
+            return false;
+        };
+        if !crate::tui::dialogs::contains(dismiss, col, row) {
+            return false;
+        }
+        self.dismiss_setting_notice();
         true
     }
 
@@ -2007,6 +2022,17 @@ impl HomeView {
             }
             return true;
         }
+        if self.session_filter_dialog.is_some() {
+            let result = self
+                .session_filter_dialog
+                .as_mut()
+                .map(|dialog| dialog.handle_click(col, row));
+            self.sync_session_filter();
+            if !matches!(result, Some(DialogResult::Continue)) {
+                self.close_session_filter();
+            }
+            return true;
+        }
         if let Some(dialog) = &self.no_agents_dialog {
             if let Some(DialogResult::Submit(action)) = dialog.handle_click(col, row) {
                 match action {
@@ -2768,6 +2794,18 @@ impl HomeView {
                 }
                 return None;
             }
+        }
+
+        if self.session_filter_dialog.is_some() {
+            let result = self
+                .session_filter_dialog
+                .as_mut()
+                .map(|dialog| dialog.handle_key(key));
+            self.sync_session_filter();
+            if !matches!(result, Some(DialogResult::Continue)) {
+                self.close_session_filter();
+            }
+            return None;
         }
 
         // Handle other dialog input
@@ -3535,11 +3573,23 @@ impl HomeView {
             KeyCode::Char(c @ ('+' | '-'))
                 if self.telemetry_ask
                     && !self.telemetry_ask_targets.is_empty()
+                    && !self.home_takes_char(c)
                     && !key
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
                 self.answer_telemetry_ask(c == '+');
+            }
+            // After the registry, so a user binding on `.` still wins. Only a line on
+            // screen takes the key.
+            KeyCode::Char('.')
+                if self.setting_notice_dismiss.is_some()
+                    && !self.home_takes_char('.')
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.dismiss_setting_notice();
             }
             // Strict-mode typing guard: a bare lowercase letter bound to nothing opens
             // the compose dialog pre-filled with that character (the
@@ -3664,6 +3714,8 @@ impl HomeView {
                     | ActionId::TogglePreviewInfo
                     | ActionId::ToggleHideStopped
                     | ActionId::ToggleNeedsYou
+                    | ActionId::SessionFilter
+                    | ActionId::ClearSessionFilter
                     | ActionId::ToggleDiagnostics
                     | ActionId::OpenSystemHealth
                     | ActionId::SortPicker
@@ -3803,7 +3855,8 @@ impl HomeView {
             ActionId::Profiles => self.show_profile_picker(),
             ActionId::Projects => {
                 let profile = self.config_profile();
-                self.projects_dialog = Some(ProjectsDialog::new(&profile));
+                self.projects_dialog =
+                    Some(ProjectsDialog::new(&profile).with_tools(&self.available_tools));
             }
             ActionId::Plugins => {
                 self.plugin_manager_dialog = Some(crate::tui::dialogs::PluginManagerDialog::new());
@@ -3866,6 +3919,8 @@ impl HomeView {
             ActionId::ToggleSplitTerminal => self.toggle_split_terminal(),
             ActionId::ToggleHideStopped => self.toggle_hide_stopped_in_groups(),
             ActionId::ToggleNeedsYou => self.toggle_needs_you_only(),
+            ActionId::SessionFilter => self.open_session_filter(),
+            ActionId::ClearSessionFilter => self.clear_session_filter(),
             ActionId::ToggleDiagnostics => self.toggle_diagnostics(),
             ActionId::OpenSystemHealth => self.open_system_health(),
             ActionId::SortPicker => self.show_sort_picker(),
@@ -3924,7 +3979,7 @@ impl HomeView {
         // nothing to create, so point at setup instead. Keeps `'N'` and the group menu's
         // New Session in step with `'n'` and the empty-sidebar menu.
         let tools = self.dialog_tools();
-        if !tools.any_available() {
+        if !tools.any_in_profiles() {
             self.show_no_agents();
             return;
         }
@@ -4149,7 +4204,7 @@ impl HomeView {
             ));
             return;
         }
-        if !self.available_tools.any_available() {
+        if !self.available_tools.any_in_profiles() {
             self.show_no_agents();
             return;
         }
@@ -4719,6 +4774,7 @@ impl HomeView {
             session_selected: self.selected_session.is_some(),
             project_group_selected: self.project_group_at_cursor().is_some(),
             preview_scroll: live_send || (self.selected_is_trashed() && !self.system_health_open),
+            session_filter_active: self.sessions_filter.is_active(),
         }
     }
 
@@ -5285,6 +5341,7 @@ impl HomeView {
             }
         }
         self.sync_needs_you_kept();
+        self.sync_sessions_filter_kept();
         if self.selected_is_trashed() {
             self.exit_live_send_if_active();
         }
@@ -6293,7 +6350,7 @@ impl HomeView {
             ));
             return;
         }
-        if !tools.any_available() {
+        if !tools.any_in_profiles() {
             self.show_no_agents();
             return;
         }
@@ -7118,6 +7175,9 @@ impl HomeView {
         if let Some(dialog) = &mut self.snooze_duration_dialog {
             overlay_changed |= dialog.handle_hover(col, row);
         }
+        if let Some(dialog) = &mut self.session_filter_dialog {
+            overlay_changed |= dialog.handle_hover(col, row);
+        }
         if let Some(dialog) = &mut self.no_agents_dialog {
             overlay_changed |= dialog.handle_hover(col, row);
         }
@@ -7433,7 +7493,7 @@ impl HomeView {
     fn open_restart_dialog(&mut self) {
         // Match the new-session paths: bail with the no-agents modal when no tool is
         // installed, rather than opening a picker with an empty tool list.
-        if !self.available_tools.any_available() {
+        if !self.available_tools.any_in_profiles() {
             self.show_no_agents();
             return;
         }
@@ -7459,7 +7519,6 @@ impl HomeView {
         let current_extra_args = inst.extra_args.clone();
         let profiles =
             list_profiles_for_display().unwrap_or_else(|_| vec![current_profile.clone()]);
-        let tools: Vec<String> = self.available_tools.available_list().to_vec();
         self.session_dialog_target = self.selected_dialog_target();
         self.restart_dialog = Some(RestartDialog::new(
             &current_title,
@@ -7468,7 +7527,7 @@ impl HomeView {
             &current_command,
             &current_extra_args,
             profiles,
-            tools,
+            self.available_tools.clone(),
         ));
     }
 
@@ -8237,9 +8296,14 @@ impl HomeView {
     /// `search_matches` keeps stale indices, and `n`/`N` jumps to the wrong sessions
     /// (#2676).
     pub(super) fn rebuild_flat_items(&mut self) {
+        let had_matches = !self.search_matches.is_empty();
         self.refresh_flat_items();
-        if !self.search_matches.is_empty() {
+        if !self.search_query.value().is_empty() {
             self.refresh_search_matches();
+            if !had_matches && !self.search_matches.is_empty() {
+                // The next `n` increments to the first restored match instead of skipping it.
+                self.search_match_index = self.search_matches.len() - 1;
+            }
         }
     }
 

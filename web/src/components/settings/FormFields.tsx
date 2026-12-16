@@ -32,23 +32,26 @@ function FieldShell({
   );
 }
 
-/** Edits a local draft while focused and commits on blur, so typing never fights the saved value. */
+/** Edits a local draft from focus or typing until it commits, so typing never fights the saved value. */
 function useDraft(value: string, onCommit: (draft: string) => void) {
   const [local, setLocal] = useState(value);
-  const [focused, setFocused] = useState(false);
+  const [editing, setEditing] = useState(false);
 
-  if (!focused && local !== value) setLocal(value);
+  if (!editing && local !== value) setLocal(value);
 
   const commit = () => {
     onCommit(local);
-    setFocused(false);
+    setEditing(false);
   };
   return {
     commit,
     props: {
       value: local,
-      onChange: (e: { target: { value: string } }) => setLocal(e.target.value),
-      onFocus: () => setFocused(true),
+      onChange: (e: { target: { value: string } }) => {
+        setLocal(e.target.value);
+        setEditing(true);
+      },
+      onFocus: () => setEditing(true),
       onBlur: commit,
     },
   };
@@ -186,6 +189,7 @@ export function TextField({
   mono,
   multiline,
   row,
+  onDraft,
 }: {
   label: string;
   description?: string;
@@ -195,10 +199,26 @@ export function TextField({
   mono?: boolean;
   multiline?: boolean;
   row?: RowLabel;
+  /** Called with the text the field shows while it is being edited, and with null when it shows the saved value. */
+  onDraft?: (draft: string | null) => void;
 }) {
   const draft = useDraft(value, (next) => {
+    onDraft?.(null);
     if (next !== value) onChange(next);
   });
+  const inputProps = onDraft
+    ? {
+        ...draft.props,
+        onChange: (e: { target: { value: string } }) => {
+          draft.props.onChange(e);
+          onDraft(e.target.value);
+        },
+        onFocus: () => {
+          draft.props.onFocus();
+          onDraft(draft.props.value);
+        },
+      }
+    : draft.props;
 
   const cls = `${CONTROL} placeholder:text-text-dim ${FOCUS} ${mono ? "font-mono" : ""}`;
   return (
@@ -206,7 +226,7 @@ export function TextField({
       {multiline ? (
         <textarea
           {...rowInputProps(row)}
-          {...draft.props}
+          {...inputProps}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !isImeComposing(e) && !e.shiftKey) {
               e.preventDefault();
@@ -221,7 +241,7 @@ export function TextField({
         <input
           type="text"
           {...rowInputProps(row)}
-          {...draft.props}
+          {...inputProps}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !isImeComposing(e)) draft.commit();
           }}

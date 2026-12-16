@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { pageForTabId, resolveSettingsRoute } from "../settingsRoutes";
+import {
+  fieldShownOn,
+  pageForTabId,
+  profileScopedPages,
+  resolveSettingsRoute,
+  sectionShownOn,
+  showsEveryProfile,
+} from "../settingsRoutes";
 import { descriptor } from "./fixtures";
 
 const field = (key: string, web_tab?: string) => {
@@ -16,6 +23,8 @@ const SCHEMA = [
   ),
   field("web.auto_open_diff_pane", "panels"),
   field("web.mobile_key_bar", "terminal"),
+  field("session.tie_workdir_to_name", "worktrees"),
+  field("session.pre_trust_agent_folders", "worktrees"),
 ];
 
 describe("resolveSettingsRoute", () => {
@@ -47,6 +56,8 @@ describe("resolveSettingsRoute", () => {
     ["session", "session.smart_rename", false, "defaults"],
     [null, "web.auto_open_diff_pane", false, "layout"],
     [null, "web.mobile_key_bar", false, "web-terminal"],
+    ["session", "session.tie_workdir_to_name", false, "worktrees"],
+    [null, "session.pre_trust_agent_folders", false, "worktrees"],
     [null, "web.notify_on_idle", false, "notifications"],
     [null, "sound.enabled", false, "notifications"],
     [null, "systemd.enabled", false, "idle-and-sleep"],
@@ -68,11 +79,101 @@ describe("resolveSettingsRoute", () => {
   });
 });
 
+describe("showsEveryProfile", () => {
+  const global = (key: string, over: Partial<ReturnType<typeof descriptor>> = {}) => ({
+    ...field(key),
+    profile_overridable: false,
+    ...over,
+  });
+  it.each([
+    ["an opted-in page whose fields are all global", [global("theme.name"), global("theme.color_mode")], "theme", true],
+    [
+      "an opted-in page with a per-Profile field",
+      [global("theme.name"), field("theme.idle_decay_minutes")],
+      "theme",
+      false,
+    ],
+    [
+      "a per-Profile field that moved off the page",
+      [global("theme.name"), { ...field("theme.idle_decay_minutes"), web_tab: "layout" }],
+      "theme",
+      true,
+    ],
+    [
+      "a local-only per-Profile field, which the page doesn't show",
+      [global("theme.name"), { ...field("theme.x"), web_write: { policy: "local_only" as const } }],
+      "theme",
+      true,
+    ],
+    ["an opted-in page with no fields yet", [], "theme", false],
+    ["a page that hasn't opted in, though its fields are all global", [global("logging.default_level")], "logs", false],
+  ] as const)("%s", (_, schema, tab, shown) => {
+    expect(showsEveryProfile([...schema], tab)).toBe(shown);
+  });
+});
+
 describe("pageForTabId", () => {
   it("maps a remembered earlier tab id, as a browser's last-tab key may hold one", () => {
     expect(pageForTabId("diff", false)).toBe("layout");
     expect(pageForTabId("session", true)).toBe("trash");
     expect(pageForTabId("trash", false)).toBe("trash");
     expect(pageForTabId("nope", false)).toBeUndefined();
+  });
+});
+
+describe("profileScopedPages", () => {
+  it("lists, in nav order, each page that renders a field a Profile can override", () => {
+    const overridable = [
+      "session.default_tool",
+      "acp.default_agent",
+      "session.delete_to_trash",
+      "theme.name",
+      "sandbox.default_image",
+      "worktree.path_template",
+      "tmux.status_bar",
+      "updates.update_check_mode",
+      "mcp.access",
+      "diff.context_lines",
+    ].map((k) => field(k));
+    const notOverridable = descriptor({
+      section: "systemd",
+      field: "enabled",
+      label: "enabled",
+      profile_overridable: false,
+    });
+    const localOnly = descriptor({
+      section: "sound",
+      field: "enabled",
+      label: "enabled",
+      web_write: { policy: "local_only", reason: "" },
+    });
+    expect(profileScopedPages([...overridable, notOverridable, localOnly])).toEqual([
+      "theme",
+      "mcp-servers",
+      "defaults",
+      "worktrees",
+      "sandbox",
+      "trash",
+      "tmux",
+      "updates",
+    ]);
+  });
+});
+
+describe("sectionShownOn and fieldShownOn", () => {
+  it.each([
+    ["systemd.enabled", undefined, "linux", true],
+    ["systemd.enabled", undefined, "macos", false],
+    ["systemd.enabled", undefined, undefined, false],
+    ["session.prevent_sleep_when_active", "idle-and-sleep", "macos", true],
+    ["acp.auto_stop_idle_secs", "idle-and-sleep", undefined, true],
+    ["tmux.mouse", undefined, "macos", true],
+  ] as const)("%s (web_tab %s) for a Daemon on %s: %s", (key, webTab, platform, shown) => {
+    expect(sectionShownOn("idle-and-sleep", key.split(".")[0]!, platform)).toBe(shown);
+    expect(fieldShownOn(field(key, webTab), platform)).toBe(shown);
+  });
+
+  it("keeps a field with no page, which the palette still toggles directly", () => {
+    expect(fieldShownOn(field("status_hooks.enabled"), "macos")).toBe(true);
   });
 });

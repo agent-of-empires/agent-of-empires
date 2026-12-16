@@ -34,6 +34,8 @@ use crate::session::SessionScope;
 
 mod control;
 mod reach;
+pub(crate) mod relink;
+pub(crate) mod requests;
 mod scope;
 mod wait;
 
@@ -79,7 +81,10 @@ impl McpServer {
     fn new(state: Arc<AppState>) -> Self {
         Self {
             state,
-            tool_router: Self::tool_router() + Self::control_router() + Self::wait_router(),
+            tool_router: Self::tool_router()
+                + Self::control_router()
+                + Self::wait_router()
+                + Self::requests_router(),
         }
     }
 
@@ -103,11 +108,11 @@ impl McpServer {
             children_of: params.children_of,
             ids: None,
         };
-        let mut confined = false;
+        let mut confined = None;
         if let Some(caller) = scoped_caller_id(&context) {
             let reach = self.reach_of(&caller).await;
-            confined = reach.level != aoe_daemon_client::McpAccess::Full;
-            if confined {
+            if reach.level != aoe_daemon_client::McpAccess::Full {
+                confined = Some(caller);
                 let instances = self.state.instances.read().await;
                 filter.ids = Some(
                     instances
@@ -120,7 +125,12 @@ impl McpServer {
         }
         list_sessions_envelope(&self.state, filter)
             .await
-            .map(|view| Json(if confined { view.confined() } else { view }))
+            .map(|view| {
+                Json(match confined {
+                    Some(caller) => view.confined(caller),
+                    None => view,
+                })
+            })
             .map_err(|_| rmcp::ErrorData::internal_error("Session snapshot unavailable", None))
     }
 

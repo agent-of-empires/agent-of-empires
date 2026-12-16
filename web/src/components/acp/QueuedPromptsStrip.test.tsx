@@ -23,6 +23,7 @@ function renderWithProfile(
   queued: QueuedPrompt[],
   opts: {
     onRemove?: (id: string) => void;
+    onClear?: (ids: string[]) => void;
     onEdit?: (id: string, text: string) => Promise<boolean>;
     onSendNow?: (prompt: QueuedPrompt) => void;
     canSendNow?: boolean;
@@ -40,7 +41,7 @@ function renderWithProfile(
         queued={rows}
         onRemove={opts.onRemove ?? (() => {})}
         onEdit={opts.onEdit ?? (() => Promise.resolve(true))}
-        onClear={() => {}}
+        onClear={opts.onClear ?? (() => {})}
         onSendNow={opts.onSendNow ?? (() => {})}
         canSendNow={opts.canSendNow ?? true}
         onStartAndSend={opts.onStartAndSend}
@@ -173,6 +174,17 @@ describe("QueuedPromptsStrip", () => {
     expect(box(screen.getByTitle("Save (Enter)"))).toBe(true);
   });
 
+  it("identifies a paused row and offers sending only for the other row", () => {
+    renderWithProfile("codex", [mk("a", "hello"), { ...mk("b", "later"), pending: true, clearPending: true }]);
+    const header = screen.getByTestId("queued-strip-header");
+    act(() => header.focus());
+    expect(screen.getByRole("tooltip").textContent).toMatch(/remove them individually/i);
+    const paused = screen.getByRole("button", { name: "later" }).closest("li")!;
+    expect(paused.textContent).toMatch(/paused.*remove/i);
+    expect(paused.querySelector('[data-testid="queued-send-now"]')).toBeNull();
+    expect(screen.getAllByTestId("queued-send-now")).toHaveLength(1);
+  });
+
   it.each<[string, QueuedPrompt[], string]>([
     // The Daemon holds confirmed rows, so they send with no tab open.
     ["Daemon-held rows", [mk("a", "hello")], "Sends when Codex is free, even if you close this tab."],
@@ -181,6 +193,19 @@ describe("QueuedPromptsStrip", () => {
       "a strip with a pending row",
       [mk("a", "hello"), { ...mk("b", "later"), pending: true }],
       "A message isn't sent yet. This browser sends it when you're back online or reopen this chat.",
+    ],
+    [
+      "a strip with a waiting row",
+      [mk("a", "hello"), { ...mk("b", "later"), pending: true, waiting: true }],
+      "A message isn't sent yet. This browser sends it after your earlier message.",
+    ],
+    [
+      "a strip with a held row and a waiting row",
+      [
+        { ...mk("a", "hello"), held: true },
+        { ...mk("b", "later"), pending: true, waiting: true },
+      ],
+      "Delivery unconfirmed. Remove all held prompts to continue.",
     ],
   ])("explains %s in a tooltip that opens on keyboard focus", (_label, queued, tip) => {
     renderWithProfile("codex", queued, { agent: "Codex" });
@@ -238,14 +263,36 @@ describe("QueuedPromptsStrip", () => {
   });
 
   it.each([
-    [["only"], false],
-    [["first", "second"], true],
-  ])("Clear all for %o: %s", (texts, shown) => {
+    [["only"], null],
+    [["first", "second"], "Clear all"],
+    [["first", "second", "third"], "Clear 2 shown"],
+  ] as const)("shows the clear scope for %o", (texts, label) => {
     const { queryByRole } = renderWithProfile(
       "claude",
       texts.map((t, i) => mk(String(i), t)),
     );
-    expect(queryByRole("button", { name: /clear all/i }) !== null).toBe(shown);
+    expect(queryByRole("button", { name: /^clear /i })?.textContent ?? null).toBe(label);
+  });
+
+  it("bounds expanded Clear when a full Daemon queue has a local backlog", () => {
+    const saved = Array.from({ length: 100 }, (_, i) => mk(`saved-${i}`, "saved"));
+    const waiting = Array.from({ length: 101 }, (_, i) => ({
+      ...mk(`waiting-${i}`, "waiting"),
+      pending: true,
+      waiting: true,
+    }));
+    const rows = [...saved, ...waiting];
+    const onClear = vi.fn();
+    const { setRows } = renderWithProfile("claude", rows, { onClear });
+    fireEvent.click(screen.getByText("Show 199 more"));
+    fireEvent.click(screen.getByText("Clear first 200"));
+    const first = rows.slice(0, 200);
+    expect(onClear).toHaveBeenCalledExactlyOnceWith(first.map((q) => q.id));
+
+    onClear.mockClear();
+    setRows(first);
+    fireEvent.click(screen.getByText("Clear all"));
+    expect(onClear).toHaveBeenCalledExactlyOnceWith(first.map((q) => q.id));
   });
 
   // A message row and a solo command row side by side, as the Daemon would queue them.
@@ -353,6 +400,27 @@ describe("QueuedPromptsStrip", () => {
   it("hides the row action when the row can only be dropped", () => {
     const reason: QueuedReason = { label: "Not sent", reason: "x", action: "dropOnly", soloAction: "dropOnly" };
     expect(renderWithProfile("claude", [mk("a", "go")], { reason }).queryByTestId("queued-send-now")).toBeNull();
+  });
+
+  it.each([
+    ["an open composer", undefined],
+    ["a blocked composer", "Recreate the container to send messages."],
+  ])("offers a waiting row only edit and drop with %s", (_label, blockedReason) => {
+    const edits: [string, string][] = [];
+    const drops: string[] = [];
+    const { queryByTestId } = renderWithProfile(
+      "claude",
+      [{ ...mk("w", "wait for it"), pending: true, waiting: true }],
+      { blockedReason, onEdit: async (id, text) => edits.push([id, text]) > 0, onRemove: (id) => drops.push(id) },
+    );
+    expect(queryByTestId("queued-send-now")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "wait for it" }));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "edited" } });
+    fireEvent.click(screen.getByTitle("Save (Enter)"));
+    expect(edits).toEqual([["w", "edited"]]);
+    fireEvent.click(screen.getByTitle("Drop this queued message"));
+    expect(drops).toEqual(["w"]);
   });
 
   it("renders a thumbnail for an image attachment and no strip for text-only rows", () => {

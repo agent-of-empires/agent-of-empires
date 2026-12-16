@@ -57,15 +57,10 @@ async function defaultProfile(handle: ServeHandle): Promise<string> {
   return profiles.find((p) => p.is_default)?.name ?? profiles[0]?.name ?? "main";
 }
 
-async function pickDracula(select: Locator) {
-  await expect(select).toBeVisible({ timeout: 10_000 });
-  await expect
-    .poll(
-      () => select.evaluate((sel: HTMLSelectElement) => Array.from(sel.options).some((o) => o.value === "dracula")),
-      { timeout: 5_000 },
-    )
-    .toBe(true);
-  await select.selectOption("dracula");
+async function pickDracula(page: Page) {
+  const dracula = page.getByRole("radiogroup", { name: "Theme" }).getByRole("radio", { name: "dracula", exact: true });
+  await expect(dracula).toBeVisible({ timeout: 10_000 });
+  await dracula.click();
 }
 
 async function expectRepaint(page: Page) {
@@ -169,7 +164,7 @@ test("theme picker repaints, persists across reload and serve restart (#1510)", 
   // The picker writes the global /api/theme endpoint and must dispatch its repaint only after the write.
   const settingsUrl = `${serve.baseUrl}/api/settings`;
   await page.goto(`${serve.baseUrl}/settings/theme`);
-  await pickDracula(labelledSelect(page, "Theme"));
+  await pickDracula(page);
   await expect(async () => {
     expect((await getJson(settingsUrl))?.theme?.name).toBe("dracula");
   }).toPass({ timeout: 5_000 });
@@ -195,7 +190,7 @@ test.describe("passphrase mode", () => {
       });
     });
 
-    await pickDracula(labelledSelect(page, "Theme"));
+    await pickDracula(page);
     await expect(async () => {
       expect((await getJson(settingsUrl, servePreauthed))?.theme?.name).toBe("dracula");
     }).toPass({ timeout: 5_000 });
@@ -476,6 +471,15 @@ test("runtime logging overrides persist and clearing one preserves the other", a
 });
 
 test("systemd settings save machine-wide and refuse an invalid slice", async ({ serve, page }) => {
+  // Idle & sleep shows on every platform; only its Keep Sessions running section, which holds systemd, needs Linux.
+  if ((await getJson(`${serve.baseUrl}/api/about`)).platform !== "linux") {
+    await page.goto(`${serve.baseUrl}/settings/idle-and-sleep`);
+    await expect(page.getByRole("heading", { name: "Idle & sleep", level: 2 })).toBeVisible();
+    await expect(page.getByRole("spinbutton", { name: "Stop Idle Terminal view Sessions after" })).toBeVisible();
+    await expect(page.getByTestId("settings-keep-sessions-running")).toHaveCount(0);
+    await expect(page.getByRole("textbox", { name: "Slice", exact: true })).toHaveCount(0);
+    return;
+  }
   const settingsUrl = `${serve.baseUrl}/api/settings`;
   const machineUrl = `${settingsUrl}?layer=machine`;
   const savePatch = () =>
@@ -490,6 +494,11 @@ test("systemd settings save machine-wide and refuse an invalid slice", async ({ 
 
   await page.goto(`${serve.baseUrl}/settings/idle-and-sleep`);
   await expect(enabled).not.toBeChecked();
+  // The slice sits in Keep Sessions running's Advanced fold; Sleep has its own.
+  await page
+    .getByTestId("settings-keep-sessions-running")
+    .getByRole("button", { name: /Advanced/ })
+    .click();
   await expect(slice).toHaveValue("background-aoe-{profile}-{session}.slice");
   await slice.fill("aoe-{profile}-{session}.slice");
   const [sliceSaved] = await Promise.all([savePatch(), slice.press("Enter")]);
@@ -512,6 +521,10 @@ test("systemd settings save machine-wide and refuse an invalid slice", async ({ 
 
   await serve.restart();
   await page.reload();
+  await page
+    .getByTestId("settings-keep-sessions-running")
+    .getByRole("button", { name: /Advanced/ })
+    .click();
   await expect(slice).toHaveValue("aoe-{profile}-{session}.slice");
   await expect(survive).not.toBeChecked();
 });

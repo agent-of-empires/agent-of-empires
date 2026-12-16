@@ -76,6 +76,7 @@ impl std::ops::Deref for ReplaySnapshot {
 
 impl EventStore {
     /// All events with `seq < before`, oldest first.
+    #[track_caller]
     pub fn replay_before(&self, session_id: &str, before: u64) -> Vec<(u64, Event)> {
         let rows = events::scan(
             &self.reader(),
@@ -91,11 +92,13 @@ impl EventStore {
     }
 
     /// All events with `seq > since`, oldest first.
+    #[track_caller]
     pub fn replay_from(&self, session_id: &str, since: u64) -> Vec<(u64, Event)> {
         self.replay_page(session_id, since, None).events
     }
 
     /// Events with `since < seq <= through`, oldest first; none when the read fails.
+    #[track_caller]
     pub(crate) fn replay_through(
         &self,
         session_id: &str,
@@ -110,6 +113,7 @@ impl EventStore {
     }
 
     /// Like `replay_through`, with a failed read as an error.
+    #[track_caller]
     pub(crate) fn try_replay_through(
         &self,
         session_id: &str,
@@ -137,6 +141,7 @@ impl EventStore {
 
     /// The highest seq stored and the agent the last decodable
     /// `AgentSwitched` after `since` switched to, read in one snapshot.
+    #[track_caller]
     pub(crate) fn try_head_and_last_switch(
         &self,
         session_id: &str,
@@ -165,6 +170,7 @@ impl EventStore {
     }
 
     /// Up to `limit` events with `seq > since`, oldest first.
+    #[track_caller]
     pub fn replay_page(&self, session_id: &str, since: u64, limit: Option<usize>) -> ReplayPage {
         let page = self.page(session_id, SeqBound::After(since), Order::Asc, limit);
         trace!(
@@ -181,6 +187,7 @@ impl EventStore {
 
     /// Like `replay_page`, with the replay floor from the same snapshot. A failed read is an
     /// error, not an empty page.
+    #[track_caller]
     pub fn replay_page_with_floor(
         &self,
         session_id: &str,
@@ -211,6 +218,7 @@ impl EventStore {
     /// Up to `limit` events closest below `before`, oldest first. When older
     /// events remain, a leading partial turn is trimmed so pages start on a
     /// user turn boundary. A failed read is an empty page.
+    #[track_caller]
     pub fn replay_page_before(
         &self,
         session_id: &str,
@@ -225,6 +233,7 @@ impl EventStore {
     }
 
     /// Like `replay_page_before`, but a failed read is an error, not an empty page.
+    #[track_caller]
     pub fn try_replay_page_before(
         &self,
         session_id: &str,
@@ -268,6 +277,7 @@ impl EventStore {
     }
 
     /// Read one coherent retained page; `None` means the expected identity changed.
+    #[track_caller]
     pub(crate) fn retained_page(
         &self,
         session_id: &str,
@@ -351,6 +361,7 @@ impl EventStore {
         )))
     }
 
+    #[track_caller]
     fn page(
         &self,
         session_id: &str,
@@ -367,6 +378,7 @@ impl EventStore {
     }
 
     /// Read a page and run `extra` on the same snapshot connection.
+    #[track_caller]
     fn try_page_with<T>(
         &self,
         session_id: &str,
@@ -644,6 +656,81 @@ mod tests {
             let replay = store.replay_through("bounded", since, through);
             assert_eq!(seqs(&replay), expected);
             BOUNDED_ROWS.with(|count| assert_eq!(count.get(), expected.len()));
+        }
+    }
+
+    #[test]
+    fn legacy_prompt_errors_replay_without_rewriting_or_inventing_evidence() {
+        use crate::acp::state::test_support::{chunk, prompt, stopped};
+        use crate::acp::state::{AcpSessionId, AcpState, AgentName};
+        use crate::acp::transcript::{TranscriptModel, TranscriptRowKind};
+        let (_tmp, store) = open_store(1000);
+        for (id, json) in [
+            (
+                "missing",
+                r#"{"PromptRuntimeError":{"message":"request failed"}}"#,
+            ),
+            (
+                "null",
+                r#"{"PromptRuntimeError":{"message":"request failed","evidence":null}}"#,
+            ),
+        ] {
+            store
+                .record(
+                    id,
+                    1,
+                    &Event::AcpSessionAssigned {
+                        acp_session_id: "native-history".into(),
+                    },
+                )
+                .unwrap();
+            store.record(id, 2, &prompt("explicit request")).unwrap();
+            store
+                .record(id, 3, &chunk("partial output survives"))
+                .unwrap();
+            store.conn().execute(
+                "INSERT INTO acp_events (session_id, seq, event_json, created_at) VALUES (?1, 4, ?2, 0)",
+                rusqlite::params![id, json],
+            ).unwrap();
+            store.record(id, 5, &stopped("prompt_failed")).unwrap();
+            let replay = store.replay_page(id, 0, Some(10));
+            assert_eq!(replay.events.len(), 5);
+            assert!(matches!(
+                &replay.events[3].1,
+                Event::PromptRuntimeError { evidence: None, .. }
+            ));
+            let mut state =
+                AcpState::new(AcpSessionId(id.into()), AgentName("gemini".into()), None);
+            let mut transcript = TranscriptModel::new();
+            for (seq, event) in replay.events {
+                transcript.apply_event(seq, &event);
+                state.apply_event(seq, event).unwrap();
+            }
+            assert_eq!(state.sidebar_status(), crate::session::Status::Error);
+            assert!(!state.turn_active);
+            assert!(state.operation_error.is_none() && state.startup_error.is_none());
+            assert!(transcript
+                .rows()
+                .iter()
+                .any(|row| row.text == "partial output survives"));
+            assert!(transcript
+                .rows()
+                .iter()
+                .any(|row| row.kind == TranscriptRowKind::Notice
+                    && row.text.contains("request failed")));
+            assert!(!transcript
+                .rows()
+                .iter()
+                .any(|row| row.kind == TranscriptRowKind::EmptyOutput));
+            let retained: String = store
+                .conn()
+                .query_row(
+                    "SELECT event_json FROM acp_events WHERE session_id = ?1 AND seq = 4",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(retained, json);
         }
     }
 

@@ -39,8 +39,10 @@ pub(crate) use teardown::{RetirementResources, RetirementTarget};
 pub(crate) use agents::{
     apply_agent_command_override, command_override_for_spawn, Classified, SessionAgent,
 };
+pub(crate) use drain::container_remains;
+pub(crate) use launch::enabled_container;
 pub(crate) use launch::{declared_config_key, host_spawn_environment, with_durable_launch};
-pub use sink::{BroadcastSink, ChannelSink, Persisted};
+pub use sink::{BroadcastSink, ChannelSink, DrainWriteQueue, Persisted};
 
 /// Post-startup respawns allowed within `RESTART_WINDOW` before the session is parked.
 const MAX_RESPAWNS_IN_WINDOW: u32 = 3;
@@ -248,6 +250,7 @@ struct WorkerHandle {
     launch_epoch: u64,
     lease: Lease,
     native_session_id: Option<String>,
+    container: Option<String>,
 }
 
 impl From<WorkerStart> for AcpWorkerStart {
@@ -332,6 +335,8 @@ pub struct Supervisor<S: BroadcastSink> {
     force_respawn: SharedSet,
     /// Sessions whose worker failed before establishing a session.
     startup_failures: SharedSet,
+    /// Explicit starts that ended in a retry; the reconciler lets them past the container hold once more.
+    explicit_retries: SharedSet,
     /// Signalled once a worker has ended on a provider rate limit, so the reconciler reacts at once.
     rate_limit_wake: Arc<tokio::sync::Notify>,
     /// Sessions whose isolated native identity is not durable yet.
@@ -397,6 +402,7 @@ impl Drop for SwitchRequestGuard {
 struct StopCarry<'a> {
     carry_to: Option<&'a crate::acp::acp_client::CarriedPrompts>,
     terminal: StopTerminal,
+    initiator: Option<&'a str>,
 }
 
 /// Retains admission exclusion across purge preparation and committed stop requests.
@@ -654,6 +660,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             incompatible_binaries: Arc::default(),
             force_respawn: Arc::default(),
             startup_failures: Arc::default(),
+            explicit_retries: Arc::default(),
             rate_limit_wake: Arc::default(),
             pending_context_resets: Arc::default(),
             respawned_in_place: Arc::default(),
@@ -713,6 +720,14 @@ impl<S: BroadcastSink> Supervisor<S> {
         lock_recover(&self.startup_failures).drain().collect()
     }
 
+    pub fn note_explicit_retry(&self, session_id: &str) {
+        lock_recover(&self.explicit_retries).insert(session_id.to_string());
+    }
+
+    pub fn take_explicit_retries(&self) -> Vec<String> {
+        lock_recover(&self.explicit_retries).drain().collect()
+    }
+
     pub fn take_respawned_in_place(&self) -> Vec<String> {
         lock_recover(&self.respawned_in_place).drain().collect()
     }
@@ -766,6 +781,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             guard.remove(session_id);
         }
         lock_recover(&self.startup_failures).remove(session_id);
+        lock_recover(&self.explicit_retries).remove(session_id);
         lock_recover(&self.respawned_in_place).remove(session_id);
         lock_recover(&self.retired_through).remove(session_id);
         lock_recover(&self.orphan_stops).remove(session_id);
@@ -800,6 +816,13 @@ impl<S: BroadcastSink> Supervisor<S> {
         latest_seq_in(&self.next_seqs, session_id)
     }
 
+    /// Exclude sequence allocation while committing a decision based on the log.
+    pub(crate) fn with_sequence_lock<T>(&self, session_id: &str, f: impl FnOnce(u64) -> T) -> T {
+        let counter = session_seq(&self.next_seqs, session_id);
+        let last = lock_recover(&counter.next);
+        f(*last)
+    }
+
     /// Whether a publish holds the session's seq counter.
     #[cfg(test)]
     pub(crate) fn test_seq_counter_held(&self, session_id: &str) -> bool {
@@ -813,6 +836,10 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// replaced. Takes only its own lock, so it is safe under other locks.
     pub(crate) fn retired_through(&self, session_id: &str) -> Option<(u64, u64)> {
         lock_recover(&self.retired_through).get(session_id).copied()
+    }
+
+    pub(crate) fn current_lease(&self, session_id: &str) -> Option<Lease> {
+        lock_recover(&self.lifecycle).current_lease(session_id)
     }
 
     /// The running epoch, for a caller that must stop only that epoch.
@@ -934,6 +961,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             expected_lease,
             captured,
             StopTerminal::Publish,
+            None,
         )
         .await
     }
@@ -945,6 +973,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         expected_lease: Option<&Lease>,
         captured: bool,
         terminal: StopTerminal,
+        initiator: Option<&str>,
     ) -> StopRequestGuard {
         self.begin_stop_request_with_pending_cancellation(
             session_id,
@@ -955,6 +984,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             StopCarry {
                 carry_to: None,
                 terminal,
+                initiator,
             },
         )
         .await
@@ -976,6 +1006,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             StopCarry {
                 carry_to: Some(restart.carried()),
                 terminal: StopTerminal::Publish,
+                initiator: None,
             },
         )
         .await
@@ -997,6 +1028,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             StopCarry {
                 carry_to: None,
                 terminal: StopTerminal::Publish,
+                initiator: None,
             },
         )
         .await
@@ -1055,7 +1087,11 @@ impl<S: BroadcastSink> Supervisor<S> {
         expected_lease: Option<&Lease>,
         captured: bool,
         cancel_pending: bool,
-        StopCarry { carry_to, terminal }: StopCarry<'_>,
+        StopCarry {
+            carry_to,
+            terminal,
+            initiator,
+        }: StopCarry<'_>,
     ) -> StopRequestGuard {
         let mut stop_request = self.acquire_spawn_fence(session_id, true, cancel_pending);
         stop_request.cancelled_pending = {
@@ -1095,7 +1131,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 } else {
                     terminal
                 };
-                let cancelled = lifecycle.request_stop(session_id, reason, terminal);
+                let cancelled = lifecycle.request_stop(session_id, reason, initiator, terminal);
                 #[cfg(test)]
                 if let Some(hook) = self.carrier_snapshot_hook.lock().unwrap().take() {
                     hook();
@@ -1104,7 +1140,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                     let moved = carried.take();
                     if moved.is_empty() {
                         // The worker drained the carrier first: nothing ends the turn.
-                        lifecycle.request_stop(session_id, reason, original_terminal);
+                        lifecycle.request_stop(session_id, reason, initiator, original_terminal);
                     } else {
                         stop_request.terminal = StopTerminal::Handoff;
                     }
@@ -1251,6 +1287,14 @@ impl SupervisorError {
         let session_id = session_id.into();
         warn!(target: "acp.supervisor", %site, session = %session_id, "spawn cancelled");
         Self::SpawnCancelled(session_id)
+    }
+}
+
+fn try_lock_recover<T>(m: &std::sync::Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(lock) => Some(lock),
+        Err(std::sync::TryLockError::Poisoned(err)) => Some(err.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
     }
 }
 

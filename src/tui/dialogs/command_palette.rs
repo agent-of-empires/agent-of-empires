@@ -672,6 +672,10 @@ mod tests {
             ActionId::ToggleProjectPin,
             "only valid on a project header, reached via its context menu and `p`",
         ),
+        (
+            ActionId::ClearSessionFilter,
+            "only meaningful while the Filter dialog keeps rows out",
+        ),
     ];
 
     /// Drift guard in both directions: the palette is generated from

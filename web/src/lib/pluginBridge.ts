@@ -15,7 +15,8 @@ export type BridgeErrorCode =
 export type BridgeId = string | number;
 
 export interface BridgeRequest {
-  id: BridgeId;
+  /** Absent only on an input hint, which then gets no reply. */
+  id?: BridgeId;
   method: string;
   params: Record<string, unknown>;
 }
@@ -27,7 +28,29 @@ export type BridgeCall =
   | { method: "action"; action: string; params: Record<string, unknown>; sessionId?: string }
   | { method: "openSession"; sessionId: string; newTab: boolean }
   | { method: "session.archive" | "session.trash"; sessionId: string }
-  | { method: "session.contextMenu"; sessionId: string; x: number; y: number; items: PageMenuItem[] };
+  | { method: "session.contextMenu"; sessionId: string; x: number; y: number; items: PageMenuItem[] }
+  | {
+      method: "input.touch";
+      phase: "start" | "move" | "end" | "cancel";
+      x: number;
+      y: number;
+      time: number;
+      roomLeft: boolean;
+      roomRight: boolean;
+      selection: boolean;
+    }
+  | {
+      method: "input.key";
+      key: string;
+      code: string;
+      meta: boolean;
+      ctrl: boolean;
+      alt: boolean;
+      shift: boolean;
+      repeat: boolean;
+      typing: boolean;
+    }
+  | { method: "input.focus"; keyboard: boolean };
 
 /** A page-supplied entry appended to the host session menu; picking it resolves the call with its id. */
 export interface PageMenuItem {
@@ -54,9 +77,10 @@ export function parseRequest(data: unknown): BridgeRequest | null {
   if (!isRecord(data) || data.aoeBridge !== BRIDGE_VERSION) return null;
   const { id, method, params } = data;
   const validId = (isText(id) && id.length <= 128) || (typeof id === "number" && Number.isFinite(id));
-  if (!validId || !isText(method)) return null;
+  if (!isText(method)) return null;
+  if (!validId && !(id === undefined && method.startsWith("input."))) return null;
   if (params !== undefined && !isRecord(params)) return null;
-  return { id, method, params: params ?? {} };
+  return { ...(validId && { id }), method, params: params ?? {} };
 }
 
 type Parse = (params: Record<string, unknown>) => BridgeCall | null;
@@ -65,6 +89,16 @@ type Parse = (params: Record<string, unknown>) => BridgeCall | null;
 const TARGET_CAPS = ["session.read", "session.write"];
 
 const isCoord = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
+
+const isFiniteNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+
+const isBool = (v: unknown): v is boolean => typeof v === "boolean";
+
+const isBounded = (v: unknown, min: number, max: number): v is string =>
+  typeof v === "string" && v.length >= min && v.length <= max;
+
+const isPhase = (v: unknown): v is "start" | "move" | "end" | "cancel" =>
+  v === "start" || v === "move" || v === "end" || v === "cancel";
 
 const isMenuItem = (v: unknown): v is PageMenuItem =>
   isRecord(v) && isText(v.id) && v.id.length <= 128 && isText(v.label) && v.label.length <= 80;
@@ -110,6 +144,39 @@ const METHODS = new Map<string, { capabilities?: string[]; mutates?: boolean; pa
   ["session.trash", { capabilities: TARGET_CAPS, mutates: true, parse: sessionTarget("session.trash") }],
   // Not `mutates`: the user picks every action in the host's own menu, which applies the dashboard's modes itself.
   ["session.contextMenu", { capabilities: ["session.read"], parse: parseContextMenu }],
+  // Hints. The host applies its own tracker and shortcut table; a page cannot name the action.
+  [
+    "input.touch",
+    {
+      parse: ({ phase, x, y, time, roomLeft, roomRight, selection }) =>
+        isPhase(phase) &&
+        isFiniteNum(x) &&
+        isFiniteNum(y) &&
+        isFiniteNum(time) &&
+        isBool(roomLeft) &&
+        isBool(roomRight) &&
+        isBool(selection)
+          ? { method: "input.touch", phase, x, y, time, roomLeft, roomRight, selection }
+          : null,
+    },
+  ],
+  [
+    "input.key",
+    {
+      parse: ({ key, code, meta, ctrl, alt, shift, repeat, typing }) =>
+        isBounded(key, 1, 32) &&
+        isBounded(code, 0, 32) &&
+        isBool(meta) &&
+        isBool(ctrl) &&
+        isBool(alt) &&
+        isBool(shift) &&
+        isBool(repeat) &&
+        isBool(typing)
+          ? { method: "input.key", key, code, meta, ctrl, alt, shift, repeat, typing }
+          : null,
+    },
+  ],
+  ["input.focus", { parse: ({ keyboard }) => (isBool(keyboard) ? { method: "input.focus", keyboard } : null) }],
 ]);
 
 /** Validates params, then gates on the plugin's capabilities and the dashboard mode. */
@@ -142,7 +209,7 @@ export const bridgeError = (id: BridgeId, code: BridgeErrorCode, message: string
   error: { code, message },
 });
 
-export const bridgePush = (event: "context" | "theme" | "selection" | "link", data: unknown) => ({
+export const bridgePush = (event: "context" | "theme" | "selection" | "link" | "blur", data: unknown) => ({
   aoeBridge: BRIDGE_VERSION,
   event,
   data,

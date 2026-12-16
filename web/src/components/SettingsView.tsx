@@ -1,5 +1,7 @@
 /* eslint-disable react-refresh/only-export-components */
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { NavigationType } from "react-router-dom";
+import { Users } from "lucide-react";
 import { CARD, CAPTION, PHONE_BANNER_CARD } from "../lib/surfaces";
 
 import { useServerDown } from "../lib/connectionState";
@@ -58,13 +60,20 @@ import { safeGetItem, safeSetItem } from "../lib/safeStorage";
 import type { SettingsSearchHit } from "./settings/settingsSearchIndex";
 import { groupSidebar, type SidebarItem, type SidebarTab } from "./settings/settingsSidebar";
 import { revealSettingsAnchor } from "./settings/settingsSearchRows";
+import { WorktreePathPreview } from "./settings/WorktreePathPreview";
 import {
   CITYHALL_TAB_IDS,
   SETTINGS_GROUPS,
+  SLEEP_FIELDS,
   TRASH_FIELDS,
+  fieldShownOn,
   fieldsOnTab,
   pageForTabId,
+  sectionShownOn,
+  sectionsOnTab,
   settingsPage,
+  profileScopedPages,
+  showsEveryProfile,
   tabOf,
   type TabId,
 } from "./settings/settingsRoutes";
@@ -119,6 +128,7 @@ const CITYHALL_SIDEBAR: SidebarItem[] = CITYHALL_TAB_IDS.map((id) => page(id));
 // The `theme` fields CityHall's Theme drops; shared with `curateCityhallSchema`
 // below so the search index and the rendered pages cannot drift apart.
 const CITYHALL_THEME_HIDDEN = ["color_mode", "idle_decay_minutes"];
+const WORKTREE_NOTES = { path_template: (typed: string) => <WorktreePathPreview template={typed} /> };
 
 // Fields the CityHall settings search may surface: only sections whose tab is in
 // the curated sidebar, and within those only the fields the curated tabs
@@ -161,12 +171,18 @@ interface Props {
    *  advanced settings PATCH is closed server-side in this mode; theme and the
    *  surfaced fields write through their own endpoints. See #7. */
   cityhall?: boolean;
+  /** The Daemon's OS from `/api/about`; Linux-only sections show only for `"linux"`. */
+  daemonPlatform?: string;
   /** Opens the full Suggested sessions view, optionally on its Dismissed filter. */
   onOpenSuggestions?: (dismissed: boolean) => void;
   /** Opens Settings > Suggestions on one kind's preset editor. */
   presetFocus?: PresetFocus;
   /** The history entry shown (the router location's key). A row hit's reveal belongs to the entry its jump opened. */
   historyKey?: string;
+  /** How the router reached that entry: a replace keeps a page held on the fallback. */
+  navigationType?: NavigationType;
+  /** A sub-page a section opened on a phone: the header titles it, and its back returns to the section. */
+  subPage?: { label: string; back: string } | null;
 }
 
 const LAST_TAB_KEY = "aoe-settings-last-tab";
@@ -215,14 +231,22 @@ export function SettingsView({
   field,
   readOnly,
   cityhall = false,
+  daemonPlatform,
   onOpenSuggestions,
   presetFocus,
   historyKey,
+  navigationType,
+  subPage,
 }: Props) {
   const offline = useServerDown();
   const suggestions = useSuggestionsSnapshot();
-  // A failed load keeps the tab, so its error and Retry stay reachable.
-  const hasSuggestionProviders = (suggestions.snapshot?.providers.length ?? 0) > 0 || suggestions.failed;
+  const storedTab = safeGetItem(LAST_TAB_KEY);
+  const lastTab = storedTab === null ? undefined : pageForTabId(storedTab, cityhall);
+  // A failed load keeps the tab, so its error and Retry stay reachable; the page about to open stays while it loads.
+  const hasSuggestionProviders =
+    (suggestions.snapshot?.providers.length ?? 0) > 0 ||
+    suggestions.failed ||
+    (suggestions.snapshot === null && (tab === "suggestions" || (!tab && lastTab === "suggestions")));
   // Seed empty rather than "default" so the initial
   // useEffect-gated loadSettings doesn't fire a wasted
   // fetchSettings("default") against a profile that may not exist.
@@ -261,23 +285,29 @@ export function SettingsView({
   );
   const tabs = sidebar.filter((s): s is SidebarTab => s.kind === "tab");
   const allowedTab = (t: unknown): t is TabId => tabs.some((s) => s.id === t);
-  // No tab in the URL: mobile shows the section list, desktop reopens the last visited page,
-  // which a browser may still hold under an earlier tab's id.
-  const storedTab = safeGetItem(LAST_TAB_KEY);
-  const lastTab = storedTab === null ? undefined : pageForTabId(storedTab, cityhall);
-  const activeTab: TabId = allowedTab(tab) ? tab : allowedTab(lastTab) ? lastTab : "theme";
-  const showList = !allowedTab(tab);
   // A hand-written row hit, revealed once its tab shows the row. Any later navigation drops it, so a row that renders
   // after its fetch can't be revealed over a newer choice.
   const [anchorRequest, setAnchorRequest] = useState<{ id: string; tab: TabId } | null>(null);
   // Whether the jump's own history entry has opened; any entry after it, Back to the same tab included, drops it.
   const [anchorEntryOpened, setAnchorEntryOpened] = useState(false);
   const [seenHistoryKey, setSeenHistoryKey] = useState(historyKey);
+  const enteredAgain = seenHistoryKey !== historyKey && navigationType !== NavigationType.Replace;
   if (seenHistoryKey !== historyKey) {
     setSeenHistoryKey(historyKey);
     if (anchorRequest && !anchorEntryOpened) setAnchorEntryOpened(true);
     else if (anchorRequest) setAnchorRequest(null);
   }
+  // No usable tab in the URL: mobile shows the section list, desktop reopens the last visited page, which a browser
+  // may still hold under an earlier tab's id. That page is held until a navigation, so another window's pick doesn't
+  // swap the page in use. Replaces (a Profile switch, the redirects) aren't navigations.
+  const [held, setHeld] = useState<{ tab: string | null; page: TabId } | null>(null);
+  const holding = held !== null && held.tab === tab && !enteredAgain;
+  const usable = allowedTab(tab);
+  const fallback: TabId = holding && allowedTab(held.page) ? held.page : allowedTab(lastTab) ? lastTab : "theme";
+  if (usable && held) setHeld(null);
+  else if (!usable && (held?.tab !== tab || held?.page !== fallback)) setHeld({ tab, page: fallback });
+  const activeTab: TabId = usable ? tab : fallback;
+  const showList = !usable;
   const onSelectTab = useCallback(
     (next: TabId) => {
       setAnchorRequest(null);
@@ -298,6 +328,19 @@ export function SettingsView({
   // The phone's section list shows a short value on some rows; each loads only while that list is on screen.
   const wideViewport = useIsWideViewport();
   const phoneList = showList && !wideViewport;
+  const lastFocused = useRef<Element | null>(null);
+  const sidebarRef = useRef<HTMLElement>(null);
+  const sectionListRef = useRef<HTMLElement>(null);
+  const hadSuggestionsTab = useRef(hasSuggestionProviders);
+  // Withdrawing Suggestions removes its button or page; focus left there would fall to the body.
+  useLayoutEffect(() => {
+    const withdrawn = hadSuggestionsTab.current && !hasSuggestionProviders;
+    hadSuggestionsTab.current = hasSuggestionProviders;
+    if (!withdrawn || lastFocused.current?.isConnected !== false) return;
+    if (document.activeElement && document.activeElement !== document.body) return;
+    const nav = phoneList ? sectionListRef.current : sidebarRef.current;
+    nav?.querySelector<HTMLElement>(`[data-settings-tab="${activeTab}"]`)?.focus();
+  }, [hasSuggestionProviders, phoneList, activeTab]);
   const [deviceCount, setDeviceCount] = useState<number | null>(null);
   const [themeLabels, setThemeLabels] = useState<ReadonlyMap<string, string> | null>(null);
   useEffect(() => {
@@ -319,18 +362,12 @@ export function SettingsView({
   const [schemaError, setSchemaError] = useState<string | null>(null);
   // Search indexes the curated schema in CityHall mode, so it cannot offer a
   // field whose tab is hidden (the jump would clamp back to Theme).
-  const searchSchema = useMemo(() => (cityhall ? curateCityhallSchema(schema) : schema), [cityhall, schema]);
-  // Tabs holding a profile-overridable field; only these show the profile picker.
-  const profileScopedTabs = useMemo(
-    () =>
-      new Set(
-        schema
-          .filter((d) => d.profile_overridable && d.web_write.policy !== "local_only")
-          .map((d) => tabOf(d))
-          .filter(Boolean),
-      ),
-    [schema],
+  // It also leaves out fields in a section the Daemon's platform hides, as their page does.
+  const searchSchema = useMemo(
+    () => (cityhall ? curateCityhallSchema(schema) : schema).filter((d) => fieldShownOn(d, daemonPlatform)),
+    [cityhall, schema, daemonPlatform],
   );
+  const profileScopedTabs = useMemo(() => profileScopedPages(schema), [schema]);
   // Set when a settings-search hit is chosen: switch to the hit's tab and ask
   // the matching SchemaSection to scroll the field into view and highlight it.
   // The nonce bumps on every jump so re-selecting the same field (or jumping to
@@ -472,6 +509,8 @@ export function SettingsView({
   );
 
   const session = settings?.session ?? {};
+  const sectionValues = (section: string) =>
+    ((settings as Record<string, unknown> | null)?.[section] ?? {}) as Record<string, unknown>;
   const sandbox = settings?.sandbox ?? {};
   const worktree = settings?.worktree ?? {};
   const web = settings?.web ?? {};
@@ -573,7 +612,14 @@ export function SettingsView({
 
     switch (activeTab) {
       case "profiles":
-        return <ProfilesSection readOnly={readOnly} onRenamed={onServerAboutRefresh} />;
+        return (
+          <ProfilesSection
+            readOnly={readOnly}
+            onRenamed={onServerAboutRefresh}
+            editTabs={profileScopedTabs}
+            editTabsError={schemaError ? { message: schemaError, retry: () => void loadSchema() } : null}
+          />
+        );
 
       case "defaults": {
         const acp = settings?.acp ?? {};
@@ -598,8 +644,8 @@ export function SettingsView({
                   focusRequest={focusRequest}
                   values={session}
                   onSaveField={sendSave}
-                  hideFields={TRASH_FIELDS}
-                  advancedSubtitle="Idle auto-stop, sleep inhibit, session-id polling, and other session tuning."
+                  onlyFields={fieldsOnTab(schema, "session", "defaults")}
+                  advancedSubtitle="Session-id polling and other session tuning."
                 />
                 <div className="space-y-4">
                   <h4 className={CAPTION}>Structured view</h4>
@@ -615,6 +661,7 @@ export function SettingsView({
                     focusRequest={focusRequest}
                     values={acp}
                     onSaveField={sendSave}
+                    onlyFields={fieldsOnTab(schema, "acp", "defaults")}
                     // The acp section mirrors three fields into serverAbout, which
                     // ToolCards and the composer read live; refresh it after any acp
                     // save so those surfaces pick up the change without a reload.
@@ -659,17 +706,40 @@ export function SettingsView({
           </>
         );
 
-      case "worktrees":
+      case "worktrees": {
+        // Everyday worktree rows, then the two `session` rows the page shows, then the worktree Advanced fold.
+        const worktreeFields = schema.filter((d) => d.section === "worktree");
         return (
-          <SchemaSection
-            section="worktree"
-            schema={schema}
-            focusRequest={focusRequest}
-            values={worktree}
-            onSaveField={sendSave}
-            advancedSubtitle="Bare-repo and workspace path templates, branch cleanup, and submodules."
-          />
+          <div className="space-y-4">
+            <SchemaSection
+              section="worktree"
+              schema={schema}
+              focusRequest={focusRequest}
+              values={worktree}
+              onSaveField={sendSave}
+              onlyFields={worktreeFields.filter((d) => !d.advanced).map((d) => d.field)}
+              notes={WORKTREE_NOTES}
+            />
+            <SchemaSection
+              section="session"
+              schema={schema}
+              focusRequest={focusRequest}
+              values={session}
+              onSaveField={sendSave}
+              onlyFields={fieldsOnTab(schema, "session", "worktrees")}
+            />
+            <SchemaSection
+              section="worktree"
+              schema={schema}
+              focusRequest={focusRequest}
+              values={worktree}
+              onSaveField={sendSave}
+              onlyFields={worktreeFields.filter((d) => d.advanced).map((d) => d.field)}
+              advancedSubtitle="Bare repositories, workspaces, submodules"
+            />
+          </div>
         );
+      }
 
       case "theme":
         return (
@@ -680,6 +750,7 @@ export function SettingsView({
               focusRequest={focusRequest}
               values={settings?.theme ?? {}}
               onSaveField={saveThemeField}
+              onlyFields={fieldsOnTab(schema, "theme", "theme")}
               hideFields={cityhall ? CITYHALL_THEME_HIDDEN : undefined}
             />
             <FontSettings />
@@ -691,16 +762,18 @@ export function SettingsView({
           <div className="space-y-6">
             <div className="space-y-4">
               {schemaGuard() ??
-                (settings && (
-                  <SchemaSection
-                    section="web"
-                    schema={schema}
-                    focusRequest={focusRequest}
-                    values={web}
-                    onSaveField={sendSave}
-                    onlyFields={fieldsOnTab(schema, "web", "layout")}
-                  />
-                ))}
+                (settings &&
+                  sectionsOnTab(schema, "layout").map((section) => (
+                    <SchemaSection
+                      key={section}
+                      section={section}
+                      schema={schema}
+                      focusRequest={focusRequest}
+                      values={sectionValues(section)}
+                      onSaveField={sendSave}
+                      onlyFields={fieldsOnTab(schema, section, "layout")}
+                    />
+                  )))}
               <PanelsSettings />
             </div>
             <div className="space-y-4">
@@ -721,25 +794,59 @@ export function SettingsView({
           />
         );
 
-      case "idle-and-sleep":
+      case "idle-and-sleep": {
+        const sessionHere = fieldsOnTab(schema, "session", "idle-and-sleep");
         return (
-          <div className="space-y-4">
-            <div className="flex items-center gap-2">
-              <h4 className={CAPTION}>Keep Sessions running</h4>
-              <span className="rounded border border-dashed border-surface-600 px-1 font-mono text-[11px] text-text-secondary">
-                Linux only
-              </span>
+          <div className="space-y-6">
+            <div className="space-y-4">
+              <h4 className={CAPTION}>Idle</h4>
+              <SchemaSection
+                section="session"
+                schema={schema}
+                focusRequest={focusRequest}
+                values={session}
+                onSaveField={sendSave}
+                onlyFields={sessionHere.filter((f) => !SLEEP_FIELDS.includes(f))}
+              />
+              <SchemaSection
+                section="acp"
+                schema={schema}
+                focusRequest={focusRequest}
+                values={settings?.acp ?? {}}
+                onSaveField={sendSave}
+                onlyFields={fieldsOnTab(schema, "acp", "idle-and-sleep")}
+                onAfterSave={() => onServerAboutRefresh()}
+              />
             </div>
-            <SchemaSection
-              section="systemd"
-              schema={schema}
-              focusRequest={focusRequest}
-              values={settings?.systemd ?? {}}
-              onSaveField={sendSave}
-              advancedSubtitle="Per-session memory and task limits."
-            />
+            <div className="space-y-4">
+              <h4 className={CAPTION}>Sleep</h4>
+              <SchemaSection
+                section="session"
+                schema={schema}
+                focusRequest={focusRequest}
+                values={session}
+                onSaveField={sendSave}
+                onlyFields={sessionHere.filter((f) => SLEEP_FIELDS.includes(f))}
+                advancedSubtitle="When the computer may sleep again."
+              />
+            </div>
+            {/* Unknown until /api/about answers, so the section appears then rather than showing and vanishing. */}
+            {sectionShownOn("idle-and-sleep", "systemd", daemonPlatform) && (
+              <div className="space-y-4" data-testid="settings-keep-sessions-running">
+                <h4 className={CAPTION}>Keep Sessions running</h4>
+                <SchemaSection
+                  section="systemd"
+                  schema={schema}
+                  focusRequest={focusRequest}
+                  values={settings?.systemd ?? {}}
+                  onSaveField={sendSave}
+                  advancedSubtitle="The slice, and memory and process limits per Session."
+                />
+              </div>
+            )}
           </div>
         );
+      }
 
       case "updates":
         return (
@@ -944,11 +1051,20 @@ export function SettingsView({
   const introCandidate = introTab ?? activeTab;
   const introId = introsKnown && isSettingsIntroId(introCandidate) ? introCandidate : null;
   const introFolded = introId !== null && foldedIntros.has(introId);
-  const showProfilePicker = !cityhall && profileScopedTabs.has(activeTab);
+  const showProfilePicker = !cityhall && profileScopedTabs.includes(activeTab);
+  const showEveryProfile = !cityhall && showsEveryProfile(schema, activeTab);
+  const pageIntro = settingsPage(activeTab).intro;
 
   return (
     // On a wide screen the nav sits on the canvas and the section in a card, as a Session's views do.
-    <div className="flex-1 flex flex-col overflow-hidden bg-surface-900 md:bg-transparent">
+    <div
+      className="flex-1 flex flex-col overflow-hidden bg-surface-900 md:bg-transparent"
+      onFocus={(e) => (lastFocused.current = e.target)}
+      // A window losing focus keeps document.activeElement, so that blur keeps the control.
+      onBlur={(e) => {
+        if (document.activeElement !== e.target) lastFocused.current = null;
+      }}
+    >
       <SettingsHeader
         onClose={onClose}
         saving={saving}
@@ -958,13 +1074,15 @@ export function SettingsView({
         schemaLoading={schemaLoading}
         onSearchJump={handleSearchJump}
         onBackToList={showList ? undefined : onShowList}
-        sectionLabel={currentTabLabel}
+        sectionLabel={(!showList && subPage?.label) || currentTabLabel}
+        backLabel={!showList && subPage ? `Back to ${subPage.back}` : undefined}
       />
       {banner && <div className={`md:hidden mx-4 mb-3 ${PHONE_BANNER_CARD}`}>{banner}</div>}
 
       {/* Mobile: a grouped section list; picking one pushes its page. */}
       {showList && (
         <nav
+          ref={sectionListRef}
           data-testid="settings-section-list"
           className="md:hidden flex-1 overflow-y-auto px-4 pt-1 pb-3"
           style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
@@ -981,6 +1099,7 @@ export function SettingsView({
                 {group.tabs.map((item) => (
                   <button
                     key={item.id}
+                    data-settings-tab={item.id}
                     onClick={() => onSelectTab(item.id)}
                     className="w-full flex items-center gap-3 min-h-12 px-4 text-[16px] text-left text-text-primary cursor-pointer active:bg-surface-700/60 [&:not(:last-child)]:shadow-[inset_0_-1px_0_color-mix(in_srgb,var(--color-surface-600)_45%,transparent)]"
                   >
@@ -1010,7 +1129,7 @@ export function SettingsView({
       <div className={`flex-1 min-h-0 ${showList ? "hidden md:flex" : "flex"}`}>
         {/* Side tabs (desktop only) */}
         {/* Styled as the session sidebar is: quiet captions, and the open section a filled pill. */}
-        <nav className="hidden md:flex flex-col w-48 shrink-0 px-2 py-2 overflow-y-auto">
+        <nav ref={sidebarRef} className="hidden md:flex flex-col w-48 shrink-0 px-2 py-2 overflow-y-auto">
           {sidebar.map((item, i) =>
             item.kind === "divider" ? (
               <div
@@ -1022,6 +1141,7 @@ export function SettingsView({
             ) : (
               <button
                 key={item.id}
+                data-settings-tab={item.id}
                 onClick={() => onSelectTab(item.id)}
                 aria-current={activeTab === item.id ? "page" : undefined}
                 className={`flex items-center gap-2 px-3 py-1.5 rounded-md text-[13px] md:text-body text-left cursor-pointer transition-colors ${
@@ -1062,7 +1182,20 @@ export function SettingsView({
                   />
                 </div>
               )}
+              {showEveryProfile && (
+                <div
+                  data-testid="settings-every-profile"
+                  className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[13px]"
+                >
+                  <span className="inline-flex h-8 items-center gap-1.5 rounded-md border border-dashed border-surface-600 px-2.5 text-text-primary">
+                    <Users className="h-3.5 w-3.5 text-text-secondary" aria-hidden />
+                    Every Profile
+                  </span>
+                  <span className="text-text-secondary">{currentTabLabel} can't be customized per Profile.</span>
+                </div>
+              )}
             </div>
+            {pageIntro && <p className="-mt-3 text-[13.5px] leading-normal text-text-secondary">{pageIntro}</p>}
 
             {introId && !introFolded && <SettingsIntro key={introId} id={introId} onFold={() => foldIntro(introId)} />}
             {/* Keying on tab + profileEpoch remounts the content subtree on a
