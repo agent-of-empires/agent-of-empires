@@ -1368,6 +1368,9 @@ fn test_group_context_menu_new_session_project_mode_and_no_agents() {
 
     env.view.new_dialog = None;
     env.view.available_tools = AvailableTools::with_tools(&[]);
+    // Otherwise a Session start would install the bundled agent, which the form offers.
+    crate::session::config::update_config(|config| config.acp.auto_install_adapters = false)
+        .unwrap();
     env.view
         .dispatch_context_menu_action(ContextMenuAction::NewFromSelection);
     assert!(

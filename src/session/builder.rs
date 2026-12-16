@@ -1471,6 +1471,11 @@ pub mod structured {
         {
             return Ok(());
         }
+        if let Some(reason) = pinned_block(&command, config, host_environment) {
+            return Err(StructuredChoiceError::AdapterMissing(format!(
+                "{reason}. Or turn Structured off for a terminal session."
+            )));
+        }
         let hint = crate::acp::install_hints::install_hint_for(&command)
             .unwrap_or("install via your package manager and retry");
         Err(StructuredChoiceError::AdapterMissing(format!(
@@ -1528,23 +1533,6 @@ pub mod structured {
         Ok(spec.command)
     }
 
-    /// The adapter command a create with `agent` and no command override launches, for an
-    /// install offer that must fix the same binary the create checks.
-    pub fn launched_adapter_command(
-        agent: &str,
-        config: &crate::session::Config,
-    ) -> Option<String> {
-        let choice = StructuredChoice {
-            tool: agent,
-            agent_name: None,
-            command_override: "",
-            sandboxed: false,
-            project_path: None,
-            preparation_hooks: &|| false,
-        };
-        launched_adapter(&choice, agent, config).ok()
-    }
-
     /// Whether `agent` is ACP-capable and its adapter passes the create check, for the agent
     /// list. No launch directory is searched, so relative PATH entries pass and the list is
     /// never stricter than a create. `preparation_hooks` is the create's hook question.
@@ -1589,6 +1577,23 @@ pub mod structured {
         )
     }
 
+    /// Why a pinned adapter can't start here, `None` for one that can or isn't pinned.
+    fn pinned_block(
+        command: &str,
+        config: &crate::session::Config,
+        host_environment: &[(String, String)],
+    ) -> Option<String> {
+        crate::acp::adapters::is_bundled(command).then_some(())?;
+        // As at spawn: an inherited CLI override counts, and the configured pairs win.
+        let mut environment = crate::session::environment::inherited_host_env_for(config);
+        environment.extend_from_slice(host_environment);
+        crate::acp::adapters::pinned_launch_block(
+            command,
+            &environment,
+            config.acp.auto_install_adapters,
+        )
+    }
+
     fn adapter_reachable_with(
         command: &str,
         project_path: Option<&std::path::Path>,
@@ -1609,6 +1614,9 @@ pub mod structured {
             // directory that doesn't exist yet may still gain it.
             return command.contains("${")
                 || project_path.is_none_or(|cwd| !cwd.is_dir() || cwd.join(path).exists());
+        }
+        if crate::acp::adapters::is_bundled(command) {
+            return pinned_block(command, config, host_environment).is_none();
         }
         let app_dir = crate::session::get_app_dir().ok();
         if resolve_agent_command(command, app_dir.as_deref()).is_ok() {
@@ -2279,6 +2287,35 @@ mod tests {
                     "{label}: asked about hooks for a reachable adapter"
                 );
             }
+        }
+    }
+
+    /// A CLI override the Daemon passes on counts for a pinned adapter's create check, as
+    /// at spawn; one it doesn't pass on doesn't.
+    #[test]
+    #[serial_test::serial]
+    fn an_inherited_agent_cli_override_passes_the_structured_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let empty = tmp.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        let _home = crate::session::test_support::isolate_home(tmp.path())
+            .and_set("PATH", &empty)
+            .and_set("CODEX_PATH", tmp.path().join("codex"));
+        let _unset = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR"]);
+        let _fixed = crate::acp::acp_client::skip_fixed_search_dirs();
+        let choice = structured::StructuredChoice {
+            tool: "codex",
+            agent_name: None,
+            command_override: "",
+            sandboxed: false,
+            project_path: Some(tmp.path()),
+            preparation_hooks: &|| false,
+        };
+        for inherit in [true, false] {
+            let mut config = crate::session::Config::default();
+            config.session.inherit_host_environment = inherit;
+            let got = structured::validate_structured_choice_with(&choice, &config, &[], None);
+            assert_eq!(got.is_ok(), inherit, "inherit {inherit}: {got:?}");
         }
     }
 
