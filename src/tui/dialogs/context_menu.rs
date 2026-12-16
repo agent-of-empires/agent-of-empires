@@ -74,6 +74,7 @@ impl ContextMenuAction {
 struct ContextSourceLink {
     url: String,
     plugin_id: Option<String>,
+    revision: Option<u64>,
 }
 
 pub struct SessionMenuTarget {
@@ -229,14 +230,18 @@ impl ContextMenuDialog {
     }
 
     /// Adds rows that open the Session's associated records. Each entry is
-    /// `(label, url, publisher plugin id)`.
+    /// `(label, url, publisher plugin id, snapshot revision)`.
     pub fn with_source_links(
         mut self,
-        links: impl IntoIterator<Item = (String, String, Option<String>)>,
+        links: impl IntoIterator<Item = (String, String, Option<String>, Option<u64>)>,
     ) -> Self {
-        for (label, url, plugin_id) in links {
+        for (label, url, plugin_id, revision) in links {
             let index = self.source_links.len();
-            self.source_links.push(ContextSourceLink { url, plugin_id });
+            self.source_links.push(ContextSourceLink {
+                url,
+                plugin_id,
+                revision,
+            });
             self.items
                 .push((ContextMenuAction::OpenSource(index), label));
         }
@@ -285,11 +290,11 @@ impl ContextMenuDialog {
         self.source_links.get(index).map(|link| link.url.as_str())
     }
 
-    /// The record at `index` and the plugin that published it, if any.
-    pub fn source_link(&self, index: usize) -> Option<(&str, Option<&str>)> {
+    /// The record at `index`, its plugin publisher, and snapshot revision.
+    pub fn source_link(&self, index: usize) -> Option<(&str, Option<&str>, Option<u64>)> {
         self.source_links
             .get(index)
-            .map(|link| (link.url.as_str(), link.plugin_id.as_deref()))
+            .map(|link| (link.url.as_str(), link.plugin_id.as_deref(), link.revision))
     }
 
     pub fn is_read_only_session_menu(&self) -> bool {
@@ -648,6 +653,7 @@ mod tests {
                     format!("Open in Plugin: item {i}"),
                     format!("https://example.test/{i}"),
                     None,
+                    None,
                 )
             })
             .collect();
@@ -688,22 +694,24 @@ mod tests {
                 "Open in GitHub".to_string(),
                 "https://example.test/record".to_string(),
                 None,
+                None,
             ),
             (
                 "Open in Linear: ENG-1".to_string(),
                 "https://example.test/linear/1".to_string(),
                 Some("linear".to_string()),
+                Some(3),
             ),
         ]);
         assert_eq!(menu.source_url(0), Some("https://example.test/record"));
         assert_eq!(
             menu.source_link(0),
-            Some(("https://example.test/record", None))
+            Some(("https://example.test/record", None, None))
         );
         assert_eq!(menu.source_url(1), Some("https://example.test/linear/1"));
         assert_eq!(
             menu.source_link(1),
-            Some(("https://example.test/linear/1", Some("linear")))
+            Some(("https://example.test/linear/1", Some("linear"), Some(3)))
         );
         assert_eq!(menu.source_url(2), None);
         let items = menu.items_for_test();

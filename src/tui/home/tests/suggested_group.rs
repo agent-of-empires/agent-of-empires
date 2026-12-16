@@ -1332,6 +1332,7 @@ fn open_in_source_is_offered_for_a_session_started_from_a_suggestion() {
                 "Open in GitHub".to_string(),
                 "https://example.test/record".to_string(),
                 None,
+                None,
             )]),
         );
         env.view
@@ -1391,20 +1392,28 @@ fn open_in_source_is_offered_for_plugin_row_status_links() {
         "notifications": []
     }))
     .unwrap();
+    env.view.plugin_ui.snapshot.revisions.insert(
+        "gh".to_string(),
+        std::collections::BTreeMap::from([(id.clone(), 4)]),
+    );
+    env.view.plugin_ui.snapshot.revisions.insert(
+        "linear".to_string(),
+        std::collections::BTreeMap::from([(id.clone(), 2)]),
+    );
 
     let commands = env.view.selected_session_source_commands();
     assert_eq!(commands.len(), 2);
     assert_eq!(commands[0].title, "Open in GitHub: PR #42");
     assert!(matches!(
         commands[0].payload,
-        crate::tui::dialogs::PaletteAction::OpenPluginLink { ref plugin_id, ref url }
-            if plugin_id == "gh" && url == "https://example.test/pr/42"
+        crate::tui::dialogs::PaletteAction::OpenPluginLink { ref plugin_id, ref url, revision }
+            if plugin_id == "gh" && url == "https://example.test/pr/42" && revision == 4
     ));
     assert_eq!(commands[1].title, "Open in Linear: ENG-7");
     assert!(matches!(
         commands[1].payload,
-        crate::tui::dialogs::PaletteAction::OpenPluginLink { ref plugin_id, ref url }
-            if plugin_id == "linear" && url == "https://example.test/issue/7"
+        crate::tui::dialogs::PaletteAction::OpenPluginLink { ref plugin_id, ref url, revision }
+            if plugin_id == "linear" && url == "https://example.test/issue/7" && revision == 2
     ));
 
     let opened = recorded_opens(|| {
@@ -1422,11 +1431,13 @@ fn open_in_source_is_offered_for_plugin_row_status_links() {
                     "Open in GitHub: PR #42".to_string(),
                     "https://example.test/pr/42".to_string(),
                     Some("gh".to_string()),
+                    Some(4),
                 ),
                 (
                     "Open in linear: ENG-7".to_string(),
                     "https://example.test/issue/7".to_string(),
                     Some("linear".to_string()),
+                    Some(2),
                 ),
             ]),
         );
@@ -1454,6 +1465,7 @@ fn open_in_source_is_offered_for_plugin_row_status_links() {
                 "Open in linear: ENG-7".to_string(),
                 "https://example.test/issue/7".to_string(),
                 Some("linear".to_string()),
+                Some(2),
             )]),
         );
         env.view

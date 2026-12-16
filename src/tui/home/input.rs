@@ -5036,8 +5036,12 @@ impl HomeView {
                 self.open_link(&url);
                 None
             }
-            PaletteAction::OpenPluginLink { plugin_id, url } => {
-                if self.source_link_is_current(&url, Some(&plugin_id)) {
+            PaletteAction::OpenPluginLink {
+                plugin_id,
+                url,
+                revision,
+            } => {
+                if self.source_link_is_current(&url, Some(&plugin_id), Some(revision)) {
                     self.open_record_link(&url);
                 } else {
                     self.flash_status("That link is no longer available");
@@ -6205,7 +6209,9 @@ impl HomeView {
                             let links = self
                                 .session_source_links(inst)
                                 .into_iter()
-                                .map(|link| (link.menu_label(), link.url, link.plugin_id))
+                                .map(|link| {
+                                    (link.menu_label(), link.url, link.plugin_id, link.revision)
+                                })
                                 .collect::<Vec<_>>();
                             menu.with_mcp_access(id, inst.mcp_access)
                                 .with_source_links(links)
@@ -6277,10 +6283,11 @@ impl HomeView {
             .and_then(ContextMenuDialog::reach_target)
             .map(str::to_owned);
         let source_link = match action {
-            ContextMenuAction::OpenSource(index) => menu
-                .as_ref()
-                .and_then(|menu| menu.source_link(index))
-                .map(|(url, plugin_id)| (url.to_owned(), plugin_id.map(str::to_owned))),
+            ContextMenuAction::OpenSource(index) => menu.as_ref().and_then(|menu| {
+                menu.source_link(index).map(|(url, plugin_id, revision)| {
+                    (url.to_owned(), plugin_id.map(str::to_owned), revision)
+                })
+            }),
             _ => None,
         };
         if let Some(target) = menu.as_ref().and_then(ContextMenuDialog::session_target) {
@@ -6369,8 +6376,8 @@ impl HomeView {
             }
             ContextMenuAction::Fork => self.open_fork_from_selection(),
             ContextMenuAction::OpenSource(_) => {
-                if let Some((url, plugin_id)) = source_link {
-                    if self.source_link_is_current(&url, plugin_id.as_deref()) {
+                if let Some((url, plugin_id, revision)) = source_link {
+                    if self.source_link_is_current(&url, plugin_id.as_deref(), revision) {
                         self.open_record_link(&url);
                     } else {
                         self.flash_status("That link is no longer available");

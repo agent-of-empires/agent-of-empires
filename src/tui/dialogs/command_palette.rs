@@ -76,6 +76,7 @@ pub enum PaletteAction {
     OpenPluginLink {
         plugin_id: String,
         url: String,
+        revision: u64,
     },
     /// Open the running web dashboard in the browser.
     OpenWebDashboard,

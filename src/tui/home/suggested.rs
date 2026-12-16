@@ -15,6 +15,8 @@ pub(super) struct SessionSourceLink {
     pub label: String,
     /// The plugin that published a row status link, `None` for a suggestion source.
     pub plugin_id: Option<String>,
+    /// The snapshot revision of a plugin row status link.
+    pub revision: Option<u64>,
     pub url: String,
 }
 
@@ -199,6 +201,7 @@ impl HomeView {
                     provider: self.suggestions_feed.provider_label(&origin.provider_id),
                     label: String::new(),
                     plugin_id: None,
+                    revision: None,
                     url: url.to_owned(),
                 });
             }
@@ -224,6 +227,7 @@ impl HomeView {
                 provider: self.plugin_source_label(&link.plugin_id),
                 label: crate::tui::suggestions::plain_line(&link.label),
                 plugin_id: Some(link.plugin_id),
+                revision: Some(link.revision),
                 url: link.url,
             });
         }
@@ -232,16 +236,23 @@ impl HomeView {
 
     /// Whether `url` is still an associated-record link of the selected
     /// Session, published by `plugin_id` when that names a plugin.
-    pub(super) fn source_link_is_current(&self, url: &str, plugin_id: Option<&str>) -> bool {
+    pub(super) fn source_link_is_current(
+        &self,
+        url: &str,
+        plugin_id: Option<&str>,
+        revision: Option<u64>,
+    ) -> bool {
         let Some(id) = self.selected_session.as_deref() else {
             return false;
         };
         let Some(inst) = self.get_instance(id) else {
             return false;
         };
-        self.session_source_links(inst)
-            .iter()
-            .any(|link| link.url == url && link.plugin_id.as_deref() == plugin_id)
+        self.session_source_links(inst).iter().any(|link| {
+            link.url == url
+                && link.plugin_id.as_deref() == plugin_id
+                && (plugin_id.is_none() || link.revision == revision)
+        })
     }
 
     /// Display name for a plugin's row status links, sanitized for one line.
@@ -278,6 +289,7 @@ impl HomeView {
                     Some(plugin_id) => PaletteAction::OpenPluginLink {
                         plugin_id,
                         url: link.url,
+                        revision: link.revision.unwrap_or(0),
                     },
                     None => PaletteAction::OpenLink(link.url),
                 };

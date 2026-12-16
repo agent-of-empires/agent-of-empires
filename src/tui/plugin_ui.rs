@@ -225,6 +225,8 @@ pub struct SessionRowLink {
     pub url: String,
     /// The item's tooltip or text, empty when it has neither.
     pub label: String,
+    /// The publishing plugin's snapshot revision for this Session scope.
+    pub revision: u64,
 }
 
 /// Openable http(s) links from the Session's row-badge and row-column entries,
@@ -248,6 +250,12 @@ pub fn session_row_links(
         if !eligible(&entry.plugin_id) {
             continue;
         }
+        let revision = snapshot
+            .revisions
+            .get(&entry.plugin_id)
+            .and_then(|scopes| scopes.get(session_id))
+            .copied()
+            .unwrap_or(0);
         let mut push = |href: Option<&Value>, label: Option<&Value>| {
             let Some(href) = href.and_then(Value::as_str) else {
                 return;
@@ -265,6 +273,7 @@ pub fn session_row_links(
                 plugin_id: entry.plugin_id.clone(),
                 url: href.to_string(),
                 label,
+                revision,
             });
         };
         if let Some(items) = entry.payload.get("items").and_then(Value::as_array) {
@@ -1047,7 +1056,7 @@ mod tests {
 
     #[test]
     fn session_row_links_reads_badges_and_columns_for_exact_session() {
-        let snap = snapshot(
+        let mut snap = snapshot(
             json!([
                 {"plugin_id":"no-open","slot":"row-badge","id":"denied","session_id":"s1","payload":{"text":"hidden","href":"https://example.test/pr/1"}},
                 {"plugin_id":"gh","slot":"row-badge","id":"pr","session_id":"s1","payload":{"items":[
@@ -1061,9 +1070,17 @@ mod tests {
             ]),
             json!([]),
         );
+        snap.revisions.insert(
+            "gh".to_string(),
+            std::collections::BTreeMap::from([("s1".to_string(), 4)]),
+        );
+        snap.revisions.insert(
+            "linear".to_string(),
+            std::collections::BTreeMap::from([("s1".to_string(), 2)]),
+        );
         let got: Vec<_> = session_row_links(&snap, "s1", |plugin_id| plugin_id != "no-open")
             .into_iter()
-            .map(|link| (link.plugin_id, link.url, link.label))
+            .map(|link| (link.plugin_id, link.url, link.label, link.revision))
             .collect();
         assert_eq!(
             got,
@@ -1071,17 +1088,20 @@ mod tests {
                 (
                     "gh".to_string(),
                     "https://example.test/pr/1".to_string(),
-                    "PR #1".to_string()
+                    "PR #1".to_string(),
+                    4
                 ),
                 (
                     "gh".to_string(),
                     "https://example.test/pr/2".to_string(),
-                    "\u{2713}".to_string()
+                    "\u{2713}".to_string(),
+                    4
                 ),
                 (
                     "linear".to_string(),
                     "https://example.test/issue/2".to_string(),
-                    "ENG-42".to_string()
+                    "ENG-42".to_string(),
+                    2
                 ),
             ]
         );
