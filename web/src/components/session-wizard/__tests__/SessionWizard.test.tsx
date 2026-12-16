@@ -459,6 +459,19 @@ describe("SessionWizard structured view payload", () => {
     });
   });
 
+  it("falls back from a default agent the remote Daemon holds inactive", async () => {
+    vi.mocked(fetchSettings).mockResolvedValueOnce({ session: { default_tool: "grok" }, sandbox: {} } as never);
+    vi.mocked(fetchProfileAgents).mockResolvedValue([
+      agent("grok", { kind: "plugin", installed: false, held_by_remote: true }),
+      agent("claude"),
+    ]);
+    renderWizard({ path: "/tmp/proj" });
+    await waitFor(() => expect(screen.getByTestId("wizard-agent-row").textContent).toContain("claude"));
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalled());
+    expect(payload().tool).toBe("claude");
+  });
+
   it("drops the previous agent's model and effort after switching agent", async () => {
     vi.mocked(fetchSettings).mockResolvedValueOnce({
       session: { default_tool: "opencode" },
@@ -483,8 +496,14 @@ describe("SessionWizard structured view payload", () => {
 });
 
 describe("SessionWizard last tool memory", () => {
-  it("falls back to claude when the stored tool is not an available agent", async () => {
-    localStorage.setItem("aoe-acp-last-tool", "ghost");
+  const held = agent("grok", { kind: "plugin", installed: false, held_by_remote: true });
+  it.each([
+    ["is not listed", "ghost", [held, agent("claude")]],
+    ["is held inactive by the remote Daemon", "grok", [held, agent("claude")]],
+    ["is the only listed agent and is held", "grok", [held]],
+  ])("falls back to claude when the stored tool %s", async (_case, stored, agents) => {
+    vi.mocked(fetchProfileAgents).mockResolvedValue(agents);
+    localStorage.setItem("aoe-acp-last-tool", stored);
     renderWizard({ path: "/tmp/proj" });
     await launch();
     await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));

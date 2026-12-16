@@ -262,6 +262,7 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
             event_store: event_store.clone(),
             control_cache: acp_control_cache.clone(),
         },
+        tokio_util::sync::CancellationToken::new(),
     ));
     let shutdown = session_service.work.shutdown.clone();
     let mut state = AppState {
