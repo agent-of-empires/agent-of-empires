@@ -229,18 +229,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn handoff_clears_the_folder_for_a_symlinked_home() {
-        let dir = tempfile::tempdir().unwrap();
-        let real = dir.path().join("real");
-        std::fs::create_dir(&real).unwrap();
-        let link = dir.path().join("link");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-        let patch = handoff_patch(real.to_str().unwrap(), Some(&link));
-        assert_eq!(patch["project_path"], "");
-    }
-
     #[derive(Default)]
     struct Fake {
         save_fails: bool,

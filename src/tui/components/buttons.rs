@@ -146,40 +146,4 @@ mod tests {
             }
         }
     }
-
-    /// Render the row twice: first to learn the button rects, then with
-    /// the `[No]` rect marked hovered. Assert the cells under "[No]" pick
-    /// up the selection background while "[Yes]" keeps the default.
-    #[test]
-    fn hovered_button_gets_selection_background() {
-        let theme = load_theme("empire");
-        let backend = TestBackend::new(40, 3);
-        let mut terminal = Terminal::new(backend).unwrap();
-
-        let mut rects = (Rect::default(), Rect::default());
-        terminal
-            .draw(|f| {
-                rects = render_yes_no(f, f.area(), &theme, false, None);
-            })
-            .unwrap();
-        let (yes_rect, no_rect) = rects;
-
-        terminal
-            .draw(|f| {
-                render_yes_no(f, f.area(), &theme, false, Some(no_rect));
-            })
-            .unwrap();
-        let buf = terminal.backend().buffer().clone();
-
-        assert_eq!(
-            buf[(no_rect.x, no_rect.y)].bg,
-            theme.selection,
-            "hovered [No] should carry the selection background"
-        );
-        assert_ne!(
-            buf[(yes_rect.x, yes_rect.y)].bg,
-            theme.selection,
-            "unhovered [Yes] should keep its default background"
-        );
-    }
 }

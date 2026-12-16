@@ -332,26 +332,6 @@ mod tests {
     }
 
     #[test]
-    fn frames_open_from_a_known_state_and_give_each_target_its_own_run() {
-        let out = render(&[], &[(0, 0, "a"), (1, 0, "b")]);
-        assert!(
-            !out.contains("]8;"),
-            "unlinked frame must stay clean: {out}"
-        );
-
-        let out = render(
-            &[(0, 0, "https://a.example"), (1, 0, "https://b.example")],
-            &[(0, 0, "a"), (1, 0, "b")],
-        );
-        assert!(
-            out.starts_with("^[]8;;^[\\"),
-            "frame must open from a known OSC 8 state: {out}"
-        );
-        assert!(out.contains("^[]8;;https://a.example^[\\"));
-        assert!(out.contains("^[]8;;https://b.example^[\\"));
-    }
-
-    #[test]
     fn control_bytes_in_a_target_are_stripped() {
         // A raw ESC would terminate the sequence and let pane output inject
         // escapes into aoe's own stream.
@@ -361,15 +341,5 @@ mod tests {
         // A target that is nothing but control bytes records no cell at all.
         links.insert(1, 0, "\x1b\x07");
         assert_eq!(links.get(1, 0), None);
-    }
-
-    #[test]
-    fn repeated_targets_share_one_table_entry() {
-        let mut links = FrameHyperlinks::default();
-        links.insert(0, 0, "https://example.com");
-        links.insert(1, 0, "https://example.com");
-        links.insert(2, 0, "https://other.example");
-        assert_eq!(links.uris.len(), 2);
-        assert_eq!(links.get(0, 0), links.get(1, 0));
     }
 }

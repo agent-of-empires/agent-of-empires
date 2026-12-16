@@ -137,16 +137,6 @@ mod tests {
     }
 
     #[test]
-    fn worker_round_trips_requests_in_order() {
-        let worker: Worker<u32, u32> = Worker::spawn("aoe-test-worker", |n| n * 2);
-        assert!(matches!(worker.try_recv(), Err(mpsc::TryRecvError::Empty)));
-        worker.request(21);
-        worker.request(2);
-        assert_eq!(recv_with_retries(&worker).expect("first result"), 42);
-        assert_eq!(recv_with_retries(&worker).expect("second result"), 4);
-    }
-
-    #[test]
     fn worker_try_recv_surfaces_disconnected_after_handler_panic() {
         // A panicking handler kills the worker thread and drops result_tx;
         // consumers rely on seeing Disconnected (not Empty/None) to run

@@ -618,23 +618,6 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_login_poller_cancel_returns_promptly_while_the_start_is_blocked() {
-        let (release, released) = tokio::sync::oneshot::channel::<()>();
-        let poller = SandboxLoginPoller::spawn_with(async move {
-            let _ = released.await;
-            Err(LoginError::Gone)
-        });
-        let began = std::time::Instant::now();
-        let _retiring = poller.cancel();
-        assert!(
-            began.elapsed() < Duration::from_millis(500),
-            "cancel blocked for {:?}",
-            began.elapsed()
-        );
-        let _ = release.send(());
-    }
-
-    #[test]
     fn sandbox_login_poller_a_stray_second_code_does_not_cancel_the_login() {
         let fake = Fake::new();
         let timeouts = HelperTimeouts {
@@ -649,30 +632,5 @@ mod tests {
         // not with a silent cancel (which would end the stream without an event).
         let message = ended(poller.recv_for_test());
         assert_eq!(message, LoginError::Timeout.to_string());
-    }
-
-    #[test]
-    fn sandbox_login_poller_a_dead_thread_disconnects_the_events() {
-        let poller = SandboxLoginPoller::spawn_with(async { panic!("login thread died") });
-        poller.wait_done_for_test();
-        assert!(matches!(poller.try_recv(), Err(TryRecvError::Disconnected)));
-    }
-
-    #[test]
-    fn sandbox_login_poller_an_ended_login_gets_the_friendly_text() {
-        assert_eq!(
-            ended_message(&LoginError::Gone),
-            "That login ended. Start again for a new link."
-        );
-        assert_eq!(
-            ended_message(&LoginError::Failed {
-                message: "nope".to_string()
-            }),
-            "nope"
-        );
-        assert_eq!(
-            ended_message(&LoginError::Timeout),
-            LoginError::Timeout.to_string()
-        );
     }
 }

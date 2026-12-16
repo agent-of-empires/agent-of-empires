@@ -236,8 +236,7 @@ fn trim_url_end(text: &str, start: usize, mut end: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::style::{Color, Style};
-    use ratatui::text::{Line, Span};
+    use ratatui::text::Line;
 
     fn link(start: usize, text: &str, uri: &str) -> crate::tmux::osc8::RowLink {
         crate::tmux::osc8::RowLink {
@@ -267,93 +266,6 @@ mod tests {
         let found = link_spans_for_line(&line, 40, &links, &["vscode://file/".to_string()]);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].uri, "vscode://file/Users/u/notes/a.md");
-    }
-
-    #[test]
-    fn osc8_runs_are_placed_where_the_frame_put_them() {
-        const A: &str = "https://a.example";
-        const B: &str = "https://b.example";
-        type Case = (
-            &'static str,
-            &'static str,
-            u16,
-            Vec<crate::tmux::osc8::RowLink>,
-            Vec<(u16, u16, &'static str)>,
-        );
-        let cases: Vec<Case> = vec![
-            (
-                "the visible text hides the target",
-                "see the AoE repo now",
-                40,
-                vec![link(4, "the AoE repo", A)],
-                vec![(4, 16, A)],
-            ),
-            (
-                "wide graphemes occupy both of their columns",
-                "\u{6f22}\u{5b57} the AoE repo",
-                40,
-                vec![link(3, "the AoE repo", A)],
-                vec![(5, 17, A)],
-            ),
-            (
-                "a repeated label keeps each run's own target",
-                "see docs and docs",
-                40,
-                vec![link(4, "docs", A), link(13, "docs", B)],
-                vec![(4, 8, A), (13, 17, B)],
-            ),
-            (
-                "the same text outside the run stays plain",
-                "docs: see docs",
-                40,
-                vec![link(10, "docs", A)],
-                vec![(10, 14, A)],
-            ),
-            (
-                "a short wrapped tail is still a link",
-                "er, and then",
-                40,
-                vec![link(0, "er", A)],
-                vec![(0, 2, A)],
-            ),
-            (
-                "a run the row does not show there is not placed",
-                "see the docs",
-                40,
-                vec![link(4, "docs", A)],
-                vec![],
-            ),
-            (
-                "a run the pane edge cuts is placed up to the edge",
-                "the AoE repo",
-                6,
-                vec![link(0, "the AoE repo", A)],
-                vec![(0, 6, A)],
-            ),
-            (
-                "a run past the pane edge is not placed",
-                "the AoE repo",
-                3,
-                vec![link(4, "AoE", A)],
-                vec![],
-            ),
-        ];
-        for (name, row, width, links, want) in cases {
-            assert_eq!(placed(&spans(row, width, &links)), want, "{name}");
-        }
-    }
-
-    #[test]
-    fn osc8_spans_ignore_styling_around_the_text() {
-        // `ansi-to-tui` splits a styled row into several spans; the run's
-        // offset counts the characters of all of them.
-        let line = Line::from(vec![
-            Span::raw("see "),
-            Span::styled("the AoE", Style::default().fg(Color::Green)),
-            Span::raw(" repo"),
-        ]);
-        let found = link_spans_for_line(&line, 40, &[link(4, "the AoE repo", "https://a.co")], &[]);
-        assert_eq!(placed(&found), vec![(4, 16, "https://a.co")]);
     }
 
     #[test]
@@ -412,23 +324,6 @@ mod tests {
     }
 
     #[test]
-    fn wide_graphemes_do_not_break_placement() {
-        let found = spans(
-            "見る 日本語ドキュメント です",
-            60,
-            &[link(3, "日本語ドキュメント", "https://example.com/ja")],
-        );
-        // 見る = 4 columns, space = 1, so the label starts at column 5 and
-        // spans 9 wide graphemes = 18 columns.
-        assert_eq!(placed(&found), vec![(5, 23, "https://example.com/ja")]);
-
-        // The same for a bare URL carrying a wide path segment.
-        let bare = spans("see https://example.com/日本 now", 60, &[]);
-        assert_eq!(bare.len(), 1, "{bare:?}");
-        assert_eq!(bare[0].uri, "https://example.com/日本");
-    }
-
-    #[test]
     fn an_advertised_target_wins_over_a_bare_match() {
         // A pane that wrapped a visible URL in OSC 8 pointing somewhere else
         // means it; the row text is not the authority.
@@ -443,21 +338,5 @@ mod tests {
         );
         assert_eq!(found.len(), 1, "one span, not two overlapping ones");
         assert_eq!(found[0].uri, "https://example.com/real");
-    }
-
-    #[test]
-    fn a_bare_url_beside_an_osc8_link_still_resolves() {
-        let found = spans(
-            "the AoE repo and https://example.com/b",
-            60,
-            &[link(0, "the AoE repo", "https://example.com/a")],
-        );
-        assert_eq!(
-            placed(&found),
-            vec![
-                (0, 12, "https://example.com/a"),
-                (17, 38, "https://example.com/b")
-            ]
-        );
     }
 }

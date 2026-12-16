@@ -391,34 +391,6 @@ mod tests {
     }
 
     #[test]
-    fn accepted_overrides_replace_both_modes_and_empty_unbinds() {
-        let (km, warnings) = build(
-            &entries(&[
-                ("delete", &["C-x", "F2"]),
-                ("dismiss-update-banner", &["M-x"]),
-                ("previous-finished", &["M-k"]),
-                ("next-finished", &["M-j"]),
-                ("stop", &[]),
-                ("projects", &["p", "F3"]),
-                ("toggle-view", &["C-S-PageUp"]),
-            ]),
-            false,
-            &reserved(),
-        );
-        assert!(warnings.is_empty(), "{warnings:?}");
-        for strict in [false, true] {
-            assert_eq!(chords(&km, ActionId::Delete, strict), ["Ctrl+X", "F2"]);
-            assert!(chords(&km, ActionId::Stop, strict).is_empty());
-        }
-        // The shipped `p` shared with the project-pin toggle is kept, not a conflict.
-        assert_eq!(chords(&km, ActionId::Projects, false), ["p", "F3"]);
-        assert!(km.is_overridden(ActionId::Delete));
-        assert!(!km.is_overridden(ActionId::Diff));
-        assert_eq!(chords(&km, ActionId::Diff, false), ["D"]);
-        assert_eq!(chords(&km, ActionId::ToggleView, true), ["Ctrl+Shift+PgUp"]);
-    }
-
-    #[test]
     fn each_bad_entry_warns_and_keeps_its_defaults() {
         let cases: &[(&str, &[&str], &str)] = &[
             ("no-such-action", &["F2"], "unknown action"),

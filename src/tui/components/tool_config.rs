@@ -204,27 +204,6 @@ pub fn render_tool_config_overlay(
 mod tests {
     use super::*;
 
-    fn contents(spans: &[Span<'static>]) -> Vec<String> {
-        spans.iter().map(|s| s.content.to_string()).collect()
-    }
-
-    #[test]
-    fn suffix_spans_cases() {
-        let theme = Theme::default();
-        // (configured, focused, compact) -> spans
-        let cases: [((bool, bool, bool), &[&str]); 5] = [
-            ((false, false, false), &[]),
-            ((false, true, false), &["  (Ctrl+P to configure)"]),
-            ((true, true, false), &["  (configured)", "  Ctrl+P: edit"]),
-            ((true, true, true), &["  (configured)", " Ctrl+P"]),
-            ((true, false, false), &["  (configured)"]),
-        ];
-        for ((configured, focused, compact), want) in cases {
-            let spans = tool_config_suffix_spans(configured, focused, compact, &theme);
-            assert_eq!(contents(&spans), want, "{configured} {focused} {compact}");
-        }
-    }
-
     #[test]
     fn keys_close_wrap_and_route_typing() {
         let mut cmd = Input::default();

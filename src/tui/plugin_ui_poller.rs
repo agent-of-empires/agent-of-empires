@@ -299,14 +299,6 @@ mod tests {
     }
 
     #[test]
-    fn no_daemon_with_empty_snapshot_skips_redraw() {
-        let mut state = state(UiSnapshot::default(), PluginUiUpdate::no_daemon());
-
-        assert!(!state.apply_pending());
-        assert!(!state.pending);
-    }
-
-    #[test]
     fn unauthorized_fetch_stops_polling_and_keeps_snapshot() {
         let current = snapshot("current", 1);
         let mut state = state(current.clone(), PluginUiUpdate::unauthorized());

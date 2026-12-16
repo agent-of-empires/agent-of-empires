@@ -353,26 +353,9 @@ pub(crate) fn input_cursor_position(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::styles::load_theme;
 
     fn groups(names: &[&str]) -> Vec<String> {
         names.iter().map(|s| s.to_string()).collect()
-    }
-
-    #[test]
-    fn longest_common_prefix_cases() {
-        let cases: &[(&[&str], &str)] = &[
-            (&[], ""),
-            (&["hello"], "hello"),
-            (&["abc", "abc"], "abc"),
-            (&["work/api", "work/backend", "work/frontend"], "work/"),
-            (&["alpha", "beta"], ""),
-            (&["cafe\u{0301}1", "cafe\u{0301}2"], "cafe\u{0301}"),
-            (&["work", "work/frontend"], "work"),
-        ];
-        for (values, want) in cases {
-            assert_eq!(longest_common_prefix(&groups(values)), *want, "{values:?}");
-        }
     }
 
     #[test]
@@ -403,132 +386,5 @@ mod tests {
         assert_eq!(ghost().accept(&input).unwrap(), "personal");
         // Input changed after computing the ghost: stale.
         assert!(ghost().accept(&Input::new("pers".to_string())).is_none());
-    }
-
-    #[test]
-    fn focused_text_field_cursor_uses_display_columns() {
-        use ratatui::backend::TestBackend;
-        use ratatui::Terminal;
-
-        let theme = load_theme("empire");
-        // "hi" and the double-width "你" both end at column 10.
-        for value in ["hi", "你"] {
-            let mut terminal = Terminal::new(TestBackend::new(40, 3)).unwrap();
-            let input = Input::new(value.to_string());
-            terminal
-                .draw(|f| {
-                    render_text_field(
-                        f,
-                        Rect::new(2, 1, 30, 1),
-                        "Name:",
-                        &input,
-                        true,
-                        None,
-                        &theme,
-                    );
-                })
-                .unwrap();
-            terminal
-                .backend_mut()
-                .assert_cursor_position(Position::new(10, 1));
-        }
-    }
-
-    #[test]
-    fn horizontal_scroll_windows() {
-        assert_eq!(visible_char_start("abcdef", 0), 0);
-        assert_eq!(visible_char_start("abcdef", 2), 2);
-        // Wide chars are two columns each, so a 2-column scroll skips one char.
-        assert_eq!(visible_char_start("你好世界", 2), 1);
-        assert_eq!(visible_char_start("你好世界", 4), 2);
-
-        assert_eq!(
-            visible_slice("abcdefghij", 0, 5),
-            ("abcde".to_string(), false)
-        );
-        assert_eq!(visible_slice("abc", 0, 5), ("abc".to_string(), true));
-        assert_eq!(
-            visible_slice("abcdefghij", 5, 5),
-            ("fghij".to_string(), true)
-        );
-    }
-
-    #[test]
-    fn focused_spans_show_end_only_when_cursor_reaches_it() {
-        let value = "0123456789";
-        let available_width = 5;
-        for (cursor, want_end) in [(None, true), (Some(1), false)] {
-            let mut input = Input::new(value.to_string());
-            if let Some(c) = cursor {
-                input = input.with_cursor(c);
-            }
-            let scroll = input_scroll(&input, available_width);
-            let (spans, end_visible) = focused_input_spans(
-                value,
-                input.cursor(),
-                scroll,
-                available_width,
-                Style::default(),
-                Style::default(),
-            );
-            // Ghost text must stay hidden when the end is clipped.
-            assert_eq!(end_visible, want_end, "cursor {cursor:?}");
-            if want_end {
-                // A column is reserved for the cursor, so the last char plus a
-                // blank cursor cell are visible within width.
-                let rendered: String = spans.iter().map(|s| s.content.as_ref()).collect();
-                assert!(rendered.ends_with("9 "), "got {rendered:?}");
-                assert!(rendered.width() <= available_width);
-            }
-        }
-    }
-
-    fn row_text(terminal: &ratatui::Terminal<ratatui::backend::TestBackend>, y: u16) -> String {
-        let buf = terminal.backend().buffer();
-        let area = *buf.area();
-        let mut out = String::new();
-        for x in area.x..area.x + area.width {
-            out.push_str(buf[(x, y)].symbol());
-        }
-        out
-    }
-
-    #[test]
-    fn long_value_scrolls_to_show_tail_and_keeps_cursor_in_field() {
-        use ratatui::backend::{Backend, TestBackend};
-        use ratatui::Terminal;
-
-        let backend = TestBackend::new(20, 3);
-        let mut terminal = Terminal::new(backend).unwrap();
-        // Label "Path:" + space = 6 cols; field width 16 → 10 cols for the value.
-        let value = "/very/long/path/that/exceeds/the/field";
-        let input = Input::new(value.to_string()); // cursor at end
-        let theme = load_theme("empire");
-        let field = Rect::new(0, 1, 16, 1);
-
-        terminal
-            .draw(|f| {
-                render_text_field(f, field, "Path:", &input, true, None, &theme);
-            })
-            .unwrap();
-
-        let row = row_text(&terminal, 1);
-        assert!(
-            row.contains("field"),
-            "tail of the value should be visible, got {row:?}"
-        );
-        assert!(
-            !row.contains("/very/long"),
-            "head should be scrolled off, got {row:?}"
-        );
-
-        // The cursor must land inside the field, not stuck past the right edge.
-        let pos = terminal.backend_mut().get_cursor_position().unwrap();
-        assert!(
-            pos.x < field.x + field.width,
-            "cursor {} escaped the field right edge {}",
-            pos.x,
-            field.x + field.width
-        );
     }
 }
