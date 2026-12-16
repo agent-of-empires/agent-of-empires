@@ -4726,6 +4726,11 @@ async fn resolve_approval_pane_wake_failure_returns_503_with_code() {
         .await;
     assert_eq!(first.status(), StatusCode::NO_CONTENT);
     fixture.pane.as_ref().unwrap().0.kill().unwrap();
+    // A restart loses the confirmed-wake record, so the retry attempts delivery again.
+    fixture
+        .state
+        .pane_approvals
+        .mark_unwoken(&fixture.id, &fixture.nonce);
 
     let retry = fixture
         .answer(crate::acp::protocol::ApprovalDecisionWire::Allow)
