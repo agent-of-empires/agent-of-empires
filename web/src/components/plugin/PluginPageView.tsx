@@ -1,14 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ChevronLeft, ExternalLink, Maximize2, Minimize2, PanelBottom, X } from "lucide-react";
-import {
-  fetchPluginUiState,
-  fetchPluginSessions,
-  invokePluginAction,
-  mintPluginPageTicket,
-  setSessionArchive,
-  trashSession,
-} from "../../lib/api";
+import { mintPluginPageTicket } from "../../lib/api";
 import {
   BRIDGE_VERSION,
   BridgeRefusal,
@@ -19,14 +12,19 @@ import {
   resolveRequest,
   themePayload,
   type BridgeCall,
+  type BridgeId,
 } from "../../lib/pluginBridge";
+import { runCall, type MenuArgs, type PageHost } from "./pageBridgeCalls";
+import { pageBackRef } from "../../lib/pageBackFocus";
 import { isDeepLinkValue } from "../../lib/pluginHref";
 import { usePluginPages } from "../../lib/pluginUiContext";
 import type { SessionMenuRequest } from "./PluginSessionMenu";
 import { openSessionTab, requestOpenSession } from "../../lib/sessionRoute";
 import { safeGetItem, safeSetItem } from "../../lib/safeStorage";
 import { getResolvedTheme, subscribeTheme, type ResolvedTheme } from "../../lib/theme";
+import { feedDrawerSwipe, subscribeDrawerEngage } from "../../hooks/useDrawerSwipe";
 import { useIsWideViewport } from "../../hooks/useIsWideViewport";
+import { setPluginPageTextFocused } from "../../lib/editingFocus";
 import { usePersistedFlag } from "../usePersistedFlag";
 import { useHeaderPageSlot } from "../../lib/headerSlot";
 import { setSplitPaneSession } from "../../lib/splitPaneSession";
@@ -52,15 +50,6 @@ interface Props {
   banner?: ReactNode;
 }
 
-type MenuArgs = Omit<SessionMenuRequest, "key" | "onClose">;
-
-interface PageHost {
-  /** `newTab` opens the session page in a new browser tab, split view or not. */
-  openSession: (id: string, newTab: boolean) => void;
-  /** Resolves with the picked page item's id, or null. */
-  openMenu: (request: Omit<MenuArgs, "source">) => Promise<string | null>;
-}
-
 const SPLIT_HEIGHT_KEY = "aoe-plugin-page-split-height";
 const DEFAULT_SPLIT = 0.5;
 const MIN_SPLIT = 0.2;
@@ -78,7 +67,15 @@ function navigateToSession(id: string) {
 
 /** The `context` push: sent after `ready`, and again when `readOnly` or `cityhall` changes. */
 function contextPush(readOnly: boolean, cityhall: boolean, pluginId: string, pageId: string, link: string | null) {
-  return bridgePush("context", { readOnly, cityhall, pluginId, pageId, bridgeVersion: BRIDGE_VERSION, link });
+  return bridgePush("context", {
+    readOnly,
+    cityhall,
+    pluginId,
+    pageId,
+    bridgeVersion: BRIDGE_VERSION,
+    link,
+    inputBridge: true,
+  });
 }
 
 /** Sends a `context` push on the open port unless the page already has these modes. */
@@ -97,6 +94,9 @@ function pushChangedModes(
 function closePort(port: { current: MessagePort | null }) {
   port.current?.close();
   port.current = null;
+  setPluginPageTextFocused(null);
+  // The frame is gone, so a finger still down will not deliver touchend.
+  feedDrawerSwipe({ phase: "cancel", x: 0, y: 0, time: 0, roomLeft: false, roomRight: false, selection: false });
 }
 
 function newNonce(): string {
@@ -104,52 +104,49 @@ function newNonce(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-async function runCall(call: BridgeCall, pluginId: string, host: PageHost): Promise<unknown> {
-  switch (call.method) {
-    case "ready":
-      return null;
-    case "sessions.list": {
-      const reply = await fetchPluginSessions(pluginId);
-      if (!reply) throw new Error("sessions unavailable");
-      return reply.sessions;
-    }
-    case "plugins.uiState": {
-      const reply = await fetchPluginUiState();
-      if (!reply) throw new Error("ui state unavailable");
-      return reply;
-    }
-    case "action": {
-      // Always the frame's own plugin: a page can never reach another plugin's worker.
-      const reply = await invokePluginAction(pluginId, call.action, call.sessionId, call.params);
-      if (!reply) throw new Error("action refused");
-      return reply;
-    }
-    case "openSession":
-      host.openSession(call.sessionId, call.newTab);
-      return null;
-    // Null, not the session row, which is wider than the summary sessions.list hands a page.
-    case "session.archive":
-      await requireListed(pluginId, call.sessionId);
-      if (!(await setSessionArchive(call.sessionId, true))) throw new Error("archive failed");
-      return null;
-    case "session.trash":
-      await requireListed(pluginId, call.sessionId);
-      if (!(await trashSession(call.sessionId))) throw new Error("trash failed");
-      return null;
-    case "session.contextMenu": {
-      await requireListed(pluginId, call.sessionId);
-      const { sessionId, x, y, items } = call;
-      return host.openMenu({ sessionId, x, y, items });
-    }
-  }
+function clampTo(n: number, max: number) {
+  return Math.min(Math.max(n, 0), Math.max(0, max));
 }
 
-/** Only an exact id from sessions.list, which is scoped to the plugin host's profile, reaches the lifecycle API. */
-async function requireListed(pluginId: string, sessionId: string) {
-  const reply = await fetchPluginSessions(pluginId);
-  if (!reply) throw new Error("sessions unavailable");
-  if (!reply.sessions.some((s) => s.id === sessionId)) {
-    throw new BridgeRefusal("invalid_params", `No session ${sessionId} in this profile.`);
+function applyInput(call: BridgeCall, frame: HTMLIFrameElement | null) {
+  switch (call.method) {
+    case "input.touch": {
+      if (!frame) return;
+      const rect = frame.getBoundingClientRect();
+      feedDrawerSwipe({
+        phase: call.phase,
+        x: rect.left + clampTo(call.x, rect.width),
+        y: rect.top + clampTo(call.y, rect.height),
+        time: call.time,
+        roomLeft: call.roomLeft,
+        roomRight: call.roomRight,
+        selection: call.selection,
+      });
+      return;
+    }
+    case "input.key":
+      // A page that is not the focused frame cannot type into the dashboard.
+      if (document.activeElement !== frame) return;
+      window.dispatchEvent(
+        new CustomEvent("aoe-page-key", {
+          detail: {
+            key: call.key,
+            code: call.code,
+            metaKey: call.meta,
+            ctrlKey: call.ctrl,
+            altKey: call.alt,
+            shiftKey: call.shift,
+            repeat: call.repeat,
+            typing: call.typing,
+          },
+        }),
+      );
+      return;
+    case "input.focus":
+      setPluginPageTextFocused(call.keyboard);
+      return;
+    default:
+      return;
   }
 }
 
@@ -261,6 +258,14 @@ export function PluginPageView({
     },
   }));
 
+  useEffect(
+    () =>
+      subscribeDrawerEngage(() => {
+        port.current?.postMessage(bridgePush("blur", {}));
+      }),
+    [],
+  );
+
   const attachFrame = useCallback((frame: HTMLIFrameElement | null) => {
     frameRef.current = frame;
     loads.current = 0;
@@ -290,13 +295,24 @@ export function PluginPageView({
   // Installed before the frame exists, so a page's handshake cannot beat it.
   useEffect(() => {
     if (!page) return;
-    const grants = { capabilities: page.capabilities, readOnly, cityhall };
+    const grants = { capabilities: page.capabilities, readOnly, cityhall, origin: window.location.origin };
     const serve = (channel: MessagePort) => (e: MessageEvent) => {
       const call = parseRequest(e.data);
       if (!call) return;
+      const reply = (message: (id: BridgeId) => unknown) => {
+        if (call.id !== undefined) channel.postMessage(message(call.id));
+      };
       const resolved = resolveRequest(call, grants);
       if ("error" in resolved) {
-        channel.postMessage(bridgeError(call.id, resolved.error, resolved.message));
+        reply((id) => bridgeError(id, resolved.error, resolved.message));
+        return;
+      }
+      if (resolved.call.method.startsWith("input.")) {
+        // A header page has no session drawer. Feeding the swipe would still blur its field.
+        if (resolved.call.method !== "input.touch" || page.placement === "sidebar") {
+          applyInput(resolved.call, frameRef.current);
+        }
+        reply((id) => bridgeReply(id, null));
         return;
       }
       // A call that outlives its frame must not open a menu over the next one.
@@ -306,12 +322,12 @@ export function PluginPageView({
           port.current === channel ? host.openMenu({ ...r, source: page.title }) : Promise.resolve(null),
       };
       runCall(resolved.call, page.plugin_id, live).then(
-        (result) => channel.postMessage(bridgeReply(call.id, result)),
+        (result) => reply((id) => bridgeReply(id, result)),
         (e: unknown) =>
-          channel.postMessage(
+          reply((id) =>
             e instanceof BridgeRefusal
-              ? bridgeError(call.id, e.code, e.message)
-              : bridgeError(call.id, "failed", `${call.method} failed.`),
+              ? bridgeError(id, e.code, e.message)
+              : bridgeError(id, "failed", `${call.method} failed.`),
           ),
       );
     };
@@ -323,7 +339,14 @@ export function PluginPageView({
       if (!frame || event.source !== frame || loads.current > 1 || port.current) return;
       const req = parseRequest(event.data);
       const channel = event.ports[0];
-      if (req?.method !== "ready" || !channel || !nonce.current || req.params.nonce !== nonce.current) return;
+      if (
+        req?.method !== "ready" ||
+        req.id === undefined ||
+        !channel ||
+        !nonce.current ||
+        req.params.nonce !== nonce.current
+      )
+        return;
       port.current = channel;
       channel.onmessage = serve(channel);
       channel.postMessage(bridgeReply(req.id, null));
@@ -400,6 +423,7 @@ export function PluginPageView({
             // Invisible until loaded: WebKit paints a loading frame white over any background.
             // No pointer events mid-drag: the frame would swallow the divider's mousemoves.
             className={`flex-1 min-h-0 w-full border-0 bg-surface-900 ${loaded ? "" : "invisible"} ${dragging ? "pointer-events-none" : ""}`}
+            data-aoe-plugin-page=""
             data-testid="plugin-page-frame"
           />
         )}
@@ -486,6 +510,7 @@ function PageHeader({
   return (
     <div data-testid="plugin-page-header" className="shrink-0 bg-surface-900 flex items-center gap-3 px-4 py-3">
       <button
+        ref={pageBackRef}
         type="button"
         onClick={onBack}
         aria-label="Back"

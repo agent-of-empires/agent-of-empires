@@ -3011,6 +3011,7 @@ fn admit_restart(
     row.idle_dormant_since = None;
     row.set_idle_entry(None);
     row.last_error.clear();
+    row.last_error_evidence = None;
     row.last_error_check = None;
     row.status = Status::Starting;
     Ok(())
@@ -4446,6 +4447,7 @@ async fn prepare_agent_session_inner(
                 row.idle_dormant_since = None;
                 row.set_idle_entry(None);
                 row.last_error.clear();
+                row.last_error_evidence = None;
                 if row.is_structured() {
                     row.status = Status::Idle;
                     row.release_lifecycle_reservation_if_owned(

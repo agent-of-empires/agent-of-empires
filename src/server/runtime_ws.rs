@@ -1091,6 +1091,11 @@ mod tests {
         let mut session = named("a", "main");
         session.group_path = "team/sub".into();
         session.tool = "custom\tagent".into();
+        session.last_error.set("terminal unavailable");
+        session.last_error_evidence = Some(crate::session::OperationErrorEvidence::new(
+            crate::session::ErrorEvidenceSource::TmuxObservation,
+            crate::session::ErrorOperation::TerminalObservation,
+        ));
         let mut repository = repo("beta\t", "/srv/beta\t");
         repository.branch = "feature\u{202e}review".into();
         session.worktree_info = Some(WorktreeInfo {
