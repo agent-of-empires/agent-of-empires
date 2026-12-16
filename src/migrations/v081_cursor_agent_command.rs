@@ -34,11 +34,13 @@ fn renamed(command: &str) -> Option<String> {
             return Some(format!("{}{BINARY}{}", &command[..start], &command[end..]));
         }
         let (name, value) = word.split_once('=')?;
-        let plain = |text: &str| {
-            text.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_-./:,".contains(&b))
-        };
-        if name.is_empty() || !plain(name) || !plain(value) {
+        let assigns = !name.starts_with(|c: char| c.is_ascii_digit())
+            && !name.is_empty()
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        let plain = value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-./:,".contains(&b));
+        if !assigns || !plain {
             return None;
         }
         at = end;
@@ -135,6 +137,9 @@ mod tests {
             ("/opt/agent --model x", None),
             ("my-wrapper agent", None),
             ("KEY='a b' agent", None),
+            ("helper-mode=x agent --model x", None),
+            ("1KEY=x agent", None),
+            ("=x agent", None),
         ] {
             assert_eq!(renamed(command).as_deref(), want, "{command:?}");
         }
