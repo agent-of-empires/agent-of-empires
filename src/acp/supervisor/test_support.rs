@@ -47,6 +47,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     pub(crate) fn with_launcher(mut self, launcher: Launcher) -> Self {
         self.launcher = launcher;
+        self.installs_adapters = false;
         self
     }
 
