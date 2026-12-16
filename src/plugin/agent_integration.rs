@@ -2172,6 +2172,7 @@ pub fn publish_reply(
         tmux.exists() && !tmux.is_pane_dead(),
         "target session is not live"
     );
+    let nonce = prompt_nonce(&current, prompt);
     let reply = AgentIntegrationReply {
         schema_version: 1,
         instance_id: &current.instance_id,
@@ -2179,6 +2180,7 @@ pub fn publish_reply(
         writer_pid: current.writer_pid,
         revision: current.revision,
         prompt_id: prompt.id(),
+        nonce: &nonce,
         response_id: uuid::Uuid::new_v4().to_string(),
         response,
     };
@@ -2238,6 +2240,8 @@ pub(crate) fn published_reply_choice(
         || reply.writer_pid != snapshot.writer_pid
         || reply.revision != snapshot.revision
         || reply.prompt_id != prompt.id()
+        // Older replies predate the nonce; their prompt id is all they carry.
+        || (!reply.nonce.is_empty() && reply.nonce != prompt_nonce(snapshot, prompt))
     {
         return None;
     }
@@ -2257,6 +2261,8 @@ struct StoredReply {
     writer_pid: u32,
     revision: u64,
     prompt_id: String,
+    #[serde(default)]
+    nonce: String,
     response_id: String,
     response: AgentIntegrationResponse,
 }
@@ -4825,8 +4831,8 @@ command = "acme-omp-shim"
             "the row stops publishing an answered prompt"
         );
 
-        // The same decision again can only be a retry of the wake, so it delivers the key
-        // without letting a different answer take the decision.
+        // The same decision again after a confirmed wake is idempotent success: it
+        // does not send the key a second time.
         assert!(matches!(
             crate::server::api::pane_answer(
                 &instance,
@@ -4837,20 +4843,21 @@ command = "acme-omp-shim"
             ),
             crate::server::api::PaneAnswer::Answered
         ));
-        let pane = wait_for_wakes(2);
         assert_eq!(
-            pane.matches("^[[24~").count(),
-            2,
-            "the retried answer wakes the pane again, got {pane:?}"
+            tmux.capture_pane(20).unwrap().matches("^[[24~").count(),
+            1,
+            "an already-woken answer does not wake the pane again"
         );
 
-        // A pane that is gone cannot be woken. The decision stands, and the answer says so
-        // rather than reporting a settled prompt the provider may still be waiting on.
+        // A pane that is gone cannot be woken. A restarted broker recovers the durable
+        // reply, sees the wake was never confirmed, and reports the failed wake rather
+        // than a settled prompt the provider may still be waiting on.
+        let restarted = crate::server::api::PaneApprovals::default();
         let _ = tmux.kill();
         assert!(matches!(
             crate::server::api::pane_answer(
                 &instance,
-                &approvals,
+                &restarted,
                 &published.nonce,
                 crate::acp::protocol::ApprovalDecisionWire::Deny,
                 None,

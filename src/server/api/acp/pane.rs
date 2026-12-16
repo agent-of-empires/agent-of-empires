@@ -266,12 +266,20 @@ pub(crate) fn published(instance: &Instance, approvals: &PaneApprovals) -> Optio
     let nonce = agent_integration::prompt_nonce(&snapshot, &prompt);
     let settled = match approvals.entry(&instance.id, &nonce) {
         Some(settled) => Some(settled),
-        None => {
-            let choice = agent_integration::published_reply_choice(instance, &snapshot, &prompt)?;
-            // A newer prompt's decision recorded in the meantime wins; do not show
-            // the older reply over it.
-            Some(approvals.recover(&instance.id, &nonce, choice)?)
-        }
+        None => match agent_integration::published_reply_choice(instance, &snapshot, &prompt) {
+            // The reply is durable, so publish its decision even when another
+            // prompt's record occupies the session entry.
+            Some(choice) => Some(approvals.recover(&instance.id, &nonce, choice).unwrap_or(
+                Settled {
+                    nonce: nonce.clone(),
+                    choice,
+                    woken: false,
+                    at_ms: 0,
+                },
+            )),
+            // No reply yet: publish the prompt unanswered.
+            None => None,
+        },
     };
     let (accepted_decision, retry) = match settled {
         Some(settled) if settled.woken => return None,
@@ -335,10 +343,20 @@ pub(crate) fn resolve(
     // One answer at a time: two Clients must not both find this prompt unsettled and
     // then each write its reply.
     let answering = approvals.answering();
-    let settled = approvals.entry(&instance.id, nonce).or_else(|| {
-        let accepted = agent_integration::published_reply_choice(instance, &snapshot, &prompt)?;
-        approvals.recover(&instance.id, nonce, accepted)
-    });
+    let settled = match approvals.entry(&instance.id, nonce) {
+        Some(settled) => Some(settled),
+        None => match agent_integration::published_reply_choice(instance, &snapshot, &prompt) {
+            Some(accepted) => Some(approvals.recover(&instance.id, nonce, accepted).unwrap_or(
+                Settled {
+                    nonce: nonce.to_string(),
+                    choice: accepted,
+                    woken: false,
+                    at_ms: 0,
+                },
+            )),
+            None => None,
+        },
+    };
     if let Some(settled) = settled {
         if settled.choice != choice {
             return PaneAnswer::Refused(format!(
@@ -346,13 +364,25 @@ pub(crate) fn resolve(
                 choice_label(settled.choice)
             ));
         }
+        if settled.woken {
+            return PaneAnswer::Answered;
+        }
         // The same decision again, which can only be a retry: the reply file already
-        // carries it, so deliver the wake that the first answer could not. A provider
-        // waiting on the key press must not be left waiting by a refusal.
-        drop(answering);
+        // carries it, so deliver the wake that the first answer could not. Revalidate
+        // ownership and the prompt before sending keys into a pane that may have moved
+        // on, and hold the answer lock until the wake is recorded so two retries cannot
+        // both send keys.
+        if agent_integration::published_reply_choice(instance, &snapshot, &prompt)
+            != Some(settled.choice)
+        {
+            return PaneAnswer::Refused(
+                "the provider integration no longer owns this reply".to_string(),
+            );
+        }
         return match agent_integration::wake_pane(instance, &snapshot.reply_keys) {
             Ok(()) => {
                 approvals.mark_woken(&instance.id, nonce);
+                drop(answering);
                 PaneAnswer::Answered
             }
             Err(error) => PaneAnswer::WakeFailed(error.to_string()),
@@ -369,7 +399,6 @@ pub(crate) fn resolve(
         return PaneAnswer::Refused(error.to_string());
     }
     approvals.record(&instance.id, nonce, choice);
-    drop(answering);
     if let Err(error) = agent_integration::wake_pane(instance, &snapshot.reply_keys) {
         // The decision stands and the reply file holds it, so say the wake failed rather
         // than answered: a Client that shows the prompt answered would hide a provider
@@ -377,6 +406,7 @@ pub(crate) fn resolve(
         return PaneAnswer::WakeFailed(error.to_string());
     }
     approvals.mark_woken(&instance.id, nonce);
+    drop(answering);
     PaneAnswer::Answered
 }
 
