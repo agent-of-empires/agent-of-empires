@@ -479,6 +479,7 @@ fn managed_resume_cause(headers: &HeaderMap) -> ManagedResumeCause {
             b"unsupported_managed_arguments" => ManagedResumeCause::UnsupportedManagedArguments,
             b"opencode_schema_unattested" => ManagedResumeCause::OpenCodeSchemaUnattested,
             b"pi_transcript_binding_required" => ManagedResumeCause::PiTranscriptBindingRequired,
+            b"pi_pinned_fork_unsupported" => ManagedResumeCause::PiPinnedForkUnsupported,
             b"omp_transcript_binding_required" => ManagedResumeCause::OmpTranscriptBindingRequired,
             b"codex_conversation_unverified" => ManagedResumeCause::CodexConversationUnverified,
             _ => ManagedResumeCause::ExecutionContextUnattested,
@@ -540,6 +541,8 @@ pub enum ManagedResumeCause {
     OpenCodeSchemaUnattested,
     #[error("Pi exact transcript binding is missing")]
     PiTranscriptBindingRequired,
+    #[error("Pi fork needs a host pi on PATH that supports --fork and --session-id")]
+    PiPinnedForkUnsupported,
     #[error("OMP exact transcript binding is missing")]
     OmpTranscriptBindingRequired,
     #[error("Codex conversation cannot be verified in this context")]
@@ -555,6 +558,7 @@ impl ManagedResumeCause {
             Self::UnsupportedManagedArguments => "unsupported_managed_arguments",
             Self::OpenCodeSchemaUnattested => "opencode_schema_unattested",
             Self::PiTranscriptBindingRequired => "pi_transcript_binding_required",
+            Self::PiPinnedForkUnsupported => "pi_pinned_fork_unsupported",
             Self::OmpTranscriptBindingRequired => "omp_transcript_binding_required",
             Self::CodexConversationUnverified => "codex_conversation_unverified",
             Self::ExecutionContextUnattested => "execution_context_unattested",
@@ -578,6 +582,9 @@ impl ManagedResumeCause {
                  Restore a verified release/build and its original database."
             ),
             Self::PiTranscriptBindingRequired => transcript_recovery_message!("Pi"),
+            Self::PiPinnedForkUnsupported => {
+                "Pi fork needs a host pi on PATH that supports --fork and --session-id"
+            }
             Self::OmpTranscriptBindingRequired => transcript_recovery_message!("OMP"),
             Self::CodexConversationUnverified => concat!(
                 "Managed resume refused: cannot verify this Codex conversation here.\n",
@@ -1100,6 +1107,7 @@ mod tests {
                 "omp_transcript_binding_required",
                 OmpTranscriptBindingRequired,
             ),
+            ("pi_pinned_fork_unsupported", PiPinnedForkUnsupported),
             ("codex_conversation_unverified", CodexConversationUnverified),
             ("execution_context_unattested", ExecutionContextUnattested),
             ("secret-token", ExecutionContextUnattested),
