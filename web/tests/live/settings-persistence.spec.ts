@@ -57,15 +57,10 @@ async function defaultProfile(handle: ServeHandle): Promise<string> {
   return profiles.find((p) => p.is_default)?.name ?? profiles[0]?.name ?? "main";
 }
 
-async function pickDracula(select: Locator) {
-  await expect(select).toBeVisible({ timeout: 10_000 });
-  await expect
-    .poll(
-      () => select.evaluate((sel: HTMLSelectElement) => Array.from(sel.options).some((o) => o.value === "dracula")),
-      { timeout: 5_000 },
-    )
-    .toBe(true);
-  await select.selectOption("dracula");
+async function pickDracula(page: Page) {
+  const dracula = page.getByRole("radiogroup", { name: "Theme" }).getByRole("radio", { name: "dracula", exact: true });
+  await expect(dracula).toBeVisible({ timeout: 10_000 });
+  await dracula.click();
 }
 
 async function expectRepaint(page: Page) {
@@ -169,7 +164,7 @@ test("theme picker repaints, persists across reload and serve restart (#1510)", 
   // The picker writes the global /api/theme endpoint and must dispatch its repaint only after the write.
   const settingsUrl = `${serve.baseUrl}/api/settings`;
   await page.goto(`${serve.baseUrl}/settings/theme`);
-  await pickDracula(labelledSelect(page, "Theme"));
+  await pickDracula(page);
   await expect(async () => {
     expect((await getJson(settingsUrl))?.theme?.name).toBe("dracula");
   }).toPass({ timeout: 5_000 });
@@ -195,7 +190,7 @@ test.describe("passphrase mode", () => {
       });
     });
 
-    await pickDracula(labelledSelect(page, "Theme"));
+    await pickDracula(page);
     await expect(async () => {
       expect((await getJson(settingsUrl, servePreauthed))?.theme?.name).toBe("dracula");
     }).toPass({ timeout: 5_000 });
