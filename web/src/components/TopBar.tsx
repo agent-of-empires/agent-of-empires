@@ -157,8 +157,8 @@ export function TopBar({
       {/* Left zone: widens to the sidebar column when it's visible, so the header lines up with the sidebar on the
          canvas. */}
       <div
-        className={`flex items-center gap-2 px-3 min-w-0 shrink-0 ${
-          sidebarColumnVisible ? "md:w-[var(--aoe-sidebar-width)]" : ""
+        className={`flex items-center gap-2 px-3 ${
+          sidebarColumnVisible ? "min-w-0 shrink-0 md:w-[var(--aoe-sidebar-width)]" : ""
         }`}
       >
         {phoneFloat && (
@@ -240,40 +240,42 @@ export function TopBar({
           </button>
         )}
         {page && (
-          <>
-            <button
-              ref={pageBackRef}
-              type="button"
-              onClick={page.onBack}
-              className="h-8 pl-1.5 pr-2.5 flex items-center gap-0.5 rounded-md text-[13px] md:text-body text-text-secondary hover:text-text-primary hover:bg-surface-800/60 cursor-pointer transition-colors"
-            >
-              <ChevronLeft className="size-4" strokeWidth={1.75} aria-hidden />
-              Back
-            </button>
-            {/* A plugin names its own page, at any length; capped so the header's controls keep their place. */}
+          <button
+            ref={pageBackRef}
+            type="button"
+            onClick={page.onBack}
+            className="h-8 pl-1.5 pr-2.5 flex items-center gap-0.5 rounded-md text-[13px] md:text-body text-text-secondary hover:text-text-primary hover:bg-surface-800/60 cursor-pointer transition-colors"
+          >
+            <ChevronLeft className="size-4" strokeWidth={1.75} aria-hidden />
+            Back
+          </button>
+        )}
+        {/* The title and the chips share what the header's controls leave, a short one keeping its width. Grid, not
+           flex: `minmax(0, …)` columns add nothing to this zone's minimum, so it stops shrinking at its controls. */}
+        <div className="hidden md:grid grid-flow-col auto-cols-[minmax(0,max-content)] items-center gap-2">
+          {page && (
+            // A plugin names its own page, at any length.
             <span
               className="max-w-80 text-[13px] md:text-body font-medium text-text-primary truncate"
               title={page.title}
             >
               {page.title}
             </span>
-          </>
-        )}
-        {/* The left zone is content-sized unless the sidebar column is showing, so the chips are capped and hidden
-           below md instead of pushing the core controls off-screen. Also hidden with the wordmark: the compact rail
-           leaves no room beside the logo. */}
-        <div
-          data-testid="topbar-header-start"
-          className={`hidden ${hideWordmark ? "md:hidden" : "md:flex"} items-center gap-1.5 min-w-0 max-w-48 overflow-hidden`}
-        >
-          <PluginHeaderStartSegments />
+          )}
+          {/* Capped, and hidden with the wordmark: the compact rail leaves no room beside the logo. */}
+          <div
+            data-testid="topbar-header-start"
+            className={`hidden ${hideWordmark ? "md:hidden" : "md:flex"} items-center gap-1.5 min-w-0 max-w-48 overflow-hidden`}
+          >
+            <PluginHeaderStartSegments />
+          </div>
         </div>
       </div>
 
       {/* Center zone: on desktop the open session's `project / title`, as Claude Code desktop heads its pane, with
           search in the sidebar; otherwise the palette trigger. The plugin strip follows, giving way to the title's
-          minimum width. */}
-      <div className="flex-1 flex items-center px-3 max-md:px-1 min-w-0">
+          minimum width. Beside a page's title the zone keeps room for that minimum and the strip's "+N". */}
+      <div className={`flex-1 flex items-center px-3 max-md:px-1 min-w-0 ${page ? "md:min-w-80" : ""}`}>
         <div
           className={`group/center flex-1 flex justify-center items-center gap-1 px-2 max-md:px-1 min-w-[min(16rem,100%)] max-md:min-w-[min(8rem,100%)] ${activeSession ? "md:justify-start" : ""}`}
         >
@@ -376,7 +378,7 @@ export function TopBar({
             DEV
           </span>
         )}
-        {liveUpdatesDelayed && <LiveUpdatesStatus {...liveUpdatesDelayed} />}
+        {liveUpdatesDelayed && <LiveUpdatesStatus {...liveUpdatesDelayed} fullPage={!!page} />}
 
         {activeWorkspace && activeSession && (
           <>
