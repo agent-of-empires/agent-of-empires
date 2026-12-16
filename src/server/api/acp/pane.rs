@@ -266,20 +266,20 @@ pub(crate) fn published(instance: &Instance, approvals: &PaneApprovals) -> Optio
     let nonce = agent_integration::prompt_nonce(&snapshot, &prompt);
     let settled = match approvals.entry(&instance.id, &nonce) {
         Some(settled) => Some(settled),
-        None => match agent_integration::published_reply_choice(instance, &snapshot, &prompt) {
-            // The reply is durable, so publish its decision even when another
-            // prompt's record occupies the session entry.
-            Some(choice) => Some(approvals.recover(&instance.id, &nonce, choice).unwrap_or(
-                Settled {
-                    nonce: nonce.clone(),
-                    choice,
-                    woken: false,
-                    at_ms: 0,
-                },
-            )),
-            // No reply yet: publish the prompt unanswered.
-            None => None,
-        },
+        // The reply is durable, so publish its decision even when another prompt's
+        // record occupies the session entry. With no reply, publish it unanswered.
+        None => {
+            agent_integration::published_reply_choice(instance, &snapshot, &prompt).map(|choice| {
+                approvals
+                    .recover(&instance.id, &nonce, choice)
+                    .unwrap_or(Settled {
+                        nonce: nonce.clone(),
+                        choice,
+                        woken: false,
+                        at_ms: 0,
+                    })
+            })
+        }
     };
     let (accepted_decision, retry) = match settled {
         Some(settled) if settled.woken => return None,
@@ -345,17 +345,18 @@ pub(crate) fn resolve(
     let answering = approvals.answering();
     let settled = match approvals.entry(&instance.id, nonce) {
         Some(settled) => Some(settled),
-        None => match agent_integration::published_reply_choice(instance, &snapshot, &prompt) {
-            Some(accepted) => Some(approvals.recover(&instance.id, nonce, accepted).unwrap_or(
-                Settled {
-                    nonce: nonce.to_string(),
-                    choice: accepted,
-                    woken: false,
-                    at_ms: 0,
-                },
-            )),
-            None => None,
-        },
+        None => agent_integration::published_reply_choice(instance, &snapshot, &prompt).map(
+            |accepted| {
+                approvals
+                    .recover(&instance.id, nonce, accepted)
+                    .unwrap_or(Settled {
+                        nonce: nonce.to_string(),
+                        choice: accepted,
+                        woken: false,
+                        at_ms: 0,
+                    })
+            },
+        ),
     };
     if let Some(settled) = settled {
         if settled.choice != choice {
