@@ -11,6 +11,8 @@
 
 use super::config_file;
 use super::sessions_file::{self, SessionList};
+use super::setting_notices::register;
+use crate::session::config::SettingNotice;
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::path::Path;
@@ -102,7 +104,7 @@ fn run_in(app_dir: &Path) -> Result<()> {
         info!(target: "migrations.v081", path = %path.display(), changed, "moved Cursor commands saved as agent to cursor-agent");
     }
     for path in config_file::all_configs(app_dir)? {
-        move_override(&path)?;
+        move_override(&path, &app_dir.join("state.toml"))?;
     }
     Ok(())
 }
@@ -112,7 +114,8 @@ fn row_command(tool: Option<&Value>, command: Option<&Value>) -> Option<String> 
     renamed(command.and_then(Value::as_str)?)
 }
 
-fn move_override(path: &Path) -> Result<()> {
+fn move_override(path: &Path, state: &Path) -> Result<()> {
+    let mut registered = Ok(());
     config_file::rewrite(path, |doc| {
         let Some(overrides) = doc
             .get_mut("session")
@@ -132,10 +135,20 @@ fn move_override(path: &Path) -> Result<()> {
         if command.is_empty() {
             command = BINARY.into();
         }
-        overrides.insert(TOOL.into(), toml::Value::String(command));
-        info!(target: "migrations.v081", path = %path.display(), "moved the Cursor command override from agent");
-        true
-    })
+        // Only the binary: the rest of the command can hold a secret.
+        let notice = SettingNotice {
+            key: "session.agent_command_override".into(),
+            from: RETIRED.into(),
+            to: BINARY.into(),
+            version: "1.29.0".into(),
+        };
+        registered = register(state, notice).inspect(|()| {
+            overrides.insert(TOOL.into(), toml::Value::String(command));
+            info!(target: "migrations.v081", path = %path.display(), "moved the Cursor command override from agent");
+        });
+        registered.is_ok()
+    })?;
+    registered
 }
 
 #[cfg(test)]
@@ -232,7 +245,7 @@ mod tests {
     fn moves_only_a_cursor_override_off_agent() {
         assert_rewrites(
             "config.toml",
-            move_override,
+            |config| move_override(config, &config.with_file_name("state.toml")),
             &[
                 (
                     Some("[session.agent_command_override]\ncursor = \"agent\"\nclaude = \"claude-dev\"\n"),
@@ -276,5 +289,47 @@ mod tests {
         merged =
             crate::session::config::profile_config::merge_configs_generic(&merged, &read(&profile));
         assert_eq!(merged.session.resolve_tool_command(TOOL), BINARY);
+    }
+
+    #[test]
+    fn leaves_one_notice_only_when_an_override_moves() {
+        const MOVED: &str = "[session.agent_command_override]\ncursor = \"TOKEN=x agent --y\"\n";
+        const KEPT: &str = "[session.agent_command_override]\ncursor = \"company-cursor\"\n";
+        const NOTICE: &str = "[[setting_notices]]\nkey = \"session.agent_command_override\"\nfrom = \"agent\"\nto = \"cursor-agent\"\nversion = \"1.29.0\"\n";
+        for (global, profile, want) in [
+            (MOVED, KEPT, Some(NOTICE)),
+            (KEPT, MOVED, Some(NOTICE)),
+            (MOVED, MOVED, Some(NOTICE)),
+            (KEPT, KEPT, None),
+        ] {
+            let app = tempfile::tempdir().unwrap();
+            let work = app.path().join("profiles/work");
+            std::fs::create_dir_all(&work).unwrap();
+            std::fs::write(app.path().join("config.toml"), global).unwrap();
+            std::fs::write(work.join("config.toml"), profile).unwrap();
+            let row = json!([{"id": "a", "tool": "cursor", "command": "agent"}]);
+            std::fs::write(work.join("sessions.json"), row.to_string()).unwrap();
+            for _ in 0..2 {
+                run_in(app.path()).unwrap();
+                let got = std::fs::read_to_string(app.path().join("state.toml")).ok();
+                assert_eq!(
+                    got.map(|s| s.parse::<toml::Table>().unwrap()),
+                    want.map(|s| s.parse::<toml::Table>().unwrap()),
+                    "{global:?} {profile:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_notice_that_cannot_be_registered_leaves_the_override() {
+        const CONFIG: &str = "[session.agent_command_override]\ncursor = \"agent\"\n";
+        let app = tempfile::tempdir().unwrap();
+        let config = app.path().join("config.toml");
+        std::fs::write(&config, CONFIG).unwrap();
+        std::fs::create_dir(app.path().join("state.toml")).unwrap();
+
+        assert!(run_in(app.path()).is_err());
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), CONFIG);
     }
 }
