@@ -2667,9 +2667,8 @@ impl VtChannel {
     fn matches_live_pane(&self, deadline: &crate::tmux::TmuxCommandDeadline) -> bool {
         self.lifecycle() == VtLifecycle::Live
             && self.physical.as_ref().is_none_or(|physical| {
-                crate::tmux::utils::probe_owned_pane(&self.name, physical, deadline).is_ok_and(
-                    |probe| probe.is_some_and(|p| p.state == crate::tmux::utils::PaneProbe::Alive),
-                )
+                crate::tmux::utils::observe_input_pane(&self.name, &self.target, deadline)
+                    .is_ok_and(|observed| &observed == physical)
             })
     }
 
@@ -5086,6 +5085,38 @@ mod tests {
         );
 
         REGISTRY.lock().unwrap().remove(&name);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn live_channel_survives_a_split_before_its_pane() -> anyhow::Result<()> {
+        if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let deadline = crate::tmux::TmuxCommandDeadline::new();
+        if !tmux_supports_pipe_pane_io(&deadline) {
+            crate::test_require::skip_or_fail("tmux VT transport not available");
+            return Ok(());
+        }
+        let guard = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_vt_reorder");
+        crate::tmux::Session::from_name(guard.name()).create("/tmp", Some("cat"), "default")?;
+        let before = VtChannel::acquire(guard.name()).expect("arm the original pane");
+        let output = crate::tmux::tmux_command()
+            .args(["split-window", "-b", "-d", "-t", &before.target, "cat"])
+            .output()?;
+        assert!(output.status.success(), "{:?}", output.stderr);
+        assert_ne!(
+            crate::tmux::utils::first_pane_id_with_deadline(guard.name(), &deadline).as_deref(),
+            Some(before.target.as_str()),
+        );
+
+        let after = VtChannel::acquire(guard.name()).expect("acquire after reordering");
+        assert!(
+            Arc::ptr_eq(&before, &after),
+            "the original pane did not change"
+        );
+        Ok(())
     }
 
     #[test]

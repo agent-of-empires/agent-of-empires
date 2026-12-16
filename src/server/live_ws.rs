@@ -4,14 +4,9 @@
 //! when one can be armed (`[tmux] vt_live`, tmux >= 3.4, unix): the pane's
 //! bytes stream through `pipe-pane` into an in-process grid, frames publish
 //! the moment the grid changes (held while the app is inside a DEC 2026
-//! synchronized-output bracket, so a half-drawn repaint is never shipped),
-//! and on tmux 3.8 or newer keystrokes go back over the same socket
-//! (older tmux delivers them with `send-keys`). The paired host and
-//! container shells, and every fallback, poll `tmux capture-pane` snapshots
-//! on a cadence and deliver input with `tmux send-keys -H`. Either way there
-//! is no PTY and no `tmux attach`: scrollback is just a bigger window the
-//! client renders and scrolls natively, and the agent keeps running while
-//! the user reads.
+//! synchronized-output bracket). Paired shells and fallback render from
+//! `tmux capture-pane` snapshots. Managed input is fenced to the original
+//! pane regardless of output transport. No PTY or `tmux attach` is used.
 //!
 //! Pane JSON shapes are defined in `crate::daemon::live`.
 //! One WebSocket serves each viewer at `/sessions/{id}/live-ws`.
@@ -2248,11 +2243,7 @@ async fn handle_live_ws_inner(
                         let name = tmux_name.clone();
                         let bytes = data.to_vec();
                         let route = route.clone();
-                        // A live VT channel with socket input (ours or another
-                        // surface's) is the pane's single input writer;
-                        // otherwise input goes through tmux send-keys. Cursor
-                        // keys are re-encoded for the pane's DECCKM state
-                        // before either.
+                        // The VT socket remains an input writer only for unbound terminals.
                         let sent = tokio::task::spawn_blocking(move || {
                             if let Some(route) = route {
                                 let result = route.send_bytes(&name, &bytes);
@@ -3944,6 +3935,16 @@ mod tests {
         rearm_hook: Option<RearmHook>,
         read_only: bool,
     ) -> LiveServer {
+        spawn_live_server_for_row(name, rearm_hook, read_only, None).await
+    }
+
+    #[cfg(unix)]
+    async fn spawn_live_server_for_row(
+        name: &str,
+        rearm_hook: Option<RearmHook>,
+        read_only: bool,
+        selected: Option<crate::session::Instance>,
+    ) -> LiveServer {
         let (closed_tx, closed_rx) = tokio::sync::mpsc::unbounded_channel();
         let shutdown = tokio_util::sync::CancellationToken::new();
         let route_shutdown = shutdown.clone();
@@ -3955,6 +3956,7 @@ mod tests {
                 let shutdown = route_shutdown.clone();
                 let closed_tx = closed_tx.clone();
                 let rearm_hook = rearm_hook.clone();
+                let selected = selected.clone();
                 async move {
                     ws.on_upgrade(move |socket| async move {
                         handle_live_ws_inner(
@@ -3963,7 +3965,7 @@ mod tests {
                             LiveInput {
                                 read_only,
                                 wake: None,
-                                selected: None,
+                                selected,
                             },
                             shutdown,
                             LiveTransport::Grid,
@@ -4219,6 +4221,88 @@ mod tests {
                 .await;
             },
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn bound_websocket_closes_on_stale_binary_and_paste_frames() -> anyhow::Result<()> {
+        use tokio_tungstenite::tungstenite::Message as Ws;
+
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let _home = crate::session::test_support::isolate_app_dir();
+        let dir = tempfile::tempdir()?;
+        let sink = dir.path().join("sink");
+        let pane = sink_pane("aoe_test_ws_bound_frames", &sink);
+        let mut row = crate::session::Instance::new("ws bound frames", "/tmp");
+        row.source_profile = "default".into();
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let storage = crate::session::Storage::new_unwatched("default")?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let timeout = crate::tmux::TMUX_COMMAND_TIMEOUT * 3;
+            for (fresh, stale) in [
+                (
+                    Ws::Binary(b"FRESH-KEY".to_vec().into()),
+                    Ws::Binary(b"STALE-KEY\r".to_vec().into()),
+                ),
+                (
+                    Ws::Text(r#"{"type":"paste","text":"FRESH-PASTE","submit":false}"#.into()),
+                    Ws::Text(r#"{"type":"paste","text":"STALE-PASTE","submit":false}"#.into()),
+                ),
+            ] {
+                let mut server =
+                    spawn_live_server_for_row(pane.name(), None, false, Some(row.clone())).await;
+                let (mut client, _) =
+                    tokio_tungstenite::connect_async(format!("ws://{}/live", server.address))
+                        .await?;
+                assert!(resize_owner(&mut client, timeout).await);
+                ws_send(&mut client, fresh).await;
+                ws_send(&mut client, Ws::Binary(b"\r".to_vec().into())).await;
+                // Processing the next frame proves that the input handler returned.
+                assert!(resize_owner(&mut client, timeout).await);
+
+                row.lifecycle_generation += 1;
+                storage.update(|rows, _| {
+                    rows[0].lifecycle_generation = row.lifecycle_generation;
+                    Ok(())
+                })?;
+                ws_send(&mut client, stale).await;
+                let close = tokio::time::timeout(timeout, async {
+                    loop {
+                        if let Ws::Close(Some(frame)) = client.next().await.expect("open socket")? {
+                            break Ok::<_, tokio_tungstenite::tungstenite::Error>(frame);
+                        }
+                    }
+                })
+                .await??;
+                assert_eq!(u16::from(close.code), CLOSE_CODE_TRY_AGAIN_LATER);
+                assert_eq!(close.reason.as_str(), "input_unavailable");
+                drop(client);
+                server.shutdown.cancel();
+                assert!(tokio::time::timeout(timeout, server.closed_rx.recv())
+                    .await?
+                    .is_some());
+                tokio::time::timeout(timeout, server.server).await??;
+            }
+
+            let deadline = tokio::time::Instant::now() + timeout;
+            loop {
+                let landed = std::fs::read_to_string(&sink).unwrap_or_default();
+                if landed.contains("FRESH-KEY") && landed.contains("FRESH-PASTE") {
+                    assert!(!landed.contains("STALE"), "{landed:?}");
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "{landed:?}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok(())
+        })
     }
 
     /// Guards the `!is_owner` arms of the binary and paste handlers.

@@ -1,7 +1,7 @@
 //! tmux session management
 
 use anyhow::{bail, Context, Result};
-use std::io::Write;
+use std::io::{Seek, Write};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -1996,6 +1996,20 @@ impl Session {
         verb: &str,
         args: &[&str],
     ) -> Result<()> {
+        Self::guarded_input_with_deadline(
+            receipt,
+            verb,
+            args,
+            &crate::tmux::TmuxCommandDeadline::new(),
+        )
+    }
+
+    fn guarded_input_with_deadline(
+        receipt: &crate::session::LegacyToolObservation,
+        verb: &str,
+        args: &[&str],
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Result<()> {
         let identity = &receipt.identity;
         let server = &receipt.server;
         anyhow::ensure!(
@@ -2035,7 +2049,7 @@ impl Session {
             &effect,
             "display-message -p aoe-input-refused",
         ]);
-        let output = crate::tmux::TmuxCommandDeadline::new().run(&mut command)?;
+        let output = deadline.run(&mut command)?;
         if output.status.success() && output.stdout == b"aoe-input-refused\n" {
             return Err(InputTargetChanged.into());
         }
@@ -2974,41 +2988,71 @@ impl Session {
         let seq = SEND_COUNTER.fetch_add(1, Ordering::Relaxed);
         let buf_name = format!("aoe-send-{}-{}", std::process::id(), seq);
 
-        let command = || match receipt {
-            Some(receipt) => crate::tmux::tmux_query_command_for_socket(&receipt.server.socket),
-            None => crate::tmux::tmux_command(),
-        };
-        let mut child = command()
-            .args(["load-buffer", "-b", &buf_name, "-"])
-            .stdin(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(text.as_bytes())?;
-        }
-        let status = child.wait()?;
-        if !status.success() {
-            bail!("tmux load-buffer failed (status={:?})", status.code());
-        }
+        Self::paste_with_buffer(
+            target,
+            text,
+            receipt,
+            &buf_name,
+            &crate::tmux::TmuxCommandDeadline::new(),
+            || match receipt {
+                Some(receipt) => crate::tmux::tmux_query_command_for_socket(&receipt.server.socket),
+                None => crate::tmux::tmux_command(),
+            },
+        )
+    }
 
-        let result = if let Some(receipt) = receipt {
-            Self::guarded_input(receipt, "paste-buffer", &["-d", "-p", "-b", &buf_name])
-        } else {
-            command()
-                .args(["paste-buffer", "-d", "-p", "-b", &buf_name, "-t", target])
-                .output()
-                .map_err(anyhow::Error::from)
-                .and_then(|output| {
-                    anyhow::ensure!(
-                        output.status.success(),
-                        "tmux paste-buffer failed: {}",
-                        String::from_utf8_lossy(&output.stderr)
-                    );
-                    Ok(())
-                })
-        };
+    fn paste_with_buffer(
+        target: &str,
+        text: &str,
+        receipt: Option<&crate::session::LegacyToolObservation>,
+        buf_name: &str,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+        command: impl Fn() -> std::process::Command,
+    ) -> Result<()> {
+        // A regular stdin file cannot block on pipe capacity if the client stops reading.
+        let mut input = tempfile::tempfile()?;
+        input.write_all(text.as_bytes())?;
+        input.rewind()?;
+        let result = (|| {
+            let output = deadline.run_with_stdin(
+                command().args(["load-buffer", "-b", buf_name, "-"]),
+                Stdio::from(input),
+            )?;
+            anyhow::ensure!(
+                output.status.success(),
+                "tmux load-buffer failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+
+            if let Some(receipt) = receipt {
+                return Self::guarded_input_with_deadline(
+                    receipt,
+                    "paste-buffer",
+                    &["-d", "-p", "-b", buf_name],
+                    deadline,
+                );
+            }
+            let output = deadline.run(command().args([
+                "paste-buffer",
+                "-d",
+                "-p",
+                "-b",
+                buf_name,
+                "-t",
+                target,
+            ]))?;
+            anyhow::ensure!(
+                output.status.success(),
+                "tmux paste-buffer failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(())
+        })();
         if result.is_err() {
-            let _ = command().args(["delete-buffer", "-b", &buf_name]).output();
+            let cleanup = crate::tmux::TmuxCommandDeadline::until(
+                std::time::Instant::now() + std::time::Duration::from_secs(1),
+            );
+            let _ = cleanup.run(command().args(["delete-buffer", "-b", buf_name]));
         }
         result
     }
@@ -4931,6 +4975,38 @@ mod tests {
         assert!(!screen.contains("got:<>"), "{screen}");
         assert!(!screen.contains("old-body"), "{screen}");
         assert!(!screen.contains("stale"), "{screen}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stalled_paste_load_times_out_without_attempting_the_effect() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let trace = directory.path().join("commands");
+        let text = "x".repeat(1024 * 1024);
+        let deadline =
+            crate::tmux::TmuxCommandDeadline::with_timeout(std::time::Duration::from_secs(2));
+        let error = Session::paste_with_buffer("%0", &text, None, "test-buffer", &deadline, || {
+            let mut command = std::process::Command::new("/bin/sh");
+            command.args([
+                "-c",
+                "printf '%s\\n' \"$1\" >> \"$0\"; if [ \"$1\" = load-buffer ]; then exec sleep 4; fi",
+            ]);
+            command.arg(&trace);
+            command
+        })
+        .expect_err("a load that never consumes stdin must time out");
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::TimedOut),
+            "{error:#}",
+        );
+        assert_eq!(
+            std::fs::read_to_string(trace)?,
+            "load-buffer\ndelete-buffer\n"
+        );
         Ok(())
     }
 

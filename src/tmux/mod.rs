@@ -521,6 +521,14 @@ impl TmuxCommandDeadline {
     }
 
     pub(crate) fn run(&self, cmd: &mut Command) -> std::io::Result<Output> {
+        self.run_with_stdin(cmd, Stdio::null())
+    }
+
+    pub(crate) fn run_with_stdin(
+        &self,
+        cmd: &mut Command,
+        stdin: Stdio,
+    ) -> std::io::Result<Output> {
         let remaining = self.remaining();
         if remaining.is_zero() {
             return Err(std::io::Error::new(
@@ -528,7 +536,7 @@ impl TmuxCommandDeadline {
                 "tmux operation deadline elapsed",
             ));
         }
-        run_tmux_command_with_timeout_inner(cmd, remaining)
+        run_tmux_command_with_timeout_inner(cmd.stdin(stdin), remaining)
     }
 }
 #[cfg(test)]
@@ -595,7 +603,6 @@ fn run_tmux_command_with_timeout_inner(
             "tmux command timed out (test)",
         ));
     }
-    cmd.stdin(Stdio::null());
     match crate::process::run_with_timeout(cmd, timeout)? {
         Some(output) => Ok(output),
         None => Err(std::io::Error::new(
