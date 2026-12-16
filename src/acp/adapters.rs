@@ -100,6 +100,22 @@ pub const BUNDLED_ADAPTERS: &[BundledAdapter] = &[
                 include_bytes!("../../acp-worker/aoe-agent/src/shell.ts"),
             ),
             (
+                "src/editTool.ts",
+                include_bytes!("../../acp-worker/aoe-agent/src/editTool.ts"),
+            ),
+            (
+                "src/history.ts",
+                include_bytes!("../../acp-worker/aoe-agent/src/history.ts"),
+            ),
+            (
+                "src/skills.ts",
+                include_bytes!("../../acp-worker/aoe-agent/src/skills.ts"),
+            ),
+            (
+                "src/fileQueue.ts",
+                include_bytes!("../../acp-worker/aoe-agent/src/fileQueue.ts"),
+            ),
+            (
                 "src/stepBudget.ts",
                 include_bytes!("../../acp-worker/aoe-agent/src/stepBudget.ts"),
             ),

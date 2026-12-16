@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import { act, cleanup, fireEvent, renderHook, screen, waitFor, within } from "@testing-library/react";
 
 import { SessionWizard, type WizardPrefill } from "../SessionWizard";
+import { passAnswerDelay } from "./answerDelay";
 import { keepFolded, renderUnfolded as render, unfoldOnRender } from "./renderUnfolded";
 import { initialData } from "../wizardReducer";
 import {
@@ -103,6 +104,8 @@ beforeEach(() => {
     .mockReset()
     .mockResolvedValue([agent("claude")]);
   vi.mocked(fetchCreateProgress).mockReset().mockResolvedValue(null);
+  vi.mocked(fetchAgentExtensionOffer).mockReset().mockResolvedValue({ ok: true, offer: null });
+  vi.mocked(decideAgentExtension).mockReset().mockResolvedValue({ ok: true });
   localStorage.clear();
   // Most cases drive the folded rows; the More options cases start folded.
   unfoldOnRender();
@@ -184,6 +187,12 @@ describe("SessionWizard companion extension offer", () => {
     targets: ["/home/user/.claude/extensions/aoe-status.js"],
     is_update: false,
   };
+  const openOffer = async () => {
+    expect(await screen.findByText("Claude companion extension")).toBeTruthy();
+    // The dialog can be on screen before its key listener is attached.
+    await act(async () => {});
+    passAnswerDelay();
+  };
 
   it("installs the offered extension through the Daemon before it creates the session", async () => {
     vi.mocked(fetchAgentExtensionOffer).mockResolvedValueOnce({ ok: true, offer });
@@ -192,7 +201,7 @@ describe("SessionWizard companion extension offer", () => {
 
     await launch();
 
-    expect(await screen.findByText("Claude companion extension")).toBeTruthy();
+    await openOffer();
     expect(screen.getByText("/home/user/.claude/extensions/aoe-status.js")).toBeTruthy();
     expect(createSession).not.toHaveBeenCalled();
     expect(fetchAgentExtensionOffer).toHaveBeenCalledWith({
@@ -221,7 +230,7 @@ describe("SessionWizard companion extension offer", () => {
 
     await launch();
 
-    expect(await screen.findByText("Claude companion extension")).toBeTruthy();
+    await openOffer();
     expect(screen.getByTestId("agent-extension-proceed").textContent).toContain("Update");
     fireEvent.click(screen.getByText("Skip"));
     await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
@@ -237,7 +246,7 @@ describe("SessionWizard companion extension offer", () => {
 
     await launch();
 
-    expect(await screen.findByText("Claude companion extension")).toBeTruthy();
+    await openOffer();
     fireEvent.click(screen.getByTestId("agent-extension-proceed"));
     expect(await screen.findByTestId("agent-extension-notice")).toBeTruthy();
     expect(screen.getByText("Claude companion extension")).toBeTruthy();
@@ -256,7 +265,7 @@ describe("SessionWizard companion extension offer", () => {
 
     await launch();
 
-    expect(await screen.findByText("Claude companion extension")).toBeTruthy();
+    await openOffer();
     fireEvent.keyDown(document, { key: "Escape" });
     await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
     expect(decideAgentExtension).toHaveBeenCalledWith(
@@ -275,7 +284,7 @@ describe("SessionWizard companion extension offer", () => {
 
     await launch();
 
-    expect(await screen.findByText("Claude companion extension")).toBeTruthy();
+    await openOffer();
     fireEvent.click(screen.getByText("Skip"));
     await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
     expect(decideAgentExtension).toHaveBeenCalledTimes(1);
@@ -295,15 +304,40 @@ describe("SessionWizard companion extension offer", () => {
 
     await launch();
 
-    expect(await screen.findByText("Claude companion extension")).toBeTruthy();
+    await openOffer();
     fireEvent.click(screen.getByText("Skip"));
     await waitFor(() => expect(decideAgentExtension).toHaveBeenCalledOnce());
-    fireEvent.click(screen.getByText("Skip"));
+    const skipping = screen.getByRole<HTMLButtonElement>("button", { name: "Skipping..." });
+    expect(skipping.disabled).toBe(true);
+    expect(screen.getByTestId<HTMLButtonElement>("agent-extension-proceed").disabled).toBe(true);
+    fireEvent.click(skipping);
     fireEvent.keyDown(document, { key: "Escape" });
     finish({ ok: true });
     await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
     expect(decideAgentExtension).toHaveBeenCalledTimes(1);
     expect(createSession).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["Install", "Companion extension not installed: the Daemon did not confirm it"],
+    ["Skip", "Companion extension not saved: the Daemon did not confirm it"],
+  ])("says so and still creates the session when the answer to %s is lost", async (name, text) => {
+    vi.mocked(fetchAgentExtensionOffer).mockResolvedValueOnce({ ok: true, offer });
+    vi.mocked(decideAgentExtension).mockResolvedValueOnce({ ok: false });
+    const error = vi.fn();
+    toastBus.handler = { push: vi.fn(), error, info: vi.fn(), openLink: vi.fn() };
+    onTestFinished(() => {
+      toastBus.handler = null;
+    });
+    renderWizard();
+
+    await launch();
+
+    await openOffer();
+    fireEvent.click(screen.getByRole("button", { name }));
+    await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+    expect(error).toHaveBeenCalledWith(text);
+    expect(screen.queryByTestId("agent-extension-dialog")).toBeNull();
   });
 
   it("keeps Escape for an open passphrase prompt", async () => {
@@ -312,7 +346,7 @@ describe("SessionWizard companion extension offer", () => {
 
     await launch();
 
-    expect(await screen.findByText("Claude companion extension")).toBeTruthy();
+    await openOffer();
     const prompt = document.createElement("div");
     prompt.dataset.testid = "elevation-prompt";
     document.body.appendChild(prompt);

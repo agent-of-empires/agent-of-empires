@@ -849,6 +849,7 @@ pub(crate) async fn start_server(
                                 message_keys,
                                 profile: profile.to_string(),
                                 cityhall_mode,
+                                acp_events_tx: acp_events_tx.clone(),
                             }))
                         }
                         Err(e) => {

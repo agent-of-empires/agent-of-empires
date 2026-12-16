@@ -1879,7 +1879,7 @@ impl HomeView {
         {
             let result = self
                 .extension_install_dialog
-                .as_ref()
+                .as_mut()
                 .and_then(|dialog| dialog.handle_click(col, row));
             if let Some(result) = result {
                 let data = self.pending_extension_install_data.take();
@@ -2373,6 +2373,8 @@ impl HomeView {
                 }
                 None
             }
+            // The creation already continues once the sent answer is saved.
+            DialogResult::Submit(_) if self.pending_extension_decision.is_some() => None,
             DialogResult::Submit(data) => {
                 // Check if the tool uses hooks and user hasn't acknowledged yet
                 let tool_name = if data.tool.is_empty() {

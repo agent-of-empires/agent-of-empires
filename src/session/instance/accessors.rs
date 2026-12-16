@@ -453,7 +453,7 @@ impl Instance {
             return true;
         }
         if let Some(agent) = crate::agents::execution_definition(&self.tool, &self.command) {
-            return agent.matches_binary(&self.command);
+            return self.command == agent.binary;
         }
         declared().is_some_and(|agent| {
             agent.contribution().command.as_deref() == Some(self.command.as_str())
@@ -583,7 +583,7 @@ impl Instance {
         }
         words
             .first()
-            .is_some_and(|executable| agent.matches_binary(executable))
+            .is_some_and(|executable| executable == agent.binary)
             && !words.iter().any(|word| word == "--")
     }
 
@@ -596,17 +596,6 @@ impl Instance {
     /// `AOE_INSTANCE_ID` because [`super::hooks::host_launch_env_prefix`]
     /// injects the marker on hook presence alone.
     pub(crate) fn launch_executable_token(&self) -> Option<String> {
-        if self.is_sandboxed()
-            && self.command.is_empty()
-            && self.declared_agent().is_none()
-            && crate::agents::get_agent(&self.tool)
-                .or_else(|| {
-                    crate::plugin::bundled_agents::definitions().find(|a| a.name == self.tool)
-                })
-                .is_some_and(|a| !a.fallback_binaries.is_empty())
-        {
-            return None;
-        }
         let words = parse_launch_command(&self.get_tool_command())?.words;
         Path::new(words.first()?)
             .file_name()?
@@ -822,7 +811,7 @@ impl Instance {
             return None;
         }
         if crate::agents::native_agents()
-            .any(|other| other.matches_binary(program) && other.name != agent.name)
+            .any(|other| other.binary == program && other.name != agent.name)
         {
             return None;
         }
@@ -1139,6 +1128,27 @@ impl Instance {
             pin.exported_default_store = Some(explicit);
         }
         Some(pin)
+    }
+
+    /// Whether Claude's transcript for `sid` is where this session's agent reads it; `None`
+    /// when that can't be told.
+    pub(crate) fn claude_transcript_on_disk(&self, sid: &str) -> Option<bool> {
+        if self.is_sandboxed() {
+            return crate::session::capture::claude_transcript_lookup_in(
+                &self.sandbox_capture_store_dir()?,
+                &self.container_workdir(),
+                sid,
+            );
+        }
+        let pin = self.selected_claude_store_pin();
+        crate::session::capture::claude_host_transcript_lookup(
+            &self.project_path,
+            sid,
+            &self.resolved_host_environment(),
+            pin.as_ref()
+                .map(|pin| pin.store.as_path())
+                .or(self.declared_agent_config_dir_for(&self.tool).as_deref()),
+        )
     }
 
     /// Attest the store route an observed launch applied onto both bindings
