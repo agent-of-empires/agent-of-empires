@@ -613,16 +613,17 @@ async fn admit_and_create(
         }
     }
 
-    // Counts what the setting says a plugin's slot means: the Sessions it is still
-    // driving, or (retained) every Session it created that is not archived or trashed.
-    let count_mode = crate::session::config::PluginSessionCount::configured();
+    // Counts sessions the plugin is still actively driving, not every session it has ever
+    // created and kept around for review; a finished run left un-archived (the common case
+    // for a plugin like cron, where past runs are meant to stay inspectable) must not
+    // permanently occupy a concurrency slot.
     let active_sessions = {
         let instances = deps.session_service.instances.read().await;
         instances
             .iter()
             .filter(|i| {
                 i.created_by_plugin.as_deref() == Some(plugin_id)
-                    && i.counts_toward_plugin_session_cap(count_mode)
+                    && i.counts_toward_plugin_session_cap()
             })
             .count()
     };
@@ -715,27 +716,18 @@ async fn sessions_turn_send(
         // asynchronously, off the ACP event listener. Archived and trashed targets are exempt,
         // since a prompt never revives them.
         let marked_pending = {
-            let count_mode = crate::session::config::PluginSessionCount::configured();
             let mut instances = deps.session_service.instances.write().await;
-            // The pending mark is decided under `Live`: an idle target already counts
-            // under `Retained`, but a later switch to `Live` must still see this revival
-            // as one of the cap's sessions until a real status lands.
             let needs_reservation = instances
                 .iter()
                 .find(|i| i.id == req.session_id)
-                .is_some_and(|i| {
-                    i.ensure_startable().is_ok()
-                        && !i.counts_toward_plugin_session_cap(
-                            crate::session::config::PluginSessionCount::Live,
-                        )
-                });
+                .is_some_and(|i| i.ensure_startable().is_ok() && !i.counts_toward_plugin_session_cap());
             if needs_reservation {
                 let active_sessions = instances
                     .iter()
                     .filter(|i| {
                         i.id != req.session_id
                             && i.created_by_plugin.as_deref() == Some(plugin_id.as_str())
-                            && i.counts_toward_plugin_session_cap(count_mode)
+                            && i.counts_toward_plugin_session_cap()
                     })
                     .count();
                 if active_sessions >= MAX_ACTIVE_PLUGIN_SESSIONS {
@@ -1848,39 +1840,6 @@ mod tests {
         )
         .await
         .expect_err("must be denied at the active-session limit");
-        assert_eq!(err.code, codes::RATE_LIMITED);
-        assert_eq!(kind(&err), "concurrency_limited");
-    }
-
-    /// Under `retained`, finished runs left un-archived hold slots, so a create
-    /// past the cap is denied even though none of them is running.
-    #[tokio::test]
-    async fn retained_counts_finished_runs_for_create_admission() {
-        use crate::plugin::automation_policy::MAX_ACTIVE_PLUGIN_SESSIONS;
-        let _home = crate::session::test_support::isolate_app_dir();
-        crate::session::config::update_config(|c| {
-            c.acp.plugin_session_count = crate::session::config::PluginSessionCount::Retained
-        })
-        .unwrap();
-        let prior: Vec<Instance> = (0..MAX_ACTIVE_PLUGIN_SESSIONS)
-            .map(|n| {
-                let mut i = Instance::new("past run", "/tmp/aoe-retained-project");
-                i.id = format!("sess-idle-{n}");
-                i.created_by_plugin = Some("cron".to_string());
-                i.status = Status::Idle;
-                i
-            })
-            .collect();
-        let (deps, _state, _dir) = test_deps(prior);
-        let ctx = ctx_with(&["session.create"]);
-        let err = dispatch(
-            &deps,
-            &ctx,
-            "sessions.create",
-            &serde_json::json!({ "agent_id": "claude", "project_path": "/tmp" }),
-        )
-        .await
-        .expect_err("un-archived finished runs must hold retained slots");
         assert_eq!(err.code, codes::RATE_LIMITED);
         assert_eq!(kind(&err), "concurrency_limited");
     }
@@ -3019,44 +2978,6 @@ mod tests {
         assert_eq!(kind(&err), "session_archived");
         let instances = state.instances.read().await;
         assert!(!instances[0].plugin_revival_pending);
-    }
-
-    /// Under `retained`, idle Sessions already hold slots, so a plugin over the
-    /// cap cannot wake any of them until it archives or trashes enough.
-    #[tokio::test]
-    async fn turn_send_checks_the_cap_under_retained() {
-        use crate::plugin::automation_policy::MAX_ACTIVE_PLUGIN_SESSIONS;
-        let _home = crate::session::test_support::isolate_app_dir();
-        crate::session::config::update_config(|c| {
-            c.acp.plugin_session_count = crate::session::config::PluginSessionCount::Retained
-        })
-        .unwrap();
-        let prior: Vec<Instance> = (0..MAX_ACTIVE_PLUGIN_SESSIONS + 3)
-            .map(|n| {
-                let mut i = Instance::new("past run", "/tmp/aoe-retained-plugin");
-                i.id = format!("sess-idle-{n}");
-                i.view = crate::session::View::Structured;
-                i.agent_name = Some("aoe-no-such-agent-retained".to_string());
-                i.created_by_plugin = Some("cron".to_string());
-                i.status = Status::Idle;
-                i
-            })
-            .collect();
-        let (deps, state, _dir) = test_deps(prior);
-        seed_native_rows(&state).await;
-        let err = dispatch(
-            &deps,
-            &ctx_with(&["session.prompt"]),
-            "sessions.turn.send",
-            &serde_json::json!({ "session_id": "sess-idle-0", "text": "wake up" }),
-        )
-        .await
-        .expect_err("a plugin over its retained cap must not wake another Session");
-        assert_eq!(err.code, codes::RATE_LIMITED);
-        assert_eq!(kind(&err), "concurrency_limited");
-        let instances = state.instances.read().await;
-        let target = instances.iter().find(|i| i.id == "sess-idle-0").unwrap();
-        assert!(!target.plugin_revival_pending);
     }
 
     /// The atomic property the pending mark exists for: a sibling revival already admitted

@@ -211,7 +211,7 @@ pub struct PluginConfig {
     pub dismissed_update: Option<String>,
 
     /// Installed with `--dev` from a local directory: may claim a reserved
-    /// namespace, is never featured, and is refused under remote exposure.
+    /// namespace, is never featured, and stays inactive under remote exposure.
     #[serde(default, skip_serializing_if = "is_false")]
     pub dev: bool,
 }
@@ -533,21 +533,6 @@ pub struct AcpConfig {
         summary = "How many Structured view Sessions can have their Agent running at the same time. Lower it to save memory."
     )]
     pub max_concurrent_workers: u32,
-    /// What occupies one of a plugin's active-Session slots. `live` counts the
-    /// Sessions the plugin is still driving; `retained` counts every Session it
-    /// created until that Session is archived or trashed. Archiving frees the
-    /// slot but keeps the worktree, so `retained` limits the Sessions waiting for
-    /// review, not disk use.
-    #[serde(default)]
-    #[setting(
-        label = "Count a plugin's Sessions",
-        widget = "select",
-        options = "live:While they are being driven,retained:Until archived or trashed",
-        global_only,
-        advanced,
-        summary = "Retained keeps a slot for every un-archived Session a plugin created; live frees the slot as soon as a Session stops being driven."
-    )]
-    pub plugin_session_count: PluginSessionCount,
     /// Per-session retention cap on acp events. 0 = unlimited (default);
     /// set a non-zero value to bound disk usage on long-running sessions.
     #[serde(default = "default_replay_events")]
@@ -788,37 +773,6 @@ fn default_silent_orphan_grace_secs() -> u32 {
     120
 }
 
-/// What occupies a plugin's active-Session slot. See
-/// [`AcpConfig::plugin_session_count`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PluginSessionCount {
-    /// Only Sessions the plugin is still driving (creating, starting, running,
-    /// waiting, or explicitly revived) hold a slot.
-    #[default]
-    Live,
-    /// Every un-archived Session the plugin created holds a slot, whatever its
-    /// status, until it is archived or trashed.
-    Retained,
-}
-
-impl PluginSessionCount {
-    /// The configured mode. A read failure logs and keeps the stricter
-    /// `Retained` mode, so admission cannot silently loosen.
-    pub(crate) fn configured() -> Self {
-        match Config::load() {
-            Ok(config) => config.acp.plugin_session_count,
-            Err(error) => {
-                tracing::warn!(
-                    target: "session.store",
-                    "Failed to read acp.plugin_session_count, using retained: {error}"
-                );
-                Self::Retained
-            }
-        }
-    }
-}
-
 impl Default for AcpConfig {
     fn default() -> Self {
         Self {
@@ -828,7 +782,6 @@ impl Default for AcpConfig {
             restrict_agents: false,
             allowed_agents: Vec::new(),
             max_concurrent_workers: default_max_workers(),
-            plugin_session_count: PluginSessionCount::default(),
             replay_events: default_replay_events(),
             node_path: String::new(),
             show_tool_durations: true,
@@ -2775,6 +2728,21 @@ pub struct WebConfig {
     )]
     pub notify_on_wake_fire: bool,
 
+    /// How long an approval or question waits for an answer in AoE before a push is
+    /// sent. 0 notifies immediately.
+    #[serde(default = "default_attention_wait_secs")]
+    #[setting(
+        label = "Wait before notifying",
+        widget = "number",
+        min = 0,
+        max = 600,
+        validate = "range:0:600",
+        restart,
+        global_only,
+        summary = "Give yourself this many seconds to answer an approval or question before a notification is sent. 0 notifies at once."
+    )]
+    pub notify_wait_for_response_secs: u64,
+
     /// Show the diff pane when a Session opens whose pane layout the user has
     /// not changed in this browser.
     #[serde(default)]
@@ -2844,6 +2812,7 @@ impl Default for WebConfig {
             notify_on_idle: false,
             notify_on_error: true,
             notify_on_wake_fire: true,
+            notify_wait_for_response_secs: default_attention_wait_secs(),
             auto_open_diff_pane: false,
             auto_open_terminal_pane: false,
             auto_open_plugin_panes: false,
@@ -3151,7 +3120,7 @@ pub struct ThemeConfig {
         label = "Theme",
         widget = "custom:theme-name",
         global_only,
-        summary = "Used by the Web dashboard and the terminal app. Applies to every Profile."
+        summary = "Used by the Web dashboard and the terminal app."
     )]
     pub name: String,
     /// Truecolor (24-bit RGB) or palette (xterm-256). Use palette if your
@@ -3160,7 +3129,8 @@ pub struct ThemeConfig {
     #[setting(
         label = "Terminal colors",
         widget = "select",
-        options = "truecolor:truecolor,palette:palette",
+        options = "truecolor:Full color,palette:256 colors",
+        tui_only,
         global_only,
         summary = "Full color works in most terminals. Use 256 colors if yours can't show full color, which can happen in older terminals or over some remote connections."
     )]
@@ -3175,6 +3145,8 @@ pub struct ThemeConfig {
         label = "Highlight Sessions that just finished",
         widget = "number",
         min = 0,
+        tui_only,
+        web_tab = "layout",
         summary = "In the terminal app, newly Idle Sessions keep a soft highlight and a breathing icon for the set time, and w jumps to them."
     )]
     pub idle_decay_minutes: u64,
@@ -3267,6 +3239,10 @@ pub struct UpdatesConfig {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_attention_wait_secs() -> u64 {
+    10
 }
 
 /// Cross-agent sharing of AoE-managed skills. Off by default, and deliberately

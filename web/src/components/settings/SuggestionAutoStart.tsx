@@ -28,14 +28,22 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
   const [confirming, setConfirming] = useState(false);
   const [cap, setCap] = useState(current?.cap ?? DEFAULT_CAP);
   const [inFlight, setInFlight] = useState(current?.in_flight ?? DEFAULT_IN_FLIGHT);
+  const [retained, setRetained] = useState(current?.retained ?? false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const off = disabled || busy;
 
-  const save = async (enabled: boolean, nextCap: number, nextInFlight: number) => {
+  const save = async (enabled: boolean, nextCap: number, nextInFlight: number, nextRetained: boolean) => {
     setBusy(true);
     setError(null);
-    const result = await putSuggestionAutoStart(provider.id, source.criterion, enabled, nextCap, nextInFlight);
+    const result = await putSuggestionAutoStart(
+      provider.id,
+      source.criterion,
+      enabled,
+      nextCap,
+      nextInFlight,
+      nextRetained,
+    );
     if (!result.ok) setError(result.error);
     else {
       setConfirming(false);
@@ -59,7 +67,11 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
           disabled={off}
           label="Auto start"
           onChange={(on) =>
-            on ? setConfirming(true) : current ? void save(false, current.cap, current.in_flight) : setConfirming(false)
+            on
+              ? setConfirming(true)
+              : current
+                ? void save(false, current.cap, current.in_flight, current.retained ?? false)
+                : setConfirming(false)
           }
         />
       </div>
@@ -76,7 +88,7 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
               aria-label="Auto start limit per refresh"
               value={current.cap}
               disabled={off}
-              onChange={(e) => void save(true, Number(e.target.value), current.in_flight)}
+              onChange={(e) => void save(true, Number(e.target.value), current.in_flight, current.retained ?? false)}
               className="h-8 rounded-md border border-surface-700 bg-surface-800 px-2 text-xs md:text-meta text-text-primary disabled:opacity-50"
             >
               {CAPS.map((n) => (
@@ -90,7 +102,7 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
               aria-label="Auto start in-flight limit per Project"
               value={current.in_flight}
               disabled={off}
-              onChange={(e) => void save(true, current.cap, Number(e.target.value))}
+              onChange={(e) => void save(true, current.cap, Number(e.target.value), current.retained ?? false)}
               className="h-8 rounded-md border border-surface-700 bg-surface-800 px-2 text-xs md:text-meta text-text-primary disabled:opacity-50"
             >
               {CAPS.map((n) => (
@@ -101,9 +113,19 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
             </select>
             in flight in any one Project.
           </label>
+          <label className="mt-2 flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={current.retained ?? false}
+              disabled={off}
+              onChange={(e) => void save(true, current.cap, current.in_flight, e.target.checked)}
+            />
+            Count finished Sessions until archived or trashed
+          </label>
           <p className="mt-1 text-meta">
-            Only the Sessions auto start started count; ones you start by hand never take a slot. Each suggestion starts
-            once, even if you dismiss or stop its Session.
+            Only the Sessions auto start started count; ones you start by hand never take a slot. Turn this option on
+            for a kind that keeps history, so its finished Sessions keep the slot until you archive or trash them. Each
+            suggestion starts once, even if you dismiss or stop its Session.
           </p>
         </div>
       )}
@@ -156,8 +178,17 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
             </select>
             in flight in any one Project
           </label>
+          <label className="mt-2 flex items-center gap-2">
+            <input type="checkbox" checked={retained} disabled={off} onChange={(e) => setRetained(e.target.checked)} />
+            Count finished Sessions until archived or trashed
+          </label>
           <div className="mt-3 flex gap-2">
-            <button type="button" className={BUTTON} disabled={off} onClick={() => void save(true, cap, inFlight)}>
+            <button
+              type="button"
+              className={BUTTON}
+              disabled={off}
+              onClick={() => void save(true, cap, inFlight, retained)}
+            >
               Turn on auto start
             </button>
             <button type="button" className={GHOST} disabled={busy} onClick={() => setConfirming(false)}>

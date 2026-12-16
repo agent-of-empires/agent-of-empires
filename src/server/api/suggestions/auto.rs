@@ -129,7 +129,9 @@ fn project_of(instance: &crate::session::Instance) -> &str {
         })
 }
 
-/// Whether an auto-started Session holds one of its Project's slots.
+/// Whether an auto-started Session holds one of its Project's slots. Under
+/// `retained`, every un-archived Session the kind started holds one until
+/// archived or trashed. Otherwise:
 ///
 /// A create still in flight in this process holds its slot from the row alone:
 /// the Session is absent from the inventory, or reads `Idle`, until its first
@@ -144,7 +146,7 @@ fn project_of(instance: &crate::session::Instance) -> &str {
 fn holds_slot(
     start: &suggestions::AutoSession,
     instances: &[crate::session::Instance],
-    count: crate::session::config::PluginSessionCount,
+    retained: bool,
     deliverable: &impl Fn(&str, &crate::session::PendingInitialTurn) -> bool,
 ) -> bool {
     if start.pending && suggestions::is_starting(&start.session_id) {
@@ -156,13 +158,13 @@ fn holds_slot(
     else {
         return false;
     };
-    if matches!(count, crate::session::config::PluginSessionCount::Retained) {
-        return instance.counts_toward_plugin_session_cap(count);
+    if retained {
+        return !instance.is_trashed() && !instance.is_archived();
     }
     if instance.is_trashed() || instance.is_archived() || instance.is_snoozed() {
         return false;
     }
-    instance.counts_toward_plugin_session_cap(count)
+    instance.counts_toward_plugin_session_cap()
         || (!instance.is_idle_dormant()
             && (queued_first_turn(instance, deliverable) || handed_off_first_turn(instance)))
 }
@@ -195,19 +197,20 @@ fn handed_off_first_turn(instance: &crate::session::Instance) -> bool {
         )
 }
 
-/// The Sessions of `started` that are in flight, counted per Project. Under `Live`
-/// a Session the daemon no longer runs, or one parked by the user, holds no slot;
-/// under `Retained` every un-archived Session holds one until archived or trashed.
+/// The Sessions of `started` that hold a slot, counted per Project. Under
+/// `retained`, every un-archived Session holds one until archived or trashed;
+/// otherwise a Session the daemon no longer runs, or one parked by the user,
+/// holds no slot.
 fn in_flight_per_project(
     started: &[suggestions::AutoSession],
     instances: &[crate::session::Instance],
-    count: crate::session::config::PluginSessionCount,
+    retained: bool,
     deliverable: &impl Fn(&str, &crate::session::PendingInitialTurn) -> bool,
 ) -> HashMap<String, usize> {
     let mut counts: HashMap<String, usize> = HashMap::new();
     for start in started
         .iter()
-        .filter(|start| holds_slot(start, instances, count, deliverable))
+        .filter(|start| holds_slot(start, instances, retained, deliverable))
     {
         let instance = instances
             .iter()
@@ -380,6 +383,7 @@ async fn sweep_criterion(
     let suggestions::AutoStart {
         cap,
         in_flight: in_flight_limit,
+        retained,
     } = start;
     let candidates = {
         let (provider_id, criterion) = (provider.id.clone(), criterion.to_string());
@@ -430,9 +434,6 @@ async fn sweep_criterion(
         })
         .await;
     }
-    // What a Session has to be for the Project to count it as in flight: the
-    // Sessions the daemon is driving, or every un-archived Session the plugin holds.
-    let count_mode = crate::session::config::PluginSessionCount::configured();
     // What this pass starts itself, since a publish is not due before these
     // creates land.
     let mut reserved: HashMap<String, usize> = HashMap::new();
@@ -464,7 +465,7 @@ async fn sweep_criterion(
                         let deliverable = |id: &str, turn: &crate::session::PendingInitialTurn| {
                             state.session_service.turn_is_deliverable(id, turn)
                         };
-                        in_flight_per_project(&started, &instances, count_mode, &deliverable)
+                        in_flight_per_project(&started, &instances, retained, &deliverable)
                             .get(&path)
                             .copied()
                             .unwrap_or(0)
@@ -678,12 +679,7 @@ mod tests {
         let started = [running("w", Some("/repos/linked-worktree"))];
         let instances = [running_instance("w", Some("/repos/main"))];
         assert_eq!(
-            in_flight_per_project(
-                &started,
-                &instances,
-                crate::session::config::PluginSessionCount::Live,
-                &|_, _| true,
-            ),
+            in_flight_per_project(&started, &instances, false, &|_, _| true),
             HashMap::from([(String::from("/repos/linked-worktree"), 1)])
         );
     }
@@ -701,12 +697,7 @@ mod tests {
     #[test]
     fn an_admitted_session_holds_its_project_until_its_first_turn_ends() {
         let held = |start: &suggestions::AutoSession, instances: &[crate::session::Instance]| {
-            in_flight_per_project(
-                std::slice::from_ref(start),
-                instances,
-                crate::session::config::PluginSessionCount::Live,
-                &|_, _| true,
-            )
+            in_flight_per_project(std::slice::from_ref(start), instances, false, &|_, _| true)
         };
         let one = HashMap::from([(String::from("/repos/main"), 1)]);
 
@@ -869,7 +860,7 @@ mod tests {
             in_flight_per_project(
                 std::slice::from_ref(&settled),
                 std::slice::from_ref(&failed),
-                crate::session::config::PluginSessionCount::Live,
+                false,
                 &|_, _| false,
             ),
             HashMap::new(),
@@ -913,16 +904,38 @@ mod tests {
             parked,
         ];
         assert_eq!(
-            in_flight_per_project(
-                &started,
-                &instances,
-                crate::session::config::PluginSessionCount::Live,
-                &|_, _| true,
-            ),
+            in_flight_per_project(&started, &instances, false, &|_, _| true),
             HashMap::from([
                 (String::from("/repos/main"), 1),
                 (String::from("/tmp/aoe-worktree/live"), 1),
             ])
+        );
+    }
+
+    /// Under `retained`, finished Sessions hold their Project's slot until the
+    /// user archives or trashes them.
+    #[test]
+    fn retained_counts_finished_sessions_until_archived_or_trashed() {
+        let started = [
+            running("idle", None),
+            running("archived", None),
+            running("trashed", None),
+        ];
+        let mut idle = running_instance("idle", None);
+        idle.status = crate::session::Status::Idle;
+        let mut archived = running_instance("archived", None);
+        archived.archive();
+        let mut trashed = running_instance("trashed", None);
+        trashed.trash();
+        let instances = [idle, archived, trashed];
+        assert_eq!(
+            in_flight_per_project(&started, &instances, true, &|_, _| true),
+            HashMap::from([(String::from("/tmp/aoe-worktree/live"), 1)])
+        );
+        assert_eq!(
+            in_flight_per_project(&started, &instances, false, &|_, _| true),
+            HashMap::new(),
+            "live counting still frees an idle Session"
         );
     }
 }

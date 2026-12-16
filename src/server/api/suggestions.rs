@@ -104,6 +104,9 @@ pub struct AutoStartBody {
     /// Sessions this kind may have running in one Project at once; the default
     /// when omitted.
     in_flight: Option<u32>,
+    /// Count this kind's finished Sessions toward `in_flight` until archived or
+    /// trashed; false when omitted.
+    retained: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -584,6 +587,7 @@ pub async fn put_suggestion_auto_start(
             ),
         );
     }
+    let retained = body.retained.unwrap_or(false);
     let stored = {
         let (host, provider_id, criterion) = (
             host.clone(),
@@ -597,8 +601,11 @@ pub async fn put_suggestion_auto_start(
                     profile,
                     &provider_id,
                     &criterion,
-                    body.enabled
-                        .then_some(suggestions::AutoStart { cap, in_flight }),
+                    body.enabled.then_some(suggestions::AutoStart {
+                        cap,
+                        in_flight,
+                        retained,
+                    }),
                 )
             })
         })
@@ -615,9 +622,9 @@ pub async fn put_suggestion_auto_start(
             Json(json!({
                 "provider_id": body.provider_id,
                 "criterion": body.criterion,
-                "auto_start": body
-                    .enabled
-                    .then(|| json!({ "cap": cap, "in_flight": in_flight })),
+                "auto_start": body.enabled.then(|| {
+                    json!({ "cap": cap, "in_flight": in_flight, "retained": retained })
+                }),
             }))
             .into_response()
         }
