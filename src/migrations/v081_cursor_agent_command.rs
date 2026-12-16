@@ -1,11 +1,13 @@
 //! Migration v081: a Cursor command saved as `agent`, the binary Cursor ran as before it became
-//! `cursor-agent`, returns to the default.
+//! `cursor-agent`, moves to the new name.
 //!
 //! Before the rename that command was Cursor's own launch, so it carried prompt attestation and
 //! managed recovery; after it, a wrapper that gets neither. Every Cursor install aoe detects
 //! provides `cursor-agent`, and an `agent` that is not Cursor's never ran Cursor. This covers a session
 //! row's `command` and a config's `[session.agent_command_override]` entry. A command that runs `agent`
 //! with arguments keeps them and runs `cursor-agent`, as a restart refuses one it can't tell is Cursor's.
+//! The bare name returns a row to the default; a config entry names `cursor-agent` instead, as removing it
+//! would hand Cursor to the global override or `custom_agents` entry it hides.
 
 use super::config_file;
 use super::sessions_file::{self, SessionList};
@@ -115,19 +117,17 @@ fn move_override(path: &Path) -> Result<()> {
         else {
             return false;
         };
-        match overrides
+        let Some(mut command) = overrides
             .get(TOOL)
             .and_then(toml::Value::as_str)
             .and_then(renamed)
-        {
-            None => return false,
-            Some(command) if command.is_empty() => {
-                overrides.remove(TOOL);
-            }
-            Some(command) => {
-                overrides.insert(TOOL.into(), toml::Value::String(command));
-            }
+        else {
+            return false;
+        };
+        if command.is_empty() {
+            command = BINARY.into();
         }
+        overrides.insert(TOOL.into(), toml::Value::String(command));
         info!(target: "migrations.v081", path = %path.display(), "moved the Cursor command override from agent");
         true
     })
@@ -219,7 +219,7 @@ mod tests {
             &[
                 (
                     Some("[session.agent_command_override]\ncursor = \"agent\"\nclaude = \"claude-dev\"\n"),
-                    Some("[session.agent_command_override]\nclaude = \"claude-dev\"\n"),
+                    Some("[session.agent_command_override]\ncursor = \"cursor-agent\"\nclaude = \"claude-dev\"\n"),
                 ),
                 (
                     Some("[session.agent_command_override]\ncursor = \"agent --x\"\n"),
@@ -229,5 +229,35 @@ mod tests {
                 (None, None),
             ],
         );
+    }
+
+    /// A profile that chose Cursor's own binary must not fall through to the command it overrode.
+    #[test]
+    fn a_profile_override_still_hides_the_global_command() {
+        let app = tempfile::tempdir().unwrap();
+        let global = app.path().join("config.toml");
+        let profile = app.path().join("profiles/work/config.toml");
+        std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
+        std::fs::write(
+            &global,
+            "[session.agent_command_override]\ncursor = \"company-cursor\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &profile,
+            "[session.agent_command_override]\ncursor = \"agent\"\n",
+        )
+        .unwrap();
+
+        run_in(app.path()).unwrap();
+        let read = |path: &Path| -> Value {
+            let doc: toml::Table = std::fs::read_to_string(path).unwrap().parse().unwrap();
+            serde_json::to_value(doc).unwrap()
+        };
+        let mut merged: crate::session::Config = serde_json::from_value(read(&global)).unwrap();
+        assert_eq!(merged.session.resolve_tool_command(TOOL), "company-cursor");
+        merged =
+            crate::session::config::profile_config::merge_configs_generic(&merged, &read(&profile));
+        assert_eq!(merged.session.resolve_tool_command(TOOL), BINARY);
     }
 }
