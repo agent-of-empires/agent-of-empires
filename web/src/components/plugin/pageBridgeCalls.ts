@@ -59,6 +59,10 @@ export async function runCall(call: BridgeCall, pluginId: string, host: PageHost
       const { sessionId, x, y, items } = call;
       return host.openMenu({ sessionId, x, y, items });
     }
+    case "input.touch":
+    case "input.key":
+    case "input.focus":
+      return null;
   }
 }
 

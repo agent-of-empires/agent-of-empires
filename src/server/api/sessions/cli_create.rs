@@ -23,15 +23,16 @@ pub(crate) enum CliParentRefused {
     /// Missing, or trashed: HTTP answers both `parent_not_found`.
     #[error("{0}")]
     NotFound(String),
+    /// A sandboxed parent takes only sandboxed children.
     #[error("{0}")]
-    SubSession(String),
+    Sandboxed(String),
 }
 
 impl CliParentRefused {
     pub(super) fn code(&self) -> &'static str {
         match self {
             Self::NotFound(_) => "parent_not_found",
-            Self::SubSession(_) => "parent_is_sub_session",
+            Self::Sandboxed(_) => "parent_sandboxed",
         }
     }
 }
@@ -42,6 +43,7 @@ pub(crate) fn resolve_cli_parent<'a>(
     rows: &'a [Instance],
     profile: &str,
     selector: &str,
+    sandboxed: Option<bool>,
 ) -> std::result::Result<&'a Instance, CliParentRefused> {
     let parent = resolve_cli_session(rows, profile, selector)
         .map_err(|error| CliParentRefused::NotFound(error.to_string()))?;
@@ -51,10 +53,33 @@ pub(crate) fn resolve_cli_parent<'a>(
             parent.title
         )));
     }
-    parent
-        .ensure_can_parent()
-        .map_err(|nested| CliParentRefused::SubSession(nested.to_string()))?;
+    if parent.is_sandboxed() && sandboxed == Some(false) {
+        return Err(CliParentRefused::Sandboxed(format!(
+            "Session '{}' is sandboxed, so a session under it must be sandboxed too. Pass --sandbox.",
+            parent.title
+        )));
+    }
     Ok(parent)
+}
+
+pub(crate) fn unknown_agent_message<'a>(
+    description: &str,
+    custom_agents: impl Iterator<Item = &'a str>,
+) -> String {
+    let mut names = crate::agents::agent_names();
+    names.extend(custom_agents);
+    names.sort_unstable();
+    names.dedup();
+    format!(
+        "{description}\nSupported built-in and configured custom agents: {}",
+        names.join(", ")
+    )
+}
+
+struct InheritedSandbox {
+    image: String,
+    extra_env: Vec<String>,
+    hook_env: Vec<String>,
 }
 
 pub(super) async fn resolve_cli_creation(
@@ -75,6 +100,7 @@ pub(super) async fn resolve_cli_creation(
         .map(|effort| effort.trim().to_owned());
     let profile = body.profile.as_deref().unwrap_or(default_profile);
     let mut inherited_tool = None;
+    let mut inherited_sandbox: Option<Option<InheritedSandbox>> = None;
     if let Some(selector) = options.fork_source.as_deref() {
         anyhow::ensure!(
             body.view != Some(crate::session::View::Structured) && body.agent_name.is_none(),
@@ -86,6 +112,9 @@ pub(super) async fn resolve_cli_creation(
                 && body.worktree_branch.is_none()
                 && !body.create_new_branch
                 && !body.sandbox
+                && !options.no_sandbox
+                && body.extra_env.is_empty()
+                && body.hook_env.is_empty()
                 && body.command_override.is_empty(),
             "--fork-from cannot use scratch, worktrees, sandbox or --cmd-override"
         );
@@ -94,10 +123,22 @@ pub(super) async fn resolve_cli_creation(
         body.path = source.project_path.clone();
         body.fork_session_id = Some(source.id.clone());
         inherited_tool = Some(source.tool.clone());
+        inherited_sandbox = Some(if source.is_sandboxed() {
+            let info = source.sandbox_info.as_ref();
+            Some(InheritedSandbox {
+                image: info.map(|i| i.image.clone()).unwrap_or_default(),
+                extra_env: info.and_then(|i| i.extra_env.clone()).unwrap_or_default(),
+                hook_env: info
+                    .map(|i| i.before_start_hook_env.clone())
+                    .unwrap_or_default(),
+            })
+        } else {
+            None
+        });
     }
     if let Some(selector) = options.parent.as_deref() {
         let rows = state.instances.read().await;
-        let parent = resolve_cli_parent(&rows, profile, selector)?;
+        let parent = resolve_cli_parent(&rows, profile, selector, None)?;
         body.group = parent.group_path.clone();
         options.parent = Some(parent.id.clone());
     }
@@ -106,21 +147,45 @@ pub(super) async fn resolve_cli_creation(
     } else {
         String::new()
     };
-    tokio::task::spawn_blocking(move || {
-        resolve_host_creation(body, options, inherited_tool, &default_profile)
+    let profile = profile.to_owned();
+    let parent = options.parent.clone();
+    let (body, warnings) = tokio::task::spawn_blocking(move || {
+        resolve_host_creation(
+            body,
+            options,
+            inherited_tool,
+            inherited_sandbox,
+            &default_profile,
+        )
     })
     .await
     .map_err(|error| {
         anyhow::Error::new(crate::server::session_spawn::SessionBuildPanicked(
             error.to_string(),
         ))
-    })?
+    })??;
+    if let Some(parent) = parent.as_deref() {
+        let rows = state.instances.read().await;
+        resolve_cli_parent(&rows, &profile, parent, Some(body.sandbox))?;
+    }
+    Ok((body, warnings))
+}
+
+/// Whether a session in `path` is sandboxed when its caller did not say: the project's own
+/// setting, then the configured default, given an available runtime.
+pub(super) fn default_sandbox(profile: &str, path: &std::path::Path) -> Result<bool> {
+    let config = crate::session::config::repo_config::resolve_config_with_repo(profile, path)?;
+    let enabled = crate::session::projects::find_by_canonical_path_strict(profile, path)?
+        .and_then(|project| project.overrides.sandbox_enabled)
+        .unwrap_or(config.sandbox.enabled_by_default);
+    Ok(enabled && crate::containers::get_container_runtime().is_available())
 }
 
 fn resolve_host_creation(
     mut body: CreateSessionBody,
     options: crate::daemon::CliCreationOptions,
     inherited_tool: Option<String>,
+    inherited_sandbox: Option<Option<InheritedSandbox>>,
     default_profile: &str,
 ) -> Result<(CreateSessionBody, Vec<String>)> {
     let profile = body.profile.as_deref().unwrap_or(default_profile);
@@ -146,17 +211,21 @@ fn resolve_host_creation(
             std::path::Path::new(&body.path),
         )?
     };
-    // A project's own agent outranks the profile default for sessions started in
-    // it. An explicit `--tool` and a fork's agent still win over both, so an
-    // unreadable registry must not refuse a request whose agent is already decided.
-    let needs_project_agent =
-        body.tool.trim().is_empty() && options.command.is_none() && inherited_tool.is_none();
-    if !body.scratch && needs_project_agent {
-        if let Some(tool) = crate::session::projects::default_tool_override(
+    // Skipped when the agent and sandbox are already decided, so an unreadable registry
+    // cannot refuse the request. Forks keep their source's agent and the profile's sandbox default.
+    let needs_project_agent = body.tool.trim().is_empty() && options.command.is_none();
+    let needs_project_sandbox = !(body.sandbox || options.no_sandbox);
+    if !body.scratch && inherited_tool.is_none() && (needs_project_agent || needs_project_sandbox) {
+        if let Some(project) = crate::session::projects::find_by_canonical_path_strict(
             profile,
             std::path::Path::new(&body.path),
         )? {
-            config.session.default_tool = Some(tool);
+            if let Some(tool) = project.overrides.default_tool {
+                config.session.default_tool = Some(tool);
+            }
+            if let Some(enabled) = project.overrides.sandbox_enabled {
+                config.sandbox.enabled_by_default = enabled;
+            }
         }
     }
     if !options.projects.is_empty() {
@@ -252,13 +321,9 @@ fn resolve_host_creation(
         "--generated-name does not apply to a workspace"
     );
     let unknown_tool = |description: &str| {
-        let mut names = crate::agents::agent_names();
-        names.extend(config.session.custom_agents.keys().map(String::as_str));
-        names.sort_unstable();
-        names.dedup();
-        format!(
-            "{description}\nSupported built-in and configured custom agents: {}",
-            names.join(", ")
+        unknown_agent_message(
+            description,
+            config.session.custom_agents.keys().map(String::as_str),
         )
     };
     let configured_custom_agents: Vec<&str> = config
@@ -292,10 +357,19 @@ fn resolve_host_creation(
         )
         .is_some()
     };
+    // The bundled agent is not a registered tool, so the substring match below would
+    // turn its name into the agent that owns its alias. Name it exactly first.
+    let bundled_tool = |name: &str| name.trim() == crate::acp::quickstart::BUNDLED_AGENT;
+    let normalize_tool = |name: &str| {
+        if bundled_tool(name) {
+            Some(crate::acp::quickstart::BUNDLED_AGENT.to_string())
+        } else {
+            crate::agents::resolve_tool_name(name).map(str::to_owned)
+        }
+    };
     let explicit_tool = !body.tool.trim().is_empty() || options.command.is_some();
     if let Some(command) = options.command.as_deref() {
-        body.tool = crate::agents::resolve_tool_name(command)
-            .map(str::to_owned)
+        body.tool = normalize_tool(command)
             .or_else(|| plugin_tool(command))
             .with_context(|| unknown_tool(&format!("Unknown tool in command: {command}")))?;
         if command.trim().contains(' ')
@@ -328,8 +402,8 @@ fn resolve_host_creation(
                 );
             }
             body.tool = name.to_owned();
-        } else if let Some(tool) = crate::agents::resolve_tool_name(name) {
-            body.tool = tool.to_owned();
+        } else if let Some(tool) = normalize_tool(name) {
+            body.tool = tool;
         } else if let Some(tool) = plugin_tool(name) {
             body.tool = tool;
         } else {
@@ -353,17 +427,15 @@ fn resolve_host_creation(
                     {
                         Some(name.to_owned())
                     } else {
-                        crate::agents::resolve_tool_name(name)
-                            .map(str::to_owned)
-                            .or_else(|| plugin_tool(name))
+                        normalize_tool(name).or_else(|| plugin_tool(name))
                     }
                 })
             })
             .or_else(|| available.available_list().first().cloned())
             .unwrap_or_else(|| "claude".to_owned());
         if !config.session.custom_agents.contains_key(&body.tool) {
-            if let Some(name) = crate::agents::resolve_tool_name(&body.tool) {
-                body.tool = name.to_owned();
+            if let Some(name) = normalize_tool(&body.tool) {
+                body.tool = name;
             }
         }
     }
@@ -398,15 +470,47 @@ fn resolve_host_creation(
             );
         }
     }
+    let bundled_identity =
+        super::session_tool_identity(&body.tool, profile, std::path::Path::new(&body.path))
+            == Some(super::ToolIdentity::Bundled);
+    if bundled_identity {
+        if body.view.is_none() {
+            body.view = Some(crate::session::View::Structured);
+        } else {
+            anyhow::ensure!(
+                body.view == Some(crate::session::View::Structured),
+                "{} runs only in Structured view",
+                body.tool
+            );
+        }
+    }
     body.yolo_mode |= config.session.yolo_mode_default;
-    body.sandbox |= config.sandbox.enabled_by_default
-        && crate::containers::get_container_runtime().is_available();
-    if body.sandbox {
-        body.sandbox_image = Some(
-            config
-                .sandbox
-                .resolve_image(body.sandbox_image.take().as_deref()),
-        );
+    if let Some(source_sandbox) = inherited_sandbox {
+        match source_sandbox {
+            Some(inherited) => {
+                body.sandbox = true;
+                let explicit =
+                    (!inherited.image.trim().is_empty()).then_some(inherited.image.as_str());
+                body.sandbox_image = Some(config.sandbox.resolve_image(explicit));
+                body.extra_env = inherited.extra_env;
+                body.hook_env = inherited.hook_env;
+            }
+            None => {
+                body.sandbox = false;
+                body.sandbox_image = None;
+            }
+        }
+    } else {
+        body.sandbox |= !options.no_sandbox
+            && config.sandbox.enabled_by_default
+            && crate::containers::get_container_runtime().is_available();
+        if body.sandbox {
+            body.sandbox_image = Some(
+                config
+                    .sandbox
+                    .resolve_image(body.sandbox_image.take().as_deref()),
+            );
+        }
     }
     if body.view == Some(crate::session::View::Structured) {
         use crate::session::builder::structured::{
@@ -442,7 +546,9 @@ fn resolve_host_creation(
                 bail!("{error}");
             }
             warnings.push(format!("{error}; using terminal view"));
-            body.view = Some(crate::session::View::Terminal);
+            if !bundled_identity {
+                body.view = Some(crate::session::View::Terminal);
+            }
         }
     }
     if body
@@ -557,7 +663,7 @@ provider_versions = ["^18"]
                     "path": home.path(), "tool": tool, "command_override": "false"
                 }))
                 .unwrap();
-                let result = resolve_host_creation(body, Default::default(), None, "default");
+                let result = resolve_host_creation(body, Default::default(), None, None, "default");
                 if configured.trim().is_empty() {
                     assert!(result
                         .err()
@@ -600,7 +706,7 @@ provider_versions = ["^18"]
         let created = |path: &std::path::Path| {
             let body: CreateSessionBody =
                 serde_json::from_value(serde_json::json!({ "path": path, "tool": "" })).unwrap();
-            resolve_host_creation(body, Default::default(), None, "default")
+            resolve_host_creation(body, Default::default(), None, None, "default")
                 .expect("an implicit tool creation resolves")
                 .0
                 .tool
@@ -609,13 +715,199 @@ provider_versions = ["^18"]
         assert_eq!(created(home.path()), "profile-agent");
     }
 
-    /// A request that already names its agent does not need the project registry,
-    /// so an unreadable one must not refuse it.
+    /// A project default of the bundled agent stays that agent, not the agent
+    /// that owns a substring of its name, and an explicit unknown tool is refused.
     #[test]
     #[serial_test::serial]
-    fn an_explicit_tool_does_not_depend_on_the_project_registry() {
+    fn a_project_default_of_the_bundled_agent_creates_structured_not_cursor() {
         let home = tempfile::tempdir().unwrap();
         let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        let repo = home.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        crate::session::update_config(|config| {
+            config.session.default_tool = Some("claude".into());
+            config.acp.structured_view = crate::session::config::StructuredView::Terminal;
+        })
+        .unwrap();
+        let scope = crate::session::ProjectScope::Global;
+        let mut project = crate::session::Project::new("repo", repo.to_string_lossy(), scope);
+        project.overrides.default_tool = Some(crate::acp::quickstart::BUNDLED_AGENT.into());
+        crate::session::projects::add("default", scope, project, false).unwrap();
+
+        let body: CreateSessionBody =
+            serde_json::from_value(serde_json::json!({ "path": repo, "tool": "" })).unwrap();
+        let (body, _) = resolve_host_creation(body, Default::default(), None, None, "default")
+            .expect("a project default of the bundled agent resolves");
+        assert_eq!(body.tool, crate::acp::quickstart::BUNDLED_AGENT);
+        assert_eq!(body.view, Some(crate::session::View::Structured));
+
+        let body: CreateSessionBody = serde_json::from_value(
+            serde_json::json!({ "path": repo, "tool": crate::acp::quickstart::BUNDLED_AGENT }),
+        )
+        .unwrap();
+        let (body, _) = resolve_host_creation(body, Default::default(), None, None, "default")
+            .expect("an explicit bundled agent resolves");
+        assert_eq!(body.tool, crate::acp::quickstart::BUNDLED_AGENT);
+        assert_eq!(body.view, Some(crate::session::View::Structured));
+
+        let body: CreateSessionBody = serde_json::from_value(
+            serde_json::json!({ "path": repo, "tool": "definitely-unknown-tool" }),
+        )
+        .unwrap();
+        let refused = match resolve_host_creation(body, Default::default(), None, None, "default") {
+            Ok(_) => panic!("an unknown tool is refused"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(
+            refused.contains("Unknown tool: definitely-unknown-tool"),
+            "{refused}"
+        );
+        assert!(
+            refused.contains("Supported built-in and configured custom agents:"),
+            "{refused}"
+        );
+    }
+
+    /// Sets the sandbox default and registers `repo` with a project setting.
+    #[cfg(unix)]
+    fn project_with_sandbox(
+        home: &std::path::Path,
+        default: bool,
+        setting: Option<bool>,
+    ) -> std::path::PathBuf {
+        let repo = home.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        crate::session::update_config(|config| config.sandbox.enabled_by_default = default)
+            .unwrap();
+        let scope = crate::session::ProjectScope::Global;
+        let mut project = crate::session::Project::new("repo", repo.to_string_lossy(), scope);
+        project.overrides.sandbox_enabled = setting;
+        crate::session::projects::add("default", scope, project, false).unwrap();
+        repo
+    }
+
+    #[cfg(unix)]
+    fn resolve_sandbox(
+        mut request: serde_json::Value,
+        no_sandbox: bool,
+        inherited_tool: Option<&str>,
+    ) -> Result<bool> {
+        if request["tool"].is_null() {
+            request["tool"] = "".into();
+        }
+        let options = crate::daemon::CliCreationOptions {
+            no_sandbox,
+            ..Default::default()
+        };
+        let body = serde_json::from_value(request).unwrap();
+        resolve_host_creation(
+            body,
+            options,
+            inherited_tool.map(str::to_owned),
+            None,
+            "default",
+        )
+        .map(|(body, _)| body.sandbox)
+    }
+
+    /// Everything but a plain session in the project itself keeps the default.
+    #[cfg(unix)]
+    fn assert_the_project_setting_replaces_the_default(default: bool) {
+        use serde_json::json;
+        let home = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        let _runtime = crate::session::test_support::probing_container_runtime(home.path());
+        let repo = project_with_sandbox(home.path(), default, Some(!default));
+        for (case, request, inherited_tool, expected) in [
+            ("no project", json!({ "path": home.path() }), None, default),
+            (
+                "scratch",
+                json!({ "path": repo, "scratch": true }),
+                None,
+                default,
+            ),
+            ("fork", json!({ "path": repo }), Some("claude"), default),
+            ("project", json!({ "path": repo }), None, !default),
+        ] {
+            let sandboxed = resolve_sandbox(request, false, inherited_tool).unwrap();
+            assert_eq!(sandboxed, expected, "{case}");
+        }
+        crate::session::projects::update_overrides(
+            "default",
+            crate::session::ProjectScope::Global,
+            "repo",
+            |overrides| overrides.sandbox_enabled = None,
+        )
+        .unwrap();
+        let sandboxed = resolve_sandbox(json!({ "path": repo }), false, None).unwrap();
+        assert_eq!(sandboxed, default, "project without a setting");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_project_with_the_sandbox_off_creates_a_host_session_when_the_default_is_on() {
+        assert_the_project_setting_replaces_the_default(true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_project_with_the_sandbox_on_creates_a_sandboxed_session_when_the_default_is_off() {
+        assert_the_project_setting_replaces_the_default(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_project_with_the_sandbox_on_creates_a_host_session_without_a_container_runtime() {
+        let home = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        let _runtime = crate::session::test_support::failing_container_runtime(home.path());
+        let repo = project_with_sandbox(home.path(), false, Some(true));
+        assert!(!resolve_sandbox(serde_json::json!({ "path": repo }), false, None).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_sandbox_flag_wins_over_the_project_setting() {
+        use serde_json::json;
+        for (flag, request, no_sandbox, expected) in [
+            ("-s", json!({ "sandbox": true }), false, true),
+            (
+                "--sandbox-image",
+                json!({ "sandbox": true, "sandbox_image": "img" }),
+                false,
+                true,
+            ),
+            ("--no-sandbox", json!({}), true, false),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+            let _runtime = crate::session::test_support::probing_container_runtime(home.path());
+            let mut request = request;
+            request["path"] = json!(project_with_sandbox(
+                home.path(),
+                !expected,
+                Some(!expected)
+            ));
+            let sandboxed = resolve_sandbox(request, no_sandbox, None).unwrap();
+            assert_eq!(sandboxed, expected, "{flag}");
+        }
+    }
+
+    /// The project decides the sandbox when no flag does, so an explicit tool alone
+    /// does not skip the registry. No runtime is available: the refusal must not
+    /// depend on one.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn an_unreadable_project_registry_refuses_a_request_without_a_sandbox_flag() {
+        use serde_json::json;
+        let home = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        let _runtime = crate::session::test_support::failing_container_runtime(home.path());
         let repo = home.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
         crate::session::update_config(|config| {
@@ -631,12 +923,18 @@ provider_versions = ["^18"]
         )
         .unwrap();
 
-        let body: CreateSessionBody =
-            serde_json::from_value(serde_json::json!({ "path": repo, "tool": "explicit-agent" }))
-                .unwrap();
-        let (body, _) = resolve_host_creation(body, Default::default(), None, "default")
-            .expect("an explicit tool needs no registry");
-        assert_eq!(body.tool, "explicit-agent");
+        let request = json!({ "path": repo, "tool": "explicit-agent" });
+        let boxed = json!({ "path": repo, "tool": "explicit-agent", "sandbox": true });
+        assert!(resolve_sandbox(boxed, false, None).unwrap(), "-s");
+        assert!(
+            !resolve_sandbox(request.clone(), true, None).unwrap(),
+            "--no-sandbox"
+        );
+        let refused = resolve_sandbox(request, false, None).expect_err("no sandbox flag");
+        assert!(
+            format!("{refused:#}").contains("projects.json"),
+            "{refused:#}"
+        );
     }
 
     /// A reserved takeover of a bundled fallback is plugin-owned, so a one-off
@@ -662,7 +960,7 @@ provider_versions = ["^18"]
                     "command_override": override_command
                 }))
                 .unwrap();
-                resolve_host_creation(body, Default::default(), None, "default")
+                resolve_host_creation(body, Default::default(), None, None, "default")
             };
 
             let refused = match resolve("false") {
@@ -737,7 +1035,7 @@ provider_versions = ["^18"]
                 "path": home.path(), "scratch": true, "tool": "work-omp"
             }))
             .unwrap();
-            resolve_host_creation(body, Default::default(), None, "default")
+            resolve_host_creation(body, Default::default(), None, None, "default")
         };
         let accepted = || {
             resolve()
@@ -804,5 +1102,76 @@ mod workspace_tests {
                 "{flag:?} generated={generated} worktree={worktree} new_branch={new_branch} default={default}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod parent_sandbox_tests {
+    use super::*;
+
+    #[test]
+    fn a_sandboxed_parent_is_refused_only_for_a_known_host_child() {
+        let mut boxed = Instance::new("boxed", "/repo");
+        boxed.id = "boxed-id".into();
+        boxed.source_profile = "work".into();
+        boxed.sandbox_info = Some(
+            serde_json::from_value(
+                serde_json::json!({"enabled": true, "image": "img", "container_name": "boxed"}),
+            )
+            .unwrap(),
+        );
+        let rows = [boxed];
+        let resolve = |sandboxed| resolve_cli_parent(&rows, "work", "boxed-id", sandboxed);
+        assert!(
+            resolve(None).is_ok(),
+            "the child's sandbox is not resolved yet"
+        );
+        assert!(resolve(Some(true)).is_ok());
+        assert!(matches!(
+            resolve(Some(false)),
+            Err(CliParentRefused::Sandboxed(_))
+        ));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn cli_fork_inherits_sandbox_image_extra_env_and_hook_env() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        crate::session::update_config(|config| {
+            config
+                .session
+                .custom_agents
+                .insert("claude-personal".into(), "claude".into());
+        })
+        .unwrap();
+
+        let mut sandboxed = Instance::new("boxed-src", project.path().to_str().unwrap());
+        sandboxed.source_profile = "test".into();
+        sandboxed.tool = "claude-personal".into();
+        sandboxed.sandbox_info = Some(
+            serde_json::from_value(serde_json::json!({
+                "enabled": true,
+                "image": "custom-fork-img:1",
+                "container_name": "boxed-src",
+                "extra_env": ["EXTRA_VAR=from_parent"],
+                "before_start_hook_env": ["HOOK_VAR=from_parent"],
+            }))
+            .unwrap(),
+        );
+        let state = crate::server::test_support::build_test_app_state(vec![sandboxed.clone()]);
+        let body: CreateSessionBody = serde_json::from_value(serde_json::json!({
+            "path": project.path(),
+            "tool": "",
+            "profile": "test",
+            "cli": { "fork_source": sandboxed.id },
+        }))
+        .unwrap();
+
+        let (resolved, _) = resolve_cli_creation(&state, body, "test").await.unwrap();
+        assert!(resolved.sandbox);
+        assert_eq!(resolved.sandbox_image.as_deref(), Some("custom-fork-img:1"));
+        assert_eq!(resolved.extra_env, vec!["EXTRA_VAR=from_parent"]);
+        assert_eq!(resolved.hook_env, vec!["HOOK_VAR=from_parent"]);
     }
 }

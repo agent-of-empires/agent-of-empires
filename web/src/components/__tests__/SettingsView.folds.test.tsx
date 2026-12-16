@@ -58,7 +58,6 @@ const ROWS: Row[] = [
   ["acp", "replay_events", "History cap (events)", { kind: "number", min: 0 }, false],
   ["acp", "max_concurrent_workers", "Max concurrent workers", { kind: "number", min: 1 }, true],
   ["acp", "silent_orphan_grace_secs", "Silent-orphan grace (s)", { kind: "number", min: 0 }, true],
-  ["acp", "auto_stop_idle_secs", "Auto-stop idle workers (s)", { kind: "number", min: 0 }, true],
 ];
 
 const MOCK_SCHEMA = ROWS.map(([section, field, label, widget, advanced, elevated, rule]) => ({
@@ -75,6 +74,8 @@ const MOCK_SCHEMA = ROWS.map(([section, field, label, widget, advanced, elevated
 }));
 
 vi.mock("../../lib/api", () => ({
+  fetchDevices: vi.fn(() => Promise.resolve(null)),
+  fetchThemes: vi.fn(() => Promise.resolve([])),
   fetchSuggestions: vi.fn(() => Promise.resolve(null)),
   fetchProfiles: vi.fn(() => Promise.resolve(PROFILES)),
   fetchPlugins: vi.fn(() => Promise.resolve(null)),
@@ -91,7 +92,13 @@ vi.mock("../../lib/api", () => ({
 function renderView(tab: string) {
   const onSelectTab = vi.fn();
   const utils = render(
-    <SettingsView onClose={() => {}} tab={tab} onSelectTab={onSelectTab} onServerAboutRefresh={() => {}} />,
+    <SettingsView
+      onClose={() => {}}
+      tab={tab}
+      onSelectTab={onSelectTab}
+      onServerAboutRefresh={() => {}}
+      daemonPlatform="linux"
+    />,
   );
   return { ...utils, onSelectTab };
 }
@@ -178,7 +185,7 @@ describe("Settings Advanced fold", () => {
   });
 
   it("hides structured-view advanced knobs until the fold is expanded (#2)", async () => {
-    const { container } = renderView("structured-view");
+    const { container } = renderView("defaults");
     await screen.findByText("Show tool-call durations");
 
     // High-level controls are always visible.
@@ -204,7 +211,9 @@ describe("Settings Advanced fold", () => {
 
     // Switch to worktree: its Advanced fold starts collapsed (no leaked
     // open-state from the sandbox tab sharing the same root element).
-    rerender(<SettingsView onClose={() => {}} tab="worktree" onSelectTab={() => {}} onServerAboutRefresh={() => {}} />);
+    rerender(
+      <SettingsView onClose={() => {}} tab="worktrees" onSelectTab={() => {}} onServerAboutRefresh={() => {}} />,
+    );
     await screen.findByText("Enabled by Default");
     expect(screen.queryByText("Bare Repo Template")).toBeNull();
 
@@ -215,13 +224,12 @@ describe("Settings Advanced fold", () => {
   });
 
   it("saves structured-view controls inside and outside the fold through the normal path", async () => {
-    const { container } = renderView("structured-view");
+    const { container } = renderView("defaults");
     await screen.findByText("Show tool-call durations");
 
     expandAdvanced(container);
     commit(fieldInputByLabel(container, "Max concurrent workers", "number"), "50");
     commit(fieldInputByLabel(container, "Silent-orphan grace (s)", "number"), "240");
-    commit(fieldInputByLabel(container, "Auto-stop idle workers (s)", "number"), "28800");
 
     await waitFor(() =>
       expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith(
@@ -234,12 +242,6 @@ describe("Settings Advanced fold", () => {
     expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith(
       {
         acp: { silent_orphan_grace_secs: 240 },
-      },
-      "main",
-    );
-    expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith(
-      {
-        acp: { auto_stop_idle_secs: 28800 },
       },
       "main",
     );
@@ -265,7 +267,7 @@ describe("Settings Advanced fold", () => {
   });
 
   it("expands the worktree fold and saves every advanced field", async () => {
-    const { container } = renderView("worktree");
+    const { container } = renderView("worktrees");
     await screen.findByText("Enabled by Default");
 
     expect(screen.queryByText("Workspace Path Template")).toBeNull();
@@ -364,7 +366,7 @@ describe("Settings Advanced fold", () => {
   });
 
   it("renders the systemd tab from the schema and saves its fields", async () => {
-    const { container } = renderView("systemd");
+    const { container } = renderView("idle-and-sleep");
     await screen.findByText("Use systemd scopes");
 
     expect(screen.getByText("Systemd slice")).toBeTruthy();
@@ -388,7 +390,7 @@ describe("Settings Advanced fold", () => {
 
   // Regression: the mount-time fetchProfiles resolution flips selectedProfile from its "" seed to the default.
   it("collapses the fold when switching profiles (#4)", async () => {
-    const { container } = renderView("structured-view");
+    const { container } = renderView("defaults");
     await screen.findByText("Show tool-call durations");
 
     expandAdvanced(container);

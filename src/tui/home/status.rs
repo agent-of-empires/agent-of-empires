@@ -384,6 +384,7 @@ impl HomeView {
                 || instance.project_path != row.project_path
                 || instance.agent_session_id != row.agent_session_id
                 || instance.parent_session_id != row.parent_session_id
+                || instance.mcp_access != row.mcp_access
                 || instance.lifecycle_generation != row.lifecycle_generation
                 || instance.lifecycle_reservation != row.lifecycle_reservation
                 || instance.trash_lifecycle_id != row.trash_lifecycle_id
@@ -630,6 +631,7 @@ impl HomeView {
             instance
                 .parent_session_id
                 .clone_from(&row.parent_session_id);
+            instance.mcp_access = row.mcp_access;
             instance.lifecycle_generation = row.lifecycle_generation;
             instance
                 .lifecycle_reservation
@@ -678,6 +680,12 @@ impl HomeView {
             ] {
                 *current = raw.map(crate::time::Timestamp::parse_rfc3339).transpose()?;
             }
+            let last_idle_at = row
+                .last_idle_at
+                .as_deref()
+                .map(crate::time::Timestamp::parse_rfc3339)
+                .transpose()?;
+            instance.last_idle_at = instance.last_idle_at.max(last_idle_at);
             next.insert(row.id.clone(), instance);
         }
         if let Some(stub) = self
@@ -708,6 +716,13 @@ impl HomeView {
             );
         }
         // No displayed row, approval or selection changes before every read and parse succeeds.
+        self.one_letter_profile_tags = super::render::distinct_profile_initials(
+            snapshot
+                .contents
+                .profiles
+                .iter()
+                .map(|profile| profile.name.as_str()),
+        );
         self.instances = next;
         self.group_trees = trees;
         self.storages.extend(opened_storages);

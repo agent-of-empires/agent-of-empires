@@ -24,6 +24,7 @@ pub enum ProbeReason {
     BlockedUrl,
     NoMetadata,
     UnexpectedResponse,
+    StoreUnreadable,
 }
 
 impl ProbeReason {
@@ -36,6 +37,7 @@ impl ProbeReason {
             Self::BlockedUrl => "blocked_url",
             Self::NoMetadata => "no_metadata",
             Self::UnexpectedResponse => "unexpected_response",
+            Self::StoreUnreadable => "store_unreadable",
         }
     }
 }

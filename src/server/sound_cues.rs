@@ -32,7 +32,9 @@ impl Dwells {
     }
 
     pub(super) fn on_change(&mut self, change: &StatusChange, now: Instant) {
-        if !(change.new == Status::Error && change.rearms_error()) {
+        if change.boot_seed || change.resumes_a_stop() {
+            self.0.remove(&change.instance_id);
+        } else if !(change.new == Status::Error && change.rearms_error()) {
             self.track(&change.instance_id, change.new, now);
         }
     }
@@ -107,7 +109,7 @@ async fn run_host_player(
             recv = rx.recv() => match recv {
                 Ok(change) => {
                     dwells.on_change(&change, Instant::now());
-                    match SoundEvent::for_status(change.new) {
+                    match SoundEvent::for_status(change.new).filter(|_| !change.boot_seed) {
                         Some(event @ (SoundEvent::Start | SoundEvent::Running)) => {
                             vec![(change.instance_id, event)]
                         }
@@ -186,6 +188,39 @@ mod tests {
             new,
             at: Timestamp::now(),
             restores_prior: false,
+            boot_seed: false,
+        }
+    }
+
+    /// An Idle entered from Stopped or Starting is no cue, however long a Retry's launch
+    /// prepares; a turn that ends Idle cues.
+    #[test]
+    fn a_resumed_stop_cues_nothing() {
+        let t0 = Instant::now();
+        for (case, old, restores_prior, cues) in [
+            ("turn-ended", Status::Running, false, true),
+            ("resumed-stop", Status::Stopped, false, false),
+            ("rolled-back-resume", Status::Starting, true, false),
+            ("launched-then-idle", Status::Starting, false, false),
+        ] {
+            let mut dwells = Dwells::default();
+            dwells.on_change(
+                &StatusChange {
+                    old,
+                    restores_prior,
+                    ..change(case, Status::Idle)
+                },
+                t0,
+            );
+            assert_eq!(
+                dwells.take_due(t0 + Duration::from_secs(60)),
+                if cues {
+                    vec![(case.to_string(), NotificationEvent::Idle)]
+                } else {
+                    Vec::new()
+                },
+                "{case}"
+            );
         }
     }
 
@@ -306,6 +341,38 @@ mod tests {
         player.await.unwrap();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn host_player_plays_nothing_for_a_boot_seed() {
+        let mut seeded = Instance::new("b", "/tmp/aoe-host-sound-b");
+        seeded.status = Status::Running;
+        seeded.source_profile = "seeded".to_string();
+        let mut live = Instance::new("l", "/tmp/aoe-host-sound-l");
+        live.status = Status::Error;
+        live.source_profile = "live".to_string();
+        let (seeded_id, live_id) = (seeded.id.clone(), live.id.clone());
+        let state = crate::server::test_support::build_test_app_state(vec![seeded, live]);
+        let (played_tx, mut played) = tokio::sync::mpsc::unbounded_channel();
+        let player = tokio::spawn(run_host_player(
+            state.clone(),
+            state.status_tx.subscribe(),
+            move |profile, event| played_tx.send((profile, event)).unwrap(),
+        ));
+        let seed = StatusChange {
+            boot_seed: true,
+            ..change(&seeded_id, Status::Running)
+        };
+        state.status_tx.send(seed).unwrap();
+        state
+            .status_tx
+            .send(change(&live_id, Status::Error))
+            .unwrap();
+        let (profile, event) = next_played(&mut played).await;
+        assert_eq!((profile.as_str(), event), ("live", SoundEvent::Error));
+
+        state.shutdown.cancel();
+        player.await.unwrap();
+    }
+
     /// #5921: the host player shares the dwells, so a push-only Error re-arm after a played
     /// Error plays nothing on the host either.
     #[tokio::test(start_paused = true)]
@@ -333,6 +400,54 @@ mod tests {
                 .await
                 .is_err(),
             "a re-arm replayed the Error"
+        );
+
+        state.shutdown.cancel();
+        player.await.unwrap();
+    }
+
+    /// The host player shares the dwells, so an Idle entered from Stopped plays nothing
+    /// on the host, while a turn that ends Idle beside it still plays after its dwell.
+    #[tokio::test(start_paused = true)]
+    async fn host_player_plays_no_idle_for_a_resumed_stop() {
+        // Separate profiles, since a batch plays one sound per profile.
+        let rows: Vec<Instance> = [("resumed", "work"), ("finished", "home")]
+            .into_iter()
+            .map(|(title, profile)| {
+                let mut row = Instance::new(title, "/tmp/aoe-host-sound-resume");
+                row.status = Status::Idle;
+                row.source_profile = profile.to_string();
+                row
+            })
+            .collect();
+        let (resumed, finished) = (rows[0].id.clone(), rows[1].id.clone());
+        let state = crate::server::test_support::build_test_app_state(rows);
+        let (played_tx, mut played) = tokio::sync::mpsc::unbounded_channel();
+        let player = tokio::spawn(run_host_player(
+            state.clone(),
+            state.status_tx.subscribe(),
+            move |profile, event| played_tx.send((profile, event)).unwrap(),
+        ));
+
+        let resume = StatusChange {
+            old: Status::Stopped,
+            ..change(&resumed, Status::Idle)
+        };
+        state.status_tx.send(resume).unwrap();
+        state
+            .status_tx
+            .send(change(&finished, Status::Idle))
+            .unwrap();
+        assert_eq!(
+            next_played(&mut played).await,
+            ("home".to_string(), SoundEvent::Idle)
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(60), played.recv())
+                .await
+                .ok(),
+            None,
+            "the resumed stop played an Idle"
         );
 
         state.shutdown.cancel();

@@ -1,5 +1,6 @@
-// Terminal font choices. The value is synced across devices, so a system font picked on one device may be absent
-// on another; the CSS stack then falls back to the bundled default.
+// Font choices for the whole app, terminal included. All are monospace so the terminal grid holds. The value is synced
+// across devices, so a system font picked on one device may be absent on another; the CSS stack then falls back to
+// the bundled default.
 
 import { DEFAULT_LINE_RATIO } from "../components/live-terminal/rowHeight";
 
@@ -67,6 +68,12 @@ export function normalizeTerminalFontFamily(value: unknown): string {
 /** CSS `font-family` for a normalized value; undefined inherits `--font-mono`. */
 export function terminalFontStack(family: string): string | undefined {
   return family ? `"${family}", var(--font-mono)` : undefined;
+}
+
+/** `--aoe-app-font` for a normalized value; undefined keeps Geist Sans and Geist Mono. A device without the font
+ *  falls back to Geist Mono, as its terminal does. */
+export function appFontValue(family: string): string | undefined {
+  return family ? `"${family}", "Geist Mono"` : undefined;
 }
 
 export function terminalLineRatio(family: string): number {

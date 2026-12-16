@@ -3,7 +3,7 @@ import { CARD, CAPTION } from "../lib/surfaces";
 
 import { installHint } from "../lib/platform";
 import { deniedGuidance, type PushHealth } from "../lib/pushHealth";
-import { INSTALL_STEPS } from "../lib/tourSteps";
+import { INSTALL_STEPS } from "../lib/installSteps";
 
 // Push-notifications settings section.
 
@@ -30,7 +30,7 @@ export function NotificationSettings() {
             <button
               onClick={enable}
               disabled={isBusy}
-              className="px-3 py-2 rounded-md bg-brand-600 hover:bg-brand-500 disabled:opacity-50 disabled:cursor-not-allowed text-sm font-medium text-surface-950 transition-colors"
+              className="px-3 py-2 rounded-md bg-brand-600 hover:bg-brand-hover disabled:opacity-50 disabled:cursor-not-allowed text-sm font-medium text-text-on-brand transition-colors"
             >
               {isBusy ? "Working..." : "Enable notifications"}
             </button>

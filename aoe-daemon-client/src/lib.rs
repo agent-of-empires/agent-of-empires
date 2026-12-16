@@ -142,6 +142,9 @@ fn committed_failure_message(code: ApiErrorCode) -> &'static str {
     }
     match code {
         ApiErrorCode::ManagedResumeRefused(cause) => cause.message(),
+        ApiErrorCode::LaunchIndeterminate => {
+            "Launch committed but readiness is unconfirmed; runtime preserved"
+        }
         ApiErrorCode::PurgeFailed => "Purge failed; apply its committed state before retrying",
         ApiErrorCode::ResumeFailed => {
             "Resume failed after start committed; the conversation is preserved for explicit retry"
@@ -173,6 +176,8 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
         Some(ApiErrorCode::ManagedResumeRefused(cause)) => cause.message().into(),
         Some(ApiErrorCode::AgentHooksNotApproved) =>
             "Agent hook paths have not been approved; run `aoe hooks approve` on the Daemon host before launching".into(),
+        Some(ApiErrorCode::LaunchIndeterminate) =>
+            "Launch or readiness could not be verified. Check canonical state before retrying.".into(),
         Some(ApiErrorCode::SmartRenameSkipped) => {
             "Auto-name is unavailable for this session; check its repository and tool configuration"
                 .into()
@@ -762,6 +767,30 @@ impl DaemonClient {
         })
     }
 
+    pub async fn stop_terminal_session(
+        &self,
+        session_id: &str,
+        body: &StopTerminalBody,
+        epoch: &str,
+    ) -> Result<MutationReceipt<StopTerminalOutcome>, DaemonClientError> {
+        let url = format!(
+            "{}/{}/stop-terminal",
+            self.sessions_url,
+            transport::path_segment(session_id)?
+        );
+        #[derive(serde::Deserialize)]
+        struct Body {
+            outcome: StopTerminalOutcome,
+        }
+        let receipt: MutationReceipt<Body> = self
+            .request_mutation_with_outcome(self.http.post(url).json(body), epoch)
+            .await?;
+        Ok(MutationReceipt {
+            cursor: receipt.cursor,
+            outcome: receipt.outcome.outcome,
+        })
+    }
+
     pub async fn restore_session(
         &self,
         session_id: &str,
@@ -1228,6 +1257,7 @@ impl DaemonClient {
                         | ApiErrorCode::SandboxMigrationDeferred
                         | ApiErrorCode::SandboxMigrationFailed
                         | ApiErrorCode::ResumeFailed
+                        | ApiErrorCode::LaunchIndeterminate
                         | ApiErrorCode::ManagedResumeRefused(_)
                         | ApiErrorCode::PurgeFailed
                 )
@@ -1258,6 +1288,7 @@ impl DaemonClient {
                         | ApiErrorCode::TrashIncomplete
                         | ApiErrorCode::LifecycleSuperseded
                         | ApiErrorCode::ManagedResumeRefused(_)
+                        | ApiErrorCode::LaunchIndeterminate
                         | ApiErrorCode::SandboxMigrationDeferred
                         | ApiErrorCode::SandboxMigrationFailed
                 )

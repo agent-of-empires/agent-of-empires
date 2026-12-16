@@ -1,17 +1,22 @@
 import { useCallback, useEffect, useState } from "react";
 import { fetchTips, markTipSeen, setShowTips, type TipDto } from "../lib/api";
 
+/** Sessions a user must have created before a tip opens on its own, so early visits stay uninterrupted. */
+const TIPS_AUTO_POP_MIN_SESSIONS = 5;
+
 export interface TipsAutoPopGate {
   loaded: boolean;
   hasUnseen: boolean;
-  tourSeenAtLoad: boolean | null;
-  onboardingReady: boolean;
-  tourActive: boolean;
+  /** Sessions ever created, as the Daemon counted them when the tips loaded. */
+  sessionsCreated: number;
+  dashboardSettled: boolean;
   automated: boolean;
 }
 
 export function shouldAutoPopTips(g: TipsAutoPopGate): boolean {
-  return g.loaded && g.hasUnseen && g.tourSeenAtLoad === true && g.onboardingReady && !g.tourActive && !g.automated;
+  return (
+    g.loaded && g.hasUnseen && g.sessionsCreated >= TIPS_AUTO_POP_MIN_SESSIONS && g.dashboardSettled && !g.automated
+  );
 }
 
 export interface UseTipsResult {
@@ -19,6 +24,7 @@ export interface UseTipsResult {
   tips: TipDto[];
   loaded: boolean;
   hasUnseen: boolean;
+  sessionsCreated: number;
   isOpen: boolean;
   startIndex: number;
   open: () => void;
@@ -31,6 +37,7 @@ export function useTips(): UseTipsResult {
   const [enabled, setEnabledState] = useState(false);
   const [tips, setTips] = useState<TipDto[]>([]);
   const [loaded, setLoaded] = useState(false);
+  const [sessionsCreated, setSessionsCreated] = useState(0);
   const [isOpen, setIsOpen] = useState(false);
   const [startIndex, setStartIndex] = useState(0);
 
@@ -41,6 +48,7 @@ export function useTips(): UseTipsResult {
       if (resp) {
         setEnabledState(resp.enabled);
         setTips(resp.tips);
+        setSessionsCreated(resp.sessions_created);
       }
       setLoaded(true);
     });
@@ -77,6 +85,7 @@ export function useTips(): UseTipsResult {
     tips,
     loaded,
     hasUnseen: enabled && firstUnseen !== -1,
+    sessionsCreated,
     isOpen,
     startIndex,
     open,

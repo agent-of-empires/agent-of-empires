@@ -22,7 +22,6 @@ const descriptor = (section: string, field: string, label: string, widget: Recor
 });
 
 const SESSION_SCHEMA = [
-  descriptor("session", "auto_stop_idle_secs", "Auto-stop idle sessions (s)", { kind: "number", min: 0 }),
   descriptor("acp", "acp_defaults", "Structured View Defaults", { kind: "custom", id: "acp-defaults" }),
   descriptor("session", "show_diagnostics_pane", "Show system health strip", { kind: "toggle" }),
   descriptor("session", "smart_rename", "Smart Session Rename", { kind: "toggle" }),
@@ -34,6 +33,8 @@ const SESSION_SCHEMA = [
 ];
 
 vi.mock("../../lib/api", () => ({
+  fetchDevices: vi.fn(() => Promise.resolve(null)),
+  fetchThemes: vi.fn(() => Promise.resolve([])),
   fetchSuggestions: vi.fn(() => Promise.resolve(null)),
   fetchProfiles: vi.fn(() => Promise.resolve(PROFILES)),
   fetchPlugins: vi.fn(() => Promise.resolve(null)),
@@ -74,9 +75,6 @@ function commit(input: HTMLInputElement | HTMLTextAreaElement, value: string) {
   fireEvent.blur(input);
 }
 
-const autoStopInput = (container: HTMLElement) =>
-  within(container).getByRole("spinbutton", { name: "Auto-stop idle sessions (s)" }) as HTMLInputElement;
-
 const expectSaved = (patch: Record<string, unknown>) =>
   waitFor(() => expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith(patch, "main"));
 
@@ -87,21 +85,14 @@ beforeEach(resetSettingsStore);
 describe("Session tab", () => {
   beforeEach(() => vi.clearAllMocks());
 
-  it("renders and persists auto_stop_idle_secs (#1690)", async () => {
-    const { container } = await renderTab("session", { auto_stop_idle_secs: 1800 }, "Auto-stop idle sessions (s)");
-    await waitFor(() => expect(autoStopInput(container).value).toBe("1800"));
-    commit(autoStopInput(container), "7200");
-    await expectSaved({ session: { auto_stop_idle_secs: 7200 } });
-  });
-
   it("persists smart_rename", async () => {
-    const { container } = await renderTab("session", { smart_rename: true }, "Smart Session Rename");
+    const { container } = await renderTab("defaults", { smart_rename: true }, "Smart Session Rename");
     fireEvent.click(toggleByLabel(container, "Smart Session Rename"));
     await expectSaved({ session: { smart_rename: false } });
   });
 
   it("saves CityHall's trash toggles through the profile endpoint its boundary allows", async () => {
-    const { container } = await renderTab("session", { delete_to_trash: false }, "Delete to Trash", true);
+    const { container } = await renderTab("trash", { delete_to_trash: false }, "Delete to Trash", true);
     fireEvent.click(toggleByLabel(container, "Delete to Trash"));
     await waitFor(() =>
       expect(vi.mocked(api.updateProfileSettings)).toHaveBeenCalledWith("main", { session: { delete_to_trash: true } }),
@@ -110,7 +101,7 @@ describe("Session tab", () => {
   });
 
   it("persists row_tag", async () => {
-    const { container } = await renderTab("session", { row_tag: "branch" }, "Row Tag");
+    const { container } = await renderTab("defaults", { row_tag: "branch" }, "Row Tag");
     const select = Array.from(container.querySelectorAll("select")).find((s) =>
       Array.from(s.options).some((o) => o.value === "sandbox"),
     )!;
@@ -119,7 +110,7 @@ describe("Session tab", () => {
   });
 
   it("persists acp.acp_defaults on the Structured view tab through the raw-JSON fold", async () => {
-    const { container } = await renderTab("structured-view", {}, "Structured View Defaults");
+    const { container } = await renderTab("defaults", {}, "Structured View Defaults");
     fireEvent.click(screen.getByText("Advanced: edit raw JSON"));
     commit(container.querySelector("textarea")!, '{"opencode":{"model":"openai/gpt-5.5","effort":"high"}}');
     await expectSaved({ acp: { acp_defaults: { opencode: { model: "openai/gpt-5.5", effort: "high" } } } });

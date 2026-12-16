@@ -4,7 +4,27 @@
 import { useSyncExternalStore } from "react";
 import { safeGetItem, safeRemoveItem, safeSetItem } from "./safeStorage";
 
-const PREFIX = "terminal:compose-draft:";
+const PREFIX = "terminal:compose-draft-v2:";
+// Drafts stored as plain text before ids (v1.28.0), read while no draft is stored under PREFIX. Never copied: a copy
+// can't tell whether another tab has since stored a newer draft under PREFIX.
+const OLD_PREFIX = "terminal:compose-draft:";
+
+function oldKey(key: string): string {
+  return OLD_PREFIX + key.slice(PREFIX.length);
+}
+
+// The old key's text this page read. A store removes the old key only while it still holds that text, so a draft a
+// v1.28.0 tab writes there later is kept, and shows once this page's draft is empty.
+const shownOld = new Map<string, string>();
+// Old text this page replaced but storage wouldn't remove, hidden for the page's life. Known limit: a reload shows it.
+const replacedOld = new Map<string, string>();
+
+function dropShownOld(key: string): void {
+  const old = safeGetItem(oldKey(key));
+  if (old === null || old !== shownOld.get(key)) return;
+  shownOld.delete(key);
+  if (!safeRemoveItem(oldKey(key))) replacedOld.set(key, old);
+}
 
 export function composeDraftKey(sessionId: string, surface: string, terminalIndex: number): string {
   return `${PREFIX}${sessionId}:${surface}:${terminalIndex}`;
@@ -22,8 +42,24 @@ function subscribe(cb: () => void): () => void {
   };
 }
 
-// Drafts storage refused (quota, storage disabled), kept for this page's life so minimizing doesn't lose them.
-const unstored = new Map<string, string>();
+// A stored draft is `<id>\u001f<text>` with a fresh id per write, so every later write changes the stored value, even
+// one that puts back the same text or clears it (an empty text).
+const SEP = "\u001f";
+
+// Drafts storage refused (quota, storage disabled), kept for this page's life so minimizing doesn't lose them, with
+// the value storage held at the refusal.
+const unstored = new Map<string, { text: string; over: string | null }>();
+// Another tab's write supersedes this page's copy once storage no longer holds `over`, however late its event comes.
+// With no draft stored at the refusal, any record announced since is such a write, even if a removal took it away again.
+// Known limit: a write from before the refusal that a removal took away, announced late, reads the same and drops it.
+// Registered here rather than in `subscribe`, so it runs with no sheet or Draft button mounted.
+if (typeof window !== "undefined")
+  window.addEventListener("storage", (e) => {
+    if (e.key === null) return unstored.clear();
+    const refused = e.key.startsWith(PREFIX) ? unstored.get(e.key) : undefined;
+    if (refused && (safeGetItem(e.key) !== refused.over || (refused.over === null && e.newValue !== null)))
+      unstored.delete(e.key);
+  });
 // A fresh token on every write and every opening of the sheet, so a discard's Undo can tell it is stale. Tokens
 // rather than counts, so dropping a key's entry can't let an old Undo match a later one.
 const versions = new Map<string, object>();
@@ -37,19 +73,43 @@ function bump(key: string): void {
   dismiss?.();
 }
 
+function record(text: string): string {
+  return `${Math.random().toString(36).slice(2)}${Date.now().toString(36)}${SEP}${text}`;
+}
+
 export function getComposeDraft(key: string): string {
-  return unstored.get(key) ?? safeGetItem(key) ?? "";
+  const refused = unstored.get(key);
+  if (refused) return refused.text;
+  const stored = safeGetItem(key);
+  const text = stored === null ? "" : stored.slice(stored.indexOf(SEP) + 1);
+  if (text) return text;
+  const old = safeGetItem(oldKey(key));
+  if (!old?.trim() || old === replacedOld.get(key)) return "";
+  shownOld.set(key, old);
+  return old;
 }
 
 /** Kept exactly as typed; text that is only whitespace removes the draft. Whether storage took the change. */
 export function setComposeDraft(key: string, text: string): boolean {
   bump(key);
-  // A removal storage refuses leaves the old text there, so an empty entry here hides it until a reload.
-  const stored = text.trim() ? safeSetItem(key, text) : safeRemoveItem(key);
-  if (stored) unstored.delete(key);
-  else unstored.set(key, text.trim() ? text : "");
+  const kept = text.trim() ? text : "";
+  // A full storage can refuse even an empty record where removing the key would succeed. A clear refused both ways
+  // leaves the old text there, so an empty entry here hides it until a reload.
+  const stored = safeSetItem(key, record(kept)) || (!kept && safeRemoveItem(key));
+  if (stored) {
+    unstored.delete(key);
+    dropShownOld(key);
+  } else unstored.set(key, { text: kept, over: safeGetItem(key) });
   for (const cb of listeners) cb();
   return stored;
+}
+
+/** Clears the draft only while it still holds `text`, so a sheet left open in another tab can't wipe the newer draft
+ *  that tab saved. Whether it cleared. */
+export function clearComposeDraftIfHeld(key: string, text: string): boolean {
+  if (getComposeDraft(key) !== text) return false;
+  setComposeDraft(key, "");
+  return true;
 }
 
 /** The draft and whether storage holds it, read without side effects so a render can call it. */
@@ -64,15 +124,16 @@ export function markComposeDraftOpened(key: string): void {
 }
 
 /**
- * Clears the draft and offers an Undo through `offerUndo`, which returns the toast's dismiss. The Undo restores
- * `text` only while nothing has written the draft or opened it since; the first such write or opening dismisses it.
+ * Clears the draft if it still holds `text` and offers an Undo through `offerUndo`, which returns the toast's dismiss.
+ * The Undo restores `text` only while nothing has written the draft or opened it since; the first such write or
+ * opening dismisses it.
  */
 export function discardComposeDraft(
   key: string,
   text: string,
   offerUndo: (undo: () => void) => (() => void) | undefined,
 ): void {
-  setComposeDraft(key, "");
+  if (!clearComposeDraftIfHeld(key, text)) return;
   const at = versions.get(key);
   const dismiss = offerUndo(() => {
     if (versions.get(key) === at && getComposeDraft(key) === "") setComposeDraft(key, text);
@@ -87,7 +148,11 @@ export function useComposeDraftSaved(key: string): boolean {
 
 // `<session_id>:<surface>:<index>`, read from the right in case an id holds a colon.
 function sessionOf(key: string): string {
-  return key.slice(PREFIX.length).split(":").slice(0, -2).join(":");
+  return key
+    .slice((key.startsWith(PREFIX) ? PREFIX : OLD_PREFIX).length)
+    .split(":")
+    .slice(0, -2)
+    .join(":");
 }
 
 /** Removes the drafts of Sessions not in `activeSessionIds`. */
@@ -96,7 +161,7 @@ export function sweepOrphanComposeDrafts(activeSessionIds: ReadonlySet<string>):
   try {
     for (let i = 0; i < window.localStorage.length; i++) {
       const key = window.localStorage.key(i);
-      if (!key?.startsWith(PREFIX)) continue;
+      if (!key?.startsWith(PREFIX) && !key?.startsWith(OLD_PREFIX)) continue;
       if (!activeSessionIds.has(sessionOf(key))) stale.push(key);
     }
   } catch {

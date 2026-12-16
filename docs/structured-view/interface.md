@@ -55,7 +55,7 @@ The approval shelf shows the request itself above its buttons: the command or pa
 | Any         | `Ctrl+C`        | Cancel the in-flight prompt |
 | Any         | `Ctrl+Q`        | Leave the structured view |
 | Any         | `Ctrl+O`        | Open the session in the web dashboard |
-| Any         | `Ctrl+X`        | Clear every queued prompt |
+| Any         | `Ctrl+X`        | Clear the prompts counted in the queue strip |
 | Any         | `Ctrl+T`        | Stop the newest running subagent; the turn continues |
 | Any         | Click the transcript | Focus the transcript |
 
@@ -79,6 +79,8 @@ In the dashboard, links in transcript messages open in a new tab. Local `path:li
 
 On desktop, Enter sends and Shift+Enter inserts a newline, in both surfaces. On touch-primary devices plain Enter inserts a newline and the Send button is the only way to dispatch, avoiding accidental partial sends; a tablet with a hardware keyboard keeps the desktop convention. On-screen dictation commits into the composer correctly.
 
+In the dashboard, when Send won't simply send, a line under the composer says what it will do: wait while a new session or a restarted agent starts, or start a stopped session and then send. The line is left out once the dashboard finds the daemon unreachable (a session list check fails), since a message sent then is lost. When nothing can be sent, as when a sandbox's container is gone or the daemon is read-only, the empty field says why instead. A stopped session, a gone container and an out-of-date adapter each also get a card at the end of the transcript with the fix: **Start**, **Recreate container**, or the adapter's update steps.
+
 Tapping anywhere in the transcript focuses the composer and raises the soft keyboard, while tapping a control inside a message still does its own thing. While the composer is folded away (see [the dashboard guide](../guides/web/dashboard.md#on-mobile)) it cannot be typed into or focused, and tapping the transcript does nothing.
 
 ### Attachments
@@ -100,6 +102,16 @@ The composer keeps messages the session cannot accept yet:
 3. **Idle-dormant session.** The POST itself is the wake path: the server respawns the worker, holds the request until it is ready, then delivers it.
 
 The daemon owns the queue, so any client reads the same entries and they survive a page reload, a reconnect, and leaving the view. Queued attachment bytes become eligible for periodic cleanup 24 hours after queueing; a drain batch is dropped unsent only when it has neither text nor remaining attachments, otherwise it is sent without the cleaned-up ones.
+
+In a collapsed dashboard queue, the Clear button counts the messages on screen. **Clear 1 shown** targets only the first message. Expand the queue to use **Clear all**. If the expanded queue has more than 200 messages, **Clear first 200** leaves the rest in order. In the TUI, **Ctrl+X** covers the rows counted in the queue strip when you press it. Prompts queued after either action stay queued.
+
+The dashboard can clear a selected message while it is still uploading. Hidden messages keep sending in order. Once Clear succeeds, a late retry from another tab cannot put a selected message back in the queue.
+
+If you press Send while Clear is pending, the composer keeps the draft and its files. An unchanged draft sends when the result is known while you stay in the session. If you leave the session or reload during the wait, you can send the draft yourself when you return.
+
+If the dashboard cannot confirm a Clear, it retries once with the same row IDs. Sending pauses in that session and the composer keeps the draft. If the result remains unknown, click **Resume sending** to refresh the queue, then send the draft yourself. The browser won't resend messages marked **Paused**, even if you reopen the chat. Use the row's remove button to discard a paused message.
+
+In the dashboard, a message you send while an earlier one is still being sent waits in the queued strip, where you can edit or remove it. Clear cancels selected waiting messages immediately, even if the server refuses to clear other rows. Each earlier message holds back the next one for at most 15 seconds, plus about 5 seconds per MB of attachments. A waiting message with attachments is lost if you reload the page.
 
 Click a queued row to edit it inline (on a touch-only device, tap it and tap ✓ to save), or, with the composer empty and the caret at the start, press `↑` to pull the most recent queued prompt back in; `↑` and `↓` walk the queue and restore your draft once you step past the newest. A banner (TUI: the composer border title) reads **Editing queued message N of M** while you recall, `Esc` abandons the edit, and sending updates that entry in place rather than queueing a duplicate.
 

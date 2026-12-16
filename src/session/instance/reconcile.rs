@@ -43,9 +43,7 @@ impl Instance {
         // attempt this row never made.
         let preflight = self.terminal_destination_preflight;
         let prior = std::mem::replace(self, disk);
-        let handoff = Handoff::decide(&prior.capture_poller, prior.held(), self.held());
         self.inherit_runtime(prior, preserve_errors);
-        handoff.settle(&mut self.capture_poller);
         // Only the pre-flight's own reload keeps it; an adoption into the canonical row must not.
         self.terminal_destination_preflight = preflight;
         if preflight {
@@ -260,6 +258,7 @@ mod tests {
         inst.ever_confirmed_present = true;
         let unknown_since = now - std::time::Duration::from_secs(5);
         inst.unknown_since = Some(unknown_since);
+        inst.extra_args_delivered_turns = Some(vec!["fix".into()]);
 
         inst.reconcile_from_disk();
 
@@ -274,6 +273,10 @@ mod tests {
         );
         assert!(inst.ever_confirmed_present);
         assert_eq!(inst.unknown_since, Some(unknown_since));
+        assert_eq!(
+            inst.extra_args_delivered_turns,
+            Some(vec!["fix".to_string()])
+        );
     }
 
     /// A workdir adopted from the live container must survive the post-hook reload over a stale

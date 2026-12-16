@@ -77,13 +77,7 @@ async fn assert_cityhall_blocked(method: Method, uri: &str, body: Body) {
 #[serial_test::parallel]
 async fn sensitive_routes_are_blocked() {
     let cases: &[(Method, &str, &str)] = &[
-        // Git clone plus the path probes: write $HOME, fetch the network,
-        // probe the filesystem.
-        (
-            Method::POST,
-            "/api/git/clone",
-            r#"{"url":"https://example.com/x.git"}"#,
-        ),
+        // Git path probes: probe the filesystem.
         (Method::GET, "/api/git/branches?path=/tmp", ""),
         (Method::GET, "/api/git/worktrees?path=/tmp", ""),
         (Method::GET, "/api/git/is-repo?path=/tmp", ""),
@@ -257,7 +251,11 @@ async fn sensitive_routes_are_blocked() {
         (Method::GET, "/api/sessions/x/artifacts/shot.png", ""),
         (Method::GET, "/api/sessions/x/queue", ""),
         (Method::POST, "/api/sessions/x/queue", r#"{"text":"hi"}"#),
-        (Method::DELETE, "/api/sessions/x/queue", ""),
+        (
+            Method::PATCH,
+            "/api/sessions/x/queue",
+            r#"{"remove_ids":["a"]}"#,
+        ),
         (
             Method::PATCH,
             "/api/sessions/x/queue/p1",

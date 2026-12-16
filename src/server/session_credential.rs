@@ -93,7 +93,7 @@ impl McpSessionSecret {
 
     /// The credential an injected `aoe` entry carries for `session_id`. Distinct from
     /// `credential_for`, which never passes the passphrase login: this one does, on `/mcp`
-    /// alone, so the daemon confines its holder to that session and the sessions it started.
+    /// alone, so the daemon confines its holder to what its session's access level reaches.
     pub fn scoped_mcp_credential_for(&self, session_id: &str) -> String {
         let mut input = SCOPED_MCP_DOMAIN.to_vec();
         input.extend_from_slice(&(session_id.len() as u32).to_be_bytes());

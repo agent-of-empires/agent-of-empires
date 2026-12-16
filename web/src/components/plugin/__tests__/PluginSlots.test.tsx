@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginUiEntry } from "../../../lib/api";
 import { PluginPaneBody } from "../PluginPane";
@@ -11,8 +12,8 @@ import {
   PluginHeaderStartSegments,
   PluginHomePanes,
   PluginRowBadges,
-  PluginStatusBarSegments,
 } from "../PluginSlots";
+import { TopBarPluginStrip } from "../TopBarPluginStrip";
 import { composerDraftOperation } from "../composerDraftOperation";
 
 const { entriesRef, refreshingRef, revisionRef, generationRef, pokeMock, invokeMock, fetchPaneMock } = vi.hoisted(
@@ -32,6 +33,7 @@ vi.mock("../../../lib/pluginUiContext", () => ({
   usePluginUiRevision: () => revisionRef.current,
   usePluginUiGeneration: () => generationRef.current,
   usePluginUiPoke: () => pokeMock,
+  usePluginPages: () => null,
 }));
 vi.mock("../../../lib/api", () => ({ invokePluginAction: invokeMock, fetchPluginPane: fetchPaneMock }));
 
@@ -52,6 +54,12 @@ const rowBadge = (payload: Record<string, unknown>, session_id = "s1"): PluginUi
   payload,
 });
 const REFRESH = { kind: "action", label: "Refresh", method: "github.refresh" };
+const renderStatusBar = () =>
+  render(
+    <MemoryRouter>
+      <TopBarPluginStrip floating={false} />
+    </MemoryRouter>,
+  );
 const spinner = (c: HTMLElement) => c.querySelector("svg.animate-spin");
 
 beforeEach(() => {
@@ -133,7 +141,7 @@ describe("plugin slots", () => {
 
     it("collapses a group into one chip that cycles on click and wraps", () => {
       entriesRef.current = [statusBar({ items: [usage("5h 40%"), usage("7d 12%"), usage("opus 3%")] })];
-      render(<PluginStatusBarSegments />);
+      renderStatusBar();
       const chip = () => screen.getByRole("button");
       expect(chip().textContent).toContain("5h 40%");
       expect(screen.queryByText("7d 12%")).toBeNull();
@@ -203,6 +211,32 @@ describe("plugin slots", () => {
       expect(screen.getByRole("button").textContent).toBe("a");
     });
 
+    it("copies of one badge share its position while any is mounted", () => {
+      entriesRef.current = [rowBadge({ items: [usage("a"), usage("b"), usage("c")] })];
+      const both = (second: boolean) => (
+        <>
+          <span data-testid="one">
+            <PluginRowBadges sessionId="s1" />
+          </span>
+          {second && (
+            <span data-testid="two">
+              <PluginRowBadges sessionId="s1" />
+            </span>
+          )}
+        </>
+      );
+      const text = (id: string) => screen.getByTestId(id).textContent;
+      const view = render(both(true));
+      fireEvent.click(screen.getByTestId("two").querySelector("button")!);
+      expect([text("one"), text("two")]).toEqual(["b", "b"]);
+      view.rerender(both(false));
+      view.rerender(both(true));
+      expect(text("two")).toBe("b");
+      view.unmount();
+      render(both(false));
+      expect(text("one")).toBe("a");
+    });
+
     it("skips members that render nothing so the group keeps a working control", () => {
       const cases: [string, Record<string, unknown>[]][] = [
         ["empty first", [{ group: "usage" }, usage("a"), usage("b")]],
@@ -248,9 +282,9 @@ describe("plugin slots", () => {
 
     it("status-bar explicit empty items hides the badge even with top-level text", () => {
       entriesRef.current = [statusBar({ text: "fallback", items: [] })];
-      const { container } = render(<PluginStatusBarSegments />);
+      const { container } = renderStatusBar();
       expect(screen.queryByText("fallback")).toBeNull();
-      expect(container.querySelector("button, span")).toBeNull();
+      expect(container.querySelector("[data-plugin-slot], button")).toBeNull();
     });
 
     it("detail-badge orders by payload order, then snapshot order", () => {
@@ -332,7 +366,7 @@ describe("plugin slots", () => {
     const { container } = render(<PluginHeaderStartSegments />);
     const texts = [...container.querySelectorAll("[data-plugin-slot]")].map((n) => n.textContent);
     expect(texts).toEqual(["b", "a", "c"]);
-    const statusBar = render(<PluginStatusBarSegments />);
+    const statusBar = renderStatusBar();
     expect([...statusBar.container.querySelectorAll("[data-plugin-slot]")].map((n) => n.textContent)).toEqual([
       "d",
       "f",
@@ -694,7 +728,7 @@ describe("pane blocks", () => {
       expect(container.querySelector("[data-testid='plugin-pane-markdown']")?.className).toContain(
         "text-status-waiting",
       );
-      // The conversation-sized `acp-markdown-body` would override the pane's compact `text-xs`.
+      // The conversation-sized `acp-markdown-body` would override the pane's compact `text-meta`.
       expect(container.querySelector("[data-testid='plugin-pane-markdown']")?.className).not.toContain(
         "acp-markdown-body",
       );

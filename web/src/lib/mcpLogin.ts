@@ -16,6 +16,7 @@ const SUPPORT_REASONS: Record<string, string> = {
   blocked_url: "The server address is not allowed for a login",
   no_metadata: "The server publishes no usable login information",
   unexpected_response: "The server answered unexpectedly",
+  store_unreadable: "The saved logins could not be read",
 };
 
 export function supportReasonText(reason: string | undefined): string {

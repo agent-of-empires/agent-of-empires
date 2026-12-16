@@ -73,7 +73,7 @@ function profileSelect(page: Page) {
 }
 
 async function openSessionSettings(page: Page) {
-  await page.goto("/settings/session");
+  await page.goto("/settings/defaults");
   await expect(page.getByTestId("settings-profile-picker")).toBeVisible();
 }
 
@@ -105,4 +105,33 @@ test("set default profile via Default profile dropdown PATCHes /api/default-prof
 
   await expect.poll(() => handle.defaultPatches).toEqual([{ name: "work" }]);
   await expect(defaultSelect).toHaveValue("work");
+});
+
+test.describe("on a phone", () => {
+  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+
+  test("with a non-default profile picked, every picker control fits and the page does not pan sideways", async ({
+    page,
+  }) => {
+    await installProfileMocks(page, ["main", "work"]);
+    await page.route(
+      (url) => url.pathname.startsWith("/api/profiles/"),
+      (route) => route.fulfill({ json: {} }),
+    );
+    await openSessionSettings(page);
+    await profileSelect(page).selectOption("work");
+    const picker = page.getByTestId("settings-profile-picker");
+    await expect(picker.getByRole("button", { name: "Delete" })).toBeVisible();
+
+    const scroller = picker.locator("xpath=ancestor::div[contains(@class, 'overflow-y-auto')][1]");
+    const { scrollWidth, clientWidth } = await scroller.evaluate((el) => ({
+      scrollWidth: el.scrollWidth,
+      clientWidth: el.clientWidth,
+    }));
+    expect(scrollWidth).toBeLessThanOrEqual(clientWidth);
+    for (const name of ["+ New", "Rename", "Delete"]) {
+      const box = await picker.getByRole("button", { name }).boundingBox();
+      expect(box!.x + box!.width, name).toBeLessThanOrEqual(390);
+    }
+  });
 });

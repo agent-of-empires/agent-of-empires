@@ -113,6 +113,17 @@ pub enum ResumeKind {
     SpawnFirst,
 }
 
+impl ResumeKind {
+    /// The spawn kind for a session: a first start until it has a stored ACP session id.
+    pub fn spawn(has_stored_acp_session_id: bool) -> Self {
+        if has_stored_acp_session_id {
+            Self::Spawn
+        } else {
+            Self::SpawnFirst
+        }
+    }
+}
+
 /// When the current start was admitted, and whether it is a session's first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkerStart {
@@ -141,6 +152,7 @@ pub struct Lease {
 #[derive(Debug, Clone)]
 pub(crate) struct StopCompletion {
     pub(crate) reason: Option<String>,
+    pub(crate) initiator: Option<String>,
     pub(crate) done: bool,
     pub(crate) terminal: StopTerminal,
 }
@@ -326,6 +338,15 @@ impl Lease {
     }
 
     pub(crate) fn owe_stop_completion_with(&self, reason: Option<&str>, terminal: StopTerminal) {
+        self.owe_stop_completion_with_initiator(reason, None, terminal);
+    }
+
+    pub(crate) fn owe_stop_completion_with_initiator(
+        &self,
+        reason: Option<&str>,
+        initiator: Option<&str>,
+        terminal: StopTerminal,
+    ) {
         let mut slot = self
             .construction
             .stop_completion
@@ -335,12 +356,14 @@ impl Lease {
             None => {
                 *slot = Some(StopCompletion {
                     reason: reason.map(str::to_owned),
+                    initiator: initiator.map(str::to_owned),
                     done: false,
                     terminal,
                 })
             }
             Some(debt) if debt.reason.is_none() && reason.is_some() => {
                 debt.reason = reason.map(str::to_owned);
+                debt.initiator = initiator.map(str::to_owned);
                 debt.done = false;
                 debt.terminal = terminal;
             }
@@ -351,6 +374,7 @@ impl Lease {
                     && debt.terminal == StopTerminal::Handoff =>
             {
                 debt.reason = reason.map(str::to_owned);
+                debt.initiator = initiator.map(str::to_owned);
                 debt.done = false;
                 debt.terminal = StopTerminal::Publish;
             }
@@ -1254,6 +1278,17 @@ impl LifecycleTable {
         delete_adapter_state: bool,
         terminal: StopTerminal,
     ) -> StopDecision {
+        self.begin_stop_with_initiator(session_id, reason, None, delete_adapter_state, terminal)
+    }
+
+    pub(crate) fn begin_stop_with_initiator(
+        &mut self,
+        session_id: &str,
+        reason: &str,
+        initiator: Option<&str>,
+        delete_adapter_state: bool,
+        terminal: StopTerminal,
+    ) -> StopDecision {
         let Some(lease) = self.current_lease(session_id) else {
             return StopDecision::NotOwned;
         };
@@ -1266,7 +1301,7 @@ impl LifecycleTable {
         }
         // Freeze retirement authority before waking an attaching observer.
         lease.claim_runner_ownership();
-        lease.owe_stop_completion_with(Some(reason), terminal);
+        lease.owe_stop_completion_with_initiator(Some(reason), initiator, terminal);
         lease.owe_previous_retirement();
         match &mut entry.phase {
             Phase::Starting { cancel, .. } | Phase::Respawning { cancel, .. } => {
@@ -1298,6 +1333,7 @@ impl LifecycleTable {
         &mut self,
         session_id: &str,
         reason: &str,
+        initiator: Option<&str>,
         terminal: StopTerminal,
     ) -> bool {
         let Some(lease) = self.current_lease(session_id) else {
@@ -1312,7 +1348,7 @@ impl LifecycleTable {
         };
         cancel.get_or_insert_with(|| reason.to_owned());
         lease.claim_runner_ownership();
-        lease.owe_stop_completion_with(Some(reason), terminal);
+        lease.owe_stop_completion_with_initiator(Some(reason), initiator, terminal);
         lease.owe_previous_retirement();
         lease.cancellation().cancel();
         true
@@ -1938,6 +1974,28 @@ mod tests {
     use super::*;
 
     const ID: &str = "s-1";
+
+    #[test]
+    fn cancelling_construction_retains_the_winning_stop_initiator() {
+        for respawn in [false, true] {
+            let mut table = LifecycleTable::new(1);
+            let mut lease = table.admit(ID, ResumeKind::Spawn).unwrap();
+            if respawn {
+                table.install(&lease, None).unwrap();
+                lease = table.begin_respawn(&lease).unwrap().0;
+            }
+            assert!(table.request_stop(ID, "user_stopped", Some("reaper"), StopTerminal::Publish));
+            table.begin_stop_with_initiator(
+                ID,
+                "user_stopped",
+                Some("later"),
+                false,
+                StopTerminal::Publish,
+            );
+            let debt = lease.pending_stop_completion().unwrap();
+            assert_eq!(debt.initiator.as_deref(), Some("reaper"));
+        }
+    }
 
     #[test]
     fn an_inline_publish_settles_a_pending_publish_debt() {

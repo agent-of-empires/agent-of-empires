@@ -70,14 +70,14 @@ export function TokenEntryPage({ onSuccess }: Props) {
           </div>
 
           {/* Explanation */}
-          <p className="text-xs text-text-muted mb-6 text-center leading-relaxed">
+          <p className="text-meta text-text-secondary mb-6 text-center leading-relaxed">
             Your session token has expired or is missing. Paste the dashboard URL or token from{" "}
             <code className="text-brand-500 font-mono">aoe serve</code> to reconnect.
           </p>
 
           {/* Token input */}
           <div className="mb-4">
-            <label htmlFor="token" className="block text-xs text-text-muted mb-2 font-medium">
+            <label htmlFor="token" className="block text-xs md:text-meta text-text-muted mb-2 font-medium">
               Token or URL
             </label>
             <input
@@ -95,13 +95,13 @@ export function TokenEntryPage({ onSuccess }: Props) {
           </div>
 
           {/* Error message */}
-          {error && <p className="text-status-error text-xs mb-4">{error}</p>}
+          {error && <p className="text-status-error text-xs md:text-meta mb-4">{error}</p>}
 
           {/* Submit button */}
           <button
             type="submit"
             disabled={loading || !value.trim()}
-            className="w-full py-2.5 bg-brand-600 hover:bg-brand-700 text-white text-sm font-medium rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer flex items-center justify-center gap-2"
+            className="w-full py-2.5 bg-brand-600 hover:bg-brand-hover text-text-on-brand text-sm font-medium rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer flex items-center justify-center gap-2"
           >
             {loading ? (
               <>

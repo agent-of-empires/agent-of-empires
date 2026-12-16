@@ -172,7 +172,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
             <Tooltip text={meaningText(MARK_MEANING.pinnedProject)}>
               <span
                 role="img"
-                className="shrink-0 text-[10px] leading-none text-text-dim"
+                className="shrink-0 text-[10px] md:text-meta leading-none text-text-dim"
                 data-testid="sidebar-group-pinned-marker"
                 aria-label="Pinned project"
               >
@@ -184,7 +184,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
               <Tooltip text={meaningText(MARK_MEANING.project)}>
                 <span
                   role="img"
-                  className="shrink-0 text-[10px] leading-none text-text-dim"
+                  className="shrink-0 text-[10px] md:text-meta leading-none text-text-dim"
                   data-testid="sidebar-group-project-marker"
                   aria-label="Project"
                 >
@@ -194,7 +194,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
             )
           )}
           <span
-            className="text-[13px] max-md:text-[15px] font-medium truncate flex-1"
+            className="md:text-body max-md:text-[15px] font-medium truncate flex-1"
             title={group.groupPath ?? group.repoPath}
           >
             {group.displayName}
@@ -205,7 +205,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
               {otherAttention > 0 && (
                 <Tooltip text={attentionBadgeText(otherAttention, errorCount)}>
                   <span
-                    className="shrink-0 min-w-[1.25rem] rounded-full bg-status-error px-1.5 text-[11px] font-semibold leading-[1.25rem] tabular-nums text-white text-center"
+                    className="shrink-0 min-w-[1.25rem] rounded-full bg-status-error px-1.5 text-[11px] md:text-meta font-semibold leading-[1.25rem] tabular-nums text-white text-center"
                     data-testid="sidebar-group-attention-badge"
                     aria-label={`${otherAttention} needing attention`}
                   >
@@ -216,7 +216,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
               {waitingCount > 0 && (
                 <Tooltip text={`${waitingCount} waiting for you`}>
                   <span
-                    className={`shrink-0 rounded-full bg-status-waiting/15 px-1.5 text-[11px] tabular-nums text-status-waiting ${
+                    className={`shrink-0 rounded-full bg-status-waiting/15 px-1.5 text-[11px] md:text-meta tabular-nums text-status-waiting ${
                       compact
                         ? "min-w-[1.25rem] font-semibold leading-[1.25rem] text-center"
                         : "inline-flex items-center gap-1 h-[18px] font-medium"
@@ -231,9 +231,9 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
               )}
             </span>
           )}
-          {!compact && (
+          {!compact && group.collapsed && (
             <span
-              className="shrink-0 text-[12px] max-md:text-[14px] tabular-nums text-text-dim"
+              className="shrink-0 md:text-meta max-md:text-[14px] tabular-nums text-text-dim"
               data-testid="sidebar-group-session-count"
             >
               ({sessionCount})

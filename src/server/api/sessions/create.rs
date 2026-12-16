@@ -92,12 +92,12 @@ pub(super) fn resolve_create_fork_seed(
     .map_err(|denied| (denied, Some(index)))
 }
 
-pub(super) fn fork_from_parent_toggles(
+pub(super) fn fork_parent<'a>(
     parent_id: &str,
     structured: bool,
-    parents: &[crate::session::Instance],
-) -> crate::session::mcp::mcp_toggle::McpToggles {
-    let parent = if structured {
+    parents: &'a [crate::session::Instance],
+) -> Option<&'a crate::session::Instance> {
+    if structured {
         parents
             .iter()
             .filter(|row| row.acp_session_id.as_deref() == Some(parent_id))
@@ -106,10 +106,7 @@ pub(super) fn fork_from_parent_toggles(
         elect_fork_parent(parent_id, parents)
             .ok()
             .map(|(index, _)| &parents[index])
-    };
-    parent
-        .map(|row| row.mcp_toggles.clone())
-        .unwrap_or_default()
+    }
 }
 
 fn elect_fork_parent<'a>(
@@ -610,7 +607,29 @@ async fn request_structured_fork_capable(profile: &str, body: &CreateSessionBody
     .unwrap_or(false)
 }
 
-pub(super) fn validate_session_tool_identity(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolIdentity {
+    Configured,
+    Bundled,
+}
+
+/// What `tool` names for a create. A configured agent wins over the bundled one of the
+/// same name, since the agent list offers only the configured row then.
+pub(crate) fn session_tool_identity(
+    tool: &str,
+    profile: &str,
+    project_path: &std::path::Path,
+) -> Option<ToolIdentity> {
+    if validate_session_tool_identity(tool, profile, project_path) {
+        Some(ToolIdentity::Configured)
+    } else if tool == crate::acp::quickstart::BUNDLED_AGENT {
+        Some(ToolIdentity::Bundled)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn validate_session_tool_identity(
     tool: &str,
     profile: &str,
     project_path: &std::path::Path,
@@ -707,6 +726,43 @@ pub async fn cancel_creation(
             "No creation is in flight for this request",
         )
     }
+}
+
+/// `GET /api/sessions/{id}/creation`: `409 create_outcome_unknown` when the
+/// row is still `Creating` with no create behind it, as a Daemon restart
+/// leaves it; `204` otherwise. Unlike create progress it needs no
+/// `idempotency_key`, which plugin and MCP creates may not send.
+pub async fn creation_outcome(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    if let Some(response) = cityhall_block_non_structured(&state, &id).await {
+        return response;
+    }
+    // A create registers before it adds its row and drops the registration only after the row
+    // leaves Creating, so: Creating, then unregistered, then still Creating is an orphan.
+    let creating = || async {
+        state
+            .instances
+            .read()
+            .await
+            .iter()
+            .find(|row| row.id == id)
+            .map(|row| row.status == Status::Creating)
+    };
+    let Some(was_creating) = creating().await else {
+        return crate::server::api::session_not_found();
+    };
+    if was_creating
+        && !state.session_service.has_active_creation(&id)
+        && creating().await == Some(true)
+    {
+        return crate::server::api::api_error_with_code_header(
+            crate::daemon::ApiErrorCode::CreateOutcomeUnknown,
+            "This session's creation did not finish, so whether it was created is unknown.",
+        );
+    }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 fn read_creation_trust(
@@ -1107,14 +1163,15 @@ pub(super) async fn cityhall_block_any_non_structured(
 /// Query params for `POST /api/sessions`. `wait=ready` blocks the response
 /// until the new session's status leaves `Starting` (or a bounded timeout
 /// elapses), so a caller that sends a message immediately after create
-/// doesn't race the agent's own startup. See #3156.
+/// doesn't race the agent's own startup. See #3156. Its progress route
+/// takes `wait=session_id`.
 #[derive(Deserialize)]
 pub struct CreateSessionQuery {
     pub wait: Option<String>,
 }
 
-/// Bound on `?wait=ready`: how long `create_session` will block before
-/// returning whatever status the session has reached.
+/// Bound on `?wait=ready` and the progress route's `?wait=session_id`: how long
+/// either blocks before answering with what it has.
 const WAIT_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 async fn current_instance(state: &Arc<AppState>, id: &str) -> Option<Instance> {
@@ -1188,6 +1245,7 @@ pub(super) async fn claim_suggestion_link(
     origin: Option<&crate::session::SuggestionOrigin>,
     session_id: &str,
     via: crate::plugin::suggestions::StartedVia,
+    auto_start: Option<&crate::plugin::suggestions::AutoOrigin>,
 ) -> Result<Option<SuggestionLink>, axum::response::Response> {
     use crate::plugin::suggestions::Claim;
     let (Some(origin), Some(host)) = (origin, state.plugin_host.clone()) else {
@@ -1200,20 +1258,46 @@ pub(super) async fn claim_suggestion_link(
     let cityhall = state.cityhall_mode;
     let starting = crate::plugin::suggestions::mark_starting(session_id);
     let (item, claim_id) = (origin.clone(), session_id.to_owned());
+    let auto_start = auto_start.cloned();
     let claimed = tokio::task::spawn_blocking(move || {
         // Liveness is read under the instances lock the claim holds, so a Session
         // a concurrent start just recorded cannot be judged gone.
         let rows = instances.blocking_read();
-        let claim = host.with_suggestions_db(|conn, _| {
-            crate::plugin::suggestions::claim_link(
+        // Read on the claim's own connection and profile; a failed lookup leaves
+        // the source unset.
+        let mut source_url = None;
+        let claim = host.with_suggestions_db(|conn, _current| {
+            let claim = crate::plugin::suggestions::claim_link(
                 conn,
                 &profile,
                 &item.provider_id,
                 &item.id,
-                &claim_id,
-                via,
+                crate::plugin::suggestions::Start {
+                    session_id: &claim_id,
+                    via,
+                    auto_start: auto_start.as_ref(),
+                },
                 &|id| rows.iter().any(|i| i.id == id && !i.is_trashed()),
-            )
+            )?;
+            if matches!(claim, Claim::Won) {
+                if let Some(provider) = crate::plugin::suggestions::providers()
+                    .into_iter()
+                    .find(|p| p.id == item.provider_id)
+                {
+                    let source = crate::plugin::suggestions::item_source(
+                        conn, &profile, &provider, &item.id,
+                    );
+                    match source {
+                        Ok(url) => source_url = url,
+                        Err(error) => tracing::warn!(
+                            target: "plugin.suggestions",
+                            %error,
+                            "could not read the claimed item's source"
+                        ),
+                    }
+                }
+            }
+            Ok::<_, rusqlite::Error>(claim)
         })?;
         // The holder's id is named only to a caller that can see that Session, by
         // the rule the Suggestions feed and the session list use. One still being
@@ -1225,7 +1309,7 @@ pub(super) async fn claim_suggestion_link(
                 .iter()
                 .any(|i| i.id == *id && (!cityhall || i.is_structured())),
         };
-        Ok::<_, rusqlite::Error>((claim, visible))
+        Ok::<_, rusqlite::Error>((claim, visible, source_url))
     })
     .await;
     let conflict = |message: &str, holder: String, visible: bool| {
@@ -1236,13 +1320,20 @@ pub(super) async fn claim_suggestion_link(
         (StatusCode::CONFLICT, Json(body)).into_response()
     };
     match claimed {
-        Ok(Ok((Claim::Won, _))) => Ok(Some((origin.clone(), session_id.to_owned(), starting))),
-        Ok(Ok((Claim::Session(holder), visible))) => Err(conflict(
+        Ok(Ok((Claim::Won, _, source_url))) => Ok(Some((
+            crate::session::SuggestionOrigin {
+                source_url,
+                ..origin.clone()
+            },
+            session_id.to_owned(),
+            starting,
+        ))),
+        Ok(Ok((Claim::Session(holder), visible, _))) => Err(conflict(
             "This suggestion already has a Session",
             holder,
             visible,
         )),
-        Ok(Ok((Claim::Starting(holder), visible))) => Err(conflict(
+        Ok(Ok((Claim::Starting(holder), visible, _))) => Err(conflict(
             "This suggestion is already starting",
             holder,
             visible,
@@ -1331,6 +1422,7 @@ async fn record_suggestion_start(
 pub async fn create_session(
     State(state): State<Arc<AppState>>,
     axum::extract::Query(query): axum::extract::Query<CreateSessionQuery>,
+    session: Option<axum::Extension<crate::server::auth::AuthenticatedBrowserSession>>,
     local: Option<axum::Extension<crate::server::principal::Principal>>,
     request_id: Option<axum::Extension<crate::server::router::RequestId>>,
     headers: axum::http::HeaderMap,
@@ -1349,6 +1441,15 @@ pub async fn create_session(
         Ok(b) => b,
         Err(rej) => return rej.into_response(),
     };
+    let level_elevated = crate::server::auth::handler_elevated(
+        &state,
+        session.as_deref(),
+        crate::server::principal::authorize(
+            local.as_deref(),
+            crate::server::principal::Capability::SkipElevation,
+        ),
+    )
+    .await;
     let wait_ready = query.wait.as_deref() == Some("ready");
     let prompt_origin = crate::server::api::prompt_origin(&headers);
     create_session_with(
@@ -1357,7 +1458,10 @@ pub async fn create_session(
         &reference,
         wait_ready,
         body,
-        CreateOrigin::wizard(prompt_origin),
+        CreateOrigin {
+            level_elevated,
+            ..CreateOrigin::wizard(prompt_origin)
+        },
     )
     .await
 }
@@ -1365,12 +1469,31 @@ pub async fn create_session(
 /// Where a create comes from: what attributes its first prompt and how a suggestion
 /// link it claims is recorded.
 pub(crate) struct CreateOrigin {
-    /// A structured session's first prompt and its origin, delivered once its worker runs.
-    pub(crate) initial_turn: Option<(String, crate::daemon::PromptOrigin)>,
+    /// A structured session's first prompt, delivered once its worker runs.
+    pub(crate) initial_turn: Option<crate::server::session_spawn::InitialTurn>,
     /// Attributes the body's own `initial_prompt` when no `initial_turn` is given.
     pub(crate) prompt_origin: crate::daemon::PromptOrigin,
     pub(crate) via: crate::plugin::suggestions::StartedVia,
+    /// Set when auto start asked for this create, recorded against the Session
+    /// so the kind's in-flight limit counts it.
+    pub(crate) auto_start: Option<crate::plugin::suggestions::AutoOrigin>,
+    /// Whether the caller may set a session's `mcp_access`; a fresh create that sets one without
+    /// it is refused, after any replay of the same key has been answered.
+    pub(crate) level_elevated: bool,
+    /// Asks whether the scoped caller may still create at this level under this parent, once the
+    /// create holds its key lock.
+    pub(crate) level_check: Option<LevelCheck>,
+    /// The caller did not choose a sandbox, so the body's `false` gives way to the default.
+    pub(crate) sandbox_omitted: bool,
 }
+
+pub(crate) type LevelCheck = Box<
+    dyn FnOnce(
+            aoe_daemon_client::McpAccess,
+            Option<String>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+        + Send,
+>;
 
 impl CreateOrigin {
     /// A create whose prompt, if any, is the body's, and whose link is a wizard start.
@@ -1379,6 +1502,10 @@ impl CreateOrigin {
             initial_turn: None,
             prompt_origin,
             via: crate::plugin::suggestions::StartedVia::Wizard,
+            auto_start: None,
+            level_elevated: true,
+            level_check: None,
+            sandbox_omitted: false,
         }
     }
 }
@@ -1398,6 +1525,10 @@ pub(crate) async fn create_session_with(
         initial_turn,
         prompt_origin: body_prompt_origin,
         via,
+        auto_start,
+        level_elevated,
+        level_check,
+        sandbox_omitted,
     } = origin;
     if let Some(key) = body.idempotency_key.as_deref() {
         if key.is_empty() || key.len() > IDEMPOTENCY_KEY_MAX_LEN {
@@ -1501,6 +1632,35 @@ pub(crate) async fn create_session_with(
     } else {
         None
     };
+    if !level_elevated && body.mcp_access.is_some_and(|level| !level.is_inherit()) {
+        return crate::server::api::api_error_with_code_header(
+            crate::daemon::ApiErrorCode::ElevationRequired,
+            "setting a session's aoe tools reach needs a recent passphrase",
+        );
+    }
+    if let Some(check) = level_check {
+        let level = body.mcp_access.unwrap_or_default();
+        if !check(level, body.parent_session_id.clone()).await {
+            return api_error(
+                StatusCode::FORBIDDEN,
+                "out_of_scope",
+                "The calling session's access level no longer allows this create.",
+            );
+        }
+    }
+    // Registered after the idempotency lock, so a retry waiting on it cannot replace the
+    // entry the in-flight create is writing to, and before validation, so a client's
+    // long-poll finds it at once.
+    let registration = body.idempotency_key.as_deref().map(|key| {
+        state.create_progress.register(
+            key,
+            if local_owner {
+                crate::server::create_progress::CreateProgressVisibility::UnixOwnerOnly
+            } else {
+                crate::server::create_progress::CreateProgressVisibility::WebReadable
+            },
+        )
+    });
     let namespace = state.profile_namespace.read().await;
     let default_profile = state.served_profile().to_string();
     let (mut body, mut resolution_warnings) = match super::cli_create::resolve_cli_creation(
@@ -1537,6 +1697,26 @@ pub(crate) async fn create_session_with(
             return api_error(StatusCode::BAD_REQUEST, code, error.to_string());
         }
     };
+    if sandbox_omitted && !state.cityhall_mode {
+        let profile = body.profile.clone().unwrap_or(default_profile.clone());
+        let path = std::path::PathBuf::from(&body.path);
+        body.sandbox = match tokio::task::spawn_blocking(move || {
+            super::cli_create::default_sandbox(&profile, &path)
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .flatten()
+        {
+            Ok(sandbox) => sandbox,
+            Err(error) => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "validation_failed",
+                    error.to_string(),
+                )
+            }
+        };
+    }
 
     if state.cityhall_mode {
         // CityHall derives execution and outbound effects from operator policy.
@@ -1768,27 +1948,39 @@ pub(crate) async fn create_session_with(
     }
 
     let validation_profile = body.profile.as_deref().unwrap_or(&default_profile);
-
+    let Some(identity) = session_tool_identity(
+        &body.tool,
+        validation_profile,
+        std::path::Path::new(&body.path),
+    ) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "validation_failed",
+            format!("Unknown agent '{}'", body.tool),
+        );
+    };
     // A create that names no view opens in the Agent's configured default view, read
     // from the config the Daemon serves so every client resolves it the same way, while a
     // fork keeps the terminal view an omitted view has always meant.
     //
     // Such a view is a default rather than a request, so the adapter fallback below treats
     // it as a preference.
-    let implicit_view = body.view.is_none();
+    // The bundled agent is an ACP registry entry with no terminal UI, so its view is never
+    // a fallback-eligible default.
+    let bundled = identity == ToolIdentity::Bundled;
+    let implicit_view = body.view.is_none() && !bundled;
     if body.view.is_none() {
-        body.view = Some(resolve_omitted_view(&body, validation_profile).await);
+        body.view = Some(if bundled {
+            crate::session::View::Structured
+        } else {
+            resolve_omitted_view(&body, validation_profile).await
+        });
     }
-
-    if !validate_session_tool_identity(
-        &body.tool,
-        validation_profile,
-        std::path::Path::new(&body.path),
-    ) {
+    if bundled && body.view != Some(crate::session::View::Structured) {
         return api_error(
             StatusCode::BAD_REQUEST,
             "validation_failed",
-            format!("Unknown agent '{}'", body.tool),
+            format!("{} runs only in Structured view", body.tool),
         );
     }
 
@@ -1882,7 +2074,7 @@ pub(crate) async fn create_session_with(
         );
     }
 
-    // A sub-session lives in its parent's group, as `aoe add --parent` places it.
+    // A sub-session defaults to its parent's group; an explicit group wins.
     if let Some(parent_id) = body.parent_session_id.as_deref() {
         // The parent must be a live session in the profile this one is created in, as
         // the CLI resolves it; the sidebar links parents by (profile, id). CityHall
@@ -1908,14 +2100,18 @@ pub(crate) async fn create_session_with(
                 format!("No session {parent_id} to be the parent"),
             );
         };
-        if let Err(e) = parent.ensure_can_parent() {
+        if parent.is_sandboxed() && !body.sandbox {
             return api_error(
                 StatusCode::BAD_REQUEST,
-                "parent_is_sub_session",
-                e.to_string(),
+                "parent_sandboxed",
+                format!(
+                    "Session {parent_id} is sandboxed, so a session under it must be sandboxed too"
+                ),
             );
         }
-        body.group = parent.group_path;
+        if body.group.is_empty() {
+            body.group = parent.group_path;
+        }
     }
 
     let worktree_enabled = create_body_uses_worktree(&body);
@@ -1974,6 +2170,7 @@ pub(crate) async fn create_session_with(
     // structured view and sets the one-shot `fork_pending`/`import_pending`
     // markers; a terminal seed pre-pins the child id and the Fork intent.
     let mut fork_toggles = crate::session::mcp::mcp_toggle::McpToggles::new();
+    let mut fork_workspace = None;
     let mut fork_seed = match body
         .fork_from
         .as_deref()
@@ -2023,11 +2220,16 @@ pub(crate) async fn create_session_with(
             };
             match resolve_create_fork_seed(parent_id, structured, &parents) {
                 Ok(seed) => {
-                    fork_toggles = if structured {
-                        fork_from_parent_toggles(parent_id, true, &state.instances.read().await)
-                    } else {
-                        fork_from_parent_toggles(parent_id, false, &parents)
+                    let inherited = |row: &crate::session::Instance| {
+                        (row.mcp_toggles.clone(), row.workspace_info.clone())
                     };
+                    (fork_toggles, fork_workspace) = if structured {
+                        let rows = state.instances.read().await;
+                        fork_parent(parent_id, true, &rows).map(inherited)
+                    } else {
+                        fork_parent(parent_id, false, &parents).map(inherited)
+                    }
+                    .unwrap_or_default();
                     Some(seed)
                 }
                 // The remedy carries the id of the row the refusal is about, so
@@ -2072,36 +2274,24 @@ pub(crate) async fn create_session_with(
                 Err(response) => return response,
             },
         );
-        fork_toggles = state
+        (fork_toggles, fork_workspace) = state
             .instances
             .read()
             .await
             .iter()
             .find(|row| row.id == source_id)
-            .map(|row| row.mcp_toggles.clone())
+            .map(|row| (row.mcp_toggles.clone(), row.workspace_info.clone()))
             .unwrap_or_default();
     }
 
     let initial_turn = initial_turn.or(body
         .initial_prompt
         .take()
-        .map(|text| (text, body_prompt_origin)));
+        .map(|text| crate::server::session_spawn::InitialTurn::new(text, body_prompt_origin)));
     let profile = body.profile.unwrap_or(default_profile);
     // `body.profile` is the caller's authority when it names one; otherwise
     // the served profile resolved above, which is also what the validation
     // at `validation_profile` checked against, so the two cannot disagree.
-    // Registered after the idempotency lock, so a retry waiting on it cannot
-    // replace the entry the in-flight create is writing to.
-    let registration = body.idempotency_key.as_deref().map(|key| {
-        state.create_progress.register(
-            key,
-            if local_owner {
-                crate::server::create_progress::CreateProgressVisibility::UnixOwnerOnly
-            } else {
-                crate::server::create_progress::CreateProgressVisibility::WebReadable
-            },
-        )
-    });
     let progress = registration
         .as_ref()
         .map_or_else(Default::default, |r| Arc::clone(&r.progress));
@@ -2145,8 +2335,9 @@ pub(crate) async fn create_session_with(
         created_by_plugin: None,
         plugin_create_idempotency: None,
         suggestion: body.suggestion,
-        pending_initial_turn: None,
+        pending_initial_turn: initial_turn,
         parent_session_id: body.parent_session_id,
+        mcp_access: body.mcp_access,
         cli: body.cli,
         acp_mode_id: None,
         view: body.view.unwrap_or(crate::session::View::Terminal),
@@ -2157,6 +2348,7 @@ pub(crate) async fn create_session_with(
         import_binding,
         fork_seed,
         mcp_toggles: fork_toggles,
+        fork_workspace,
         session_id: None,
         progress: Some(Arc::clone(&progress)),
     };
@@ -2172,12 +2364,18 @@ pub(crate) async fn create_session_with(
         spec.suggestion.as_ref(),
         spec.session_id.as_deref().unwrap_or_default(),
         via,
+        auto_start.as_ref(),
     )
     .await
     {
         Ok(link) => link,
         Err(response) => return response,
     };
+    // The Session stores the origin the host resolved, so its source is the item's,
+    // not whatever a client put in the request.
+    if let (Some((claimed, _, _)), Some(origin)) = (link.as_ref(), spec.suggestion.as_mut()) {
+        origin.source_url = claimed.source_url.clone();
+    }
 
     // Detached so a client that drops the connection mid-create (a backgrounded
     // mobile tab) cannot cancel it between persisting and publishing. The guard
@@ -2197,14 +2395,7 @@ pub(crate) async fn create_session_with(
                 panic_hook::fire(key.as_deref()).await;
                 task_state
                     .session_service
-                    .create_structured_session(
-                        spec,
-                        None,
-                        None,
-                        initial_turn
-                            .as_ref()
-                            .map(|(text, origin)| (text.as_str(), *origin)),
-                    )
+                    .create_structured_session(spec, None, None)
                     .await
             },
             &task_state.create_progress,
@@ -2269,7 +2460,9 @@ pub(crate) async fn create_session_with(
                     "Repository hook configuration changed; review it again",
                 );
             }
-            if e.is::<crate::session::NativeStoreUnavailable>() {
+            if e.is::<crate::session::NativeStoreUnavailable>()
+                || e.is::<crate::session::LaunchFinalizationPending>()
+            {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
             // A repo whose hooks need approval gets a distinct, structured
@@ -2433,6 +2626,8 @@ pub(super) fn create_failure(
             .is_some()
         || e.downcast_ref::<crate::session::NativeStoreUnavailable>()
             .is_some()
+        || e.downcast_ref::<crate::session::LaunchFinalizationPending>()
+            .is_some()
     {
         return None;
     }
@@ -2454,17 +2649,44 @@ pub(super) fn create_failure(
 }
 
 /// `GET /api/sessions/create-progress/{key}`: stage and hook output of an
-/// in-flight create sent with this `idempotency_key`. 404 when none is running.
+/// in-flight create sent with this `idempotency_key`. 404 when none is running,
+/// or `409 create_outcome_unknown` when its row is still `Creating` with no
+/// create behind it, as a Daemon restart leaves it.
+/// `?wait=session_id` holds the answer until the create names its Session or ends.
 pub async fn create_session_progress(
     State(state): State<Arc<AppState>>,
     Path(key): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<CreateSessionQuery>,
     local: Option<axum::Extension<crate::server::principal::Principal>>,
 ) -> impl IntoResponse {
-    match state.create_progress.snapshot(&key, local.as_deref()) {
-        Some(snapshot) => Json(snapshot).into_response(),
-        None => bare_not_found(),
+    let snapshot = if query.wait.as_deref() == Some("session_id") {
+        state
+            .create_progress
+            .snapshot_once_named(&key, local.as_deref(), WAIT_READY_TIMEOUT)
+            .await
+    } else {
+        state.create_progress.snapshot(&key, local.as_deref())
+    };
+    if let Some(snapshot) = snapshot {
+        return Json(snapshot).into_response();
     }
+    // A create registers before it adds its row and drops the registration only after the row
+    // leaves Creating, so: Creating, then unregistered, then still Creating is an orphan.
+    // CityHall hides terminal rows, so it can't tell their orphans apart either.
+    let creating = || async {
+        find_by_idempotency_key(&state.instances.read().await, &key).is_some_and(|row| {
+            row.status == Status::Creating && (!state.cityhall_mode || row.is_structured())
+        })
+    };
+    if creating().await && !state.create_progress.is_registered(&key) && creating().await {
+        return crate::server::api::api_error_with_code_header(
+            crate::daemon::ApiErrorCode::CreateOutcomeUnknown,
+            "This session's creation did not finish, so whether it was created is unknown.",
+        );
+    }
+    bare_not_found()
 }
+
 /// A local owner also sees why a requested image pull failed; the replayed failure stays public.
 pub(super) fn with_local_pull_detail(
     failure: crate::server::create_progress::CreateFailure,
@@ -2551,6 +2773,12 @@ fn create_cause(e: &anyhow::Error) -> (&anyhow::Error, Option<&CreateHookFailed>
 pub(super) fn public_create_session_error(e: &anyhow::Error) -> (&'static str, String) {
     if let Some(duplicate) = e.downcast_ref::<crate::server::session_spawn::CliDuplicateSession>() {
         return ("create_failed", duplicate.to_string());
+    }
+    if let Some(refused) = e
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<super::cli_create::CliParentRefused>())
+    {
+        return (refused.code(), refused.to_string());
     }
     use crate::containers::error::DockerError;
     use crate::session::builder::BuildRefusal;

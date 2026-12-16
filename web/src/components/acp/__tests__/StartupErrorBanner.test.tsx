@@ -355,8 +355,8 @@ describe("StartupErrorBanner primary action", () => {
     expect(classes).not.toContain("text-white");
   });
 
-  // resolved.rs checks text-primary, text-subtle and status-error-text on the tint and on
-  // surface-950; the raw secondary, dim and running colours fail there in light themes.
+  // resolved.rs checks text-primary, text-secondary and status-error-text on the tint and on
+  // surface-950; the decorative dim and the running hue are not body text there.
   it.each([
     [
       "a failed install with Details and a truncated log open",
@@ -392,8 +392,8 @@ describe("StartupErrorBanner primary action", () => {
     const view = renderBanner();
     await open(view);
     const banner = view.getByTestId("startup-error-banner");
-    expect(banner.querySelectorAll(".text-text-secondary, .text-text-dim, .text-status-running")).toHaveLength(0);
-    expect(banner.querySelectorAll(".text-text-subtle").length).toBeGreaterThan(0);
+    expect(banner.querySelectorAll(".text-text-dim, .text-text-subtle, .text-status-running")).toHaveLength(0);
+    expect(banner.querySelectorAll(".text-text-secondary").length).toBeGreaterThan(0);
   });
 });
 

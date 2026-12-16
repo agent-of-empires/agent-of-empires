@@ -123,6 +123,13 @@ fn extract_ws_protocols(request: &Request) -> Vec<String> {
     protocols
 }
 
+/// The web client offers `aoe-auth` and `aoe-device.` sub-protocols with or without a token.
+fn presents_ws_token(request: &Request) -> bool {
+    extract_ws_protocols(request)
+        .iter()
+        .any(|proto| proto != "aoe-auth" && strip_ws_prefix(proto, "aoe-device").is_none())
+}
+
 /// Strip a possible trailing slash from a path so suffix matches are not bypassed by
 /// `/api/sessions/123/acp/prompt/` (axum routes both forms to the same handler).
 fn normalize_path(path: &str) -> &str {
@@ -150,9 +157,6 @@ fn is_mcp_path(path: &str) -> bool {
 fn is_login_session_exempt(path: &str) -> bool {
     path == "/"
         || path == "/login"
-        // Page shell only: /api/setup stays session-gated, and
-        // patch_setup checks read_only and CityHall itself.
-        || path == "/setup"
         || path.starts_with("/session/")
         || path.starts_with("/plugins/")
         || path == "/api/login"
@@ -286,6 +290,20 @@ fn requires_elevation(method: &axum::http::Method, path: &str) -> bool {
         return true;
     }
 
+    // Lets aoe write into agents' own settings files.
+    if path == "/api/hooks/approve" && method == Method::POST {
+        return true;
+    }
+
+    // Installs an Agent's ACP adapter, running npm on the host.
+    if method == Method::POST
+        && path
+            .strip_prefix("/api/acp/agents/")
+            .is_some_and(|rest| rest.ends_with("/install"))
+    {
+        return true;
+    }
+
     // Adding or removing a passkey changes who can sign in.
     if method == Method::POST
         && (path == "/api/passkeys/register/start" || path == "/api/passkeys/register/finish")
@@ -294,6 +312,16 @@ fn requires_elevation(method: &axum::http::Method, path: &str) -> bool {
     }
     if method == Method::DELETE && path.starts_with("/api/passkeys/") {
         return true;
+    }
+
+    // A session's own `mcp.access` layer widens what a leaked session credential can do.
+    if method == Method::PATCH {
+        if let Some(rest) = path.strip_prefix("/api/sessions/") {
+            if matches!(rest.split('/').collect::<Vec<_>>().as_slice(), [id, "mcp-access"] if !id.is_empty())
+            {
+                return true;
+            }
+        }
     }
 
     // Device / login-session management.
@@ -364,7 +392,7 @@ pub struct AuthenticatedCallerSession(pub String);
 
 /// Request extension marking a `/mcp` request that authenticated with the scoped credential
 /// injected into a session's `aoe` entry. It skips the passphrase login, so the tools confine
-/// its [`AuthenticatedCallerSession`] to itself and the sessions it started.
+/// its [`AuthenticatedCallerSession`] to what its access level reaches.
 #[derive(Clone, Copy, Debug)]
 pub struct ScopedMcpCaller;
 
@@ -1057,16 +1085,19 @@ pub async fn auth_middleware(
         if !is_machine_endpoint(path) {
             return next.run(request).await;
         }
-        let locked = state
-            .rate_limiter
-            .record_failure(client_ip, super::rate_limit::AuthBudget::Token)
-            .await;
-        let reason =
-            if extract_tokens(&request).is_empty() && extract_ws_protocols(&request).is_empty() {
-                "missing"
-            } else {
-                "invalid"
-            };
+        let tokens = extract_tokens(&request);
+        let presented_token =
+            tokens.iter().any(|(value, _)| !value.is_empty()) || presents_ws_token(&request);
+        let locked = presented_token
+            && state
+                .rate_limiter
+                .record_failure(client_ip, super::rate_limit::AuthBudget::Token)
+                .await;
+        let reason = if presented_token {
+            "invalid"
+        } else {
+            "missing"
+        };
         tracing::warn!(
             target: "auth.middleware",
             ip = %client_ip,
@@ -1075,7 +1106,7 @@ pub async fn auth_middleware(
             reason = %reason,
             "auth rejected"
         );
-        return (
+        let mut response = (
             StatusCode::UNAUTHORIZED,
             axum::Json(serde_json::json!({
                 "error": "unauthorized",
@@ -1083,6 +1114,18 @@ pub async fn auth_middleware(
             })),
         )
             .into_response();
+        if tokens
+            .iter()
+            .any(|(_, source)| matches!(source, TokenSource::Cookie))
+        {
+            response.headers_mut().append(
+                header::SET_COOKIE,
+                build_cookie("", state.behind_tunnel, 0)
+                    .parse()
+                    .expect("cookie format must be valid"),
+            );
+        }
+        return response;
     };
 
     let derived_credential = derived_caller.is_some() || scoped_caller;
@@ -1562,7 +1605,6 @@ mod tests {
         let exempt = [
             "/",
             "/login",
-            "/setup",
             "/session/abc",
             "/session/2626c6af68754732",
             "/plugins/github/prs",
@@ -1661,11 +1703,14 @@ mod tests {
                 Method::DELETE,
                 "/api/profiles/work/acp-defaults/claude/model",
             ),
+            (Method::PATCH, "/api/sessions/abc123/mcp-access"),
+            (Method::POST, "/api/acp/agents/claude/install"),
             (Method::POST, "/api/login/logout-all"),
             (Method::DELETE, "/api/login/sessions/abc123"),
             (Method::POST, "/api/passkeys/register/start"),
             (Method::POST, "/api/passkeys/register/finish"),
             (Method::DELETE, "/api/passkeys/abc123"),
+            (Method::POST, "/api/hooks/approve"),
         ];
         for (method, path) in gated {
             assert!(requires_elevation(&method, path), "{method} {path}");
@@ -1690,7 +1735,6 @@ mod tests {
             (Method::POST, "/api/sessions/abc/ensure"),
             (Method::PATCH, "/api/sessions/abc/notifications"),
             (Method::DELETE, "/api/workspaces"),
-            (Method::POST, "/api/git/clone"),
             (Method::POST, "/api/projects"),
             (Method::DELETE, "/api/projects/myproj"),
             (Method::PATCH, "/api/projects/myproj"),
@@ -1698,7 +1742,6 @@ mod tests {
             (Method::POST, "/api/push/unsubscribe"),
             // Cosmetic UI state and the update banner grant no capability; the
             // handlers still enforce read_only.
-            (Method::POST, "/api/app-state/web-tour-seen"),
             (Method::PATCH, "/api/setup"),
             (Method::POST, "/api/app-state/dismiss-update"),
             (Method::PATCH, "/api/app-state/web-ui-state"),
@@ -1799,6 +1842,232 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn only_a_presented_credential_spends_the_token_budget() {
+        use crate::server::login::LoginManager;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+        use tower::ServiceExt;
+
+        struct Row {
+            label: &'static str,
+            uri: &'static str,
+            headers: Vec<(&'static str, String)>,
+            passphrase: bool,
+            behind_tunnel: bool,
+            failures: u32,
+            reason: &'static str,
+            token_cookie: Option<&'static str>,
+        }
+
+        const CLEARED: &str = "aoe_token=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0";
+        const CLEARED_SECURE: &str =
+            "aoe_token=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0; Secure";
+        const API: &str = "/api/login/status";
+        const WS: &str = "/api/sessions/status/ws";
+
+        let device_secret = URL_SAFE_NO_PAD.encode([0xAB; 32]);
+        let device_protocol = format!("aoe-device.{device_secret}");
+        let upgrade = |protocols: &str| {
+            vec![
+                ("connection", "upgrade".to_string()),
+                ("upgrade", "websocket".to_string()),
+                ("sec-websocket-version", "13".to_string()),
+                ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==".to_string()),
+                ("sec-websocket-protocol", protocols.to_string()),
+            ]
+        };
+        let row = |label, uri, headers: Vec<(&'static str, String)>, failures, token_cookie| Row {
+            label,
+            uri,
+            headers,
+            passphrase: false,
+            behind_tunnel: false,
+            failures,
+            reason: if failures == 0 { "missing" } else { "invalid" },
+            token_cookie,
+        };
+
+        let rows = vec![
+            row("no credential", API, vec![], 0, None),
+            row("no credential on mcp", "/mcp", vec![], 0, None),
+            row(
+                "whitespace bearer",
+                API,
+                vec![("authorization", "Bearer   ".to_string())],
+                0,
+                None,
+            ),
+            row(
+                "empty token query",
+                "/api/login/status?token=",
+                vec![],
+                0,
+                None,
+            ),
+            row(
+                "empty token cookie",
+                API,
+                vec![("cookie", "aoe_token=".to_string())],
+                0,
+                Some(CLEARED),
+            ),
+            row(
+                "ws auth and device protocols only",
+                WS,
+                upgrade(&format!("aoe-auth, {device_protocol}")),
+                0,
+                None,
+            ),
+            row(
+                "wrong bearer",
+                API,
+                vec![("authorization", "Bearer wrong-token".to_string())],
+                1,
+                None,
+            ),
+            row(
+                "wrong token query",
+                "/api/login/status?token=wrong-token",
+                vec![],
+                1,
+                None,
+            ),
+            row(
+                "wrong token cookie",
+                API,
+                vec![("cookie", "aoe_token=wrong-token".to_string())],
+                1,
+                Some(CLEARED),
+            ),
+            row(
+                "wrong ws protocol token",
+                WS,
+                upgrade(&format!("aoe-auth, wrong-token, {device_protocol}")),
+                1,
+                None,
+            ),
+            row(
+                "wrong ws aoe-token protocol",
+                WS,
+                upgrade(&format!(
+                    "aoe-auth, aoe-token.wrong-token, {device_protocol}"
+                )),
+                1,
+                None,
+            ),
+            Row {
+                passphrase: true,
+                ..row(
+                    "bogus login session",
+                    API,
+                    vec![("cookie", "aoe_session=bogus-session-id".to_string())],
+                    0,
+                    None,
+                )
+            },
+            Row {
+                passphrase: true,
+                ..row(
+                    "bogus login session with wrong bearer",
+                    API,
+                    vec![
+                        ("cookie", "aoe_session=bogus-session-id".to_string()),
+                        ("authorization", "Bearer wrong-token".to_string()),
+                    ],
+                    1,
+                    None,
+                )
+            },
+            Row {
+                behind_tunnel: true,
+                ..row(
+                    "empty token cookie behind tunnel",
+                    API,
+                    vec![("cookie", "aoe_token=".to_string())],
+                    0,
+                    Some(CLEARED_SECURE),
+                )
+            },
+        ];
+
+        let mut mismatches = Vec::new();
+        for row in rows {
+            let state = crate::server::test_support::build_test_app_state_with_policy_configured(
+                Vec::new(),
+                vec!["localhost".to_string()],
+                Vec::new(),
+                Some("secret-token".to_string()),
+                |state| {
+                    if row.passphrase {
+                        state.login_manager = Arc::new(LoginManager::new(Some("passphrase")));
+                    }
+                    state.behind_tunnel = row.behind_tunnel;
+                },
+            );
+            let mut builder = Request::builder().uri(row.uri).header("host", "localhost");
+            for (name, value) in &row.headers {
+                builder = builder.header(*name, value);
+            }
+            let mut request = builder.body(axum::body::Body::empty()).unwrap();
+            let peer = "203.0.113.7:5555".parse::<SocketAddr>().unwrap();
+            request.extensions_mut().insert(ConnectInfo(peer));
+
+            let (logs_guard, logs) = crate::server::test_helpers::capture_logs();
+            let response = crate::server::test_support::build_router_for_test(state.clone())
+                .oneshot(request)
+                .await
+                .unwrap();
+            drop(logs_guard);
+            let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+            let status = response.status();
+            let token_cookies: Vec<String> = response
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .filter(|value| value.starts_with("aoe_token="))
+                .map(str::to_string)
+                .collect();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let error = serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|json| json["error"].as_str().map(str::to_string));
+            let failures =
+                crate::server::test_support::token_auth_failures_for_test(&state, peer.ip()).await;
+
+            if status != StatusCode::UNAUTHORIZED || error.as_deref() != Some("unauthorized") {
+                mismatches.push(format!(
+                    "{}: expected 401 unauthorized, got {status} {error:?}",
+                    row.label
+                ));
+            }
+            if failures != row.failures {
+                mismatches.push(format!(
+                    "{}: expected {} token failures, got {failures}",
+                    row.label, row.failures
+                ));
+            }
+            if !logs.contains(&format!("reason={}", row.reason)) {
+                mismatches.push(format!(
+                    "{}: expected log reason={}, got {logs:?}",
+                    row.label, row.reason
+                ));
+            }
+            let expected_cookies: Vec<String> =
+                row.token_cookie.map(str::to_string).into_iter().collect();
+            if token_cookies != expected_cookies {
+                mismatches.push(format!(
+                    "{}: expected aoe_token Set-Cookie {expected_cookies:?}, got {token_cookies:?}",
+                    row.label
+                ));
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     }
 
     /// A native client steps up on the `AoE-Error-Code` header alone, so both elevation 403s

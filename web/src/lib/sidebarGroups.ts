@@ -1,6 +1,6 @@
 import type { ProjectInfo, RepoGroup, SessionResponse, Workspace, WorkspaceStatus } from "./types";
 import { isSessionActive } from "./session";
-import { compareNames, descending, headerNewestMs, workspaceIsSunk } from "./sidebarSort";
+import { compareNames, descending, headerTimeMs, workspaceIsSunk, type HeaderTimeSort } from "./sidebarSort";
 import { MULTI_REPO_GROUP_ID, SCRATCH_GROUP_ID } from "../hooks/useRepoGroups";
 
 // Bucket for sessions with no `group_path`; also a localStorage collapse key.
@@ -35,8 +35,8 @@ export interface SidebarGroup {
   pinned: boolean;
   /** Pinned with no live workspace. */
   pinnedEmpty: boolean;
-  /** A Repository subgroup whose rows render straight under the repo header: Ungrouped, or a Group named after
-   *  its repository. Never collapsed, since it has no header to expand it. */
+  /** Rows that render without a header of their own: a lone Ungrouped, or a Repository's Ungrouped or Group named
+   *  after it. Never collapsed, since it has no header to expand it. */
   headerless?: boolean;
 }
 
@@ -81,12 +81,15 @@ function groupDisplayName(path: string): string {
   return path.split("/").join(" / ");
 }
 
-/** How Group headers are ordered: by a path comparator, or "newest" for the Newest first sort. */
-export type PathOrder = "newest" | ((a: string, b: string) => number);
+/** How Group headers are ordered: by a path comparator, or by time for the Newest first and Last activity sorts. */
+export type PathOrder = HeaderTimeSort | ((a: string, b: string) => number);
 
-/** Orders Group paths as the TUI's tree under Newest first: a Group before its descendants, siblings by the newest
- *  session under them in `workspaces`, then by name. */
-export function newestPathComparator(workspaces: readonly Workspace[]): (a: string, b: string) => number {
+/** Orders Group paths as the TUI's tree under Newest first or Last activity: a Group before its descendants,
+ *  siblings by the newest or latest-used session under them in `workspaces`, then by name. */
+export function timePathComparator(
+  workspaces: readonly Workspace[],
+  sort: HeaderTimeSort = "newest",
+): (a: string, b: string) => number {
   const members = new Map<string, SessionResponse[]>();
   for (const s of workspaces.flatMap((ws) => ws.sessions)) {
     const parts = normalizeGroupPath(s.group_path).split("/");
@@ -95,7 +98,7 @@ export function newestPathComparator(workspaces: readonly Workspace[]): (a: stri
       members.set(prefix, [...(members.get(prefix) ?? []), s]);
     }
   }
-  const newest = new Map([...members].map(([path, sessions]) => [path, headerNewestMs(sessions)] as const));
+  const newest = new Map([...members].map(([path, sessions]) => [path, headerTimeMs(sessions, sort)] as const));
   return (a, b) => {
     const left = a.split("/");
     const right = b.split("/");
@@ -148,7 +151,8 @@ export function buildSessionGroups(
   },
 ): SidebarGroup[] {
   const { compareWorkspace } = opts;
-  const comparePaths = opts.comparePaths === "newest" ? newestPathComparator(workspaces) : opts.comparePaths;
+  const comparePaths =
+    typeof opts.comparePaths === "string" ? timePathComparator(workspaces, opts.comparePaths) : opts.comparePaths;
   const byGroup = new Map<string, SidebarWorkspaceView[]>();
   const order: string[] = [];
 
@@ -206,6 +210,11 @@ export function buildSessionGroups(
     return comparePaths ? comparePaths(a.groupPath!, b.groupPath!) : compareNames(a.displayName, b.displayName);
   });
 
+  // With no other Group to tell it apart from, Ungrouped needs no header.
+  const live = groups.filter(sidebarGroupHasLiveWorkspace);
+  if (live.length === 1 && live[0]!.id === UNGROUPED_GROUP_ID) {
+    return groups.map((g) => (g.id === UNGROUPED_GROUP_ID ? { ...g, headerless: true, collapsed: false } : g));
+  }
   return groups;
 }
 

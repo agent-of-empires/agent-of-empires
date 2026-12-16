@@ -37,6 +37,7 @@ mod restart;
 mod sandbox_login;
 mod send_message;
 mod serve;
+mod session_filter;
 mod skills_manager;
 mod snooze_duration;
 mod tips;
@@ -63,7 +64,7 @@ pub use info::InfoDialog;
 pub(crate) use mcp_login::{McpLoginDialog, McpLoginRequest};
 pub use new_group::{NewGroupData, NewGroupDialog};
 pub(crate) use new_session::project_picker_label;
-pub use new_session::{NewSessionData, NewSessionDialog, PromptOrigin};
+pub use new_session::{remember_launch, NewSessionData, NewSessionDialog, PromptOrigin};
 pub use no_agents::{NoAgentsAction, NoAgentsDialog};
 pub use option_picker::{GroupPickerDialog, Pick, SortPickerDialog};
 pub use permission_response::{PermissionResponseChoice, PermissionResponseDialog};
@@ -80,6 +81,7 @@ pub use serve::{
     served_via, DashboardLaunch, ServeAction, ServeLaunchRequest, ServeStopRequest, ServeView,
 };
 pub(crate) use serve::{DashboardStop, ServeJobs, ServeLaunchFailure};
+pub(in crate::tui) use session_filter::SessionFilterDialog;
 pub use skills_manager::SkillsManagerDialog;
 pub use snooze_duration::SnoozeDurationDialog;
 pub use tips::{TipsDialog, TipsOutcome};
@@ -193,6 +195,10 @@ pub fn navigate_list(selected: &mut usize, len: usize, code: KeyCode) -> bool {
         _ => return false,
     }
     true
+}
+
+fn no_agent_error(profile: &str) -> String {
+    format!("No agent is available in profile \"{profile}\".")
 }
 
 /// Next (or previous, if `backwards`) focus index among `len` elements, wrapping at both ends.

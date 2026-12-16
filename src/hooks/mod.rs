@@ -11,7 +11,6 @@ mod hermes_yaml;
 mod json_settings;
 mod kimi;
 mod kiro;
-mod settl;
 mod status_file;
 mod targets;
 mod trust;
@@ -34,10 +33,11 @@ pub(crate) use config_io::with_config_lock_policy;
 pub use config_io::SymlinkPolicy;
 pub(crate) use dir_guard::{
     ensure_instance_dir_path, hook_base_path, session_id_leaf, unlink_session_id_via_guard,
-    write_session_id_via_guard,
+    unlink_status_via_guard, write_session_id_via_guard,
 };
 pub(crate) use status_file::{
-    parse_status, read_hook_session_id_within, read_hook_sidecar_at, SESSION_ID_SIDECAR_MAX_AGE,
+    parse_status, read_hook_session_id_within, read_hook_sidecar_at, read_hook_status_for_launch,
+    SESSION_ID_SIDECAR_MAX_AGE,
 };
 /// A launch's id, exported only to that launch's Agent exec and inherited by everything it starts.
 /// It names the launch's `session_id` sidecar and, in a sandbox, picks the processes a restart
@@ -54,7 +54,6 @@ pub use kiro::{
     install_kiro_hooks_with_events, resolve_kiro_agent_file, set_kiro_default_agent_if_builtin,
     uninstall_kiro_hooks, KIRO_HOOKS_AGENT_FILE,
 };
-pub use settl::{install_settl_hooks_with_events, uninstall_settl_hooks};
 pub use status_file::{
     cleanup_hook_status_dir, hook_status_dir, read_hook_observation, read_hook_session_id,
     read_hook_session_id_any_age, read_hook_session_path, read_hook_status, read_hook_status_age,
@@ -249,7 +248,7 @@ mod tests {
     #[test]
     fn reinstall_does_not_rewrite_config() {
         type Install = fn(&Path) -> anyhow::Result<()>;
-        let cases: [(&str, Install); 7] = [
+        let cases: [(&str, Install); 6] = [
             ("settings.json", |p| {
                 install_hooks(p, agent_events("claude", &[]), HookInstallTarget::Host)
             }),
@@ -263,13 +262,6 @@ mod tests {
                     agent_events("codex", &[]),
                     state,
                     HookInstallTarget::Host,
-                )
-            }),
-            ("config.toml", |p| {
-                install_settl_hooks_with_events(
-                    p,
-                    HookInstallTarget::Host,
-                    &agent_events("settl", &[]),
                 )
             }),
             ("config.toml", |p| {

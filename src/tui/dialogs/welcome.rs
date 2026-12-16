@@ -1,7 +1,7 @@
 //! First-run screen: whether to work in the terminal or the browser. The answer goes to the
 //! Daemon's setup record, so the dashboard picks up where this screen left off. Consents are
-//! asked where they apply, not here. Gated on `app_state.has_seen_welcome` and the web setup
-//! flags.
+//! asked where they apply, not here. Shown until it is seen or the dashboard's first run is
+//! finished or deferred.
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::prelude::*;

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -109,6 +109,8 @@ pub enum TokenError {
     NotLoggedIn,
     #[error("the MCP server login expired; run `aoe mcp login` again")]
     NeedsLogin,
+    #[error("the MCP server rejected the token and the login has no refresh token")]
+    Rejected,
     #[error("refreshing the MCP server token failed: {0}")]
     Transient(Arc<OAuthError>),
     #[error("reading or writing the MCP login store: {0:#}")]
@@ -201,11 +203,33 @@ pub struct LoginManager {
     probes: Probes,
 }
 
+#[derive(Default)]
+struct CleanupGate {
+    lock: tokio::sync::RwLock<()>,
+    waiting: AtomicUsize,
+}
+
+struct WaitingExchange<'a>(&'a AtomicUsize);
+
+impl<'a> WaitingExchange<'a> {
+    fn new(waiting: &'a AtomicUsize) -> Self {
+        waiting.fetch_add(1, Ordering::Relaxed);
+        Self(waiting)
+    }
+}
+
+impl Drop for WaitingExchange<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 struct Core {
     store: McpAuthStore,
     http: OAuthHttp,
     notifier: Option<Arc<dyn LoginNotifier>>,
     key_locks: Mutex<HashMap<McpAuthKeyId, Arc<tokio::sync::Mutex<()>>>>,
+    cleanup_gates: Mutex<HashMap<McpAuthKeyId, Arc<CleanupGate>>>,
     flights: Mutex<HashMap<McpAuthKeyId, Flight>>,
     next_flight: AtomicU64,
     unsaved: Mutex<HashMap<McpAuthKeyId, StoredLogin>>,
@@ -222,6 +246,7 @@ impl LoginManager {
                 http,
                 notifier,
                 key_locks: Mutex::default(),
+                cleanup_gates: Mutex::default(),
                 flights: Mutex::default(),
                 next_flight: AtomicU64::new(0),
                 unsaved: Mutex::default(),
@@ -464,7 +489,19 @@ impl LoginManager {
             core.bump_epoch(&id);
             let login = core.stored(&id).await?;
             let revoked = core.revoke(&login, &[]).await;
-            core.remove(&id).await?;
+            if let Err(error) = core.remove(&id).await {
+                let marked = StoredLogin {
+                    needs_login: true,
+                    ..login
+                };
+                if core.persist(marked.clone()).await.is_err() {
+                    core.unsaved
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(id.clone(), marked);
+                }
+                return Err(error);
+            }
             revoked.map_err(LoginError::RevocationFailed)
         })
         .await
@@ -472,12 +509,28 @@ impl LoginManager {
     }
 
     pub fn logins(&self) -> Result<Vec<StoredLoginSummary>, LoginError> {
-        self.core.store.list().map_err(LoginError::Store)
+        let mut summaries = self.core.store.list().map_err(LoginError::Store)?;
+        for summary in &mut summaries {
+            if let Some(login) = self.core.unsaved_login(&summary.id) {
+                *summary = login.into_summary();
+            }
+        }
+        Ok(summaries)
     }
 
     #[doc(hidden)]
     pub fn refresh_in_flight(&self, id: &McpAuthKeyId) -> bool {
         self.running(id, None).is_some()
+    }
+
+    #[doc(hidden)]
+    pub fn exchange_waiting_on_cleanup(&self, id: &McpAuthKeyId) -> bool {
+        self.core
+            .cleanup_gates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+            .is_some_and(|gate| gate.waiting.load(Ordering::Relaxed) > 0)
     }
 
     fn running(&self, id: &McpAuthKeyId, rejected: Option<&str>) -> Option<Outcome> {
@@ -774,8 +827,8 @@ impl Core {
             .as_ref()
             .and_then(|token| token.refresh_token.clone())
         else {
-            if let Some(token) = usable_token(&login, now) {
-                return Ok(token);
+            if usable_token(&login, now).is_some() {
+                return Err(TokenError::Rejected);
             }
             self.mark_needs_login(login).await?;
             return Err(TokenError::NeedsLogin);
@@ -836,6 +889,11 @@ impl Core {
         attempt: Attempt,
         code: String,
     ) -> Result<Completed, LoginError> {
+        let id = attempt.key.id();
+        let gate = self.cleanup_gate(&id);
+        let waiting = WaitingExchange::new(&gate.waiting);
+        let _exchanging = gate.lock.read().await;
+        drop(waiting);
         let token = mcp_oauth::exchange_code(
             &self.http,
             &attempt.discovery,
@@ -845,7 +903,6 @@ impl Core {
             &attempt.verifier,
         )
         .await?;
-        let id = attempt.key.id();
         let key = attempt.key.clone();
         let issued = token.clone();
         let login = StoredLogin {
@@ -866,6 +923,7 @@ impl Core {
                 }
                 reached => reached.unwrap_or(false),
             };
+        let unstored = login.clone();
         let replaced = {
             let lock = self.key_lock(&id);
             let _guard = lock.lock().await;
@@ -877,14 +935,23 @@ impl Core {
             let stored = self
                 .blocking(move |store| {
                     let replaced = store.get(&lookup)?;
-                    store.put(login)?;
-                    anyhow::Ok(replaced)
+                    anyhow::Ok((replaced, store.put(login)))
                 })
                 .await
                 .map_err(anyhow::Error::from)
-                .and_then(|replaced| replaced)
-                .map_err(LoginError::Store)?;
-            self.forget_unsaved(&id).or(stored)
+                .and_then(|stored| stored);
+            let (replaced, written) = match stored {
+                Ok(read) => read,
+                Err(error) => {
+                    tracing::warn!(target: "server.mcp_auth", %error, "not revoking the tokens of an unstored MCP login: the stored login could not be read");
+                    return Err(LoginError::Store(error));
+                }
+            };
+            if let Err(error) = written {
+                self.revoke_unstored_detached(unstored);
+                return Err(LoginError::Store(error));
+            }
+            self.forget_unsaved(&id).or(replaced)
         };
         if let Some(replaced) = replaced {
             let keep = [Some(issued.access_token), issued.refresh_token]
@@ -894,6 +961,38 @@ impl Core {
             self.revoke_detached(replaced, keep);
         }
         Ok(Completed { id, key, verified })
+    }
+
+    fn revoke_unstored_detached(self: &Arc<Self>, unstored: StoredLogin) {
+        let core = self.clone();
+        tokio::spawn(async move {
+            let id = unstored.key.id();
+            let gate = core.cleanup_gate(&id);
+            let _cleaning = gate.lock.write().await;
+            let lock = core.key_lock(&id);
+            let _guard = lock.lock().await;
+            let lookup = id.clone();
+            let held = match core
+                .blocking(move |store| store.get(&lookup))
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|read| read)
+            {
+                Ok(stored) => stored,
+                Err(error) => {
+                    tracing::warn!(target: "server.mcp_auth", %error, "not revoking the tokens of an unstored MCP login: the stored login could not be read");
+                    return;
+                }
+            };
+            let keep: Vec<String> = [held, core.unsaved_login(&id)]
+                .iter()
+                .flatten()
+                .flat_map(secrets)
+                .collect();
+            if let Err(error) = core.revoke(&unstored, &keep).await {
+                tracing::warn!(target: "server.mcp_auth", %error, "revoking replaced MCP tokens failed");
+            }
+        });
     }
 
     fn revoke_detached(self: &Arc<Self>, login: StoredLogin, keep: Vec<String>) {
@@ -937,6 +1036,15 @@ impl Core {
         failure.map_or(Ok(()), Err)
     }
 
+    fn cleanup_gate(&self, id: &McpAuthKeyId) -> Arc<CleanupGate> {
+        self.cleanup_gates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(id.clone())
+            .or_default()
+            .clone()
+    }
+
     fn key_lock(&self, id: &McpAuthKeyId) -> Arc<tokio::sync::Mutex<()>> {
         self.key_locks
             .lock()
@@ -949,6 +1057,14 @@ impl Core {
 
 fn access_token(login: &StoredLogin) -> Option<String> {
     login.token.as_ref().map(|token| token.access_token.clone())
+}
+
+fn secrets(login: &StoredLogin) -> Vec<String> {
+    login.token.iter().fold(Vec::new(), |mut secrets, token| {
+        secrets.push(token.access_token.clone());
+        secrets.extend(token.refresh_token.clone());
+        secrets
+    })
 }
 
 fn usable_token(login: &StoredLogin, now: u64) -> Option<String> {

@@ -53,10 +53,18 @@ describe("TerminalComposeSheet", () => {
     expect(renderSheet("deliver").text.value).toBe("");
   });
 
-  it("keeps the draft per terminal across minimize, a swipe down, backdrop, and Escape", () => {
+  it("keeps the draft per terminal and drops the keyboard across minimize, a swipe down, backdrop, and Escape", () => {
     const sheet = renderSheet("keep-a");
+    const typingAtClose: boolean[] = [];
+    sheet.onClose.mockImplementation(() => {
+      typingAtClose.push(document.activeElement === sheet.text);
+      sheet.text.focus();
+    });
     expect(screen.getByRole("dialog", { name: "Compose a message to api" })).toBeTruthy();
     sheet.type("half written");
+    for (const name of [MINIMIZE, "Discard draft"]) {
+      expect(fireEvent.mouseDown(screen.getByRole("button", { name })), `${name} keeps focus mid-tap`).toBe(false);
+    }
     fireEvent.click(screen.getByRole("button", { name: MINIMIZE }));
     const header = screen.getByRole("button", { name: MINIMIZE }).closest(".touch-none")!;
     const swipe = (dy: number) => {
@@ -69,6 +77,7 @@ describe("TerminalComposeSheet", () => {
     fireEvent.click(document.querySelector("[data-compose-backdrop]")!);
     fireEvent.keyDown(sheet.text, { key: "Escape" });
     expect(sheet.onClose.mock.calls).toEqual([[false], [false], [false], [false]]);
+    expect(typingAtClose).toEqual([false, false, false, false]);
     expect(sheet.onSubmit).not.toHaveBeenCalled();
     sheet.unmount();
 
@@ -165,6 +174,25 @@ describe("TerminalComposeSheet", () => {
     expect(screen.queryByText("Draft discarded"), "opening dismissed it").toBeNull();
     expect(errors.mock.calls.flat().join(" ")).not.toMatch(/Cannot update a component/);
   });
+
+  it.each(["Send", "Discard draft"])(
+    "%s from a sheet left open in another tab keeps the newer draft that tab saved",
+    (action) => {
+      toastBus.handler = { infoAction: vi.fn(() => () => {}) } as unknown as ToastApi;
+      setComposeDraft("two-tabs", "older");
+      const sheet = renderSheet("two-tabs");
+      expect(sheet.text.value).toBe("older");
+      // The other tab edits and minimizes: only storage changes here.
+      window.localStorage.setItem("two-tabs", "newer");
+      window.dispatchEvent(new StorageEvent("storage", { key: "two-tabs", newValue: "newer" }));
+
+      fireEvent.click(screen.getByRole("button", { name: action }));
+      expect(sheet.onClose).toHaveBeenCalled();
+      expect(getComposeDraft("two-tabs")).toBe("newer");
+      // An Undo would write the older text back over the newer draft.
+      expect(toastBus.handler!.infoAction, "no Undo offered").not.toHaveBeenCalled();
+    },
+  );
 
   it("keeps a draft the browser won't store until a reload, and says so instead of Draft saved", () => {
     vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {

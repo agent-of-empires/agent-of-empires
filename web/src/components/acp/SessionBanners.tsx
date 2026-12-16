@@ -3,9 +3,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { useRespawnSession } from "../../hooks/useRespawnSession";
 import type { AcpState } from "../../lib/acpTypes";
 import { RATTLES } from "../../lib/rattles";
-import type { RecreateContainer } from "../sidebar/sessionActionTargets";
 import { IntegrationLostBanner } from "./IntegrationLostBanner";
-import { ContainerGoneBanner, type NewSessionLike } from "./ContainerGoneBanner";
 import { BUTTON_SECONDARY_SM, BUTTON_WARNING_SM } from "../../lib/surfaces";
 import { Spinner } from "../Dialog";
 import { WarningStrip } from "../panelParts";
@@ -28,8 +26,6 @@ export function SessionBanners({
   canRestart,
   onRestarted,
   onRestartFailed,
-  recreateContainer,
-  newSession,
 }: {
   sessionId: string;
   /** The session's `tool`, for the sandbox login a startup error offers. */
@@ -41,9 +37,6 @@ export function SessionBanners({
   canRestart: boolean;
   onRestarted?: (epoch: number, retriedError?: string) => void;
   onRestartFailed?: (epoch: number, message: string) => void;
-  recreateContainer: RecreateContainer;
-  /** Opens the wizard for a Session like this one; omitted on a read-only server. */
-  newSession?: NewSessionLike;
   acpWorkerState: "absent" | "resuming" | "running" | "stopping";
   trashedAt: string | null;
   archivedAt: string | null;
@@ -64,19 +57,8 @@ export function SessionBanners({
   const idle = healthy && !state.turnActive;
   return (
     <>
-      {state.startupError && state.startupCause?.kind === "container_missing" && (
-        <ContainerGoneBanner
-          sessionId={sessionId}
-          message={state.startupError}
-          canRestart={canRestart}
-          recreateContainer={recreateContainer}
-          newSession={newSession}
-          onRestore={onRestore}
-          // As a Retry does, so the startup line replaces the banner until the Agent starts or fails again.
-          onRecreated={() => onRestarted?.(state.restartEpoch, state.startupError ?? "")}
-        />
-      )}
-      {state.startupError && state.startupCause?.kind !== "container_missing" && (
+      {/* A gone container and an incompatible adapter have their own card, which owns recovery. */}
+      {state.startupError && state.startupCause?.kind !== "container_missing" && !state.incompatibleAgent && (
         <StartupErrorBanner
           sessionId={sessionId}
           tool={tool}
@@ -97,7 +79,6 @@ export function SessionBanners({
       {variant === "snoozed" && snoozedUntil && (
         <SnoozedWorkerStoppedBanner sessionId={sessionId} snoozedUntil={snoozedUntil} />
       )}
-      {variant === "generic" && <WorkerStoppedBanner sessionId={sessionId} restartFailure={state.restartFailure} />}
       {state.workerRestarting && !state.startupError && !state.workerStopped && (
         <WorkerRestartingBanner agentUnresponsive={state.agentUnresponsive} agentOrphaned={state.agentOrphaned} />
       )}
@@ -216,7 +197,7 @@ export function StartupWaitLine({
     <div
       data-testid="startup-wait-line"
       // Right padding below md clears the header collapse toggle that overhangs this edge.
-      className="flex flex-wrap items-center gap-x-2 gap-y-0.5 border-b border-surface-700/60 bg-surface-850 py-2 pl-4 pr-12 text-xs text-text-muted md:pr-4"
+      className="flex flex-wrap items-center gap-x-2 gap-y-0.5 border-b border-surface-700/60 bg-surface-850 py-2 pl-4 pr-12 text-xs md:text-meta text-text-muted md:pr-4"
     >
       <span aria-hidden className="w-3 shrink-0 font-mono text-text-secondary">
         {glyph}
@@ -263,7 +244,7 @@ const PULSE_TONES = {
 function PulseBanner({ tone = "warning", children }: { tone?: keyof typeof PULSE_TONES; children: React.ReactNode }) {
   const [box, dot] = PULSE_TONES[tone];
   return (
-    <div className={`flex items-center gap-2 border-b ${box} px-4 py-2 text-xs`}>
+    <div className={`flex items-center gap-2 border-b ${box} px-4 py-2 text-xs md:text-meta`}>
       <span className={`inline-block h-2 w-2 animate-pulse rounded-full ${dot}`} aria-hidden />
       <span>{children}</span>
     </div>
@@ -288,7 +269,7 @@ function ChipBanner({
 }) {
   const [box, dim] = CHIP_TONES[tone];
   return (
-    <div className={`flex items-center gap-2 border-b ${box} px-4 py-2 text-xs`}>
+    <div className={`flex items-center gap-2 border-b ${box} px-4 py-2 text-xs md:text-meta`}>
       <span aria-hidden className="text-base leading-none">
         {icon}
       </span>
@@ -401,46 +382,12 @@ function StoppedPanel({
       <div className="flex items-start justify-between gap-3">
         <div className="flex-1 min-w-0">
           <div className="text-sm font-medium">{title}</div>
-          <div className="mt-1 text-xs text-status-warning/90">{children}</div>
+          <div className="mt-1 text-xs md:text-meta text-status-warning/90">{children}</div>
         </div>
         {action}
       </div>
       {footer}
     </div>
-  );
-}
-
-function WorkerStoppedBanner({ sessionId, restartFailure }: { sessionId: string; restartFailure: string | null }) {
-  const { state: retryState, error: retryError, respawn: handleReconnect } = useRespawnSession(sessionId);
-  return (
-    <StoppedPanel
-      title="Structured view worker stopped"
-      action={
-        <button type="button" onClick={handleReconnect} disabled={retryState === "retrying"} className={WARNING_BUTTON}>
-          {retryState === "retrying" ? "Reconnecting…" : "Reconnect"}
-        </button>
-      }
-      footer={
-        <>
-          {restartFailure && (
-            <div data-testid="worker-stopped-restart-failure" className="mt-2 text-xs text-status-warning/90">
-              Restart failed: {restartFailure} Any message you sent was stopped. Send it again once you reconnect.
-            </div>
-          )}
-          {retryState === "ok" && (
-            <div className="mt-2 text-xs text-status-running">
-              Spawn requested. The composer will re-enable when the agent is back online.
-            </div>
-          )}
-          {retryState === "failed" && retryError && (
-            <div className="mt-2 text-xs text-status-warning/90">Reconnect failed: {retryError}</div>
-          )}
-        </>
-      }
-    >
-      The agent was terminated via <code className="rounded bg-status-warning/30 px-1">aoe acp stop</code> or an
-      equivalent external teardown. New prompts are disabled until you reconnect.
-    </StoppedPanel>
   );
 }
 
