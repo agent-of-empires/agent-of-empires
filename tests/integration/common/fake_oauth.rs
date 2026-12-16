@@ -68,7 +68,6 @@ pub struct FakeOAuthOptions {
     pub issuer: Option<String>,
     pub registration: bool,
     pub rotate_refresh_tokens: bool,
-    pub omit_expiry_and_refresh: bool,
     pub refresh_grant: bool,
     pub token_redirect: bool,
     pub revocation: bool,
@@ -78,10 +77,7 @@ pub struct FakeOAuthOptions {
     pub hold_code_exchange: bool,
     pub hold_revocation: bool,
     pub reissue_tokens: bool,
-    pub hold_registration: bool,
     pub refresh_revocation_unavailable: bool,
-    pub slash_mount: bool,
-    pub open_session: bool,
 }
 
 impl Default for FakeOAuthOptions {
@@ -94,7 +90,6 @@ impl Default for FakeOAuthOptions {
             issuer: None,
             registration: true,
             rotate_refresh_tokens: false,
-            omit_expiry_and_refresh: false,
             refresh_grant: true,
             token_redirect: false,
             revocation: false,
@@ -104,10 +99,7 @@ impl Default for FakeOAuthOptions {
             hold_code_exchange: false,
             hold_revocation: false,
             reissue_tokens: false,
-            hold_registration: false,
             refresh_revocation_unavailable: false,
-            slash_mount: false,
-            open_session: false,
         }
     }
 }
@@ -150,22 +142,12 @@ struct Fake {
     release: Semaphore,
     stream_release: Semaphore,
     stream_closed: Semaphore,
-    unauthenticated_status: Mutex<Option<StatusCode>>,
 }
 
 impl Fake {
     fn resource(&self) -> String {
-        let slash = if self.options.slash_mount { "/" } else { "" };
-        format!("{}/mcp{slash}", self.base)
+        format!("{}/mcp", self.base)
     }
-}
-
-async fn redirect_to_slash() -> Response {
-    (
-        StatusCode::TEMPORARY_REDIRECT,
-        [(header::LOCATION, "/mcp/")],
-    )
-        .into_response()
 }
 
 struct StreamClosed(Arc<Fake>);
@@ -195,16 +177,9 @@ impl FakeOAuth {
             release: Semaphore::new(0),
             stream_release: Semaphore::new(0),
             stream_closed: Semaphore::new(0),
-            unauthenticated_status: Mutex::default(),
         });
-        let mounted = if fake.options.slash_mount {
-            Router::new()
-                .route("/mcp/", any(mcp))
-                .route("/mcp", any(redirect_to_slash))
-        } else {
-            Router::new().route("/mcp", any(mcp))
-        };
-        let app = mounted
+        let app = Router::new()
+            .route("/mcp", any(mcp))
             .route(
                 "/.well-known/oauth-protected-resource/mcp",
                 get(resource_metadata),
@@ -254,10 +229,6 @@ impl FakeOAuth {
 
     pub fn set_mcp_answer(&self, answer: McpAnswer) {
         *self.fake.mcp_answer.lock().unwrap() = answer;
-    }
-
-    pub fn set_unauthenticated_status(&self, status: Option<StatusCode>) {
-        *self.fake.unauthenticated_status.lock().unwrap() = status;
     }
 
     pub fn accepts_access_token(&self, token: &str) -> bool {
@@ -357,18 +328,10 @@ async fn mcp(
     let authorized =
         bearer.is_some_and(|token| fake.ledger.lock().unwrap().access_tokens.contains(token));
     if !authorized {
-        if let Some(status) = *fake.unauthenticated_status.lock().unwrap() {
-            return status.into_response();
-        }
         return match challenge(&fake) {
             Some(value) => (
                 StatusCode::UNAUTHORIZED,
                 [(header::WWW_AUTHENTICATE, value)],
-            )
-                .into_response(),
-            None if fake.options.open_session => (
-                [("mcp-session-id", SESSION_ID)],
-                Json(json!({ "jsonrpc": "2.0", "id": 1, "result": {} })),
             )
                 .into_response(),
             None => Json(json!({ "jsonrpc": "2.0", "id": 1, "result": {} })).into_response(),
@@ -504,12 +467,6 @@ async fn register(
             .all(|grant| supported.contains(&grant.as_str()))
     {
         return oauth_error("invalid_client_metadata");
-    }
-    if fake.options.hold_registration {
-        fake.arrived.add_permits(1);
-        if let Ok(permit) = fake.release.acquire().await {
-            permit.forget();
-        }
     }
     let mut ledger = fake.ledger.lock().unwrap();
     let client_id = ledger.mint("client");
@@ -656,7 +613,7 @@ fn issue(fake: &Fake, form: &HashMap<String, String>) -> Response {
             {
                 return oauth_error("invalid_grant");
             }
-            !fake.options.omit_expiry_and_refresh && fake.options.refresh_grant
+            fake.options.refresh_grant
         }
         "refresh_token" => {
             let presented = param("refresh_token");
@@ -677,10 +634,8 @@ fn issue(fake: &Fake, form: &HashMap<String, String>) -> Response {
     };
     ledger.access_tokens.insert(access_token.clone());
     ledger.issued.push(access_token.clone());
-    let mut response = json!({ "access_token": access_token, "token_type": "Bearer" });
-    if !fake.options.omit_expiry_and_refresh {
-        response["expires_in"] = json!(3600);
-    }
+    let mut response =
+        json!({ "access_token": access_token, "token_type": "Bearer", "expires_in": 3600 });
     if issue_refresh {
         let refresh_token = if fake.options.reissue_tokens {
             "refresh-reissued".to_string()

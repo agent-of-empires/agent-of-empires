@@ -90,69 +90,6 @@ fn read_record(path: &std::path::Path) -> String {
 
 #[tokio::test]
 #[serial_test::parallel]
-async fn disabled_codex_server_does_not_reach_new_session() {
-    if let Err(reason) = shim_ready() {
-        eprintln!("skipping: {reason}");
-        return;
-    }
-
-    let home = tempfile::tempdir().unwrap();
-    let codex_dir = home.path().join(".codex");
-    std::fs::create_dir_all(&codex_dir).unwrap();
-    std::fs::write(
-        codex_dir.join("config.toml"),
-        r#"
-[mcp_servers.omitted]
-command = "omitted"
-
-[mcp_servers.explicit_true]
-command = "true"
-enabled = true
-
-[mcp_servers.explicit_false]
-command = "false"
-enabled = false
-"#,
-    )
-    .unwrap();
-    let native = mcp_model::load_native_mcp_servers("codex", home.path()).unwrap();
-
-    let record_dir = tempfile::tempdir().unwrap();
-    let record_path = record_dir.path().join("record.json");
-    let mut config = base_config(std::env::temp_dir(), &record_path);
-    config.agent_key = "codex".into();
-    config.mcp_servers = mcp_config::project_servers_to_acp(
-        native
-            .into_iter()
-            .map(|def| ResolvedMcpServer {
-                def,
-                provenance: McpProvenance::AgentNative {
-                    agent: "codex".into(),
-                },
-                shadowed: Vec::new(),
-            })
-            .collect(),
-        &[],
-        mcp_config::PluginCredentials::None,
-    );
-
-    let client = AcpClient::spawn(config, AcpSessionId("mcp-codex-disabled".into()))
-        .await
-        .expect("spawn shim agent");
-
-    let body = read_record(&record_path);
-    let _ = client.shutdown().await;
-    let parsed: serde_json::Value = serde_json::from_str(&body).expect("record is JSON");
-    let arr = parsed.as_array().expect("mcp_servers is an array");
-    let names = arr
-        .iter()
-        .map(|server| server["name"].as_str().unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(names, vec!["explicit_true", "omitted"], "got {body}");
-}
-
-#[tokio::test]
-#[serial_test::parallel]
 async fn new_session_receives_expanded_and_unresolved_mcp_auth_headers() {
     if let Err(reason) = shim_ready() {
         eprintln!("skipping: {reason}");

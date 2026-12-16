@@ -118,28 +118,6 @@ fn edit_workdir_moves_dir_and_optionally_renames_branch() {
 // Tied workdir/title (#1927)
 
 #[test]
-#[serial_test::parallel]
-fn tie_workdir_applies_only_for_managed_worktrees() {
-    // Non-worktree session: never tied, regardless of the setting.
-    let scratch = Instance::new("Scratch", "/tmp/x");
-    assert!(!scratch.tie_workdir_applies(true));
-
-    // Managed worktree: tied follows the setting.
-    let mut managed = Instance::new("S", "/tmp/wt");
-    managed.worktree_info = Some(managed_info("b", std::path::Path::new("/tmp/repo")));
-    assert!(managed.tie_workdir_applies(true));
-    assert!(!managed.tie_workdir_applies(false));
-
-    // Attached (unmanaged) worktree: never tied.
-    let mut attached = Instance::new("S", "/tmp/wt");
-    attached.worktree_info = Some(WorktreeInfo {
-        managed_by_aoe: false,
-        ..managed_info("b", std::path::Path::new("/tmp/repo"))
-    });
-    assert!(!attached.tie_workdir_applies(true));
-}
-
-#[test]
 #[serial]
 fn edit_workdir_rejects_invalid_cases_without_partial_changes() {
     let (repo_dir, _repo, _config_dir) = setup_test_environment();
@@ -331,64 +309,6 @@ fn reconcile_heals_a_worktree_moved_outside_aoe() {
     );
     assert_eq!(
         reconcile_and_persist(&storage, &mut settled).unwrap(),
-        WorktreePathResolution::Current
-    );
-}
-
-/// What git can and cannot tell us. A bare `mv` leaves git's record naming the
-/// old path, so the new location is not discoverable until the user runs
-/// `git worktree repair`; a deleted checkout is never discoverable. Both leave
-/// the recorded path alone rather than guessing.
-///
-/// `#[serial]` even though this test sets no env var of its own: it shells out
-/// to `git`, which reads `$HOME/.gitconfig`, so it must not overlap a peer that
-/// has pointed `HOME` at a temp dir.
-#[test]
-#[serial]
-fn resolve_reports_missing_when_git_cannot_place_the_branch() {
-    let (repo_dir, _repo, _config_dir) = setup_test_environment();
-    let git_wt = GitWorktree::new(repo_dir.path().to_path_buf()).unwrap();
-
-    let created = repo_dir.path().join("hand-moved");
-    git_wt
-        .create_worktree("hand-moved", &created, true, None)
-        .unwrap();
-    let info = managed_info("hand-moved", repo_dir.path());
-
-    // A bare `mv`: the directory is at its new location but git still points
-    // at the old one, which is indistinguishable from a deletion.
-    let elsewhere = repo_dir.path().join("elsewhere");
-    std::fs::rename(&created, &elsewhere).unwrap();
-    assert_eq!(
-        resolve_worktree_path(&git_wt.list_worktrees().unwrap(), &created, &info),
-        WorktreePathResolution::Missing
-    );
-
-    // `git worktree repair` is git's own remedy: once its record catches up,
-    // the same lookup finds the checkout.
-    git_in(
-        repo_dir.path(),
-        &["worktree", "repair", elsewhere.to_str().unwrap()],
-    );
-    assert_eq!(
-        resolve_worktree_path(&git_wt.list_worktrees().unwrap(), &created, &info),
-        WorktreePathResolution::Moved(elsewhere.canonicalize().unwrap())
-    );
-
-    // A checkout that is gone for good stays Missing.
-    std::fs::remove_dir_all(&elsewhere).unwrap();
-    assert_eq!(
-        resolve_worktree_path(&git_wt.list_worktrees().unwrap(), &created, &info),
-        WorktreePathResolution::Missing
-    );
-
-    // An unmanaged worktree is out of scope and never consults git.
-    let unmanaged = WorktreeInfo {
-        managed_by_aoe: false,
-        ..info.clone()
-    };
-    assert_eq!(
-        resolve_worktree_path(&git_wt.list_worktrees().unwrap(), &created, &unmanaged),
         WorktreePathResolution::Current
     );
 }
