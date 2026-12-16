@@ -38,6 +38,7 @@ import {
   type ToolOutputBlock,
 } from "../../lib/acpTypes";
 import { writeClipboard } from "../../lib/clipboard";
+import { ToolOutputBlock as PayloadOutput } from "./ToolPayload";
 import { highlightSnippet, peekHighlight } from "../../lib/snippetHighlighter";
 import { AgentProfileProvider } from "../../lib/agentProfileContext";
 import { profileFor } from "../../lib/__tests__/agentProfileFixtures";
@@ -512,11 +513,14 @@ describe("formatted tool input and output", () => {
     return r;
   };
 
-  it("lays out short arguments as a table and a prose argument as markdown", () => {
+  const cards = (block: Element) =>
+    [...block.querySelectorAll('[data-testid="payload-value"]')].map((n) => n.textContent);
+
+  it("gives each short argument its own card and renders a prose argument as markdown", () => {
     const { container } = open(ghTool, "done");
     const input = container.querySelector('[data-testid="tool-input"]')!;
-    expect([...input.querySelectorAll("dt")].map((n) => n.textContent)).toEqual(["owner", "draft"]);
-    const section = input.querySelector('[data-testid="tool-input-section"]')!;
+    expect(cards(input)).toEqual(["owneracme", "drafttrue"]);
+    const section = input.querySelector('[data-testid="payload-section"]')!;
     expect(section.querySelector("h2")?.textContent).toBe("Why");
     expect(section.querySelector("strong")?.textContent).toBe("bold");
   });
@@ -524,7 +528,8 @@ describe("formatted tool input and output", () => {
   it("lays out JSON output as a tree and shows the exact text under Raw", () => {
     const { container, getAllByRole } = open(ghTool, '{"number":7,"labels":["bug","web"],"head":{"ref":"main"}}');
     const output = container.querySelector('[data-testid="tool-output"]')!;
-    expect([...output.querySelectorAll("dt")].map((n) => n.textContent)).toEqual(["number", "labels", "head", "ref"]);
+    expect(cards(output)).toEqual(["number7", "labelsbugweb", "headrefmain"]);
+    expect([...output.querySelectorAll("dt")].map((n) => n.textContent)).toEqual(["ref"]);
     expect([...output.querySelectorAll('[data-testid="value-pill"]')].map((n) => n.textContent)).toEqual([
       "bug",
       "web",
@@ -533,30 +538,82 @@ describe("formatted tool input and output", () => {
     expect(output.textContent).toContain('{"number":7,"labels":["bug","web"],"head":{"ref":"main"}}');
   });
 
-  it("keeps a large number's digits in the table, Raw and copy", () => {
+  it("keeps a large number's digits in its card, Raw and copy", () => {
     const tool = makeToolCall({ name: "WeirdTool", kind: "other", args_preview: '{"id":9007199254740993}' });
     const { container, getAllByRole } = open(tool, "ok");
     const input = container.querySelector('[data-testid="tool-input"]')!;
-    expect(input.querySelector("dd")?.textContent).toBe("9007199254740993");
+    expect(cards(input)).toEqual(["id9007199254740993"]);
     fireEvent.click(getAllByRole("button", { name: "Raw" })[0]!);
     expect(input.textContent).toContain('{"id":9007199254740993}');
     expect(input.querySelector('[aria-label="Copy input"], [title="Copy input"]')).not.toBeNull();
   });
 
-  it("folds a long tree even when its values are empty objects", () => {
+  it("offers one copy of a plain-text output, not one per header", () => {
+    const { container } = open(ghTool, "line one\nline two");
+    const output = container.querySelector('[data-testid="tool-output"]')!;
+    const copies = output.querySelectorAll('[aria-label^="Copy"], [title^="Copy"]');
+    expect([...copies].map((n) => n.getAttribute("aria-label") ?? n.getAttribute("title"))).toEqual(["Copy output"]);
+  });
+
+  it("keeps a JSON field's own code fence as content, but unwraps the fence around a whole text output", () => {
+    const fenced = "```txt\nhello\n```";
+    const field = open(ghTool, JSON.stringify({ content: fenced })).container;
+    expect(field.querySelector('[data-testid="tool-output"]')?.textContent).toContain("```txt");
+    const whole = open(ghTool, fenced).container;
+    const output = whole.querySelector('[data-testid="tool-output"]')!;
+    expect(output.textContent).toContain("hello");
+    expect(output.textContent).not.toContain("```");
+  });
+
+  it("opens a long text output with one click, not once per enclosing fold", () => {
+    const text = Array.from({ length: 100 }, (_, i) => `line ${i}`).join("\n");
+    const { container, getByRole } = open(ghTool, text);
+    const output = container.querySelector('[data-testid="tool-output"]')!;
+    expect(output.textContent).not.toContain("Show all");
+    const more = getByRole("button", { name: "Show 76 more lines" });
+    more.focus();
+    fireEvent.click(more);
+    expect(output.textContent).toContain("line 99");
+    expect(output.textContent).not.toContain("Show all");
+    expect(more.isConnected).toBe(false);
+    expect(output.contains(document.activeElement)).toBe(true);
+  });
+
+  it("keeps a field's expansion when an earlier field goes away", () => {
+    const long = Array.from({ length: 40 }, (_, i) => `row ${i}`).join("\n");
+    const { getAllByRole, queryByRole, rerender } = render(
+      <PayloadOutput text={JSON.stringify({ a: long, b: long })} />,
+    );
+    fireEvent.click(getAllByRole("button", { name: /^Show \d+ more lines$/ })[1]!);
+    rerender(<PayloadOutput text={JSON.stringify({ b: long })} />);
+    expect(queryByRole("button", { name: /^Show \d+ more lines$/ })).toBeNull();
+  });
+
+  it("keeps keyboard focus in the payload when Show all opens it", () => {
+    const empty = JSON.stringify(Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`k${i}`, {}])));
+    const { container, getAllByRole } = open(fixtures.mcp, empty);
+    const output = container.querySelector('[data-testid="tool-output"]')!;
+    const showAll = getAllByRole("button", { name: "Show all" }).find((b) => output.contains(b))!;
+    showAll.focus();
+    fireEvent.click(showAll);
+    expect(showAll.isConnected).toBe(false);
+    expect(output.contains(document.activeElement)).toBe(true);
+  });
+
+  it("folds a long run of cards even when their values are empty objects", () => {
     const empty = JSON.stringify(Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`k${i}`, {}])));
     const { container } = open(fixtures.mcp, empty);
     expect(container.querySelector('[data-testid="tool-output"]')?.textContent).toContain("Show all");
   });
 
-  it("keeps focus on Raw when the header it sits in is swapped", () => {
+  it("keeps Raw in place and focused while it swaps the cards for the exact text", () => {
     const { getAllByRole } = open(ghTool, '{"a":1}');
     const raw = getAllByRole("button", { name: "Raw" }).at(-1)!;
     raw.focus();
     fireEvent.click(raw);
-    const swapped = getAllByRole("button", { name: "Raw" }).at(-1)!;
-    expect(swapped).not.toBe(raw);
-    expect(document.activeElement).toBe(swapped);
+    expect(raw.isConnected).toBe(true);
+    expect(raw.getAttribute("aria-pressed")).toBe("true");
+    expect(document.activeElement).toBe(raw);
   });
 
   it.each([
@@ -583,7 +640,7 @@ describe("formatted tool input and output", () => {
       args_preview: args({ identifier: "build", command: ["bash", "/tmp/build then.sh"] }),
     });
     const { container } = open(tool, "started");
-    const section = container.querySelector('[data-testid="tool-input-section"]')!;
+    const section = container.querySelector('[data-testid="payload-section"]')!;
     expect(section.textContent).toContain("bash '/tmp/build then.sh'");
     expect(section.textContent).not.toContain("[");
   });
