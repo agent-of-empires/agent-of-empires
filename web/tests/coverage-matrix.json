@@ -5140,15 +5140,17 @@
       "specs": [
         "tests/acp-unsent-prompt.spec.ts",
         "src/components/acp/__tests__/AcpRuntime.test.tsx",
-        "src/hooks/useAcpSession.test.ts"
+        "src/hooks/useAcpSession.test.ts",
+        "src/components/acp/Composer.test.tsx"
       ],
       "components": [
         "web/src/components/acp/AcpRuntime.tsx",
+        "web/src/components/acp/Composer.tsx",
         "web/src/components/acp/composerField.ts",
         "web/src/components/acp/ThreadMessages.tsx",
         "web/src/hooks/useAcpSession.ts"
       ],
-      "notes": "A send nothing kept (a refused or failed POST, a network error, an archived Session, a failed snooze wake) no longer stays in the transcript looking sent until a reload. With the composer still empty, the text and attachments go back in it and the transcript row goes; over newer text or a staged file, the row stays labelled Not sent. Either way the error line shows as before. A dispatched, queued or Daemon-rejected send is untouched."
+      "notes": "A send nothing kept (a POST the Daemon refused with a 4xx, an archived Session, a failed snooze wake) no longer stays in the transcript looking sent until a reload. It goes back into the Session's composer on screen when the send settles (one reopened meanwhile included) if that holds nothing, with its attachments, and its transcript row goes. Otherwise it stays in the transcript labelled Not sent: over newer text, a recalled queued message (even with its text cleared) or staged files, and with no composer mounted, where nothing writes the stored draft. A send refused before it had a row gets a Not sent row with its attachments. A send that may have reached the Daemon (a 5xx, or no answer after the same-id retry) stays in the transcript labelled Not confirmed, and nothing goes back, since a resend would be a new prompt; its server row replaces it if it ran. Either way the error line shows as before. A dispatched, queued or Daemon-rejected send is untouched."
     },
     {
       "id": "acp.lost-queued-response",
@@ -5469,7 +5471,7 @@
         "web/src/components/acp/StructuredView.tsx",
         "web/src/components/acp/SessionBanners.tsx"
       ],
-      "notes": "A line under the composer says what Send does when it won't simply send: a new Session starting, a Worker restarting, and a stopped Session (Send starts it, then sends). The line is the field's description, Send's accessible name and, once there is text, its tooltip, and sits in a polite status region that stays mounted. A blocking reason (a container that is gone, then a read-only Daemon) wins and shows as the placeholder, Send's name and tooltip, with no line; then the state cards' order (#6872). A rate-limit park is not read as stopped and has no line: Send tries again now. Once a failed session list read marks the Daemon unreachable, a blocking reason still wins; otherwise the line, Send's name and its tooltip say \"Can't reach the Daemon right now. Your message stays here if it doesn't send.\" in place of Starting or Stopped, since a send that fails then goes back in the composer (acp.unsent-prompt-kept); until then a stopped Session keeps its line. The browser's offline event is not used: a loopback Daemon stays reachable offline. While a Clear holds Send off, Send is named plainly, connected or not. The line and the card at the end of the transcript come from one picker, so they never disagree (acp.state-card-stopped)."
+      "notes": "A line under the composer says what Send does when it won't simply send: a new Session starting, a Worker restarting, and a stopped Session (Send starts it, then sends). The line is the field's description, Send's accessible name and, once there is text, its tooltip, and sits in a polite status region that stays mounted. A blocking reason (a container that is gone, then a read-only Daemon) wins and shows as the placeholder, Send's name and tooltip, with no line; then the state cards' order (#6872). A rate-limit park is not read as stopped and has no line: Send tries again now. Once a failed session list read marks the Daemon unreachable, a blocking reason still wins; otherwise the line, Send's name and its tooltip say \"Can't reach the Daemon right now. If a message doesn't go through, it will be marked in the transcript.\" in place of Starting or Stopped, since a send that fails then stays in the transcript, marked (acp.unsent-prompt-kept); until then a stopped Session keeps its line. The browser's offline event is not used: a loopback Daemon stays reachable offline. While a Clear holds Send off, Send is named plainly, connected or not. The line and the card at the end of the transcript come from one picker, so they never disagree (acp.state-card-stopped)."
     },
     {
       "id": "acp.state-cards-phone",
@@ -5500,7 +5502,7 @@
         "web/src/components/acp/StructuredView.tsx",
         "web/src/components/acp/SystemNotices.tsx"
       ],
-      "notes": "Once this view's connection runs out of retries while the Daemon still answers, the transcript ends in a card titled \"Connection lost\" (\"Couldn't connect\" before the first connection) whose Reconnect redials, in place of the line and button in the banner strip, which now keeps quiet. While the app's Daemon-down banner shows, there is no card. It sits after the adapter and gone-container cards and before Stopped, and shows over a start under way; the order is one list in the picker (#6872). It adds no line under the composer, since a send still goes over HTTP."
+      "notes": "Once this view's connection runs out of retries while the Daemon still answers, the transcript ends in a card titled \"Connection lost\" (\"Couldn't connect\" before the first connection) whose Reconnect redials, in place of the line and button in the banner strip, which now keeps quiet. While the app's Daemon-down banner shows, there is no card. It sits after the adapter and gone-container cards and before Stopped, and shows over a start under way; the order is one list in the picker (#6872). While one of those two cards shows, the banner strip keeps \"Connection lost.\" with Reconnect instead, since neither card reopens the socket. It adds no line under the composer, since a send still goes over HTTP."
     },
     {
       "id": "acp.state-card-stopped",

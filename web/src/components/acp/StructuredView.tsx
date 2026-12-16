@@ -334,6 +334,7 @@ function AcpChrome({
             retryCount={ctx.retryCount}
             maxRetries={ctx.maxRetries}
             newSessionStarting={startingAgent !== null}
+            reconnectHere={session.reconnectInStrip ? ctx.manualReconnect : null}
           />
         )}
 

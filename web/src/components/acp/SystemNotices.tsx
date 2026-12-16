@@ -6,10 +6,14 @@ import { useConnectionBanner } from "../../hooks/useConnectionBanner";
 /** A drop is named only once it outlasts this, so a phone resuming from the background redials quietly. */
 const RECONNECTING_GRACE_MS = 2000;
 
+const ACTION_BUTTON =
+  "shrink-0 rounded-lg border border-surface-600 px-2.5 py-1 text-[12px] md:text-meta font-medium text-text-primary hover:bg-surface-700/60 cursor-pointer";
+
 /**
  * The conversation's own connection line, one at a time, and only what the app's banners do not already say:
  * while the Daemon is unreachable its banner speaks for every Session, so this keeps quiet. Once retries run out
- * the offline card at the end of the transcript takes over.
+ * the offline card at the end of the transcript takes over, unless a card that outranks it is showing: then Reconnect
+ * stays here.
  */
 export function SystemNotices({
   status,
@@ -21,6 +25,7 @@ export function SystemNotices({
   retryCount,
   maxRetries,
   newSessionStarting = false,
+  reconnectHere = null,
 }: {
   status: AcpContext["status"];
   lagged: boolean;
@@ -34,6 +39,8 @@ export function SystemNotices({
   maxRetries: number;
   /** The startup wait line already covers a new Session's first connection. */
   newSessionStarting?: boolean;
+  /** Set while retries are spent and a card that outranks the offline card hides its Reconnect. */
+  reconnectHere?: (() => void) | null;
 }) {
   const daemonDown = useConnectionBanner() === "down";
   const down = status !== "open";
@@ -63,12 +70,20 @@ export function SystemNotices({
       ? "Auto-resume stopped: the same prompt was re-sent too many times without getting through. Send a new prompt."
       : null,
   ].filter((l): l is string => l !== null);
-  if (lines.length === 0) return null;
+  if (lines.length === 0 && !reconnectHere) return null;
   return (
     <div className="bg-status-waiting/15 border-b border-status-waiting/30 px-4 py-1.5 space-y-1 text-xs md:text-meta text-status-waiting">
       {lines.map((text) => (
         <div key={text}>{text}</div>
       ))}
+      {reconnectHere && (
+        <div className="flex items-center justify-between gap-3">
+          <span>{hasEverOpened ? "Connection lost." : "Could not connect."}</span>
+          <button type="button" onClick={reconnectHere} className={ACTION_BUTTON}>
+            Reconnect
+          </button>
+        </div>
+      )}
     </div>
   );
 }

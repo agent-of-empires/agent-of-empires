@@ -46,5 +46,6 @@ test("a connection that runs out of retries ends the transcript in a card whose 
   mock.acceptSockets();
   await card.getByRole("button", { name: "Reconnect" }).click();
   await expect(card).toHaveCount(0);
-  expect(mock.socketConnections()).toBeGreaterThan(before);
+  // The card goes once the redial starts; the socket opens after the replay, so wait for it.
+  await expect.poll(() => mock.socketConnections()).toBeGreaterThan(before);
 });

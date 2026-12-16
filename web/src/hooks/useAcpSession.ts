@@ -64,14 +64,30 @@ type PromptSendResult =
   | { kind: "worker_not_ready" }
   /** 409 `queued_prompt_gone`: the drain or another tab already delivered the named queue row. */
   | { kind: "queued_gone" }
+  /** No answer after the same-id retry, or a 5xx: the Daemon may have admitted it. */
   | { kind: "retryable_failure" }
+  /** A 4xx: the Daemon refused it. */
   | { kind: "non_retryable_failure" };
 
-/** Where a send left its text: kept (the transcript, the queue, or the Daemon's Rejected strip), or nowhere but
- *  `rowId`'s transcript row, which looks sent until the caller rolls it back or marks it Not sent. */
+/** Where a send left its text: kept (the transcript, the queue, or the Daemon's Rejected strip); refused and so
+ *  nowhere but `rowId`'s transcript row, which looks sent until the caller rolls it back or marks it Not sent; or
+ *  uncertain, its row labelled as unconfirmed, since the Daemon may still run it and a resend would be a new prompt. */
 export type PromptSendOutcome =
   | { kind: "kept" }
-  | { kind: "unsent"; text: string; attachments?: PromptAttachmentInput[]; rowId: string | null };
+  | { kind: "unsent"; text: string; attachments?: PromptAttachmentInput[]; rowId: string | null }
+  | { kind: "uncertain"; rowId: string };
+
+/** How a prompt's attachments show on its transcript row before the server's row replaces it. */
+function attachmentPreviews(attachments: PromptAttachmentInput[] | undefined): AcpAttachment[] {
+  return (attachments ?? []).map((a, i) => ({
+    id: `local-${Date.now()}-${i}`,
+    kind: a.kind,
+    mimeType: a.mimeType,
+    name: a.name,
+    size: Math.floor((a.dataB64.length * 3) / 4),
+    url: `data:${a.mimeType};base64,${a.dataB64}`,
+  }));
+}
 
 /** `/acp/prompt` 202 body (Rust `PromptDispatchResponse`). */
 interface PromptDispatchBody {
@@ -729,14 +745,7 @@ export function useAcpSession(
       afterEarlier = false,
     ): Promise<PromptSendResult> => {
       if (!sessionId) return { kind: "retryable_failure" };
-      const previews: AcpAttachment[] = (attachments ?? []).map((a, i) => ({
-        id: `local-${Date.now()}-${i}`,
-        kind: a.kind,
-        mimeType: a.mimeType,
-        name: a.name,
-        size: Math.floor((a.dataB64.length * 3) / 4),
-        url: `data:${a.mimeType};base64,${a.dataB64}`,
-      }));
+      const previews = attachmentPreviews(attachments);
       dispatchQueueAction(sessionId, {
         kind: "user_prompt",
         id: promptId,
@@ -862,8 +871,12 @@ export function useAcpSession(
           return;
         }
         const result = await dispatchPromptNow(promptId, sent, attachments, undefined, afterEarlier);
-        if (result.kind === "retryable_failure" || result.kind === "non_retryable_failure") {
+        if (result.kind === "non_retryable_failure") {
           outcome = { kind: "unsent", text: sent, attachments, rowId: promptId };
+        }
+        if (result.kind === "retryable_failure") {
+          dispatchQueueAction(sessionId, { kind: "mark_prompt_unconfirmed", id: promptId });
+          outcome = { kind: "uncertain", rowId: promptId };
         }
         if (result.kind === "queued") {
           showServerQueued(sessionId, result.queuedId, sent, attachments, result.submissionId);
@@ -1159,9 +1172,20 @@ export function useAcpSession(
     [],
   );
 
-  // What a caller does with an unsent prompt's row: drop it once the text is back in the field, or label it.
+  // What a caller does with an unsent prompt's row: drop it once the text is back in the field, or label it. A send
+  // refused before it had a row gets one, labelled, when the field can't take it back.
   const unsentRows = useMemo(
     () => ({
+      keepNotSent: (text: string, attachments?: PromptAttachmentInput[]) => {
+        if (!sessionId) return;
+        const previews = attachmentPreviews(attachments);
+        dispatchQueueAction(sessionId, {
+          kind: "keep_not_sent_prompt",
+          id: newRandomId(),
+          text,
+          attachments: previews,
+        });
+      },
       forgetUnsentPrompt: (id: string) => {
         if (sessionId) dispatchQueueAction(sessionId, { kind: "rollback_optimistic_prompt", id });
       },

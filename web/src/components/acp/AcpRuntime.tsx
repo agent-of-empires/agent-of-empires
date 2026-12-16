@@ -28,7 +28,7 @@ import {
   setDraftAttachments,
 } from "../../lib/acpDrafts";
 import { MAX_ATTACHMENTS } from "./composerInput";
-import { type ComposerField, composerFieldText, restoreComposerText } from "./composerField";
+import { claimComposer, type ComposerField, composerOwner } from "./composerField";
 import { isVisiblyBusy } from "../../lib/acpTypes";
 import type {
   AcpState,
@@ -213,24 +213,38 @@ export function AcpRuntime({
     return pending.length > 0 ? windowedActivity.concat(pending) : windowedActivity;
   }, [windowedActivity, acp.state.optimisticRows, acp.state.activity]);
 
-  // A send nothing kept goes back in an empty field, its row dropped so the text shows once. Over newer text it stays
-  // in the transcript, labelled Not sent.
-  const { sendPrompt: send, forgetUnsentPrompt, markPromptNotSent } = acp;
+  // A send nothing kept goes back in the Session's composer on screen when it settles (after a reopen, another
+  // runtime's) if that holds nothing, its row dropped so the text shows once. Otherwise it stays in the transcript,
+  // labelled Not sent: over newer text, a recalled message or staged files, and with no composer mounted, where only a
+  // stored draft could take it and nothing confirms that write.
+  const { sendPrompt: send, forgetUnsentPrompt, markPromptNotSent, keepNotSent } = acp;
   const composerFieldRef = useRef<ComposerField | null>(null);
+  useEffect(
+    () =>
+      claimComposer(sessionId, {
+        field: composerFieldRef,
+        attachments: pendingAttachmentsRef,
+        setAttachments: setPendingAttachments,
+      }),
+    [sessionId, pendingAttachmentsRef, setPendingAttachments],
+  );
   const sendPrompt = useCallback(
     async (text: string, attachments?: PromptAttachmentInput[]) => {
       const outcome = await send(text, attachments);
       if (outcome.kind !== "unsent") return outcome;
-      if (composerFieldText(composerFieldRef, sessionId).trim() !== "" || pendingAttachmentsRef.current.length > 0) {
-        if (outcome.rowId) markPromptNotSent(outcome.rowId);
+      const owner = composerOwner(sessionId);
+      const field = owner?.field.current;
+      if (owner && field && !field.occupied() && owner.attachments.current.length === 0) {
+        if (outcome.rowId) forgetUnsentPrompt(outcome.rowId);
+        field.load(outcome.text);
+        if (outcome.attachments?.length) owner.setAttachments(outcome.attachments);
         return outcome;
       }
-      if (outcome.rowId) forgetUnsentPrompt(outcome.rowId);
-      restoreComposerText(composerFieldRef, sessionId, outcome.text);
-      if (outcome.attachments?.length) setPendingAttachments(outcome.attachments);
+      if (outcome.rowId) markPromptNotSent(outcome.rowId);
+      else keepNotSent(outcome.text, outcome.attachments);
       return outcome;
     },
-    [send, forgetUnsentPrompt, markPromptNotSent, sessionId, pendingAttachmentsRef, setPendingAttachments],
+    [send, forgetUnsentPrompt, markPromptNotSent, keepNotSent, sessionId],
   );
 
   const visiblyBusy = isVisiblyBusy(acp.state);

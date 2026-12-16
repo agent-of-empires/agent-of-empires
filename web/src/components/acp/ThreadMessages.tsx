@@ -10,7 +10,13 @@ import { openInNewTab } from "../../lib/openInNewTab";
 import { ArtifactImage } from "./artifactMedia";
 import { DiffCommentsUserCard } from "../diff/comments/DiffCommentsUserCard";
 import { isDiffCommentsCardPayload, parseDiffCommentsSentinel } from "../diff/comments/buildPrompt";
-import { type GroupReasoning, SUBAGENT_TASK_NAME, TODO_GROUP_NAME, TOOL_GROUP_NAME } from "./activityMessages";
+import {
+  type GroupReasoning,
+  SUBAGENT_TASK_NAME,
+  TODO_GROUP_NAME,
+  TOOL_GROUP_NAME,
+  UNCONFIRMED_SEND,
+} from "./activityMessages";
 import { ElicitationAnswerCard } from "./ElicitationAnswerCard";
 import { SessionLink } from "../SessionLink";
 import { CopyMarkdownButton } from "./CopyMarkdownButton";
@@ -31,6 +37,9 @@ export function UserMessage() {
     (s) => (s.message.metadata?.custom as { originSession?: unknown } | undefined)?.originSession,
   );
   const notSent = useAuiState((s) => (s.message.metadata?.custom as { notSent?: unknown } | undefined)?.notSent);
+  const unconfirmed = useAuiState(
+    (s) => (s.message.metadata?.custom as { unconfirmed?: unknown } | undefined)?.unconfirmed,
+  );
   // Cards (diff comments, elicitation answers) bring their own chrome.
   const shareBubble = useAuiState((s) => {
     const custom = s.message.metadata?.custom as { diffComments?: unknown; elicitationAnswers?: unknown } | undefined;
@@ -50,6 +59,11 @@ export function UserMessage() {
       {notSent === true && (
         <div data-testid="user-message-not-sent" className="text-meta text-status-error-text">
           Not sent
+        </div>
+      )}
+      {unconfirmed === true && (
+        <div data-testid="user-message-unconfirmed" className="text-meta text-status-warning">
+          {UNCONFIRMED_SEND}
         </div>
       )}
       {typeof originPlugin === "string" ? (

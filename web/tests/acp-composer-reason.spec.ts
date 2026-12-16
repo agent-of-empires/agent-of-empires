@@ -9,7 +9,8 @@ import { mockAcpSession, openStructuredSession, stopped } from "./helpers/acpMoc
 test.use({ ...devices["iPhone 13"] });
 
 const STOPPED = "Claude Code is stopped: Send starts it, then sends.";
-const DAEMON_DOWN = "Can't reach the Daemon right now. Your message stays here if it doesn't send.";
+const DAEMON_DOWN =
+  "Can't reach the Daemon right now. If a message doesn't go through, it will be marked in the transcript.";
 const composer = (page: Page) => page.locator("[data-session-composer]");
 
 test("a stopped Session says Send starts it, and Send does", async ({ page }) => {
@@ -102,7 +103,7 @@ test("a running Worker never assigned an Agent session names Send by the wait", 
   await expect(composer(page).getByRole("button", { name: waiting })).toBeVisible();
 });
 
-test("with the Daemon unreachable, Send says a message stays put, and the Stopped card promises no send", async ({
+test("with the Daemon unreachable, Send says a failed message is marked, and the Stopped card promises no send", async ({
   page,
 }) => {
   const mock = await mockAcpSession(page, {

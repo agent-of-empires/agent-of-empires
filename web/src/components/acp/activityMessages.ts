@@ -17,6 +17,9 @@ export const TOOL_GROUP_NAME = "_aoe_tool_group";
 /** Synthetic part for a folded run of todo snapshots. */
 export const TODO_GROUP_NAME = "_aoe_todo_group";
 
+/** The label on a user row whose send got no answer: the Daemon may still run it, and a resend would be a new prompt. */
+export const UNCONFIRMED_SEND = "Not confirmed: it may still run. Check before sending it again.";
+
 /** Fewer than three items (calls plus thoughts) in a row stay inline; three or more fold, given two calls. */
 const TOOL_GROUP_MIN_RUN = 3;
 
@@ -122,8 +125,15 @@ export function activityToThreadMessages(
       ];
       pushUser(row, parts.length > 0 ? parts : [{ type: "text", text: "" }], {
         metadata:
-          row.originPlugin || row.originSession || row.notSent
-            ? { custom: { originPlugin: row.originPlugin, originSession: row.originSession, notSent: row.notSent } }
+          row.originPlugin || row.originSession || row.notSent || row.unconfirmed
+            ? {
+                custom: {
+                  originPlugin: row.originPlugin,
+                  originSession: row.originSession,
+                  notSent: row.notSent,
+                  unconfirmed: row.unconfirmed,
+                },
+              }
             : undefined,
       });
       continue;

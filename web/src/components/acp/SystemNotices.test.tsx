@@ -96,4 +96,18 @@ describe("SystemNotices", () => {
     act(() => vi.advanceTimersByTime(2000));
     expect(container.textContent).toBe("");
   });
+
+  it.each([
+    [true, "Connection lost."],
+    [false, "Could not connect."],
+  ])(
+    "keeps Reconnect here while a card that outranks the offline card hides it (previously connected: %s)",
+    (hasEverOpened, line) => {
+      const reconnect = vi.fn();
+      const view = mount({ status: "closed", hasEverOpened, retryCount: 7, reconnectHere: reconnect });
+      expect(view.container.textContent).toBe(`${line}Reconnect`);
+      act(() => view.getByRole("button", { name: "Reconnect" }).click());
+      expect(reconnect).toHaveBeenCalledTimes(1);
+    },
+  );
 });

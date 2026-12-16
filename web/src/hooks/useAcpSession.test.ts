@@ -1515,15 +1515,16 @@ describe("sendPrompt outcomes", () => {
     expect(sockets.every((s) => s.readyState === FakeWebSocket.CLOSED)).toBe(true);
   });
 
-  // Only a send nothing kept names its row, so the caller can drop it or label it.
+  // Only a refused send names its row for the caller to drop or label. One that may have reached the Daemon (no
+  // answer after the same-id retry, or a 5xx) keeps its row, labelled unconfirmed, and nothing goes back.
   it.each([
     ["dispatched", "kept", () => json({ disposition: "sent" }, 202)],
     ["queued", "kept", () => json({ disposition: "queued", queued_id: "srv-q" }, 202)],
     ["refused with a 400", "unsent", () => new Response("no", { status: 400 })],
-    ["a 500", "unsent", () => new Response("boom", { status: 500 })],
+    ["a 500", "uncertain", () => new Response("boom", { status: 500 })],
     [
       "a network exception",
-      "unsent",
+      "uncertain",
       () => {
         throw new TypeError("Failed to fetch");
       },
@@ -1541,12 +1542,20 @@ describe("sendPrompt outcomes", () => {
       expect(outcome).toEqual({ kind: "unsent", text: "hello", attachments: undefined, rowId });
       expect(result.current.state.optimisticRows.map((r) => r.id)).toContain(rowId);
     }
+    if (outcome?.kind === "uncertain") {
+      const rowId = JSON.parse(posts("/acp/prompt")[0]!.body!).prompt_id;
+      expect(outcome).toEqual({ kind: "uncertain", rowId });
+      expect(result.current.state.optimisticRows.find((r) => r.id === rowId)).toMatchObject({
+        text: "hello",
+        unconfirmed: true,
+      });
+    }
     unmount();
   });
 
   it("drops an unsent prompt's row, or keeps it labelled Not sent", async () => {
     calls = installAcpFakes(({ url }) =>
-      url.includes("/acp/prompt") ? new Response("boom", { status: 500 }) : undefined,
+      url.includes("/acp/prompt") ? new Response("no", { status: 400 }) : undefined,
     );
     const { result, unmount } = await openSession("s-1");
     const unsentRow = async (text: string) => {
@@ -1565,6 +1574,18 @@ describe("sendPrompt outcomes", () => {
       text: "two",
       notSent: true,
     });
+    unmount();
+  });
+
+  it("keeps a send refused before it had a row as a Not sent row, with its attachments, sending nothing", async () => {
+    calls = installAcpFakes(() => undefined);
+    const { result, unmount } = await openSession("s-1");
+    const shot = { kind: "image" as const, mimeType: "image/png", name: "shot.png", dataB64: "AQID" };
+    act(() => result.current.keepNotSent("wake me up", [shot]));
+    const kept = result.current.state.optimisticRows.find((r) => r.text === "wake me up");
+    expect(kept).toMatchObject({ kind: "user_prompt", notSent: true, attachments: [{ name: "shot.png" }] });
+    expect(result.current.state.inflightPromptIds).not.toContain(kept!.id);
+    expect(posts("/acp/prompt")).toHaveLength(0);
     unmount();
   });
 

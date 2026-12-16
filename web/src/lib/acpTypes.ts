@@ -1003,6 +1003,9 @@ export interface ActivityRow {
   originSession?: string;
   /** A `user_prompt` row whose send failed while the composer held newer text: shown, never delivered. */
   notSent?: true;
+  /** A `user_prompt` row whose send got no answer or a 5xx: the Daemon may still run it. Its server row replaces it if
+   *  it does. */
+  unconfirmed?: true;
   /** Other queued rows folded into this `user_prompt` row; their optimistic rows are retired with it. */
   mergedPromptIds?: string[];
   output?: ToolOutputBlock[];

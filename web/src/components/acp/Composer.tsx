@@ -224,12 +224,15 @@ export function Composer(props: Props) {
   const { composerFieldRef } = props;
   useEffect(() => {
     if (!composerFieldRef) return;
-    const field = { text: () => client.getState().text, load: (text: string) => loadText(text, false) };
+    const field = {
+      occupied: () => client.getState().text.trim() !== "" || recallRef.current !== null,
+      load: (text: string) => loadText(text, false),
+    };
     composerFieldRef.current = field;
     return () => {
       if (composerFieldRef.current === field) composerFieldRef.current = null;
     };
-  }, [composerFieldRef, client, loadText]);
+  }, [composerFieldRef, client, loadText, recallRef]);
   usePrimerPrefill(props.primerPrefill, loadText);
   const readDraftText = useCallback(
     () => recallRef.current?.stashedDraft ?? draftTextRef.current,

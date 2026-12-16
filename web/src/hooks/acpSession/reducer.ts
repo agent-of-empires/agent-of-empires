@@ -61,6 +61,9 @@ export type Action =
   | { kind: "settle_inflight_prompt"; id: string }
   | { kind: "rollback_optimistic_prompt"; id: string }
   | { kind: "mark_prompt_not_sent"; id: string }
+  | { kind: "mark_prompt_unconfirmed"; id: string }
+  /** A send refused before it had a row (a failed wake, an archived Session): kept as a Not sent row, never sent. */
+  | { kind: "keep_not_sent_prompt"; id: string; text: string; attachments?: AcpAttachment[] }
   | { kind: "error"; message: string }
   // A launch the daemon refused and kept the prompt for: shown through the startup banner.
   | { kind: "blocked_launch"; message: string; cause: StartupCause | null; promptId: string }
@@ -368,14 +371,26 @@ export function reducer(state: AcpState, action: Action): AcpState {
       return settleInflightPrompt(state, action.id);
     case "rollback_optimistic_prompt":
       return rollbackOptimisticPrompt(state, action.id);
+    case "keep_not_sent_prompt":
+      return {
+        ...state,
+        optimisticRows: state.optimisticRows.concat({
+          id: action.id,
+          kind: "user_prompt",
+          text: action.text,
+          attachments: action.attachments && action.attachments.length > 0 ? action.attachments : undefined,
+          at: new Date().toISOString(),
+          notSent: true,
+        }),
+      };
     case "mark_prompt_not_sent":
+    case "mark_prompt_unconfirmed": {
+      const mark = action.kind === "mark_prompt_not_sent" ? { notSent: true as const } : { unconfirmed: true as const };
       return settleInflightPrompt(
-        {
-          ...state,
-          optimisticRows: state.optimisticRows.map((r) => (r.id === action.id ? { ...r, notSent: true } : r)),
-        },
+        { ...state, optimisticRows: state.optimisticRows.map((r) => (r.id === action.id ? { ...r, ...mark } : r)) },
         action.id,
       );
+    }
     case "enqueue_prompt": {
       const alreadyQueued = state.queuedPrompts.some((q) => q.id === action.id);
       if (action.submissionId !== undefined) {

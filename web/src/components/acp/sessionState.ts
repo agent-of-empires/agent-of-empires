@@ -31,6 +31,8 @@ export interface SessionState {
   card: StateCardKind | null;
   /** What Send does now, when that isn't simply sending. */
   reason: ComposerReason | null;
+  /** The connection is lost but a card that outranks the offline card shows, so Reconnect goes in the strip. */
+  reconnectInStrip: boolean;
 }
 
 /** The Stopped card's words, kept together so a change of wording is one line. */
@@ -41,8 +43,9 @@ export const STOPPED_COPY = {
   start: "Press Start to start it again.",
 };
 
-/** The serverDown line: a send that fails while the Daemon is away is given back to the composer. */
-export const SERVER_DOWN_LINE = "Can't reach the Daemon right now. Your message stays here if it doesn't send.";
+/** The serverDown line: a send that fails while the Daemon is away is marked in the transcript. */
+export const SERVER_DOWN_LINE =
+  "Can't reach the Daemon right now. If a message doesn't go through, it will be marked in the transcript.";
 
 /** Card precedence, first match wins. A start under way shows no Stopped card, as its own line covers it. */
 const CARD_ORDER: ReadonlyArray<[StateCardKind, (input: SessionStateInput, starting: boolean) => boolean]> = [
@@ -58,7 +61,7 @@ const CARD_ORDER: ReadonlyArray<[StateCardKind, (input: SessionStateInput, start
 export function sessionState(input: SessionStateInput): SessionState {
   const starting = !!input.waitingFor || input.workerStarting;
   const card = CARD_ORDER.find(([, applies]) => applies(input, starting))?.[0] ?? null;
-  return { card, reason: reasonFor(input) };
+  return { card, reason: reasonFor(input), reconnectInStrip: input.offline && card !== "offline" };
 }
 
 function reasonFor(input: SessionStateInput): ComposerReason | null {
