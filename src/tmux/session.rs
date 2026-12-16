@@ -3154,10 +3154,11 @@ impl<'a> InputPane<'a> {
     }
 
     /// Run one tmux write. For a receipt pane the write is guarded inside the
-    /// same tmux command queue, so a respawn between the identity probe and
-    /// this command cannot deliver to the replacement process.
+    /// same tmux command queue: the pane, its leader and its foreground command
+    /// must still match, and a shell check re-reads the foreground process and
+    /// executable immediately before the write.
     fn apply(self, argv: &[String]) -> Result<()> {
-        let Some(guard) = self.replacement_guard() else {
+        let Some(pane) = self.receipt_pane() else {
             let output = crate::tmux::tmux_command().args(argv).output()?;
             if !output.status.success() {
                 bail!(
@@ -3167,16 +3168,27 @@ impl<'a> InputPane<'a> {
             }
             return Ok(());
         };
-        let mut command = String::new();
+        let mut send = String::new();
         for (index, word) in argv.iter().enumerate() {
             if index > 0 {
-                command.push(' ');
+                send.push(' ');
             }
-            command.push_str(&Self::quoted(word));
+            send.push_str(&Self::quoted(word));
         }
-        command.push_str(" ; display-message -p aoe-input-applied");
+        send.push_str(" ; display-message -p aoe-input-applied");
+        let branch = format!(
+            "if-shell {} {}",
+            Self::quoted(&Self::foreground_check(pane)),
+            Self::quoted(&send)
+        );
+        let guard = format!(
+            "#{{&&:#{{==:#{{pane_id}},{}}},#{{&&:#{{==:#{{pane_pid}},{}}},#{{==:#{{pane_current_command}},{}}}}}}}",
+            pane.pane_id,
+            pane.pane_pid,
+            Session::tmux_format_literal(&pane.foreground_command)
+        );
         let output = crate::tmux::tmux_command()
-            .args(["if-shell", "-t", self.id(), "-F", &guard, &command])
+            .args(["if-shell", "-t", self.id(), "-F", &guard, &branch])
             .output()?;
         if !output.status.success()
             || !String::from_utf8_lossy(&output.stdout)
@@ -3188,14 +3200,29 @@ impl<'a> InputPane<'a> {
         Ok(())
     }
 
-    fn replacement_guard(self) -> Option<String> {
+    fn receipt_pane(self) -> Option<&'a crate::daemon::AgentPaneIdentity> {
         match self {
             Self::Resolved(_) => None,
-            Self::Agent(_, pane) => Some(format!(
-                "#{{&&:#{{==:#{{pane_id}},{}}},#{{==:#{{pane_pid}},{}}}}}",
-                pane.pane_id, pane.pane_pid
-            )),
+            Self::Agent(_, pane) => Some(pane),
         }
+    }
+
+    /// Shell check run by tmux right before the write: the terminal's foreground
+    /// group must still be the probed process, and on Linux its executable must
+    /// still be the probed one.
+    fn foreground_check(pane: &crate::daemon::AgentPaneIdentity) -> String {
+        let leader = pane.pane_pid;
+        let foreground = pane.foreground_pid;
+        let mut check = format!(
+            "test \"$(ps -o tpgid= -p {leader} | tr -d ' ')\" = \"{foreground}\" \
+             && test -n \"$(ps -o pid= -p {foreground})\""
+        );
+        if let Some(image) = &pane.foreground_image {
+            check.push_str(&format!(
+                " && test \"$(stat -Lc '%d:%i' /proc/{foreground}/exe 2>/dev/null)\" = \"{image}\""
+            ));
+        }
+        check
     }
 
     fn quoted(word: &str) -> String {
@@ -4564,6 +4591,55 @@ mod tests {
             .send_literal("\n")
             .unwrap();
         wait_for_pane_text(&session, "AAAA");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    #[cfg(unix)]
+    fn guarded_receipt_write_refuses_a_same_name_foreground_replacement() {
+        super::super::test_helpers::require_tmux!();
+        super::super::test_helpers::settle_server();
+        let fixture = TmuxTestSession::new("aoe_test_foreground_guard");
+        let session = start_composite_session(
+            fixture.name(),
+            80,
+            24,
+            "exec /bin/bash --noprofile --norc -c 'set -m; cat; echo SECOND_FOREGROUND; cat; :'",
+        );
+        let pane = only_pane_id(fixture.name());
+        wait_for_pane_command(&pane, "cat");
+        // The probe accepted this foreground `cat`; a second `cat` replaces it
+        // under the same pane leader and command name.
+        let identity = super::super::test_helpers::observe_test_agent(fixture.name(), &pane);
+        super::InputPane::Resolved(&pane)
+            .send_keys(&["C-u"])
+            .unwrap();
+        super::InputPane::Resolved(&pane)
+            .send_keys(&["C-d"])
+            .unwrap();
+        wait_for_pane_text(&session, "SECOND_FOREGROUND");
+        wait_for_pane_command(&pane, "cat");
+
+        let error = super::InputPane::Agent(&session, &identity)
+            .send_guarded_for_test(&["-l", "--", "stale"])
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("confirmed agent process changed"),
+            "{error}"
+        );
+        super::InputPane::Resolved(&pane)
+            .send_literal("fence")
+            .unwrap();
+        wait_for_pane_text(&session, "fence");
+        assert!(
+            !session
+                .capture_pane(10)
+                .unwrap_or_default()
+                .contains("stale"),
+            "input reached the replacement foreground process"
+        );
     }
 
     #[test]
