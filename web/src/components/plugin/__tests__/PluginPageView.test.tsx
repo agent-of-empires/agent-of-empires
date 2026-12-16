@@ -18,6 +18,7 @@ const h = vi.hoisted(() => ({
   pages: null as PluginPage[] | null,
   mint: vi.fn<(url: string) => Promise<boolean>>(),
   sessions: vi.fn(),
+  uiState: vi.fn(),
   action: vi.fn(),
   archive: vi.fn(),
   trash: vi.fn(),
@@ -38,7 +39,7 @@ vi.mock("../../../lib/pluginUiContext", async (importActual) => ({
 vi.mock("../../../lib/api", () => ({
   mintPluginPageTicket: (url: string) => h.mint(url),
   fetchPluginSessions: (pluginId: string) => h.sessions(pluginId),
-  fetchPluginUiState: vi.fn(),
+  fetchPluginUiState: () => h.uiState(),
   invokePluginAction: (...args: unknown[]) => h.action(...args),
   setSessionArchive: (...args: unknown[]) => h.archive(...args),
   trashSession: (...args: unknown[]) => h.trash(...args),
@@ -121,6 +122,7 @@ beforeEach(() => {
   h.pages = [board];
   h.mint.mockReset();
   h.sessions.mockReset();
+  h.uiState.mockReset();
   h.action.mockReset();
   h.archive.mockReset();
   h.trash.mockReset();
@@ -274,6 +276,30 @@ describe("PluginPageView", () => {
     await request({ aoeBridge: 1, id: 3, method: "sessions.list" });
     await waitFor(() => expect(port.postMessage).toHaveBeenCalledWith({ aoeBridge: 1, id: 3, result: [{ id: "s" }] }));
     expect(h.sessions.mock.calls).toEqual([["acme.kit"]]);
+  });
+
+  it("keeps `hidden` on its own plugin's pages in plugins.uiState and off every other plugin's", async () => {
+    const listed = (plugin_id: string, id: string, hidden: boolean) => ({ ...board, plugin_id, id, hidden });
+    const entries = [{ plugin_id: "other.kit", slot: "status-bar", id: "e", payload: { text: "hi" } }];
+    h.uiState.mockResolvedValue({
+      entries,
+      notifications: [],
+      pages: [listed("acme.kit", "board", true), listed("other.kit", "on", false), listed("other.kit", "off", true)],
+    });
+    const { port, request } = await readyFrame();
+    await request({ aoeBridge: 1, id: 3, method: "plugins.uiState" });
+    const other = { ...board, plugin_id: "other.kit" };
+    await waitFor(() =>
+      expect(port.postMessage.mock.lastCall![0]).toStrictEqual({
+        aoeBridge: 1,
+        id: 3,
+        result: {
+          entries,
+          notifications: [],
+          pages: [listed("acme.kit", "board", true), { ...other, id: "on" }, { ...other, id: "off" }],
+        },
+      }),
+    );
   });
 
   it("hands the channel only to a ready that echoes this opening's nonce", async () => {

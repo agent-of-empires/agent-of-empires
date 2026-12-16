@@ -116,7 +116,11 @@ async function runCall(call: BridgeCall, pluginId: string, host: PageHost): Prom
     case "plugins.uiState": {
       const reply = await fetchPluginUiState();
       if (!reply) throw new Error("ui state unavailable");
-      return reply;
+      // `hidden` reveals one of a plugin's settings, so only that plugin's pages get it.
+      const pages = reply.pages?.map(({ hidden, ...page }) =>
+        page.plugin_id === pluginId ? { ...page, hidden } : page,
+      );
+      return { ...reply, pages };
     }
     case "action": {
       // Always the frame's own plugin: a page can never reach another plugin's worker.
