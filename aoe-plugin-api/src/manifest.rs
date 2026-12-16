@@ -667,7 +667,7 @@ pub struct UiContribution {
     /// `page` only: where the dashboard lists the page, and how the open page is framed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<PagePlacement>,
-    /// `page` only: the page can show the session it opens in a pane below itself.
+    /// `page` only: the page can show the session it opens in a split pane.
     #[serde(default, skip_serializing_if = "is_false")]
     pub split_view: bool,
     /// `pane` only: the worker pushes a stub and renders the content on `ui.pane.render`.
