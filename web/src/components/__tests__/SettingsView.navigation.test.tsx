@@ -322,13 +322,16 @@ describe("SettingsView navigation", () => {
       expect(screen.queryByText("Linux only")).toBeNull();
     });
 
-    it.each([["macos"], [undefined]])("opens no Idle & sleep page for a Daemon on %s", async (daemonPlatform) => {
-      renderView("idle-and-sleep", undefined, { daemonPlatform });
-      // The tab isn't offered, so the view falls back as for any page its sidebar lacks.
-      await screen.findAllByText("Trash");
-      expect(screen.queryAllByText("Idle & sleep")).toHaveLength(0);
-      expect(screen.queryByText("Keep Sessions running")).toBeNull();
-    });
+    it.each([["macos"], [undefined]])(
+      "opens Idle & sleep for a Daemon on %s, leaving out only Keep Sessions running",
+      async (daemonPlatform) => {
+        renderView("idle-and-sleep", undefined, { daemonPlatform });
+        await screen.findByText("Sleep");
+        expect(screen.getAllByText("Idle & sleep").length).toBeGreaterThan(0);
+        expect(screen.queryByText("Keep Sessions running")).toBeNull();
+        expect(screen.queryByText("enabled")).toBeNull();
+      },
+    );
 
     it.each([
       [false, true],
@@ -406,40 +409,40 @@ describe("SettingsView navigation", () => {
       vi.unstubAllGlobals();
     });
 
+    // Idle & sleep shows on every platform; a Linux platform arriving only adds its Keep Sessions running section.
     it.each([
-      ["an Idle & sleep URL", "idle-and-sleep", null],
-      ["an Idle & sleep URL with Idle & sleep remembered", "idle-and-sleep", "idle-and-sleep"],
-      ["/settings with Idle & sleep remembered", null, "idle-and-sleep"],
+      ["a wide screen on an Idle & sleep URL", true, "idle-and-sleep", null],
+      ["a wide screen on /settings with Idle & sleep remembered", true, null, "idle-and-sleep"],
+      ["a phone's section list with Idle & sleep remembered", false, null, "idle-and-sleep"],
     ])(
-      "keeps the fallback page and its focus for %s when the platform arrives, until the page is picked",
-      async (_, tab, stored) => {
+      "keeps Idle & sleep and its focus on %s when a Linux platform arrives, adding Keep Sessions running",
+      async (_, wide, tab, stored) => {
+        vi.stubGlobal("matchMedia", () => ({ matches: wide, addEventListener() {}, removeEventListener() {} }));
         if (stored) localStorage.setItem("aoe-settings-last-tab", stored);
-        const { onSelectTab, setDaemonPlatform, showTab } = renderView(tab, undefined, { historyKey: "k1" });
-        const font = await waitFor(() => {
-          const el = document.getElementById("font-family");
-          expect(el).not.toBeNull();
-          return el!;
-        });
-        font.focus();
-        expect(screen.queryAllByText("Idle & sleep")).toHaveLength(0);
+        const { setDaemonPlatform } = renderView(tab, undefined, { historyKey: "k1" });
+        const entry = () => (wide ? [sidebarButton("Idle & sleep")!] : [listRow("Idle & sleep")]);
+        expect(entry()).toHaveLength(1);
+        const focused = entry()[0]!;
+        focused.focus();
+        if (wide) expect(heading()).toBe("Idle & sleep");
+        else expect(sectionList()).not.toBeNull();
+        expect(screen.queryAllByText("Keep Sessions running")).toHaveLength(0);
 
         setDaemonPlatform("linux");
 
-        expect(heading()).toBe("Theme");
-        expect(document.activeElement).toBe(font);
-        expect(document.getElementById("font-family")).toBe(font);
-        const idle = sidebarButton("Idle & sleep");
-        expect(idle).toBeTruthy();
-
-        fireEvent.click(idle!);
-        expect(onSelectTab).toHaveBeenCalledWith("idle-and-sleep");
-        if (!tab) showTab("idle-and-sleep", "k2");
-        await waitFor(() => expect(heading()).toBe("Idle & sleep"));
-        expect(screen.getByText("Keep Sessions running")).toBeTruthy();
+        if (wide) {
+          expect(await screen.findAllByText("Keep Sessions running")).toHaveLength(1);
+          expect(heading()).toBe("Idle & sleep");
+        } else {
+          expect(sectionList()).not.toBeNull();
+        }
+        expect(entry()).toEqual([focused]);
+        expect(document.activeElement).toBe(focused);
       },
     );
 
-    it("keeps the fallback page through a Profile switch made after the platform arrives", async () => {
+    it("keeps the fallback page when another window picks a page, through a Profile switch, until a push to /settings", async () => {
+      vi.stubGlobal("matchMedia", () => ({ matches: true, addEventListener() {}, removeEventListener() {} }));
       localStorage.setItem("aoe-settings-last-tab", "sandbox");
       vi.mocked(api.fetchProfiles).mockImplementation(() =>
         Promise.resolve([
@@ -448,54 +451,26 @@ describe("SettingsView navigation", () => {
         ]),
       );
       try {
-        const { setDaemonPlatform, showTab } = renderView("idle-and-sleep", undefined, { historyKey: "k1" });
+        const { setDaemonPlatform, showTab } = renderView(null, undefined, { historyKey: "k1" });
         await screen.findByRole("option", { name: "other" });
         expect(heading()).toBe("Sandbox");
+        expect([sidebarButton("Sandbox"), sidebarButton("Trash")].filter(Boolean)).toHaveLength(2);
 
+        // Another window's pick writes the same key, and any later render here reads it.
+        localStorage.setItem("aoe-settings-last-tab", "trash");
         setDaemonPlatform("linux");
         expect(heading()).toBe("Sandbox");
 
         fireEvent.change(screen.getByLabelText("Editing profile"), { target: { value: "other" } });
-        showTab("idle-and-sleep", "k2", NavigationType.Replace);
+        showTab(null, "k2", NavigationType.Replace);
         await waitFor(() => expect(api.fetchSettings).toHaveBeenCalledWith("other"));
         expect(heading()).toBe("Sandbox");
+
+        showTab(null, "k3");
+        expect(heading()).toBe("Trash");
       } finally {
         vi.mocked(api.fetchProfiles).mockImplementation(() => Promise.resolve([{ name: "main", is_default: true }]));
       }
-    });
-
-    it("shows the held page only once a navigation lands on it, never while another page is picked", () => {
-      const { onSelectTab, setDaemonPlatform, showTab } = renderView("idle-and-sleep", undefined, { historyKey: "k1" });
-      setDaemonPlatform("linux");
-
-      fireEvent.click(sidebarButton("Sandbox")!);
-      expect(onSelectTab).toHaveBeenCalledWith("sandbox");
-      expect(heading()).not.toBe("Idle & sleep");
-      showTab("sandbox", "k2");
-      expect(heading()).toBe("Sandbox");
-
-      showTab("idle-and-sleep", "k3");
-      expect(heading()).toBe("Idle & sleep");
-    });
-
-    it("opens the held page when a push lands on the same URL, as the command palette does", () => {
-      const { setDaemonPlatform, showTab } = renderView("idle-and-sleep", undefined, { historyKey: "k1" });
-      setDaemonPlatform("linux");
-      expect(heading()).toBe("Theme");
-
-      showTab("idle-and-sleep", "k2");
-
-      expect(heading()).toBe("Idle & sleep");
-    });
-
-    it("keeps a phone's section list when the platform arrives", () => {
-      const { setDaemonPlatform } = renderView("idle-and-sleep");
-      expect(sectionList()).not.toBeNull();
-
-      setDaemonPlatform("linux");
-
-      expect(sectionList()).not.toBeNull();
-      expect(heading()).toBe("Theme");
     });
 
     it.each([

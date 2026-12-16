@@ -3218,7 +3218,7 @@ mod tests {
                 port: 0,
                 core_only: true,
                 read_acquisition: false,
-                auth_mode: crate::cli::serve::AuthMode::None,
+                auth_mode: crate::server::exposure_auth::AuthMode::None,
                 read_only: false,
                 remote: false,
                 tunnel_name: None,

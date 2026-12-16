@@ -2675,6 +2675,41 @@ contains = "working"
         false
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn a_dead_hookless_pane_with_a_running_last_frame_is_error() {
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let home = crate::session::test_support::isolate_app_dir();
+        let frame = home.path().join("running.txt");
+        std::fs::write(
+            &frame,
+            format!("{}\u{2736} Working\u{2026} (5s)\n", "\n".repeat(150)),
+        )
+        .expect("write frame");
+        for (dead, want) in [(true, Status::Error), (false, Status::Running)] {
+            let mut inst = Instance::new("hookless", "/tmp/hookless");
+            inst.tool = "claude".into();
+            inst.command = "claude".into();
+            let name = tmux::Session::generate_name(&inst.id, &inst.title);
+            let _pane = spawn_pane(&name, &format!("cat {}; sleep 300", shell_quote(&frame)));
+            assert!(
+                wait_for_pane(&name, "Working"),
+                "running frame never painted"
+            );
+            let guard = crate::tmux::SessionCacheGuard::capture();
+            guard.force_present(&[name.as_str()]);
+            let metadata = tmux::PaneMetadata {
+                pane_dead: dead,
+                ..agent_pane_metadata("claude", None)
+            };
+            inst.update_status_with_metadata_inner(Some(&metadata), Some(&name));
+            assert_eq!(inst.status, want, "dead={dead}");
+        }
+    }
+
     /// A read of a given pane takes that pane's title and death, not the first pane's: a working
     /// title on another pane doesn't make an idle prompt read as running.
     #[test]

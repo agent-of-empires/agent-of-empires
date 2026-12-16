@@ -155,16 +155,16 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs, editTabsError =
     setPicked((now) => (from !== null && now === from ? to : now));
   };
 
-  // A second tap on Create, Rename or Delete while one is out is ignored: it would cancel the first one's navigation and
-  // then fail against what the first one changed.
-  const submitting = useRef(false);
-  const once = async (run: () => Promise<unknown>) => {
-    if (submitting.current) return;
-    submitting.current = true;
+  // A repeat of an action on the same Profile while it is out is ignored: it would cancel the first one's navigation and
+  // then fail against what the first one changed. Other actions and Profiles still go.
+  const submitting = useRef(new Set<string>());
+  const once = async (key: string, run: () => Promise<unknown>) => {
+    if (submitting.current.has(key)) return;
+    submitting.current.add(key);
     try {
       await run();
     } finally {
-      submitting.current = false;
+      submitting.current.delete(key);
     }
   };
 
@@ -283,7 +283,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs, editTabsError =
     if (trimmed === from) return closeInput();
     const invalid = validateProfileName(trimmed);
     if (invalid) return setError(invalid);
-    await once(() =>
+    await once(from !== null ? `rename:${from}` : `create:${trimmed}`, () =>
       leave(from !== null ? `${refusedSave(from)}wasn't renamed.` : stillOpen(), async (here) => {
         if (!(await (from !== null ? renameProfile(from, trimmed) : createProfile(trimmed)))) {
           return setError(from !== null ? `Couldn't rename ${from}.` : `Couldn't create ${trimmed}.`);
@@ -302,7 +302,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs, editTabsError =
 
   // The description belongs to the Profile going away, so its outcome doesn't stop the delete.
   const handleDelete = (name: string) =>
-    once(() =>
+    once(`delete:${name}`, () =>
       leave(null, async (here) => {
         if (!(await deleteProfile(name))) {
           setRefocusDelete(true);
