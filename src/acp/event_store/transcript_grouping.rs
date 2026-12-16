@@ -9,15 +9,15 @@ use tracing::warn;
 use super::EventStore;
 use crate::acp::state::Event;
 use crate::acp::transcript::{TranscriptGrouping, TranscriptModel, TRANSCRIPT_FOLD_VERSION};
-use crate::events;
 
-pub(super) const WRITER_LOOKUP_SQL: &str = "SELECT transcript_grouping FROM acp_events
+const LOOKUP_SQL: &str = "SELECT transcript_grouping FROM acp_events
      WHERE session_id = ?1 AND transcript_grouping IS NOT NULL AND seq < ?2
      ORDER BY seq DESC LIMIT 1";
 
-pub(super) const READER_LOOKUP_SQL: &str = "SELECT transcript_grouping FROM acp_events
-     WHERE session_id = ?1 AND transcript_grouping IS NOT NULL AND seq < ?2
-     ORDER BY seq DESC LIMIT 1";
+const MARK_UNKNOWN_SQL: &str = "UPDATE acp_events
+     SET transcript_grouping = CASE WHEN seq = ?2 THEN ?3 END
+     WHERE session_id = ?1 AND seq >= ?2 AND seq < ?4
+       AND (seq = ?2 OR transcript_grouping IS NOT NULL)";
 
 #[derive(Serialize)]
 struct StoredRef<'a> {
@@ -31,38 +31,30 @@ struct Stored {
     g: Option<serde_json::Value>,
 }
 
-pub(super) fn ensure_schema(conn: &Connection, schema: &events::Schema) -> Result<()> {
-    let table = schema.events_table();
+pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
     let has_column: bool = conn
         .query_row(
-            &format!(
-                "SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = 'transcript_grouping'"
-            ),
+            "SELECT COUNT(*) FROM pragma_table_info('acp_events') WHERE name = 'transcript_grouping'",
             [],
             |row| row.get::<_, i64>(0),
         )
         .map(|count| count > 0)
         .unwrap_or(false);
     if !has_column {
-        conn.execute_batch(&format!(
-            "ALTER TABLE {table} ADD COLUMN transcript_grouping TEXT"
-        ))
-        .context("add transcript grouping column")?;
+        conn.execute_batch("ALTER TABLE acp_events ADD COLUMN transcript_grouping TEXT")
+            .context("add transcript grouping column")?;
     }
-    conn.execute_batch(&format!(
-        "CREATE INDEX IF NOT EXISTS idx_{table}_session_grouping
-            ON {table}(session_id, seq) WHERE transcript_grouping IS NOT NULL"
-    ))
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_acp_events_session_grouping
+            ON acp_events(session_id, seq) WHERE transcript_grouping IS NOT NULL",
+    )
     .context("create transcript grouping index")?;
     Ok(())
 }
 
-pub(super) fn clear(conn: &Connection, schema: &events::Schema) -> Result<()> {
+pub(super) fn clear(conn: &Connection) -> Result<()> {
     conn.execute(
-        &format!(
-            "UPDATE {} SET transcript_grouping = NULL WHERE transcript_grouping IS NOT NULL",
-            schema.events_table()
-        ),
+        "UPDATE acp_events SET transcript_grouping = NULL WHERE transcript_grouping IS NOT NULL",
         [],
     )
     .context("clear transcript grouping")?;
@@ -93,13 +85,12 @@ fn decode(raw: &str) -> Option<TranscriptGrouping> {
 
 fn newest_before(
     conn: &Connection,
-    sql: &str,
     session_id: &str,
     before: u64,
 ) -> rusqlite::Result<Option<TranscriptGrouping>> {
     let raw: Option<String> = conn
         .query_row(
-            sql,
+            LOOKUP_SQL,
             params![session_id, i64::try_from(before).unwrap_or(i64::MAX)],
             |row| row.get(0),
         )
@@ -123,7 +114,7 @@ pub(super) fn record(conn: &Connection, session_id: &str, seq: u64, event: &Even
 }
 
 fn write(conn: &Connection, session_id: &str, seq: u64, event: &Event) -> Result<()> {
-    let previous = newest_before(conn, WRITER_LOOKUP_SQL, session_id, seq)?;
+    let previous = newest_before(conn, session_id, seq)?;
     let mut model = match &previous {
         Some(previous) => TranscriptModel::from_grouping(previous.clone(), seq - 1),
         None if is_prompt(event) || seq == 1 => TranscriptModel::new(),
@@ -145,22 +136,20 @@ fn write(conn: &Connection, session_id: &str, seq: u64, event: &Event) -> Result
 /// stored state, lowest first, with that state.
 pub(super) fn stored_states_to_delete(
     conn: &Connection,
-    schema: &events::Schema,
     session_id: &str,
     run_id: &str,
 ) -> Vec<(u64, String)> {
-    let table = schema.events_table();
     let read = || -> rusqlite::Result<Vec<(u64, String)>> {
-        conn.prepare(&format!(
-            "SELECT seq, transcript_grouping FROM {table} WHERE session_id = ?1
+        conn.prepare(
+            "SELECT seq, transcript_grouping FROM acp_events WHERE session_id = ?1
                AND transcript_grouping IS NOT NULL
                AND discriminant = 'WorkflowRunProgress'
                AND json_extract(event_json, '$.WorkflowRunProgress.run_id') = ?2
-               AND seq < (SELECT MAX(seq) FROM {table} WHERE session_id = ?1
+               AND seq < (SELECT MAX(seq) FROM acp_events WHERE session_id = ?1
                  AND discriminant = 'WorkflowRunProgress'
                  AND json_extract(event_json, '$.WorkflowRunProgress.run_id') = ?2)
-             ORDER BY seq"
-        ))?
+             ORDER BY seq",
+        )?
         .query_map(params![session_id, run_id], |row| {
             Ok((row.get::<_, i64>(0)? as u64, row.get(1)?))
         })?
@@ -173,14 +162,9 @@ pub(super) fn stored_states_to_delete(
 }
 
 /// Repairs the stored states after the rows in `deleted` are gone.
-pub(super) fn carry_over_deleted(
-    conn: &Connection,
-    schema: &events::Schema,
-    session_id: &str,
-    deleted: &[(u64, String)],
-) {
+pub(super) fn carry_over_deleted(conn: &Connection, session_id: &str, deleted: &[(u64, String)]) {
     for (seq, state) in deleted {
-        if let Err(e) = carry_over(conn, schema, session_id, *seq, state) {
+        if let Err(e) = carry_over(conn, session_id, *seq, state) {
             warn!(target: "acp.event_store", session = %session_id, seq, "carry over transcript grouping: {e}");
         }
     }
@@ -194,7 +178,6 @@ struct Neighbour {
 
 fn neighbour(
     conn: &Connection,
-    schema: &events::Schema,
     session_id: &str,
     seq: u64,
     above: bool,
@@ -202,9 +185,8 @@ fn neighbour(
     let (cmp, order) = if above { (">", "ASC") } else { ("<", "DESC") };
     conn.query_row(
         &format!(
-            "SELECT seq, discriminant, transcript_grouping FROM {} WHERE session_id = ?1
-               AND seq {cmp} ?2 ORDER BY seq {order} LIMIT 1",
-            schema.events_table()
+            "SELECT seq, discriminant, transcript_grouping FROM acp_events WHERE session_id = ?1
+               AND seq {cmp} ?2 ORDER BY seq {order} LIMIT 1"
         ),
         params![session_id, seq as i64],
         |row| {
@@ -220,16 +202,14 @@ fn neighbour(
 
 fn carry_over(
     conn: &Connection,
-    schema: &events::Schema,
     session_id: &str,
     deleted: u64,
     state: &str,
 ) -> rusqlite::Result<()> {
-    let table = schema.events_table();
-    let Some(above) = neighbour(conn, schema, session_id, deleted, true)? else {
+    let Some(above) = neighbour(conn, session_id, deleted, true)? else {
         return Ok(());
     };
-    let below = neighbour(conn, schema, session_id, deleted, false)?;
+    let below = neighbour(conn, session_id, deleted, false)?;
     let same_kind_chunks = below.is_some_and(|below| {
         below.discriminant == above.discriminant
             && matches!(
@@ -239,20 +219,13 @@ fn carry_over(
     });
     if same_kind_chunks {
         let next_prompt: Option<i64> = conn.query_row(
-            &format!(
-                "SELECT MIN(seq) FROM {table} WHERE session_id = ?1 AND seq > ?2
-                   AND discriminant IN ('UserPromptSent', 'UserDiffCommentsPrompt')"
-            ),
+            "SELECT MIN(seq) FROM acp_events WHERE session_id = ?1 AND seq > ?2
+               AND discriminant IN ('UserPromptSent', 'UserDiffCommentsPrompt')",
             params![session_id, deleted as i64],
             |row| row.get(0),
         )?;
         conn.execute(
-            &format!(
-                "UPDATE {table} SET transcript_grouping = CASE WHEN seq = ?2 THEN ?3 END
-                 WHERE session_id = ?1 AND (seq = ?2 OR seq IN (
-                   SELECT seq FROM {table} WHERE session_id = ?1
-                     AND transcript_grouping IS NOT NULL AND seq > ?2 AND seq < ?4))"
-            ),
+            MARK_UNKNOWN_SQL,
             params![
                 session_id,
                 above.seq,
@@ -260,11 +233,9 @@ fn carry_over(
                 next_prompt.unwrap_or(i64::MAX)
             ],
         )?;
-    } else if above.state.as_deref().is_none_or(|raw| raw == encode(None)) {
+    } else if above.state.is_none() {
         conn.execute(
-            &format!(
-                "UPDATE {table} SET transcript_grouping = ?3 WHERE session_id = ?1 AND seq = ?2"
-            ),
+            "UPDATE acp_events SET transcript_grouping = ?3 WHERE session_id = ?1 AND seq = ?2",
             params![session_id, above.seq, state],
         )?;
     }
@@ -278,7 +249,7 @@ impl EventStore {
         session_id: &str,
         lowest: u64,
     ) -> Option<TranscriptGrouping> {
-        newest_before(&self.reader(), READER_LOOKUP_SQL, session_id, lowest).unwrap_or_else(|e| {
+        newest_before(&self.reader(), session_id, lowest).unwrap_or_else(|e| {
             warn!(target: "acp.event_store", session = %session_id, "read transcript grouping: {e}");
             None
         })
@@ -291,8 +262,7 @@ mod tests {
     use crate::acp::approvals::Nonce;
     use crate::acp::elicitations::{Elicitation, ElicitationKind};
     use crate::acp::state::test_support::{prompt, stopped};
-    use crate::acp::state::{Event, ToolCall, WorkflowProgress};
-    use crate::acp::transcript::{TranscriptModel, TRANSCRIPT_FOLD_VERSION};
+    use crate::acp::state::{ToolCall, WorkflowProgress};
     use crate::time::Timestamp;
     use serde_json::json;
 
@@ -379,8 +349,14 @@ mod tests {
         }
     }
 
-    fn is_prompt(event: &Event) -> bool {
-        matches!(event, Event::UserPromptSent { .. })
+    fn diff_comments_prompt() -> Event {
+        Event::UserDiffCommentsPrompt {
+            intro: String::new(),
+            outro: String::new(),
+            is_multi_repo: false,
+            comments: Vec::new(),
+            assembled_markdown: "review".into(),
+        }
     }
 
     fn record_log(store: &EventStore, log: &[Event]) {
@@ -462,7 +438,7 @@ mod tests {
             switched(),
             message("r", None),
             stopped("end_turn"),
-            prompt("two"),
+            diff_comments_prompt(),
             tool_started("t-2"),
             tool_completed("t-2"),
             stopped("end_turn"),
@@ -564,17 +540,59 @@ mod tests {
             index_sql.contains("transcript_grouping IS NOT NULL"),
             "{index_sql}"
         );
-        for (case, sql) in [("writer", WRITER_LOOKUP_SQL), ("reader", READER_LOOKUP_SQL)] {
+        let plan = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Vec<String> {
             let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
-            let plan: Vec<String> = statement
-                .query_map(rusqlite::params![SESSION, 10_i64], |row| row.get(3))
+            statement
+                .query_map(params, |row| row.get(3))
                 .unwrap()
                 .map(Result::unwrap)
-                .collect();
-            assert!(
-                plan.iter()
-                    .any(|step| step.contains("idx_acp_events_session_grouping")),
-                "{case}: {plan:?}"
+                .collect()
+        };
+        let lookup = plan(LOOKUP_SQL, rusqlite::params![SESSION, 10_i64]);
+        assert!(
+            lookup
+                .iter()
+                .any(|step| step.contains("idx_acp_events_session_grouping")),
+            "{lookup:?}"
+        );
+        let mark_unknown = plan(
+            MARK_UNKNOWN_SQL,
+            rusqlite::params![SESSION, 10_i64, "{}", 20_i64],
+        );
+        assert!(
+            mark_unknown
+                .iter()
+                .any(|step| step.contains("seq>?") && step.contains("seq<?")),
+            "the update searches the seq range: {mark_unknown:?}"
+        );
+    }
+
+    #[test]
+    fn a_session_with_no_state_below_it_is_indexed_from_its_next_prompt() {
+        let store = EventStore::temporary_for_test(0).unwrap();
+        let log = [
+            message("a", Some("m-1")),
+            message("b", None),
+            prompt("go"),
+            message("c", None),
+        ];
+        let numbered: Vec<(u64, Event)> = (5..).zip(log.iter().cloned()).collect();
+        for (seq, event) in &numbered {
+            store.record(SESSION, *seq, event).unwrap();
+        }
+        assert_eq!(stored_seqs(&store), [7, 8]);
+        for lowest in 5..=7 {
+            assert_eq!(
+                store.transcript_grouping_before(SESSION, lowest),
+                None,
+                "lowest {lowest}"
+            );
+        }
+        for lowest in 8..=9 {
+            assert_eq!(
+                store.transcript_grouping_before(SESSION, lowest),
+                Some(grouping_after(&numbered, lowest)),
+                "lowest {lowest}"
             );
         }
     }
@@ -737,6 +755,36 @@ mod tests {
                 Some(prompt("again")),
                 false,
             ),
+            DeleteCase {
+                name: "a prompt already recorded bounds the unknown stretch",
+                log: vec![
+                    prompt("go"),
+                    message("x", None),
+                    progress("r", 1),
+                    message("y", None),
+                    message("z", Some("m-1")),
+                    diff_comments_prompt(),
+                    message("w", None),
+                    progress("r", 2),
+                    message("tail", None),
+                ],
+                unknown_lowest: vec![5, 6],
+            },
+            DeleteCase {
+                name: "with no prompt yet the stretch stays unknown until one arrives",
+                log: vec![
+                    prompt("go"),
+                    message("x", None),
+                    progress("r", 1),
+                    message("y", None),
+                    message("z", Some("m-1")),
+                    progress("r", 2),
+                    message("tail", None),
+                    diff_comments_prompt(),
+                    message("after", None),
+                ],
+                unknown_lowest: (5..=8).collect(),
+            },
             every_page_exact(
                 "two replaced rows in one turn",
                 vec![
