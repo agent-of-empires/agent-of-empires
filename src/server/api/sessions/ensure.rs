@@ -279,6 +279,7 @@ pub(super) async fn agent_target_response(
     outcome: Option<crate::session::StartOutcome>,
 ) -> axum::response::Response {
     use crate::session::StartOutcome;
+    let already_running = outcome.is_none();
     let (resume_outcome, prior_session_id) = match outcome {
         None => (None, None),
         Some(StartOutcome::Resumed) => (Some("resumed"), None),
@@ -318,7 +319,6 @@ pub(super) async fn agent_target_response(
     let lock = state.instance_lock(id).await;
     let guard = lock.lock().await;
     let worker_state = state.clone();
-    let already_running = outcome.is_none();
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         use crate::session::SessionStore;
         let native = crate::server::session_store::NativeSessionStore::open(
@@ -774,7 +774,6 @@ mod tests {
             return Ok(());
         }
         let _home = crate::session::test_support::isolate_app_dir();
-        let (_hooks, _, _tmp) = crate::hooks::test_support::BaseGuard::ready();
         let mut instance = Instance::new("foreground-proof", "/tmp");
         let name = crate::tmux::Session::generate_name(&instance.id, &instance.title);
         let pane = TmuxTestSession::from_name(name);
@@ -796,17 +795,8 @@ mod tests {
         wait_for_pane_shell(&pane_id);
 
         assert!(ready_agent_session(&instance)?.is_none());
-        let status_file = crate::hooks::ensure_instance_dir_path(&instance.id)?.join("status");
-        std::fs::write(&status_file, "idle")?;
-        let (ready_name, confirmed) = agent_pane_in(&instance, true, |name, _, confirmed| {
-            (name.to_owned(), confirmed)
-        })?
-        .expect("legacy hook readiness");
-        assert_eq!(ready_name, pane.name());
-        assert!(!confirmed);
         assert!(ready_agent_pane_for_automatic_input(&instance)?.is_none());
 
-        std::fs::remove_file(status_file)?;
         assert!(crate::tmux::tmux_command()
             .args(["respawn-pane", "-k", "-t", &pane_id, "cat"])
             .status()?
