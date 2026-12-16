@@ -1104,11 +1104,16 @@ struct PaneSeedState {
     /// pane content, so a body captured before it pairs with stale geometry
     /// even when height, history, and cursor all happen to compare equal.
     pane_width: u16,
+    /// `#{bracket_paste_flag}`: DECSET 2004. A paste through the channel is
+    /// wrapped in bracketed-paste markers only when the parser has this mode,
+    /// so a channel armed after the app enabled it (agents set it once at
+    /// startup) would otherwise send each pasted line break as Enter.
+    bracketed_paste: bool,
 }
 
 /// The `display-message` format both seed probes share. Field order matches
 /// [`parse_seed_state`].
-const SEED_STATE_FMT: &str = "#{alternate_on} #{mouse_any_flag} #{mouse_sgr_flag} #{mouse_all_flag} #{cursor_x} #{cursor_y} #{cursor_flag} #{keypad_cursor_flag} #{history_size} #{pane_height} #{pane_width}";
+const SEED_STATE_FMT: &str = "#{alternate_on} #{mouse_any_flag} #{mouse_sgr_flag} #{mouse_all_flag} #{cursor_x} #{cursor_y} #{cursor_flag} #{keypad_cursor_flag} #{history_size} #{pane_height} #{pane_width} #{bracket_paste_flag}";
 
 /// Parse one [`SEED_STATE_FMT`] line. Missing or malformed fields fall back to
 /// the same defaults the old single-probe parser used, so a truncated line
@@ -1126,6 +1131,7 @@ fn parse_seed_state(line: &str) -> PaneSeedState {
     let history_size = it.next().and_then(|f| f.parse().ok()).unwrap_or(0);
     let pane_height = it.next().and_then(|f| f.parse().ok()).unwrap_or(0);
     let pane_width = it.next().and_then(|f| f.parse().ok()).unwrap_or(0);
+    let bracketed_paste = it.next().map(|f| f == "1").unwrap_or(false);
     PaneSeedState {
         alt,
         mouse,
@@ -1138,6 +1144,7 @@ fn parse_seed_state(line: &str) -> PaneSeedState {
         history_size,
         pane_height,
         pane_width,
+        bracketed_paste,
     }
 }
 
@@ -1597,9 +1604,11 @@ struct SeedBody {
 /// token numeric. Guards the one hole in the chained transport, verified
 /// against tmux 3.6: the invocation exits 0 even when its `display-message`
 /// half silently fails (the pane died between the sub-commands), so status
-/// alone cannot prove the probe line is present.
+/// alone cannot prove the probe line is present. The last field,
+/// `#{bracket_paste_flag}`, expands to nothing on a tmux that predates it, so a
+/// line one token short is still the probe (2004 then seeds off, as before).
 fn is_probe_line(line: &str) -> bool {
-    let expected = SEED_STATE_FMT.split_whitespace().count();
+    let full = SEED_STATE_FMT.split_whitespace().count();
     let mut tokens = 0usize;
     for tok in line.split_whitespace() {
         if tok.bytes().any(|b| !b.is_ascii_digit()) {
@@ -1607,7 +1616,7 @@ fn is_probe_line(line: &str) -> bool {
         }
         tokens += 1;
     }
-    tokens == expected
+    tokens == full || tokens == full - 1
 }
 
 /// Split a chained `capture-pane ; display-message` output into the capture
@@ -1673,6 +1682,12 @@ fn assemble_seed_stream(
     // which is what the input path keys off.
     if state.app_cursor {
         out.extend_from_slice(b"\x1b[?1h");
+    }
+    // DECSET 2004: seed bracketed paste so `try_send_paste` wraps a paste in
+    // markers from the first paste after arming, instead of sending each line
+    // break as Enter until the app happens to re-emit the mode.
+    if state.bracketed_paste {
+        out.extend_from_slice(b"\x1b[?2004h");
     }
     out.extend_from_slice(&seed_rows(body, wraps, cols));
     // capture-pane's trailing SGR is the last captured cell's style, not the
@@ -4708,6 +4723,11 @@ mod tests {
             (s.history_size, s.pane_height, s.pane_width),
             (345, 48, 120)
         );
+        assert!(
+            !s.bracketed_paste,
+            "a probe without the flag field leaves 2004 off"
+        );
+        assert!(parse_seed_state("1 0 1 0 7 12 0 1 345 48 120 1").bracketed_paste);
         // A truncated line falls back to the old defaults instead of erroring,
         // so a probe against an odd tmux build still seeds something usable.
         let short = parse_seed_state("0 0 0 0 3 4");
@@ -4754,9 +4774,12 @@ mod tests {
         // Shell-ish pane content.
         assert!(!is_probe_line("$ cargo build --release"));
         assert!(!is_probe_line("zsh: command not found: python"));
-        // Numeric but truncated (an old tmux missing a format variable, or a
-        // half-written line).
-        assert!(!is_probe_line(&vec!["1"; fields - 1].join(" ")));
+        // A tmux older than 3.7 expands `#{bracket_paste_flag}`, the last
+        // field, to nothing: still the probe.
+        assert!(is_probe_line(&vec!["1"; fields - 1].join(" ")));
+        // Numeric but truncated further (an old tmux missing another format
+        // variable, or a half-written line).
+        assert!(!is_probe_line(&vec!["1"; fields - 2].join(" ")));
         // One extra field is just as wrong as one missing.
         assert!(!is_probe_line(&vec!["1"; fields + 1].join(" ")));
         assert!(!is_probe_line(""));
@@ -5252,6 +5275,36 @@ mod tests {
         assert!(
             !p.screen().application_cursor(),
             "keypad_cursor_flag=0 must leave DECCKM off"
+        );
+    }
+
+    #[test]
+    fn seed_replays_bracketed_paste_mode() {
+        // An agent enables DECSET 2004 once at startup. A channel armed later
+        // seeds from `capture-pane`, which carries no modes, so the flag must be
+        // replayed or `try_send_paste` sends a multi-line paste unbracketed and
+        // the agent submits it line by line.
+        let on = PaneSeedState {
+            bracketed_paste: true,
+            ..Default::default()
+        };
+        let mut p = new_parser(4, 10, 0);
+        p.process(&assemble_seed_stream(b"hi\n", &[], &on, (80, 4)));
+        assert!(
+            p.screen().bracketed_paste(),
+            "bracket_paste_flag=1 must seed DECSET 2004"
+        );
+
+        let mut p = new_parser(4, 10, 0);
+        p.process(&assemble_seed_stream(
+            b"hi\n",
+            &[],
+            &PaneSeedState::default(),
+            (80, 4),
+        ));
+        assert!(
+            !p.screen().bracketed_paste(),
+            "bracket_paste_flag=0 must leave DECSET 2004 off"
         );
     }
 

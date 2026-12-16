@@ -167,6 +167,7 @@ impl HomeView {
             || self.info_dialog.is_some()
             || self.connections_view.is_some()
             || self.snooze_duration_dialog.is_some()
+            || self.session_filter_dialog.is_some()
             || self.profile_picker_dialog.is_some()
             || self.group_picker_dialog.is_some()
             || self.sort_picker_dialog.is_some()
