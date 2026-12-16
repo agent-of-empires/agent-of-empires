@@ -47,7 +47,7 @@ struct Stored {
     g: Option<serde_json::Value>,
 }
 
-pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
+pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
     let has_column: bool = conn
         .query_row(
             "SELECT COUNT(*) FROM pragma_table_info('acp_events') WHERE name = 'transcript_grouping'",

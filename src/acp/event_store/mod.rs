@@ -11,7 +11,7 @@ pub(crate) mod read_stats;
 mod replay;
 mod search;
 mod transcript_checkpoint;
-mod transcript_grouping;
+pub(crate) mod transcript_grouping;
 mod turns;
 mod wakeups;
 

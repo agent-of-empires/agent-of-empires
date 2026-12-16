@@ -92,6 +92,7 @@ mod v077_auto_start_in_flight;
 mod v078_auto_start_attribution;
 mod v079_agent_hooks_setting;
 mod v080_projects_more_options;
+mod v081_transcript_grouping_column;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -132,7 +133,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 80;
+const CURRENT_VERSION: u32 = 81;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -387,6 +388,11 @@ const MIGRATIONS: &[Migration] = &[
     ),
     (79, "agent_hooks_setting", v079_agent_hooks_setting::run),
     (80, "projects_more_options", v080_projects_more_options::run),
+    (
+        81,
+        "transcript_grouping_column",
+        v081_transcript_grouping_column::run,
+    ),
 ];
 
 /// The data-schema version this build targets, i.e. the version every install
