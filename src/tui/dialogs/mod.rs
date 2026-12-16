@@ -18,6 +18,7 @@ mod context_menu;
 mod create_hook_failed;
 mod custom_instruction;
 mod delete_options;
+mod extension_install;
 mod group_delete_options;
 mod hooks_install;
 mod info;
@@ -37,6 +38,7 @@ mod restart;
 mod sandbox_login;
 mod send_message;
 mod serve;
+mod session_filter;
 mod skills_manager;
 mod snooze_duration;
 mod tips;
@@ -57,6 +59,7 @@ pub use context_menu::{ContextMenuAction, ContextMenuDialog};
 pub use create_hook_failed::{CreateHookFailedAction, CreateHookFailedDialog};
 pub use custom_instruction::CustomInstructionDialog;
 pub use delete_options::{DeleteDialogConfig, DeleteOptions, UnifiedDeleteDialog};
+pub use extension_install::ExtensionInstallDialog;
 pub use group_delete_options::{GroupDeleteAction, GroupDeleteOptions, GroupDeleteOptionsDialog};
 pub use hooks_install::HooksInstallDialog;
 pub use info::InfoDialog;
@@ -80,6 +83,7 @@ pub use serve::{
     served_via, DashboardLaunch, ServeAction, ServeLaunchRequest, ServeStopRequest, ServeView,
 };
 pub(crate) use serve::{DashboardStop, ServeJobs, ServeLaunchFailure};
+pub(in crate::tui) use session_filter::SessionFilterDialog;
 pub use skills_manager::SkillsManagerDialog;
 pub use snooze_duration::SnoozeDurationDialog;
 pub use tips::{TipsDialog, TipsOutcome};
@@ -193,6 +197,10 @@ pub fn navigate_list(selected: &mut usize, len: usize, code: KeyCode) -> bool {
         _ => return false,
     }
     true
+}
+
+fn no_agent_error(profile: &str) -> String {
+    format!("No agent is available in profile \"{profile}\".")
 }
 
 /// Next (or previous, if `backwards`) focus index among `len` elements, wrapping at both ends.

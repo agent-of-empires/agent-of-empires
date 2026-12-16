@@ -9,7 +9,7 @@ import {
 } from "@assistant-ui/react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type SetStateAction } from "react";
 
-import { useAcpSession } from "../../hooks/useAcpSession";
+import { useAcpSession, type PromptSendOutcome } from "../../hooks/useAcpSession";
 import { useHistoryWindow } from "../../hooks/useHistoryWindow";
 import {
   clearDraft,
@@ -63,7 +63,10 @@ export interface AcpContext {
   manualReconnect: () => void;
   resolveApproval: (nonce: string, decision: ApprovalDecision, optionId?: string) => Promise<void>;
   resolveElicitation: (nonce: string, resolution: ElicitationResolution) => Promise<void>;
-  sendPrompt: (text: string, attachments?: PromptAttachmentInput[]) => Promise<void>;
+  /** Reports the id the prompt was submitted under, or that nothing was submitted. */
+  sendPrompt: (text: string, attachments?: PromptAttachmentInput[]) => Promise<PromptSendOutcome>;
+  queueClearState: Session["queueClearState"];
+  resumeAfterClear: () => void;
   retryRejectedPrompt: (prompt: RejectedPrompt) => Promise<void>;
   /** The composer's Stop, escalating a cancel the Agent ignores. */
   stopTurn: () => void;
@@ -81,8 +84,8 @@ export interface AcpContext {
   markRestartFailed: (epoch: number, message: string) => void;
   dismissCompactionReminder: () => void;
   removeQueuedPrompt: (id: string) => void;
-  editQueuedPrompt: (id: string, text: string) => void;
-  clearQueue: () => void;
+  editQueuedPrompt: Session["editQueuedPrompt"];
+  clearQueue: Session["clearQueue"];
   sendQueuedNow: Session["sendQueuedNow"];
   canSendQueuedNow: boolean;
   sendNowInterruptsTurn: boolean;
@@ -250,6 +253,8 @@ export function AcpRuntime({
         resolveApproval: acp.resolveApproval,
         resolveElicitation: acp.resolveElicitation,
         sendPrompt: acp.sendPrompt,
+        queueClearState: acp.queueClearState,
+        resumeAfterClear: acp.resumeAfterClear,
         retryRejectedPrompt: acp.retryRejectedPrompt,
         stopTurn: () => void onCancel(),
         pendingAttachments,

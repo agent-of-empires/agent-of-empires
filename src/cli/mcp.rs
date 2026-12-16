@@ -4,7 +4,7 @@ use anyhow::{anyhow, bail, Result};
 use clap::{Subcommand, ValueEnum};
 use reqwest::Method;
 
-use super::serve::{AuthMode, DaemonStatus, ServeLaunch, ServeUrl};
+use super::serve::{DaemonStatus, ServeLaunch, ServeUrl};
 use crate::acp::client::{CodedError, HttpError};
 use crate::daemon::{
     ApiErrorCode, McpLoginAttemptState, McpLoginAttemptStatus, McpLoginComplete, McpLoginCompleted,
@@ -12,6 +12,7 @@ use crate::daemon::{
     McpPluginListStatus, McpPluginListing, McpRedirectMode, McpRedirectRequest, McpToggleLayer,
     McpToggleList, McpToggleRow, McpToggleTarget, McpToggleWrite, ProjectResponse,
 };
+use crate::server::exposure_auth::AuthMode;
 use crate::server::ip_discovery::IpKind;
 
 use crate::session::mcp::mcp_model::{

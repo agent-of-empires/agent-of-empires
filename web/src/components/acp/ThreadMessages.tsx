@@ -12,6 +12,7 @@ import { DiffCommentsUserCard } from "../diff/comments/DiffCommentsUserCard";
 import { isDiffCommentsCardPayload, parseDiffCommentsSentinel } from "../diff/comments/buildPrompt";
 import { type GroupReasoning, SUBAGENT_TASK_NAME, TODO_GROUP_NAME, TOOL_GROUP_NAME } from "./activityMessages";
 import { ElicitationAnswerCard } from "./ElicitationAnswerCard";
+import { SessionLink } from "../SessionLink";
 import { CopyMarkdownButton } from "./CopyMarkdownButton";
 import { Markdown } from "./Markdown";
 import { MessageCopyMenu } from "./MessageCopyMenu";
@@ -52,7 +53,7 @@ export function UserMessage() {
       ) : (
         typeof originSession === "string" && (
           <div data-testid="user-message-origin" className="text-meta text-text-secondary">
-            Sent by session {originSession.slice(0, 8)}
+            Sent by session <SessionLink sessionId={originSession} testId="user-message-origin-link" />
           </div>
         )
       )}
@@ -60,7 +61,7 @@ export function UserMessage() {
         <div className="acp-copy-host flex max-w-[80%] min-w-0 flex-col items-end">
           <div
             data-testid="user-message-bubble"
-            className="flex min-w-0 flex-col gap-1.5 rounded-2xl rounded-br-sm border border-surface-700 bg-surface-800/70 p-1.5 text-sm"
+            className="flex max-w-full min-w-0 flex-col gap-1.5 rounded-2xl rounded-br-sm border border-surface-700 bg-surface-800/70 p-1.5 text-sm"
           >
             <SharedBubbleContext.Provider value>{parts}</SharedBubbleContext.Provider>
           </div>
@@ -128,7 +129,10 @@ function UserText({ text }: { text: string }) {
   }
   return (
     <div className="acp-copy-host flex max-w-[80%] min-w-0 flex-col items-end">
-      <div className="min-w-0 rounded-2xl rounded-br-sm border border-surface-700 bg-surface-800/70 px-3 py-1.5 text-sm">
+      <div
+        data-testid="user-message-bubble"
+        className="max-w-full min-w-0 rounded-2xl rounded-br-sm border border-surface-700 bg-surface-800/70 px-3 py-1.5 text-sm"
+      >
         <Markdown text={text} smooth={false} breaks />
       </div>
       <div className="acp-copy-reveal">

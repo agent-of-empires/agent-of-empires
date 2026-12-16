@@ -4,7 +4,7 @@
 // FAKE_ACP_SCRIPT names a JSON file: { turns: [{ updates: [...session/update], stopReason }] }.
 // Each session/prompt consumes one turn; afterwards prompts get a default one-chunk turn. Pseudo
 // updates: wait_for_release (waits for `<script>.release`), wait_ms, permission_request and
-// elicitation_request (sent as real client requests and awaited).
+// elicitation_request (real client requests; waitForResponse:false leaves them pending).
 
 import { createInterface } from "node:readline";
 import { readFileSync, existsSync, appendFileSync, writeFileSync } from "node:fs";
@@ -113,6 +113,7 @@ function sendNotification(method, params) {
   send({ jsonrpc: "2.0", method, params });
 }
 
+let newSessionRequests = 0;
 let nextOutboundId = 1;
 const pendingOutbound = new Map();
 
@@ -303,7 +304,7 @@ async function emitSessionUpdates(sessionId, updates) {
       continue;
     }
     if (u && u.sessionUpdate === "permission_request") {
-      const permissionResponse = await sendRequest("session/request_permission", {
+      const response = sendRequest("session/request_permission", {
         sessionId,
         toolCall: u.toolCall ?? {
           toolCallId: `fake-tool-call-${Date.now()}`,
@@ -311,27 +312,31 @@ async function emitSessionUpdates(sessionId, updates) {
           kind: "edit",
         },
         options: u.options ?? DEFAULT_PERMISSION_OPTIONS,
-      }).catch((err) => {
-        process.stderr.write(`[fakeAcpAgent] permission_request rejected: ${JSON.stringify(err)}\n`);
-        return undefined;
-      });
-      // `echoDecision` puts the chosen option id in the transcript.
-      if (u.echoDecision) {
-        const outcome = permissionResponse?.outcome;
-        const picked = outcome?.outcome === "selected" ? outcome.optionId : "cancelled";
-        sendNotification("session/update", {
-          sessionId,
-          update: {
-            sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: `permission_option=${picked}` },
-          },
+      })
+        .catch((err) => {
+          process.stderr.write(`[fakeAcpAgent] permission_request rejected: ${JSON.stringify(err)}\n`);
+          return undefined;
+        })
+        .then(async (permissionResponse) => {
+          // `echoDecision` puts the chosen option id in the transcript.
+          if (u.echoDecision) {
+            const outcome = permissionResponse?.outcome;
+            const picked = outcome?.outcome === "selected" ? outcome.optionId : "cancelled";
+            sendNotification("session/update", {
+              sessionId,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: `permission_option=${picked}` },
+              },
+            });
+            await new Promise((resolve) => setTimeout(resolve, 5));
+          }
         });
-        await new Promise((resolve) => setTimeout(resolve, 5));
-      }
+      if (u.waitForResponse !== false) await response;
       continue;
     }
     if (u && u.sessionUpdate === "elicitation_request") {
-      await sendRequest("elicitation/create", {
+      const response = sendRequest("elicitation/create", {
         mode: "form",
         sessionId,
         message: u.message ?? "Pick one",
@@ -351,6 +356,7 @@ async function emitSessionUpdates(sessionId, updates) {
       }).catch((err) => {
         process.stderr.write(`[fakeAcpAgent] elicitation/create rejected: ${JSON.stringify(err)}\n`);
       });
+      if (u.waitForResponse !== false) await response;
       continue;
     }
     sendNotification("session/update", { sessionId, update: u });
@@ -496,6 +502,28 @@ async function handleRequest(msg) {
 
     case "session/new":
     case "session/load": {
+      if (method === "session/new" && ++newSessionRequests === 2) {
+        if (process.env.FAKE_ACP_RESET_REPLY === "exit") {
+          process.exit(0);
+        }
+        if (process.env.FAKE_ACP_RESET_REPLY === "refused") {
+          sendError(id, -32001, "adapter refused the reset");
+          return;
+        }
+        if (process.env.FAKE_ACP_RESET_REPLY === "malformed") {
+          sendResult(id, { sessionId: false });
+          return;
+        }
+        if (process.env.FAKE_ACP_RESET_REPLY === "conflicting") {
+          send({
+            jsonrpc: "2.0",
+            id,
+            result: { sessionId: makeSessionId() },
+            error: { code: -32001, message: "contradictory reset reply" },
+          });
+          return;
+        }
+      }
       // FAKE_ACP_STALL_NEW names a marker file with a line per stall: the first FAKE_ACP_STALL_NEW_TIMES
       // (default 1) session/new calls append one and never answer.
       const stallMarker = process.env.FAKE_ACP_STALL_NEW;
@@ -682,6 +710,15 @@ async function handleRequest(msg) {
         sendError(id, -32000, turn.rateLimit.message ?? "rate limit reached", {
           errorKind: "rate_limit",
         });
+        return;
+      }
+      if (!wasCancelled && turn.error) {
+        sendError(
+          id,
+          typeof turn.error.code === "number" ? turn.error.code : -32603,
+          typeof turn.error.message === "string" ? turn.error.message : "Prompt failed",
+          turn.error.data,
+        );
         return;
       }
       sendResult(id, {

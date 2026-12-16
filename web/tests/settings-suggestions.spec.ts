@@ -194,3 +194,30 @@ test("a provider's suggestion_ plugin settings save through the settings PATCH",
   await input.blur();
   await expect.poll(() => patches).toContainEqual({ "plugin:github": { suggestion_ignore: "acme, acme/widgets" } });
 });
+
+// jsdom fires no blur when React removes the focused button; Chromium does, and the handoff must survive it.
+for (const [name, blurFirst, expected] of [
+  ["moves focus to Theme when an empty answer withdraws the focused Suggestions button", false, "theme"],
+  ["leaves focus on the body when Suggestions lost focus to the body before an empty answer", true, null],
+] as const) {
+  test(name, async ({ page }) => {
+    await mockSettingsApis(page);
+    await page.route("**/api/suggestions/mappings", (r) => r.fulfill({ json: { mappings: [] } }));
+    const answer = new Promise<() => Promise<void>>((held) =>
+      page.route("**/api/suggestions", (r) =>
+        held(() => r.fulfill({ json: { providers: [], items: [], prefs: store().prefs } })),
+      ),
+    );
+    await page.goto("/settings/suggestions");
+    const tab = (id: string) => page.locator(`[data-settings-tab="${id}"]`).filter({ visible: true });
+    await tab("suggestions").focus();
+    if (blurFirst) await page.evaluate(() => (document.activeElement as HTMLElement).blur());
+
+    const answerEmpty = await answer;
+    await answerEmpty();
+
+    await expect(tab("suggestions")).toHaveCount(0);
+    if (expected) await expect(tab(expected)).toBeFocused();
+    else await expect.poll(() => page.evaluate(() => document.activeElement === document.body)).toBe(true);
+  });
+}

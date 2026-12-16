@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { reducer } from "../hooks/acpSession/reducer";
 
 import {
   appendElicitationAnswerRow,
@@ -57,6 +58,7 @@ function reducedState(over: Partial<ReducedState> = {}): ReducedState {
     available_commands: [],
     available_modes: [],
     current_mode_id: null,
+    turn_active: false,
     cancelling: false,
     compacting: false,
     ...over,
@@ -946,6 +948,29 @@ describe("mergeServerRows (Tier 4 reconcile-by-id)", () => {
     expect(merged.map((r) => r.id)).toEqual(["start-a", "done-a"]);
   });
 
+  it("gives a resumed terminal a placeholder start only when none is held", () => {
+    // A resume after a reset sends only the terminal of a tool whose start sat below the reset's rows.
+    const msg = { id: "msg-1", kind: "message" as const, text: "x", at: "2026-01-01T00:00:00Z" };
+    const done = {
+      id: "done-a",
+      kind: "tool_complete" as const,
+      text: "ok",
+      toolCallId: "a",
+      at: "2026-01-01T00:00:05Z",
+    };
+    const stopped = { ...done, id: "stopped-a-9", kind: "tool_stopped" as const };
+    for (const terminal of [done, stopped]) {
+      for (const merge of [mergeServerRows, mergeSnapshotRows]) {
+        const bare = merge([msg], [terminal]);
+        expect(bare.map((r) => r.id)).toEqual(["msg-1", "start-a", terminal.id]);
+        expect(bare[1]!.tool).toMatchObject({ name: "tool call", started_at: terminal.at });
+        const held = merge([start("a"), msg], [terminal]);
+        expect(held.map((r) => r.id)).toEqual(["start-a", "msg-1", terminal.id]);
+        expect(held[0]!.tool!.name).toBe("Bash");
+      }
+    }
+  });
+
   it("replaces a non-tool row by id in place (server authoritative), idempotent on re-append", () => {
     const existing = [{ id: "msg-1", kind: "message" as const, text: "old", at: "2026-01-01T00:00:00Z" }];
     const merged = mergeServerRows(existing, [
@@ -988,6 +1013,100 @@ describe("patchServerRow (Tier 4 delta Patch)", () => {
   });
 });
 
+describe("operation failure evidence", () => {
+  it("keeps legacy provenance unknown and retains a failed turn without a startup failure", () => {
+    for (const evidence of [undefined, null] as const) {
+      let state = ev(emptyAcpState(), 1, { UserPromptSent: { text: "first", prompt_id: "p1" } });
+      state = ev(state, 2, { PromptRuntimeError: { message: "request failed", evidence } });
+      state = ev(state, 3, { Stopped: { reason: "prompt_failed" } });
+      expect(state.lastError).toBe("request failed");
+      expect(state.lastErrorEvidence).toBeNull();
+      expect(state.startupError).toBeNull();
+      expect(state.turnActive).toBe(false);
+      expect(state.workerStopped).toBe(false);
+    }
+  });
+
+  it("adopts typed metadata without duplicating the diagnostic and clears it on the next authoritative prompt", () => {
+    const evidence = {
+      source: "local_prompt_result",
+      operation: "prompt",
+      runtime: "unknown",
+      blocking_scope: "operation",
+      reported_code: -32603,
+      observed_at_ms: 100,
+      generation: { acp_worker: 7 },
+    } as const;
+    let state = ev(emptyAcpState(), 1, { PromptRuntimeError: { message: "request failed", evidence } });
+    state = ev(state, 2, { Stopped: { reason: "prompt_failed" } });
+    expect(state.lastErrorEvidence).toEqual(evidence);
+    state = applyReducedState(
+      { ...state, lastErrorEvidence: null },
+      reducedState({ operation_error: evidence, turn_active: false }),
+      [],
+      2,
+    );
+    expect(state.lastError).toBe("request failed");
+    expect(state.lastErrorEvidence).toEqual(evidence);
+    expect(applyReducedState(state, reducedState({ turn_active: false }), [], 1).lastErrorEvidence).toEqual(evidence);
+    state = ev(state, 3, { AcpSessionAssigned: { acp_session_id: "same-native-history" } });
+    expect(state.lastError).toBe("request failed");
+    expect(state.lastErrorEvidence).toEqual(evidence);
+    const retrying = reducer(state, { kind: "user_prompt", text: "second", id: "p2" });
+    expect(retrying.lastError).toBe("request failed");
+    expect(retrying.lastErrorEvidence).toEqual(evidence);
+    state = retrying;
+    state = ev(state, 4, { UserPromptSent: { text: "second", prompt_id: "p2" } });
+    expect(state.lastError).toBeNull();
+    expect(state.lastErrorEvidence).toBeNull();
+    expect(state.turnActive).toBe(true);
+    expect(applyReducedState(state, reducedState({ operation_error: evidence }), [], 2).lastErrorEvidence).toBeNull();
+  });
+
+  it("clears only a resolved targeted error when reconnect skips its raw resolution", () => {
+    const state = {
+      ...emptyAcpState(),
+      lastSeq: 5,
+      lastError: "operation failed",
+      interactionError: { message: "dismissed card failed", target: { kind: "approval" as const, nonce: "gone" } },
+    };
+    expect(applyReducedState(state, reducedState(), [], 4).interactionError).toEqual(state.interactionError);
+    const recovered = applyReducedState(state, reducedState(), [], 6);
+    expect(recovered.interactionError).toBeNull();
+    expect(recovered.lastError).toBe("operation failed");
+    const untargeted = { ...state, interactionError: { message: "network failure" } };
+    expect(applyReducedState(untargeted, reducedState(), [], 6).interactionError).toEqual(untargeted.interactionError);
+  });
+
+  it("fences late progress after a failed prompt outside the replay window", () => {
+    let state = applyReducedState(emptyAcpState(), reducedState({ prompt_failed: true }), [], 10);
+    state = ev(state, 9, { UserPromptSent: { text: "replayed original prompt" } });
+    expect(state.turnActive).toBe(false);
+    state = ev(state, 11, { AgentThoughtChunk: { text: "late output" } });
+    expect(state.turnActive).toBe(false);
+    state = ev(state, 12, { UserPromptSent: { text: "explicit follow-up" } });
+    state = applyReducedState(state, reducedState({ prompt_failed: true, turn_active: false }), [], 10);
+    state = ev(state, 13, { AgentThoughtChunk: { text: "new output" } });
+    expect(state.turnActive).toBe(true);
+  });
+
+  it("does not reopen a failed turn on unowned thinking in raw replay", () => {
+    let state = ev(emptyAcpState(), 1, { UserPromptSent: { text: "first" } });
+    state = ev(state, 2, { PromptRuntimeError: { message: "request failed" } });
+    state = ev(state, 3, { Stopped: { reason: "prompt_failed" } });
+    state = reducer(state, { kind: "clear_error" });
+    state = ev(state, 4, { IntegrationLost: { reason: { kind: "proxy_exited" } } });
+    state = ev(state, 5, { Stopped: { reason: "runner_control_lost" } });
+    state = ev(state, 6, { AcpSessionAssigned: { acp_session_id: "same-native-history" } });
+    state = ev(state, 7, "ThinkingStarted");
+    state = ev(state, 8, { AgentThoughtChunk: { text: "late output" } });
+    expect(state.serverTurnActive).toBe(false);
+    expect(state.turnActive).toBe(false);
+    state = ev(state, 9, { UserPromptSent: { text: "second" } });
+    expect(state.turnActive).toBe(true);
+  });
+});
+
 describe("mergeSnapshotRows", () => {
   const msg = (id: string, text = id) => ({ id, kind: "message" as const, text, at: "2026-01-01T00:00:00Z" });
   const ids = (rows: { id: string }[]) => rows.map((r) => r.id);
@@ -1010,6 +1129,12 @@ describe("mergeSnapshotRows", () => {
     const merged = mergeSnapshotRows([msg("c", "full")], [msg("a"), msg("c", "partial"), msg("d")], true);
     expect(ids(merged)).toEqual(["c", "d"]);
     expect(merged[0]!.text).toBe("full");
+  });
+
+  it("keepExisting adds nothing from a snapshot that shares no row with the held ones", () => {
+    const existing = [msg("a")];
+    expect(mergeSnapshotRows(existing, [msg("b"), msg("c")], true)).toBe(existing);
+    expect(ids(mergeSnapshotRows([], [msg("b")], true))).toEqual(["b"]);
   });
 
   it("appends the snapshot when none of it is present", () => {

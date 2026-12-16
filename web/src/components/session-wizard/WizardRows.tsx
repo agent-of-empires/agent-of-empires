@@ -48,6 +48,7 @@ export function NavRow({
   title,
   highlight = false,
   autoFocus = false,
+  wrapValue = false,
   buttonRef,
 }: {
   label: string;
@@ -60,6 +61,8 @@ export function NavRow({
   /** Draws attention to a required, still-empty row, or to one a failed create blames. */
   highlight?: boolean | "error";
   autoFocus?: boolean;
+  /** Shows a long value on more lines instead of truncating it. */
+  wrapValue?: boolean;
   buttonRef?: Ref<HTMLButtonElement>;
 }) {
   return (
@@ -79,7 +82,11 @@ export function NavRow({
       <Label>
         <span aria-hidden="true">{label}</span>
       </Label>
-      <span className="flex-1 min-w-0 truncate text-[15px] md:text-sm font-mono text-text-primary">
+      <span
+        className={`flex-1 min-w-0 text-[15px] md:text-sm font-mono text-text-primary ${
+          wrapValue ? "py-1 break-words" : "truncate"
+        }`}
+      >
         {/* The space stays outside: accessible-name tools trim it from the hidden span. */}
         <span className="sr-only">{label}:</span> {value || <span className="text-text-dim">{placeholder}</span>}
       </span>
@@ -158,7 +165,6 @@ export function SegmentedRow<T extends string>({
   options,
   value,
   onChange,
-  onRepick,
   summary,
   testId,
   groupRef,
@@ -168,8 +174,6 @@ export function SegmentedRow<T extends string>({
   options: SegmentOption<T>[];
   value: T;
   onChange: (value: T) => void;
-  /** The shown option was picked again: no change, but an explicit pick. */
-  onRepick?: (value: T) => void;
   summary: ReactNode;
   testId?: string;
   groupRef?: Ref<HTMLDivElement>;
@@ -184,7 +188,6 @@ export function SegmentedRow<T extends string>({
     const next = enabled[(at + step + enabled.length) % enabled.length];
     if (!next) return;
     if (next.value !== value) onChange(next.value);
-    else onRepick?.(next.value);
     refs.current[options.indexOf(next)]?.focus();
   };
   return (
@@ -232,7 +235,7 @@ export function SegmentedRow<T extends string>({
               disabled={option.disabled}
               tabIndex={selected ? 0 : -1}
               // Re-picking the selected option must not overwrite a choice the row is overriding.
-              onClick={() => (option.value !== value ? onChange(option.value) : onRepick?.(option.value))}
+              onClick={() => option.value !== value && onChange(option.value)}
               className={`min-h-10 md:min-h-7 rounded-md px-3 md:px-2 text-[13px] md:text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
                 selected ? "bg-brand-600 text-text-on-brand" : "text-text-primary hover:bg-surface-800"
               }`}

@@ -81,8 +81,8 @@ test("search jumps to a field on another tab, highlights it, and opens its Advan
 
   await hit.click();
 
-  // Jumped to the Structured view tab and the field is scrolled in + flashed.
-  await expect(page.getByRole("heading", { name: "Structured view" })).toBeVisible();
+  // Jumped to Defaults, which holds Structured view, and the field is scrolled in + flashed.
+  await expect(page.getByRole("heading", { name: "Defaults", level: 2 })).toBeVisible();
   const target = page.locator('[data-settings-field="acp.show_tool_durations"]');
   await expect(target).toBeVisible();
   await expect(target).toHaveClass(/animate-settings-highlight/);
@@ -92,7 +92,7 @@ test("search jumps to a field on another tab, highlights it, and opens its Advan
   await page.getByTestId("settings-search-hit-acp-silent_orphan_grace_secs").click();
 
   // The advanced field is visible without manually expanding the fold.
-  await expect(page.getByRole("heading", { name: "Structured view" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Defaults", level: 2 })).toBeVisible();
   await expect(page.locator('[data-settings-field="acp.silent_orphan_grace_secs"]')).toBeVisible();
 });
 
@@ -104,14 +104,14 @@ test("search finds pages and hand-written rows by other words, and jumps to them
   // Devices has no schema fields; a synonym reaches it and shows where it lives.
   await page.getByPlaceholder("Search settings...").fill("phone");
   const devices = page.getByTestId("settings-search-hit-page-devices");
-  await expect(devices).toContainText("Dashboard · Browsers and phones");
+  await expect(devices).toContainText("Access · Browsers and phones");
   await devices.click();
-  await expect(page.getByRole("heading", { name: "Devices", level: 2 })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Devices & passkeys", level: 2 })).toBeVisible();
 
   // A hand-written row opens its page and flashes the row.
   await page.getByPlaceholder("Search settings...").fill("tree file");
   await page.getByTestId("settings-search-hit-row-diff-tree").click();
-  await expect(page.getByRole("heading", { name: "Diff", level: 2 })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Layout", level: 2 })).toBeVisible();
   const row = page.locator('[data-settings-anchor="diff-tree"]');
   await expect(row).toBeVisible();
   await expect(row).toHaveClass(/animate-settings-highlight/);
@@ -127,7 +127,7 @@ test("a pasted key and Enter jump to that exact setting, not one it prefixes", a
   await expect(page.getByTestId("settings-search-hit-acp-default_agent")).toHaveAttribute("data-selected", "true");
   await box.press("Enter");
 
-  await expect(page.getByRole("heading", { name: "Structured view", level: 2 })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Defaults", level: 2 })).toBeVisible();
   await expect(page.locator('[data-settings-field="acp.default_agent"]')).toHaveClass(/animate-settings-highlight/);
   await expect(page.locator('[data-settings-field="acp.default_agent_args"]')).not.toHaveClass(
     /animate-settings-highlight/,
@@ -154,16 +154,16 @@ test("Back to an earlier entry of the same page drops a row hit whose row is sti
       return original.apply(this, args);
     };
   });
-  await page.goto("/settings/diff");
+  await page.goto("/settings/layout");
   await expect(page.getByText("Loading settings...")).toBeVisible();
 
-  // The jump pushes a second Diff entry; Back returns to the first, so the page never changes.
+  // The jump pushes a second Layout entry; Back returns to the first, so the page never changes.
   await page.getByPlaceholder("Search settings...").fill("side-by-side");
   const entries = await page.evaluate(() => history.length);
   await page.getByTestId("settings-search-hit-row-diff-split").click();
   await expect.poll(() => page.evaluate(() => history.length)).toBe(entries + 1);
   await page.goBack();
-  await expect(page).toHaveURL(/\/settings\/diff$/);
+  await expect(page).toHaveURL(/\/settings\/layout$/);
 
   release();
   const row = page.locator('[data-settings-anchor="diff-split"]');

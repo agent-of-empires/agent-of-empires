@@ -4,7 +4,7 @@ use rusqlite::{params, OptionalExtension};
 use tracing::warn;
 
 use super::{decode_logged, logged, EventStore};
-use crate::acp::state::{Event, RateLimitInfo, RATE_LIMIT_EXHAUSTED_RETRIES_REASON};
+use crate::acp::state::{Event, RateLimitInfo, StartupCause, RATE_LIMIT_EXHAUSTED_RETRIES_REASON};
 use crate::events;
 
 /// A session parked on a provider rate limit.
@@ -96,30 +96,51 @@ impl EventStore {
         latest_reset_provenance(&self.conn(), session_id)
     }
 
-    /// The newest startup error and its recorded time (epoch ms), unless a session
+    /// The newest startup error, its recorded time (epoch ms) and its cause, unless a session
     /// assignment followed it: an assigned worker got past login.
-    pub fn unassigned_startup_error(&self, session_id: &str) -> Option<(String, i64)> {
-        let (json, created_at, assigned): (String, i64, bool) = self
-            .conn()
-            .query_row(
-                "SELECT event_json, created_at, EXISTS(
-                     SELECT 1 FROM acp_events a
-                     WHERE a.session_id = ?1 AND a.seq > e.seq
-                       AND a.discriminant = 'AcpSessionAssigned')
-                 FROM acp_events e
-                 WHERE e.session_id = ?1 AND e.discriminant = 'AgentStartupError'
-                 ORDER BY e.seq DESC LIMIT 1",
-                params![session_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()
-            .ok()
-            .flatten()?;
-        if assigned {
-            return None;
-        }
+    pub fn unassigned_startup_error(
+        &self,
+        session_id: &str,
+    ) -> Option<(String, i64, Option<StartupCause>)> {
+        self.read_unassigned_startup_error(session_id).flatten()
+    }
+
+    /// The session's container is gone and nothing has started it since: automatic restarts
+    /// wait for an explicit start. `None` when the log can't be read.
+    pub fn logged_missing_container(&self, session_id: &str) -> Option<bool> {
+        Some(matches!(
+            self.read_unassigned_startup_error(session_id)?,
+            Some((_, _, Some(StartupCause::ContainerMissing)))
+        ))
+    }
+
+    /// `None` when the read fails; `Some(None)` when there is no unassigned startup error.
+    fn read_unassigned_startup_error(
+        &self,
+        session_id: &str,
+    ) -> Option<Option<(String, i64, Option<StartupCause>)>> {
+        let row: Option<(String, i64, bool)> = logged(
+            self.conn()
+                .query_row(
+                    "SELECT event_json, created_at, EXISTS(
+                         SELECT 1 FROM acp_events a
+                         WHERE a.session_id = ?1 AND a.seq > e.seq
+                           AND a.discriminant = 'AcpSessionAssigned')
+                     FROM acp_events e
+                     WHERE e.session_id = ?1 AND e.discriminant = 'AgentStartupError'
+                     ORDER BY e.seq DESC LIMIT 1",
+                    params![session_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional(),
+            "unassigned_startup_error",
+            session_id,
+        )?;
+        let Some((json, created_at, false)) = row else {
+            return Some(None);
+        };
         match decode_logged(&json, session_id, "unassigned_startup_error")? {
-            Event::AgentStartupError { message, .. } => Some((message, created_at)),
+            Event::AgentStartupError { message, cause } => Some(Some((message, created_at, cause))),
             _ => None,
         }
     }
@@ -269,7 +290,7 @@ impl EventStore {
         match terminator
             .and_then(|json| decode_logged(&json, session_id, "rate_limited_turn_prompt"))
         {
-            Some(Event::Stopped { reason }) if reason == "rate_limited" => {
+            Some(Event::Stopped { reason, .. }) if reason == "rate_limited" => {
                 Some((text, attachments))
             }
             _ => None,
@@ -426,7 +447,7 @@ pub(super) fn update_rate_limit_budget(
         }
         Event::UserPromptSent { .. } => Step::Spend,
         Event::AgentSwitched { .. } => Step::Reset,
-        Event::Stopped { reason } if reason != "rate_limited" => Step::Reset,
+        Event::Stopped { reason, .. } if reason != "rate_limited" => Step::Reset,
         _ => return,
     };
     let table = schema.rate_limit_budgets_table();

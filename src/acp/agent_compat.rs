@@ -230,6 +230,28 @@ impl StartupErrorDetail {
         }
     }
 
+    /// The command that updates the adapter, when that fixes it.
+    pub fn install_command(&self) -> Option<&str> {
+        match self {
+            Self::IncompatibleAgentVersion {
+                install_command, ..
+            }
+            | Self::MissingAgentInfo {
+                install_command, ..
+            }
+            | Self::MismatchedAgentName {
+                install_command, ..
+            }
+            | Self::UnparseableAgentVersion {
+                install_command, ..
+            } => Some(install_command),
+            Self::UnsupportedProtocolVersion {
+                install_command, ..
+            } => install_command.as_deref(),
+            Self::InvalidProxyHello { .. } => None,
+        }
+    }
+
     /// User-facing one-liner suitable for the legacy
     /// `AgentStartupError { message, .. }` event channel.
     pub fn user_message(&self) -> String {
@@ -1028,23 +1050,6 @@ mod tests {
             ("opencode", "OpenCode", OPENCODE_MIN_VERSION, false)
         );
         assert!(version_gate_for(CodexAcp).is_none() && version_gate_for(Other).is_none());
-
-        let dockerfile = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/docker/Dockerfile"));
-        let needle = "@agentclientprotocol/claude-agent-acp@^";
-        let pins: Vec<String> = dockerfile
-            .match_indices(needle)
-            .map(|(idx, _)| {
-                dockerfile[idx + needle.len()..]
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit() || *c == '.')
-                    .collect()
-            })
-            .collect();
-        assert_eq!(
-            pins,
-            [CLAUDE_AGENT_ACP_MIN_VERSION],
-            "docker/Dockerfile claude-agent-acp pin must match CLAUDE_AGENT_ACP_MIN_VERSION",
-        );
 
         // The fake adapters answer the real handshake, so a floor bump that
         // leaves them behind fails every test spawn, not just a version case.

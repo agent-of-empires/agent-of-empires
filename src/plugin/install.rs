@@ -1311,6 +1311,7 @@ fn escape_acp(acp: &mut AcpDeclaration) {
     acp.display_name = esc(&acp.display_name);
     acp.proxy.command = esc(&acp.proxy.command);
     escape_all(&mut acp.aliases);
+    escape_all(&mut acp.adapter_args);
     escape_all(&mut acp.env.allowlist);
     escape_all(&mut acp.env.host_only);
     acp.env.defaults = std::mem::take(&mut acp.env.defaults)
@@ -2075,6 +2076,16 @@ fn remove_external(id: &str) -> Result<()> {
     // recorded, first so an interruption cannot lose it. The daemon clears the
     // rows once no worker of this plugin runs, now or at its next start.
     persist_suggestions_cleanup(id, true)?;
+    // The extension runs inside the agent, so it must not outlive the plugin
+    // that owns it. A file the user changed is kept and reported.
+    match super::companion_extension::uninstall_plugin(id) {
+        Ok(outcome) => {
+            for path in &outcome.kept {
+                tracing::warn!(target: "plugin.install", plugin = id, path, "kept a companion extension file the user changed");
+            }
+        }
+        Err(error) => bail!("the companion extension of {id} could not be removed: {error}; the plugin is still installed"),
+    }
     let dir = super::plugins_dir()?.join(id);
     remove_owned_tree(&dir).with_context(|| format!("removing {}", dir.display()))?;
     update_config(|config| config.plugins.remove(id))?;
@@ -3207,7 +3218,7 @@ mod tests {
                 port: 0,
                 core_only: true,
                 read_acquisition: false,
-                auth_mode: crate::cli::serve::AuthMode::None,
+                auth_mode: crate::server::exposure_auth::AuthMode::None,
                 read_only: false,
                 remote: false,
                 tunnel_name: None,
@@ -4880,6 +4891,8 @@ mod tests {
             icon: None,
             entry: None,
             deep_link: false,
+            placement: None,
+            split_view: false,
             lazy: false,
         }
     }
@@ -5076,6 +5089,7 @@ mod tests {
                     package_dir: "adapter".into(),
                     binary: None,
                 }),
+                adapter_args: Vec::new(),
                 env: AcpEnv {
                     allowlist: vec!["HELPER_KEY".into()],
                     ..AcpEnv::default()
@@ -5353,6 +5367,7 @@ mod tests {
         let mut changed = base.clone();
         changed.detection = Some(AgentDetectionDeclaration {
             mode: AgentDetectionMode::NativeOnly,
+            pane: None,
         });
         assert!(agent_integrations_changed(Some(previous), &[changed]));
         let mut changed = base.clone();

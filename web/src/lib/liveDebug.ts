@@ -2,7 +2,7 @@ import { useSyncExternalStore } from "react";
 import { safeGetItem, safeRemoveItem, safeSetItem } from "./safeStorage";
 
 // The live terminal's debug overlay. Kept per device, since it diagnoses this device's viewport and keyboard; an
-// installed app has no URL bar for `?livedebug=1`, so Settings > Logging switches it on here.
+// installed app has no URL bar for `?livedebug=1`, so Settings > Logs switches it on here.
 const KEY = "aoe-live-debug";
 const FROM_URL = typeof location !== "undefined" && new URLSearchParams(location.search).has("livedebug");
 

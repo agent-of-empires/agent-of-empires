@@ -92,12 +92,12 @@ pub(super) fn resolve_create_fork_seed(
     .map_err(|denied| (denied, Some(index)))
 }
 
-pub(super) fn fork_from_parent_toggles(
+pub(super) fn fork_parent<'a>(
     parent_id: &str,
     structured: bool,
-    parents: &[crate::session::Instance],
-) -> crate::session::mcp::mcp_toggle::McpToggles {
-    let parent = if structured {
+    parents: &'a [crate::session::Instance],
+) -> Option<&'a crate::session::Instance> {
+    if structured {
         parents
             .iter()
             .filter(|row| row.acp_session_id.as_deref() == Some(parent_id))
@@ -106,10 +106,7 @@ pub(super) fn fork_from_parent_toggles(
         elect_fork_parent(parent_id, parents)
             .ok()
             .map(|(index, _)| &parents[index])
-    };
-    parent
-        .map(|row| row.mcp_toggles.clone())
-        .unwrap_or_default()
+    }
 }
 
 fn elect_fork_parent<'a>(
@@ -611,14 +608,14 @@ async fn request_structured_fork_capable(profile: &str, body: &CreateSessionBody
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ToolIdentity {
+pub(crate) enum ToolIdentity {
     Configured,
     Bundled,
 }
 
 /// What `tool` names for a create. A configured agent wins over the bundled one of the
 /// same name, since the agent list offers only the configured row then.
-pub(super) fn session_tool_identity(
+pub(crate) fn session_tool_identity(
     tool: &str,
     profile: &str,
     project_path: &std::path::Path,
@@ -632,7 +629,7 @@ pub(super) fn session_tool_identity(
     }
 }
 
-pub(super) fn validate_session_tool_identity(
+pub(crate) fn validate_session_tool_identity(
     tool: &str,
     profile: &str,
     project_path: &std::path::Path,
@@ -1266,8 +1263,11 @@ pub(super) async fn claim_suggestion_link(
         // Liveness is read under the instances lock the claim holds, so a Session
         // a concurrent start just recorded cannot be judged gone.
         let rows = instances.blocking_read();
-        let claim = host.with_suggestions_db(|conn, _| {
-            crate::plugin::suggestions::claim_link(
+        // Read on the claim's own connection and profile; a failed lookup leaves
+        // the source unset.
+        let mut source_url = None;
+        let claim = host.with_suggestions_db(|conn, _current| {
+            let claim = crate::plugin::suggestions::claim_link(
                 conn,
                 &profile,
                 &item.provider_id,
@@ -1278,7 +1278,26 @@ pub(super) async fn claim_suggestion_link(
                     auto_start: auto_start.as_ref(),
                 },
                 &|id| rows.iter().any(|i| i.id == id && !i.is_trashed()),
-            )
+            )?;
+            if matches!(claim, Claim::Won) {
+                if let Some(provider) = crate::plugin::suggestions::providers()
+                    .into_iter()
+                    .find(|p| p.id == item.provider_id)
+                {
+                    let source = crate::plugin::suggestions::item_source(
+                        conn, &profile, &provider, &item.id,
+                    );
+                    match source {
+                        Ok(url) => source_url = url,
+                        Err(error) => tracing::warn!(
+                            target: "plugin.suggestions",
+                            %error,
+                            "could not read the claimed item's source"
+                        ),
+                    }
+                }
+            }
+            Ok::<_, rusqlite::Error>(claim)
         })?;
         // The holder's id is named only to a caller that can see that Session, by
         // the rule the Suggestions feed and the session list use. One still being
@@ -1290,7 +1309,7 @@ pub(super) async fn claim_suggestion_link(
                 .iter()
                 .any(|i| i.id == *id && (!cityhall || i.is_structured())),
         };
-        Ok::<_, rusqlite::Error>((claim, visible))
+        Ok::<_, rusqlite::Error>((claim, visible, source_url))
     })
     .await;
     let conflict = |message: &str, holder: String, visible: bool| {
@@ -1301,13 +1320,20 @@ pub(super) async fn claim_suggestion_link(
         (StatusCode::CONFLICT, Json(body)).into_response()
     };
     match claimed {
-        Ok(Ok((Claim::Won, _))) => Ok(Some((origin.clone(), session_id.to_owned(), starting))),
-        Ok(Ok((Claim::Session(holder), visible))) => Err(conflict(
+        Ok(Ok((Claim::Won, _, source_url))) => Ok(Some((
+            crate::session::SuggestionOrigin {
+                source_url,
+                ..origin.clone()
+            },
+            session_id.to_owned(),
+            starting,
+        ))),
+        Ok(Ok((Claim::Session(holder), visible, _))) => Err(conflict(
             "This suggestion already has a Session",
             holder,
             visible,
         )),
-        Ok(Ok((Claim::Starting(holder), visible))) => Err(conflict(
+        Ok(Ok((Claim::Starting(holder), visible, _))) => Err(conflict(
             "This suggestion is already starting",
             holder,
             visible,
@@ -1443,8 +1469,8 @@ pub async fn create_session(
 /// Where a create comes from: what attributes its first prompt and how a suggestion
 /// link it claims is recorded.
 pub(crate) struct CreateOrigin {
-    /// A structured session's first prompt and its origin, delivered once its worker runs.
-    pub(crate) initial_turn: Option<(String, crate::daemon::PromptOrigin)>,
+    /// A structured session's first prompt, delivered once its worker runs.
+    pub(crate) initial_turn: Option<crate::server::session_spawn::InitialTurn>,
     /// Attributes the body's own `initial_prompt` when no `initial_turn` is given.
     pub(crate) prompt_origin: crate::daemon::PromptOrigin,
     pub(crate) via: crate::plugin::suggestions::StartedVia,
@@ -1457,6 +1483,8 @@ pub(crate) struct CreateOrigin {
     /// Asks whether the scoped caller may still create at this level under this parent, once the
     /// create holds its key lock.
     pub(crate) level_check: Option<LevelCheck>,
+    /// The caller did not choose a sandbox, so the body's `false` gives way to the default.
+    pub(crate) sandbox_omitted: bool,
 }
 
 pub(crate) type LevelCheck = Box<
@@ -1477,6 +1505,7 @@ impl CreateOrigin {
             auto_start: None,
             level_elevated: true,
             level_check: None,
+            sandbox_omitted: false,
         }
     }
 }
@@ -1499,6 +1528,7 @@ pub(crate) async fn create_session_with(
         auto_start,
         level_elevated,
         level_check,
+        sandbox_omitted,
     } = origin;
     if let Some(key) = body.idempotency_key.as_deref() {
         if key.is_empty() || key.len() > IDEMPOTENCY_KEY_MAX_LEN {
@@ -1667,6 +1697,26 @@ pub(crate) async fn create_session_with(
             return api_error(StatusCode::BAD_REQUEST, code, error.to_string());
         }
     };
+    if sandbox_omitted && !state.cityhall_mode {
+        let profile = body.profile.clone().unwrap_or(default_profile.clone());
+        let path = std::path::PathBuf::from(&body.path);
+        body.sandbox = match tokio::task::spawn_blocking(move || {
+            super::cli_create::default_sandbox(&profile, &path)
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .flatten()
+        {
+            Ok(sandbox) => sandbox,
+            Err(error) => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "validation_failed",
+                    error.to_string(),
+                )
+            }
+        };
+    }
 
     if state.cityhall_mode {
         // CityHall derives execution and outbound effects from operator policy.
@@ -1903,11 +1953,21 @@ pub(crate) async fn create_session_with(
         validation_profile,
         std::path::Path::new(&body.path),
     ) else {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "validation_failed",
-            format!("Unknown agent '{}'", body.tool),
+        // A configured custom agent of that name would have resolved above.
+        let registry = crate::plugin::registry();
+        // Create takes only a tool name, so match a held agent by tool alone.
+        let message = crate::plugin::agent_integration::remote_held_catalog(
+            &registry,
+            crate::agents::builtin_tool_names(),
+            std::iter::empty(),
+        )
+        .into_iter()
+        .find(|agent| agent.tool == body.tool)
+        .map_or_else(
+            || format!("Unknown agent '{}'", body.tool),
+            |agent| crate::plugin::agent_integration::remote_held_reason(&agent),
         );
+        return api_error(StatusCode::BAD_REQUEST, "validation_failed", message);
     };
     // A create that names no view opens in the Agent's configured default view, read
     // from the config the Daemon serves so every client resolves it the same way, while a
@@ -2120,6 +2180,7 @@ pub(crate) async fn create_session_with(
     // structured view and sets the one-shot `fork_pending`/`import_pending`
     // markers; a terminal seed pre-pins the child id and the Fork intent.
     let mut fork_toggles = crate::session::mcp::mcp_toggle::McpToggles::new();
+    let mut fork_workspace = None;
     let mut fork_seed = match body
         .fork_from
         .as_deref()
@@ -2169,11 +2230,16 @@ pub(crate) async fn create_session_with(
             };
             match resolve_create_fork_seed(parent_id, structured, &parents) {
                 Ok(seed) => {
-                    fork_toggles = if structured {
-                        fork_from_parent_toggles(parent_id, true, &state.instances.read().await)
-                    } else {
-                        fork_from_parent_toggles(parent_id, false, &parents)
+                    let inherited = |row: &crate::session::Instance| {
+                        (row.mcp_toggles.clone(), row.workspace_info.clone())
                     };
+                    (fork_toggles, fork_workspace) = if structured {
+                        let rows = state.instances.read().await;
+                        fork_parent(parent_id, true, &rows).map(inherited)
+                    } else {
+                        fork_parent(parent_id, false, &parents).map(inherited)
+                    }
+                    .unwrap_or_default();
                     Some(seed)
                 }
                 // The remedy carries the id of the row the refusal is about, so
@@ -2218,20 +2284,20 @@ pub(crate) async fn create_session_with(
                 Err(response) => return response,
             },
         );
-        fork_toggles = state
+        (fork_toggles, fork_workspace) = state
             .instances
             .read()
             .await
             .iter()
             .find(|row| row.id == source_id)
-            .map(|row| row.mcp_toggles.clone())
+            .map(|row| (row.mcp_toggles.clone(), row.workspace_info.clone()))
             .unwrap_or_default();
     }
 
     let initial_turn = initial_turn.or(body
         .initial_prompt
         .take()
-        .map(|text| (text, body_prompt_origin)));
+        .map(|text| crate::server::session_spawn::InitialTurn::new(text, body_prompt_origin)));
     let profile = body.profile.unwrap_or(default_profile);
     // `body.profile` is the caller's authority when it names one; otherwise
     // the served profile resolved above, which is also what the validation
@@ -2279,7 +2345,7 @@ pub(crate) async fn create_session_with(
         created_by_plugin: None,
         plugin_create_idempotency: None,
         suggestion: body.suggestion,
-        pending_initial_turn: None,
+        pending_initial_turn: initial_turn,
         parent_session_id: body.parent_session_id,
         mcp_access: body.mcp_access,
         cli: body.cli,
@@ -2292,6 +2358,7 @@ pub(crate) async fn create_session_with(
         import_binding,
         fork_seed,
         mcp_toggles: fork_toggles,
+        fork_workspace,
         session_id: None,
         progress: Some(Arc::clone(&progress)),
     };
@@ -2314,6 +2381,11 @@ pub(crate) async fn create_session_with(
         Ok(link) => link,
         Err(response) => return response,
     };
+    // The Session stores the origin the host resolved, so its source is the item's,
+    // not whatever a client put in the request.
+    if let (Some((claimed, _, _)), Some(origin)) = (link.as_ref(), spec.suggestion.as_mut()) {
+        origin.source_url = claimed.source_url.clone();
+    }
 
     // Detached so a client that drops the connection mid-create (a backgrounded
     // mobile tab) cannot cancel it between persisting and publishing. The guard
@@ -2333,14 +2405,7 @@ pub(crate) async fn create_session_with(
                 panic_hook::fire(key.as_deref()).await;
                 task_state
                     .session_service
-                    .create_structured_session(
-                        spec,
-                        None,
-                        None,
-                        initial_turn
-                            .as_ref()
-                            .map(|(text, origin)| (text.as_str(), *origin)),
-                    )
+                    .create_structured_session(spec, None, None)
                     .await
             },
             &task_state.create_progress,
@@ -2405,7 +2470,9 @@ pub(crate) async fn create_session_with(
                     "Repository hook configuration changed; review it again",
                 );
             }
-            if e.is::<crate::session::NativeStoreUnavailable>() {
+            if e.is::<crate::session::NativeStoreUnavailable>()
+                || e.is::<crate::session::LaunchFinalizationPending>()
+            {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
             // A repo whose hooks need approval gets a distinct, structured
@@ -2568,6 +2635,8 @@ pub(super) fn create_failure(
         || e.downcast_ref::<crate::server::session_service::CreationCancelled>()
             .is_some()
         || e.downcast_ref::<crate::session::NativeStoreUnavailable>()
+            .is_some()
+        || e.downcast_ref::<crate::session::LaunchFinalizationPending>()
             .is_some()
     {
         return None;

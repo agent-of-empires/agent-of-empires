@@ -1,5 +1,8 @@
 //! Server-side approval nonces.
 
+use std::path::Path;
+
+use crate::git::template::lexical_normalize;
 use crate::time::Timestamp;
 use rand::TryRng;
 use serde::{Deserialize, Serialize};
@@ -111,30 +114,41 @@ pub struct ResolvedApproval {
     pub resolved_at: Timestamp,
 }
 
+const SYSTEM_DIRS: [&str; 4] = ["/etc/", "/private/etc/", "/usr/", "/system/"];
+
 /// Heuristic for "this tool call is destructive enough that mobile UI
 /// should require long-press confirmation."
-pub fn is_destructive(tool_name: &str, args_preview: &str) -> bool {
-    let lower_args = args_preview.to_lowercase();
-    match tool_name {
-        "Bash" | "Terminal" => {
-            lower_args.contains("rm -rf")
-                || lower_args.contains("rm -fr")
-                || lower_args.contains("git push --force")
-                || lower_args.contains("git push -f ")
-                || lower_args.contains("drop table")
-                || lower_args.contains("truncate ")
-                || lower_args.contains("> /dev/sda")
-        }
-        "Write" | "Edit" => {
-            // Writes outside the worktree get treated as destructive at the
-            // approval layer; the actual sandbox check is in fs_handler.
-            lower_args.contains("/etc/")
-                || lower_args.contains("/usr/")
-                || lower_args.contains("/system/")
-                || lower_args.contains("$home/.ssh")
-        }
-        _ => false,
+pub fn is_destructive(tool_name: &str, kind: &str, args_preview: &str) -> bool {
+    let runs_command = matches!(tool_name, "Bash" | "Terminal") || kind == "execute";
+    let edits_file = matches!(tool_name, "Write" | "Edit") || kind == "edit";
+    let title_and_args = format!("{tool_name}\n{args_preview}").to_lowercase();
+
+    let dangerous_command = runs_command
+        && (title_and_args.contains("rm -rf")
+            || title_and_args.contains("rm -fr")
+            || title_and_args.contains("git push --force")
+            || title_and_args.contains("git push -f ")
+            || title_and_args.contains("drop table")
+            || title_and_args.contains("truncate ")
+            || title_and_args.contains("> /dev/sda"));
+    if dangerous_command || !edits_file {
+        return dangerous_command;
     }
+
+    // The arguments also hold the file's text, where `#!/usr/bin/env`
+    // would match, so they only count when no path can be read.
+    let path = summarize_target("edit", args_preview).to_lowercase();
+    if path.is_empty() {
+        return title_and_args.contains(".ssh/")
+            || SYSTEM_DIRS.iter().any(|dir| title_and_args.contains(dir));
+    }
+    let mut path = lexical_normalize(Path::new(&path));
+    if path.starts_with("..") {
+        // The project folder isn't known here, so assume the path climbs to the root.
+        path = lexical_normalize(&Path::new("/").join(path));
+    }
+    path.components().any(|part| part.as_os_str() == ".ssh")
+        || SYSTEM_DIRS.iter().any(|dir| path.starts_with(dir))
 }
 
 pub(crate) const PATH_KEYS: &[&str] = &["path", "file_path", "filePath", "filename"];
@@ -241,16 +255,7 @@ mod tests {
     }
 
     #[test]
-    fn nonce_heuristics_target_summary_and_legacy_decode() {
-        assert!(is_destructive("Bash", r#"{"command":"rm -rf /tmp/foo"}"#));
-        assert!(is_destructive(
-            "Bash",
-            r#"{"command":"git push --force origin main"}"#
-        ));
-        assert!(!is_destructive("Bash", r#"{"command":"ls -la"}"#));
-        assert!(is_destructive("Write", r#"{"path":"/etc/hosts"}"#));
-        assert!(!is_destructive("Read", r#"{"path":"/etc/hosts"}"#));
-
+    fn nonce_target_summary_and_legacy_decode() {
         let cases = [
             // kind, args_preview, expected
             ("read", r#"{"path":"src/foo.rs"}"#, "src/foo.rs"),

@@ -1513,6 +1513,23 @@ pub(super) fn hook_session_observation(
     Some(observation)
 }
 
+/// Names the file a direct sandbox launch runs, for the session-id hook's nested-agent check. A wrapper's
+/// file is not the agent's, so it names none.
+fn set_sandbox_agent_exe(
+    docker_env: &mut crate::session::environment::DockerExecEnv,
+    environment: &mut std::collections::HashMap<String, String>,
+    program: &std::path::Path,
+    direct_capture: bool,
+) {
+    const KEY: &str = "AOE_AGENT_EXE";
+    docker_env.env.retain(|(key, _)| key != KEY);
+    environment.remove(KEY);
+    if let Some(exe) = program.to_str().filter(|_| direct_capture) {
+        docker_env.env.push((KEY.into(), exe.to_owned()));
+        environment.insert(KEY.into(), exe.to_owned());
+    }
+}
+
 impl Instance {
     pub(super) fn sandbox_launch_environment(
         &self,
@@ -1551,7 +1568,7 @@ impl Instance {
                 .push((crate::hooks::SESSION_SOURCE_ENV.into(), source.to_owned()));
         }
         // The container has no launch pid, so the session-id hook identifies a
-        // nested agent by this binary name instead.
+        // nested agent by this binary name, and by the file a managed launch resolves.
         if let Some(agent) = agent {
             environment
                 .env
@@ -2123,6 +2140,14 @@ impl Instance {
             program.is_absolute() && program.to_str().is_some(),
             "native program must have an absolute UTF-8 path"
         );
+        if let Some(docker_env) = inputs.docker_env.as_mut() {
+            set_sandbox_agent_exe(
+                docker_env,
+                &mut inputs.environment,
+                &program,
+                direct_capture,
+            );
+        }
         let mut prime = None;
         let mut prime_runtime = None;
         let value = |key: &str| inputs.environment.get(key).cloned();
@@ -3472,10 +3497,34 @@ impl ConversationState {
     }
 
     pub(crate) fn matches(&self, instance: &Instance) -> bool {
+        self.intent == instance.resume_intent && self.matches_context(instance)
+    }
+
+    pub(super) fn matches_launch_observation(&self, instance: &Instance) -> bool {
+        let confirmed = match self.active.as_ref() {
+            Some(ActiveExecution {
+                binding,
+                capture: Some(CaptureContext::Omp(metadata)),
+                ..
+            }) => {
+                if binding.agent != "omp"
+                    || instance.omp_capture_generation.as_deref()
+                        != Some(metadata.launch_id.as_str())
+                {
+                    return false;
+                }
+                matches!(&self.intent, ResumeIntent::Use(sid) if self.session_id.as_ref() == Some(sid))
+                    && instance.resume_intent == ResumeIntent::Default
+            }
+            _ => false,
+        };
+        (self.intent == instance.resume_intent || confirmed) && self.matches_context(instance)
+    }
+
+    fn matches_context(&self, instance: &Instance) -> bool {
         self.tool == instance.tool
             && self.session_id == instance.agent_session_id
             && self.binding == instance.agent_session_binding
-            && self.intent == instance.resume_intent
             && self.resume_binding == instance.resume_binding
             && self.active == instance.active_execution
             && self.pi_session_path == instance.pi_session_path
@@ -3753,6 +3802,29 @@ impl Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The session-id hook finds a nested agent by this path, so a wrapper must not be named, and no
+    /// configured value may stand in for it.
+    #[test]
+    fn a_sandbox_launch_names_its_agents_file_only_when_it_runs_it() {
+        for (direct, want) in [(true, Some("/opt/claude/versions/2.1.347")), (false, None)] {
+            let mut docker_env = crate::session::environment::DockerExecEnv {
+                docker_args: String::new(),
+                env: vec![("AOE_AGENT_EXE".into(), "/configured".into())],
+            };
+            let mut environment: std::collections::HashMap<String, String> =
+                docker_env.env.iter().cloned().collect();
+            set_sandbox_agent_exe(
+                &mut docker_env,
+                &mut environment,
+                std::path::Path::new("/opt/claude/versions/2.1.347"),
+                direct,
+            );
+            let set: Vec<&str> = docker_env.env.iter().map(|(_, v)| v.as_str()).collect();
+            assert_eq!(set, Vec::from_iter(want), "{direct}");
+            assert_eq!(environment.get("AOE_AGENT_EXE").map(String::as_str), want);
+        }
+    }
 
     #[test]
     fn claude_store_must_be_the_config_root_holding_the_transcript() {

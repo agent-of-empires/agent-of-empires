@@ -25,6 +25,7 @@ impl Instance {
             group_path: String::new(),
             parent_session_id: None,
             mcp_access: aoe_daemon_client::McpAccess::Inherit,
+            mcp_links: Vec::new(),
             command: String::new(),
             extra_args: String::new(),
             tool: "claude".to_string(),
@@ -34,6 +35,7 @@ impl Instance {
             created_at: Timestamp::now(),
             last_accessed_at: None,
             idle_entered_at: None,
+            last_idle_at: None,
             archived_at: None,
             ignored_at: None,
             snoozed_until: None,
@@ -51,9 +53,12 @@ impl Instance {
             plugin_create_idempotency: None,
             suggestion: None,
             plugin_revival_pending: false,
+            first_turn_handoff: None,
+            first_turn_handoff_baseline: None,
             pending_initial_turn: None,
             queued_prompts: Vec::new(),
             queued_prompt_next_seq: 0,
+            prompt_receipts: None,
             acp_mode_id: None,
             prior_tool_session_ids: HashMap::new(),
             scratch: false,
@@ -78,9 +83,9 @@ impl Instance {
             resume_probe_failed_sid: None,
             resume_intent: ResumeIntent::Default,
             force_fresh_next_launch: false,
-            extra_args_replaced: false,
+            extra_args_delivered_turns: None,
             replaced_extra_args: None,
-            command_replaced: false,
+            command_delivered_turns: None,
             replaced_command: None,
             launch_created_pane: false,
             recovered_fork_child: None,
@@ -116,10 +121,13 @@ impl Instance {
             before_start_minted_for_launch: false,
             terminal_destination_preflight: false,
             capture_started_at: None,
+            unproven_native_birth_generation: None,
+            native_birth_checkpoint: None,
             launch_executable: None,
             pi_extension_launched: false,
             identity_publisher_launched: false,
             pi_session_path: None,
+            last_error_evidence: None,
             last_error: LastError::default(),
             capture_poller: Default::default(),
             retroactive_capture_excludes: HashSet::new(),
@@ -357,7 +365,7 @@ impl Instance {
     }
 
     /// Cheap config-free check: only a non-builtin tool the plugin registry declares can match.
-    fn may_be_declared(&self) -> bool {
+    pub(crate) fn may_be_declared(&self) -> bool {
         crate::agents::get_agent(&self.tool).is_none()
             && crate::plugin::agent_integration::registry_declares(
                 &crate::plugin::registry(),
@@ -585,8 +593,8 @@ impl Instance {
     /// A command override names it; otherwise it is the resolved agent's own
     /// binary. Matching on this rather than on `agent.binary` is what lets the
     /// orphan scan see a renamed wrapper, which carries the pane's
-    /// `AOE_INSTANCE_ID` because [`status_hook_env_prefix`] injects the marker
-    /// on hook presence alone.
+    /// `AOE_INSTANCE_ID` because [`super::hooks::host_launch_env_prefix`]
+    /// injects the marker on hook presence alone.
     pub(crate) fn launch_executable_token(&self) -> Option<String> {
         let words = parse_launch_command(&self.get_tool_command())?.words;
         Path::new(words.first()?)

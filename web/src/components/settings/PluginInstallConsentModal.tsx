@@ -63,11 +63,11 @@ export function PluginInstallConsentModal({ consent, busy, error, onApprove, onC
           <ul className="space-y-0.5">
             {consent.agent_integrations.map((agent) => (
               <li key={agent.tool} className="font-mono text-[11px] md:text-meta text-text-secondary">
-                <div>
+                <div className="whitespace-pre-wrap break-words">
                   {displayAgentText(agent.tool)}: {displayAgentText(agent.command ?? "No launch command declared")}
                 </div>
                 {agentIntegrationDetails(agent, consent.sandbox_report_dir).map((detail, index) => (
-                  <div key={index} className="pl-4">
+                  <div key={index} className="pl-4 whitespace-pre-wrap break-words">
                     {detail}
                   </div>
                 ))}

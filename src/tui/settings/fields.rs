@@ -1538,9 +1538,9 @@ mod tests {
             )),
             [
                 "systemd.enabled",
-                "systemd.slice",
                 "systemd.survive_daemon_restart",
                 "__section.Advanced",
+                "systemd.slice",
                 "systemd.memory_max",
                 "systemd.tasks_max",
             ]
@@ -1907,7 +1907,7 @@ mod tests {
                     "session.agent_command_override",
                     "session.custom_agents",
                     "session.agent_detect_as",
-                    "session.agent_status_hooks",
+                    "session.agent_hooks",
                 ][..],
             ),
             (

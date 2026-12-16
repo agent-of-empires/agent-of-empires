@@ -991,6 +991,7 @@ fn trash_retained_transcript_is_read_only() {
             1023,
             &Event::Stopped {
                 reason: "user_stopped".into(),
+                initiator: None,
             },
         )
         .unwrap();
