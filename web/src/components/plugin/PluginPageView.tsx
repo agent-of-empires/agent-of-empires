@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { ChevronLeft, Columns2, ExternalLink, Maximize2, Minimize2, PanelBottom, Rows2, X } from "lucide-react";
+import { ChevronLeft, Columns2, ExternalLink, Maximize2, Minimize2, Rows2, X } from "lucide-react";
 import { mintPluginPageTicket } from "../../lib/api";
 import {
   BRIDGE_VERSION,
@@ -227,11 +227,7 @@ export function PluginPageView({
   // Rides the frame URL's fragment, which never reaches the server; `ready` must echo it, so a document the page navigates to cannot take its identity.
   const nonce = useRef<string | null>(null);
 
-  // Split view, for a page that declares it: the page's openSession fills a second pane instead of leaving the page.
   const wide = useIsWideViewport();
-  const splittable = wide && !!page?.split_view;
-  const [splitPref, toggleSplit] = usePersistedFlag(`aoe-plugin-page-split:${pluginId}/${pageId}`, true);
-  const splitOn = splittable && splitPref;
   const roomForBeside = useMediaQuery(BESIDE_MEDIA_QUERY, true);
   const [besidePref, toggleBeside] = usePersistedFlag(`aoe-plugin-page-split-beside:${pluginId}/${pageId}`, false);
   const side: SplitSide = roomForBeside && besidePref ? "beside" : "below";
@@ -239,32 +235,40 @@ export function PluginPageView({
   // The split lives inside the framed page; an error in its place takes the session pane with it.
   const framed = !lost && !stalled && !(pages !== null && !page) && ticket?.ok !== false;
   const framing = framed && !!ticket?.ok;
-  const split = splitOn && framed;
-  const shown = split ? selectedSessionId : null;
-  // Keyed by session, so a pane closed while maximized opens the next session in the split.
-  const [maximizedId, setMaximizedId] = useState<string | null>(null);
-  const maximized = shown !== null && maximizedId === shown;
-  // `splitView` tells the page that openSession would fill the pane, which a null `sessionId` cannot.
-  const selectionRef = useRef({ sessionId: shown, splitView: split });
+  // Whether the page's openSession opens the split instead of leaving the page. The page is full size until it does.
+  const splitView = wide && !!page?.split_view && framed;
+  const shown = splitView ? selectedSessionId : null;
+  const [wantsMaximized, setMaximized] = useState(false);
+  const maximized = shown !== null && wantsMaximized;
+  const selectionRef = useRef({ sessionId: shown, splitView });
   const openSessionRef = useRef<(id: string) => void>(navigateToSession);
   useEffect(() => {
-    openSessionRef.current = split ? onSelectSession : navigateToSession;
-  }, [split, onSelectSession]);
-  // Off, whether toggled, on a narrowed viewport or with the page gone, the split drops its session, so the dashboard stops treating it as open.
+    openSessionRef.current = splitView
+      ? (id) => {
+          setMaximized(false);
+          onSelectSession(id);
+        }
+      : navigateToSession;
+  }, [splitView, onSelectSession]);
+  // On a narrowed viewport or with the page gone, the split drops its session, so the dashboard stops treating it as open.
   useEffect(() => {
     // Narrowing and frame loss have no handler to do this in; waiting for the first poll keeps a reload's `?session=`.
     // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
-    if (!split && selectedSessionId && pages !== null) onSelectSession(null);
-  }, [split, selectedSessionId, onSelectSession, pages]);
+    if (!splitView && selectedSessionId && pages !== null) onSelectSession(null);
+  }, [splitView, selectedSessionId, onSelectSession, pages]);
   // Before paint, so the pane never renders without the dashboard's view of its session.
   useLayoutEffect(() => {
     setSplitPaneSession(shown);
     return () => setSplitPaneSession(null);
   }, [shown]);
   useEffect(() => {
-    selectionRef.current = { sessionId: shown, splitView: split };
+    selectionRef.current = { sessionId: shown, splitView };
     port.current?.postMessage(bridgePush("selection", selectionRef.current));
-  }, [shown, split]);
+  }, [shown, splitView]);
+  // A split that closes with the focus inside leaves it on the body, so it goes back to the page.
+  useEffect(() => {
+    if (shown === null && document.activeElement === document.body) frameRef.current?.focus();
+  }, [shown]);
   // A page opened while the modes were unsettled, such as before /api/about answered, learns the new ones.
   useEffect(
     () => pushChangedModes(port, pushedModes, { readOnly, cityhall, pluginId, pageId, link: linkRef.current }),
@@ -450,7 +454,6 @@ export function PluginPageView({
   } else if (page && ticket?.ok) {
     body = (
       <SplitLayout
-        split={split}
         side={side}
         maximized={maximized}
         page={(dragging) => (
@@ -471,16 +474,16 @@ export function PluginPageView({
           />
         )}
         session={
-          shown ? (
+          shown && (
             <SessionPane
               session={renderSession()}
+              side={side}
+              onToggleSide={roomForBeside && !maximized ? toggleBeside : null}
               maximized={maximized}
-              onToggleMaximized={() => setMaximizedId(maximized ? null : shown)}
+              onToggleMaximized={() => setMaximized(!maximized)}
               onOpenFull={() => navigateToSession(shown)}
               onClose={() => onSelectSession(null)}
             />
-          ) : (
-            <Empty title="No session selected" detail="Open a session from the page to show it here." />
           )
         }
       />
@@ -493,68 +496,11 @@ export function PluginPageView({
         title={page?.title ?? pageId}
         onBack={onBack}
         placement={pages == null ? null : page?.placement === "sidebar" ? "sidebar" : "header"}
-        split={
-          splittable
-            ? { on: splitOn, toggle: toggleSplit, side, toggleSide: splitOn && roomForBeside ? toggleBeside : null }
-            : null
-        }
       />
       {banner && <div className={`md:hidden mx-4 mb-3 ${PHONE_BANNER_CARD}`}>{banner}</div>}
       {body}
       {menuRequest && renderSessionMenu(menuRequest)}
     </div>
-  );
-}
-
-interface SplitControl {
-  on: boolean;
-  toggle: () => void;
-  side: SplitSide;
-  /** Null while there is nothing to place, or no room to place it beside. */
-  toggleSide: (() => void) | null;
-}
-
-const SPLIT_BUTTON =
-  "w-7 h-7 shrink-0 flex items-center justify-center rounded-md cursor-pointer transition-colors hover:bg-surface-700/50";
-
-function SplitControls({ split }: { split: SplitControl }) {
-  const beside = split.side === "beside";
-  const SplitIcon = beside ? Columns2 : PanelBottom;
-  const SideIcon = beside ? Rows2 : Columns2;
-  const sideLabel = beside ? "Show session below" : "Show session beside";
-  const splitButton = useRef<HTMLButtonElement>(null);
-  // A narrowed window removes the side button; focus on it moves to its neighbour, not the document body.
-  const keepFocus = useCallback((button: HTMLButtonElement) => {
-    return () => {
-      if (document.activeElement === button) splitButton.current?.focus();
-    };
-  }, []);
-  return (
-    <>
-      <button
-        ref={splitButton}
-        type="button"
-        onClick={split.toggle}
-        className={`${SPLIT_BUTTON} ${split.on ? "text-brand-400" : "text-text-dim hover:text-text-secondary"}`}
-        aria-label="Split view"
-        aria-pressed={split.on}
-        title="Split view"
-      >
-        <SplitIcon className="size-4" strokeWidth={1.5} aria-hidden="true" />
-      </button>
-      {split.toggleSide && (
-        <button
-          ref={keepFocus}
-          type="button"
-          onClick={split.toggleSide}
-          className={`${SPLIT_BUTTON} text-text-dim hover:text-text-secondary`}
-          aria-label={sideLabel}
-          title={sideLabel}
-        >
-          <SideIcon className="size-4" strokeWidth={1.5} aria-hidden="true" />
-        </button>
-      )}
-    </>
   );
 }
 
@@ -564,31 +510,26 @@ function PageHeader({
   title,
   onBack,
   placement,
-  split,
 }: {
   title: string;
   onBack: () => void;
   placement: "header" | "sidebar" | null;
-  split: SplitControl | null;
 }) {
   const slot = useHeaderPageSlot();
   if (placement === null) return null;
   if (placement === "sidebar") {
     if (!slot) return null;
     return createPortal(
-      <>
-        <span
-          className="min-w-0 max-w-80 truncate text-[13px] md:text-body font-medium text-text-primary"
-          title={title}
-        >
-          {title}
-        </span>
-        {split && <SplitControls split={split} />}
-      </>,
+      <span
+        className="min-w-0 max-w-80 truncate text-[13px] md:text-body font-medium text-text-primary"
+        title={title}
+      >
+        {title}
+      </span>,
       slot,
     );
   }
-  if (slot) return split ? createPortal(<SplitControls split={split} />, slot) : null;
+  if (slot) return null;
   return (
     <div data-testid="plugin-page-header" className="shrink-0 bg-surface-900 flex items-center gap-3 px-4 py-3">
       <button
@@ -605,20 +546,19 @@ function PageHeader({
   );
 }
 
-/** Both panes keep their tree position, so toggling or moving the split never reloads the page frame, and moving it
- *  never remounts the session. */
+/** Both panes keep their tree position, so opening, closing or moving the split never reloads the page frame, and
+ *  moving it never remounts the session. */
 function SplitLayout({
-  split,
   side,
   maximized,
   page,
   session,
 }: {
-  split: boolean;
   side: SplitSide;
   /** The session pane takes the whole split; the page stays mounted, hidden. */
   maximized: boolean;
   page: (dragging: boolean) => ReactNode;
+  /** Null leaves the page at full size. */
   session: ReactNode;
 }) {
   const { storageKey, size, separator, cursor, growKey, shrinkKey } = SPLIT_SIDES[side];
@@ -681,7 +621,7 @@ function SplitLayout({
   return (
     <div ref={ref} className={`flex-1 min-h-0 flex ${side === "below" ? "flex-col" : ""}`}>
       <div className={maximized ? "hidden" : "flex-1 min-w-0 min-h-0 flex flex-col"}>{page(dragging)}</div>
-      {split && (
+      {session && (
         <>
           <div
             hidden={maximized}
@@ -733,12 +673,17 @@ const PANE_BUTTON =
 
 function SessionPane({
   session,
+  side,
+  onToggleSide,
   maximized,
   onToggleMaximized,
   onOpenFull,
   onClose,
 }: {
   session: { title: string; view: ReactNode } | null;
+  side: SplitSide;
+  /** Null without room beside the page, or while the pane covers it. */
+  onToggleSide: (() => void) | null;
   maximized: boolean;
   onToggleMaximized: () => void;
   onOpenFull: () => void;
@@ -746,6 +691,15 @@ function SessionPane({
 }) {
   const MaxIcon = maximized ? Minimize2 : Maximize2;
   const maxLabel = maximized ? "Restore split" : "Maximize session";
+  const SideIcon = side === "beside" ? Rows2 : Columns2;
+  const sideLabel = side === "beside" ? "Show session below" : "Show session beside";
+  const maxButton = useRef<HTMLButtonElement>(null);
+  // A narrowed window removes the side button; focus on it moves to its neighbour, not the document body.
+  const keepFocus = useCallback((button: HTMLButtonElement) => {
+    return () => {
+      if (document.activeElement === button) maxButton.current?.focus();
+    };
+  }, []);
   return (
     <>
       <div className="shrink-0 flex items-center gap-1 pl-3 pr-2 h-8 border-b border-surface-700/60 bg-surface-850">
@@ -755,7 +709,19 @@ function SessionPane({
         >
           {session?.title}
         </span>
+        {onToggleSide && (
+          <button
+            ref={keepFocus}
+            onClick={onToggleSide}
+            className={PANE_BUTTON}
+            aria-label={sideLabel}
+            title={sideLabel}
+          >
+            <SideIcon size={14} aria-hidden="true" />
+          </button>
+        )}
         <button
+          ref={maxButton}
           onClick={onToggleMaximized}
           className={PANE_BUTTON}
           aria-label={maxLabel}

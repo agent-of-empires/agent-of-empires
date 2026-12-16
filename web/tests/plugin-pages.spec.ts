@@ -261,7 +261,6 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(banner.getByRole("button", { name: "Back", exact: true })).toHaveCount(0);
     await expect(banner.getByRole("button", { name: "Toggle sidebar" })).toBeVisible();
     await expect(banner.getByText("Stats", { exact: true })).toBeVisible();
-    await expect(banner.getByRole("button", { name: "Split view" })).toBeVisible();
 
     // A header page beside it still takes the full width, with Back.
     await banner.getByRole("button", { name: "Board", exact: true }).click();
@@ -382,7 +381,6 @@ test.describe("Plugin pages (#4460)", () => {
     const header = page.getByRole("banner");
     await expect(header.getByText(title)).toBeVisible();
     for (const control of [
-      header.getByRole("button", { name: "Split view" }),
       header.getByRole("button", { name: title, exact: true }),
       header.getByRole("button", { name: "More options" }),
     ]) {
@@ -397,7 +395,6 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(page.getByTestId("plugin-page-frame")).toBeVisible();
     await expect(page.getByRole("heading", { level: 1, name: "Board" })).toBeVisible();
     await expect(page.getByRole("banner")).toBeHidden();
-    await expect(page.getByRole("button", { name: "Split view" })).toHaveCount(0);
     // A deep link has no in-app history, so Back lands on the dashboard.
     await page.getByRole("button", { name: "Back", exact: true }).click();
     await expect(page).toHaveURL("/");
@@ -503,12 +500,13 @@ test.describe("Plugin pages (#4460)", () => {
       .toEqual({ kind: "theme", data: { appearance: "dark", cssVars: { "--color-surface-900": "#000000" } } });
     expect(frameLoads).toHaveLength(1);
 
-    // With Split view off, openSession leaves the page.
-    await page.getByRole("button", { name: "Split view" }).click();
-    const frame = page.frames().find((f) => new URL(f.url()).pathname === PAGE.url);
-    await frame!.evaluate(() =>
-      (window as typeof window & { call: (m: string, p: unknown) => unknown }).call("openSession", { id: "sess-a" }),
-    );
+    // On a phone there is no room for the split, so openSession leaves the page.
+    await page.setViewportSize({ width: 390, height: 844 });
+    const frame = page.frames().find((f) => new URL(f.url()).pathname === PAGE.url)!;
+    await expect
+      .poll(() => frame.evaluate("pushes.filter((m) => m.event === 'selection').at(-1).data"))
+      .toEqual({ sessionId: null, splitView: false });
+    await frame.evaluate("void call('openSession', { id: 'sess-a' })");
     await expect(page).toHaveURL("/session/sess-a");
   });
 
@@ -522,14 +520,13 @@ test.describe("Plugin pages (#4460)", () => {
 
     await page.goto("/plugins/acme.kit/board");
     await expect.poll(() => latestReport(page, "results")).toBeTruthy();
-    await expect(page.getByRole("button", { name: "Split view" })).toHaveAttribute("aria-pressed", "true");
 
     const frame = page.frames().find((f) => new URL(f.url()).pathname === PAGE.url)!;
     const popup = page.waitForEvent("popup");
     await frame.locator("#tab").click();
     expect(new URL((await popup).url()).pathname).toBe("/session/sess-a");
     await expect(page).toHaveURL("/plugins/acme.kit/board");
-    await expect(page.getByTestId("plugin-page-split-session")).toContainText("No session selected");
+    await expect(page.getByTestId("plugin-page-split-session")).toHaveCount(0);
   });
 
   test("openUrl opens the parsed URL in a new tab without an opener, and a blocked tab's toast keeps the page", async ({
@@ -572,7 +569,7 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(page).toHaveURL("/plugins/acme.kit/board");
   });
 
-  test("split view shows the opened session below the page and tells the page", async ({ page }) => {
+  test("openSession opens the session below the page, and Close gives the page its full size", async ({ page }) => {
     await mockApis(page, [PAGE]);
     await openPanelsByDefault(page);
     await page.route(`**${PAGE.url}`, (r) =>
@@ -584,34 +581,44 @@ test.describe("Plugin pages (#4460)", () => {
     await expect.poll(() => latestReport(page, "results")).toBeTruthy();
     const frame = page.frames().find((f) => new URL(f.url()).pathname === PAGE.url)!;
     const selections = () => frame.evaluate("pushes.filter((m) => m.event === 'selection').map((m) => m.data)");
-    const [off, on] = [
-      { sessionId: null, splitView: false },
-      { sessionId: null, splitView: true },
-    ];
-    // On from the start, with the pane empty for the page to fill.
-    await expect.poll(selections).toEqual([on]);
-    await page.getByRole("button", { name: "Split view" }).click();
-    await expect(page.getByTestId("plugin-page-split-session")).toHaveCount(0);
-    await page.getByRole("button", { name: "Split view" }).click();
-    await expect(page.getByRole("button", { name: "Split view" })).toHaveAttribute("aria-pressed", "true");
-    await expect(page.getByTestId("plugin-page-split-session")).toContainText("No session selected");
-
-    await expect.poll(selections).toEqual([on, off, on]);
-
-    await frame.evaluate("call('openSession', { id: 'sess-a' })");
+    const closed = { sessionId: null, splitView: true };
+    const open = { sessionId: "sess-a", splitView: true };
     const pane = page.getByTestId("plugin-page-split-session");
+    const pageHeight = async () => (await page.getByTestId("plugin-page-frame").boundingBox())!.height;
+    await expect.poll(selections).toEqual([closed]);
+    await expect(pane).toHaveCount(0);
+    const fullHeight = await pageHeight();
+
+    await frame.evaluate("window.kept = true");
+    await frame.evaluate("call('openSession', { id: 'sess-a' })");
     await expect(pane.getByTestId("plugin-page-split-title")).toHaveText("Ethiopians");
     // The pane is the session's full view, docks included.
     await expect(pane.getByTestId("pane-tab-diff")).toBeVisible();
     await expect(page).toHaveURL("/plugins/acme.kit/board?session=sess-a");
-    await expect.poll(selections).toEqual([on, off, on, { sessionId: "sess-a", splitView: true }]);
+    await expect.poll(selections).toEqual([closed, open]);
+    expect(await pageHeight()).toBeLessThan(fullHeight);
 
     // Maximized, the page hides without reloading.
     await page.getByRole("button", { name: "Maximize session" }).click();
     await expect(page.getByTestId("plugin-page-frame")).toBeHidden();
     await page.getByRole("button", { name: "Restore split" }).click();
     await expect(page.getByTestId("plugin-page-frame")).toBeVisible();
-    expect(await frame.evaluate("pushes.filter((m) => m.event === 'selection').length")).toBe(4);
+    expect(await selections()).toEqual([closed, open]);
+
+    await page.getByRole("button", { name: "Close session" }).click();
+    await expect(pane).toHaveCount(0);
+    await expect(page).toHaveURL("/plugins/acme.kit/board");
+    await expect(page.getByTestId("plugin-page-frame")).toBeFocused();
+    expect(await pageHeight()).toBe(fullHeight);
+    await expect.poll(selections).toEqual([closed, open, closed]);
+    expect(await frame.evaluate("window.kept")).toBe(true);
+
+    // A reload keeps an open split.
+    await frame.evaluate("call('openSession', { id: 'sess-a' })");
+    await expect(page).toHaveURL("/plugins/acme.kit/board?session=sess-a");
+    await page.reload();
+    await expect(pane.getByTestId("plugin-page-split-title")).toHaveText("Ethiopians");
+    await expect(page).toHaveURL("/plugins/acme.kit/board?session=sess-a");
 
     await page.getByRole("button", { name: "Open full" }).click();
     await expect(page).toHaveURL("/session/sess-a");
@@ -687,7 +694,7 @@ test.describe("Plugin pages (#4460)", () => {
     await page.setViewportSize({ width: 1000, height: 800 });
     await expect(divider).toHaveAttribute("aria-orientation", "horizontal");
     await expect(page.getByRole("button", { name: /^Show session/ })).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "Split view" })).toBeFocused();
+    await expect(page.getByRole("button", { name: "Maximize session" })).toBeFocused();
     await expect.poll(() => lastResizeCols(live)).not.toBe(draggedCols);
     await page.setViewportSize({ width: 1280, height: 800 });
     await expect(divider).toHaveAttribute("aria-orientation", "vertical");
@@ -748,7 +755,7 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(failed).toHaveCount(0, { timeout: 10_000 });
   });
 
-  test("a page without split_view has no toggle, and openSession opens even an unloaded session's route", async ({
+  test("on a page without split_view, openSession opens even an unloaded session's route", async ({
     page,
   }) => {
     await mockApis(page, [{ ...PAGE, split_view: false }]);
@@ -765,7 +772,6 @@ test.describe("Plugin pages (#4460)", () => {
 
     await page.goto("/plugins/acme.kit/board");
     await expect.poll(() => latestReport(page, "results")).toBeTruthy();
-    await expect(page.getByRole("button", { name: "Split view" })).toHaveCount(0);
     const frame = page.frames().find((f) => new URL(f.url()).pathname === PAGE.url)!;
     // Not awaiting the reply: navigating away detaches the frame first.
     await frame.evaluate("void call('openSession', { id: 'sess-trashed' })");
@@ -798,10 +804,6 @@ test.describe("Plugin pages (#4460)", () => {
       if (req.method() !== "GET" && new URL(req.url()).pathname.startsWith("/api/sessions/sess-a")) {
         writes.push(`${req.method()} ${new URL(req.url()).pathname}`);
       }
-    });
-    // Not in the sandboxed page frame, which has no storage.
-    await page.addInitScript(() => {
-      if (window === window.top) localStorage.setItem("aoe-plugin-page-split:acme.kit/board", "true");
     });
 
     await page.goto("/plugins/acme.kit/board?session=sess-a");
