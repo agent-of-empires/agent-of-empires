@@ -9,6 +9,7 @@ import { usePluginUiEntries, usePluginUiPoke } from "../../lib/pluginUiContext";
 import {
   byOrder,
   chipEntries,
+  entryKey,
   entryText,
   entryTone,
   globalEntries,
@@ -32,20 +33,14 @@ export interface ComposerActionSnapshot {
   selectionEnd: number;
 }
 
-const entryKey = (e: PluginUiEntry) => JSON.stringify([e.plugin_id, e.slot, e.id, e.session_id ?? null]);
-
 /** An entry is a single badge or an `items` list; `items: []` clears it. */
-function EntryBadge({ entry }: { entry: PluginUiEntry }) {
+export function EntryBadge({ entry }: { entry: PluginUiEntry }) {
   const items = objectList(entry.payload, "items");
   return items ? (
-    <BadgeItems items={items} slot={entry.slot} pluginId={entry.plugin_id} />
+    <BadgeItems items={items} slot={entry.slot} pluginId={entry.plugin_id} stateKey={entryKey(entry)} />
   ) : (
     <BadgeChip item={entry.payload} slot={entry.slot} pluginId={entry.plugin_id} />
   );
-}
-
-export function PluginStatusBarSegments() {
-  return chipEntries(usePluginUiEntries(), "status-bar").map((e) => <EntryBadge key={entryKey(e)} entry={e} />);
 }
 
 export function PluginHeaderStartSegments() {

@@ -252,6 +252,13 @@ impl<S: BroadcastSink> Supervisor<S> {
         }))
     }
 
+    async fn adapter_to_install(&self, config: &SpawnConfig) -> Option<&'static str> {
+        if !self.installs_adapters {
+            return None;
+        }
+        crate::acp::acp_client::adapter_needing_setup(config).await
+    }
+
     /// Spawn body, run under the reservation from `begin_resume`.
     pub(crate) async fn spawn_inner(
         &self,
@@ -264,6 +271,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         {
             return Err(SupervisorError::NativeStoreUnavailable);
         }
+        self.sink.launch_started(&req.session_id);
         let lease = reservation.lease().clone();
         if req.launch_admission.is_none() {
             match await_resume_to_completion(
@@ -312,6 +320,51 @@ impl<S: BroadcastSink> Supervisor<S> {
                 return Err(self.cancelled_spawn(&lease).await);
             }
         };
+        if let Some(adapter) = self.adapter_to_install(&config).await {
+            if reservation.cancellation().is_cancelled() {
+                drop(warmup_guard);
+                return Err(self.cancelled_spawn(&lease).await);
+            }
+            // A missing agent CLI fails the start anyway, so check it before downloading.
+            if let Err(error) = crate::acp::acp_client::inject_agent_cli_env(&mut config) {
+                publish_rejection(&error, |event| {
+                    self.publish_next(session_id, &event);
+                });
+                return Err(SupervisorError::Acp(error));
+            }
+            let notice = |severity: &str, title: String| Event::SessionNotice {
+                severity: severity.into(),
+                title,
+                description: None,
+                key: Some(crate::acp::state::ADAPTER_SETUP_NOTICE_KEY.into()),
+            };
+            self.publish_next(
+                session_id,
+                &notice("info", format!("Installing {adapter}…")),
+            );
+            // Dropping the install on Stop is safe: the blocking npm run finishes on its own
+            // timeout, and the install lock serializes whatever starts next.
+            let install = crate::acp::acp_client::install_pinned_adapter(adapter);
+            match await_resume(reservation.cancellation(), install).await {
+                Ok(Ok(())) => {
+                    self.publish_next(session_id, &notice("info", format!("Installed {adapter}.")));
+                }
+                Ok(Err(error)) => {
+                    let failed = notice("error", format!("Couldn't install {adapter}."));
+                    self.publish_next(session_id, &failed);
+                    publish_rejection(&error, |event| {
+                        self.publish_next(session_id, &event);
+                    });
+                    return Err(SupervisorError::Acp(error));
+                }
+                Err(()) => {
+                    let stopped = notice("info", format!("Stopped installing {adapter}."));
+                    self.publish_next(session_id, &stopped);
+                    drop(warmup_guard);
+                    return Err(self.cancelled_spawn(&lease).await);
+                }
+            }
+        }
         if !config.uses_native_prime() {
             lease.record_prime(crate::acp::runner_lifecycle::PrimeOwnership::NotPrime);
         }
@@ -437,6 +490,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         info!(target: "acp.supervisor", session = %session_id, "structured view worker spawned");
         lock_recover(&self.incompatible_binaries).remove(session_id);
 
+        let container = enabled_container(config.sandbox_info.as_ref());
         let kind = WorkerKind::Runner {
             spawn_config: Box::new(config),
         };
@@ -446,7 +500,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 reservation,
                 client,
                 inbound,
-                (identity, context_reset),
+                (identity, context_reset, container),
                 kind,
             )
             .await?;
@@ -730,10 +784,14 @@ impl<S: BroadcastSink> Supervisor<S> {
         reservation: ResumeReservation,
         client: Arc<AcpClient>,
         inbound: mpsc::Receiver<Event>,
-        installation: (Option<RunnerIdentity>, Option<PendingContextReset>),
+        installation: (
+            Option<RunnerIdentity>,
+            Option<PendingContextReset>,
+            Option<String>,
+        ),
         kind: WorkerKind,
     ) -> Result<Arc<AcpClient>, SupervisorError> {
-        let (identity, context_reset) = installation;
+        let (identity, context_reset, container) = installation;
         let lease = reservation.lease().clone();
         let mut workers = self.workers.lock().await;
         if worker_registry::stop_requested(session_id) {
@@ -812,6 +870,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 kind,
                 launch_epoch: lease.epoch(),
                 lease,
+                container,
             },
         );
         drop(workers);
@@ -989,6 +1048,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         )
         .await?;
         admit_durable_launch(admission.as_ref(), &session_id).await?;
+        reservation.lease().set_admission(admission.clone());
         let identity = RunnerIdentity::from_record(&record);
 
         let agent_key = if record.agent_key.is_empty() {
@@ -1126,12 +1186,13 @@ impl<S: BroadcastSink> Supervisor<S> {
             self.reap_failed_launch(&lease).await;
             return Err(refused);
         }
+        let container = enabled_container(sandbox.as_ref().map(|(info, _)| info));
         self.install_worker(
             &session_id,
             reservation,
             client,
             inbound,
-            (Some(identity), context_reset),
+            (Some(identity), context_reset, container),
             WorkerKind::Attached,
         )
         .await?;
@@ -1147,6 +1208,12 @@ impl<S: BroadcastSink> Supervisor<S> {
         );
         Ok(())
     }
+}
+
+pub(crate) fn enabled_container(sandbox: Option<&SandboxInfo>) -> Option<String> {
+    sandbox
+        .filter(|sandbox| sandbox.enabled)
+        .map(|sandbox| sandbox.container_name.clone())
 }
 
 /// Whether a launch failure comes from a proxy that never produced a valid hello. A launch
@@ -1242,6 +1309,27 @@ pub(super) fn publish_rejection(err: &AcpError, mut publish: impl FnMut(Event)) 
             });
             publish(Event::startup_error(payload.message.clone()));
         }
+        AcpError::AgentCliMissing { agent, .. } => publish(Event::AgentStartupError {
+            message: err.to_string(),
+            cause: Some(crate::acp::state::StartupCause::AgentCliMissing {
+                agent: agent.clone(),
+            }),
+        }),
+        AcpError::AdapterUnavailable {
+            adapter, reason, ..
+        } => publish(Event::AgentStartupError {
+            message: err.to_string(),
+            cause: Some(crate::acp::state::StartupCause::AdapterUnavailable {
+                adapter: adapter.clone(),
+                reason: *reason,
+            }),
+        }),
+        AcpError::AdapterSetup { adapter, .. } => publish(Event::AgentStartupError {
+            message: err.to_string(),
+            cause: Some(crate::acp::state::StartupCause::AdapterSetupFailed {
+                adapter: adapter.clone(),
+            }),
+        }),
         // The provider limit parks the session rather than reporting a crash.
         AcpError::RateLimited(info) => {
             publish(Event::RateLimit {
@@ -1249,6 +1337,7 @@ pub(super) fn publish_rejection(err: &AcpError, mut publish: impl FnMut(Event)) 
             });
             publish(Event::Stopped {
                 reason: "rate_limited".into(),
+                initiator: None,
             });
         }
         _ => return false,
@@ -1820,6 +1909,7 @@ pub(super) async fn resolve_mcp_servers(
         cwd: paths.cwd,
         plugin_served: Vec::new(),
         unreachable_notified: Vec::new(),
+        ignores_mcp_servers: crate::acp::agent_profiles::resolve(adapter).ignores_mcp_servers,
         toggles: toggles.clone(),
     };
     (ctx.plugin_served, ctx.unreachable_notified) =
@@ -3181,6 +3271,86 @@ time.sleep(60)
             !explicit,
             "a resolved default effort must not read as a session pin"
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_worker_handle_names_the_container_of_an_enabled_sandbox() {
+        let _home = isolate_home();
+        let disabled = SandboxInfo {
+            enabled: false,
+            ..sandbox_info()
+        };
+        let cases = [
+            ("enabled", Some(sandbox_info()), Some("aoe-test-sandbox")),
+            ("disabled", Some(disabled), None),
+            ("no sandbox", None, None),
+        ];
+        for (name, sandbox, want) in cases {
+            let spawned_id = format!("s-spawn-container-{}", name.replace(' ', "-"));
+            let control = Arc::new(FakeProcessControl::default());
+            control.alive(4343);
+            let gate = Gate::default();
+            let sup = Arc::new(
+                Supervisor::new(VecSink::new())
+                    .with_process_control(control)
+                    .with_launcher(gated_launcher(&gate, 4343)),
+            );
+            let mut req = spawn_request(&spawned_id);
+            req.sandbox_info = sandbox.clone();
+            if let Some(info) = sandbox.as_ref().filter(|info| info.enabled) {
+                seed_sandboxed_row(&spawned_id, info);
+            }
+            let mut spawner = tokio::spawn({
+                let sup = Arc::clone(&sup);
+                async move {
+                    sup.spawn(
+                        req,
+                        crate::process::worker_registry::ResumeAuthority::Explicit,
+                    )
+                    .await
+                }
+            });
+            tokio::select! {
+                _ = gate.entered.notified() => gate.open.notify_one(),
+                ended = &mut spawner => panic!("spawned, {name}: ended before the launch: {ended:?}"),
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(5), spawner)
+                .await
+                .expect("the spawn finishes")
+                .unwrap()
+                .expect("spawn");
+            let spawned = sup
+                .workers
+                .lock()
+                .await
+                .get(&spawned_id)
+                .map(|handle| handle.container.clone())
+                .expect("worker installed");
+            assert_eq!(spawned.as_deref(), want, "spawned, {name}");
+
+            let attached_id = format!("s-attach-container-{}", name.replace(' ', "-"));
+            let fixture = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                attach_with_orphaned_background_agent_in(
+                    &attached_id,
+                    "",
+                    None,
+                    sandbox.map(|info| (info, std::env::temp_dir())),
+                ),
+            )
+            .await
+            .expect("the attach finishes");
+            let attached = fixture
+                .supervisor
+                .workers
+                .lock()
+                .await
+                .get(&attached_id)
+                .map(|handle| handle.container.clone())
+                .expect("worker installed");
+            assert_eq!(attached.as_deref(), want, "attached, {name}");
+        }
     }
 
     /// #4116: the handshake holds no lifecycle lock, so an archive (which a TUI takes on its
@@ -4879,10 +5049,14 @@ time.sleep(60)
                     .map(|(plugin, text)| (plugin, text.contains("does not expand")))
                     .collect();
                 skipped.sort();
+                let told: Vec<(String, bool)> = if agent == "pi" {
+                    Vec::new()
+                } else {
+                    vec![("acme.a".to_string(), true), ("acme.b".to_string(), true)]
+                };
                 assert_eq!(
-                    skipped,
-                    [("acme.a".to_string(), true), ("acme.b".to_string(), true)],
-                    "{agent}: each plugin is told its servers were skipped"
+                    skipped, told,
+                    "{agent}: each plugin is told its servers were skipped, unless the adapter ignores servers"
                 );
             }
             let requests = rewriter.requests.lock().unwrap();
@@ -6128,6 +6302,32 @@ time.sleep(60)
         output_file: &str,
         open_task: Option<&str>,
     ) -> AttachBackgroundAgentFixture {
+        attach_with_orphaned_background_agent_in(session_id, output_file, open_task, None).await
+    }
+
+    /// Stores a sandboxed session whose native content is ready to launch.
+    fn seed_sandboxed_row(session_id: &str, sandbox: &SandboxInfo) {
+        let mut row = crate::session::Instance::new(session_id, "/tmp");
+        row.id = session_id.into();
+        row.tool = "claude-code".into();
+        row.sandbox_info = Some(sandbox.clone());
+        drop(crate::migrations::v033_isolate_sandbox_content::admit_fresh_instance(&row).unwrap());
+        crate::session::Storage::new_unwatched("default")
+            .unwrap()
+            .update(|rows, _| {
+                rows.push(row);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// As [`attach_with_orphaned_background_agent`], for a session with this sandbox.
+    async fn attach_with_orphaned_background_agent_in(
+        session_id: &str,
+        output_file: &str,
+        open_task: Option<&str>,
+        sandbox: Option<(SandboxInfo, PathBuf)>,
+    ) -> AttachBackgroundAgentFixture {
         use crate::acp::control_protocol::{self, ControlBody};
         use crate::acp::state::BackgroundAgentStatus;
         use std::os::unix::process::CommandExt as _;
@@ -6276,6 +6476,9 @@ time.sleep(60)
         }
         worker_registry::save(&record).unwrap();
 
+        if let Some((info, _)) = sandbox.as_ref().filter(|(info, _)| info.enabled) {
+            seed_sandboxed_row(session_id, info);
+        }
         let sup = Supervisor::new(sink);
         sup.hydrate_seqs(store.all_session_seqs());
         let fixture = AttachBackgroundAgentFixture {
@@ -6295,7 +6498,7 @@ time.sleep(60)
                 fixture._tmp.path().to_path_buf(),
                 vec![],
                 false,
-                None,
+                sandbox,
             ),
         )
         .await
@@ -6628,7 +6831,7 @@ time.sleep(60)
             let stops: Vec<_> = events
                 .iter()
                 .filter_map(|(_, event)| match event {
-                    Event::Stopped { reason } => Some(reason.as_str()),
+                    Event::Stopped { reason, .. } => Some(reason.as_str()),
                     _ => None,
                 })
                 .collect();

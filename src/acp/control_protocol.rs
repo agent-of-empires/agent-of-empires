@@ -33,10 +33,7 @@ pub const MAX_CONTROL_QUEUE_BYTES: usize = 128 * 1024 * 1024;
 #[notification(method = "_aoe/session_replayed")]
 pub struct SessionReplayed {}
 
-/// Daemon-minted notification written after a local prompt's completion.
-///
-/// The crate handles notifications in order, so the waiter resolves only after
-/// the updates the agent sent before its reply have been applied.
+/// Daemon-minted completion barrier, ordered behind preceding SDK notifications.
 #[derive(
     Debug, Clone, Default, Serialize, Deserialize, agent_client_protocol::JsonRpcNotification,
 )]
@@ -100,7 +97,12 @@ pub enum ControlBody {
     /// The agent answered a [`ControlBody::AgentCall`] with an error
     /// envelope, or the runner could not complete it (agent gone, deadline
     /// expired).
-    AgentError { call_id: u64, error: JsonRpcError },
+    AgentError {
+        call_id: u64,
+        error: JsonRpcError,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<AgentErrorOrigin>,
+    },
 
     // ---- daemon -> runner ----
     /// First frame the daemon sends after [`ControlBody::Hello`],
@@ -141,6 +143,13 @@ pub enum ControlBody {
     },
     /// The daemon could not service a [`ControlBody::ServerCall`].
     ServerError { call_id: u64, error: JsonRpcError },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentErrorOrigin {
+    Adapter,
+    Runner,
 }
 
 /// A JSON-RPC error object.
@@ -362,6 +371,7 @@ mod tests {
                     message: "gone".into(),
                     data: Some(serde_json::json!({"errorKind": "rate_limit"})),
                 },
+                origin: Some(AgentErrorOrigin::Runner),
             },
         ] {
             assert_eq!(roundtrip(body.clone()), body);

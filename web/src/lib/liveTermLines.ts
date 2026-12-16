@@ -162,7 +162,7 @@ const ENDS_IN_URL = /https?:\/\/\S+$/;
 const OPEN_TAIL = /^\S+$/;
 const INDENT = /^ */;
 // A continuation opens on a URL character and not on a second URL, so borders and adjacent links stay apart.
-const URL_TAIL_START = /^(?!https?:\/\/)[\w\-.~:/?#[\]@!$&'()*+,;=%]/;
+const URL_TAIL_START = /^(?!https?:\/\/)[\p{L}\p{N}_\-.~:/?#[\]@!$&'()*+,;=%]/u;
 // Trimmed row widths by parsed row, which keeps its identity across frames.
 const trimmedWidths = new WeakMap<AnsiSegment[], number>();
 

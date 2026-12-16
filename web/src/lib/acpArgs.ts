@@ -1,9 +1,11 @@
 // Helpers for tool-call `args_preview`, usually but not always a JSON object.
 
-/** Null unless the input parses to a non-array object. */
-export function parseJsonObject(s: string): Record<string, unknown> | null {
+import { parseExact } from "./toolPayload";
+
+/** Null unless the input parses to a non-array object. `exact` keeps big numbers' digits for re-serialising. */
+export function parseJsonObject(s: string, exact = false): Record<string, unknown> | null {
   try {
-    const v = JSON.parse(s);
+    const v = exact ? parseExact(s) : JSON.parse(s);
     return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
   } catch {
     return null;

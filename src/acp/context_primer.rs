@@ -94,6 +94,7 @@ struct Turn {
     tool_order: Vec<String>,
     tools: HashMap<String, ToolSummary>,
     plan_lines: Vec<String>,
+    interaction_requested: bool,
 }
 
 #[derive(Debug)]
@@ -196,10 +197,17 @@ fn fold_turns(events: &[(u64, Event)], before_seq: Option<u64>) -> Folded {
                     .plan_lines
                     .push(format!("Todos: {}/{} completed", done, todos.len()));
             }
-            Event::Stopped { reason } => {
+            Event::ApprovalRequested { .. } | Event::ElicitationRequested { .. } => {
+                if let Some(turn) = &mut current {
+                    turn.interaction_requested = true;
+                }
+                continue;
+            }
+            Event::Stopped { reason, .. } => {
                 turns.extend(current.take());
-                ended_non_success =
-                    reason == "rate_limited" || reason == RATE_LIMIT_EXHAUSTED_RETRIES_REASON;
+                ended_non_success = reason == "rate_limited"
+                    || reason == RATE_LIMIT_EXHAUSTED_RETRIES_REASON
+                    || reason == "prompt_failed";
             }
             Event::AgentStartupError { .. } => {
                 turns.extend(current.take());
@@ -231,6 +239,7 @@ pub fn build_context_primer(events: &[(u64, Event)], opts: PrimerOptions) -> Con
             last.assistant_text.is_empty()
                 && last.tool_order.is_empty()
                 && last.plan_lines.is_empty()
+                && !last.interaction_requested
                 && !last.user_text.is_empty()
         });
     let unprocessed_prompt = unprocessed.then(|| turns.pop().expect("checked").user_text);
@@ -637,6 +646,33 @@ mod tests {
                 vec![user("Refactor it."), startup_error],
                 Some("Refactor it."),
                 0,
+            ),
+            (
+                vec![user("explicit request failed"), stopped("prompt_failed")],
+                Some("explicit request failed"),
+                0,
+            ),
+            (
+                vec![
+                    user("prompt with a question"),
+                    Event::ElicitationRequested {
+                        elicitation: crate::acp::elicitations::Elicitation {
+                            nonce: Nonce::new(),
+                            message: "Choose an option".into(),
+                            title: None,
+                            description: None,
+                            tool_call_id: None,
+                            kind: crate::acp::elicitations::ElicitationKind::Form {
+                                questions: Vec::new(),
+                            },
+                            requested_at: Timestamp::now(),
+                            resolved: None,
+                        },
+                    },
+                    stopped("prompt_failed"),
+                ],
+                None,
+                1,
             ),
             (
                 vec![

@@ -69,6 +69,23 @@ pub fn build_test_app_state(prior: Vec<Instance>) -> Arc<AppState> {
     build_test_app_state_with_policy(prior, Vec::new(), Vec::new(), None)
 }
 
+/// Sandboxes the session, in memory and on disk, with a runtime that says its container is gone.
+#[cfg(all(test, unix))]
+pub(crate) async fn sandbox_without_its_container(
+    state: &Arc<AppState>,
+    home: &std::path::Path,
+    id: &str,
+) -> crate::session::test_support::EnvGuard {
+    for inst in state.instances.write().await.iter_mut() {
+        if inst.id == id {
+            let shared = crate::session::test_support::sandbox_needing_login(home, inst);
+            crate::session::test_support::write_fake_shared_credential(&shared);
+        }
+    }
+    seed_native_rows_for_test(state).await;
+    crate::session::test_support::missing_container_runtime(home).0
+}
+
 /// Like [`build_test_app_state`] but with CityHall client mode on, so route
 /// tests can assert the mode's 403/400 guards fire (#7).
 pub fn build_test_app_state_cityhall(prior: Vec<Instance>) -> Arc<AppState> {
@@ -245,6 +262,7 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
             event_store: event_store.clone(),
             control_cache: acp_control_cache.clone(),
         },
+        tokio_util::sync::CancellationToken::new(),
     ));
     let shutdown = session_service.work.shutdown.clone();
     let mut state = AppState {
@@ -287,6 +305,7 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
         allowed_origins,
         instance_locks,
         idempotency_locks,
+        access_requests: Default::default(),
         create_progress: Default::default(),
         list_sessions_resolver_misses: std::sync::atomic::AtomicUsize::new(0),
         session_cfg_store: Default::default(),
@@ -375,6 +394,17 @@ pub async fn accept_runtime_read_cache_for_test(state: &Arc<AppState>) {
         Default::default(),
     )
     .await;
+}
+
+/// Wait for work the daemon deferred, such as a dropped handoff's lifecycle release, so a
+/// following disk read and its epoch describe settled state.
+pub async fn drain_runtime_work_for_test(state: &Arc<AppState>) {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        state.runtime.work.drain(),
+    )
+    .await
+    .expect("deferred runtime work did not settle within 10 seconds");
 }
 
 pub async fn drain_session_id_updates_for_test(state: &Arc<AppState>) {

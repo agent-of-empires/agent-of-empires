@@ -423,7 +423,7 @@ pub(super) const CITYHALL_MUTATION_ALLOW: &[(&str, &str)] = &[
     ("POST", "/api/sessions/{id}/acp/elicitations/{nonce}"),
     // Server-owned prompt queue.
     ("POST", "/api/sessions/{id}/queue"),
-    ("DELETE", "/api/sessions/{id}/queue"),
+    ("PATCH", "/api/sessions/{id}/queue"),
     ("PATCH", "/api/sessions/{id}/queue/{promptId}"),
     ("DELETE", "/api/sessions/{id}/queue/{promptId}"),
     // Curated settings surfaces (the handlers field-filter / strip color-mode).
@@ -476,6 +476,8 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("POST", "/api/sessions/creation-trust"),
     ("POST", "/api/sessions/empty-trash"),
     ("PATCH", "/api/sessions/{id}/mcp-access"),
+    ("POST", "/api/sessions/{id}/access-request"),
+    ("DELETE", "/api/sessions/{id}/mcp-links/{peer}"),
     ("POST", "/api/sessions/{id}/restart"),
     ("POST", "/api/sessions/{id}/recreate-container"),
     ("POST", "/api/sessions/{id}/tools/ensure"),
@@ -483,6 +485,7 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     // Terminal surface.
     ("POST", "/api/sessions/{id}/ensure"),
     ("POST", "/api/sessions/{id}/send"),
+    ("POST", "/api/sessions/{id}/stop-terminal"),
     ("POST", "/api/sessions/{id}/terminal"),
     ("DELETE", "/api/sessions/{id}/terminal"),
     ("POST", "/api/sessions/{id}/container-terminal"),
@@ -545,6 +548,7 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("POST", "/api/plugins/{id}/uninstall"),
     ("POST", "/api/plugins/{id}/update/apply"),
     ("POST", "/api/plugins/{id}/update/dismiss"),
+    ("POST", "/api/plugins/agent-extensions/decision"),
     ("POST", "/api/plugins/commands/{fqid}/invoke"),
     // Plugin suggestions.
     ("POST", "/api/suggestions/refresh"),
@@ -568,7 +572,6 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("POST", "/api/sessions/{id}/acp/disable"),
     ("POST", "/api/sessions/{id}/acp/enable"),
     ("POST", "/api/sessions/{id}/acp/install-agent"),
-    ("POST", "/api/acp/agents/{agent}/install"),
     ("POST", "/api/sessions/{id}/acp/mode"),
     ("POST", "/api/sessions/{id}/acp/spawn"),
     ("POST", "/api/sessions/{id}/acp/restart"),
@@ -1258,6 +1261,44 @@ mod tests {
             failures.is_empty(),
             "CityHall route classification is not exhaustive:\n{}",
             failures.join("\n")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn cityhall_blocks_terminal_stop_before_body_extraction() {
+        use tower::ServiceExt;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = test_support::build_test_app_state_with_policy_configured(
+            Vec::new(),
+            vec!["localhost".into()],
+            Vec::new(),
+            None,
+            |state| state.cityhall_mode = true,
+        );
+        let response = test_support::build_router_for_test(state)
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/sessions/missing/stop-terminal")
+                    .header("host", "localhost")
+                    .header("content-type", "application/json")
+                    .extension(axum::extract::ConnectInfo(
+                        crate::server::peer::ConnectionPeer::UnixOwner {
+                            uid: nix::unistd::geteuid().as_raw(),
+                        },
+                    ))
+                    .body(axum::body::Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(
+            response.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "cityhall_mode"
         );
     }
 
@@ -2207,6 +2248,12 @@ mod tests {
         ("POST", "/api/passkeys/register/finish", Elevation::Elevated, "{}"),
         ("POST", "/api/passkeys/register/start", Elevation::Elevated, "{}"),
         ("DELETE", "/api/passkeys/{id}", Elevation::Elevated, "{}"),
+        (
+            "POST",
+            "/api/plugins/agent-extensions/decision",
+            Elevation::Elevated,
+            "{\"plugin_id\":\"p\",\"plugin_version\":\"1\",\"tool\":\"claude\",\"profile\":\"default\",\"action\":\"skip\"}",
+        ),
         ("POST", "/api/plugins/commands/{fqid}/invoke", Elevation::NotElevated, "{}"),
         ("POST", "/api/plugins/install", Elevation::Elevated, "{\"source\":\"s\",\"expected_fingerprint\":\"f\"}"),
         ("POST", "/api/plugins/install/preview", Elevation::NotElevated, "{}"),
@@ -2260,7 +2307,6 @@ mod tests {
         ("POST", "/api/sessions/{id}/acp/enable", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/acp/force_end_turn", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/acp/install-agent", Elevation::NotElevated, "{}"),
-        ("POST", "/api/acp/agents/{agent}/install", Elevation::Elevated, "{}"),
         ("POST", "/api/sessions/{id}/acp/mode", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/acp/prompt", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/acp/prompt/diff-comments", Elevation::NotElevated, "{}"),
@@ -2280,12 +2326,19 @@ mod tests {
         ("PATCH", "/api/sessions/{id}/group", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/ignored", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/mcp-access", Elevation::Elevated, "{}"),
+        (
+            "POST",
+            "/api/sessions/{id}/access-request",
+            Elevation::Elevated,
+            r#"{"request_id":1,"accept":true}"#,
+        ),
+        ("DELETE", "/api/sessions/{id}/mcp-links/{peer}", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/notifications", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/paste-image", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/pin", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/projects", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/purge/abandon", Elevation::NotElevated, "{}"),
-        ("DELETE", "/api/sessions/{id}/queue", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/sessions/{id}/queue", Elevation::NotElevated, r#"{"remove_ids":[]}"#),
         ("POST", "/api/sessions/{id}/queue", Elevation::NotElevated, "{}"),
         ("DELETE", "/api/sessions/{id}/queue/{promptId}", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/queue/{promptId}", Elevation::NotElevated, "{}"),
@@ -2298,6 +2351,7 @@ mod tests {
         ("PATCH", "/api/sessions/{id}/snooze", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/start", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/stop", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/stop-terminal", Elevation::NotElevated, "{\"expected_profile\":\"default\"}"),
         ("POST", "/api/sessions/{id}/summarize", Elevation::NotElevated, "{}"),
         ("DELETE", "/api/sessions/{id}/terminal", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/terminal", Elevation::NotElevated, "{}"),
@@ -2397,6 +2451,15 @@ mod tests {
             None,
             |state| state.login_manager = login_manager.clone(),
         );
+        let epoch = state
+            .runtime
+            .publish(&state)
+            .await
+            .unwrap()
+            .value
+            .cursor
+            .epoch
+            .clone();
         let app = test_support::build_router_for_test(state);
 
         let mut failures = Vec::new();
@@ -2427,6 +2490,7 @@ mod tests {
                 .uri(&uri)
                 .header("host", "localhost")
                 .header("origin", "http://localhost:8080")
+                .header(crate::daemon::RUNTIME_EPOCH_HEADER, &epoch)
                 .header("content-type", "application/json")
                 .header("cookie", format!("aoe_session={session}"))
                 .header("x-aoe-device-binding", &binding_header)

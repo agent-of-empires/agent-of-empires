@@ -63,6 +63,8 @@ export function byOrder(entries: PluginUiEntry[]): PluginUiEntry[] {
   return entries.sort((a, b) => order(a) - order(b));
 }
 
+export const entryKey = (e: PluginUiEntry) => JSON.stringify([e.plugin_id, e.slot, e.id, e.session_id ?? null]);
+
 export function chipEntries(entries: PluginUiEntry[], slot: PluginUiSlot): PluginUiEntry[] {
   return byOrder(globalEntries(entries, slot));
 }

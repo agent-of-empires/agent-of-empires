@@ -1612,6 +1612,71 @@ fn a_started_suggestion_opens_the_prefilled_dialog_and_leaves_the_pane() {
 
 #[test]
 #[serial]
+fn every_dialog_opens_when_the_only_agent_is_declared_in_another_profile() {
+    use crate::tui::home::bindings::ActionId;
+
+    type Open = fn(&mut HomeView);
+    type Opened = fn(&HomeView) -> bool;
+    let cases: [(&str, Open, Opened); 5] = [
+        (
+            "new session",
+            |view| view.open_new_session_dialog(),
+            |view| view.new_dialog.is_some(),
+        ),
+        (
+            "new from selection",
+            |view| {
+                view.run_action(ActionId::NewFromSelection, None);
+            },
+            |view| view.new_dialog.is_some(),
+        ),
+        (
+            "fork",
+            |view| view.open_fork_from_selection(),
+            |view| view.new_dialog.is_some(),
+        ),
+        (
+            "restart",
+            |view| {
+                view.run_action(ActionId::Restart, None);
+            },
+            |view| view.restart_dialog.is_some(),
+        ),
+        (
+            "suggestion",
+            |view| {
+                let home = std::env::var("HOME").unwrap();
+                let project =
+                    crate::session::test_support::project_dir(std::path::Path::new(&home));
+                view.start_suggestion(start_for_test(&project));
+            },
+            |view| view.new_dialog.is_some(),
+        ),
+    ];
+
+    for (case, open, opened) in cases {
+        let mut env = create_test_env_empty();
+        crate::session::test_support::declare_profile_agents("elsewhere", &["acct-agent"], None);
+        env.view
+            .set_available_tools(AvailableTools::with_tools(&[]));
+        let parent = observed_fork_parent("claude");
+        assert_eq!(parent.source_profile, "test");
+        let id = parent.id.clone();
+        env.view.add_instance(parent);
+        env.view.selected_session = Some(id);
+
+        open(&mut env.view);
+
+        assert!(
+            env.view.no_agents_dialog.is_none(),
+            "{case}: the no-agents message must not open"
+        );
+        assert!(opened(&env.view), "{case}: the dialog opens");
+    }
+}
+
+#[test]
+#[serial]
 fn a_blocked_suggestion_start_keeps_the_view_open_with_the_reason() {
     let mut env = create_test_env_empty();
     env.view.creating_stub_id = Some("pending".to_string());
@@ -1776,6 +1841,26 @@ fn telemetry_ask_omits_a_key_hint_home_binds_elsewhere() {
     keybinds::install(keybinds::Keymap::default());
 }
 
+#[test]
+#[serial]
+fn telemetry_ask_hint_and_key_agree_on_a_plus_home_binds_without_an_active_search() {
+    let mut env = create_test_env_with_sessions(1);
+    rebind_home_key_to_search_next("+");
+    assert!(env.view.home_takes_char('+'));
+    env.view.ask_telemetry();
+    let shown = render_home_to_string(&mut env.view, 120, 24);
+    let row = shown
+        .lines()
+        .find(|line| line.contains("Share anonymous usage counts?"))
+        .unwrap();
+    assert!(row.contains("share · - no"), "{row}");
+    assert!(!row.contains("+ share"), "{row}");
+
+    env.view.handle_key(key(KeyCode::Char('+')), None);
+    assert!(env.view.telemetry_ask, "the key must not answer");
+    restore_default_keybinds();
+}
+
 /// The line is answered only while it is on screen: live send relays `+` and `-` to the
 /// agent, so it hides the line, and keys ignore a line that was not drawn.
 #[test]
@@ -1859,4 +1944,298 @@ fn telemetry_ask_keeps_both_answers_on_a_narrow_row() {
         })
         .collect();
     assert_eq!(answers, [true, false]);
+}
+
+fn setting_notice(key: &str, from: &str, to: &str) -> crate::session::config::SettingNotice {
+    crate::session::config::SettingNotice {
+        key: key.to_string(),
+        from: from.to_string(),
+        to: to.to_string(),
+        version: "1.28.0".to_string(),
+    }
+}
+
+fn attach_mode_notice() -> crate::session::config::SettingNotice {
+    setting_notice("session.default_attach_mode", "tmux", "live_send")
+}
+
+fn show_pending_notices(env: &mut TestEnv, notices: Vec<crate::session::config::SettingNotice>) {
+    crate::session::update_app_state(|state| state.setting_notices = notices.clone()).unwrap();
+    env.view.show_setting_notices(notices);
+}
+
+fn pending_notice_keys() -> Vec<String> {
+    crate::session::config::AppStateConfig::load()
+        .unwrap()
+        .setting_notices
+        .into_iter()
+        .map(|notice| notice.key)
+        .collect()
+}
+
+fn dismiss_cell(shown: &str) -> Option<(u16, u16)> {
+    shown.lines().enumerate().find_map(|(row, line)| {
+        let col = line.find("dismiss").map(|at| line[..at].chars().count())?;
+        Some((col as u16, row as u16))
+    })
+}
+
+fn rebind_home_key_to_search_next(key: &str) {
+    use crate::tui::home::keybinds;
+    let config = crate::session::Config {
+        keybinds: [("search-next".to_string(), vec![key.to_string()])].into(),
+        ..Default::default()
+    };
+    let (keymap, warnings) = keybinds::from_config(&config);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    keybinds::install(keymap);
+}
+
+fn restore_default_keybinds() {
+    crate::tui::home::keybinds::install(crate::tui::home::keybinds::Keymap::default());
+}
+
+#[test]
+#[serial]
+fn setting_notice_names_the_setting_both_values_the_release_and_the_category() {
+    for (from, from_shown) in [("tmux", "Tmux"), ("legacy_mode", "legacy_mode")] {
+        let mut env = create_test_env_with_sessions(1);
+        let notice = setting_notice("session.default_attach_mode", from, "live_send");
+        show_pending_notices(&mut env, vec![notice]);
+        let shown = render_home_to_string(&mut env.view, 200, 24);
+        let row = shown
+            .lines()
+            .find(|line| line.contains("Open a Session with"))
+            .unwrap_or_else(|| panic!("{from}: no notice line in\n{shown}"));
+        for part in [
+            "session.default_attach_mode",
+            "changed from",
+            from_shown,
+            "Live mode",
+            "1.28.0",
+            "Settings",
+            "Interaction",
+        ] {
+            assert!(row.contains(part), "{from}: {part:?} missing from {row}");
+        }
+    }
+}
+
+#[test]
+#[serial]
+fn setting_notice_for_an_unknown_key_is_skipped_and_the_next_one_shows() {
+    let mut env = create_test_env_with_sessions(1);
+    let unknown = setting_notice("session.no_such_setting", "a", "b");
+    show_pending_notices(&mut env, vec![unknown, attach_mode_notice()]);
+
+    let shown = render_home_to_string(&mut env.view, 200, 24);
+    assert!(shown.contains("Open a Session with"), "{shown}");
+    assert!(!shown.contains("no_such_setting"));
+    assert_eq!(
+        pending_notice_keys(),
+        ["session.no_such_setting", "session.default_attach_mode"]
+    );
+}
+
+#[test]
+#[serial]
+fn setting_notices_show_oldest_first_and_state_is_empty_after_both_are_dismissed() {
+    let mut env = create_test_env_with_sessions(1);
+    let sidebar = setting_notice("session.sidebar_position", "left", "right");
+    show_pending_notices(&mut env, vec![attach_mode_notice(), sidebar]);
+
+    let first = render_home_to_string(&mut env.view, 200, 24);
+    assert!(first.contains("Open a Session with"), "{first}");
+    assert!(!first.contains("Sidebar position"));
+
+    env.view.handle_key(key(KeyCode::Char('.')), None);
+    env.view.handle_key(key(KeyCode::Char('.')), None);
+    assert_eq!(pending_notice_keys(), ["session.sidebar_position"]);
+    let second = render_home_to_string(&mut env.view, 200, 24);
+    assert!(second.contains("Sidebar position"), "{second}");
+    assert!(!second.contains("Open a Session with"));
+
+    env.view.handle_key(key(KeyCode::Char('.')), None);
+    assert!(pending_notice_keys().is_empty());
+    let last = render_home_to_string(&mut env.view, 200, 24);
+    assert!(!last.contains("Sidebar position"));
+    assert!(!last.contains("Open a Session with"));
+}
+
+#[test]
+#[serial]
+fn setting_notice_at_80_columns_wraps_onto_two_rows_and_a_click_on_dismiss_dismisses() {
+    let mut env = create_test_env_with_sessions(2);
+    assert!(dismiss_cell(&render_home_to_string(&mut env.view, 80, 24)).is_none());
+    show_pending_notices(&mut env, vec![attach_mode_notice()]);
+
+    let shown = render_home_to_string(&mut env.view, 80, 24);
+    let (col, row) = dismiss_cell(&shown).unwrap_or_else(|| panic!("no dismiss in\n{shown}"));
+    let rows: Vec<&str> = shown.lines().collect();
+    assert!(
+        rows[row as usize - 1].contains("Open a Session with"),
+        "{shown}"
+    );
+    assert!(
+        rows[row as usize].contains("Set it back in Settings, Interaction."),
+        "{shown}"
+    );
+    assert!(!env.view.handle_setting_notice_click(col, row + 1));
+    assert_eq!(pending_notice_keys(), ["session.default_attach_mode"]);
+
+    assert!(env.view.handle_setting_notice_click(col, row));
+    assert!(pending_notice_keys().is_empty());
+    assert!(dismiss_cell(&render_home_to_string(&mut env.view, 80, 24)).is_none());
+}
+
+#[test]
+#[serial]
+fn setting_notice_renders_on_rows_too_narrow_for_its_dismiss_control() {
+    for width in [8, 10] {
+        let mut env = create_test_env_with_sessions(1);
+        show_pending_notices(&mut env, vec![attach_mode_notice()]);
+        render_home_to_string(&mut env.view, width, 24);
+    }
+
+    let mut env = create_test_env_with_sessions(1);
+    show_pending_notices(&mut env, vec![attach_mode_notice()]);
+    let shown = render_home_to_string(&mut env.view, 10, 24);
+    let (col, row) = dismiss_cell(&shown).unwrap_or_else(|| panic!("no dismiss in\n{shown}"));
+    let target = env.view.setting_notice_dismiss.expect("dismiss is drawn");
+    assert_eq!(
+        (target.y, target.right()),
+        (row, col + "dismiss".len() as u16)
+    );
+}
+
+#[test]
+#[serial]
+fn setting_notice_dot_key_and_hint_follow_whether_home_binds_dot() {
+    for rebound in [false, true] {
+        restore_default_keybinds();
+        let mut env = create_test_env_with_sessions(1);
+        if rebound {
+            rebind_home_key_to_search_next(".");
+        }
+        assert_eq!(env.view.home_takes_char('.'), rebound);
+        show_pending_notices(&mut env, vec![attach_mode_notice()]);
+
+        let shown = render_home_to_string(&mut env.view, 200, 24);
+        let (col, row) = dismiss_cell(&shown).unwrap_or_else(|| panic!("no dismiss in\n{shown}"));
+        assert_eq!(shown.contains(". dismiss"), !rebound, "{rebound}: hint");
+
+        env.view.handle_key(key(KeyCode::Char('.')), None);
+        assert_eq!(pending_notice_keys().is_empty(), !rebound, "{rebound}: key");
+
+        if rebound {
+            assert!(env.view.handle_setting_notice_click(col, row));
+            assert!(pending_notice_keys().is_empty());
+        }
+    }
+    restore_default_keybinds();
+}
+
+/// Live send relays `.` to the agent, so it hides the line and `.` cannot dismiss it; the
+/// line comes back once live send ends, and a key does not dismiss a line that was not drawn.
+#[test]
+#[serial]
+fn setting_notice_hides_while_live_send_captures_and_keys_do_not_dismiss_it_then() {
+    let mut env = create_test_env_with_sessions(1);
+    show_pending_notices(&mut env, vec![attach_mode_notice()]);
+    env.view.live_send = Some(live_send_state("s1", "one", "aoe_one"));
+
+    let live = render_home_to_string(&mut env.view, 200, 24);
+    assert!(!live.contains("Open a Session with"));
+    assert!(dismiss_cell(&live).is_none());
+    env.view.handle_key(key(KeyCode::Char('.')), None);
+    assert_eq!(pending_notice_keys(), ["session.default_attach_mode"]);
+
+    env.view.live_send = None;
+    env.view.handle_key(key(KeyCode::Char('.')), None);
+    assert_eq!(
+        pending_notice_keys(),
+        ["session.default_attach_mode"],
+        "a key cannot dismiss a line not drawn"
+    );
+
+    let shown = render_home_to_string(&mut env.view, 200, 24);
+    assert!(shown.contains("Open a Session with"), "{shown}");
+    env.view.handle_key(key(KeyCode::Char('.')), None);
+    assert!(pending_notice_keys().is_empty());
+}
+
+/// An answer sent for a companion extension must not create the session after
+/// the form that was waiting for it is gone.
+#[test]
+#[serial]
+fn esc_in_the_form_during_an_extension_install_creates_no_session() {
+    let mut env = create_test_env_empty();
+    env.view.open_new_session_dialog();
+    let (tx, rx) = std::sync::mpsc::channel();
+    env.view.pending_extension_decision = Some(crate::tui::home::PendingExtensionDecision {
+        result: rx,
+        display_name: "OMP".to_string(),
+        is_update: false,
+        installed: true,
+        data: NewSessionData {
+            path: "/nonexistent/project-for-the-extension-decision".to_string(),
+            tool: "omp".to_string(),
+            ..NewSessionData::default()
+        },
+    });
+
+    env.view.handle_key(key(KeyCode::Esc), None);
+    assert!(env.view.new_dialog.is_none());
+    assert!(
+        env.view.pending_extension_decision.is_none(),
+        "Escape drops the sent answer as it drops a pending offer request"
+    );
+
+    assert!(
+        tx.send(Ok(())).is_err(),
+        "the answer has no receiver left to continue the creation"
+    );
+    env.view.tick_dialog();
+    assert!(
+        env.view.info_dialog.is_none() && env.view.pending_creation.is_none(),
+        "the cancelled answer must not create a session"
+    );
+}
+
+/// A second Enter while the answer is saved must not ask for another offer, which
+/// would open over the created session and create a second one.
+#[test]
+#[serial]
+fn enter_in_the_form_while_an_extension_answer_is_saved_submits_nothing() {
+    for (saving, submits) in [(true, false), (false, true)] {
+        let mut env = create_test_env_empty();
+        crate::session::config::update_config(|config| {
+            config.acp.structured_view = crate::session::config::StructuredView::Off;
+        })
+        .unwrap();
+        crate::session::config::update_app_state(|state| {
+            state.has_acknowledged_agent_hooks = true;
+        })
+        .unwrap();
+        env.view.open_new_session_dialog();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        env.view.pending_extension_decision =
+            saving.then(|| crate::tui::home::PendingExtensionDecision {
+                result: rx,
+                display_name: "OMP".to_string(),
+                is_update: false,
+                installed: true,
+                data: NewSessionData::default(),
+            });
+
+        env.view.handle_key(key(KeyCode::Enter), None);
+
+        assert_eq!(
+            env.view.pending_extension_offer.is_some(),
+            submits,
+            "saving {saving}"
+        );
+        assert_eq!(env.view.pending_extension_decision.is_some(), saving);
+        assert!(env.view.new_dialog.is_some(), "the form stays");
+    }
 }

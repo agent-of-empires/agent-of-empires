@@ -24,7 +24,7 @@ import { sessionWorkspaces } from "../lib/sessionWorkspace";
 import { ProjectsSection } from "./ProjectsSection";
 import { FoldChevron, PlusIcon, StrokeIcon } from "./icons";
 import { OverflowMenu, type OverflowItem } from "./OverflowMenu";
-import { Search, SquarePen, X } from "lucide-react";
+import { Plus, Search, X } from "lucide-react";
 import { usePersistedFlag } from "./usePersistedFlag";
 import { NAV_ITEM, ROWS, onSidebarArrowKey } from "./sidebar/keyboardNav";
 import { newDragClickGuard, useSuppressClickAfterDrag, type DragClickGuard } from "./sidebar/dnd";
@@ -92,7 +92,7 @@ interface Props {
   onOpenChange: (open: boolean) => void;
   onSelect: (workspaceId: string, sessionId: string | null) => void;
   onToggleGroup: (groupId: string) => void;
-  onNew: (prefill?: { group?: string }) => void;
+  onNew: (prefill?: { group?: string; scratch?: boolean }) => void;
   /** Reloads the list once New group has moved its Sessions. */
   onGroupCreated?: () => void;
   /** Opens the command palette from the sidebar's Search row. */
@@ -409,7 +409,13 @@ export function WorkspaceSidebar(props: Props) {
         {/* New session and Search scroll away with the list, as Claude's do; the list's title row, with its list options
             and filters, stays at the top. */}
         <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden">
-          <SidebarNav compact={compact} offline={offline} onNew={() => props.onNew()} onSearch={props.onOpenPalette} />
+          <SidebarNav
+            compact={compact}
+            offline={offline}
+            open={open}
+            onNew={() => props.onNew()}
+            onSearch={props.onOpenPalette}
+          />
           {/* The canvas gradient, fixed to the viewport, so the pinned row matches what it scrolls over. */}
           <div
             ref={padScrollerForPinnedRow}
@@ -610,7 +616,7 @@ export function WorkspaceSidebar(props: Props) {
                 <button
                   onClick={() => props.onNew()}
                   disabled={offline}
-                  className="mt-4 inline-flex items-center gap-1.5 rounded-md bg-brand-600 px-3 py-1.5 text-[13px] md:text-body font-medium text-white hover:bg-brand-500 cursor-pointer transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-brand-600"
+                  className="mt-4 inline-flex items-center gap-1.5 rounded-md bg-brand-600 px-3 py-1.5 text-[13px] md:text-body font-medium text-text-on-brand hover:bg-brand-hover cursor-pointer transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-brand-600"
                 >
                   <PlusIcon size={14} />
                   New session
@@ -697,7 +703,7 @@ export function WorkspaceSidebar(props: Props) {
               data-testid="sidebar-new-session-pill"
               className="md:hidden w-11 h-11 shrink-0 flex items-center justify-center rounded-full bg-text-primary text-surface-950 shadow-(--pill-shadow) cursor-pointer active:scale-95 transition-transform disabled:opacity-40"
             >
-              <SquarePen className="size-[19px]" strokeWidth={1.9} aria-hidden />
+              <Plus className="size-[22px]" strokeWidth={1.9} aria-hidden />
             </button>
           )}
         </div>

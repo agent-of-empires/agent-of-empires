@@ -3,9 +3,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { useRespawnSession } from "../../hooks/useRespawnSession";
 import type { AcpState } from "../../lib/acpTypes";
 import { RATTLES } from "../../lib/rattles";
-import type { RecreateContainer } from "../sidebar/sessionActionTargets";
 import { IntegrationLostBanner } from "./IntegrationLostBanner";
-import { ContainerGoneBanner, type NewSessionLike } from "./ContainerGoneBanner";
 import { BUTTON_SECONDARY_SM, BUTTON_WARNING_SM } from "../../lib/surfaces";
 import { Spinner } from "../Dialog";
 import { WarningStrip } from "../panelParts";
@@ -28,8 +26,6 @@ export function SessionBanners({
   canRestart,
   onRestarted,
   onRestartFailed,
-  recreateContainer,
-  newSession,
 }: {
   sessionId: string;
   /** The session's `tool`, for the sandbox login a startup error offers. */
@@ -41,9 +37,6 @@ export function SessionBanners({
   canRestart: boolean;
   onRestarted?: (epoch: number, retriedError?: string) => void;
   onRestartFailed?: (epoch: number, message: string) => void;
-  recreateContainer: RecreateContainer;
-  /** Opens the wizard for a Session like this one; omitted on a read-only server. */
-  newSession?: NewSessionLike;
   acpWorkerState: "absent" | "resuming" | "running" | "stopping";
   trashedAt: string | null;
   archivedAt: string | null;
@@ -62,21 +55,11 @@ export function SessionBanners({
   });
   const healthy = !state.startupError && !state.integrationLost && !state.workerStopped && !state.workerRestarting;
   const idle = healthy && !state.turnActive;
+  const errorMessage = state.interactionError?.message ?? state.lastError;
   return (
     <>
-      {state.startupError && state.startupCause?.kind === "container_missing" && (
-        <ContainerGoneBanner
-          sessionId={sessionId}
-          message={state.startupError}
-          canRestart={canRestart}
-          recreateContainer={recreateContainer}
-          newSession={newSession}
-          onRestore={onRestore}
-          // As a Retry does, so the startup line replaces the banner until the Agent starts or fails again.
-          onRecreated={() => onRestarted?.(state.restartEpoch, state.startupError ?? "")}
-        />
-      )}
-      {state.startupError && state.startupCause?.kind !== "container_missing" && (
+      {/* A gone container and an incompatible adapter have their own card, which owns recovery. */}
+      {state.startupError && state.startupCause?.kind !== "container_missing" && !state.incompatibleAgent && (
         <StartupErrorBanner
           sessionId={sessionId}
           tool={tool}
@@ -97,7 +80,6 @@ export function SessionBanners({
       {variant === "snoozed" && snoozedUntil && (
         <SnoozedWorkerStoppedBanner sessionId={sessionId} snoozedUntil={snoozedUntil} />
       )}
-      {variant === "generic" && <WorkerStoppedBanner sessionId={sessionId} restartFailure={state.restartFailure} />}
       {state.workerRestarting && !state.startupError && !state.workerStopped && (
         <WorkerRestartingBanner agentUnresponsive={state.agentUnresponsive} agentOrphaned={state.agentOrphaned} />
       )}
@@ -134,7 +116,7 @@ export function SessionBanners({
           Monitoring a background job
         </ChipBanner>
       )}
-      {state.lastError && <InteractionErrorBanner message={state.lastError} onDismiss={dismissError} />}
+      {errorMessage && <InteractionErrorBanner message={errorMessage} onDismiss={dismissError} />}
     </>
   );
 }
@@ -302,8 +284,8 @@ function ChipBanner({
 
 function InteractionErrorBanner({ message, onDismiss }: { message: string; onDismiss: () => void }) {
   return (
-    <WarningStrip title="Action did not complete." onDismiss={onDismiss}>
-      {message}
+    <WarningStrip title="Action did not complete" onDismiss={onDismiss}>
+      <span className="block">{message}</span>
     </WarningStrip>
   );
 }
@@ -407,43 +389,6 @@ function StoppedPanel({
       </div>
       {footer}
     </div>
-  );
-}
-
-function WorkerStoppedBanner({ sessionId, restartFailure }: { sessionId: string; restartFailure: string | null }) {
-  const { state: retryState, error: retryError, respawn: handleReconnect } = useRespawnSession(sessionId);
-  return (
-    <StoppedPanel
-      title="Structured view worker stopped"
-      action={
-        <button type="button" onClick={handleReconnect} disabled={retryState === "retrying"} className={WARNING_BUTTON}>
-          {retryState === "retrying" ? "Reconnecting…" : "Reconnect"}
-        </button>
-      }
-      footer={
-        <>
-          {restartFailure && (
-            <div
-              data-testid="worker-stopped-restart-failure"
-              className="mt-2 text-xs md:text-meta text-status-warning/90"
-            >
-              Restart failed: {restartFailure} Any message you sent was stopped. Send it again once you reconnect.
-            </div>
-          )}
-          {retryState === "ok" && (
-            <div className="mt-2 text-xs md:text-meta text-status-running">
-              Spawn requested. The composer will re-enable when the agent is back online.
-            </div>
-          )}
-          {retryState === "failed" && retryError && (
-            <div className="mt-2 text-xs md:text-meta text-status-warning/90">Reconnect failed: {retryError}</div>
-          )}
-        </>
-      }
-    >
-      The agent was terminated via <code className="rounded bg-status-warning/30 px-1">aoe acp stop</code> or an
-      equivalent external teardown. New prompts are disabled until you reconnect.
-    </StoppedPanel>
   );
 }
 

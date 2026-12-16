@@ -142,9 +142,18 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/sessions/{id}/group",
             patch(api::update_session_group).layer(read_only.clone()),
         )
+        .route("/api/sessions/{id}/surfaces", get(api::session_surfaces))
         .route(
             "/api/sessions/{id}/mcp-access",
             patch(api::update_session_mcp_access).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/{id}/access-request",
+            post(api::resolve_access_request).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/{id}/mcp-links/{peer}",
+            delete(api::remove_session_link).layer(read_only.clone()),
         )
         .route(
             "/api/sessions/{id}/diff/files",
@@ -244,6 +253,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/sessions/{id}/stop",
             post(api::stop_session).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/{id}/stop-terminal",
+            post(api::stop_terminal_session).layer(read_only.clone()),
         )
         .route(
             "/api/sessions/{id}/smart-rename",
@@ -471,6 +484,14 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/plugins/discover", get(api::plugin_discover))
         .route("/api/plugins/details", get(api::plugin_details))
         .route(
+            "/api/plugins/agent-extensions/offer",
+            get(api::agent_extension_offer),
+        )
+        .route(
+            "/api/plugins/agent-extensions/decision",
+            post(api::decide_agent_extension).layer(read_only.clone()),
+        )
+        .route(
             "/api/plugins/{id}/enabled",
             post(api::set_plugin_enabled).layer(read_only.clone()),
         )
@@ -681,10 +702,6 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             post(api::restart_acp).layer(read_only.clone()),
         )
         .route(
-            "/api/acp/agents/{agent}/install",
-            post(api::install_adapter),
-        )
-        .route(
             "/api/sessions/{id}/acp/install-agent",
             post(api::install_agent),
         )
@@ -768,7 +785,7 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/sessions/{id}/queue",
             post(api::queue_enqueue)
                 .get(api::queue_list)
-                .delete(api::queue_clear)
+                .patch(api::queue_clear)
                 .layer(read_only.clone()),
         )
         .route(

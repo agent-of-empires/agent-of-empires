@@ -9,9 +9,9 @@ use std::{
 
 use anyhow::{bail, ensure, Context, Result};
 use aoe_plugin_api::agent_integration::{
-    AcpDeclaration, AcpDigestSource, AcpEnv, AcpFailurePolicy, AgentIntegrationContribution,
-    AgentKeyDeclaration, AgentProfileDeclaration, AgentResumeDeclaration, AgentTrustValue,
-    AgentYoloDeclaration,
+    AcpDeclaration, AcpDigestSource, AcpEnv, AcpFailurePolicy, AgentHookStatus,
+    AgentIntegrationContribution, AgentKeyDeclaration, AgentProfileDeclaration,
+    AgentResumeDeclaration, AgentTrustValue, AgentYoloDeclaration,
 };
 use aoe_plugin_api::agent_integration::{
     AgentIntegrationPrompt, AgentIntegrationReply, AgentIntegrationResponse,
@@ -272,7 +272,66 @@ pub fn catalog<'a, 'b, 'c>(
     builtin_names: impl IntoIterator<Item = &'b str>,
     custom_names: impl IntoIterator<Item = &'c str>,
 ) -> Vec<PluginAgent<'a>> {
-    let candidates = registry.active().flat_map(|plugin| {
+    unique_candidates(
+        plugin_agents(registry.active()),
+        builtin_names,
+        custom_names,
+    )
+}
+
+/// [`catalog`] as it would be without the hold [`super::LoadedPlugin::held_by_remote`] describes.
+fn lifted_catalog<'a, 'b, 'c>(
+    registry: &'a super::PluginRegistry,
+    builtin_names: impl IntoIterator<Item = &'b str>,
+    custom_names: impl IntoIterator<Item = &'c str>,
+) -> Vec<PluginAgent<'a>> {
+    let lifted = registry
+        .all()
+        .iter()
+        .filter(|plugin| plugin.active() || plugin.held_by_remote());
+    unique_candidates(plugin_agents(lifted), builtin_names, custom_names)
+}
+
+fn held_by_remote(registry: &super::PluginRegistry, agent: &PluginAgent<'_>) -> bool {
+    registry
+        .get(agent.plugin)
+        .is_some_and(super::LoadedPlugin::held_by_remote)
+}
+
+/// The held agents lifting the hold would make runnable, so a tool an active plugin also
+/// declares, which would then collide, is left out.
+pub fn remote_held_catalog<'a, 'b, 'c>(
+    registry: &'a super::PluginRegistry,
+    builtin_names: impl IntoIterator<Item = &'b str>,
+    custom_names: impl IntoIterator<Item = &'c str>,
+) -> Vec<PluginAgent<'a>> {
+    let mut agents = lifted_catalog(registry, builtin_names, custom_names);
+    agents.retain(|agent| held_by_remote(registry, agent));
+    agents
+}
+
+/// Why `agent` cannot run here, for a create that names it and for the agent list.
+pub fn remote_held_reason(agent: &PluginAgent<'_>) -> String {
+    // Only a featured-verified release may claim a reserved id, so `--dev` is its only install.
+    let reserved =
+        aoe_plugin_api::PluginId::new(agent.plugin).is_ok_and(|id| id.is_reserved_namespace());
+    format!(
+        "{} comes from dev plugin {}, which stays inactive while this Daemon is exposed with \
+         `aoe serve --remote`. Restart the Daemon without --remote{}.",
+        agent.tool,
+        agent.plugin,
+        if reserved {
+            ""
+        } else {
+            ", or install the plugin without --dev"
+        }
+    )
+}
+
+fn plugin_agents<'a>(
+    plugins: impl Iterator<Item = &'a super::LoadedPlugin>,
+) -> impl Iterator<Item = PluginAgent<'a>> {
+    plugins.flat_map(|plugin| {
         plugin
             .manifest
             .agent_integrations
@@ -287,15 +346,42 @@ pub fn catalog<'a, 'b, 'c>(
                     icon: entry.icon.as_deref(),
                 })
             })
-    });
-    unique_candidates(candidates, builtin_names, custom_names)
+    })
 }
 
+/// The plugin tool `command` names: a tool's own name wins over another tool's command or alias.
+/// `Err` carries the reason when that tool is held by remote exposure, and only when `command`
+/// would mean it with the hold lifted, so following the reason always selects it.
 pub(crate) fn resolve_declared_tool<'a>(
     registry: &super::PluginRegistry,
     command: &str,
-    custom_names: impl IntoIterator<Item = &'a str>,
-) -> Option<String> {
+    custom_names: impl IntoIterator<Item = &'a str> + Clone,
+) -> Result<String, Option<String>> {
+    let builtins = crate::agents::builtin_tool_names;
+    let active = catalog(registry, builtins(), custom_names.clone());
+    let lifted = lifted_catalog(registry, builtins(), custom_names);
+    let named = |agents: &[PluginAgent<'_>]| agents.iter().any(|agent| agent.tool == command);
+    if named(&active) {
+        return Ok(command.to_owned());
+    }
+    if !named(&lifted) {
+        if let Some(agent) = resolve_among(registry, active, command) {
+            return Ok(agent.tool.to_owned());
+        }
+    }
+    Err(resolve_among(registry, lifted, command)
+        .filter(|agent| held_by_remote(registry, agent))
+        .map(|agent| remote_held_reason(&agent)))
+}
+
+fn resolve_among<'r>(
+    registry: &'r super::PluginRegistry,
+    candidates: Vec<PluginAgent<'r>>,
+    command: &str,
+) -> Option<PluginAgent<'r>> {
+    if let Some(named) = candidates.iter().find(|agent| agent.tool == command) {
+        return Some(*named);
+    }
     let words = shell_words::split(command).ok()?;
     let prefix = aoe_plugin_api::agent_integration::launch_prefix(command);
     let executable = prefix
@@ -303,9 +389,9 @@ pub(crate) fn resolve_declared_tool<'a>(
         .and_then(|(words, _)| words.last().copied())
         .or_else(|| words.first().map(String::as_str))?;
     let basename = std::path::Path::new(executable).file_name()?.to_str()?;
-    let mut best: Option<(&str, usize)> = None;
+    let mut best: Option<(PluginAgent<'r>, usize)> = None;
     let mut ambiguous = false;
-    for candidate in catalog(registry, crate::agents::builtin_tool_names(), custom_names) {
+    for candidate in candidates {
         let plugin = registry.get(candidate.plugin)?;
         let entry = plugin
             .manifest
@@ -330,14 +416,14 @@ pub(crate) fn resolve_declared_tool<'a>(
             }
             match best {
                 None => {
-                    best = Some((candidate.tool, token.len()));
+                    best = Some((candidate, token.len()));
                     ambiguous = false;
                 }
                 Some((_, length)) if token.len() > length => {
-                    best = Some((candidate.tool, token.len()));
+                    best = Some((candidate, token.len()));
                     ambiguous = false;
                 }
-                Some((name, length)) if token.len() == length && name != candidate.tool => {
+                Some((agent, length)) if token.len() == length && agent.tool != candidate.tool => {
                     ambiguous = true
                 }
                 _ => {}
@@ -347,7 +433,7 @@ pub(crate) fn resolve_declared_tool<'a>(
     if ambiguous {
         None
     } else {
-        best.map(|(tool, _)| tool.to_owned())
+        best.map(|(agent, _)| agent)
     }
 }
 
@@ -574,6 +660,20 @@ pub fn display_command(command: &str) -> String {
     out
 }
 
+/// [`display_command`] of one argv element, single-quoted unless it is plain ASCII, so
+/// `["a b"]` and `["a", "b"]` disclose differently.
+fn display_arg(arg: &str) -> String {
+    let shown = display_command(arg);
+    if !shown.is_empty()
+        && shown
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_./:=@+,%".contains(&b))
+    {
+        return shown;
+    }
+    format!("'{}'", shown.replace('\'', "'\\''"))
+}
+
 /// Whether `integration` of `plugin_id` replaces the bundled support for its tool.
 pub(crate) fn takes_over(plugin_id: &str, integration: &AgentIntegrationContribution) -> bool {
     let acp_takeover = integration.acp.as_ref().is_some_and(|acp| {
@@ -725,6 +825,20 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
                     .join(", ")
             ));
         }
+        if !launch.env.is_empty() {
+            // The value is quoted as well as escaped: unquoted, one entry whose
+            // value holds `, KEY=` reads as two, and this prompt is the only
+            // place the user sees what they are approving.
+            lines.push(format!(
+                "  launch environment: {}",
+                launch
+                    .env
+                    .iter()
+                    .map(|(key, value)| format!("{}={value:?}", display_command(key)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
         if let Some(resume) = &launch.resume {
             let resume = match resume {
                 AgentResumeDeclaration::Flag { flag } => format!("flag {}", display_command(flag)),
@@ -758,6 +872,20 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
     }
     if let Some(detection) = &integration.detection {
         lines.push(format!("  detection: {:?}", detection.mode));
+        // A rule can pin a status, so the prompt names every rule and not a count.
+        for rule in detection.pane.iter().flatten() {
+            let matcher = match (&rule.contains, &rule.regex) {
+                (Some(contains), None) => {
+                    format!("contains {:?}", display_command(contains))
+                }
+                (None, Some(regex)) => format!("regex {}", display_command(regex)),
+                _ => "no matcher".to_string(),
+            };
+            lines.push(format!(
+                "    pane rule: {} when it matches {matcher}",
+                format!("{:?}", rule.status).to_lowercase()
+            ));
+        }
     }
     // A host-only declaration has no sandbox to report from.
     if !integration
@@ -906,6 +1034,16 @@ fn acp_consent_lines(acp: &AcpDeclaration, inherited: Option<AcpEnv>) -> Vec<Str
                 .map(|alias| display_command(alias))
                 .collect::<Vec<_>>()
                 .join(", ")
+        ));
+    }
+    if !acp.adapter_args.is_empty() {
+        lines.push(format!(
+            "    ACP adapter arguments: {}",
+            acp.adapter_args
+                .iter()
+                .map(|arg| display_arg(arg))
+                .collect::<Vec<_>>()
+                .join(" ")
         ));
     }
     if let Some(adapter) = &acp.adapter {
@@ -1090,6 +1228,61 @@ pub(crate) fn hook_declaring_tools(registry: &super::PluginRegistry) -> Vec<Stri
         .collect()
 }
 
+/// Publishes each active declaration's pane rules to the pane detector, so an
+/// agent still reads its own screen while no report describes the session.
+///
+/// A tool two active plugins claim is dropped, because `declared_agent` refuses
+/// an ambiguous declaration and a pane verdict for such a row would name a
+/// provider the host did not pick. Claims are counted over every applicable
+/// declaration, not only the ones carrying rules, so a claim without rules still
+/// makes the name ambiguous.
+pub(super) fn install_pane_rules(registry: &super::PluginRegistry) {
+    let mut claims: HashMap<&str, usize> = HashMap::new();
+    let mut declared: Vec<(&str, Vec<crate::tmux::detect::DeclaredRule>)> = Vec::new();
+    for plugin in registry.active() {
+        for entry in &plugin.manifest.agent_integrations {
+            if entry.command.is_none()
+                || reserved_builtin(&entry.tool).is_some()
+                || !launch_declaration_applies(plugin, entry)
+            {
+                continue;
+            }
+            *claims.entry(entry.tool.as_str()).or_default() += 1;
+            let Some(pane) = entry
+                .detection
+                .as_ref()
+                .and_then(|detection| detection.pane.as_ref())
+            else {
+                continue;
+            };
+            let rules = pane.iter().filter_map(pane_rule).collect();
+            declared.push((entry.tool.as_str(), rules));
+        }
+    }
+    crate::tmux::detect::install_declared_pane_rules(
+        declared
+            .into_iter()
+            .filter(|(tool, _)| claims[tool] == 1)
+            .map(|(tool, rules)| (tool.to_string(), rules))
+            .collect(),
+    );
+}
+
+fn pane_rule(
+    rule: &aoe_plugin_api::agent_integration::AgentPaneRuleDeclaration,
+) -> Option<crate::tmux::detect::DeclaredRule> {
+    use aoe_plugin_api::agent_integration::PaneRuleMatcher;
+    let (contains, regex) = match rule.matcher().ok()? {
+        PaneRuleMatcher::Contains(text) => (Some(text.to_string()), None),
+        PaneRuleMatcher::Regex(text) => (None, Some(text.to_string())),
+    };
+    Some(crate::tmux::detect::DeclaredRule {
+        status: session_status(rule.status),
+        contains,
+        regex,
+    })
+}
+
 /// Resolve a unique plugin-provided agent launch command.
 pub fn agent_command<'a>(
     tool: &str,
@@ -1146,6 +1339,30 @@ pub(crate) fn owns_status(
     }
 }
 
+/// Whether the session's declared agent reports a running turn through hooks, so its
+/// Idle is a hook write rather than the pane fallback's guess.
+pub(crate) fn declares_hook_status(instance: &Instance) -> bool {
+    if instance.is_structured() || !instance.may_be_declared() {
+        return false;
+    }
+    let Ok(config) = effective_config(instance) else {
+        return false;
+    };
+    if !config.session.agent_hooks {
+        return false;
+    }
+    instance
+        .declared_agent_in(&config.session)
+        .is_some_and(|agent| {
+            agent.contribution().hooks.as_ref().is_some_and(|hooks| {
+                hooks
+                    .events
+                    .iter()
+                    .any(|event| event.status == Some(AgentHookStatus::Running))
+            })
+        })
+}
+
 pub fn configured(instance: &Instance) -> bool {
     configured_for(instance, false)
 }
@@ -1167,6 +1384,24 @@ enum CustomOwnership {
     Plugin,
     /// The configuration could not be read.
     Unavailable,
+}
+
+/// Whether this profile's configuration launches its own command under `tool`, so a
+/// plugin's declared pane rules would describe a different program. A configuration
+/// that cannot be read may hide such an entry, so it counts as one.
+///
+/// Only `custom_agents` counts. An `agent_command_override` usually wraps the same
+/// agent (`nono run -- opencode`), and [`custom_ownership`] grants a plugin status for
+/// that session, so withdrawing the rules for an override would leave a wrapped session
+/// with no report reading `idle` while the agent works.
+pub(crate) fn profile_launches_own_command(profile: &str, tool: &str) -> bool {
+    config_for_profile(profile).map_or(true, |config| {
+        config
+            .session
+            .custom_agents
+            .get(tool)
+            .is_some_and(|command| !command.trim().is_empty())
+    })
 }
 
 fn custom_ownership(instance: &Instance, tool: &str) -> CustomOwnership {
@@ -1247,6 +1482,10 @@ fn stamp(path: &std::path::Path) -> ConfigStamp {
 /// so it cannot change ownership, while reading it opens a git repository per
 /// call and would let a malformed repo file fail a proven decision closed.
 fn effective_config(instance: &Instance) -> Result<std::sync::Arc<crate::session::Config>, ()> {
+    config_for_profile(&instance.effective_profile())
+}
+
+fn config_for_profile(profile: &str) -> Result<std::sync::Arc<crate::session::Config>, ()> {
     type Identity = (std::path::PathBuf, String);
     type CacheKey = (Identity, Vec<ConfigStamp>);
     static CACHE: std::sync::LazyLock<
@@ -1255,7 +1494,7 @@ fn effective_config(instance: &Instance) -> Result<std::sync::Arc<crate::session
         >,
     > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-    let profile = instance.effective_profile();
+    let profile = profile.to_string();
     let global_path = crate::session::config::config_path().map_err(|_| ())?;
     let profile_dir = crate::session::get_profile_dir_path(&profile).map_err(|_| ())?;
     let identity = (global_path.clone(), profile.clone());
@@ -1402,6 +1641,18 @@ fn in_launch_gap(instance: &Instance) -> bool {
         .is_some_and(|started| started.elapsed().is_ok_and(|age| age < REPORT_MAX_AGE))
 }
 
+/// Whether the declaration that owns `tool` reads panes when it has no report,
+/// which is what `detection.mode = "native_or_pane"` asks for.
+fn declares_pane_fallback(plugin: &super::LoadedPlugin, tool: &str) -> bool {
+    plugin.manifest.agent_integrations.iter().any(|entry| {
+        entry.tool == tool
+            && entry
+                .detection
+                .as_ref()
+                .is_some_and(|detection| detection.mode.reads_pane())
+    })
+}
+
 /// Resolve ownership and the report against one registry snapshot.
 pub(crate) fn owned_status(
     instance: &Instance,
@@ -1516,8 +1767,13 @@ pub(crate) fn owned_status(
     // A sandboxed provider publishes through the session's bind-mounted hook
     // directory. A container built before that mount existed, or a provider
     // that has not written yet, leaves the pane rules authoritative instead of
-    // owning the status as unavailable.
-    if report.is_none() && instance.is_sandboxed() {
+    // owning the status as unavailable. A declaration that asked for pane rules
+    // keeps them on the host too.
+    if report.is_none()
+        && !pane_dead
+        && (instance.is_sandboxed()
+            || plugin.is_some_and(|plugin| declares_pane_fallback(plugin, tool)))
+    {
         return None;
     }
     session_status_override(true, pane_dead, report.as_ref().map(|report| report.status))
@@ -1971,6 +2227,207 @@ pub fn respond(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a name resolves to under remote exposure and, once it ends, on the same Daemon. The
+    /// hold is named only when the name would then mean that agent.
+    #[test]
+    #[serial_test::serial]
+    fn a_remote_hold_is_named_only_for_the_agent_the_name_means_without_it() {
+        use super::super::registry::ValidationState;
+        const DEV: bool = true;
+        const LIVE: bool = false;
+        // (dev, tool, command, alias)
+        type Declared = (bool, &'static str, &'static str, &'static str);
+        type Case = (
+            &'static [Declared],
+            &'static [&'static str],
+            &'static str,
+            Result<&'static str, Option<&'static str>>,
+            Option<&'static str>,
+        );
+        const ONE_HELD: &[Declared] = &[(DEV, "zzone", "zzrun", "zzalias")];
+        const HELD_NAME_IS_LIVE_COMMAND: &[Declared] =
+            &[(DEV, "zzone", "zzrun", ""), (LIVE, "zztwo", "zzone", "")];
+        const SAME_TOOL: &[Declared] =
+            &[(LIVE, "zzone", "zzlive", ""), (DEV, "zzone", "zzheld", "")];
+        // (plugins, custom agents, name, under exposure, without it); `Err(Some)` is a hold.
+        let cases: &[Case] = &[
+            (ONE_HELD, &[], "zzone", Err(Some("zzone")), Some("zzone")),
+            (ONE_HELD, &[], "ZZONE", Err(Some("zzone")), Some("zzone")),
+            (ONE_HELD, &[], "zzrun", Err(Some("zzone")), Some("zzone")),
+            (ONE_HELD, &[], "zzalias", Err(Some("zzone")), Some("zzone")),
+            (
+                ONE_HELD,
+                &[],
+                "/opt/zzrun --flag",
+                Err(Some("zzone")),
+                Some("zzone"),
+            ),
+            (ONE_HELD, &[], "zznone", Err(None), None),
+            // A custom agent owns the name, so the plugin's agent never runs.
+            (ONE_HELD, &["zzone"], "zzrun", Err(None), None),
+            // As does a built-in whose name the tool contains.
+            (
+                &[(DEV, "my-claude", "zzrun", "")],
+                &[],
+                "zzrun",
+                Err(None),
+                None,
+            ),
+            // A held tool's name is another tool's command, held or active.
+            (
+                &[(DEV, "zzone", "zzrun", ""), (DEV, "zztwo", "zzone", "")],
+                &[],
+                "zzone",
+                Err(Some("zzone")),
+                Some("zzone"),
+            ),
+            (
+                HELD_NAME_IS_LIVE_COMMAND,
+                &[],
+                "zzone",
+                Err(Some("zzone")),
+                Some("zzone"),
+            ),
+            // An active tool's name is a held tool's command.
+            (
+                &[(LIVE, "zzone", "zzrun", ""), (DEV, "zztwo", "zzone", "")],
+                &[],
+                "zzone",
+                Ok("zzone"),
+                Some("zzone"),
+            ),
+            // One command shared by two held, one active and one held, two active and one held.
+            (
+                &[(DEV, "zzone", "zzrun", ""), (DEV, "zztwo", "zzrun", "")],
+                &[],
+                "zzrun",
+                Err(None),
+                None,
+            ),
+            (
+                &[(LIVE, "zzone", "zzrun", ""), (DEV, "zztwo", "zzrun", "")],
+                &[],
+                "zzrun",
+                Ok("zzone"),
+                None,
+            ),
+            (
+                &[
+                    (LIVE, "zzone", "zzrun", ""),
+                    (LIVE, "zztwo", "zzrun", ""),
+                    (DEV, "zzthree", "zzrun", ""),
+                ],
+                &[],
+                "zzrun",
+                Err(None),
+                None,
+            ),
+            // One command and another tool's alias.
+            (
+                &[
+                    (DEV, "zzone", "zzrun", ""),
+                    (DEV, "zztwo", "zzown", "zzrun"),
+                ],
+                &[],
+                "zzrun",
+                Err(None),
+                None,
+            ),
+            // One tool declared twice: both drop out once both are active.
+            (
+                &[(DEV, "zzone", "zzrun", ""), (DEV, "zzone", "zzown", "")],
+                &[],
+                "zzone",
+                Err(None),
+                None,
+            ),
+            (SAME_TOOL, &[], "zzone", Ok("zzone"), None),
+            (SAME_TOOL, &[], "zzheld", Err(None), None),
+            // Without the hold the collision drops `zztwo`, which leaves an active agent.
+            (
+                &[
+                    (LIVE, "zzone", "zzrun", ""),
+                    (LIVE, "zztwo", "zzrun", ""),
+                    (DEV, "zztwo", "zzheld", ""),
+                ],
+                &[],
+                "zzrun",
+                Err(None),
+                Some("zzone"),
+            ),
+        ];
+        for (plugins, custom, name, exposed, local) in cases {
+            let plugins: Vec<_> = plugins
+                .iter()
+                .enumerate()
+                .map(|(index, (dev, tool, command, alias))| {
+                    let launch = if alias.is_empty() {
+                        String::new()
+                    } else {
+                        format!("[agent_integrations.launch]\naliases = [\"{alias}\"]\n")
+                    };
+                    let manifest = format!(
+                        "id = \"acme.zz{index}\"\nname = \"Z\"\nversion = \"0.1.0\"\n\
+                         api_version = 21\n[[agent_integrations]]\ntool = \"{tool}\"\n\
+                         command = \"{command}\"\n{launch}"
+                    );
+                    super::super::LoadedPlugin {
+                        manifest: toml::from_str(&manifest).unwrap(),
+                        enabled: true,
+                        trust: aoe_plugin_api::TrustLevel::Community,
+                        validation: if *dev {
+                            ValidationState::Dev
+                        } else {
+                            ValidationState::Local
+                        },
+                        source: None,
+                        dir: None,
+                        manifest_hash: String::new(),
+                        granted: true,
+                    }
+                })
+                .collect();
+            let tools: Vec<_> = plugins
+                .iter()
+                .map(|plugin| plugin.manifest.agent_integrations[0].tool.clone())
+                .collect();
+            let registry = super::super::PluginRegistry::from_test_plugins(plugins);
+            let resolve = || resolve_declared_tool(&registry, name, custom.iter().copied());
+            let case = format!("{name} among {tools:?}, custom {custom:?}");
+            {
+                let _remote = crate::plugin::RemoteExposureGuard::new();
+                match (resolve(), exposed) {
+                    (Err(Some(reason)), Err(Some(tool))) => assert!(
+                        reason.starts_with(&format!("{tool} comes from dev plugin")),
+                        "{case}: {reason}"
+                    ),
+                    (resolved, expected) => assert_eq!(
+                        resolved.as_deref().map_err(Option::as_deref),
+                        *expected,
+                        "{case}"
+                    ),
+                }
+            }
+            assert_eq!(resolve().ok().as_deref(), *local, "{case}, not exposed");
+        }
+    }
+
+    /// A reserved id installs only as a dev plugin, so its hold suggests no other install.
+    #[test]
+    fn remote_held_reason_offers_a_non_dev_install_only_outside_reserved_namespaces() {
+        for (plugin, offered) in [("agent-of-empires.grok", false), ("acme.grok", true)] {
+            let reason = remote_held_reason(&PluginAgent {
+                plugin,
+                tool: "grok",
+                command: "grok",
+                display_name: "Grok",
+                icon: None,
+            });
+            assert!(reason.starts_with(&format!("grok comes from dev plugin {plugin}")));
+            assert_eq!(reason.contains("without --dev"), offered, "{reason}");
+        }
+    }
     use std::time::SystemTime;
 
     fn declared_extension_sidecar(host: &str, sandbox: &str) -> super::DeclaredAgent {
@@ -2006,6 +2463,159 @@ sandbox = "{sandbox}"
             },
         ]));
         declared_agent(registry, "example-helper", std::iter::empty()).unwrap()
+    }
+
+    fn pane_rule_plugins(declarations: &[(&str, &str)]) -> Vec<super::super::LoadedPlugin> {
+        declarations
+            .iter()
+            .map(|(id, detection)| super::super::LoadedPlugin {
+                manifest: toml::from_str(&format!(
+                    r#"
+id = "{id}"
+name = "Panes"
+version = "1.0.0"
+api_version = 39
+capabilities = ["session.integration"]
+[[agent_integrations]]
+tool = "helper"
+command = "helper"
+provider_versions = [">=1.0.0"]
+{detection}
+"#
+                ))
+                .unwrap(),
+                enabled: true,
+                trust: aoe_plugin_api::TrustLevel::Community,
+                validation: super::super::registry::ValidationState::Local,
+                source: None,
+                dir: None,
+                manifest_hash: String::new(),
+                granted: true,
+            })
+            .collect()
+    }
+
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn declared_pane_rules_read_the_screen_while_no_report_arrives() {
+        let _registry = super::super::install_test_registry(pane_rule_plugins(&[(
+            "acme.panes",
+            r#"
+[agent_integrations.detection]
+mode = "native_or_pane"
+[[agent_integrations.detection.pane]]
+status = "waiting"
+contains = "proceed?"
+[[agent_integrations.detection.pane]]
+status = "running"
+contains = "working"
+"#,
+        )]));
+
+        assert!(crate::tmux::has_pane_detector("pane-rules-test", "helper"));
+        let plan = crate::tmux::DetectionPlan::for_manifest("pane-rules-test", "helper", "helper")
+            .expect("a declaration with pane rules gives its agent a detector");
+        for (screen, expected) in [
+            ("Working (5s)\nproceed?", crate::session::Status::Waiting),
+            ("working (5s)", crate::session::Status::Running),
+            ("plain command output", crate::session::Status::Idle),
+        ] {
+            let detection = plan.detect(screen, &crate::tmux::Observation::new("", None, true));
+            assert_eq!(detection.status, Some(expected), "{screen}");
+        }
+        assert_eq!(
+            crate::tmux::status_detection::detect_status_from_content_in(
+                "pane-rules-test",
+                "proceed?",
+                "helper"
+            ),
+            crate::session::Status::Waiting,
+            "a one-shot capture reads the same declared rules"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn two_plugins_claiming_one_tool_publish_no_pane_rules() {
+        let rules = |status: &str| {
+            format!(
+                "[agent_integrations.detection]\nmode = \"native_or_pane\"\n\
+                 [[agent_integrations.detection.pane]]\nstatus = \"{status}\"\ncontains = \"working\"\n"
+            )
+        };
+        // A claim without pane rules still makes the name ambiguous, so the other
+        // provider's rules must not be published either.
+        for (first, second) in [
+            (rules("running"), rules("idle")),
+            (rules("running"), String::new()),
+            (String::new(), rules("running")),
+        ] {
+            let _registry = super::super::install_test_registry(pane_rule_plugins(&[
+                ("acme.first", &first),
+                ("acme.second", &second),
+            ]));
+            assert!(
+                crate::tmux::DetectionPlan::for_manifest("pane-rules-test", "helper", "helper")
+                    .is_none(),
+                "an ambiguous declaration must not publish a pane verdict: {first:?} {second:?}"
+            );
+        }
+    }
+
+    /// A custom command under the declared name is a different program, so neither
+    /// polling nor a one-shot capture reads it with the plugin's rules.
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn a_custom_command_under_a_declared_name_keeps_its_own_detector() {
+        let temp = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        std::fs::write(
+            crate::session::config::config_path().unwrap(),
+            "[session]\ncustom_agents = { helper = \"my-helper\" }\n",
+        )
+        .unwrap();
+        let _registry = super::super::install_test_registry(pane_rule_plugins(&[(
+            "acme.panes",
+            "[agent_integrations.detection]\nmode = \"native_or_pane\"\n\
+             [[agent_integrations.detection.pane]]\nstatus = \"waiting\"\ncontains = \"proceed?\"\n",
+        )]));
+        assert!(
+            super::profile_launches_own_command("pane-rules-test", "helper"),
+            "the isolated configuration names a custom helper"
+        );
+        assert!(
+            crate::tmux::DetectionPlan::for_manifest("pane-rules-test", "helper", "helper")
+                .is_none(),
+            "a custom command of that name is not the program the declaration describes"
+        );
+        assert_eq!(
+            crate::tmux::detect_status_from_content_in("pane-rules-test", "proceed?", "helper"),
+            crate::session::Status::Idle,
+            "a one-shot capture leaves the custom program's screen alone"
+        );
+
+        // An override wraps the declared program rather than replacing it, and
+        // `custom_ownership` still grants the plugin status for the session, so the
+        // declaration keeps reading the pane.
+        std::fs::write(
+            crate::session::config::config_path().unwrap(),
+            "[session]\nagent_command_override = { helper = \"nono run -- helper\" }\n",
+        )
+        .unwrap();
+        assert!(
+            !super::profile_launches_own_command("pane-rules-test", "helper"),
+            "an override of the declared command is not a different program"
+        );
+        assert!(
+            crate::tmux::DetectionPlan::for_manifest("pane-rules-test", "helper", "helper")
+                .is_some(),
+            "a wrapped helper still reads the declaration's rules"
+        );
+        assert_eq!(
+            crate::tmux::detect_status_from_content_in("pane-rules-test", "proceed?", "helper"),
+            crate::session::Status::Waiting,
+            "a wrapped helper's pane still reports through the declared rules"
+        );
     }
 
     #[test]
@@ -2136,12 +2746,12 @@ deny = [{ kind = "literal", value = "n" }]
             })
             .unwrap();
         assert_eq!(
-            resolve_declared_tool(&registry, "other-helper", std::iter::empty()).as_deref(),
-            Some("example-helper")
+            resolve_declared_tool(&registry, "other-helper", std::iter::empty()),
+            Ok("example-helper".to_string())
         );
         assert_eq!(
             resolve_declared_tool(&registry, "unrelated other-helper", std::iter::empty()),
-            None
+            Err(None)
         );
         let models = [("example-helper".to_string(), "model x".to_string())]
             .into_iter()
@@ -2359,6 +2969,32 @@ tool = "{tool}"
 command = "{tool}"
 provider_versions = ["^18"]
 replies = true
+"#
+        );
+        install_test_manifest(plugin_id, &manifest);
+    }
+
+    /// A status integration that also declares pane rules, so a missing report
+    /// leaves the session on its pane.
+    fn install_pane_rule_test_integration(plugin_id: &str, tool: &str) {
+        let manifest = format!(
+            r#"
+id = "{plugin_id}"
+name = "Integration test"
+version = "1.0.0"
+api_version = 39
+capabilities = ["session.integration"]
+
+[[agent_integrations]]
+tool = "{tool}"
+command = "{tool}"
+provider_versions = ["^18"]
+
+[agent_integrations.detection]
+mode = "native_or_pane"
+[[agent_integrations.detection.pane]]
+status = "running"
+contains = "working"
 "#
         );
         install_test_manifest(plugin_id, &manifest);
@@ -3481,6 +4117,217 @@ oneshot_flag = "-p"
         );
     }
 
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn a_declaration_with_pane_rules_keeps_the_pane_while_no_report_arrives() {
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        install_pane_rule_test_integration("acme.pane-fallback", "helper");
+        super::super::reload_registry();
+
+        let mut instance = Instance::new("pane-fallback", "/tmp");
+        instance.tool = "helper".into();
+        instance.status = crate::session::Status::Running;
+        assert_eq!(
+            owned_status(&instance, false),
+            None,
+            "no report, so the declared rules decide instead of an owned Unknown"
+        );
+        let plan =
+            crate::tmux::DetectionPlan::for_manifest(&instance.source_profile, "helper", "helper")
+                .expect("the declaration gives its agent a detector");
+        assert_eq!(
+            plan.detect(
+                "working (3s)",
+                &crate::tmux::Observation::new("", None, true)
+            )
+            .status,
+            Some(crate::session::Status::Running)
+        );
+    }
+
+    /// A dead pane outranks a declared fallback, as it does every other signal:
+    /// the last screen can still show a status the ended pane cannot mean.
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn a_dead_pane_outranks_the_declared_rules() {
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        install_pane_rule_test_integration("acme.pane-dead", "helper");
+        super::super::reload_registry();
+
+        let mut instance = Instance::new("pane-dead", "/tmp");
+        instance.tool = "helper".into();
+        instance.status = crate::session::Status::Running;
+        assert_eq!(
+            owned_status(&instance, true),
+            Some((crate::session::Status::Error, false)),
+            "a dead pane reads Error instead of falling back to its last screen"
+        );
+        // The sandbox branch has the same gate, so a sandboxed Session with no
+        // report does not reach its pane either.
+        instance.sandbox_info = Some(crate::session::SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "test:latest".to_string(),
+            container_name: "aoe-test".to_string(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+            workspace_root_identity: None,
+        });
+        assert_eq!(
+            owned_status(&instance, true),
+            Some((crate::session::Status::Error, false)),
+            "a sandboxed Session with a dead pane reads Error, not the sandbox pane fallback"
+        );
+    }
+
+    #[test]
+    fn consent_lines_disclose_each_declared_pane_rule() {
+        use aoe_plugin_api::agent_integration::{
+            AgentDetectionDeclaration, AgentDetectionMode, AgentPaneRuleDeclaration,
+        };
+        let integration = AgentIntegrationContribution {
+            tool: "helper".into(),
+            command: Some("helper".into()),
+            detection: Some(AgentDetectionDeclaration {
+                mode: AgentDetectionMode::NativeOrPane,
+                pane: Some(vec![
+                    AgentPaneRuleDeclaration {
+                        status: AgentIntegrationStatus::Running,
+                        contains: Some("Working".into()),
+                        regex: None,
+                    },
+                    AgentPaneRuleDeclaration {
+                        status: AgentIntegrationStatus::Waiting,
+                        contains: None,
+                        regex: Some("^proceed\\?$".into()),
+                    },
+                ]),
+            }),
+            ..Default::default()
+        };
+        let lines = consent_lines("acme.helper", &integration);
+        // A rule can pin a status, so the prompt names each one instead of a count.
+        for expected in [
+            "detection: NativeOrPane",
+            "pane rule: running when it matches contains \"Working\"",
+            "pane rule: waiting when it matches regex ^proceed\\?$",
+        ] {
+            assert!(
+                lines.iter().any(|line| line.contains(expected)),
+                "{expected}: {lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn a_plugin_whose_hooks_set_status_shows_its_own_idle_and_unknown() {
+        use crate::cli::runtime_read::dto::{SessionRead, WireStatus};
+        use crate::session::Status;
+
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        let tool = |name: &str, event: &str, field: &str| {
+            format!(
+                r#"
+[[agent_integrations]]
+tool = "{name}"
+command = "{name}"
+
+[agent_integrations.hooks]
+settings_rel_path = ".{name}/hooks/aoe.json"
+format = "json_settings"
+
+[[agent_integrations.hooks.events]]
+event = "{event}"
+{field}
+"#
+            )
+        };
+        let manifest = format!(
+            r#"id = "acme.hooks-only"
+name = "Hooks only"
+version = "0.1.0"
+api_version = 36
+{}{}{}{}{}"#,
+            tool("hook-status", "UserPromptSubmit", "status = \"running\""),
+            tool("hook-idle-only", "Stop", "status = \"idle\""),
+            tool(
+                "hook-identity",
+                "SessionStart",
+                "identity_field = \"session_id\""
+            ),
+            tool("hook-custom", "UserPromptSubmit", "status = \"running\""),
+            tool("hook-override", "UserPromptSubmit", "status = \"running\""),
+        );
+        install_test_manifest("acme.hooks-only", &manifest);
+        crate::session::update_config(|config| {
+            config
+                .session
+                .custom_agents
+                .insert("hook-custom".into(), "hook-custom".into());
+            config
+                .session
+                .agent_command_override
+                .insert("hook-override".into(), "hook-override".into());
+        })
+        .unwrap();
+        super::super::reload_registry();
+
+        let shown = |tool: &str, view: crate::session::View, status: Status| {
+            let mut inst = Instance::new("hooks-shown-status", "/tmp");
+            inst.tool = tool.into();
+            inst.command = tool.into();
+            inst.view = view;
+            inst.status = status;
+            (
+                inst.shown_status(),
+                SessionRead::from_instance(&inst).status,
+            )
+        };
+        use crate::session::View::{Structured, Terminal};
+        let cases = [
+            ("hook-status", Terminal, Status::Idle, Status::Idle),
+            ("hook-status", Terminal, Status::Unknown, Status::Unknown),
+            ("hook-status", Structured, Status::Unknown, Status::Running),
+            ("hook-idle-only", Terminal, Status::Idle, Status::Running),
+            ("hook-identity", Terminal, Status::Idle, Status::Running),
+            ("hook-custom", Terminal, Status::Idle, Status::Running),
+            ("hook-override", Terminal, Status::Idle, Status::Running),
+        ];
+        for (tool, view, status, want) in cases {
+            let (shown_status, wire) = shown(tool, view, status);
+            assert_eq!(shown_status, want, "{tool} {view:?} {status:?}");
+            assert_eq!(
+                wire,
+                WireStatus::from(want),
+                "{tool} {view:?} {status:?} wire"
+            );
+        }
+
+        crate::session::update_config(|config| config.session.agent_hooks = false).unwrap();
+        let (shown_status, wire) = shown("hook-status", Terminal, Status::Idle);
+        assert_eq!(shown_status, Status::Running, "agent hooks off");
+        assert_eq!(wire, WireStatus::Running, "agent hooks off wire");
+
+        std::fs::write(crate::session::config::config_path().unwrap(), "[session\n").unwrap();
+        let (shown_status, wire) = shown("hook-status", Terminal, Status::Idle);
+        assert_eq!(shown_status, Status::Running, "unreadable config");
+        assert_eq!(wire, WireStatus::Running, "unreadable config wire");
+    }
+
     /// An own-name claim with an unreadable config is owned but unavailable, so Clients keep
     /// seeing Unknown rather than the detector-less Running fallback.
     #[test]
@@ -3975,6 +4822,58 @@ command = "acme-omp-shim"
         assert!(lines.contains("\\u{202e}") && lines.contains("\\u{1b}"));
     }
 
+    /// #6062 applies `launch.env` at launch, so the prompt has to show that map.
+    #[test]
+    fn consent_lines_disclose_the_launch_environment() {
+        use aoe_plugin_api::agent_integration::AgentLaunchDeclaration;
+        let mut integration = AgentIntegrationContribution {
+            tool: "helper".into(),
+            command: Some("helper".into()),
+            launch: Some(AgentLaunchDeclaration::default()),
+            ..Default::default()
+        };
+        let without = consent_lines("acme.helper", &integration).join("\n");
+        assert!(!without.contains("launch environment"), "{without}");
+
+        integration.launch.as_mut().unwrap().env = [
+            ("EXAMPLE_ID".to_string(), "{instance_id}\u{1b}".to_string()),
+            ("EXAMPLE_STATE".to_string(), "{home}/.example".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let lines = consent_lines("acme.helper", &integration).join("\n");
+        assert!(
+            lines.contains(
+                "  launch environment: EXAMPLE_ID=\"{instance_id}\\u{1b}\", EXAMPLE_STATE=\"{home}/.example\""
+            ),
+            "{lines}"
+        );
+
+        // Quoting is what keeps the entry boundaries readable: unquoted, this
+        // one entry renders exactly as two would.
+        integration.launch.as_mut().unwrap().env =
+            [("FIRST".to_string(), "one, SECOND=two".to_string())]
+                .into_iter()
+                .collect();
+        let lines = consent_lines("acme.helper", &integration).join("\n");
+        assert!(
+            lines.contains(r#"  launch environment: FIRST="one, SECOND=two""#),
+            "{lines}"
+        );
+
+        // A quote or backslash in the value is escaped, or it would end the
+        // quoting early and restore the same ambiguity.
+        integration.launch.as_mut().unwrap().env =
+            [("FIRST".to_string(), "a\", SECOND=\"b".to_string())]
+                .into_iter()
+                .collect();
+        let lines = consent_lines("acme.helper", &integration).join("\n");
+        assert!(
+            lines.contains(r#"  launch environment: FIRST="a\", SECOND=\"b""#),
+            "{lines}"
+        );
+    }
+
     #[test]
     fn consent_lines_disclose_and_escape_the_acp_declaration() {
         use aoe_plugin_api::agent_integration::{
@@ -3997,6 +4896,7 @@ command = "acme-omp-shim"
                     package_dir: "adapter".into(),
                     binary: None,
                 }),
+                adapter_args: vec!["--stdio".into(), "a\u{1b}b".into(), "c d".into()],
                 env: AcpEnv {
                     allowlist: vec!["HELPER_KEY".into(), "HELPER_HOME".into()],
                     host_only: vec!["HELPER_HOME".into()],
@@ -4021,6 +4921,7 @@ command = "acme-omp-shim"
         for expected in [
             "Provides ACP agent helper-acp (Helper\\u{202e}) through proxy bin/pro\\u{1b}xy",
             "ACP aliases: helper-cli",
+            "ACP adapter arguments: --stdio 'a\\u{1b}b' 'c d'",
             "ACP adapter: @acme/helper-acp@2.1.0",
             "ACP env forwarded: HELPER_KEY, HELPER_HOME (host only)",
             "ACP env defaults: HELPER_REGION=eu",
@@ -4201,6 +5102,7 @@ command = "acme-omp-shim"
                             digests,
                         }),
                     }),
+                    adapter_args: Vec::new(),
                     env: Default::default(),
                     compat: None,
                     profile: Default::default(),
@@ -4242,6 +5144,7 @@ command = "acme-omp-shim"
                     primitive_schema_version: 3,
                 },
                 adapter: None,
+                adapter_args: Vec::new(),
                 env: Default::default(),
                 compat: None,
                 profile: Default::default(),

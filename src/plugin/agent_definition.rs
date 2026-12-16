@@ -153,6 +153,7 @@ impl<'a> DefinitionData<'a> {
             binary,
             launch_subcommand: None,
             aliases: &self.aliases,
+            retired_binaries: &[],
             detection: DetectionMethod::Which(binary),
             yolo,
             spans_agent_generations: false,

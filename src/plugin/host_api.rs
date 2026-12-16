@@ -47,6 +47,8 @@ pub struct HostApiState {
     /// alone. A publish sweeps every kind, so a wake lost to a slow receiver
     /// only delays one kind to the next publish.
     auto_start_wakes: tokio::sync::broadcast::Sender<(String, String)>,
+    /// Where launch failures are recorded; absent in reduced hosts.
+    pub(crate) start_errors: Option<std::sync::Arc<crate::acp::control_cache::ControlStateCache>>,
 }
 
 /// A worker that never answers stops counting as refreshing after this long.
@@ -86,7 +88,20 @@ impl HostApiState {
             publishes: Mutex::new(HashMap::new()),
             published: tokio::sync::Notify::new(),
             auto_start_wakes: tokio::sync::broadcast::channel(AUTO_START_WAKES).0,
+            start_errors: None,
         })
+    }
+
+    /// Why a session in `status` failed to start; only an `Error` session has one.
+    pub(crate) fn start_error(
+        &self,
+        session_id: &str,
+        status: crate::session::Status,
+    ) -> Option<crate::acp::control_cache::StartError> {
+        if status != crate::session::Status::Error {
+            return None;
+        }
+        self.start_errors.as_ref()?.start_error(session_id)
     }
 
     pub(crate) fn mark_refreshing(&self, provider_id: &str) {
@@ -278,7 +293,7 @@ impl PluginRpcContext {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DispatchError {
     pub code: i64,
     pub message: String,
@@ -761,7 +776,13 @@ fn sessions_list(state: &HostApiState, params: &Value) -> Result<Value, Dispatch
                 || (exclude.snoozed && i.is_snoozed())
                 || (exclude.trashed && i.is_trashed()))
         })
-        .map(session_summary)
+        .map(|i| {
+            let mut row = session_summary(i);
+            if let Some(error) = state.start_error(&i.id, i.status) {
+                row["error"] = json!(error);
+            }
+            row
+        })
         .collect();
     Ok(json!({ "sessions": sessions }))
 }
@@ -797,6 +818,17 @@ pub(crate) fn session_summary(i: &crate::session::Instance) -> Value {
             "main_repo_path": w.main_repo_path,
             "managed_by_aoe": w.managed_by_aoe,
         });
+    }
+    // The suggestion this Session was started from. `source_url` is what the item
+    // pointed at, stamped by the host when it claimed the link, so a provider can
+    // recognise its own item and bind the thing the Session is about (a pull
+    // request, an issue) without guessing from the checkout's branch.
+    if let Some(s) = &i.suggestion {
+        let mut origin = json!({ "provider_id": s.provider_id, "id": s.id });
+        if let Some(url) = s.source_url.as_deref().filter(|u| !u.is_empty()) {
+            origin["source_url"] = json!(url);
+        }
+        row["suggestion"] = origin;
     }
     row
 }
@@ -1666,6 +1698,36 @@ mod tests {
     }
 
     #[test]
+    fn session_summary_names_the_suggestion_a_session_was_started_from() {
+        let mut linked = crate::session::Instance::new("terminal", "/tmp/x");
+        assert!(
+            session_summary(&linked).get("suggestion").is_none(),
+            "an ordinary Session names no suggestion"
+        );
+        linked.suggestion = Some(crate::session::SuggestionOrigin {
+            provider_id: "agent-of-empires.github".into(),
+            id: "abc".into(),
+            profile: None,
+            source_url: Some("https://github.com/acme/widgets/pull/42".into()),
+        });
+        let row = session_summary(&linked);
+        assert_eq!(
+            row["suggestion"],
+            json!({
+                "provider_id": "agent-of-empires.github",
+                "id": "abc",
+                "source_url": "https://github.com/acme/widgets/pull/42",
+            })
+        );
+        // An origin with no source (a Session linked before the field existed)
+        // omits it rather than publishing an empty string.
+        linked.suggestion.as_mut().unwrap().source_url = None;
+        assert!(session_summary(&linked)["suggestion"]
+            .get("source_url")
+            .is_none());
+    }
+
+    #[test]
     #[serial_test::serial]
     fn session_summary_reports_unread_only_while_the_indicator_is_enabled() {
         let mut inst = crate::session::Instance::new("t", "/tmp/plugin-host-test");
@@ -1703,6 +1765,7 @@ mod tests {
         let snoozed_id = seed("future-snooze", &|i| i.snoozed_until = Some(now + hour));
         let woken_id = seed("past-snooze", &|i| i.snoozed_until = Some(now - hour));
         let trashed_id = seed("trashed", &|i| i.trashed_at = Some(now));
+        let failed_id = seed("failed", &|i| i.status = crate::session::Status::Error);
         let multi_id = seed("multi", &|i| {
             let repo = |name: &str| crate::session::WorkspaceRepo {
                 name: name.into(),
@@ -1740,8 +1803,13 @@ mod tests {
             })
             .unwrap();
 
-        let state =
+        let mut state =
             HostApiState::open(&tmp.path().join("plugin_events.db"), "default", 100).unwrap();
+        let start_errors = std::sync::Arc::new(crate::acp::control_cache::ControlStateCache::new());
+        for id in [&failed_id, &active_id] {
+            start_errors.record_start_error(id, &crate::acp::Event::startup_error("boom"));
+        }
+        state.start_errors = Some(start_errors);
         let writer = ctx(&[CAP_SESSION_READ, CAP_SESSION_WRITE]);
         let meta = |c: &PluginRpcContext, method: &str, extra: Value| {
             let mut params = json!({"session_id": active_id, "key": "k"});
@@ -1820,6 +1888,11 @@ mod tests {
         assert_eq!(entry(&all, &active_id)["trashed"], json!(false));
 
         let plain = entry(&all, &active_id);
+        assert!(plain.get("error").is_none(), "only an Error row has one");
+        assert_eq!(
+            entry(&all, &failed_id)["error"],
+            json!({ "kind": "startup_failed", "message": "boom" })
+        );
         assert_eq!(plain["unread"], json!(false));
         assert_eq!(plain["workspace_repos"], json!([]));
         assert!(plain.get("worktree").is_none());

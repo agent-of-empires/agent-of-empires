@@ -34,6 +34,8 @@ destructive_require_double_confirm = true
 
 The card clears as soon as your decision is accepted, and resolving one that already settled (a concurrent decision, or the watchdog) clears it quietly instead of erroring. An expired approval sends the agent a structured cancellation, so it usually asks again.
 
+On a phone, a pending approval, plan or question also shows in a bar just above the composer, which stays while the composer is folded away. A new request never opens anything by itself. **Answer** opens a sheet on the oldest request, with the same buttons as its card (a destructive one keeps its hold), and its arrows step through the rest. **Show in chat**, Escape or a swipe down folds the sheet back to the bar and keeps what you had typed; Show in chat also scrolls to the request's card. On a plan, **Keep planning** declines it and puts the cursor in the composer for your reply.
+
 Some agents put a **question** in the permission options rather than an allow/deny vocabulary (pi's `ask_user_question` sends one `allow_once` option per answer). The daemon spots that (every option carries the same kind, so there is no allow/deny meaning to read) and renders the labels as one button each. **Dismiss** cancels the request rather than answering it, so the agent is never handed an answer you did not pick, and a destructive tool keeps its hold-to-confirm on every answer that would run it. Lists mixing kinds stay on the Allow / Always / Deny buttons.
 
 ### Approving from the TUI home list
@@ -58,7 +60,7 @@ The rich form is web-first. The TUI answers the common case natively: when every
 
 When an approval lands and you are away from the dashboard, two channels fire:
 
-- **Web push**, tagged `acp-approval-<session>`, deep-linking back to the session. Unlike status pushes, approval pushes are not suppressed when the dashboard or TUI is active; focused clients get an in-app toast. See [Push notifications](../push-notifications.md).
+- **Web push**, tagged per request (`acp-approval-<session>:<nonce>`), deep-linking back to the session. It waits `web.notify_wait_for_response_secs` for an answer in AoE, then, unlike status pushes, is not suppressed when the dashboard or TUI is active: focused clients get an in-app toast. See [Push notifications](../push-notifications.md).
 - **Browser sound**: the dashboard plays the built-in approval chime whenever pending approvals go from zero to non-zero (`[sound] browser_approval_enabled`). It plays client-side because `aoe serve` often runs on a remote box. See [Sound effects](../sounds.md).
 
 ## Model and reasoning effort

@@ -18,10 +18,11 @@ export function focusSessionPath(sessionId: string): string {
   return `/session/${encodeURIComponent(sessionId)}?focus=1`;
 }
 
-/** Opens `sessionId` in focus mode in a new window, leaving this one as it is. */
+/** Opens `sessionId` in focus mode in a new window, leaving this one as it is. Without `noopener` the new window
+ *  would copy this one's sessionStorage and clear its plugin sort marker. */
 export function openFocusWindow(sessionId: string): void {
   if (typeof window === "undefined") return;
-  window.open(focusSessionPath(sessionId), "_blank");
+  window.open(focusSessionPath(sessionId), "_blank", "noopener");
 }
 
 /** Opens `sessionId`'s normal session page in a new tab, leaving this one as it is. */

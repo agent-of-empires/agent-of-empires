@@ -8,6 +8,12 @@ impl Instance {
         if preserve_errors {
             self.last_error = prior.last_error.take();
             self.last_error_check = prior.last_error_check;
+            self.last_error_evidence = prior.last_error_evidence.filter(|evidence| {
+                evidence.generation
+                    == Some(ErrorEvidenceGeneration::TerminalLifecycle(
+                        self.lifecycle_generation,
+                    ))
+            });
         }
         self.live_status_baseline = prior.live_status_baseline;
         self.ever_confirmed_present = prior.ever_confirmed_present;
@@ -21,11 +27,38 @@ impl Instance {
         self.pane_dead_observed = prior.pane_dead_observed;
         self.agent_pane = std::mem::take(&mut prior.agent_pane);
         self.auxiliary = std::mem::take(&mut prior.auxiliary);
-        self.inherit_process_runtime(prior);
+        self.capture_poller.adopt_reload(
+            &prior.capture_poller,
+            prior.held(),
+            Held::new(&self.tool, self.active_execution.as_ref()),
+            Unserved::Stop,
+        );
+        self.inherit_process_fields(prior);
+    }
+
+    /// A tmux status refresh is not a new launch: keep compatible repair pacing.
+    pub(crate) fn inherit_process_runtime_from_reload(&mut self, prior: Self) {
+        self.capture_poller.adopt_reload(
+            &prior.capture_poller,
+            prior.held(),
+            Held::new(&self.tool, self.active_execution.as_ref()),
+            Unserved::Stop,
+        );
+        self.inherit_process_fields(prior);
     }
 
     /// Keep launch-owned process state without replacing a fresh status observation.
     pub(crate) fn inherit_process_runtime(&mut self, prior: Self) {
+        self.capture_poller.adopt_relaunch(
+            &prior.capture_poller,
+            prior.held(),
+            prior.last_start_time != self.last_start_time,
+            Held::new(&self.tool, self.active_execution.as_ref()),
+        );
+        self.inherit_process_fields(prior);
+    }
+
+    fn inherit_process_fields(&mut self, prior: Self) {
         // An error that could not be written to disk survives the reload that
         // re-reads the row without it, for the same turn of the same launch.
         if self.lifecycle_generation == prior.lifecycle_generation {
@@ -41,14 +74,13 @@ impl Instance {
         }
         self.inherit_acp_load_capability(&prior);
         self.last_start_time = prior.last_start_time;
-        self.capture_poller = prior.capture_poller;
         self.retroactive_capture_excludes = prior.retroactive_capture_excludes;
         self.force_fresh_next_launch = prior.force_fresh_next_launch;
         // Launch-scoped: the launch sets these after its merge, and a launch that ran clears
         // them on the row it adopts, so only the launch that still owes a prompt carries them.
-        self.extra_args_replaced = prior.extra_args_replaced;
+        self.extra_args_delivered_turns = prior.extra_args_delivered_turns;
         self.replaced_extra_args = prior.replaced_extra_args;
-        self.command_replaced = prior.command_replaced;
+        self.command_delivered_turns = prior.command_delivered_turns;
         self.replaced_command = prior.replaced_command;
         self.launch_created_pane = prior.launch_created_pane;
         self.recovered_fork_child = prior.recovered_fork_child;
@@ -88,7 +120,9 @@ impl Instance {
             self.idle_entered_at = src.idle_entered_at;
             self.last_accessed_at = src.last_accessed_at;
             self.last_error = src.last_error.clone();
+            self.last_idle_at = self.last_idle_at.max(src.last_idle_at);
             self.last_error_check = src.last_error_check;
+            self.last_error_evidence = src.last_error_evidence;
         }
         self.lifecycle_generation = src.lifecycle_generation;
         self.status = src.status;
@@ -180,8 +214,16 @@ impl Instance {
         );
         self.last_error = previous.last_error.clone();
         self.last_error_check = previous.last_error_check;
+        self.last_error_evidence = previous.last_error_evidence.filter(|evidence| {
+            evidence.generation
+                == Some(ErrorEvidenceGeneration::TerminalLifecycle(
+                    self.lifecycle_generation,
+                ))
+        });
         self.last_start_time = previous.last_start_time;
         self.plugin_revival_pending = previous.plugin_revival_pending;
+        self.first_turn_handoff = previous.first_turn_handoff.clone();
+        self.first_turn_handoff_baseline = None;
         self.capture_poller.adopt_reload(
             &previous.capture_poller,
             previous.held(),
@@ -224,6 +266,7 @@ impl Instance {
             self.status = src.status;
             self.last_accessed_at = self.last_accessed_at.max(src.last_accessed_at);
             self.idle_entered_at = src.idle_entered_at;
+            self.last_idle_at = self.last_idle_at.max(src.last_idle_at);
             // A snapshot taken before a peer archived the row carries a
             // pre-archive observation of a pane that no longer exists.
             if self.is_archived() {
@@ -431,7 +474,7 @@ impl Instance {
         }
         self.lifecycle_generation = patch.lifecycle_generation;
         self.status = patch.status;
-        self.idle_entered_at = patch.idle_entered_at;
+        self.set_idle_entry(patch.idle_entered_at);
         // Ignore pane observations captured before a concurrent archive.
         if self.is_archived() {
             self.settle_archived_status();
@@ -645,6 +688,23 @@ mod tests {
         assert_eq!(live.sandbox_launch, None);
     }
 
+    /// A reload or a committed profile move keeps the first-turn handoff claim.
+    #[test]
+    fn reload_and_profile_move_preserve_first_turn_handoff() {
+        let mut previous = inst();
+        previous.arm_first_turn_handoff("turn");
+        previous.mark_first_turn_delivered();
+        let handoff = previous.first_turn_handoff.clone();
+
+        let mut reloaded = inst();
+        reloaded.merge_runtime_from_reload(&previous);
+        assert_eq!(reloaded.first_turn_handoff, handoff);
+
+        let mut moved = inst();
+        moved.merge_runtime_for_profile_move(&previous);
+        assert_eq!(moved.first_turn_handoff, handoff);
+    }
+
     /// An error that never reached disk survives a reload of the same turn of
     /// the same launch, legacy turns included, and marks no other turn.
     #[test]
@@ -657,6 +717,7 @@ mod tests {
             error_code: error.map(|_| "code".to_string()),
             id: id.into(),
             origin: crate::daemon::PromptOrigin::Unknown,
+            origin_session: None,
         };
         for (prior_id, fresh_id, fresh_text, generation, kept) in [
             ("a", "a", "same", 0, true),
@@ -741,6 +802,63 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .stop();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn empty_launch_adoption_preserves_canonical_poller_and_next_observation() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut canonical = Instance::new("canonical-poller", "/tmp/test");
+        canonical.tool = "claude".into();
+        canonical.source_profile = "compatible-canonical-poller".into();
+        let storage = crate::session::Storage::new_unwatched(&canonical.source_profile).unwrap();
+        storage
+            .update(|rows, _| {
+                rows.push(canonical.clone());
+                Ok(())
+            })
+            .unwrap();
+        let launched = canonical.clone();
+        let poller = running_poller(
+            &canonical.id,
+            &canonical.tool,
+            canonical.active_execution.clone(),
+        );
+        canonical.capture_poller.set_handle(Some(poller.clone()));
+        canonical.inherit_process_runtime(launched);
+        assert!(
+            canonical
+                .capture_poller
+                .handle()
+                .is_some_and(|held| Arc::ptr_eq(held, &poller)),
+            "an empty launch slot must not discard a compatible canonical watcher"
+        );
+        let sid = "11111111-2222-4333-8444-555555555555";
+        poller
+            .lock()
+            .unwrap()
+            .inject_test_update(&canonical.id, sid);
+        let observed = canonical
+            .capture_poller
+            .handle()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .latest_observation()
+            .unwrap();
+        assert_eq!(observed.1.sid, sid);
+        crate::session::sync::capture_launched_session_id_blocking(
+            &mut canonical,
+            &crate::file_watch::FileWatchService::noop(),
+            std::time::Duration::ZERO,
+            false,
+        );
+        assert_eq!(canonical.agent_session_id.as_deref(), Some(sid));
+        assert_eq!(
+            storage.load().unwrap()[0].agent_session_id.as_deref(),
+            Some(sid),
+            "the retained canonical watcher must persist its next observation",
+        );
     }
 
     #[test]
@@ -1913,6 +2031,31 @@ mod tests {
             "and the row does not end up on the runtime the relaunch described"
         );
     }
+    #[test]
+    fn terminal_error_metadata_is_transient_and_does_not_cross_generations() {
+        let mut observed = Instance::new("error-evidence", "/tmp");
+        observed.lifecycle_generation = 3;
+        observed.last_error.set("provider request failed");
+        let mut evidence = OperationErrorEvidence::new(
+            ErrorEvidenceSource::TerminalText,
+            ErrorOperation::TerminalObservation,
+        );
+        evidence.runtime = RuntimeEvidence::PaneAlive;
+        evidence.generation = Some(ErrorEvidenceGeneration::TerminalLifecycle(3));
+        observed.last_error_evidence = Some(evidence);
+        let serialized = serde_json::to_string(&observed).unwrap();
+        assert!(!serialized.contains("last_error"));
+        let mut reloaded: Instance = serde_json::from_str(&serialized).unwrap();
+        assert!(reloaded.last_error.is_none() && reloaded.last_error_evidence.is_none());
+        reloaded.merge_runtime_from_reload(&observed);
+        assert_eq!(reloaded.last_error_evidence, Some(evidence));
+        reloaded.lifecycle_generation = 4;
+        reloaded.merge_runtime_from_reload(&observed);
+        assert_eq!(
+            reloaded.last_error_evidence, None,
+            "a newer launch cannot inherit stale evidence"
+        );
+    }
 
     /// A reload that moves the status away from what the capture described must not skip the next one.
     #[test]
@@ -1926,5 +2069,20 @@ mod tests {
             reloaded.inherit_runtime(prior, false);
             assert_eq!(reloaded.detection.captured_at, want, "{fresh:?}");
         }
+    }
+    #[test]
+    fn merge_from_tui_never_moves_last_idle_at_back() {
+        let early = Timestamp::now() - crate::time::Duration::hours(2);
+        let late = early + crate::time::Duration::hours(1);
+        let mut stored = Instance::new("s", "/tmp/x");
+        stored.last_idle_at = Some(late);
+        let mut src = Instance::new("s", "/tmp/x");
+        src.last_idle_at = Some(early);
+        stored.merge_from_tui(&src);
+        assert_eq!(stored.last_idle_at, Some(late));
+
+        src.last_idle_at = Some(late + crate::time::Duration::hours(1));
+        stored.merge_from_tui(&src);
+        assert_eq!(stored.last_idle_at, src.last_idle_at);
     }
 }

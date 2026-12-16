@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { FileDiff, Virtualizer } from "@pierre/diffs/react";
 import { processFile } from "@pierre/diffs";
 import type { DiffLineAnnotation, FileContents, FileDiffOptions, SelectedLineRange } from "@pierre/diffs";
@@ -250,7 +250,8 @@ export function DiffFileViewer({
   const retryPendingRef = useRef(false);
   const loadingStatusRef = useRef<HTMLSpanElement>(null);
   const retryButtonRef = useRef<HTMLButtonElement>(null);
-  useEffect(() => {
+  // Runs during the commit: an effect still pending from the failed load would see the click's focus and drop the retry.
+  useLayoutEffect(() => {
     if (!retryPendingRef.current) return;
     const active = document.activeElement;
     if (active && active !== document.body) {

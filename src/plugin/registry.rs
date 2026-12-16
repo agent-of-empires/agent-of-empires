@@ -76,6 +76,11 @@ impl LoadedPlugin {
         self.enabled && self.granted && !(remote && self.validation == ValidationState::Dev)
     }
 
+    /// An enabled, approved dev plugin that `aoe serve --remote` keeps inactive.
+    pub fn held_by_remote(&self) -> bool {
+        self.active_under(false) && !self.active()
+    }
+
     pub fn needs_reapproval(&self) -> bool {
         !self.builtin() && !self.granted
     }

@@ -2,13 +2,14 @@
 
 import { StrictMode, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, renderHook, screen, waitFor, within } from "@testing-library/react";
 
-import { MORE_OPTIONS_KEY, SessionWizard, type WizardPrefill } from "../SessionWizard";
+import { SessionWizard, type WizardPrefill } from "../SessionWizard";
+import { passAnswerDelay } from "./answerDelay";
+import { keepFolded, renderUnfolded as render, unfoldOnRender } from "./renderUnfolded";
 import { initialData } from "../wizardReducer";
 import {
   fetchProfileAgents,
-  installAgentAdapter,
   fetchCreateProgress,
   fetchDockerStatus,
   fetchGroups,
@@ -19,13 +20,14 @@ import {
   fetchSandboxImageStatus,
   fetchSettings,
   fetchVolumeIgnoresPreview,
+  fetchAgentExtensionOffer,
+  decideAgentExtension,
   type SettingsResponse,
 } from "../../../lib/api";
 import { agent } from "./fixtures";
 import { toastBus } from "../../../lib/toastBus";
 import { toWizardPrefill } from "../../../lib/suggestionPrefill";
 import type { SuggestionPrepared } from "../../../lib/types";
-import type { InstallAdapterFailure } from "../../../lib/api";
 import { useAgentDisplayNames } from "../../../lib/agentDisplayName";
 import { startPendingCreates } from "../../../lib/pendingCreates";
 import { creatingSession } from "../../../lib/creatingSessions";
@@ -51,7 +53,6 @@ vi.mock("../../../lib/api", () => ({
   fetchCreateBootId: vi.fn().mockResolvedValue("boot-1"),
   fetchSettings: vi.fn().mockResolvedValue({}),
   fetchProfileAgents: vi.fn().mockResolvedValue([]),
-  installAgentAdapter: vi.fn().mockResolvedValue(null),
   fetchAgents: vi.fn().mockResolvedValue([]),
   fetchIsGitRepo: vi.fn().mockResolvedValue(true),
   fetchBranches: vi.fn().mockResolvedValue([]),
@@ -60,6 +61,8 @@ vi.mock("../../../lib/api", () => ({
   fetchSandboxImageStatus: vi.fn().mockResolvedValue(null),
   fetchProfiles: vi.fn().mockResolvedValue([]),
   fetchVolumeIgnoresPreview: vi.fn().mockResolvedValue([]),
+  fetchAgentExtensionOffer: vi.fn().mockResolvedValue({ ok: true, offer: null }),
+  decideAgentExtension: vi.fn().mockResolvedValue({ ok: true }),
   markVolumeIgnoresGlobsAcknowledged: vi.fn().mockResolvedValue(undefined),
   fetchSessions: vi.fn().mockResolvedValue({ sessions: [] }),
   // One recent keeps ProjectStep on the Recent tab instead of the directory browser.
@@ -101,9 +104,11 @@ beforeEach(() => {
     .mockReset()
     .mockResolvedValue([agent("claude")]);
   vi.mocked(fetchCreateProgress).mockReset().mockResolvedValue(null);
+  vi.mocked(fetchAgentExtensionOffer).mockReset().mockResolvedValue({ ok: true, offer: null });
+  vi.mocked(decideAgentExtension).mockReset().mockResolvedValue({ ok: true });
   localStorage.clear();
   // Most cases drive the folded rows; the More options cases start folded.
-  localStorage.setItem(MORE_OPTIONS_KEY, "1");
+  unfoldOnRender();
   createSession.mockResolvedValue({ ok: true, session: { id: "s1" } });
   reviewCreationTrust.mockResolvedValue({
     ok: true,
@@ -172,6 +177,186 @@ const sessionOpens = async () => {
     timeout: 3000,
   });
 };
+
+describe("SessionWizard companion extension offer", () => {
+  const offer = {
+    plugin_id: "acme.omp",
+    plugin_version: "1.0.0",
+    tool: "claude",
+    display_name: "Claude",
+    targets: ["/home/user/.claude/extensions/aoe-status.js"],
+    is_update: false,
+  };
+  const openOffer = async () => {
+    expect(await screen.findByText("Claude companion extension")).toBeTruthy();
+    // The dialog can be on screen before its key listener is attached.
+    await act(async () => {});
+    passAnswerDelay();
+  };
+
+  it("installs the offered extension through the Daemon before it creates the session", async () => {
+    vi.mocked(fetchAgentExtensionOffer).mockResolvedValueOnce({ ok: true, offer });
+    vi.mocked(decideAgentExtension).mockResolvedValueOnce({ ok: true });
+    renderWizard();
+
+    await launch();
+
+    await openOffer();
+    expect(screen.getByText("/home/user/.claude/extensions/aoe-status.js")).toBeTruthy();
+    expect(createSession).not.toHaveBeenCalled();
+    expect(fetchAgentExtensionOffer).toHaveBeenCalledWith({
+      tool: "claude",
+      profile: expect.any(String),
+      path: "/tmp/proj",
+      sandbox: false,
+    });
+    fireEvent.click(screen.getByTestId("agent-extension-proceed"));
+    await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+    expect(decideAgentExtension).toHaveBeenCalledWith(
+      expect.objectContaining({
+        plugin_id: "acme.omp",
+        tool: "claude",
+        path: "/tmp/proj",
+        targets: offer.targets,
+        action: "install",
+      }),
+    );
+  });
+
+  it("sends a skip answer and still creates the session", async () => {
+    vi.mocked(fetchAgentExtensionOffer).mockResolvedValueOnce({ ok: true, offer: { ...offer, is_update: true } });
+    vi.mocked(decideAgentExtension).mockResolvedValueOnce({ ok: true });
+    renderWizard();
+
+    await launch();
+
+    await openOffer();
+    expect(screen.getByTestId("agent-extension-proceed").textContent).toContain("Update");
+    fireEvent.click(screen.getByText("Skip"));
+    await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+    expect(decideAgentExtension).toHaveBeenCalledWith(expect.objectContaining({ action: "skip" }));
+  });
+
+  it("keeps the offer open after an elevation refusal and installs on retry", async () => {
+    vi.mocked(fetchAgentExtensionOffer).mockResolvedValueOnce({ ok: true, offer });
+    vi.mocked(decideAgentExtension)
+      .mockResolvedValueOnce({ ok: false, code: "elevation_required", message: "Confirm your passphrase" })
+      .mockResolvedValueOnce({ ok: true });
+    renderWizard();
+
+    await launch();
+
+    await openOffer();
+    fireEvent.click(screen.getByTestId("agent-extension-proceed"));
+    expect(await screen.findByTestId("agent-extension-notice")).toBeTruthy();
+    expect(screen.getByText("Claude companion extension")).toBeTruthy();
+    expect(createSession).not.toHaveBeenCalled();
+    expect((screen.getByTestId("agent-extension-proceed") as HTMLButtonElement).disabled).toBe(false);
+
+    fireEvent.click(screen.getByTestId("agent-extension-proceed"));
+    await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+    expect(decideAgentExtension).toHaveBeenCalledTimes(2);
+  });
+
+  it("treats Escape as Skip and still creates the session", async () => {
+    vi.mocked(fetchAgentExtensionOffer).mockResolvedValueOnce({ ok: true, offer });
+    vi.mocked(decideAgentExtension).mockResolvedValueOnce({ ok: true });
+    renderWizard();
+
+    await launch();
+
+    await openOffer();
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+    expect(decideAgentExtension).toHaveBeenCalledWith(
+      expect.objectContaining({ action: "skip", targets: offer.targets }),
+    );
+  });
+
+  it("creates without recording the answer when Skip is refused for elevation", async () => {
+    vi.mocked(fetchAgentExtensionOffer).mockResolvedValueOnce({ ok: true, offer });
+    vi.mocked(decideAgentExtension).mockResolvedValueOnce({
+      ok: false,
+      code: "elevation_required",
+      message: "Confirm your passphrase",
+    });
+    renderWizard();
+
+    await launch();
+
+    await openOffer();
+    fireEvent.click(screen.getByText("Skip"));
+    await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+    expect(decideAgentExtension).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId("agent-extension-notice")).toBeNull();
+  });
+
+  it("ignores a second answer while the first is in flight", async () => {
+    vi.mocked(fetchAgentExtensionOffer).mockResolvedValueOnce({ ok: true, offer });
+    let finish!: (value: { ok: boolean }) => void;
+    vi.mocked(decideAgentExtension).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    renderWizard();
+
+    await launch();
+
+    await openOffer();
+    fireEvent.click(screen.getByText("Skip"));
+    await waitFor(() => expect(decideAgentExtension).toHaveBeenCalledOnce());
+    const skipping = screen.getByRole<HTMLButtonElement>("button", { name: "Skipping..." });
+    expect(skipping.disabled).toBe(true);
+    expect(screen.getByTestId<HTMLButtonElement>("agent-extension-proceed").disabled).toBe(true);
+    fireEvent.click(skipping);
+    fireEvent.keyDown(document, { key: "Escape" });
+    finish({ ok: true });
+    await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+    expect(decideAgentExtension).toHaveBeenCalledTimes(1);
+    expect(createSession).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["Install", "Companion extension not installed: the Daemon did not confirm it"],
+    ["Skip", "Companion extension not saved: the Daemon did not confirm it"],
+  ])("says so and still creates the session when the answer to %s is lost", async (name, text) => {
+    vi.mocked(fetchAgentExtensionOffer).mockResolvedValueOnce({ ok: true, offer });
+    vi.mocked(decideAgentExtension).mockResolvedValueOnce({ ok: false });
+    const error = vi.fn();
+    toastBus.handler = { push: vi.fn(), error, info: vi.fn(), openLink: vi.fn() };
+    onTestFinished(() => {
+      toastBus.handler = null;
+    });
+    renderWizard();
+
+    await launch();
+
+    await openOffer();
+    fireEvent.click(screen.getByRole("button", { name }));
+    await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+    expect(error).toHaveBeenCalledWith(text);
+    expect(screen.queryByTestId("agent-extension-dialog")).toBeNull();
+  });
+
+  it("keeps Escape for an open passphrase prompt", async () => {
+    vi.mocked(fetchAgentExtensionOffer).mockResolvedValueOnce({ ok: true, offer });
+    renderWizard();
+
+    await launch();
+
+    await openOffer();
+    const prompt = document.createElement("div");
+    prompt.dataset.testid = "elevation-prompt";
+    document.body.appendChild(prompt);
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(decideAgentExtension).not.toHaveBeenCalled();
+    prompt.remove();
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(decideAgentExtension).toHaveBeenCalledOnce());
+  });
+});
 
 describe("SessionWizard dialog semantics", () => {
   it("is a modal dialog named by its heading", async () => {
@@ -305,6 +490,19 @@ describe("SessionWizard structured view payload", () => {
     });
   });
 
+  it("falls back from a default agent the remote Daemon holds inactive", async () => {
+    vi.mocked(fetchSettings).mockResolvedValueOnce({ session: { default_tool: "grok" }, sandbox: {} } as never);
+    vi.mocked(fetchProfileAgents).mockResolvedValue([
+      agent("grok", { kind: "plugin", installed: false, held_by_remote: true }),
+      agent("claude"),
+    ]);
+    renderWizard({ path: "/tmp/proj" });
+    await waitFor(() => expect(screen.getByTestId("wizard-agent-row").textContent).toContain("claude"));
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalled());
+    expect(payload().tool).toBe("claude");
+  });
+
   it("drops the previous agent's model and effort after switching agent", async () => {
     vi.mocked(fetchSettings).mockResolvedValueOnce({
       session: { default_tool: "opencode" },
@@ -329,8 +527,14 @@ describe("SessionWizard structured view payload", () => {
 });
 
 describe("SessionWizard last tool memory", () => {
-  it("falls back to claude when the stored tool is not an available agent", async () => {
-    localStorage.setItem("aoe-acp-last-tool", "ghost");
+  const held = agent("grok", { kind: "plugin", installed: false, held_by_remote: true });
+  it.each([
+    ["is not listed", "ghost", [held, agent("claude")]],
+    ["is held inactive by the remote Daemon", "grok", [held, agent("claude")]],
+    ["is the only listed agent and is held", "grok", [held]],
+  ])("falls back to claude when the stored tool %s", async (_case, stored, agents) => {
+    vi.mocked(fetchProfileAgents).mockResolvedValue(agents);
+    localStorage.setItem("aoe-acp-last-tool", stored);
     renderWizard({ path: "/tmp/proj" });
     await launch();
     await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
@@ -496,10 +700,10 @@ describe("SessionWizard rows", () => {
   });
 
   it.each([
-    ["sandbox_enabled", "Sandbox unavailable: settl runs on the host only"],
-    ["worktree_enabled", "Worktree unavailable: settl runs on the host only"],
+    ["sandbox_enabled", "Sandbox unavailable: hostx runs on the host only"],
+    ["worktree_enabled", "Worktree unavailable: hostx runs on the host only"],
   ])("refuses a host-only agent with a seeded %s project override", async (field, message) => {
-    vi.mocked(fetchProfileAgents).mockResolvedValueOnce([agent("settl", { host_only: true })]);
+    vi.mocked(fetchProfileAgents).mockResolvedValueOnce([agent("hostx", { host_only: true })]);
     vi.mocked(fetchProjects).mockResolvedValueOnce([
       {
         name: "proj",
@@ -509,7 +713,7 @@ describe("SessionWizard rows", () => {
         overrides: { [field]: true },
       },
     ]);
-    renderWizard({ path: "/tmp/proj", tool: "settl" });
+    renderWizard({ path: "/tmp/proj", tool: "hostx" });
     await launch();
     await screen.findByText(message + ". Turn it off to launch.");
     expect(createSession).not.toHaveBeenCalled();
@@ -518,7 +722,7 @@ describe("SessionWizard rows", () => {
 
   const noAdapter = [agent("claude", { display_name: "Claude Code", acp_create_ready: false })];
   const cards = /plan, tool calls and diffs as cards/;
-  const notInstalled = /^Claude Code's ACP adapter isn't installed where the Daemon runs\./;
+  const notInstalled = /^Claude Code isn't ready for Structured view where the Daemon runs\. Run aoe acp doctor/;
   const viewGates: [
     string,
     string,
@@ -568,227 +772,6 @@ describe("SessionWizard rows", () => {
       cards,
     ],
   ];
-  it("Install it installs the adapter, re-reads the agents and turns on Structured view", async () => {
-    const npm = "npm install -g @agentclientprotocol/claude-agent-acp@latest";
-    vi.mocked(fetchProfileAgents)
-      .mockResolvedValueOnce([
-        agent("claude", {
-          display_name: "Claude Code",
-          acp_create_ready: false,
-          acp_install_command: npm,
-          acp_installable: true,
-        }),
-      ])
-      .mockResolvedValueOnce([agent("claude", { display_name: "Claude Code", acp_install_command: npm })]);
-    // Folded, as on a first visit: the offer unfolds More options by itself.
-    localStorage.removeItem(MORE_OPTIONS_KEY);
-    // Terminal remembered: only the install itself turns Structured on.
-    renderWizard({ path: "/tmp/proj", tool: "claude", useStructuredView: false }, "default", true);
-    const install = await screen.findByRole("button", { name: "Install it" });
-    install.focus();
-    fireEvent.click(install);
-    await waitFor(() => expect(viewSwitch().disabled).toBe(false));
-    expect(installAgentAdapter).toHaveBeenCalledWith("claude");
-    expect(viewSwitch().getAttribute("aria-checked")).toBe("true");
-    expect(screen.queryByTestId("wizard-structured-reason")).toBeNull();
-    // Install it is gone, so keyboard focus lands on the View it changed.
-    expect(document.activeElement).toBe(viewSwitch());
-  });
-
-  const pickAgent = (name: RegExp) => {
-    fireEvent.click(screen.getByTestId("wizard-agent-row"));
-    fireEvent.click(screen.getByRole("button", { name }));
-    fireEvent.click(screen.getByRole("button", { name: "Done" }));
-  };
-  // [label, remembered View, picks made while the install runs]
-  const choicesDuringInstall: [string, boolean | undefined, () => Promise<void>][] = [
-    [
-      "Terminal view on another Agent, then back",
-      undefined,
-      async () => {
-        pickAgent(/^codex/i);
-        await waitFor(() => expect(viewSwitch().disabled).toBe(false));
-        fireEvent.click(screen.getByRole("radio", { name: "Terminal view" }));
-        pickAgent(/^claude/i);
-      },
-    ],
-    // Structured remembered, so the click re-picks the Terminal view the row shows.
-    [
-      "the shown Terminal view",
-      undefined,
-      async () => fireEvent.click(screen.getByRole("radio", { name: "Terminal view" })),
-    ],
-    [
-      "another Agent, then back",
-      false,
-      async () => {
-        pickAgent(/^codex/i);
-        pickAgent(/^claude/i);
-      },
-    ],
-  ];
-  it.each(choicesDuringInstall)("Install it leaves the View alone after picking %s", async (_label, view, choose) => {
-    let installed!: (v: null) => void;
-    vi.mocked(installAgentAdapter).mockReturnValueOnce(new Promise((r) => (installed = r)));
-    vi.mocked(fetchProfileAgents).mockResolvedValue([
-      agent("claude", { display_name: "Claude Code", acp_create_ready: false, acp_installable: true }),
-      agent("codex", { display_name: "Codex" }),
-    ]);
-    renderWizard({ path: "/tmp/proj", tool: "claude", useStructuredView: view }, "default", true);
-    fireEvent.click(await screen.findByRole("button", { name: "Install it" }));
-    await choose();
-    vi.mocked(fetchProfileAgents).mockResolvedValue([
-      agent("claude", { display_name: "Claude Code" }),
-      agent("codex", { display_name: "Codex" }),
-    ]);
-    installed(null);
-    await waitFor(() => expect(fetchProfileAgents).toHaveBeenCalledTimes(2));
-    await waitFor(() => expect(screen.queryByTestId("wizard-structured-reason")).toBeNull());
-    expect(viewSwitch().getAttribute("aria-checked")).toBe("false");
-  });
-
-  const unpinned = (name: string, display_name: string) =>
-    agent(name, { display_name, acp_create_ready: false, acp_installable: true });
-  const holdInstall = () => {
-    let settle!: (v: InstallAdapterFailure | null) => void;
-    vi.mocked(installAgentAdapter).mockReturnValueOnce(new Promise((r) => (settle = r)));
-    return (v: InstallAdapterFailure | null) => act(async () => settle(v));
-  };
-  const moreToggle = () => screen.getByTestId("wizard-more-options");
-
-  it("Install it's progress and failure outlive folding More options", async () => {
-    const settle = holdInstall();
-    vi.mocked(fetchProfileAgents).mockResolvedValue([unpinned("claude", "Claude Code")]);
-    renderWizard({ path: "/tmp/proj", tool: "claude" }, "default", true);
-    fireEvent.click(await screen.findByRole("button", { name: "Install it" }));
-    fireEvent.click(moreToggle());
-    fireEvent.click(moreToggle());
-    expect(screen.getByRole("button", { name: "Installing…" }).getAttribute("aria-disabled")).toBe("true");
-    await settle({ message: "Couldn't download Node.", retry: false });
-    expect(screen.getByRole("alert").textContent).toBe("Couldn't download Node.");
-    expect(installAgentAdapter).toHaveBeenCalledOnce();
-  });
-
-  it("a finished install unfolds More options and holds Launch until the agents reload", async () => {
-    const settle = holdInstall();
-    vi.mocked(fetchProfileAgents).mockResolvedValueOnce([unpinned("claude", "Claude Code")]);
-    let reloaded!: (agents: AgentInfo[]) => void;
-    vi.mocked(fetchProfileAgents).mockReturnValueOnce(new Promise((r) => (reloaded = r)));
-    renderWizard({ path: "/tmp/proj", tool: "claude" }, "default", true);
-    fireEvent.click(await screen.findByRole("button", { name: "Install it" }));
-    fireEvent.click(moreToggle());
-    await settle(null);
-    expect(moreToggle().getAttribute("aria-expanded")).toBe("true");
-    const launchButton = screen.getByText(/Launch session/).closest("button") as HTMLButtonElement;
-    expect(launchButton.disabled).toBe(true);
-    await act(async () => reloaded([agent("claude", { display_name: "Claude Code" })]));
-    await waitFor(() => expect(launchButton.disabled).toBe(false));
-    expect(viewSwitch().getAttribute("aria-checked")).toBe("true");
-  });
-
-  it("a failed reload after an install holds Launch until a fresh list arrives", async () => {
-    const settle = holdInstall();
-    vi.mocked(fetchProfileAgents).mockResolvedValueOnce([unpinned("claude", "Claude Code")]);
-    let failed!: (answer: null) => void;
-    vi.mocked(fetchProfileAgents).mockReturnValueOnce(new Promise((r) => (failed = r)));
-    vi.mocked(fetchProfileAgents).mockResolvedValueOnce([agent("claude", { display_name: "Claude Code" })]);
-    renderWizard({ path: "/tmp/proj", tool: "claude" }, "default", true);
-    fireEvent.click(await screen.findByRole("button", { name: "Install it" }));
-    await settle(null);
-    const launchButton = screen.getByText(/Launch session/).closest("button") as HTMLButtonElement;
-    await act(async () => failed(null));
-    expect(launchButton.disabled).toBe(true);
-    // The retry's list is the first read since the install.
-    await waitFor(() => expect(launchButton.disabled).toBe(false), { timeout: 3000 });
-    expect(viewSwitch().getAttribute("aria-checked")).toBe("true");
-  });
-
-  it("a second Agent's install keeps the Terminal view picked during the first", async () => {
-    const settleClaude = holdInstall();
-    holdInstall();
-    vi.mocked(fetchProfileAgents).mockResolvedValue([unpinned("claude", "Claude Code"), unpinned("codex", "Codex")]);
-    renderWizard({ path: "/tmp/proj", tool: "claude" }, "default", true);
-    fireEvent.click(await screen.findByRole("button", { name: "Install it" }));
-    // Structured remembered, so this re-picks the Terminal view the row shows.
-    fireEvent.click(screen.getByRole("radio", { name: "Terminal view" }));
-    pickAgent(/^codex/i);
-    fireEvent.click(await screen.findByRole("button", { name: "Install it" }));
-    pickAgent(/^claude/i);
-    vi.mocked(fetchProfileAgents).mockResolvedValue([
-      agent("claude", { display_name: "Claude Code" }),
-      unpinned("codex", "Codex"),
-    ]);
-    await settleClaude(null);
-    await waitFor(() => expect(viewSwitch().disabled).toBe(false));
-    expect(viewSwitch().getAttribute("aria-checked")).toBe("false");
-  });
-
-  it("an agents answer already in flight when an install finishes doesn't release Launch", async () => {
-    let settleClaude!: (v: InstallAdapterFailure | null) => void;
-    let settleCodex!: (v: InstallAdapterFailure | null) => void;
-    vi.mocked(installAgentAdapter)
-      .mockReturnValueOnce(new Promise((r) => (settleClaude = r)))
-      .mockReturnValueOnce(new Promise((r) => (settleCodex = r)));
-    const before = [unpinned("claude", "Claude Code"), unpinned("codex", "Codex")];
-    vi.mocked(fetchProfileAgents).mockResolvedValueOnce(before);
-    let inFlight!: (agents: AgentInfo[]) => void;
-    vi.mocked(fetchProfileAgents).mockReturnValueOnce(new Promise((r) => (inFlight = r)));
-    vi.mocked(fetchProfileAgents).mockReturnValueOnce(new Promise(() => {}));
-    renderWizard({ path: "/tmp/proj", tool: "claude" }, "default", true);
-    fireEvent.click(await screen.findByRole("button", { name: "Install it" }));
-    pickAgent(/^codex/i);
-    fireEvent.click(await screen.findByRole("button", { name: "Install it" }));
-    await act(async () => settleClaude(null));
-    // The Codex install finishes first, so the answer to Claude's reload predates it.
-    await act(async () => {
-      settleCodex(null);
-      inFlight([agent("claude", { display_name: "Claude Code" }), unpinned("codex", "Codex")]);
-    });
-    const launchButton = screen.getByText(/Launch session/).closest("button") as HTMLButtonElement;
-    expect(launchButton.disabled, "a pre-install agent list released Launch").toBe(true);
-  });
-
-  it("an install doesn't override the View of a Profile picked during it", async () => {
-    onTestFinished(() => {
-      vi.mocked(fetchSettings)
-        .mockReset()
-        .mockResolvedValue({} as never);
-      vi.mocked(fetchProfiles).mockReset().mockResolvedValue([]);
-    });
-    const settle = holdInstall();
-    vi.mocked(fetchSettings).mockResolvedValue({ acp: { structured_view: "terminal" } } as never);
-    vi.mocked(fetchProfiles).mockResolvedValue([
-      { name: "alpha", is_default: true },
-      { name: "beta", is_default: false },
-    ] as never);
-    vi.mocked(fetchProfileAgents).mockResolvedValue([unpinned("claude", "Claude Code")]);
-    renderWizard({ path: "/tmp/proj", tool: "claude" }, "alpha", true);
-    fireEvent.click(await screen.findByRole("button", { name: "Install it" }));
-    fireEvent.click(await screen.findByText("Profile"));
-    fireEvent.click(screen.getByRole("radio", { name: /beta/ }));
-    vi.mocked(fetchProfileAgents).mockResolvedValue([agent("claude", { display_name: "Claude Code" })]);
-    await settle(null);
-    await waitFor(() => expect(viewSwitch().disabled).toBe(false));
-    expect(viewSwitch().getAttribute("aria-checked")).toBe("false");
-  });
-
-  it("a Profile with Structured view off doesn't unfold More options for Install it", async () => {
-    onTestFinished(
-      () =>
-        void vi
-          .mocked(fetchSettings)
-          .mockReset()
-          .mockResolvedValue({} as never),
-    );
-    localStorage.removeItem(MORE_OPTIONS_KEY);
-    vi.mocked(fetchSettings).mockResolvedValue({ acp: { structured_view: "off" } } as never);
-    vi.mocked(fetchProfileAgents).mockResolvedValue([unpinned("claude", "Claude Code")]);
-    renderWizard({ path: "/tmp/proj", tool: "claude" }, "default", true);
-    await waitFor(() => expect(fetchProfileAgents).toHaveBeenCalled());
-    await waitFor(() => expect(screen.getByText(/Launch session/).closest("button")!.disabled).toBe(false));
-    expect(moreToggle().getAttribute("aria-expanded")).toBe("false");
-  });
-
   it.each(viewGates)("gates the structured view: %s", async (_label, tool, agents, setup, disabled, text) => {
     if (agents) vi.mocked(fetchProfileAgents).mockResolvedValueOnce(agents);
     const { commandOverride, ...prefill } = setup;
@@ -851,7 +834,7 @@ describe("SessionWizard rows", () => {
     const { onClose } = renderWizard(undefined, "default", true);
     fireEvent.click(await screen.findByRole("button", { name: "Change in Settings" }));
     expect(onClose).toHaveBeenCalled();
-    expect(onOpenSettingsTab).toHaveBeenCalledWith("structured-view", "acp.allowed_agents");
+    expect(onOpenSettingsTab).toHaveBeenCalledWith("defaults", "acp.allowed_agents");
   });
 
   it("shows the install command with Copy, without its trailing note", async () => {
@@ -1003,7 +986,7 @@ describe("SessionWizard rows", () => {
     ["off", { path: "/tmp/proj", tool: "claude", worktreeEnabled: false }, null, "run in the repo folder"],
     ["not a git repository", { path: "/tmp/plain" }, null, "not a git repository"],
     ["scratch", { scratch: true }, null, "not for scratch sessions"],
-    ["host-only", { path: "/tmp/proj", tool: "settl" }, [agent("settl", { host_only: true })], "runs on the host only"],
+    ["host-only", { path: "/tmp/proj", tool: "hostx" }, [agent("hostx", { host_only: true })], "runs on the host only"],
   ] as const)("explains worktrees from the row when it is %s", async (_state, prefill, agents, summary) => {
     if (agents) vi.mocked(fetchProfileAgents).mockResolvedValueOnce([...agents]);
     const { onClose } = renderWizard({ ...prefill });
@@ -1012,23 +995,23 @@ describe("SessionWizard rows", () => {
     fireEvent.click(within(row).getByRole("button", { name: "What's a worktree?" }));
     const dialog = await screen.findByRole("dialog", { name: "What's a worktree?" });
     const link = within(dialog).getByRole("link", { name: "Worktree settings ›" });
-    expect(link.getAttribute("href")).toBe("/settings/worktree");
+    expect(link.getAttribute("href")).toBe("/settings/worktrees");
     // A Ctrl-click is left to the browser, which opens a new tab.
     fireEvent.click(link, { ctrlKey: true });
     expect(onOpenSettingsTab).not.toHaveBeenCalled();
     fireEvent.click(link);
     expect(onClose).toHaveBeenCalledOnce();
-    expect(onOpenSettingsTab).toHaveBeenCalledExactlyOnceWith("worktree");
+    expect(onOpenSettingsTab).toHaveBeenCalledExactlyOnceWith("worktrees");
   });
 
   // A blocked switch left on shows on, matching the create payload, and can be turned off.
   it.each([
-    [[agent("settl", { host_only: true })], "Run in a safe container", "settl runs on the host only"],
+    [[agent("hostx", { host_only: true })], "Run in a safe container", "hostx runs on the host only"],
     [undefined, "Run in a safe container", "Docker is not running"],
-    [[agent("settl", { host_only: true })], "Create a worktree", "settl runs on the host only"],
+    [[agent("hostx", { host_only: true })], "Create a worktree", "hostx runs on the host only"],
   ])("a blocked switch left on shows on and turns off: %#", async (agents, name, reason) => {
     if (agents) vi.mocked(fetchProfileAgents).mockResolvedValueOnce(agents);
-    const tool = agents ? "settl" : "claude";
+    const tool = agents ? "hostx" : "claude";
     renderWizard({ path: "/tmp/proj", tool, sandboxEnabled: true, worktreeEnabled: true });
     const toggle = () => screen.getByRole("switch", { name }) as HTMLButtonElement;
     await waitFor(() => expect(toggle().closest("div")!.textContent).toContain(reason));
@@ -1191,6 +1174,7 @@ describe("SessionWizard create progress", () => {
     createSession.mockReturnValueOnce(pending.promise);
     const { onCreated, onCreatedInBackground } = renderWizard();
     await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalled());
     const key = payload().idempotency_key;
     await waitFor(() => expect(fetchCreateProgress).toHaveBeenCalledWith(key, true));
     expect(onOpenCreating).not.toHaveBeenCalled();
@@ -1673,6 +1657,7 @@ describe("SessionWizard served-profile authority", () => {
     await act(async () => seed.resolve(settings("Alpha")));
     expect(screen.getByRole("switch", { name: "Yolo mode" }).getAttribute("aria-checked")).toBe("true");
     await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalled());
     expect(payload()).toMatchObject({ profile: "Beta", yolo_mode: true });
     cleanup();
     createSession.mockClear();
@@ -1687,6 +1672,7 @@ describe("SessionWizard served-profile authority", () => {
       "Alpha",
     );
     await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalled());
     expect(payload()).toMatchObject({ profile: "Beta", yolo_mode: false, worktree_enabled: false });
   });
 
@@ -2155,10 +2141,16 @@ describe("SessionWizard Yolo mode", () => {
     vi.mocked(fetchProfileAgents).mockImplementation((profile) =>
       Promise.resolve(profile === "gone" ? "profile_not_found" : AGENTS),
     );
+    keepFolded();
     renderWizard({ path: "/tmp/proj", tool: "pi" }, "gone");
     await screen.findByText(/The profile "gone" no longer exists/);
-    fireEvent.click(await screen.findByText("Profile"));
+    const profileRow = await screen.findByRole("button", { name: /^Profile:/ });
+    const toggle = screen.getByTestId("wizard-more-options");
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle.textContent).toBe("More options");
+    fireEvent.click(profileRow);
     fireEvent.click(await screen.findByRole("radio", { name: /^default/ }));
+    fireEvent.click(await screen.findByTestId("wizard-more-options"));
     await waitFor(() => expect(yoloRow()).toContain("always on for pi"));
     expect(screen.queryByText(/no longer exists/)).toBeNull();
     await waitFor(() => expect(launchButton().disabled).toBe(false));
@@ -2779,7 +2771,7 @@ describe("SessionWizard create failures", () => {
     expect(createSession).toHaveBeenCalledOnce();
     expect(screen.queryByTestId("create-failure")).toBeNull();
     expect(screen.getByRole("switch", { name: "Run in a safe container" }).getAttribute("aria-checked")).toBe("false");
-    expect(screen.getByTestId("wizard-structured-reason").textContent).toContain("ACP adapter isn't installed");
+    expect(screen.getByTestId("wizard-structured-reason").textContent).toContain("isn't ready for Structured view");
     await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("radio", { name: "Terminal view" })));
   });
 
@@ -3796,9 +3788,9 @@ describe("SessionWizard suggestion source", () => {
 describe("SessionWizard More options", () => {
   const toggle = () => screen.getByTestId("wizard-more-options");
   const unfolded = () => toggle().getAttribute("aria-expanded") === "true";
-  beforeEach(() => localStorage.removeItem(MORE_OPTIONS_KEY));
+  beforeEach(() => keepFolded());
 
-  it("folds the advanced rows on first use and keeps them unfolded once opened", async () => {
+  it("opens folded every time, even after the user unfolded it", async () => {
     renderWizard();
     expect(unfolded()).toBe(false);
     expect(screen.queryByRole("switch", { name: "Yolo mode" })).toBeNull();
@@ -3808,21 +3800,23 @@ describe("SessionWizard More options", () => {
     cleanup();
 
     renderWizard();
-    expect(unfolded()).toBe(true);
-    expect(screen.getByRole("switch", { name: "Yolo mode" })).toBeTruthy();
+    expect(unfolded()).toBe(false);
+    expect(screen.queryByRole("switch", { name: "Yolo mode" })).toBeNull();
   });
 
   it("sends the folded rows' values", async () => {
     renderWizard();
     fireEvent.click(toggle());
     fireEvent.click(await screen.findByRole("switch", { name: "Yolo mode" }));
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "night shift" } });
+    fireEvent.click(screen.getByRole("radio", { name: "Own tree" }));
     fireEvent.change(screen.getByLabelText("Group"), { target: { value: "work" } });
     fireEvent.click(toggle());
     expect(screen.queryByRole("switch", { name: "Yolo mode" })).toBeNull();
-    expect(toggle().textContent).toContain("yolo, group work");
+    expect(toggle().textContent).toContain("yolo, aoe tools tree, group work, title night shift");
     await launch();
     await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
-    expect(payload()).toMatchObject({ yolo_mode: true, group: "work" });
+    expect(payload()).toMatchObject({ title: "night shift", yolo_mode: true, mcp_access: "tree", group: "work" });
   });
 
   it("folded, the bundled agent chosen after Terminal view reads and launches as Structured", async () => {
@@ -3844,21 +3838,38 @@ describe("SessionWizard More options", () => {
     expect(payload()).toMatchObject({ tool: "aoe-agent", view: "structured", initial_prompt: "hello" });
   });
 
+  it("names a picked Profile, and edits to its defaults, on its row and not in the folded summary", async () => {
+    vi.mocked(fetchProfiles).mockResolvedValueOnce([
+      { name: "default", is_default: true },
+      { name: "work", is_default: false },
+    ]);
+    renderWizard({ path: "/tmp/proj", tool: "claude", profile: "work" });
+    await screen.findByRole("button", { name: "Profile: work" });
+    expect(unfolded()).toBe(false);
+    expect(toggle().textContent).not.toContain("profile");
+    fireEvent.click(toggle());
+    fireEvent.click(screen.getByRole("switch", { name: "Yolo mode" }));
+    expect(screen.getByRole("button", { name: "Profile: work (custom)" })).toBeTruthy();
+  });
+
   it.each([
-    [[], false],
-    [
+    [1, "work", ["Project: proj", "Agent: claude"]],
+    [2, "work", ["Project: proj", "Profile: Server default (work)", "Agent: claude"]],
+    [2, "", ["Project: proj", "Profile: Server default", "Agent: claude"]],
+  ])("with %i Profile(s) and served Profile %j, the folded form lists %j", async (count, served, rows) => {
+    vi.mocked(fetchProfiles).mockResolvedValueOnce(
       [
         { name: "default", is_default: true },
         { name: "work", is_default: false },
-      ],
-      true,
-    ],
-  ])("names a prefilled Profile beside the toggle only when there is a Profile row (%#)", async (profiles, named) => {
-    vi.mocked(fetchProfiles).mockResolvedValueOnce(profiles);
-    renderWizard({ path: "/tmp/proj", tool: "claude", profile: "default" });
+      ].slice(0, count),
+    );
+    renderWizard({ path: "/tmp/proj", tool: "claude" }, served);
     await waitFor(() => expect(fetchProfiles).toHaveBeenCalled());
     await act(async () => {});
-    expect(toggle().textContent?.includes("profile default")).toBe(named);
+    expect(unfolded()).toBe(false);
+    expect(screen.getAllByRole("button", { name: /^(Project|Profile|Agent):/ })).toEqual(
+      rows.map((name) => screen.getByRole("button", { name })),
+    );
   });
 
   it.each<[string, WizardPrefill, boolean]>([
