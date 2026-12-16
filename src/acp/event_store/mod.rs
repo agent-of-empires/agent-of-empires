@@ -239,6 +239,7 @@ impl EventStore {
         transcript_checkpoint::ensure_schema(&conn)
             .context("create transcript checkpoint table")?;
         ensure_provider_turns(&conn)?;
+        wakeups::ensure_waits(&conn).context("create waits table")?;
         let private_database: bool = conn.query_row(
             "SELECT file = '' FROM pragma_database_list WHERE name = 'main'",
             [],
@@ -381,14 +382,11 @@ impl EventStore {
             .unwrap();
     }
 
-    /// Overwrite the stored JSON of one event, keeping its type column.
+    /// Make only the lookup of pending waits fail.
     #[cfg(test)]
-    pub(crate) fn test_set_event_json(&self, session_id: &str, seq: i64, json: &str) {
+    pub(crate) fn test_fail_wait_reads(&self) {
         self.conn()
-            .execute(
-                "UPDATE acp_events SET event_json = ?3 WHERE session_id = ?1 AND seq = ?2",
-                rusqlite::params![session_id, seq, json],
-            )
+            .execute_batch(&format!("DROP TABLE {}", wakeups::WAITS_TABLE))
             .unwrap();
     }
 
@@ -540,6 +538,7 @@ impl EventStore {
         let inserted = events::insert_event(&tx, &self.schema, session_id, seq, &json, now_ms)?;
         if inserted != 0 {
             rate_limit::update_rate_limit_budget(&tx, &self.schema, session_id, seq, event);
+            wakeups::track_waits(&tx, session_id, seq, event, now_ms)?;
             if let Event::WorkflowRunProgress { run_id, .. } = event {
                 replace_run_progress(&tx, &self.schema, session_id, run_id)?;
             }
@@ -598,14 +597,9 @@ impl EventStore {
         created_at_ms: i64,
     ) -> Result<()> {
         let json = serde_json::to_string(event)?;
-        events::insert_event(
-            &self.conn(),
-            &self.schema,
-            session_id,
-            seq,
-            &json,
-            created_at_ms,
-        )?;
+        let conn = self.conn();
+        events::insert_event(&conn, &self.schema, session_id, seq, &json, created_at_ms)?;
+        wakeups::track_waits(&conn, session_id, seq, event, created_at_ms)?;
         Ok(())
     }
 
@@ -684,6 +678,7 @@ impl EventStore {
             checkpoint::CHECKPOINT_TABLE,
             transcript_checkpoint::TABLE,
             PROVIDER_TURN_TABLE,
+            wakeups::WAITS_TABLE,
         ] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE session_id = ?1"),
@@ -722,10 +717,12 @@ impl EventStore {
             let deleted = conn.transaction().and_then(|tx| {
                 checkpoint::delete(&tx, session_id);
                 transcript_checkpoint::delete(&tx, session_id)?;
-                tx.execute(
-                    &format!("DELETE FROM {PROVIDER_TURN_TABLE} WHERE session_id = ?1"),
-                    rusqlite::params![session_id],
-                )?;
+                for table in [PROVIDER_TURN_TABLE, wakeups::WAITS_TABLE] {
+                    tx.execute(
+                        &format!("DELETE FROM {table} WHERE session_id = ?1"),
+                        rusqlite::params![session_id],
+                    )?;
+                }
                 let deleted = events::delete_topic(&tx, &self.schema, session_id);
                 tx.commit().map(|()| deleted)
             });

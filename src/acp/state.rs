@@ -447,6 +447,14 @@ impl Event {
             cause: None,
         }
     }
+
+    /// The agent waits for something whose end nothing reports.
+    pub(crate) fn untracked_wait() -> Self {
+        Self::MonitorArmed {
+            description: None,
+            timeout_ms: None,
+        }
+    }
 }
 
 /// Why aoe refused a session whose adapter failed the compatibility check
@@ -1362,8 +1370,8 @@ pub enum Event {
     /// The agent armed the Claude SDK's `Monitor` tool.
     MonitorArmed {
         description: Option<String>,
-        /// How long the monitor can last. `None` when the arm names no limit, as
-        /// for a background command, which is tracked as a task.
+        /// How long the monitor can last: 0 for a background command tracked as a
+        /// task, `None` when nothing tells.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_ms: Option<u64>,
     },

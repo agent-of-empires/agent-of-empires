@@ -338,6 +338,9 @@ impl TaskTailer {
                         ended_at: end.map(|e| e.ended_at),
                     })
                     .await;
+                if end.is_none() {
+                    let _ = tx.send(Event::untracked_wait()).await;
+                }
             }
         }))
     }
@@ -1238,6 +1241,24 @@ mod tests {
             }
             other => panic!("expected BackgroundTaskFinished, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_task_that_cannot_be_followed_leaves_a_wait_with_no_known_end() {
+        let mut f = fixture("{}\n");
+        std::fs::remove_file(&f.transcript).unwrap();
+        f.spawn(TailerStart::Live).await;
+        assert!(matches!(
+            f.next().await,
+            Event::BackgroundTaskFinished { status: None, .. }
+        ));
+        assert!(matches!(
+            f.next().await,
+            Event::MonitorArmed {
+                timeout_ms: None,
+                ..
+            }
+        ));
     }
 
     /// Tracking gives up (no transcript) while the run's journal is still

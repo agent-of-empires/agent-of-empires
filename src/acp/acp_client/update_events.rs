@@ -2025,7 +2025,7 @@ mod tests {
                     e,
                     Event::MonitorArmed {
                         description: None,
-                        timeout_ms: None
+                        timeout_ms: Some(0)
                     }
                 )
             })
@@ -2165,7 +2165,8 @@ mod tests {
         ));
         assert!(matches!(
             &events[4],
-            Event::MonitorArmed { description, .. } if description.as_deref() == Some("ci")
+            Event::MonitorArmed { description, timeout_ms: None }
+                if description.as_deref() == Some("ci")
         ));
         assert_eq!(events.len(), 5);
 

@@ -666,6 +666,10 @@ impl Shared {
             } = &event
             {
                 if !matches!(self.bg_transcript_source, TranscriptSource::Host) {
+                    // Nothing here sees the task end.
+                    if !suppressing && self.event_tx.send(Event::untracked_wait()).await.is_err() {
+                        break;
+                    }
                     continue;
                 }
                 spawn_task_tailer(
@@ -823,6 +827,52 @@ mod tests {
             .seed_user_replay
             .store(seed_user_replay, Ordering::Relaxed);
         user_chunk_events(shared, event_rx, local_prompt_signals).await
+    }
+
+    #[tokio::test]
+    async fn a_background_task_in_a_sandbox_is_a_wait_with_no_known_end() {
+        let (mut shared, mut event_rx) = echo_shared(false);
+        shared.bg_transcript_source = TranscriptSource::Container {
+            runtime: "docker",
+            container: "box".into(),
+        };
+        let mut launch = agent_client_protocol::v1::schema::ToolCallUpdate::new(
+            "tc-1",
+            agent_client_protocol::v1::schema::ToolCallUpdateFields::new(),
+        );
+        launch.meta = serde_json::json!({"claudeCode": {
+            "toolName": "Workflow",
+            "toolResponse": {"status": "async_launched", "taskId": "w1", "runId": "r1"},
+        }})
+        .as_object()
+        .cloned();
+        shared
+            .handle_notification(
+                Admitted {
+                    notification: SessionNotification::new(
+                        "native",
+                        SessionUpdate::ToolCallUpdate(launch),
+                    ),
+                    from_child: false,
+                    announced: false,
+                    delegation: None,
+                },
+                true,
+            )
+            .await;
+        drop(shared);
+        let mut waits = 0;
+        while let Some(event) = event_rx.recv().await {
+            assert!(!matches!(event, Event::BackgroundTaskStarted { .. }));
+            waits += usize::from(matches!(
+                event,
+                Event::MonitorArmed {
+                    timeout_ms: None,
+                    ..
+                }
+            ));
+        }
+        assert_eq!(waits, 1);
     }
 
     #[tokio::test]

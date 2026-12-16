@@ -1,9 +1,10 @@
 //! Scheduled wakeups and armed monitors.
 
 use crate::time::Timestamp;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use tracing::{debug, trace};
 
+use super::turns::BACKGROUND_AGENT_STALE_AFTER_MS;
 use super::{decode_logged, logged, EventStore};
 use crate::acp::state::Event;
 use crate::events;
@@ -86,65 +87,31 @@ impl EventStore {
         }
     }
 
-    /// Whether a monitor or wakeup can still wake the agent process that started at
-    /// `process_start_ms`. No event reports every way a monitor ends, but it never
-    /// outlives its own timeout, counted from the end of the turn that armed it: the
-    /// arm is logged before an approval the tool may wait for. `None` when the store
-    /// could not tell.
+    /// Whether something armed since `process_start_ms` may still wake that agent process.
+    /// `None` when the store could not tell.
     pub fn awaits_background_wake(&self, session_id: &str, process_start_ms: i64) -> Option<bool> {
         logged(
-            self.try_awaits_background_wake(session_id, process_start_ms),
+            self.conn().query_row(
+                &format!(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM {WAITS_TABLE}
+                         WHERE session_id = ?1 AND armed_at >= ?2
+                           AND COALESCE(due_at + ?3,
+                                        (SELECT MAX(created_at) FROM acp_events
+                                         WHERE session_id = ?1) + ?4) > ?5)"
+                ),
+                params![
+                    session_id,
+                    process_start_ms,
+                    BACKGROUND_AGENT_STALE_AFTER_MS,
+                    UNKNOWN_WAIT_QUIET_MS,
+                    Timestamp::now().as_millis()
+                ],
+                |row| row.get(0),
+            ),
             "awaits_background_wake",
             session_id,
         )
-    }
-
-    fn try_awaits_background_wake(
-        &self,
-        session_id: &str,
-        process_start_ms: i64,
-    ) -> rusqlite::Result<bool> {
-        let conn = self.conn();
-        let mut statement = conn.prepare_cached(
-            "SELECT armed.event_json,
-                    COALESCE((SELECT created_at FROM acp_events
-                              WHERE session_id = ?1
-                                AND discriminant = 'Stopped'
-                                AND seq > armed.seq
-                              ORDER BY seq LIMIT 1), armed.created_at)
-             FROM acp_events AS armed
-             WHERE armed.session_id = ?1
-               AND armed.discriminant IN ('MonitorArmed', 'WakeupScheduled')
-               AND armed.created_at >= ?2
-               AND armed.seq > COALESCE((SELECT MAX(seq) FROM acp_events
-                                         WHERE session_id = ?1
-                                           AND discriminant IN ('AgentSwitched', 'SessionCleared',
-                                                                'SessionContextReset')), 0)
-             ORDER BY armed.seq DESC",
-        )?;
-        let mut rows = statement.query(params![session_id, process_start_ms])?;
-        let now_ms = Timestamp::now().as_millis();
-        let mut rescheduled = false;
-        while let Some(row) = rows.next()? {
-            let due_ms = match serde_json::from_str(&row.get::<_, String>(0)?) {
-                Ok(Event::MonitorArmed { timeout_ms, .. }) => {
-                    let limit = i64::try_from(timeout_ms.unwrap_or(0)).unwrap_or(i64::MAX);
-                    row.get::<_, i64>(1)?.saturating_add(limit)
-                }
-                // Only the latest schedule counts.
-                Ok(Event::WakeupScheduled { .. }) if rescheduled => continue,
-                Ok(Event::WakeupScheduled { at, .. }) => {
-                    rescheduled = true;
-                    at.as_millis()
-                }
-                Ok(_) => return Err(bad_row("not a monitor or wakeup")),
-                Err(error) => return Err(bad_row(error)),
-            };
-            if due_ms > now_ms {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     /// The `WakeupScheduled` whose timer fired the just-published prompt at
@@ -250,8 +217,89 @@ impl EventStore {
     }
 }
 
-fn bad_row(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> rusqlite::Error {
-    rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, error.into())
+/// What the agent process may still be woken by. Beside the log, so replay retention cannot
+/// drop a live wait. `due_at` is NULL while the end is unknown.
+pub(super) const WAITS_TABLE: &str = "acp_waits";
+
+/// How long a session must be quiet before a wait with an unknown end is given up.
+const UNKNOWN_WAIT_QUIET_MS: i64 = 24 * 60 * 60 * 1000;
+
+pub(super) fn ensure_waits(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS {WAITS_TABLE} (
+            session_id TEXT NOT NULL,
+            seq        INTEGER NOT NULL,
+            armed_at   INTEGER NOT NULL,
+            timeout_ms INTEGER,
+            due_at     INTEGER,
+            PRIMARY KEY (session_id, seq)
+        ) WITHOUT ROWID"
+    ))
+}
+
+/// Every wait stands until it is due: a later one may have failed, so it replaces none. A
+/// timeout runs from the end of the turn, as the arm is logged before any approval.
+pub(super) fn track_waits(
+    conn: &Connection,
+    session_id: &str,
+    seq: u64,
+    event: &Event,
+    now_ms: i64,
+) -> rusqlite::Result<()> {
+    let (timeout_ms, due_at) = match event {
+        Event::MonitorArmed {
+            timeout_ms: Some(0),
+            ..
+        } => return Ok(()),
+        Event::MonitorArmed { timeout_ms, .. } => (
+            timeout_ms.map(|ms| i64::try_from(ms).unwrap_or(i64::MAX / 2)),
+            None,
+        ),
+        Event::WakeupScheduled { at, .. } => (None, Some(at.as_millis())),
+        Event::Stopped { .. } => {
+            return conn
+                .execute(
+                    &format!(
+                        "UPDATE {WAITS_TABLE} SET due_at = ?2 + timeout_ms
+                         WHERE session_id = ?1 AND due_at IS NULL AND timeout_ms IS NOT NULL"
+                    ),
+                    params![session_id, now_ms],
+                )
+                .map(drop);
+        }
+        Event::AgentSwitched { .. } | Event::SessionCleared | Event::SessionContextReset { .. } => {
+            return conn
+                .execute(
+                    &format!("DELETE FROM {WAITS_TABLE} WHERE session_id = ?1"),
+                    params![session_id],
+                )
+                .map(drop);
+        }
+        _ => return Ok(()),
+    };
+    // Only the newest wait with no known end matters.
+    conn.execute(
+        &format!(
+            "DELETE FROM {WAITS_TABLE}
+             WHERE session_id = ?1
+               AND (due_at + ?2 <= ?3
+                    OR (?4 AND due_at IS NULL AND timeout_ms IS NULL))"
+        ),
+        params![
+            session_id,
+            BACKGROUND_AGENT_STALE_AFTER_MS,
+            now_ms,
+            timeout_ms.is_none() && due_at.is_none()
+        ],
+    )?;
+    conn.execute(
+        &format!(
+            "INSERT INTO {WAITS_TABLE} (session_id, seq, armed_at, timeout_ms, due_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)"
+        ),
+        params![session_id, seq as i64, now_ms, timeout_ms, due_at],
+    )
+    .map(drop)
 }
 
 #[cfg(test)]
@@ -366,7 +414,7 @@ mod tests {
         };
         let background_bash = || Event::MonitorArmed {
             description: None,
-            timeout_ms: None,
+            timeout_ms: Some(0),
         };
         let work = || Event::ToolCallStarted {
             tool_call: tool_call("tc-1"),
@@ -450,9 +498,33 @@ mod tests {
                 false,
             ),
             (
-                "wakeup brought forward",
-                vec![(10, wakeup(600, None)), (9, wakeup(-60, None)), (9, end())],
+                "a later wakeup, which may have failed, replaces none",
+                vec![(10, wakeup(600, None)), (9, wakeup(-480, None)), (9, end())],
                 60,
+                true,
+            ),
+            (
+                "a due wakeup gets time to start its turn",
+                vec![(10, wakeup(-60, None)), (10, end())],
+                60,
+                true,
+            ),
+            (
+                "a wakeup long past",
+                vec![(10, wakeup(-480, None)), (10, end())],
+                60,
+                false,
+            ),
+            (
+                "an unknown end, a working day later",
+                vec![(600, Event::untracked_wait()), (600, end())],
+                6000,
+                true,
+            ),
+            (
+                "an unknown end, after a quiet day",
+                vec![(1500, Event::untracked_wait()), (1441, end())],
+                6000,
                 false,
             ),
             (
@@ -486,11 +558,27 @@ mod tests {
             );
         }
 
-        for json in ["{not json", "\"ThinkingStarted\""] {
-            store.test_set_event_json("armed", 1, json);
-            assert_eq!(store.awaits_background_wake("armed", 0), None, "{json}");
-        }
-        store.test_set_unavailable(true);
+        store.test_fail_wait_reads();
         assert_eq!(store.awaits_background_wake("no wait", 0), None);
+    }
+
+    #[test]
+    fn a_wait_outlives_its_replay_events() {
+        let (_tmp, store) = open_store(3);
+        let armed = Event::MonitorArmed {
+            description: None,
+            timeout_ms: Some(1_800_000),
+        };
+        for (seq, event) in (1..).zip([armed, stopped("end_turn")]) {
+            store.record("s", seq, &event).unwrap();
+        }
+        for seq in 3..20 {
+            store.record("s", seq, &user_prompt("hi")).unwrap();
+        }
+        assert!(
+            store.lowest_seq("s") > Some(2),
+            "the arm and its turn end are pruned"
+        );
+        assert_eq!(store.awaits_background_wake("s", 0), Some(true));
     }
 }

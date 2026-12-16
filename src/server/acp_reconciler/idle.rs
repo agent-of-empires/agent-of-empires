@@ -655,18 +655,18 @@ mod tests {
         use crate::acp::state::test_support::{prompt, stopped};
         use crate::process::worker_registry;
         const MIN: i64 = 60_000;
-        const UNREADABLE: &str = "an unreadable row counts as waiting";
+        const UNREADABLE: &str = "a failed lookup counts as waiting";
         let monitor = |timeout_min: i64| Event::MonitorArmed {
             description: Some("watch the job".into()),
             timeout_ms: Some((timeout_min * MIN) as u64),
         };
-        let wakeup = || Event::WakeupScheduled {
-            at: Timestamp::now() + crate::time::Duration::seconds(3600),
+        let wakeup = |in_min: i64| Event::WakeupScheduled {
+            at: Timestamp::now() + crate::time::Duration::minutes(in_min),
             reason: None,
         };
         let arm = Event::MonitorArmed {
             description: None,
-            timeout_ms: None,
+            timeout_ms: Some(0),
         };
         let start = Event::BackgroundTaskStarted {
             task_id: "t".into(),
@@ -690,15 +690,27 @@ mod tests {
         let cases = [
             ("no wait", vec![end()], 60, true),
             ("monitor armed", vec![monitor(30), end()], 60, false),
-            ("monitor timed out", vec![monitor(5), end()], 60, true),
-            (UNREADABLE, vec![monitor(5), end()], 60, false),
+            ("monitor timed out", vec![monitor(1), end()], 60, true),
+            (UNREADABLE, vec![monitor(1), end()], 60, false),
+            (
+                "a monitor with no known end",
+                vec![Event::untracked_wait(), end()],
+                60,
+                false,
+            ),
+            (
+                "a failed one-minute wakeup after a pending one",
+                vec![wakeup(20), wakeup(-9), end()],
+                60,
+                false,
+            ),
             (
                 "the same agent restarted after the arm",
                 vec![monitor(30), end()],
                 5,
                 true,
             ),
-            ("wakeup pending", vec![wakeup(), end()], 60, false),
+            ("wakeup pending", vec![wakeup(20), end()], 60, false),
             (
                 "background command still running",
                 vec![arm.clone(), start.clone(), end()],
@@ -728,7 +740,7 @@ mod tests {
                 store.record_at(id, seq, &event, stale_ms).unwrap();
             }
             if name == UNREADABLE {
-                store.test_set_event_json(id, 2, "{not json");
+                store.test_fail_wait_reads();
             }
             let sup = &state.acp_supervisor;
             sup.test_insert_worker(id).await;

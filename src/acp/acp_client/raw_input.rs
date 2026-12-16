@@ -81,14 +81,17 @@ pub(super) fn monitor_event_from_raw(raw_input: &serde_json::Value) -> Option<Ev
         description = ?description,
         "emitting MonitorArmed from Monitor tool args"
     );
-    let timeout_ms = raw_input
-        .get("timeout_ms")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(MONITOR_DEFAULT_TIMEOUT_MS)
-        .min(MONITOR_MAX_TIMEOUT_MS);
+    let persistent = raw_input.get("persistent").and_then(|v| v.as_bool()) == Some(true);
+    let timeout_ms = (!persistent).then(|| {
+        raw_input
+            .get("timeout_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(MONITOR_DEFAULT_TIMEOUT_MS)
+            .min(MONITOR_MAX_TIMEOUT_MS)
+    });
     Some(Event::MonitorArmed {
         description,
-        timeout_ms: Some(timeout_ms),
+        timeout_ms,
     })
 }
 
@@ -103,7 +106,7 @@ pub(super) fn background_command_launched_from_value(v: &serde_json::Value) -> O
     cc.get("toolResponse")?.get("backgroundTaskId")?.as_str()?;
     Some(Event::MonitorArmed {
         description: None,
-        timeout_ms: None,
+        timeout_ms: Some(0),
     })
 }
 
@@ -214,19 +217,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_monitor_always_has_a_limit() {
-        for (timeout, want) in [
-            (serde_json::json!(1_800_000), 1_800_000),
-            (serde_json::json!(null), MONITOR_DEFAULT_TIMEOUT_MS),
-            (serde_json::json!(86_400_000), MONITOR_MAX_TIMEOUT_MS),
+    fn only_a_persistent_monitor_has_no_limit() {
+        let null = serde_json::json!(null);
+        for (timeout, persistent, want) in [
+            (serde_json::json!(1_800_000), false, Some(1_800_000)),
+            (null.clone(), false, Some(MONITOR_DEFAULT_TIMEOUT_MS)),
+            (
+                serde_json::json!(86_400_000),
+                false,
+                Some(MONITOR_MAX_TIMEOUT_MS),
+            ),
+            (null, true, None),
+            (serde_json::json!(300_000), true, None),
         ] {
-            let raw = serde_json::json!({"command": "tail -f x", "timeout_ms": timeout});
+            let raw = serde_json::json!({
+                "command": "tail -f x", "timeout_ms": timeout, "persistent": persistent,
+            });
             assert!(
                 matches!(
                     monitor_event_from_raw(&raw),
-                    Some(Event::MonitorArmed { timeout_ms: Some(got), .. }) if got == want
+                    Some(Event::MonitorArmed { timeout_ms, .. }) if timeout_ms == want
                 ),
-                "{timeout}"
+                "{raw}"
             );
         }
     }
@@ -239,7 +251,7 @@ mod tests {
             background_command_launched_from_value(&launched("Bash", bg.clone())),
             Some(Event::MonitorArmed {
                 description: None,
-                timeout_ms: None
+                timeout_ms: Some(0)
             })
         ));
         assert!(background_command_launched_from_value(&launched("Read", bg)).is_none());
