@@ -214,16 +214,16 @@ pub fn reload_registry() -> Arc<PluginRegistry> {
 /// the config that produced it, so a plugin enabled or disabled by another
 /// process becomes visible to this one. Returns whether the registry was
 /// replaced.
-pub fn sync_registry_with_global_config() -> bool {
-    let config = crate::session::Config::load_or_warn();
+pub fn sync_registry_with_global_config() -> anyhow::Result<bool> {
+    let config = crate::session::Config::load()?;
     let _reload = REGISTRY_RELOAD
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     if REGISTRY_PLUGINS.read_safe().as_ref() == Some(&config.plugins) {
-        return false;
+        return Ok(false);
     }
     load_registry_for_config(&config);
-    true
+    Ok(true)
 }
 
 /// Test-only fixed registry, restored on drop.
