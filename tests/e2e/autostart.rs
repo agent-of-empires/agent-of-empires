@@ -2,6 +2,7 @@
 //! and `--no-autostart` / `AOE_NO_AUTOSTART` opt out.
 
 use std::fs;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use agent_of_empires::daemon::local_unix_client;
@@ -9,7 +10,7 @@ use agent_of_empires::session::{Instance, Status};
 use fs2::FileExt;
 use serial_test::parallel;
 
-use crate::harness::{app_dir_in, pid_alive, tmux_available, wait_until, TuiTestHarness};
+use crate::harness::{app_dir_in, pid_alive, wait_until, TuiTestHarness};
 
 const STARTED: &str = "Started aoe daemon (pid ";
 
@@ -45,6 +46,25 @@ fn racing_clients_start_exactly_one_daemon() {
     );
 }
 
+#[cfg(target_os = "linux")]
+fn has_open_lock(pid: i32, lock_path: &Path) -> bool {
+    fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|fds| {
+        fds.flatten()
+            .any(|fd| fs::read_link(fd.path()).as_deref().ok() == Some(lock_path))
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn has_open_lock(pid: i32, lock_path: &Path) -> bool {
+    std::process::Command::new("/usr/sbin/lsof")
+        .args(["-nP", "-a", "-p", &pid.to_string(), "--"])
+        .arg(lock_path)
+        .output()
+        .expect("inspect pane descriptors with macOS lsof")
+        .status
+        .success()
+}
+
 #[test]
 #[parallel]
 fn two_cold_tuis_share_one_local_daemon_across_profiles() {
@@ -71,7 +91,7 @@ fn two_cold_tuis_share_one_local_daemon_across_profiles() {
         }
     }
 
-    assert!(tmux_available(), "this test requires real tmux");
+    crate::harness::require_tmux!();
     let mut h = TuiTestHarness::new_in_tmp("two_cold_tuis");
     h.stop_daemon_on_drop();
     // Teardown must not autostart a Daemon after the explicit stop.
@@ -130,12 +150,13 @@ fn two_cold_tuis_share_one_local_daemon_across_profiles() {
         }
     };
 
-    // Block startup while both actual TUI processes reach the Daemon acquisition path.
+    let lock_path = fs::canonicalize(app.join("daemon/transaction.lock"))
+        .expect("resolve lifecycle lock created by migrate");
     let gate = fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(app.join("daemon/transaction.lock"))
-        .expect("open lifecycle lock created by migrate");
+        .open(&lock_path)
+        .expect("open lifecycle lock");
     FileExt::try_lock_exclusive(&gate).expect("hold cold-start barrier");
     let _kill_panes = KillPanesBeforeDaemonStop(&h);
     assert_cold();
@@ -168,15 +189,35 @@ fn two_cold_tuis_share_one_local_daemon_across_profiles() {
         ]);
         h.tmux_new_detached(profile, &format!("exec {launch}"));
     }
+    let pane_pids = profiles.map(|(profile, _)| {
+        let output = h
+            .tmux()
+            .args(["display-message", "-p", "-t", profile, "#{pane_pid}"])
+            .output()
+            .expect("query tmux pane PID");
+        assert!(
+            output.status.success(),
+            "{profile}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse::<i32>()
+            .expect("parse tmux pane PID")
+    });
+    assert_ne!(pane_pids[0], pane_pids[1], "expected two TUI processes");
+    // On the migrated store, each TUI opens this descriptor in native acquisition
+    // and retains it across retries. The held gate prevents either from advancing.
     wait_until(Duration::from_secs(30), Duration::from_millis(50), || {
-        let log = fs::read_to_string(&log_path).map_err(|error| error.to_string())?;
-        let entered = log
-            .lines()
-            .filter(|line| line.contains("migrations: Current schema version:"))
-            .count();
-        (entered == profiles.len())
-            .then_some(())
-            .ok_or_else(|| format!("{entered} TUIs reached startup:\n{log}"))
+        for ((profile, _), pid) in profiles.into_iter().zip(pane_pids) {
+            assert!(pid_alive(pid), "{profile} TUI (PID {pid}) exited");
+            if !has_open_lock(pid, &lock_path) {
+                return Err(format!(
+                    "{profile} TUI (PID {pid}) has not opened {lock_path:?}"
+                ));
+            }
+        }
+        Ok(())
     });
     assert_cold();
     drop(gate);
