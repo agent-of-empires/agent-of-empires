@@ -4149,7 +4149,7 @@ mod tests {
 id = "cron"
 name = "Cron"
 version = "1.0.0"
-api_version = 44
+api_version = 47
 capabilities = ["session.transcript.provide"]
 [[agent_integrations]]
 tool = "pane"
