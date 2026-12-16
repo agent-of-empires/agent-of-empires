@@ -111,6 +111,22 @@ describe("PushHealthBanner", () => {
     expect(document.activeElement).toBe(before);
   });
 
+  it("hands focus to a page control outside a banner-only container", () => {
+    const view = () => (
+      <div>
+        <div data-phone-banner>
+          <PushHealthBanner />
+        </div>
+        <button type="button">Page action</button>
+      </div>
+    );
+    const { rerender } = render(view());
+    reEnable()!.focus();
+    hook.health = "healthy";
+    rerender(view());
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Page action" }));
+  });
+
   it("shows a recurrence after the dismissed failure recovered", () => {
     const { rerender } = render(<PushHealthBanner />);
     fireEvent.click(screen.getByRole("button", { name: "Dismiss notifications notice" }));

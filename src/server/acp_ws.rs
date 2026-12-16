@@ -1478,7 +1478,7 @@ fn is_custom_companion(
 /// A button submits the full answer, so its label must fit without hiding any of it.
 fn action_title(label: &str) -> Option<String> {
     const MAX: usize = 32;
-    (label.chars().count() <= MAX).then(|| label.to_string())
+    (!label.trim().is_empty() && label.chars().count() <= MAX).then(|| label.to_string())
 }
 
 /// Retract a previously shown question notification once the question is answered.
@@ -5012,18 +5012,29 @@ mod tests {
     }
 
     #[test]
-    fn question_buttons_need_the_full_answer_label() {
+    fn question_buttons_need_a_short_nonblank_answer_label() {
         let dir = tempfile::tempdir().unwrap();
         let _home = crate::session::test_support::isolate_app_dir();
         let state = action_test_state(dir.path(), |_| {});
-        let form = elicitation(vec![question(
-            "question_0",
-            ElicitationFieldKind::SingleSelect,
-            &["Use the existing account without saving changes", "Cancel"],
-        )]);
-        assert!(
-            question_actions(&state, "s1", &form, &subscription("https://p/a"), true).is_empty()
-        );
+        for label in [
+            "",
+            " \t\n",
+            "Use the existing account without saving changes",
+        ] {
+            let mut form = elicitation(vec![question(
+                "question_0",
+                ElicitationFieldKind::SingleSelect,
+                &[label, "Cancel"],
+            )]);
+            if let ElicitationKind::Form { questions } = &mut form.kind {
+                questions[0].options[0].value = "yes".into();
+            }
+            assert!(
+                question_actions(&state, "s1", &form, &subscription("https://p/a"), true)
+                    .is_empty(),
+                "label {label:?} must keep the question tap-to-open"
+            );
+        }
     }
 
     #[test]

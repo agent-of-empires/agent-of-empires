@@ -17,9 +17,12 @@ function useFocusHandOff(shown: boolean) {
   const rootRef = useCallback((el: HTMLDivElement) => {
     removed.current = null;
     return () => {
-      const controls = [
-        ...(el.parentElement?.querySelectorAll<HTMLElement>("button:not([disabled]), a[href]") ?? []),
-      ].filter((candidate) => !el.contains(candidate) && candidate.getClientRects().length > 0);
+      const controlsWithin = (scope: ParentNode) =>
+        [...scope.querySelectorAll<HTMLElement>("button:not([disabled]), a[href]")].filter(
+          (candidate) => !el.contains(candidate) && candidate.getClientRects().length > 0,
+        );
+      const nearby = el.parentElement ? controlsWithin(el.parentElement) : [];
+      const controls = nearby.length > 0 ? nearby : controlsWithin(el.ownerDocument);
       const next = controls.find(
         (candidate) => el.compareDocumentPosition(candidate) & Node.DOCUMENT_POSITION_FOLLOWING,
       );
