@@ -15,7 +15,7 @@
 //!
 //! A file that does not parse is left untouched and listed in `PENDING_FILE`. `aoe migrate` moves the
 //! commands in those files once they read again, and touches no other file, so a command chosen after the
-//! upgrade stays.
+//! upgrade stays. A file it does not find stays listed, as its profile can be on a disk that is not mounted.
 
 use super::config_file;
 use super::sessions_file::{self, SessionList};
@@ -24,6 +24,7 @@ use crate::session::config::SettingNotice;
 use anyhow::{Context, Result};
 use serde_json::{Map, Value};
 use std::cell::OnceCell;
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::Path;
 use tracing::{info, warn};
@@ -193,37 +194,38 @@ fn run_in(app_dir: &Path, pass: Pass, host_agent_is_cursors: &dyn Fn() -> bool) 
             return Err(error).with_context(|| format!("Failed to read {}", pending_path.display()))
         }
     };
-    let owed = match (pass, &pending) {
-        (Pass::Upgrade, _) => None,
-        (Pass::Recovery, Some(pending)) => Some(pending.lines().collect::<Vec<_>>()),
-        (Pass::Recovery, None) => return Ok(()),
-    };
+    let every_file = matches!(pass, Pass::Upgrade);
+    if !every_file && pending.is_none() {
+        return Ok(());
+    }
+    let mut owed: BTreeSet<String> = pending
+        .iter()
+        .flat_map(|pending| pending.lines())
+        .map(str::to_owned)
+        .collect();
     let relative = |path: &Path| {
         path.strip_prefix(app_dir)
             .unwrap_or(path)
             .to_string_lossy()
             .into_owned()
     };
-    let is_due = |path: &Path| {
-        owed.as_ref()
-            .is_none_or(|owed| owed.contains(&relative(path).as_str()))
-    };
     // Asking can start a login shell, so only a command that needs the answer asks, and once.
     let answer = OnceCell::new();
     let on_host = || *answer.get_or_init(host_agent_is_cursors);
-    let mut skipped = Vec::new();
     for path in sessions_file::session_files(app_dir)? {
-        if !is_due(&path) {
+        let name = relative(&path);
+        if !every_file && !owed.contains(&name) {
             continue;
         }
         let (content, rows) = match sessions_file::read_rows(&path, "v081") {
             SessionList::Rows(content, rows) => (content, rows),
             SessionList::Missing => continue,
             SessionList::Unreadable => {
-                skipped.push(relative(&path));
+                owed.insert(name);
                 continue;
             }
         };
+        owed.remove(&name);
         if !rows
             .iter()
             .filter_map(Value::as_object)
@@ -243,17 +245,47 @@ fn run_in(app_dir: &Path, pass: Pass, host_agent_is_cursors: &dyn Fn() -> bool) 
         info!(target: "migrations.v081", path = %path.display(), changed, "moved Cursor commands saved as agent to cursor-agent");
     }
     for path in config_file::all_configs(app_dir)? {
-        if is_due(&path) && !move_config(&path, &app_dir.join("state.toml"), &on_host)? {
+        let name = relative(&path);
+        if !path.exists() || (!every_file && !owed.contains(&name)) {
+            continue;
+        }
+        if move_config(&path, &app_dir.join("state.toml"), &on_host)? {
+            owed.remove(&name);
+        } else {
             warn!(target: "migrations.v081", path = %path.display(), "Preserved a config that does not parse; repair it and run aoe migrate");
-            skipped.push(relative(&path));
+            owed.insert(name);
         }
     }
-    if !skipped.is_empty() {
-        crate::session::atomic_write(&pending_path, skipped.join("\n").as_bytes())?;
+    if !owed.is_empty() {
+        write_owed(&pending_path, owed)?;
     } else if pending.is_some() {
         std::fs::remove_file(&pending_path)?;
     }
     Ok(())
+}
+
+fn write_owed(pending_path: &Path, owed: BTreeSet<String>) -> Result<()> {
+    let lines = owed.into_iter().collect::<Vec<_>>().join("\n");
+    crate::session::atomic_write(pending_path, lines.as_bytes())
+}
+
+/// Keep what a renamed profile's files owe under its new name.
+pub(super) fn profile_renamed(app_dir: &Path, old: &str, new: &str) -> Result<()> {
+    let pending_path = app_dir.join(PENDING_FILE);
+    let pending = match std::fs::read_to_string(&pending_path) {
+        Ok(pending) => pending,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let old = format!("profiles/{old}/");
+    let owed = pending
+        .lines()
+        .map(|line| match line.strip_prefix(&old) {
+            Some(file) => format!("profiles/{new}/{file}"),
+            None => line.to_owned(),
+        })
+        .collect();
+    write_owed(&pending_path, owed)
 }
 
 fn row_command(row: &Map<String, Value>, on_host: &dyn Fn() -> bool) -> Option<String> {
@@ -280,7 +312,7 @@ fn is_published_image(image: &str) -> bool {
 
 /// Move the commands in one config, or answer false when it does not parse.
 fn move_config(path: &Path, state: &Path, on_host: &dyn Fn() -> bool) -> Result<bool> {
-    let mut parsed = !path.exists();
+    let mut parsed = false;
     let mut registered = Ok(());
     config_file::rewrite(path, |doc| {
         parsed = true;
@@ -533,6 +565,28 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&config).unwrap(), CONFIG);
     }
 
+    /// As in the other notice migrations, a broken `state.toml` costs the notice, not the move.
+    #[test]
+    fn a_state_file_that_is_not_toml_keeps_its_bytes_and_the_override_moves() {
+        const STATE: &str = "not toml [";
+        let app = tempfile::tempdir().unwrap();
+        let path = |name: &str| app.path().join(name);
+        std::fs::write(
+            path("config.toml"),
+            "[session.agent_command_override]\ncursor = \"agent\"\n",
+        )
+        .unwrap();
+        std::fs::write(path("state.toml"), STATE).unwrap();
+
+        upgrade(app.path(), false).unwrap();
+        assert_eq!(
+            read_toml(&path("config.toml"))["session"]["agent_command_override"]["cursor"].as_str(),
+            Some(BINARY)
+        );
+        assert_eq!(std::fs::read_to_string(path("state.toml")).unwrap(), STATE);
+        assert!(!path(PENDING_FILE).exists());
+    }
+
     #[test]
     fn a_custom_agent_moves_only_where_agent_is_cursors() {
         const OWN_PATH: &str = "PATH=/opt/grok agent";
@@ -718,5 +772,44 @@ mod tests {
         recover();
         assert_eq!(read(healthy), CHOSEN);
         assert_eq!(read("config.toml"), CONFIG);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_owed_file_out_of_reach_stays_owed() {
+        let app = tempfile::tempdir().unwrap();
+        let disk = tempfile::tempdir().unwrap();
+        let (mounted, unmounted) = (disk.path().join("work"), disk.path().join("away"));
+        std::fs::create_dir_all(&mounted).unwrap();
+        std::fs::create_dir_all(app.path().join("profiles")).unwrap();
+        std::os::unix::fs::symlink(&mounted, app.path().join("profiles/work")).unwrap();
+        std::fs::write(mounted.join("sessions.json"), "[{").unwrap();
+        std::fs::write(mounted.join("config.toml"), "[session").unwrap();
+        let recover = || run_in(app.path(), Pass::Recovery, &|| false).unwrap();
+
+        upgrade(app.path(), false).unwrap();
+        std::fs::rename(&mounted, &unmounted).unwrap();
+        recover();
+        std::fs::rename(&unmounted, &mounted).unwrap();
+        // The profile is back, but one of its files is not.
+        std::fs::remove_file(mounted.join("sessions.json")).unwrap();
+        std::fs::write(
+            mounted.join("config.toml"),
+            "[session.custom_agents]\ncursor = \"agent\"\n",
+        )
+        .unwrap();
+        recover();
+        assert_eq!(
+            read_toml(&mounted.join("config.toml"))["session"]["custom_agents"]["cursor"].as_str(),
+            Some(BINARY)
+        );
+
+        let row = json!([{"tool": "cursor", "command": "agent"}]);
+        std::fs::write(mounted.join("sessions.json"), row.to_string()).unwrap();
+        recover();
+        let rows: Value =
+            serde_json::from_slice(&std::fs::read(mounted.join("sessions.json")).unwrap()).unwrap();
+        assert_eq!(rows[0]["command"], "");
+        assert!(!app.path().join(PENDING_FILE).exists());
     }
 }

@@ -943,6 +943,7 @@ impl ProfileCatalogueTransaction {
             )?;
             fs::rename(&old_dir, &new_dir)?;
             directory_moved = true;
+            crate::migrations::profile_renamed(&self.root, old_name, new_name);
             update_config(|config| {
                 if config.default_profile == old_name {
                     new_name.clone_into(&mut config.default_profile);

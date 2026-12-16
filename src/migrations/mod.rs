@@ -596,6 +596,13 @@ fn run_migrations_inner(
     Ok(())
 }
 
+/// Carry what recovery still owes a profile's files to the profile's new name.
+pub(crate) fn profile_renamed(app_dir: &std::path::Path, old: &str, new: &str) {
+    if let Err(error) = v081_cursor_agent_command::profile_renamed(app_dir, old, new) {
+        tracing::warn!(target: "migrations.v081", %error, old, new, "A renamed profile's Cursor commands stay owed under its old name");
+    }
+}
+
 /// Retry v002's deferred import under the exclusion a migration needs:
 /// serve.lock, which also serializes its marker, and no live daemon. Ordinary
 /// TUI and CLI starts hold neither, so only daemon starts and `aoe migrate`
@@ -1014,27 +1021,38 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn an_explicit_migrate_moves_cursor_commands_repaired_after_v081() {
-        let temp = tempfile::tempdir().unwrap();
-        let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let app = crate::session::get_app_dir().unwrap();
-        fs::create_dir_all(&app).unwrap();
-        crate::session::purge_owners::initialize(&app).unwrap();
-        crate::tmux::tool_retirement::initialize(&app).unwrap();
-        let sessions = app.join("sessions.json");
-        fs::write(&sessions, "[{").unwrap();
-        fs::write(app.join(VERSION_FILE), "80").unwrap();
-        run_migrations_with(None).unwrap();
-        assert_eq!(get_current_version(), CURRENT_VERSION);
+        for renamed in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
+            let app = crate::session::get_app_dir().unwrap();
+            let sessions = |profile: &str| app.join("profiles").join(profile).join("sessions.json");
+            fs::create_dir_all(sessions("work").parent().unwrap()).unwrap();
+            crate::session::purge_owners::initialize(&app).unwrap();
+            crate::tmux::tool_retirement::initialize(&app).unwrap();
+            fs::write(sessions("work"), "[{").unwrap();
+            fs::write(app.join(VERSION_FILE), "80").unwrap();
+            run_migrations_with(None).unwrap();
+            assert_eq!(get_current_version(), CURRENT_VERSION);
 
-        let mut row = crate::session::Instance::new("One", "/tmp/repo");
-        row.tool = "cursor".into();
-        row.command = "agent --model x".into();
-        fs::write(&sessions, serde_json::to_vec(&[row]).unwrap()).unwrap();
-        run_migrations_announced(None).unwrap();
+            let mut row = crate::session::Instance::new("One", "/tmp/repo");
+            row.tool = "cursor".into();
+            row.command = "agent --model x".into();
+            fs::write(sessions("work"), serde_json::to_vec(&[row]).unwrap()).unwrap();
+            let profile = if renamed {
+                crate::session::rename_profile("work", "moved").unwrap();
+                "moved"
+            } else {
+                "work"
+            };
+            run_migrations_announced(None).unwrap();
 
-        let rows: serde_json::Value =
-            serde_json::from_slice(&fs::read(&sessions).unwrap()).unwrap();
-        assert_eq!(rows[0]["command"], "cursor-agent --model x");
+            let rows: serde_json::Value =
+                serde_json::from_slice(&fs::read(sessions(profile)).unwrap()).unwrap();
+            assert_eq!(
+                rows[0]["command"], "cursor-agent --model x",
+                "renamed: {renamed}"
+            );
+        }
     }
 
     /// The generation a v027-committed row carries, as the JSON the registry
