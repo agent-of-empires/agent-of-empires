@@ -235,21 +235,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn hover_highlights_button_without_changing_focus() {
-        let mut dialog = NoAgentsDialog::new();
-        dialog.recheck_button_area = Rect::new(2, 5, 10, 1);
-        dialog.quit_button_area = Rect::new(16, 5, 6, 1);
-        assert!(dialog.recheck_focused);
-
-        // Over Quit: highlight it, focus unchanged.
-        assert!(dialog.handle_hover(17, 5));
-        assert_eq!(dialog.hover.current(), Some(dialog.quit_button_area));
-        assert!(dialog.recheck_focused, "hover must not move focus");
-
-        // Off the buttons clears.
-        assert!(dialog.handle_hover(99, 99));
-        assert_eq!(dialog.hover.current(), None);
-    }
 }

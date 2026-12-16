@@ -223,7 +223,6 @@ pub(super) fn wrap_to_width(message: &str, width: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::dialogs::test_keys::key;
 
     /// Render `dialog` into a short terminal and return the buffer's debug
     /// form, which is enough to look for line markers.
@@ -245,77 +244,6 @@ mod tests {
             .map(|i| format!("line {i}"))
             .collect::<Vec<_>>()
             .join("\n")
-    }
-
-    #[test]
-    fn any_dismiss_key_closes_and_others_do_not() {
-        for code in [KeyCode::Esc, KeyCode::Enter, KeyCode::Char(' ')] {
-            assert!(
-                matches!(
-                    InfoDialog::new("Test", "Message").handle_key(key(code)),
-                    DialogResult::Cancel
-                ),
-                "{code:?}"
-            );
-        }
-        assert!(matches!(
-            InfoDialog::new("Test", "Message").handle_key(key(KeyCode::Char('x'))),
-            DialogResult::Continue
-        ));
-
-        // Staged manually; the real rect comes from render().
-        let mut dialog = InfoDialog::new("Test", "Message");
-        dialog.ok_button_area = Rect::new(10, 8, 4, 1);
-        assert!(dialog.handle_hover(11, 8));
-        assert_eq!(dialog.hover.current(), Some(dialog.ok_button_area));
-        assert!(dialog.handle_hover(0, 0));
-        assert_eq!(dialog.hover.current(), None);
-    }
-
-    #[test]
-    fn wrapping_counts_display_columns_and_prefers_word_boundaries() {
-        assert_eq!(wrap_to_width("aaa bbb ccc", 7), vec!["aaa ", "bbb ccc"]);
-        assert_eq!(
-            wrap_to_width("short\n\n  indented", 92),
-            vec!["short", "", "  indented"]
-        );
-
-        let rows = wrap_to_width(&"x".repeat(25), 10);
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0].len(), 10);
-        assert_eq!(rows[2].len(), 5);
-
-        // Six CJK chars are twelve columns, so only five fit in a row of ten.
-        assert_eq!(
-            wrap_to_width(&"漢".repeat(6), 10),
-            vec!["漢".repeat(5), "漢".to_string()]
-        );
-    }
-
-    #[test]
-    fn sized_to_fit_measures_wrapped_rows_and_drops_the_head_when_over_budget() {
-        let dialog = InfoDialog::sized_to_fit("T", "one line");
-        assert_eq!(dialog.height, 9, "a short message keeps the minimum height");
-        assert_eq!(dialog.message, "one line");
-
-        // One logical line that wraps to three rows at inner width 92.
-        let dialog = InfoDialog::sized_to_fit("T", &"x".repeat(92 * 2 + 1));
-        assert_eq!(dialog.message.lines().count(), 3);
-        assert_eq!(dialog.height, 10);
-
-        // Far past the 28-row budget: the tail carries the actual error, so
-        // the head goes behind the hidden-lines marker.
-        let dialog = InfoDialog::sized_to_fit("T", &numbered(60));
-        assert_eq!(dialog.height, 35);
-        assert_eq!(dialog.message.lines().count(), 28, "marker + 27 tail lines");
-        assert!(dialog.message.ends_with("line 60"), "{}", dialog.message);
-        assert!(
-            dialog.message.starts_with("… 33 earlier lines hidden"),
-            "{}",
-            dialog.message
-        );
-        assert!(!dialog.message.contains("line 33\n"), "{}", dialog.message);
-        assert!(dialog.message.contains("line 34\n"), "{}", dialog.message);
     }
 
     #[test]

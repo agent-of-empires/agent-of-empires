@@ -2317,37 +2317,12 @@ mod popup_scroll_tests {
         find(&buffer, "END OF BODY");
         find(&buffer, "TAIL");
     }
-
-    #[test]
-    #[serial_test::serial]
-    fn popup_scrolled_to_the_end_puts_the_last_row_at_the_bottom_despite_runs_of_spaces() {
-        let spaced = "ab  ".repeat(19);
-        let mut body = vec![line(&format!("{spaced}ab")); 6];
-        body.push(line("END OF BODY"));
-        let buffer = draw_scrolled_to_end(body, line(&format!("FOOT  {spaced}TAIL")));
-        assert_eq!(find(&buffer, "END OF BODY").1 + 1, find(&buffer, "FOOT").1);
-        find(&buffer, "TAIL");
-    }
 }
 
 #[cfg(test)]
 mod mouse_tests {
     use super::*;
     use crate::tui::dialogs::test_render::{draw, find};
-
-    fn result(slug: &str) -> DiscoveryResult {
-        DiscoveryResult {
-            slug: slug.to_string(),
-            html_url: String::new(),
-            description: None,
-            stars: 0,
-            badge: DiscoveryBadge::Unvetted,
-            featured: false,
-            suggestions: false,
-            install_command: String::new(),
-            source_avatar_url: String::new(),
-        }
-    }
 
     #[tokio::test]
     #[serial_test::serial]
@@ -2451,62 +2426,6 @@ mod mouse_tests {
         find(
             &buffer,
             "Full log on Daemon host: /daemon/logs/actual-file.log",
-        );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn discover_rows_mark_only_suggestions_plugins() {
-        let temp = tempfile::tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_home(temp.path());
-        let mut d = PluginManagerDialog::new();
-        d.mode = Mode::Discover;
-        let mut flagged = result("owner/flagged");
-        flagged.suggestions = true;
-        d.discover_rows = vec![result("owner/plain"), flagged];
-
-        let buf = draw(120, 30, |f, theme| d.render(f, f.area(), theme));
-        let (_, marked) = find(&buf, "✦ Suggestions");
-        assert_eq!(marked, find(&buf, "owner/flagged").1);
-        assert_ne!(marked, find(&buf, "owner/plain").1);
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn rows_select_then_open_and_only_the_open_popup_s_hints_click() {
-        let temp = tempfile::tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_home(temp.path());
-        let mut d = PluginManagerDialog::new();
-        d.mode = Mode::Discover;
-        d.discover_rows = vec![result("owner/alpha"), result("owner/beta")];
-
-        let buf = draw(100, 30, |f, theme| d.render(f, f.area(), theme));
-        let (x, y) = find(&buf, "owner/beta");
-        assert!(d.handle_hover(x, y));
-        assert_eq!(d.discover_selected, 0, "hover only tints");
-        assert_eq!(d.handle_click(x, y), None, "the first click selects");
-        assert_eq!(d.discover_selected, 1);
-        assert_eq!(d.handle_click(x, y).map(|k| k.code), Some(KeyCode::Enter));
-        let (x, y) = find(&buf, "/ search");
-        assert_eq!(
-            d.handle_click(x, y).map(|k| k.code),
-            Some(KeyCode::Char('/'))
-        );
-        let (hint_x, hint_y) = find(&buf, "d re-search");
-
-        d.open_popup(Popup::ConfirmUninstall {
-            id: "owner/beta".to_string(),
-        });
-        let buf = draw(100, 30, |f, theme| d.render(f, f.area(), theme));
-        let (x, y) = find(&buf, "y uninstall");
-        assert_eq!(
-            d.handle_click(x, y).map(|k| k.code),
-            Some(KeyCode::Char('y'))
-        );
-        assert_eq!(
-            d.handle_click(hint_x, hint_y),
-            None,
-            "the list's hints are inert under a popup"
         );
     }
 

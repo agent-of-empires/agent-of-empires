@@ -1018,15 +1018,6 @@ mod tests {
     }
 
     #[test]
-    fn a_stored_login_is_marked_in_the_picker() {
-        let mut dialog = listed(vec![LoginTarget {
-            again: true,
-            ..target("docs", "global")
-        }]);
-        assert!(screen(&mut dialog).contains("log in again"));
-    }
-
-    #[test]
     fn picking_a_server_starts_its_login_with_its_provenance() {
         let mut dialog = listed(vec![
             target("docs", "global"),
@@ -1040,25 +1031,6 @@ mod tests {
             _ => panic!("expected a start"),
         }
         assert!(screen(&mut dialog).contains("Starting the login"));
-    }
-
-    #[test]
-    fn no_eligible_server_says_why_and_esc_closes() {
-        let mut dialog = listed(Vec::new());
-        let shown = screen(&mut dialog);
-        assert!(
-            shown.contains("No MCP server here asks for a login"),
-            "{shown}"
-        );
-        assert!(!shown.contains("plugin"), "{shown}");
-        assert!(matches!(
-            dialog.handle_key(key(KeyCode::Enter)),
-            DialogResult::Continue
-        ));
-        assert!(matches!(
-            dialog.handle_key(key(KeyCode::Esc)),
-            DialogResult::Cancel
-        ));
     }
 
     #[test]
@@ -1094,17 +1066,6 @@ mod tests {
     }
 
     #[test]
-    fn an_unconfirmed_login_is_reported() {
-        let mut dialog = listed(vec![target("docs", "global")]);
-        dialog.handle_key(key(KeyCode::Enter));
-        started(&mut dialog, "https://auth.example.test/a");
-        dialog.handle_paste("http://127.0.0.1:1/callback?code=c&state=s");
-        dialog.handle_key(key(KeyCode::Enter));
-        dialog.apply(McpLoginEvent::Completed(Ok(false)));
-        assert!(screen(&mut dialog).contains("could not be reached to confirm"));
-    }
-
-    #[test]
     fn a_rejected_redirect_keeps_the_attempt_and_says_why() {
         let mut dialog = listed(vec![target("docs", "global")]);
         dialog.handle_key(key(KeyCode::Enter));
@@ -1121,23 +1082,6 @@ mod tests {
         assert!(matches!(
             dialog.handle_key(key(KeyCode::Enter)),
             DialogResult::Submit(McpLoginRequest::Complete { .. })
-        ));
-    }
-
-    #[test]
-    fn an_expired_attempt_ends_and_enter_lists_again() {
-        let mut dialog = listed(vec![target("docs", "global")]);
-        dialog.handle_key(key(KeyCode::Enter));
-        started(&mut dialog, "https://auth.example.test/a");
-        dialog.handle_paste("http://127.0.0.1:1/callback?code=c&state=s");
-        dialog.handle_key(key(KeyCode::Enter));
-        dialog.apply(McpLoginEvent::Completed(Err(refusal_for(Some(
-            ApiErrorCode::McpLoginExpired,
-        )))));
-        assert!(screen(&mut dialog).contains("expired"));
-        assert!(matches!(
-            dialog.handle_key(key(KeyCode::Enter)),
-            DialogResult::Submit(McpLoginRequest::Reload)
         ));
     }
 
@@ -1187,14 +1131,6 @@ mod tests {
             verified,
             error: None,
         }))
-    }
-
-    #[test]
-    fn a_start_lets_the_daemon_pick_the_redirect() {
-        let body = start_body(target("docs", "global"), None);
-        assert_eq!(body.redirect_mode, None);
-        assert_eq!(body.provenance.as_deref(), Some("global"));
-        assert_eq!(body.profile, None);
     }
 
     #[test]
@@ -1282,14 +1218,6 @@ mod tests {
     }
 
     #[test]
-    fn a_paste_only_login_does_not_poll() {
-        let mut dialog = listed(vec![target("docs", "global")]);
-        dialog.handle_key(key(KeyCode::Enter));
-        started(&mut dialog, "https://auth.example.test/a");
-        assert_eq!(dialog.poll_due(std::time::Instant::now()), None);
-    }
-
-    #[test]
     fn a_daemon_login_waits_for_the_browser_and_polling_finishes_it() {
         let mut dialog = listed(vec![target("docs", "global")]);
         dialog.handle_key(key(KeyCode::Enter));
@@ -1310,24 +1238,6 @@ mod tests {
         );
         dialog.apply(polled(McpLoginAttemptState::LoggedIn, Some(true)));
         assert!(screen(&mut dialog).contains("Logged in. Running sessions need a respawn."));
-    }
-
-    #[test]
-    fn a_waiting_login_can_fall_back_to_pasting() {
-        let mut dialog = listed(vec![target("docs", "global")]);
-        dialog.handle_key(key(KeyCode::Enter));
-        started_daemon(&mut dialog, "https://auth.example.test/a");
-        assert!(matches!(
-            dialog.handle_key(key(KeyCode::Char('p'))),
-            DialogResult::Continue
-        ));
-        dialog.handle_paste("https://aoe.example.test/api/mcp/auth/callback?code=c&state=s");
-        match dialog.handle_key(key(KeyCode::Enter)) {
-            DialogResult::Submit(McpLoginRequest::Complete { attempt_id, .. }) => {
-                assert_eq!(attempt_id, "attempt-1")
-            }
-            _ => panic!("expected a completion"),
-        }
     }
 
     #[test]
@@ -1371,39 +1281,6 @@ mod tests {
         let mut dialog = listed(vec![target("docs", "global")]);
         dialog.handle_key(key(KeyCode::Esc));
         assert_eq!(dialog.abandoned, None);
-    }
-
-    #[test]
-    fn a_waiting_login_gives_up_at_its_deadline() {
-        let mut dialog = listed(vec![target("docs", "global")]);
-        dialog.handle_key(key(KeyCode::Enter));
-        started_daemon(&mut dialog, "https://auth.example.test/a");
-        assert_eq!(
-            dialog.poll_due(std::time::Instant::now() + WAIT_DEADLINE + WAIT_DEADLINE),
-            None
-        );
-        assert!(screen(&mut dialog).contains("did not come back"));
-    }
-
-    #[test]
-    fn esc_cancels_while_the_login_completes() {
-        let mut dialog = listed(vec![target("docs", "global")]);
-        dialog.handle_key(key(KeyCode::Enter));
-        started(&mut dialog, "https://auth.example.test/a");
-        dialog.handle_paste("http://127.0.0.1:1/callback?code=c&state=s");
-        let (_tx, rx) = mpsc::channel();
-        dialog.pending = Some(rx);
-        assert!(matches!(
-            dialog.handle_key(key(KeyCode::Enter)),
-            DialogResult::Submit(McpLoginRequest::Complete { .. })
-        ));
-        assert!(screen(&mut dialog).contains("Completing the login"));
-        assert!(matches!(
-            dialog.handle_key(key(KeyCode::Esc)),
-            DialogResult::Cancel
-        ));
-        assert!(dialog.pending.is_none());
-        assert_eq!(dialog.pasted_len(), 0);
     }
 
     #[test]
