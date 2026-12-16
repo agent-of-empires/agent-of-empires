@@ -1,8 +1,6 @@
 //! The ensure-* lifecycle endpoints and terminal attach/kill.
 
 use super::*;
-use crate::daemon::NativePreparationIdentityExt as _;
-use crate::session::SessionStore;
 
 pub async fn stop_auxiliary(
     State(state): State<Arc<AppState>>,
@@ -90,12 +88,6 @@ pub async fn ensure_tool(
             &instance.source_profile,
             None,
         )?;
-        anyhow::ensure!(
-            body.expected.as_ref().is_none_or(|expected| {
-                expected.matches(&instance) && expected.matches_source(native.storage())
-            }),
-            crate::session::LifecycleReservationError::Superseded
-        );
         let legacy_scope = if body.adoption.is_some() {
             let loaded = crate::server::reload::load_all_profiles(&worker_state.file_watch)
                 .map_err(|error| error.source.context(crate::session::NativeStoreUnavailable))?;
@@ -113,7 +105,7 @@ pub async fn ensure_tool(
             body.adoption.as_ref(),
             legacy_scope.as_ref(),
         )?;
-        Ok((tool, created, instance, body.tool_name, native))
+        Ok((tool, created, instance, body.tool_name))
     })
     .await
     .map_err(anyhow::Error::from)
@@ -121,10 +113,10 @@ pub async fn ensure_tool(
     drop(guard);
     drop(namespace);
     let result = match result {
-        Ok((tool, true, instance, tool_name, native)) => {
+        Ok((tool, true, instance, tool_name)) => {
             tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                 tool.wait_until_ready()?;
-                Ok((tool, true, instance, tool_name, native))
+                Ok((tool, true, instance, tool_name))
             })
             .await
             .map_err(anyhow::Error::from)
@@ -134,19 +126,22 @@ pub async fn ensure_tool(
         Err(error) => Err(error),
     };
     let result = match result {
-        Ok((_tool, created, instance, tool_name, native)) => {
+        Ok((tool, created, instance, tool_name)) => {
+            let identity = (
+                instance.lifecycle_generation,
+                instance.source_profile.clone(),
+            );
             crate::server::pane::publish_auxiliary_after_ensure(
                 &state,
                 instance,
                 crate::session::AuxiliaryTarget::Tool { tool_name },
-                created,
-                native,
             )
             .await
+            .map(|cursor| (tool, created, cursor, identity))
         }
         Err(error) => Err(error),
     };
-    let receipt = match result {
+    let (tool, created, cursor, (lifecycle_generation, profile)) = match result {
         Ok(tool) => tool,
         Err(error) => {
             if let Some(response) = lifecycle_rejection(&state, &error) {
@@ -154,9 +149,6 @@ pub async fn ensure_tool(
             }
             if error.is::<crate::session::NativeStoreUnavailable>() {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
-            }
-            if error.is::<crate::server::pane::AuxiliaryTargetUnavailable>() {
-                return StatusCode::CONFLICT.into_response();
             }
             if let Some(response) =
                 super::lifecycle::sandbox_migration_response(&state, &id, &error).await
@@ -179,7 +171,19 @@ pub async fn ensure_tool(
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
-    crate::server::runtime::mutation_response(&receipt.cursor, Json(receipt.outcome))
+    crate::server::runtime::mutation_response(
+        &cursor,
+        Json(crate::daemon::TerminalTarget {
+            tmux_session: tool.session_name().to_owned(),
+            status: if created {
+                crate::daemon::TerminalTargetStatus::Created
+            } else {
+                crate::daemon::TerminalTargetStatus::Exists
+            },
+            lifecycle_generation,
+            profile,
+        }),
+    )
 }
 
 pub async fn ensure_session(
@@ -200,30 +204,39 @@ pub async fn ensure_session(
     .await
 }
 
+pub(crate) fn ready_agent_session(instance: &Instance) -> anyhow::Result<Option<String>> {
+    agent_session_in_pane(instance, true)
+}
+
+/// Like [`ready_agent_session`] but never trusts a hook status file: an agent
+/// that exited to a live shell leaves it behind, so automatic input must see
+/// the pane itself running something other than a shell.
 pub(crate) fn ready_agent_session_for_automatic_input(
     instance: &Instance,
 ) -> anyhow::Result<Option<String>> {
-    Ok(ready_agent_target_for_automatic_input(instance)?.map(|(name, _)| name))
+    agent_session_in_pane(instance, false)
 }
 
-pub(crate) fn ready_agent_target_for_automatic_input(
+/// [`ready_agent_session_for_automatic_input`], as the `#{pane_id}` the check
+/// saw, so a later capture and send address that pane and no other.
+pub(crate) fn ready_agent_pane_for_automatic_input(
     instance: &Instance,
-) -> anyhow::Result<Option<(String, Arc<crate::session::LegacyToolObservation>)>> {
-    Ok(observe_agent_target(instance, false)?
-        .filter(|(_, _, ready)| *ready)
-        .map(|(name, physical, _)| (name, physical)))
+) -> anyhow::Result<Option<String>> {
+    Ok(agent_pane_in(instance, false)?.map(|(_, pane_id)| pane_id))
 }
 
-pub(super) fn physical_agent_target(
-    instance: &Instance,
-) -> anyhow::Result<Option<(String, Arc<crate::session::LegacyToolObservation>, bool)>> {
-    observe_agent_target(instance, true)
-}
-
-fn observe_agent_target(
+fn agent_session_in_pane(
     instance: &Instance,
     trust_hook_status: bool,
-) -> anyhow::Result<Option<(String, Arc<crate::session::LegacyToolObservation>, bool)>> {
+) -> anyhow::Result<Option<String>> {
+    Ok(agent_pane_in(instance, trust_hook_status)?.map(|(name, _)| name))
+}
+
+/// The agent pane's session name and `#{pane_id}`.
+fn agent_pane_in(
+    instance: &Instance,
+    trust_hook_status: bool,
+) -> anyhow::Result<Option<(String, String)>> {
     anyhow::ensure!(
         instance.terminal_handoff.is_none(),
         crate::session::LaunchIndeterminateCause::OwnershipUnproven
@@ -234,14 +247,10 @@ fn observe_agent_target(
     else {
         return Ok(None);
     };
-    if pane.pane_dead {
+    if !instance.pane_is_ready(pane, trust_hook_status)? {
         return Ok(None);
     }
-    let ready = instance.pane_is_ready(pane, trust_hook_status)?;
-    let physical = pane
-        .physical_observation()
-        .ok_or(crate::session::LaunchIndeterminateCause::OwnershipUnproven)?;
-    Ok(Some((name.to_owned(), physical, ready)))
+    Ok(Some((name.to_owned(), pane.pane_id.clone())))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -261,46 +270,22 @@ pub(super) fn indeterminate_launch_response(
         .into_response()
 }
 
-pub(super) struct PreparedAgentTarget {
-    pub(super) created_at: crate::time::Timestamp,
-    pub(super) target: crate::daemon::TerminalTarget,
-    pub(super) native: crate::server::session_store::NativeSessionStore,
-}
-
-impl PreparedAgentTarget {
-    pub(super) fn captured(
-        created_at: crate::time::Timestamp,
-        generation: u64,
-        profile: String,
-        pane: crate::session::PaneObservation,
-        status: crate::daemon::TerminalTargetStatus,
-        native: crate::server::session_store::NativeSessionStore,
-    ) -> Option<Self> {
-        if pane.state != crate::session::PanePresence::Alive || pane.legacy_tool.is_some() {
-            return None;
-        }
-        Some(Self {
-            created_at,
-            native,
-            target: crate::daemon::TerminalTarget {
-                tmux_session: pane.tmux_session?,
-                physical: Some(pane.physical?),
-                status,
-                lifecycle_generation: generation,
-                profile,
-            },
-        })
-    }
-}
-
 pub(super) async fn agent_target_response(
     state: &Arc<AppState>,
     id: &str,
     outcome: Option<crate::session::StartOutcome>,
 ) -> axum::response::Response {
-    if let Some(crate::session::StartOutcome::Indeterminate { cause }) = outcome {
-        return indeterminate_launch_response(cause);
-    }
+    use crate::session::StartOutcome;
+    let (resume_outcome, prior_session_id) = match outcome {
+        None => (None, None),
+        Some(StartOutcome::Resumed) => (Some("resumed"), None),
+        Some(StartOutcome::Fresh) => (Some("fresh"), None),
+        Some(StartOutcome::ResumeFailed { .. }) => (Some("resume_failed"), None),
+        Some(StartOutcome::FreshAfterFailedResume { sid }) => {
+            (Some("fresh_after_failed_resume"), Some(sid))
+        }
+        Some(StartOutcome::Indeterminate { cause }) => return indeterminate_launch_response(cause),
+    };
     let Some(mut instance) = state
         .instances
         .read()
@@ -314,7 +299,7 @@ pub(super) async fn agent_target_response(
     if instance.is_structured() {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    if outcome.is_some() {
+    if resume_outcome.is_some() {
         instance = match tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             instance.wait_for_pane_ready()?;
             Ok(instance)
@@ -339,100 +324,61 @@ pub(super) async fn agent_target_response(
         )?;
         let generation = instance.lifecycle_generation;
         let title = instance.title.clone();
-        let _ownership = instance.acquire_auxiliary_locks_in(&native)?;
+        let ownership = instance.acquire_auxiliary_locks_in(&native)?;
         anyhow::ensure!(
             instance.lifecycle_generation == generation && instance.title == title,
             crate::session::LifecycleReservationError::Superseded
         );
         anyhow::ensure!(!instance.is_structured(), AgentTargetUnavailable);
         native.configuration(Some(&instance.source_profile))?;
-        let (name, physical, _) = physical_agent_target(&instance)?
-            .filter(|(_, _, ready)| *ready)
-            .ok_or(AgentTargetUnavailable)?;
+        let name = ready_agent_session(&instance)?.ok_or(AgentTargetUnavailable)?;
         native.adopt_agent_observation(
             &instance,
             crate::session::PaneObservation {
-                physical: Some(physical.clone()),
                 state: crate::session::PanePresence::Alive,
                 tmux_session: Some(name.clone()),
                 legacy_tool: None,
             },
         )?;
-        Ok(PreparedAgentTarget {
-            created_at: instance.created_at,
-            target: crate::daemon::TerminalTarget {
-                tmux_session: name,
-                physical: Some(physical),
-                lifecycle_generation: instance.lifecycle_generation,
-                profile: instance.source_profile,
-                status: crate::daemon::TerminalTargetStatus::Alive,
-            },
-            native,
-        })
+        Ok((instance, name, ownership))
     })
     .await
     .map_err(anyhow::Error::from)
     .and_then(|result| result);
-    let prepared = match result {
+    let (instance, name, ownership) = match result {
         Ok(target) => target,
         Err(error) => return agent_target_error(state, error),
     };
+    let current = {
+        let _publication = state.publication.read().await;
+        state.instances.read().await.iter().any(|row| {
+            row.id == id
+                && row.lifecycle_generation == instance.lifecycle_generation
+                && row.source_profile == instance.source_profile
+                && row.title == instance.title
+        })
+    };
+    drop(ownership);
     drop(guard);
     drop(namespace);
-    prepared_agent_target_response(state, id, outcome, Some(prepared)).await
-}
-
-/// Publish only the exact target captured by this operation under ownership.
-pub(super) async fn prepared_agent_target_response(
-    state: &Arc<AppState>,
-    id: &str,
-    outcome: Option<crate::session::StartOutcome>,
-    prepared: Option<PreparedAgentTarget>,
-) -> axum::response::Response {
-    use crate::session::StartOutcome;
-    let (resume_outcome, prior_session_id) = match outcome {
-        None => (None, None),
-        Some(StartOutcome::Resumed) => (Some("resumed"), None),
-        Some(StartOutcome::Fresh) => (Some("fresh"), None),
-        Some(StartOutcome::ResumeFailed { .. }) => (Some("resume_failed"), None),
-        Some(StartOutcome::FreshAfterFailedResume { sid }) => {
-            (Some("fresh_after_failed_resume"), Some(sid))
-        }
-        Some(StartOutcome::Indeterminate { cause }) => return indeterminate_launch_response(cause),
-    };
-    let Some(PreparedAgentTarget {
-        created_at,
-        target,
-        native,
-    }) = prepared
-    else {
-        return agent_target_error(state, AgentTargetUnavailable.into());
-    };
-    if let Err(error) = native.storage().verify_bound_profile() {
+    if !current {
         return agent_target_error(
             state,
-            error.context(crate::session::LifecycleReservationError::Superseded),
+            crate::session::LifecycleReservationError::Superseded.into(),
         );
     }
     let snapshot = match state.runtime.publish(state).await {
         Ok(snapshot) => snapshot,
         Err(error) => return agent_target_error(state, error),
     };
-    if let Err(error) = native.storage().verify_bound_profile() {
-        return agent_target_error(
-            state,
-            error.context(crate::session::LifecycleReservationError::Superseded),
-        );
-    }
     if snapshot.value.contents.health != crate::daemon::RuntimeHealth::Healthy {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     if !snapshot.value.contents.sessions.iter().any(|row| {
         row.id == id
-            && crate::time::Timestamp::parse_rfc3339(&row.created_at).ok() == Some(created_at)
-            && row.lifecycle_generation == target.lifecycle_generation
-            && row.profile == target.profile
-            && row.agent_pane.physical == target.physical
+            && row.lifecycle_generation == instance.lifecycle_generation
+            && row.profile == instance.source_profile
+            && row.title == instance.title
     }) {
         return agent_target_error(
             state,
@@ -440,10 +386,9 @@ pub(super) async fn prepared_agent_target_response(
         );
     }
     let mut body = serde_json::json!({
-        "lifecycle_generation": target.lifecycle_generation,
-        "profile": target.profile,
-        "tmux_session": target.tmux_session,
-        "physical": target.physical,
+        "lifecycle_generation": instance.lifecycle_generation,
+        "profile": instance.source_profile,
+        "tmux_session": name,
         "status": if resume_outcome.is_some() { "restarted" } else { "alive" },
     });
     if let Some(resume_outcome) = resume_outcome {
@@ -536,18 +481,12 @@ pub async fn ensure_terminal(
             &instance.source_profile,
             None,
         )?;
-        anyhow::ensure!(
-            body.expected.as_ref().is_none_or(|expected| {
-                expected.matches(&instance) && expected.matches_source(native.storage())
-            }),
-            crate::session::LifecycleReservationError::Superseded
-        );
-        let (_, created) = instance.start_terminal_with_size_indexed_in(
+        let (terminal, created) = instance.start_terminal_with_size_indexed_in(
             index,
             body.size.map(|size| (size.cols.get(), size.rows.get())),
             &native,
         )?;
-        Ok((created, instance, native))
+        Ok((terminal, created, instance))
     })
     .await
     .map_err(anyhow::Error::from)
@@ -555,19 +494,22 @@ pub async fn ensure_terminal(
     drop(guard);
     drop(namespace);
     let result = match result {
-        Ok((created, instance, native)) => {
+        Ok((terminal, created, instance)) => {
+            let identity = (
+                instance.lifecycle_generation,
+                instance.source_profile.clone(),
+            );
             crate::server::pane::publish_auxiliary_after_ensure(
                 &state,
                 instance,
                 crate::session::AuxiliaryTarget::Host { index },
-                created,
-                native,
             )
             .await
+            .map(|cursor| (terminal, created, cursor, identity))
         }
         Err(error) => Err(error),
     };
-    let receipt = match result {
+    let (terminal, created, cursor, (lifecycle_generation, profile)) = match result {
         Ok(result) => result,
         Err(error) => {
             if let Some(response) = lifecycle_rejection(&state, &error) {
@@ -576,25 +518,28 @@ pub async fn ensure_terminal(
             if error.is::<crate::session::NativeStoreUnavailable>() {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
-            if error.is::<crate::server::pane::AuxiliaryTargetUnavailable>() {
-                return StatusCode::CONFLICT.into_response();
-            }
             tracing::warn!(target: "http.api.sessions", session = %id, %error, "terminal ensure failed");
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
     crate::server::runtime::mutation_response(
-        &receipt.cursor,
+        &cursor,
         (
-            if matches!(
-                receipt.outcome.status,
-                crate::daemon::TerminalTargetStatus::Created
-            ) {
+            if created {
                 StatusCode::CREATED
             } else {
                 StatusCode::OK
             },
-            Json(receipt.outcome),
+            Json(crate::daemon::TerminalTarget {
+                tmux_session: terminal.name().to_owned(),
+                status: if created {
+                    crate::daemon::TerminalTargetStatus::Created
+                } else {
+                    crate::daemon::TerminalTargetStatus::Exists
+                },
+                lifecycle_generation,
+                profile,
+            }),
         ),
     )
 }
@@ -637,15 +582,7 @@ pub async fn ensure_container_terminal(
     let size = body.size.map(|size| (size.cols.get(), size.rows.get()));
     drop(guard);
     drop(namespace);
-    match crate::server::pane::ensure_native_container_terminal(
-        &state,
-        &id,
-        q.index,
-        size,
-        body.expected,
-    )
-    .await
-    {
+    match crate::server::pane::ensure_native_container_terminal(&state, &id, q.index, size).await {
         Ok((target, cursor)) => {
             let status = if matches!(&target.status, crate::daemon::TerminalTargetStatus::Created) {
                 StatusCode::CREATED

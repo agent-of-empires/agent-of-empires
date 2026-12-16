@@ -16,13 +16,23 @@
 
 import * as acp from "@agentclientprotocol/sdk";
 import { Readable, Writable } from "node:stream";
-import { streamText, tool, stepCountIs, type ModelMessage } from "ai";
+import {
+  streamText,
+  tool,
+  stepCountIs,
+  type ModelMessage,
+  type FinishReason,
+  type StoppedBy,
+} from "ai";
 import { z } from "zod";
 import { appendTurn, createTranscript, loadTranscript } from "./transcript.ts";
 import { toolCallMeta } from "./aoeMeta.ts";
 import { classifyKind } from "./toolKind.ts";
+import { acpFailure } from "./acpError.ts";
 import { createAgentStream } from "./transport.ts";
 import { DEFAULT_MODEL, pickModel } from "./model.ts";
+import { shellInvocation } from "./shell.ts";
+import { budgetExhausted, cutoffNotice, maxSteps } from "./stepBudget.ts";
 
 interface SessionState {
   pendingPrompt: AbortController | null;
@@ -60,14 +70,15 @@ async function handlePrompt(
 
   try {
     const model = pickModel(session.modelId);
+    const stepBudget = maxSteps();
     const result = streamText({
       model,
       messages: session.messages,
       tools,
-      // Allow up to ~16 tool-call rounds in a single user turn so the
-      // agent can compose multiple Read/Write/Bash steps before
-      // returning to the user.
-      stopWhen: stepCountIs(16),
+      // Model steps allowed in one user turn, so the agent can compose
+      // many Read/Write/Bash rounds before returning. Set with
+      // AOE_AGENT_MAX_STEPS; see stepBudget.ts.
+      stopWhen: stepCountIs(stepBudget),
       abortSignal,
     });
 
@@ -75,6 +86,8 @@ async function handlePrompt(
       client.notify("session/update", { sessionId: params.sessionId, update });
 
     let assistantBuffer = "";
+    let finishReason: FinishReason | undefined;
+    let stoppedBy: StoppedBy | undefined;
     for await (const part of result.fullStream) {
       if (abortSignal.aborted) break;
       switch (part.type) {
@@ -117,6 +130,11 @@ async function handlePrompt(
           });
           break;
         }
+        case "finish": {
+          finishReason = part.finishReason;
+          stoppedBy = part.stoppedBy;
+          break;
+        }
         case "error": {
           const err = (part as { error: unknown }).error;
           throw err instanceof Error ? err : new Error(String(err));
@@ -156,6 +174,17 @@ async function handlePrompt(
     }
 
     session.pendingPrompt = null;
+    // A budget stop after tool work means the model never answered, whether
+    // or not it streamed a preamble first. Say so instead of reporting a
+    // normal end, so the client can tell the user the turn was cut off
+    // (#6772).
+    if (budgetExhausted(finishReason, stoppedBy)) {
+      await update({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: cutoffNotice(stepBudget) },
+      }).catch(() => undefined);
+      return { stopReason: "max_turn_requests" };
+    }
     return { stopReason: "end_turn" };
   } catch (err) {
     session.pendingPrompt = null;
@@ -177,6 +206,18 @@ async function handlePrompt(
 }
 
 /**
+ * Issue one ACP request, naming the method and the daemon's reason on
+ * failure. Throwing keeps the tool result an error the model can read.
+ */
+async function call<T>(method: string, run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (err) {
+    throw acpFailure(method, err);
+  }
+}
+
+/**
  * Tool palette: Read, Write, Bash. Each tool's execute() body issues
  * an ACP request back to aoe and returns the result. The model never
  * sees the file system or shell directly.
@@ -189,10 +230,9 @@ function buildTools(sessionId: string, client: acp.AgentContext) {
         path: z.string().describe("Absolute path to the file to read."),
       }),
       execute: async ({ path }) => {
-        const result = await client.request("fs/read_text_file", {
-          sessionId,
-          path,
-        });
+        const result = await call("fs/read_text_file", () =>
+          client.request("fs/read_text_file", { sessionId, path }),
+        );
         return { content: result.content };
       },
     }),
@@ -204,39 +244,42 @@ function buildTools(sessionId: string, client: acp.AgentContext) {
         content: z.string().describe("Full text content to write."),
       }),
       execute: async ({ path, content }) => {
-        await client.request("fs/write_text_file", {
-          sessionId,
-          path,
-          content,
-        });
+        await call("fs/write_text_file", () =>
+          client.request("fs/write_text_file", { sessionId, path, content }),
+        );
         return { ok: true };
       },
     }),
     Bash: tool({
       description:
-        "Run a shell command and capture its output. Used for one-shot tasks; long-running processes are not supported.",
+        "Run a shell command and capture its output. Used for one-shot tasks; long-running processes are not supported. Do not background work with `&`, which holds the output and stalls the call until the process exits.",
       inputSchema: z.object({
-        command: z.string().describe("Shell command to run."),
+        command: z
+          .string()
+          .describe(
+            "Shell line to run under `/bin/sh -c`, so pipes, `&&` and globs work. When `args` is present, this is instead the path of the program to run.",
+          ),
         args: z
           .array(z.string())
           .optional()
-          .describe("Arguments passed to the command."),
+          .describe(
+            "Arguments for the program in `command`, each passed as one word. Any `args`, even an empty array, runs `command` as a program path; omit `args` to run `command` as a shell line.",
+          ),
       }),
       execute: async ({ command, args }) => {
-        const { terminalId } = await client.request("terminal/create", {
-          sessionId,
-          command,
-          args: args ?? [],
-        });
+        const { terminalId } = await call("terminal/create", () =>
+          client.request("terminal/create", {
+            sessionId,
+            ...shellInvocation(command, args),
+          }),
+        );
         try {
-          const exit = await client.request("terminal/wait_for_exit", {
-            sessionId,
-            terminalId,
-          });
-          const out = await client.request("terminal/output", {
-            sessionId,
-            terminalId,
-          });
+          const exit = await call("terminal/wait_for_exit", () =>
+            client.request("terminal/wait_for_exit", { sessionId, terminalId }),
+          );
+          const out = await call("terminal/output", () =>
+            client.request("terminal/output", { sessionId, terminalId }),
+          );
           return {
             stdout: out.output,
             exitCode: exit.exitCode ?? null,

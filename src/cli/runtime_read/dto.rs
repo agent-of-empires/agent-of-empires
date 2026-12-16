@@ -167,6 +167,8 @@ pub(crate) struct ProjectRead {
     pub scope: ProjectScope,
     #[serde(deserialize_with = "deserialize_required_nullable")]
     pub default_base_branch: Option<String>,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub default_tool: Option<String>,
     /// Registry membership is required; synthesized rows need a scoped session reference.
     pub registered: bool,
 }
@@ -199,8 +201,6 @@ pub(crate) struct SessionRead {
     pub idle_entered_at: Option<String>,
     #[serde(deserialize_with = "deserialize_required_nullable")]
     pub last_error: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_error_evidence: Option<crate::session::OperationErrorEvidence>,
     #[serde(deserialize_with = "deserialize_required_nullable")]
     pub archived_at: Option<String>,
     #[serde(deserialize_with = "deserialize_required_nullable")]
@@ -246,7 +246,6 @@ impl SessionRead {
             last_accessed_at: timestamp(row.last_accessed_at),
             idle_entered_at: timestamp(row.idle_entered_at),
             last_error: row.last_error.map(str::to_string),
-            last_error_evidence: row.last_error_evidence,
             archived_at: timestamp(row.archived_at),
             ignored_at: timestamp(row.ignored_at),
             trashed_at: timestamp(row.trashed_at),
@@ -567,8 +566,6 @@ pub(crate) fn validate_hello(hello: &HelloData) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Bound ancestry walks on session rows.
-const MAX_SESSION_DEPTH: usize = 64;
 pub(crate) fn validate_snapshot(snapshot: &SnapshotData) -> Result<(), &'static str> {
     if !valid_namespace(&snapshot.namespace)
         || !valid_uuid(&snapshot.cursor.epoch)
@@ -705,13 +702,11 @@ pub(crate) fn invalid_session_profiles(sessions: &[SessionRead]) -> HashSet<&str
         }
         seen.clear();
         let mut cursor = Some(*id);
-        let mut depth = 0;
         while let Some(node) = cursor {
-            if !seen.insert(node) || depth >= MAX_SESSION_DEPTH {
+            if !seen.insert(node) {
                 rejected.insert(*profile);
                 break;
             }
-            depth += 1;
             cursor = parents.get(&(*profile, node)).copied().flatten();
         }
     }
@@ -1268,6 +1263,7 @@ mod tests {
             merge_key: "/repo".into(),
             scope: ProjectScope::Profile,
             default_base_branch: None,
+            default_tool: None,
             registered: true,
         }];
         let base = SessionRead {
@@ -1286,7 +1282,6 @@ mod tests {
             last_accessed_at: None,
             idle_entered_at: None,
             last_error: None,
-            last_error_evidence: None,
             archived_at: None,
             ignored_at: None,
             trashed_at: None,
@@ -1350,6 +1345,7 @@ mod tests {
             merge_key: "/repo".into(),
             scope: ProjectScope::Profile,
             default_base_branch: None,
+            default_tool: None,
             registered: true,
         }];
         let base = SessionRead {
@@ -1368,7 +1364,6 @@ mod tests {
             last_accessed_at: None,
             idle_entered_at: None,
             last_error: None,
-            last_error_evidence: None,
             archived_at: None,
             ignored_at: None,
             trashed_at: None,
@@ -1457,17 +1452,8 @@ mod tests {
     }
 
     #[test]
-    fn a_parent_chain_deeper_than_the_bound_is_refused() {
-        assert_eq!(
-            validate_snapshot(&parent_chain_snapshot(MAX_SESSION_DEPTH + 1)),
-            Err("schema_invalid"),
-            "a chain one row past the bound is refused"
-        );
-        assert_eq!(
-            validate_snapshot(&parent_chain_snapshot(MAX_SESSION_DEPTH)),
-            Ok(()),
-            "a chain of exactly the bound is still accepted"
-        );
+    fn a_deep_parent_chain_is_accepted() {
+        assert_eq!(validate_snapshot(&parent_chain_snapshot(500)), Ok(()));
     }
 
     /// The Hello aggregate is a roll-up of the snapshot's components, so every
@@ -1585,6 +1571,7 @@ mod tests {
             "merge_key": "/srv/alpha",
             "scope": {"kind": "profile"},
             "default_base_branch": null,
+            "default_tool": null,
             "registered": true,
         });
         let mut absent = named.clone();
@@ -1705,7 +1692,6 @@ mod tests {
             last_accessed_at: None,
             idle_entered_at: None,
             last_error: None,
-            last_error_evidence: None,
             archived_at: None,
             ignored_at: None,
             trashed_at: None,

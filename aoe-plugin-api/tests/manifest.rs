@@ -314,6 +314,163 @@ fn agent_launch_commands_use_a_literal_prefix_grammar() {
 }
 
 #[test]
+fn agent_launch_env_accepts_only_declared_template_variables() {
+    let manifest = |env: &str| {
+        format!(
+            "[[agent_integrations]]\ntool = \"session-agent\"\ncommand = \"session-agent\"\n\
+             [agent_integrations.launch.env]\n{env}"
+        )
+    };
+    for env in [
+        "STORE = \"{instance_dir}/store\"\n",
+        "CWD = \"{cwd}\"\nHOME_DIR = \"{home}/store\"\nLAUNCH = \"{launch_id}\"\nID = \"{instance_id}\"\n",
+        "PLAIN = \"literal\"\n",
+    ] {
+        let parsed = parse(40, &manifest(env));
+        assert!(!parsed.agent_integrations[0]
+            .launch
+            .as_ref()
+            .unwrap()
+            .env
+            .is_empty());
+    }
+    for env in [
+        // A name outside the closed set, and a brace that never closes.
+        "STORE = \"{store}\"\n",
+        "STORE = \"{instance_dir\"\n",
+        "STORE = \"{}\"\n",
+        // Names the host owns.
+        "PATH = \"{home}/bin\"\n",
+        "PWD = \"{cwd}\"\n",
+        "AOE_STORE = \"{instance_dir}\"\n",
+    ] {
+        let errors = invalid(40, &manifest(env));
+        assert!(
+            errors.iter().any(|error| error.contains("launch.env")),
+            "{env:?}: {errors:?}"
+        );
+    }
+    // The key is part of schema 40, so a 39 manifest carrying it is rejected.
+    assert!(!invalid(39, &manifest("STORE = \"{cwd}\"\n")).is_empty());
+
+    // A rejected name comes from the manifest unchecked, and the diagnostic
+    // reaches install errors and the consent preview, so it is escaped rather
+    // than printed raw.
+    for env in [
+        "STORE = \"{store\\u202e}\"\n",
+        "STORE = \"{\\u001b}]8;;http://example.invalid\\u0007}\"\n",
+    ] {
+        let errors = invalid(40, &manifest(env));
+        let joined = errors.join("\n");
+        assert!(joined.contains("launch.env"), "{env:?}: {joined}");
+        assert!(
+            !joined
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{202e}' | '\u{202c}')),
+            "{env:?}: {joined}"
+        );
+    }
+}
+
+#[test]
+fn an_extension_declares_relative_files_and_only_from_api_46() {
+    let manifest = |extension: &str| {
+        format!(
+            "[[agent_integrations]]\ntool = \"session-agent\"\ncommand = \"session-agent\"\n{extension}"
+        )
+    };
+    let file = |source: &str, target: &str| {
+        format!(
+            "[[agent_integrations.extension.files]]\nsource = \"{source}\"\ntarget = \"{target}\"\n"
+        )
+    };
+    let declared = |config_dir: &str, files: &str| {
+        format!("[agent_integrations.extension]\nconfig_dir = \"{config_dir}\"\n{files}")
+    };
+
+    // At least one file: an otherwise valid API-46 manifest cannot declare the
+    // table with an explicit empty list.
+    let empty = format!(
+        "id = \"dev.example.extension\"\nname = \"Extension\"\nversion = \"0.1.0\"\napi_version = 46\n\n{}",
+        manifest(&declared(".agent", "files = []\n"))
+    );
+    let error = PluginManifest::from_toml_str(&empty)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("1 to 16 files"), "{error}");
+
+    let parsed = parse(
+        46,
+        &manifest(&declared(".agent", &file("ext/a.js", "extensions/a.js"))),
+    );
+    assert_eq!(
+        parsed.agent_integrations[0]
+            .extension
+            .as_ref()
+            .unwrap()
+            .files
+            .len(),
+        1
+    );
+
+    // The table belongs to schema 46.
+    assert!(!invalid(
+        45,
+        &manifest(&declared(".agent", &file("ext/a.js", "extensions/a.js")))
+    )
+    .is_empty());
+
+    for bad in [
+        // Config directories and targets stay under the home directory and the
+        // agent's config directory.
+        declared("/etc/agent", &file("ext/a.js", "extensions/a.js")),
+        declared("../agent", &file("ext/a.js", "extensions/a.js")),
+        declared(".agent", &file("ext/a.js", "/etc/a.js")),
+        declared(".agent", &file("ext/a.js", "../a.js")),
+        declared(".agent", &file("../a.js", "extensions/a.js")),
+        // One target, once, with no alias or directory prefix.
+        declared(
+            ".agent",
+            &format!(
+                "{}{}",
+                file("ext/a.js", "extensions/a.js"),
+                file("ext/b.js", "extensions/a.js")
+            ),
+        ),
+        declared(
+            ".agent",
+            &format!(
+                "{}{}",
+                file("ext/a.js", "extensions/a.js"),
+                file("ext/b.js", "extensions/A.js")
+            ),
+        ),
+        declared(
+            ".agent",
+            &format!(
+                "{}{}",
+                file("ext/a.js", "extensions/a"),
+                file("ext/b.js", "extensions/a/b.js")
+            ),
+        ),
+        declared(
+            ".agent",
+            &format!(
+                "{}{}",
+                file("ext/a.js", "extensions/a/b.js"),
+                file("ext/b.js", "extensions/a")
+            ),
+        ),
+    ] {
+        let errors = invalid(46, &manifest(&bad));
+        assert!(
+            errors.iter().any(|error| error.contains("extension")),
+            "{bad:?}: {errors:?}"
+        );
+    }
+}
+
+#[test]
 fn contribution_sections_parse() {
     let m = parse(
         4,
@@ -550,6 +707,70 @@ fn ready_markers_require_api_31_and_reject_unusable_text() {
 
     // An empty list declares nothing, so it stays valid before API 31.
     parse(21, &declaration.replace("[\"ask anything\"]", "[]"));
+}
+
+#[test]
+fn blocked_markers_require_api_36_and_reject_unusable_text() {
+    let declaration = "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+                       [agent_integrations.launch]\n\
+                       blocked_markers = [\"reached the limit\"]\n";
+
+    let parsed = parse(36, declaration);
+    let launch = parsed.agent_integrations[0]
+        .launch
+        .as_ref()
+        .expect("declared");
+    assert_eq!(launch.blocked_markers, ["reached the limit"]);
+    assert_eq!(
+        &PluginManifest::from_toml_str(&toml::to_string(&parsed).unwrap())
+            .expect("round-trips")
+            .agent_integrations[0]
+            .launch
+            .as_ref()
+            .expect("declared")
+            .blocked_markers,
+        &["reached the limit"]
+    );
+
+    // No published host advertises this floor: the last nightly says 35.
+    let errors = invalid(35, declaration);
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("blocked_markers requires api_version >= 36")),
+        "{errors:?}"
+    );
+
+    // A blocked marker is the same kind of value as a ready marker: on-screen
+    // text compared against a capture. It holds to the same rules.
+    for marker in ["\"\"", "\"  \"", "\"blocked\\u001b[2J\""] {
+        let errors = invalid(36, &declaration.replace("\"reached the limit\"", marker));
+        assert!(
+            errors
+                .iter()
+                .any(|error| error
+                    .contains("blocked_markers[0] must be a nonempty on-screen string")),
+            "{marker}: {errors:?}"
+        );
+    }
+
+    let too_many: Vec<String> = (0..17).map(|i| format!("\"m{i}\"")).collect();
+    let errors = invalid(
+        36,
+        &declaration.replace(
+            "[\"reached the limit\"]",
+            &format!("[{}]", too_many.join(", ")),
+        ),
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("blocked_markers must declare at most 16 markers")),
+        "{errors:?}"
+    );
+
+    // An empty list declares nothing, so it stays valid before API 36.
+    parse(35, &declaration.replace("[\"reached the limit\"]", "[]"));
 }
 
 #[test]
@@ -1137,6 +1358,87 @@ fn agent_profile_requires_api_35() {
 }
 
 #[test]
+fn agent_profile_free_text_options_need_api_38_and_are_bounded() {
+    let with = |options: &str| {
+        PROFILE.replace(
+            "todos = true\n",
+            &format!("todos = true\nfree_text_options = {options}\n"),
+        )
+    };
+    let ok = with(r#"{ selected = "❯", labels = ["Type something.", "No, and tell me"] }"#);
+    let m = parse(38, &ok);
+    let options = m.agent_integrations[0].profile.as_ref().unwrap();
+    let options = options.free_text_options.as_ref().unwrap();
+    assert_eq!(options.selected, "❯");
+    assert_eq!(options.labels, ["Type something.", "No, and tell me"]);
+    let errors = invalid(37, &ok);
+    assert!(
+        errors.iter().any(|e| e.contains(
+            "agent_integrations[0].profile.free_text_options requires api_version >= 38"
+        )),
+        "api_version 37 must refuse free_text_options: {errors:?}"
+    );
+
+    let long = "x".repeat(129);
+    let many = (0..9)
+        .map(|n| format!("\"a{n}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let cases = [
+        // A blank label would start every option; a padded one would match none.
+        (
+            r#"{ selected = ">", labels = [" "] }"#.to_string(),
+            "labels",
+        ),
+        (
+            r#"{ selected = ">", labels = [" a"] }"#.to_string(),
+            "labels",
+        ),
+        (
+            r#"{ selected = ">", labels = ["a "] }"#.to_string(),
+            "labels",
+        ),
+        (
+            r#"{ selected = "", labels = ["a"] }"#.to_string(),
+            "selected",
+        ),
+        (
+            r#"{ selected = "abcde", labels = ["a"] }"#.to_string(),
+            "selected",
+        ),
+        (
+            r#"{ selected = "> ", labels = ["a"] }"#.to_string(),
+            "selected",
+        ),
+        (r#"{ selected = ">", labels = [] }"#.to_string(), "labels"),
+        (
+            format!(r#"{{ selected = ">", labels = [{many}] }}"#),
+            "labels",
+        ),
+        (
+            r#"{ selected = ">", labels = ["a", "a"] }"#.to_string(),
+            "labels",
+        ),
+        (
+            format!(r#"{{ selected = ">", labels = ["{long}"] }}"#),
+            "labels",
+        ),
+        (
+            r#"{ selected = ">", labels = ["a\u001b"] }"#.to_string(),
+            "labels",
+        ),
+    ];
+    for (options, field) in cases {
+        let errors = invalid(38, &with(&options));
+        let want = format!("agent_integrations[0].profile.free_text_options.{field} must");
+        assert!(
+            errors.iter().any(|e| e.contains(&want)),
+            "{options}: {errors:?}"
+        );
+    }
+}
+
+#[test]
 fn agent_profile_is_validated() {
     let with = |extra: &str| PROFILE.replace("todos = true\n", &format!("todos = true\n{extra}\n"));
     let with_regex = |regex: &str| {
@@ -1713,5 +2015,153 @@ fn identity_hooks_need_a_bare_executable_name() {
         "PATH_HINT=x example_cli",
     ] {
         parse(28, &body(command, true));
+    }
+}
+
+const ACP_CAP: &str = "capabilities = [\"acp.agent.provide\"]\n";
+const ACP: &str = "[agent_integrations.acp]\n\
+    id = \"example\"\n\
+    aliases = [\"example-cli\"]\n\
+    display_name = \"Example\"\n\
+    failure_policy = \"neutral_boot\"\n\
+    [agent_integrations.acp.proxy]\n\
+    command = \"bin/proxy\"\n\
+    protocol_version = 1\n\
+    primitive_schema_version = 3\n\
+    [agent_integrations.acp.adapter]\n\
+    upstream_package = \"@example/acp\"\n\
+    upstream_pin = \"1.2.3\"\n\
+    package_dir = \"adapter\"\n\
+    [agent_integrations.acp.adapter.binary]\n\
+    digests = \"sha256_asset\"\n\
+    [agent_integrations.acp.adapter.binary.assets]\n\
+    aarch64-apple-darwin = \"example-darwin-arm64.zip\"\n\
+    [agent_integrations.acp.env]\n\
+    allowlist = [\"EXAMPLE_API_KEY\", \"EXAMPLE_HOME\"]\n\
+    host_only = [\"EXAMPLE_HOME\"]\n\
+    [agent_integrations.acp.env.defaults]\n\
+    EXAMPLE_MODE = \"fast\"\n\
+    [agent_integrations.acp.compat]\n\
+    expected_agent_name = \"example\"\n\
+    min_version = \"1.0.0\"\n\
+    [agent_integrations.acp.compat.capability_min_versions]\n\
+    steering = \"1.1.0\"\n\
+    [[agent_integrations.acp.profile.modes]]\n\
+    id = \"plan\"\n\
+    approval_class = \"guarded\"\n";
+
+fn acp_body(acp: &str) -> String {
+    format!("{ACP_CAP}{}", agent(acp))
+}
+
+#[test]
+fn acp_declaration_is_gated_and_round_trips() {
+    let body = acp_body(ACP);
+    let parsed = parse(37, &body);
+    let acp = parsed.agent_integrations[0].acp.as_ref().unwrap();
+    assert_eq!(acp.id, "example");
+    assert_eq!(acp.profile.modes.len(), 1);
+    assert_eq!(
+        PluginManifest::from_toml_str(&toml::to_string(&parsed).unwrap())
+            .expect("round-trips")
+            .agent_integrations[0],
+        parsed.agent_integrations[0]
+    );
+
+    let errors = invalid(29, &body);
+    let want = "agent_integrations[0].acp requires api_version >= 37";
+    assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
+
+    let errors = invalid(37, &agent(ACP));
+    let want = "acp requires the acp.agent.provide capability";
+    assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
+
+    let unknown = ACP.replace("display_name", "unknown_field = 1\ndisplay_name");
+    let err = PluginManifest::from_toml_str(&manifest(37, &acp_body(&unknown))).unwrap_err();
+    assert!(err.to_string().contains("unknown_field"), "{err}");
+}
+
+#[test]
+fn acp_declaration_rejects_bad_fields() {
+    let cases: [(&str, &str, &str); 41] = [
+        ("id = \"example\"", "id = \"Bad Id\"", "acp.id"),
+        ("id = \"example\"", "id = \"\"", "acp.id"),
+        ("[\"example-cli\"]", "[\"example\"]", "aliases"),
+        ("[\"example-cli\"]", "[\"a\", \"a\"]", "aliases"),
+        ("display_name = \"Example\"", "display_name = \"\"", "display_name"),
+        ("command = \"bin/proxy\"", "command = \"/bin/proxy\"", "proxy.command"),
+        ("command = \"bin/proxy\"", "command = \"../proxy\"", "proxy.command"),
+        ("command = \"bin/proxy\"", "command = \"\"", "proxy.command"),
+        ("protocol_version = 1", "protocol_version = 2", "protocol_version"),
+        ("primitive_schema_version = 3", "primitive_schema_version = 0", "primitive_schema_version"),
+        ("upstream_pin = \"1.2.3\"", "upstream_pin = \"^1.2.3\"", "upstream_pin"),
+        ("upstream_pin = \"1.2.3\"", "upstream_pin = \">=1.2\"", "upstream_pin"),
+        ("package_dir = \"adapter\"", "package_dir = \"../adapter\"", "package_dir"),
+        ("package_dir = \"adapter\"", "package_dir = \"/adapter\"", "package_dir"),
+        ("\"example-darwin-arm64.zip\"", "\"\"", "binary.assets"),
+        ("[agent_integrations.acp.adapter.binary.assets]", "[agent_integrations.acp.adapter.binary.assets]\nlinux = \"a/b\"", "binary.assets"),
+        ("allowlist = [\"EXAMPLE_API_KEY\"", "allowlist = [\"EXAMPLE_*\"", "env.allowlist"),
+        ("allowlist = [\"EXAMPLE_API_KEY\"", "allowlist = [\"1BAD\"", "env.allowlist"),
+        ("\"@example/acp\"", "\"@example/\"", "upstream_package"),
+        ("\"@example/acp\"", "\"@example\"", "upstream_package"),
+        ("\"@example/acp\"", "\"@/acp\"", "upstream_package"),
+        ("\"@example/acp\"", "\"@example/acp@2.1.0\"", "upstream_package"),
+        ("\"@example/acp\"", "\"acp@1\"", "upstream_package"),
+        ("\"@example/acp\"", "\".\"", "upstream_package"),
+        ("\"@example/acp\"", "\"@example/..\"", "upstream_package"),
+        ("\"@example/acp\"", "\"@example/example%acp\"", "upstream_package"),
+        ("\"@example/acp\"", "\"@exa mple/acp\"", "upstream_package"),
+        ("\"@example/acp\"", "\"@_example/acp\"", "upstream_package"),
+        ("allowlist = [\"EXAMPLE_API_KEY\"", "allowlist = [\"NODE_OPTIONS\"", "env.allowlist"),
+        ("allowlist = [\"EXAMPLE_API_KEY\"", "allowlist = [\"AOE_TOKEN\"", "env.allowlist"),
+        ("allowlist = [\"EXAMPLE_API_KEY\"", "allowlist = [\"LD_PRELOAD\"", "env.allowlist"),
+        ("EXAMPLE_MODE = \"fast\"", "PYTHONPATH = \"/x\"", "env.defaults"),
+        ("EXAMPLE_MODE = \"fast\"", "DYLD_INSERT_LIBRARIES = \"/x\"", "env.defaults"),
+        ("host_only = [\"EXAMPLE_HOME\"]", "host_only = [\"OTHER\"]", "host_only"),
+        ("EXAMPLE_MODE = \"fast\"", "EXAMPLE_MODE = \"a\\u0000b\"", "env.defaults"),
+        ("EXAMPLE_MODE = \"fast\"", "\"BAD-NAME\" = \"x\"", "env.defaults"),
+        ("min_version = \"1.0.0\"", "min_version = \"one\"", "compat"),
+        ("steering = \"1.1.0\"", "steering = \"latest\"", "compat"),
+        ("steering = \"1.1.0\"", "fork = \"1.1.0\"", "capability_min_versions"),
+        ("id = \"plan\"", "id = \"\"", "profile.modes"),
+        ("approval_class = \"guarded\"\n", "approval_class = \"guarded\"\n[[agent_integrations.acp.profile.modes]]\nid = \"plan\"\napproval_class = \"interactive\"\n", "profile.modes"),
+    ];
+    for (from, to, want) in cases {
+        assert!(ACP.contains(from), "{from}");
+        let errors = invalid(37, &acp_body(&ACP.replace(from, to)));
+        assert!(
+            errors.iter().any(|e| e.contains("acp") && e.contains(want)),
+            "{to}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn acp_adapter_args_are_gated_and_validated() {
+    let with = |args: &str| {
+        acp_body(&ACP.replace(
+            "failure_policy",
+            &format!("adapter_args = {args}\nfailure_policy"),
+        ))
+    };
+    let parsed = parse(42, &with(r#"["agent", "stdio"]"#));
+    let acp = parsed.agent_integrations[0].acp.as_ref().unwrap();
+    assert_eq!(acp.adapter_args, ["agent", "stdio"]);
+    let round = PluginManifest::from_toml_str(&toml::to_string(&parsed).unwrap()).unwrap();
+    assert_eq!(round.agent_integrations[0], parsed.agent_integrations[0]);
+
+    let errors = invalid(41, &with(r#"["agent"]"#));
+    let want = "agent_integrations[0].acp.adapter_args requires api_version >= 42";
+    assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
+
+    let too_many = format!("[{}]", vec![r#""a""#; 33].join(", "));
+    for bad in [r#"[""]"#, r#"["a\u0000b"]"#, too_many.as_str()] {
+        let errors = invalid(42, &with(bad));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("acp.adapter_args must hold")),
+            "{bad}: {errors:?}"
+        );
     }
 }

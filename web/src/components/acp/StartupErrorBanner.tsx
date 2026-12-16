@@ -4,7 +4,7 @@ import { useRespawnSession } from "../../hooks/useRespawnSession";
 import { fetchAgentInstallInfo, type AgentInstallInfo } from "../../lib/api";
 import { writeClipboard } from "../../lib/clipboard";
 import type { AcpWorkerState } from "../../lib/types";
-import type { StartupCause } from "../../lib/acpTypes";
+import type { AdapterUnavailableReason, StartupCause } from "../../lib/acpTypes";
 import { SandboxLoginDialog } from "../SandboxLoginDialog";
 import { splitInstallHint, startupErrorCause, useAdapterInstall } from "./adapterRecovery";
 import { BUTTON_INLINE, BUTTON_SECONDARY_SM } from "../../lib/surfaces";
@@ -24,6 +24,43 @@ const RETRY = (
 const STOP_FENCE = /\(aoe acp stop\)/;
 
 /** Copy for the failures a reinstall won't fix, keyed off the message text. */
+/** The fix for each `adapter_unavailable` reason; none of them is an npm install. */
+function unavailableRemediation(adapter: string, reason: AdapterUnavailableReason) {
+  const doctor = <Code>aoe acp doctor --fix --adapter {adapter}</Code>;
+  switch (reason) {
+    case "auto_install_off":
+      return (
+        <>
+          AoE's copy of <Code>{adapter}</Code> isn't installed, and <Code>acp.auto_install_adapters</Code> is off. Run{" "}
+          {doctor} where the Daemon runs, or turn the setting on, then Retry.
+        </>
+      );
+    case "not_in_adapters_dir":
+      return (
+        <>
+          <Code>{adapter}</Code> isn't in <Code>AOE_ACP_ADAPTERS_DIR</Code>, which replaces AoE's own installs. Add it
+          there, or unset the variable, then Retry.
+        </>
+      );
+    case "node_too_old":
+      return (
+        <>
+          <Code>{adapter}</Code> needs a newer Node than the Daemon found. Run {doctor} where the Daemon runs, which
+          downloads one, then Retry.
+        </>
+      );
+    case "node_override_too_old":
+      return (
+        <>
+          <Code>{adapter}</Code> needs a newer Node than <Code>AOE_ACP_NODE</Code> points at. Point it at a newer Node
+          or unset it, then Retry.
+        </>
+      );
+    default:
+      return null;
+  }
+}
+
 function specificRemediation(
   message: string,
   agent: string | undefined,
@@ -68,27 +105,6 @@ function specificRemediation(
       </>
     );
   }
-  // The Daemon refuses a stale bundled copy or one its Node can't run; npm can't fix either.
-  // Both match the Display of `unresolved_adapter_spawn_error` (src/acp/acp_client/errors.rs).
-  const stale = /bundled ACP adapter `([^`]+)` predates this aoe build/.exec(message);
-  if (stale) {
-    return (
-      <>
-        aoe's bundled copy of the ACP adapter is older than this aoe build, so the Daemon won't run it. Run{" "}
-        <Code>aoe acp doctor --fix --adapter {stale[1]}</Code> where the Daemon runs, then click <strong>Retry</strong>.
-      </>
-    );
-  }
-  const oldNode = /needs Node (\S+) or newer to run its sources; found (.+?)\. Upgrade/.exec(message);
-  if (oldNode) {
-    return (
-      <>
-        The ACP adapter needs Node {oldNode[1]} or newer, and the Daemon found <Code>{oldNode[2]}</Code>. Upgrade Node,
-        or point <Code>AOE_ACP_NODE</Code> at a newer one, then click <strong>Retry</strong>. Reinstalling the adapter
-        won't help.
-      </>
-    );
-  }
   // Matches the Display of `AcpError::ProjectPathMissing`.
   const missing = /project path no longer exists:\s*(\S.*)$/im.exec(message);
   if (missing) {
@@ -97,7 +113,7 @@ function specificRemediation(
       <>
         The session's working directory no longer exists on disk:
         {missingPath && (
-          <pre className="mt-1 whitespace-pre-wrap break-all rounded-md bg-surface-950 p-2 font-mono text-xs">
+          <pre className="mt-1 whitespace-pre-wrap break-all rounded-md bg-surface-950 p-2 font-mono text-xs md:text-meta">
             {missingPath}
           </pre>
         )}
@@ -158,8 +174,8 @@ export function StartupErrorBanner({
   tool,
   message,
   acpWorkerState,
-  sentStopped = false,
   retriedError = null,
+  restartFailed = false,
   restartEpoch = 0,
   onRetryStarted,
   onRetryFailed,
@@ -171,10 +187,10 @@ export function StartupErrorBanner({
   tool?: string | null;
   message: string;
   acpWorkerState: AcpWorkerState;
-  /** A restart stopped the sent message and it hasn't been sent again. */
-  sentStopped?: boolean;
   /** The error a Retry was for, when this error ended that Retry. */
   retriedError?: string | null;
+  /** A restart's replacement failed to start, which stops the messages the restart carried. */
+  restartFailed?: boolean;
   restartEpoch?: number;
   /** Hands the Retry to the startup line, which replaces this banner until the Agent starts or fails again. */
   onRetryStarted?: (epoch: number, message: string) => void;
@@ -218,14 +234,30 @@ export function StartupErrorBanner({
   }, [sessionId, infoRequest]);
 
   const name = info?.display_name ?? AGENT_IN_MESSAGE.exec(message)?.[1] ?? "The agent";
+  // aoe installs a pinned adapter itself, so these causes name the fix instead of an npm install.
+  const pinned =
+    cause?.kind === "agent_cli_missing" ? (
+      <>
+        {cause.agent} isn't installed where the Daemon runs. Its ACP adapter drives the {cause.agent} CLI, so install it
+        there, then Retry.
+      </>
+    ) : cause?.kind === "adapter_setup_failed" ? (
+      <>
+        AoE couldn't install its copy of <Code>{cause.adapter}</Code>. Retry; if it fails again, run{" "}
+        <Code>aoe acp doctor --fix --adapter {cause.adapter}</Code> where the Daemon runs.
+      </>
+    ) : cause?.kind === "adapter_unavailable" ? (
+      unavailableRemediation(cause.adapter, cause.reason)
+    ) : null;
   const specific = loginCase
     ? null
-    : specificRemediation(
+    : (pinned ??
+      specificRemediation(
         message,
         info?.agent ?? AGENT_IN_MESSAGE.exec(message)?.[1],
         name,
         info ? info.sandboxed === true : undefined,
-      );
+      ));
   const canInstall = !loginCase && !specific && info?.install_allowed === true && info.npm_installable;
   const busy = retryState === "retrying" || install.state === "installing";
 
@@ -293,11 +325,14 @@ export function StartupErrorBanner({
                   : `${name} still couldn't start`}
         </h2>
         {changed && (
-          <div data-testid="startup-error-banner-changed" className="mt-1 text-xs wrap-anywhere text-text-primary">
+          <div
+            data-testid="startup-error-banner-changed"
+            className="mt-1 text-xs md:text-meta wrap-anywhere text-text-primary"
+          >
             {changed}
           </div>
         )}
-        <div className="mt-1 text-xs text-text-subtle">
+        <div className="mt-1 text-meta text-text-secondary">
           {loginCase ? (
             <pre className="whitespace-pre-wrap font-sans">{message}</pre>
           ) : (
@@ -319,9 +354,9 @@ export function StartupErrorBanner({
         secondary={[...(canInstall || loginRequired ? [retryAction] : []), ...switchAction]}
         install={install}
       />
-      {sentStopped && (
-        <div data-testid="startup-error-banner-sent-stopped" className="mt-2 text-xs text-text-subtle">
-          The message you sent was stopped. Send it again once {name} is ready.
+      {restartFailed && (
+        <div data-testid="startup-error-banner-sent-stopped" className="mt-2 text-meta text-text-secondary">
+          Any message you sent was stopped. Send it again once {name} is ready.
         </div>
       )}
       {loginOpen && (
@@ -344,7 +379,9 @@ export function StartupErrorBanner({
         </button>
         {detailsOpen && (
           <div className="mt-2" data-testid="startup-error-banner-details-body">
-            <pre className="whitespace-pre-wrap break-all font-mono text-xs text-text-subtle">{message}</pre>
+            <pre className="whitespace-pre-wrap break-all font-mono text-xs md:text-meta text-text-secondary">
+              {message}
+            </pre>
             <button
               type="button"
               data-testid="startup-error-banner-copy"
@@ -365,7 +402,7 @@ export function StartupErrorBanner({
 function InstallSteps({ info }: { info: AgentInstallInfo | null }) {
   if (!info?.install_command) {
     return (
-      <p className="mt-2 text-xs text-text-subtle">
+      <p className="mt-2 text-meta text-text-secondary">
         Run <Code>aoe acp doctor --fix</Code> where the Daemon runs, then Retry.
       </p>
     );
@@ -373,11 +410,11 @@ function InstallSteps({ info }: { info: AgentInstallInfo | null }) {
   const hint = splitInstallHint(info.install_command);
   if (info.sandboxed) {
     return (
-      <div className="mt-2 text-xs text-text-subtle" data-testid="startup-error-banner-sandbox-note">
+      <div className="mt-2 text-meta text-text-secondary" data-testid="startup-error-banner-sandbox-note">
         <p>The ACP adapter lives inside the sandbox container, so installing it on the host won't reach it.</p>
         <p className="mt-2">Run this inside the container, then Retry:</p>
         <CommandBlock {...hint} testId="startup-error-banner-command" />
-        <p className="mt-2 text-text-subtle">
+        <p className="mt-2">
           This updates the running container only. To keep new Sessions from hitting this, refresh the Sandbox image.
           When a newer image is published and update checks are on, the dashboard's "Sandbox image update available"
           banner offers Update now to pull it, or shows the command to run.
@@ -386,7 +423,7 @@ function InstallSteps({ info }: { info: AgentInstallInfo | null }) {
     );
   }
   return (
-    <div className="mt-2 text-xs text-text-subtle">
+    <div className="mt-2 text-meta text-text-secondary">
       <CommandBlock {...hint} testId="startup-error-banner-command" />
       <p className="mt-2">Run this where the Daemon runs, then Retry.</p>
     </div>
@@ -456,26 +493,26 @@ function AgentLogDisclosure({ sessionId }: { sessionId: string }) {
       </div>
       {open && (
         <div className="mt-2" data-testid="acp-agent-log-body">
-          {log.kind === "loading" && <div className="text-xs text-text-subtle">Loading log…</div>}
+          {log.kind === "loading" && <div className="text-meta text-text-secondary">Loading log…</div>}
           {log.kind === "failed" && log.error && (
-            <div className="text-xs text-text-subtle">Could not load log: {log.error}</div>
+            <div className="text-meta text-text-secondary">Could not load log: {log.error}</div>
           )}
           {log.kind === "ok" && !log.exists && (
-            <div className="text-xs text-text-subtle">
+            <div className="text-meta text-text-secondary">
               No log output yet. The worker may not have written anything before exiting.
             </div>
           )}
           {log.kind === "ok" && log.exists && log.tail.length === 0 && (
-            <div className="text-xs text-text-subtle">Log file exists but is empty.</div>
+            <div className="text-meta text-text-secondary">Log file exists but is empty.</div>
           )}
           {log.kind === "ok" && log.exists && log.tail.length > 0 && (
             <>
               {log.truncated && (
-                <div className="mb-1 text-[11px] text-text-subtle">Log is large; showing the tail.</div>
+                <div className="mb-1 text-meta text-text-secondary">Log is large; showing the tail.</div>
               )}
               <pre
                 data-testid="acp-agent-log-pre"
-                className="max-h-64 overflow-auto whitespace-pre-wrap break-all rounded bg-surface-950 p-2 font-mono text-[11px] text-text-subtle"
+                className="max-h-64 overflow-auto whitespace-pre-wrap break-all rounded bg-surface-950 p-2 font-mono text-[11px] md:text-meta text-text-secondary"
               >
                 {log.tail}
               </pre>

@@ -1,4 +1,4 @@
-import { useEffect, type ReactNode, type Ref } from "react";
+import { useLayoutEffect, type ReactNode, type Ref } from "react";
 import { CAPTION } from "../../lib/surfaces";
 import { CancelButton, CloseButton, ConfirmButton, ModalFrame } from "../Dialog";
 import { DIALOG_BODY, DIALOG_FOOTER } from "../../lib/surfaces";
@@ -45,7 +45,7 @@ export function PluginModal({
     if (!busy) onClose();
   };
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!closeOnEscape) return;
     const onKey = (e: KeyboardEvent) => {
       if (!busy && e.key === "Escape") onClose();
@@ -83,11 +83,11 @@ export function ModalSection({
   testId?: string;
   children: ReactNode;
 }) {
-  const color = warn ? "text-status-warning" : "text-text-dim";
+  const color = warn ? "text-status-warning" : "text-text-secondary";
   return (
     <div className="mb-3" data-testid={testId}>
       <p className={`${CAPTION} !px-0 !mb-1 ${warn ? "!text-status-warning" : ""}`}>{label}</p>
-      {typeof children === "string" ? <p className={`text-[13px] md:text-xs ${color}`}>{children}</p> : children}
+      {typeof children === "string" ? <p className={`text-meta ${color}`}>{children}</p> : children}
     </div>
   );
 }
@@ -98,7 +98,7 @@ export function BuildSteps({ steps, testId }: { steps: string[]; testId: string 
     <ModalSection label="Build commands (run as you, unsandboxed)" warn testId={testId}>
       <ul className="space-y-0.5">
         {steps.map((step, i) => (
-          <li key={i} className="font-mono text-[11px] text-text-dim">
+          <li key={i} className="font-mono text-[11px] md:text-meta text-text-secondary">
             $ {step}
           </li>
         ))}

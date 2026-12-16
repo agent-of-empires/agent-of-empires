@@ -45,12 +45,6 @@ fn workspace_instance() -> Instance {
 #[serial]
 fn test_row_tag_modes_in_all_profiles_view() {
     use crate::session::config::RowTagMode;
-    let alpha_tag = crate::tui::home::render::RowTag {
-        content: crate::tui::home::render::profile_short_code("alpha"),
-        max_width: 4,
-    }
-    .rendered();
-    let alpha_needles = [alpha_tag.as_str()];
     let cases: [(Instance, RowTagMode, &[&str], &[&str]); 7] = [
         (
             worktree_instance("my-session"),
@@ -91,8 +85,8 @@ fn test_row_tag_modes_in_all_profiles_view() {
         (
             Instance::new("A1", "/tmp/a"),
             RowTagMode::Auto,
-            &alpha_needles,
-            &[],
+            &["[a] A1"],
+            &["[alp ]"],
         ),
     ];
     for (inst, mode, present, absent) in cases {
@@ -137,11 +131,6 @@ fn test_row_tag_profile_modes_in_filtered_view() {
     )
     .unwrap();
     view.group_by = crate::session::config::GroupByMode::Group;
-    let rendered = crate::tui::home::render::RowTag {
-        content: crate::tui::home::render::profile_short_code("alpha"),
-        max_width: 4,
-    }
-    .rendered();
     for (mode, expect_tag) in [(RowTagMode::Auto, false), (RowTagMode::Profile, true)] {
         view.row_tag_mode = mode;
         view.flat_items = view.build_flat_items();
@@ -151,8 +140,254 @@ fn test_row_tag_profile_modes_in_filtered_view() {
             .find(|item| matches!(item, Item::Session { .. }))
             .expect("session row");
         let text = rendered_row_text(&view, row);
-        assert_eq!(text.contains(&rendered), expect_tag, "{mode:?}: {text:?}");
+        assert_eq!(text.contains("[a] A1"), expect_tag, "{mode:?}: {text:?}");
+        assert_eq!(text.contains('['), expect_tag, "{mode:?}: {text:?}");
     }
+}
+
+fn tagged_view(filter: Option<&str>, mode: crate::session::config::RowTagMode) -> HomeView {
+    let mut view = test_view(filter);
+    view.group_by = crate::session::config::GroupByMode::Group;
+    view.row_tag_mode = mode;
+    view.show_activity_age = true;
+    view.flat_items = view.build_flat_items();
+    view
+}
+
+fn row_text_for_title(view: &HomeView, title: &str, width: u16) -> String {
+    let row = view
+        .flat_items
+        .iter()
+        .find(|item| {
+            matches!(item, Item::Session { id, .. }
+                if view.get_instance(id).is_some_and(|inst| inst.title == title))
+        })
+        .unwrap_or_else(|| panic!("no row titled {title:?}"));
+    view.render_item_line(
+        row,
+        false,
+        false,
+        &crate::tui::styles::Theme::default(),
+        width,
+        false,
+    )
+    .spans
+    .iter()
+    .map(|s| s.content.as_ref())
+    .collect()
+}
+
+fn boxed_instance(title: &str) -> Instance {
+    let mut inst = Instance::new(title, "/tmp/a");
+    inst.sandbox_info = Some(crate::session::SandboxInfo {
+        provider: None,
+        enabled: true,
+        container_id: None,
+        image: "img".into(),
+        container_name: "ctr".into(),
+        extra_env: None,
+        custom_instruction: None,
+        before_start_env: Vec::new(),
+        before_start_hook_env: Vec::new(),
+        container_workdir: None,
+        workspace_root_identity: None,
+    });
+    inst
+}
+
+#[test]
+#[serial_test::serial(hook_base)]
+fn profile_tag_leads_the_title_when_every_initial_differs() {
+    use crate::session::config::RowTagMode;
+    let (_temp, _guard) = test_home();
+    let (_hooks, _, _hooks_dir) = crate::hooks::test_support::BaseGuard::ready();
+    let mut urgent = Instance::new("urgent", "/tmp/a");
+    urgent.status = Status::Running;
+    let hook_dir = crate::hooks::ensure_instance_dir_path(&urgent.id).unwrap();
+    std::fs::write(hook_dir.join("attention.json"), r#"{"urgent":true}"#).unwrap();
+    let mut snoozed = Instance::new("snoozed", "/tmp/a");
+    snoozed.snoozed_until =
+        Some(crate::time::Timestamp::now() + crate::time::Duration::minutes(15));
+    let mut ignored = Instance::new("ignored", "/tmp/a");
+    ignored.ignored_at = Some(crate::time::Timestamp::now());
+    seed_profile(
+        "work",
+        &[
+            Instance::new("plain", "/tmp/a"),
+            urgent,
+            snoozed,
+            ignored,
+            worktree_instance("wt-session"),
+            boxed_instance("boxed"),
+        ],
+    );
+    seed_profile("dev", &[Instance::new("other", "/tmp/b")]);
+    let mut view = tagged_view(None, RowTagMode::Auto);
+    let cases = [
+        (RowTagMode::Auto, "plain", "[w] plain"),
+        (RowTagMode::Profile, "plain", "[w] plain"),
+        (RowTagMode::Auto, "urgent", "[w] ! urgent"),
+        (RowTagMode::Auto, "snoozed", "[w] z snoozed"),
+        (RowTagMode::Auto, "ignored", "[w] i ignored"),
+        (RowTagMode::Profile, "urgent", "[w] ! urgent"),
+        (RowTagMode::Profile, "snoozed", "[w] z snoozed"),
+        (RowTagMode::Profile, "ignored", "[w] i ignored"),
+        (RowTagMode::Auto, "other", "[d] other"),
+        (
+            RowTagMode::Branch,
+            "wt-session",
+            "wt-session  [foo         ]",
+        ),
+        (RowTagMode::Sandbox, "boxed", "boxed  [sb]"),
+    ];
+    for (mode, title, expected) in cases {
+        view.row_tag_mode = mode;
+        let text = row_text_for_title(&view, title, 80);
+        assert!(text.contains(expected), "{mode:?} {title}: {text:?}");
+        assert!(
+            !text.contains("[wor ]") && !text.contains("[dev ]"),
+            "{mode:?} {title}: {text:?}"
+        );
+        if matches!(mode, RowTagMode::Branch | RowTagMode::Sandbox) {
+            assert!(!text.contains("[w]"), "{mode:?} {title}: {text:?}");
+        }
+    }
+}
+
+#[test]
+#[serial]
+fn profile_tag_keeps_today_codes_when_initials_collide_or_are_wide() {
+    use crate::session::config::RowTagMode;
+    let rested = |title: &str, path: &str| {
+        let mut inst = Instance::new(title, path);
+        inst.status = Status::Idle;
+        inst.idle_entered_at =
+            Some(crate::time::Timestamp::now() - crate::time::Duration::minutes(5));
+        inst
+    };
+    let cases: [(&str, &str, &str, &str); 3] = [
+        ("work", "web", "[wor ] plain-first", "[web ] plain-second"),
+        ("work", "界面", "[wor ] plain-first", "[界面] plain-second"),
+        ("work", "ｶﾞｻﾞ", "[wor ] plain-first", "[ｶﾞｻﾞ] plain-second"),
+    ];
+    for (first, second, first_row, second_row) in cases {
+        let (_temp, _guard) = test_home();
+        seed_profile(first, &[rested("plain-first", "/tmp/a")]);
+        seed_profile("staged", &[rested("plain-second", "/tmp/b")]);
+        let profiles_dir = crate::session::get_app_dir().unwrap().join("profiles");
+        std::fs::rename(profiles_dir.join("staged"), profiles_dir.join(second)).unwrap();
+        let view = tagged_view(None, RowTagMode::Auto);
+        for (title, expected) in [("plain-first", first_row), ("plain-second", second_row)] {
+            let text = row_text_for_title(&view, title, 80);
+            assert!(text.contains(expected), "{second}: {text:?}");
+            assert!(!text.contains("[ ]"), "{second}: {text:?}");
+            for width in [40u16, 24] {
+                let text = row_text_for_title(&view, title, width);
+                assert!(text.contains("5m"), "{second} {width}: {text:?}");
+                assert!(
+                    crate::tui::components::rendered_width(&text) <= usize::from(width),
+                    "{second} {width}: {text:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[serial]
+fn halfwidth_kana_branch_tag_leaves_the_age_whole_at_every_width() {
+    let (_temp, _guard) = test_home();
+    let mut inst = worktree_instance("wt-session");
+    inst.worktree_info.as_mut().unwrap().branch = "fix/ﾊﾞｯｸﾞ".into();
+    inst.status = Status::Idle;
+    inst.idle_entered_at = Some(crate::time::Timestamp::now() - crate::time::Duration::minutes(5));
+    seed_profile("work", &[inst]);
+    let view = tagged_view(None, crate::session::config::RowTagMode::Branch);
+    assert!(row_text_for_title(&view, "wt-session", 80).contains("[ﾊﾞｯｸﾞ"));
+    for width in 24u16..=60 {
+        let text = row_text_for_title(&view, "wt-session", width);
+        assert!(text.contains("5m"), "{width}: {text:?}");
+        assert!(
+            crate::tui::components::rendered_width(&text) <= usize::from(width),
+            "{width}: {text:?}"
+        );
+    }
+}
+
+#[test]
+#[serial]
+fn profile_tag_follows_every_profile_in_the_snapshot_not_the_filtered_view() {
+    use crate::session::config::RowTagMode;
+    let (_temp, _guard) = test_home();
+    seed_profile("work", &[Instance::new("plain", "/tmp/a")]);
+    seed_profile("dev", &[]);
+    let mut view = tagged_view(Some("work"), RowTagMode::Profile);
+    let text = row_text_for_title(&view, "plain", 80);
+    assert!(text.contains("[w] plain"), "{text:?}");
+
+    with_authenticated_local_project_registry(&mut view, |_| seed_profile("web", &[]));
+    let text = row_text_for_title(&view, "plain", 80);
+    assert!(text.contains("[wor ] plain"), "{text:?}");
+
+    with_authenticated_local_project_registry(&mut view, |_| {
+        let profiles_dir = crate::session::get_app_dir().unwrap().join("profiles");
+        std::fs::remove_dir_all(profiles_dir.join("web")).unwrap();
+    });
+    let text = row_text_for_title(&view, "plain", 80);
+    assert!(text.contains("[w] plain"), "{text:?}");
+}
+
+#[test]
+#[serial]
+fn profile_tag_stays_while_the_title_is_cut_on_narrow_rows() {
+    use crate::session::config::RowTagMode;
+    let (_temp, _guard) = test_home();
+    let rested = crate::time::Timestamp::now() - crate::time::Duration::minutes(5);
+    let mut plain = Instance::new("plain-long-title-for-narrow-rows", "/tmp/a");
+    let mut with_status = Instance::new("status-long-title-for-narrow-rows", "/tmp/a");
+    let mut structured = Instance::new("structured-long-title-for-narrow-rows", "/tmp/a");
+    structured.view = crate::session::View::Structured;
+    for inst in [&mut plain, &mut with_status, &mut structured] {
+        inst.status = Status::Idle;
+        inst.idle_entered_at = Some(rested);
+    }
+    let status_id = with_status.id.clone();
+    seed_profile("work", &[plain, with_status, structured]);
+    seed_profile("dev", &[]);
+    let mut view = tagged_view(None, RowTagMode::Auto);
+    view.plugin_ui.snapshot = serde_json::from_value(serde_json::json!({
+        "entries": [
+            {"plugin_id":"gh","slot":"row-badge","id":"a","session_id":status_id,"payload":{"text":"ZQ"}}
+        ],
+        "notifications": []
+    }))
+    .unwrap();
+
+    for width in [33u16, 28, 22, 16] {
+        for (title, lead) in [
+            ("plain-long-title-for-narrow-rows", "[w] p"),
+            ("status-long-title-for-narrow-rows", "[w] s"),
+        ] {
+            let text = row_text_for_title(&view, title, width);
+            assert!(text.contains(lead), "{width}: {text:?}");
+            assert!(text.contains('\u{2026}'), "{width}: {text:?}");
+        }
+    }
+    let text = row_text_for_title(&view, "status-long-title-for-narrow-rows", 33);
+    assert!(text.contains("ZQ"), "{text:?}");
+
+    let text = row_text_for_title(&view, "structured-long-title-for-narrow-rows", 80);
+    assert!(text.contains("5m"), "{text:?}");
+    let text = row_text_for_title(&view, "structured-long-title-for-narrow-rows", 33);
+    let badge_at = text.find(" [structured]").expect("badge follows the title");
+    assert!(text.contains("[w] s"), "{text:?}");
+    assert!(text.contains('\u{2026}'), "{text:?}");
+    assert!(!text.contains("5m"), "{text:?}");
+    assert_eq!(
+        crate::tui::components::rendered_width(&text[..badge_at]),
+        33,
+        "{text:?}"
+    );
 }
 
 #[test]
@@ -447,7 +682,6 @@ fn test_agent_row_marks_running_paired_terminal() {
                     },
                     tmux_session: running.then(|| term.clone()),
                     legacy_tool: None,
-                    physical: None,
                 },
             }];
         });
@@ -1001,6 +1235,7 @@ fn test_shift_n_opens_prefilled_dialog_from_session() {
     let dialog = env.view.new_dialog.as_ref().expect("N should open dialog");
     assert_eq!(dialog.path_value(), "/tmp/work");
     assert_eq!(dialog.group_value(), "work");
+    assert!(dialog.title_focused(), "N with a known path lands on Title");
 }
 
 /// `N` on a session copies its agent as well as its path and group, but never its yolo; on a
@@ -1133,6 +1368,9 @@ fn test_group_context_menu_new_session_project_mode_and_no_agents() {
 
     env.view.new_dialog = None;
     env.view.available_tools = AvailableTools::with_tools(&[]);
+    // Otherwise a Session start would install the bundled agent, which the form offers.
+    crate::session::config::update_config(|config| config.acp.auto_install_adapters = false)
+        .unwrap();
     env.view
         .dispatch_context_menu_action(ContextMenuAction::NewFromSelection);
     assert!(

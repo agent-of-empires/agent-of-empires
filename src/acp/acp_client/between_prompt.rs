@@ -195,6 +195,18 @@ impl BetweenPromptTracker {
         armed
     }
 
+    pub(super) fn begin_remote_after_failure(&self, now_ms: i64, claim: &TerminalClaim) -> bool {
+        let mut state = self.state();
+        if !claim.begin_remote_after_failure() {
+            return false;
+        }
+        state.active = true;
+        state.cost_seen = false;
+        state.wake_at = 0;
+        state.last_lifecycle_at = now_ms;
+        true
+    }
+
     pub(super) fn work_state(&self) -> BetweenPromptWorkState {
         BetweenPromptWorkState {
             tool_calls: !self.state().tools.is_empty(),

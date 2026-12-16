@@ -1411,6 +1411,33 @@ fn seed_content_roles(
     Ok(carried)
 }
 
+/// The host config mount root and the paths it seeds for `tool`, when the tool
+/// has a config mount.
+pub(crate) fn sandbox_config_mount(
+    tool: &str,
+    session_config: &super::SessionConfig,
+) -> Option<(PathBuf, &'static [&'static str], &'static [&'static str])> {
+    let agent = resolve_active_agent(tool, None, session_config)?;
+    let mount = AGENT_CONFIG_MOUNTS
+        .iter()
+        .find(|mount| mount.tool_name == agent.name)?;
+    let home = dirs::home_dir()?;
+    let host_root = session_config
+        .agent_config_dir_for(tool, &home)
+        .unwrap_or_else(|| home.join(mount.host_rel));
+    Some((host_root, mount.copy_files, mount.copy_dirs))
+}
+
+/// Whether a sandboxed session for `tool` seeds and mounts an agent config
+/// directory, so a file AoE writes into the host one reaches the container.
+#[cfg(test)]
+pub(crate) fn sandbox_mounts_agent_config(
+    tool: &str,
+    session_config: &super::SessionConfig,
+) -> bool {
+    sandbox_config_mount(tool, session_config).is_some()
+}
+
 /// Tool names with a config mount, deduplicated in table order.
 pub(crate) fn agent_config_mount_tools() -> Vec<&'static str> {
     let mut tools: Vec<&'static str> = Vec::new();
@@ -2253,7 +2280,7 @@ pub(crate) fn refresh_agent_configs_for_instance<'a>(
         match result {
             Ok(sandbox_dir) => {
                 if agent.name == "codex"
-                    && profile_config.session.agent_status_hooks
+                    && profile_config.session.agent_hooks
                     && should_refresh_codex_hooks(mount, &sandbox_dir, &home)
                 {
                     refresh_codex_sandbox_hooks(mount, &sandbox_dir, profile_config);
@@ -2620,7 +2647,7 @@ pub(crate) struct ContainerAgentSelection<'a> {
     tool: &'a str,
     command: Option<&'a str>,
     /// The agent name a user selected via the agent's selected-agent flag (e.g.
-    /// Kiro's `--agent NAME`), if any. When set, sidecar status hooks are
+    /// Kiro's `--agent NAME`), if any. When set, sidecar agent hooks are
     /// installed into that agent's sandbox config file rather than the
     /// standalone hooks agent, mirroring the host path so a sandboxed session
     /// running a user's own agent still reports status (Kiro has no global
@@ -2959,7 +2986,7 @@ fn mount_hook_status_dir(
         Err(e) => {
             tracing::warn!(target: "session.profile",
                 "Hook directory unavailable, skipping bind-mount; \
-                 agent boots without status hooks (pane detection takes over): {e:#}");
+                 agent boots without agent hooks (pane detection takes over): {e:#}");
             Ok(None)
         }
     }
@@ -3055,11 +3082,11 @@ fn stage_declared_sandbox(
     // A failure here must not cost the trust mount below.
     if let Some(hooks) = &entry.hooks {
         let staged = (|| -> Result<()> {
-            let status_hooks_enabled = profile_config.session.agent_status_hooks;
+            let agent_hooks_enabled = profile_config.session.agent_hooks;
             let events = declared
                 .with_definition(|agent| {
                     crate::agents::resolved_hook_events(agent, profile_config).map(|mut events| {
-                        if !status_hooks_enabled {
+                        if !agent_hooks_enabled {
                             events.retain(|event| event.identity_field.is_some());
                             for event in &mut events {
                                 event.status = None;
@@ -3626,7 +3653,7 @@ pub(crate) fn build_container_config(
         }
     }
 
-    let status_hooks_enabled = profile_session_config.agent_status_hooks;
+    let agent_hooks_enabled = profile_session_config.agent_hooks;
     if let Some(agent) = active_agent {
         let identity_hooks_required = agent.hook_config.as_ref().is_some_and(|config| {
             config
@@ -3643,7 +3670,7 @@ pub(crate) fn build_container_config(
             // Sidecar agents (hermes YAML, kiro per-agent JSON) use schemas the
             // generic hook_config path below cannot emit; they install through
             // their SidecarHooks installer at the sandbox config subpath.
-            if status_hooks_enabled || identity_hooks_required {
+            if agent_hooks_enabled || identity_hooks_required {
                 identity_output_path = mount_hook_status_dir(instance_id, &mut volumes)?;
             }
 
@@ -3658,7 +3685,7 @@ pub(crate) fn build_container_config(
                         Vec::new()
                     }
                 };
-                if !status_hooks_enabled {
+                if !agent_hooks_enabled {
                     events.retain(|event| event.identity_field.is_some());
                     for event in &mut events {
                         event.status = None;
@@ -3725,7 +3752,7 @@ pub(crate) fn build_container_config(
                         Vec::new()
                     }
                 };
-                if !status_hooks_enabled {
+                if !agent_hooks_enabled {
                     events.retain(|event| event.identity_field.is_some());
                     for event in &mut events {
                         event.status = None;
@@ -7401,7 +7428,7 @@ volume_ignores = ["node_modules"]
             .volumes
             .iter()
             .find(|v| v.host_path == hook_dir.to_string_lossy())
-            .expect("status hook directory should be mounted");
+            .expect("agent hook directory should be mounted");
         assert_eq!(
             mount.container_path, expected_container_path,
             "container path must be the fixed in-container path, not the host euid path"
@@ -8990,8 +9017,8 @@ sandbox = "SANDBOX"
         }
     }
 
-    // Regression guard for the trap in #958: a sidecar agent (settl TOML,
-    // hermes YAML, kiro per-agent JSON) that lands without wiring up the
+    // Regression guard for the trap in #958: a sidecar agent (hermes YAML,
+    // kiro per-agent JSON) that lands without wiring up the
     // sandbox install branch silently breaks status detection in containers.
     // Driving every sandboxable sidecar agent through build_container_config
     // and asserting its config lands at `sandbox_config_subpath` (plus a
@@ -9095,7 +9122,7 @@ sandbox = "SANDBOX"
                     .volumes
                     .iter()
                     .any(|v| v.host_path == hook_dir.to_string_lossy()),
-                "{} should mount its status hook directory",
+                "{} should mount its agent hook directory",
                 agent.name
             );
             crate::hooks::cleanup_hook_status_dir(&instance_id);
@@ -9103,7 +9130,7 @@ sandbox = "SANDBOX"
     }
     #[test]
     #[serial_test::serial]
-    fn sandbox_identity_hooks_remain_when_status_hooks_are_disabled() {
+    fn sandbox_identity_hooks_remain_when_agent_hooks_are_disabled() {
         let (_hg, _, _tmp_base) = BaseGuard::ready();
         let temp_home = TempDir::new().unwrap();
         let _home_guard = crate::session::test_support::isolate_home(temp_home.path());
@@ -9111,7 +9138,7 @@ sandbox = "SANDBOX"
         let profile_dir = crate::session::get_profile_dir(profile).unwrap();
         fs::write(
             profile_dir.join("config.toml"),
-            "[session]\nagent_status_hooks = false\n",
+            "[session]\nagent_hooks = false\n",
         )
         .unwrap();
         let project_dir = TempDir::new().unwrap();
@@ -9352,6 +9379,7 @@ sandbox = "pane_scoped"
                             manifest.as_bytes(),
                         ),
                         capabilities: vec!["session.integration".into()],
+                        env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..crate::session::PluginConfig::default()
@@ -9457,6 +9485,7 @@ sandbox = "pane_scoped"
                             manifest.as_bytes(),
                         ),
                         capabilities: Vec::new(),
+                        env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..crate::session::PluginConfig::default()
@@ -9581,6 +9610,29 @@ sandbox = "pane_scoped"
                 .any(|entry| entry.key() == INTEGRATION_DIR_ENV),
             "a declaration that cannot report gets no hook directory name: {:?}",
             config.environment
+        );
+    }
+
+    /// A sandbox seeds and mounts a config directory only for an agent the
+    /// table names, and a detection counts as naming one.
+    #[test]
+    #[serial_test::serial]
+    fn a_sandbox_reaches_a_config_directory_only_for_a_mounted_agent() {
+        let mut session = super::super::SessionConfig::default();
+        assert!(
+            sandbox_mounts_agent_config("claude", &session),
+            "the sandbox seeds the agent's config directory"
+        );
+        assert!(
+            !sandbox_mounts_agent_config("no-such-agent", &session),
+            "a tool the table does not name gets no config mount"
+        );
+        session
+            .agent_detect_as
+            .insert("wrapped-claude".into(), "claude".into());
+        assert!(
+            sandbox_mounts_agent_config("wrapped-claude", &session),
+            "a detection resolves to the agent whose directory is mounted"
         );
     }
 
@@ -9712,25 +9764,25 @@ sandbox = "pane_scoped"
         assert_eq!(roots(), before, "a revocation must keep the store owner");
     }
 
-    /// The profile decides codex sandbox status hooks: disabling them drops the status writers,
+    /// The profile decides codex sandbox agent hooks: disabling them drops the status writers,
     /// and a custom wrapper detected as codex gets them even when the global setting is off. The
     /// `SessionStart` identity publisher is not optional, so `hooks.json` and the hook directory
     /// mount exist either way.
     #[test]
     #[serial_test::serial]
     fn test_build_container_config_codex_hooks_follow_the_profile() {
-        // (profile, profile config, global hooks, tool, status hooks installed)
-        for (profile, profile_config, global_hooks, tool, status_hooks) in [
+        // (profile, profile config, global hooks, tool, status writers installed)
+        for (profile, profile_config, global_hooks, tool, status_writers) in [
             (
                 "sandbox-hooks-disabled",
-                "[session]\nagent_status_hooks = false\n",
+                "[session]\nagent_hooks = false\n",
                 true,
                 "codex",
                 false,
             ),
             (
                 "sandbox-wrapped-codex",
-                "[session]\nagent_status_hooks = true\nagent_detect_as = { \"wrapped-codex\" = \"codex\" }\n",
+                "[session]\nagent_hooks = true\nagent_detect_as = { \"wrapped-codex\" = \"codex\" }\n",
                 false,
                 "wrapped-codex",
                 true,
@@ -9740,7 +9792,7 @@ sandbox = "pane_scoped"
             let temp_home = TempDir::new().unwrap();
             let _home_guard = crate::session::test_support::isolate_home(temp_home.path());
             crate::session::config::update_config(|global| {
-                global.session.agent_status_hooks = global_hooks;
+                global.session.agent_hooks = global_hooks;
             })
             .unwrap();
             let profile_dir = crate::session::get_profile_dir(profile).unwrap();
@@ -9771,7 +9823,7 @@ sandbox = "pane_scoped"
             let parsed: serde_json::Value = serde_json::from_str(&codex_hooks).unwrap();
             assert_eq!(
                 parsed["hooks"]["PreToolUse"].is_array(),
-                status_hooks,
+                status_writers,
                 "{profile}: status writers"
             );
             assert!(
@@ -10866,7 +10918,7 @@ volume_ignores = ["target"]
         fs::write(
             profile_dir.join("config.toml"),
             "[session]
-    agent_status_hooks = false
+    agent_hooks = false
     ",
         )
         .unwrap();

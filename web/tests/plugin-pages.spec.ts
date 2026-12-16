@@ -14,6 +14,7 @@ const PAGE = {
   icon: "kanban",
   url: "/api/plugins/acme.kit/pages/board",
   capabilities: ["session.read"],
+  split_view: true,
 };
 
 const WRITE_PAGE = { ...PAGE, capabilities: ["session.read", "session.write"] };
@@ -37,7 +38,8 @@ fetch("/api/sessions").then(() => "reached", (e) => "blocked:" + e.name).then((a
 </script>`;
 
 // A page driving the bridge the way the docs/plugin-api.md client snippet does.
-const BRIDGE_FIXTURE = `<!doctype html><p>bridge fixture</p><button id="tab" onclick="call('openSession', { id: 'sess-a', newTab: true })">tab</button><script>
+const BRIDGE_FIXTURE = `<!doctype html><p>bridge fixture</p><button id="tab" onclick="call('openSession', { id: 'sess-a', newTab: true })">tab</button>
+<button id="url" onclick="call('openUrl', { url: 'http:example.org/docs' }).then((r) => parent.postMessage({ kind: 'openUrl', r }, '*'))">url</button><script>
 let next = 0;
 const pending = new Map();
 const pushes = [];
@@ -197,8 +199,164 @@ test.describe("Plugin pages (#4460)", () => {
     expect(href).not.toContain("token");
     expect(frameApiCalls).toEqual([]);
 
-    await page.getByRole("button", { name: "← Back" }).click();
+    await page.getByRole("banner").getByRole("button", { name: "Back", exact: true }).click();
     await expect(page).toHaveURL("/session/sess-a");
+  });
+
+  test("a phone lists the page in the session drawer, not the header", async ({ page }) => {
+    await mockApis(page, [PAGE]);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto("/session/sess-a");
+    const header = page.getByRole("banner").getByRole("button", { name: "Board", exact: true });
+
+    await page.getByTestId("topbar-menu").click();
+    const row = page.getByRole("navigation", { name: "Plugin pages" }).getByRole("button", { name: "Board" });
+    await expect(row).toBeVisible();
+    // After the row, so the pages have rendered.
+    await expect(header).toHaveCount(0);
+    expect((await row.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await row.click();
+    await expect(page).toHaveURL("/plugins/acme.kit/board");
+    await expect(page.getByTestId("plugin-page-frame")).toBeVisible();
+
+    await page.goBack();
+    await expect(page).toHaveURL("/session/sess-a");
+    await expect(page.getByTestId("sidebar-drawer-scrim")).toBeHidden();
+  });
+
+  test("a sidebar page is a sidebar row on a wide screen and a drawer row on a phone; a header page stays in the header", async ({
+    page,
+  }) => {
+    const SIDEBAR_PAGE = {
+      ...PAGE,
+      id: "stats",
+      title: "Stats",
+      icon: "chart-line",
+      url: "/api/plugins/acme.kit/pages/stats",
+      placement: "sidebar",
+      split_view: true,
+    };
+    await mockApis(page, [{ ...PAGE, placement: "header" }, SIDEBAR_PAGE]);
+    await page.route(`**${SIDEBAR_PAGE.url}/ticket`, (r) => r.fulfill({ status: 204 }));
+    await page.route(`**${SIDEBAR_PAGE.url}`, (r) =>
+      r.fulfill({ contentType: "text/html", headers: { "content-security-policy": PAGE_CSP }, body: FIXTURE }),
+    );
+    await page.goto("/session/sess-a");
+    const banner = page.getByRole("banner");
+    const sidebarRow = page.getByRole("navigation", { name: "Sidebar actions" }).getByRole("button", { name: "Stats" });
+    await expect(sidebarRow).toBeVisible();
+    await expect(banner.getByRole("button", { name: "Board", exact: true })).toBeVisible();
+    await expect(banner.getByRole("button", { name: "Stats", exact: true })).toHaveCount(0);
+
+    // Opening keeps the sidebar. Focus stays on the row, and the header keeps the sidebar toggle.
+    await sidebarRow.focus();
+    await page.keyboard.press("Enter");
+    await expect(page).toHaveURL("/plugins/acme.kit/stats");
+    await expect(page.getByTestId("plugin-page-frame")).toBeVisible();
+    await expect(page.getByRole("navigation", { name: "Sessions sidebar" })).toBeVisible();
+    await expect(sidebarRow).toHaveAttribute("aria-current", "page");
+    await expect(sidebarRow).toBeFocused();
+    await expect(banner.getByRole("button", { name: "Back", exact: true })).toHaveCount(0);
+    await expect(banner.getByRole("button", { name: "Toggle sidebar" })).toBeVisible();
+    await expect(banner.getByText("Stats", { exact: true })).toBeVisible();
+    await expect(banner.getByRole("button", { name: "Split view" })).toBeVisible();
+
+    // A header page beside it still takes the full width, with Back.
+    await banner.getByRole("button", { name: "Board", exact: true }).click();
+    await expect(page).toHaveURL("/plugins/acme.kit/board");
+    await expect(page.getByRole("navigation", { name: "Sessions sidebar" })).toHaveCount(0);
+    await expect(banner.getByRole("button", { name: "Back", exact: true })).toBeVisible();
+    await page.goBack();
+    await expect(page).toHaveURL("/plugins/acme.kit/stats");
+    await expect(sidebarRow).toBeVisible();
+
+    // The shortcut hides the sidebar without moving focus onto the toggle, so the row hands focus to its header button.
+    await sidebarRow.focus();
+    await page.keyboard.press("ControlOrMeta+b");
+    await expect(sidebarRow).toBeHidden();
+    const headerStats = banner.getByRole("button", { name: "Stats", exact: true });
+    await expect(headerStats).toBeVisible();
+    await expect(headerStats).toBeFocused();
+    await page.keyboard.press("ControlOrMeta+b");
+    await expect(sidebarRow).toBeVisible();
+    await expect(sidebarRow).toBeFocused();
+    await expect(headerStats).toHaveCount(0);
+
+    // An open sidebar becomes the phone's pushed drawer, and its scrim covers Show sessions.
+    await banner.getByRole("button", { name: "Toggle sidebar" }).click();
+    await expect(sidebarRow).toBeHidden();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(page.getByRole("button", { name: "Show sessions" })).toBeVisible();
+    await expect(page.getByRole("banner")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Back", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("heading", { level: 1, name: "Stats" })).toBeVisible();
+    await expect(page.getByTestId("plugin-page-frame")).toBeVisible();
+    await page.getByTestId("topbar-menu").click();
+    const drawer = page.getByRole("navigation", { name: "Plugin pages" });
+    await expect(drawer.getByRole("button")).toHaveText(["Board", "Stats"]);
+    await expect(drawer.getByRole("button", { name: "Stats" })).toHaveAttribute("aria-current", "page");
+    await expect(banner.getByRole("button", { name: /^(Board|Stats)$/ })).toHaveCount(0);
+  });
+
+  test("a wide deep link shows neither Back nor the page id while ui-state is pending or has failed", async ({
+    page,
+  }) => {
+    const SIDEBAR_PAGE = {
+      ...PAGE,
+      id: "stats",
+      title: "Stats",
+      icon: "chart-line",
+      url: "/api/plugins/acme.kit/pages/stats",
+      placement: "sidebar" as const,
+    };
+    await mockApis(page, [SIDEBAR_PAGE]);
+    await page.route(`**${SIDEBAR_PAGE.url}/ticket`, (r) => r.fulfill({ status: 204 }));
+    await page.route(`**${SIDEBAR_PAGE.url}`, (r) =>
+      r.fulfill({ contentType: "text/html", headers: { "content-security-policy": PAGE_CSP }, body: FIXTURE }),
+    );
+    type Answer = { status: number; json?: unknown };
+    const queued: Answer[] = [];
+    const waiters: Array<(answer: Answer) => void> = [];
+    let fallback: Answer | null = null;
+    await page.route("**/api/plugins/ui-state", async (route) => {
+      const answer = queued.shift() ?? fallback ?? (await new Promise<Answer>((resolve) => waiters.push(resolve)));
+      if (answer.status === 200) await route.fulfill({ json: answer.json });
+      else await route.fulfill({ status: answer.status, body: "" });
+    });
+    const answer = (next: Answer, stick = false) => {
+      if (stick) fallback = next;
+      const waiter = waiters.shift();
+      if (waiter) waiter(next);
+      else queued.push(next);
+    };
+
+    const first = page.waitForRequest("**/api/plugins/ui-state");
+    await page.goto("/plugins/acme.kit/stats");
+    await first;
+    const banner = page.getByRole("banner");
+    const neutral = async () => {
+      await expect(banner.getByRole("button", { name: "Toggle sidebar" })).toBeVisible();
+      await expect(banner.getByRole("button", { name: "Back", exact: true })).toHaveCount(0);
+      await expect(banner.getByText("stats", { exact: true })).toHaveCount(0);
+      await expect(banner.getByText("Stats", { exact: true })).toHaveCount(0);
+      await expect(page.getByRole("navigation", { name: "Sessions sidebar" })).toHaveCount(0);
+      await expect(page.getByText("Page not found")).toHaveCount(0);
+    };
+    // The first poll has not answered.
+    await neutral();
+
+    const failed = page.waitForResponse("**/api/plugins/ui-state");
+    answer({ status: 500 });
+    await failed;
+    await neutral();
+
+    const retry = page.waitForRequest("**/api/plugins/ui-state");
+    await retry;
+    answer({ status: 200, json: { entries: [], notifications: [], pages: [SIDEBAR_PAGE] } }, true);
+    await expect(page.getByRole("navigation", { name: "Sessions sidebar" })).toBeVisible();
+    await expect(banner.getByRole("button", { name: "Back", exact: true })).toHaveCount(0);
+    await expect(banner.getByText("Stats", { exact: true })).toBeVisible();
+    await expect(banner.getByText("stats", { exact: true })).toHaveCount(0);
   });
 
   test("the palette lists the page; an unknown page shows an empty state", async ({ page }) => {
@@ -211,8 +369,69 @@ test.describe("Plugin pages (#4460)", () => {
     await page.goto("/plugins/acme.kit/missing");
     await expect(page.getByText("Page not found")).toBeVisible();
     // A deep link has no in-app history, so Back lands on the dashboard.
-    await page.getByRole("button", { name: "← Back" }).click();
+    await page.getByRole("banner").getByRole("button", { name: "Back", exact: true }).click();
     await expect(page).toHaveURL("/");
+  });
+
+  test("a long page title truncates in the header, leaving its controls on screen", async ({ page }) => {
+    const title = "A plugin page title long enough to crowd every control out of the header ".repeat(2).trim();
+    await mockApis(page, [{ ...PAGE, title }]);
+    await page.goto("/plugins/acme.kit/board");
+    const header = page.getByRole("banner");
+    await expect(header.getByText(title)).toBeVisible();
+    for (const control of [
+      header.getByRole("button", { name: "Split view" }),
+      header.getByRole("button", { name: title, exact: true }),
+      header.getByRole("button", { name: "More options" }),
+    ]) {
+      await expect(control).toBeInViewport({ ratio: 1 });
+    }
+  });
+
+  test("on a phone the page heads itself with Back and its title, under no app header", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await mockApis(page, [PAGE]);
+    await page.goto("/plugins/acme.kit/board");
+    await expect(page.getByTestId("plugin-page-frame")).toBeVisible();
+    await expect(page.getByRole("heading", { level: 1, name: "Board" })).toBeVisible();
+    await expect(page.getByRole("banner")).toBeHidden();
+    await expect(page.getByRole("button", { name: "Split view" })).toHaveCount(0);
+    // A deep link has no in-app history, so Back lands on the dashboard.
+    await page.getByRole("button", { name: "Back", exact: true }).click();
+    await expect(page).toHaveURL("/");
+  });
+
+  test("focus on Back follows it across the breakpoint both ways, and stays put on anything else", async ({ page }) => {
+    await mockApis(page, [PAGE]);
+    await page.goto("/plugins/acme.kit/board");
+    const frame = page.getByTestId("plugin-page-frame");
+    await expect(frame).toBeVisible();
+    const wideBack = page.getByRole("banner").getByRole("button", { name: "Back", exact: true });
+    const phoneBack = page.getByTestId("plugin-page-header").getByRole("button", { name: "Back", exact: true });
+    const resize = async (width: number) => {
+      await page.setViewportSize({ width, height: 800 });
+      await expect(width < 768 ? phoneBack : wideBack).toBeVisible();
+      await expect(width < 768 ? wideBack : phoneBack).toHaveCount(0);
+    };
+
+    await wideBack.focus();
+    for (const width of [767, 768, 375, 800]) {
+      await resize(width);
+      await expect(width < 768 ? phoneBack : wideBack, `at ${width}px`).toBeFocused();
+    }
+
+    await frame.focus();
+    for (const width of [767, 768]) {
+      await resize(width);
+      await expect(frame, `at ${width}px`).toBeFocused();
+    }
+
+    // Nothing focused stays that way.
+    await page.evaluate(() => (document.activeElement as HTMLElement).blur());
+    for (const width of [767, 768]) {
+      await resize(width);
+      expect(await page.evaluate(() => document.activeElement === document.body), `at ${width}px`).toBe(true);
+    }
   });
 
   test("the page round-trips every bridge method and follows theme changes without reloading", async ({ page }) => {
@@ -245,7 +464,15 @@ test.describe("Plugin pages (#4460)", () => {
       {
         aoeBridge: 1,
         event: "context",
-        data: { readOnly: false, cityhall: false, pluginId: "acme.kit", pageId: "board", bridgeVersion: 1, link: null },
+        data: {
+          readOnly: false,
+          cityhall: false,
+          pluginId: "acme.kit",
+          pageId: "board",
+          bridgeVersion: 1,
+          link: null,
+          inputBridge: true,
+        },
       },
       { aoeBridge: 1, event: "theme", data: { appearance: "light", cssVars: { "--color-surface-900": "#ffffff" } } },
     ]);
@@ -300,6 +527,46 @@ test.describe("Plugin pages (#4460)", () => {
     expect(new URL((await popup).url()).pathname).toBe("/session/sess-a");
     await expect(page).toHaveURL("/plugins/acme.kit/board");
     await expect(page.getByTestId("plugin-page-split-session")).toContainText("No session selected");
+  });
+
+  test("openUrl opens the parsed URL in a new tab without an opener, and a blocked tab's toast keeps the page", async ({
+    page,
+  }) => {
+    await mockApis(page, [{ ...PAGE, capabilities: ["session.read", "browser_open"] }]);
+    await page.route(`**${PAGE.url}`, (r) =>
+      r.fulfill({ contentType: "text/html", headers: { "content-security-policy": PAGE_CSP }, body: BRIDGE_FIXTURE }),
+    );
+    await page
+      .context()
+      .route("http://example.org/**", (r) => r.fulfill({ contentType: "text/html", body: "<p>docs</p>" }));
+
+    await page.goto("/plugins/acme.kit/board");
+    await expect.poll(() => latestReport(page, "results")).toBeTruthy();
+    const frame = page.frames().find((f) => new URL(f.url()).pathname === PAGE.url)!;
+
+    // The fixture sends `http:example.org/docs`, which window.open would resolve against this http dashboard unparsed.
+    const popup = page.waitForEvent("popup");
+    await frame.locator("#url").click();
+    const tab = await popup;
+    expect(tab.url()).toBe("http://example.org/docs");
+    expect(await tab.evaluate(() => window.opener === null)).toBe(true);
+    await expect.poll(() => latestReport(page, "openUrl")).toMatchObject({ r: { result: { opened: true } } });
+    await tab.close();
+
+    // A blocked tab: the next window.open returns null, so the dashboard offers the link in a toast instead.
+    await page.evaluate(() => {
+      const open = window.open;
+      window.open = () => {
+        window.open = open;
+        return null;
+      };
+    });
+    await frame.locator("#url").click();
+    await expect.poll(() => latestReport(page, "openUrl")).toMatchObject({ r: { result: { opened: false } } });
+    const fallback = page.waitForEvent("popup");
+    await page.getByTestId("toast-list").getByRole("button", { name: "Open link" }).click();
+    expect((await fallback).url()).toBe("http://example.org/docs");
+    await expect(page).toHaveURL("/plugins/acme.kit/board");
   });
 
   test("split view shows the opened session below the page and tells the page", async ({ page }) => {
@@ -380,6 +647,73 @@ test.describe("Plugin pages (#4460)", () => {
     trashFails = false;
     await failed.getByRole("button", { name: "Retry" }).click();
     await expect(failed).toHaveCount(0, { timeout: 10_000 });
+  });
+
+  test("a page without split_view has no toggle, and openSession opens even an unloaded session's route", async ({
+    page,
+  }) => {
+    await mockApis(page, [{ ...PAGE, split_view: false }]);
+    const headers = { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": "1" };
+    await page.route(/\/api\/sessions\?state=untrashed$/, (r) =>
+      r.fulfill({ headers, json: { sessions: [], workspace_ordering: [], trashed_count: 1 } }),
+    );
+    // Failing the Trash read shows that the route ran its own lookup for the session.
+    await page.route(/\/api\/sessions\?state=trashed$/, (r) => r.fulfill({ status: 500, body: "boom" }));
+    await page.route(`**${PAGE.url}`, (r) =>
+      r.fulfill({ contentType: "text/html", headers: { "content-security-policy": PAGE_CSP }, body: BRIDGE_FIXTURE }),
+    );
+    await page.route("**/api/plugins/*/action", (r) => r.fulfill({ status: 202, json: { ok: true } }));
+
+    await page.goto("/plugins/acme.kit/board");
+    await expect.poll(() => latestReport(page, "results")).toBeTruthy();
+    await expect(page.getByRole("button", { name: "Split view" })).toHaveCount(0);
+    const frame = page.frames().find((f) => new URL(f.url()).pathname === PAGE.url)!;
+    // Not awaiting the reply: navigating away detaches the frame first.
+    await frame.evaluate("void call('openSession', { id: 'sess-trashed' })");
+    await expect(page).toHaveURL("/session/sess-trashed");
+    await expect(page.getByTestId("trash-read-failed")).toBeVisible({ timeout: 10_000 });
+  });
+
+  test("an old split bookmark on a page without split_view never opens its session or marks it read", async ({
+    page,
+  }) => {
+    const plain = { ...PAGE, split_view: false };
+    await mockApis(page, [plain]);
+    await page.route(/\/api\/sessions(\?.*)?$/, (r) => {
+      if (r.request().method() !== "GET") return r.fallback();
+      const unread = { id: "sess-a", title: "Ethiopians", project_path: "/tmp/agent-of-empires", unread: true };
+      return r.fulfill({
+        headers: { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": "1" },
+        json: { sessions: [sessionResponse(unread)], workspace_ordering: [] },
+      });
+    });
+    // Pages land after the list: the order in which `?session=` alone used to mark the session read.
+    let releasePages!: () => void;
+    const pagesReleased = new Promise<void>((resolve) => (releasePages = resolve));
+    await page.route("**/api/plugins/ui-state", async (r) => {
+      await pagesReleased;
+      await r.fulfill({ json: { entries: [], notifications: [], pages: [plain] } });
+    });
+    const writes: string[] = [];
+    page.on("request", (req) => {
+      if (req.method() !== "GET" && new URL(req.url()).pathname.startsWith("/api/sessions/sess-a")) {
+        writes.push(`${req.method()} ${new URL(req.url()).pathname}`);
+      }
+    });
+    // Not in the sandboxed page frame, which has no storage.
+    await page.addInitScript(() => {
+      if (window === window.top) localStorage.setItem("aoe-plugin-page-split:acme.kit/board", "true");
+    });
+
+    await page.goto("/plugins/acme.kit/board?session=sess-a");
+    // The unread session counts as needing you once the list has rendered.
+    await expect(page.getByTestId("topbar-attention-live-region")).toHaveText("1 needs you");
+    releasePages();
+    await expect(page.getByTestId("plugin-page-frame")).toBeVisible();
+    await expect(page).toHaveURL("/plugins/acme.kit/board");
+    await expect(page.getByTestId("plugin-page-split-session")).toHaveCount(0);
+    expect(writes).toEqual([]);
+    expect(await page.evaluate(() => localStorage.getItem("aoe-last-session-id"))).toBeNull();
   });
 
   test("session.contextMenu opens the sidebar's session menu over the page", async ({ page }) => {

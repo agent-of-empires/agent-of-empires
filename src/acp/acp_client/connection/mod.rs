@@ -41,6 +41,7 @@ use super::errors::{acp_internal_error, AcpError};
 use super::fs_handlers::{handle_read_text_file, handle_write_text_file};
 use super::pending::PendingResponders;
 use super::permission_handlers::{handle_elicitation_request, handle_permission_request};
+use super::pre_assignment::{CarriedPrompts, PreAssignment};
 use super::rate_limit::{captured_rate_limit_reset, classify_rate_limit_error};
 use super::session_identity::{RequestPolicy, SessionIngress, SessionIngressNotification};
 use super::spawn::ProxySpec;
@@ -78,6 +79,7 @@ pub(super) struct ConnectionParams {
     pub(super) profile: &'static AgentProfile,
     pub(super) expected_agent: ExpectedAgent,
     pub(super) proxy: Option<ProxySpec>,
+    pub(super) adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
     pub(super) source_profile: Option<String>,
     pub(super) default_effort: Option<String>,
     pub(super) default_model_config: std::collections::BTreeMap<String, String>,
@@ -89,6 +91,8 @@ pub(super) struct ConnectionParams {
     pub(super) state: Arc<SessionState>,
     pub(super) cancellation: tokio_util::sync::CancellationToken,
     pub(super) shutdown: tokio_util::sync::CancellationToken,
+    pub(super) pre_assignment: Arc<PreAssignment>,
+    pub(super) carried_prompts: CarriedPrompts,
 }
 
 #[cfg(test)]
@@ -151,6 +155,7 @@ impl PromptTestSession {
             None,
             ingress,
             None,
+            Arc::new(PreAssignment::new(true)),
         ));
         shared.adopted_turn_active.store(true, Ordering::Relaxed);
         Self {
@@ -173,6 +178,7 @@ impl PromptTestSession {
                 cmd_rx,
                 lifecycle_rx,
                 pending_prompts: std::collections::VecDeque::new(),
+                carried_prompts: CarriedPrompts::default(),
             }),
             commands,
             shutdown,
@@ -204,6 +210,17 @@ impl PromptTestSession {
             .unwrap()
             .finish_adopted_turn(outcome)
             .await
+    }
+
+    pub(super) async fn remote_message(&self, notification: serde_json::Value) {
+        let shared = &self.session.as_ref().unwrap().shared;
+        let (notification, _identity) = shared
+            .ingress
+            .notification(serde_json::from_value(notification).unwrap(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        shared.handle_notification(notification, true).await;
     }
 
     pub(super) async fn run(mut self) -> agent_client_protocol::Result<()> {
@@ -278,6 +295,7 @@ pub(super) async fn run_connection_task<W, R>(
         profile,
         expected_agent,
         proxy,
+        adapter_compat,
         source_profile,
         default_effort,
         default_model_config,
@@ -289,6 +307,8 @@ pub(super) async fn run_connection_task<W, R>(
         state,
         cancellation,
         shutdown,
+        pre_assignment,
+        carried_prompts,
     } = params;
     let label = resources.label.clone();
     let (lifecycle_tx, lifecycle_rx) = mpsc::channel(128);
@@ -324,6 +344,7 @@ pub(super) async fn run_connection_task<W, R>(
         resources.sandbox.as_ref(),
         ingress.clone(),
         claude_home,
+        pre_assignment,
     ));
     let ready_tx = Arc::new(Mutex::new(Some(ready_tx)));
 
@@ -351,6 +372,8 @@ pub(super) async fn run_connection_task<W, R>(
                         && shared.prompt_in_flight.load(Ordering::Acquire)
                 };
                 if pending {
+                    #[cfg(test)]
+                    shared.transport_settlement_waiting.notify_one();
                     settled.await;
                 }
                 Err(acp_internal_error("agent transport closed".into()))
@@ -375,10 +398,13 @@ pub(super) async fn run_connection_task<W, R>(
                             SessionIngressNotification::PromptCompleted(marker) => {
                                 if let Some(control) = control.as_ref() {
                                     if let Some(outcome) =
-                                        control.deliver_prompt_completion(marker, || {
+                                        control.deliver_prompt_completion(marker, |pending| {
                                             shared
                                                 .runner_completion_pending
-                                                .store(true, Ordering::Release);
+                                                .store(pending, Ordering::Release);
+                                            if !pending {
+                                                shared.local_prompt_settled.notify_waiters();
+                                            }
                                         })
                                     {
                                         shared.adopted_completion_tx.send_replace(Some(outcome));
@@ -412,8 +438,8 @@ pub(super) async fn run_connection_task<W, R>(
                             .notification(notification, wire_bytes)
                             .await?;
                         match admitted {
-                            Some((notification, _guard)) => {
-                                shared.handle_notification(notification, true).await;
+                            Some((admitted, _guard)) => {
+                                shared.handle_notification(admitted, true).await;
                             }
                             None => shared.settle_discarded().await,
                         }
@@ -565,6 +591,13 @@ pub(super) async fn run_connection_task<W, R>(
     );
 
     let control_for_report = control.clone();
+    let reattaching = matches!(
+        &mode,
+        ConnectMode::Resume {
+            live_recovery: Some(_),
+            ..
+        }
+    );
     let establish_ctx = establish::EstablishCtx {
         shared: shared.clone(),
         control: control.clone(),
@@ -572,6 +605,7 @@ pub(super) async fn run_connection_task<W, R>(
         mode,
         expected_agent,
         proxy,
+        adapter_compat,
         mcp_servers,
         default_effort,
         default_model_config,
@@ -581,6 +615,7 @@ pub(super) async fn run_connection_task<W, R>(
         agent_cwd: resources.agent_cwd(),
         cmd_rx,
         lifecycle_rx,
+        carried_prompts: carried_prompts.clone(),
     };
     let result = builder
         .connect_with(
@@ -606,8 +641,27 @@ pub(super) async fn run_connection_task<W, R>(
         )
         .await;
 
-    let control_lost = control_for_report.is_some_and(|control| control.lost());
+    let control_lost = control_for_report
+        .as_ref()
+        .is_some_and(|control| control.lost());
+    // The drain retries a reattach attempt that never established, so the
+    // shared prompts stay for it; once established, nothing else settles them.
+    let reattach_retried = reattaching && shared.ingress.current().is_none();
     if let Err(e) = &result {
+        let spawn_pending = ready_tx.lock().await.is_some();
+        // A failed spawn is the restart handler's to report, and an
+        // unestablished reattach attempt leaves the shared prompts to the
+        // drain. Otherwise the prompts this worker never ran end their turn
+        // here, once, before the error's own Stopped so that one stays last.
+        if !spawn_pending && !control_lost && !reattach_retried && carried_prompts.clear() {
+            let _ = shared
+                .event_tx
+                .send(Event::Stopped {
+                    reason: "user_stopped".into(),
+                    initiator: None,
+                })
+                .await;
+        }
         report_connection_error(e, &shared, &ready_tx, control_lost).await;
     } else {
         info!(target: "acp.protocol", session = %label, "ACP connection task ended cleanly");
@@ -690,6 +744,7 @@ async fn report_connection_error(
         let _ = event_tx
             .send(Event::Stopped {
                 reason: "rate_limited".into(),
+                initiator: None,
             })
             .await;
     } else if shared.context_reset_emitted.load(Ordering::Relaxed) {
@@ -698,6 +753,7 @@ async fn report_connection_error(
         let _ = event_tx
             .send(Event::Stopped {
                 reason: "stored_session_rejected".into(),
+                initiator: None,
             })
             .await;
     } else if shared.transport_closed.load(Ordering::Relaxed) && shared.aoe.is_proxied() {

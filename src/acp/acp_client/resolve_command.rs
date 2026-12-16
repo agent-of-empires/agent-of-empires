@@ -1,8 +1,5 @@
-//! Resolving an agent name to a command: PATH lookup, the bundled copy, and
-//! the version floor a PATH copy has to clear.
-
-use std::process::{Command, Stdio};
-use tracing::warn;
+//! Resolving an agent name to a command: aoe's own copy of an adapter it
+//! pins, else PATH and the node-version-manager dirs.
 
 /// A resolved agent binary plus the dirs to prepend to the child's PATH, so
 /// the adapter's own `node` / `npx` subprocesses resolve against the same
@@ -18,19 +15,16 @@ pub enum Unresolved {
     /// A path or a `${placeholder}`, which resolves elsewhere.
     NotBare,
     NotFound,
-    /// The bundled copy predates this aoe build.
-    StaleBundle,
-    /// Node cannot run the bundled copy's sources; holds the version found.
-    NodeTooOld(String),
+    /// An adapter aoe pins whose copy is missing or predates this build.
+    NotInstalled,
+    /// An in-tree adapter whose sources the resolved Node cannot run.
+    NodeTooOld,
 }
 
-/// PATH first, so a user's explicit install wins, unless it is below the
-/// startup gate's version floor and a pinned bundled copy exists; then the
-/// on-demand bundled adapter (#1017), then the node-version-manager scan.
-/// Uncached, so an `nvm use` after daemon start takes effect immediately.
-///
-/// `app_dir` is optional so a `get_app_dir` failure degrades to PATH plus the
-/// node-manager scan rather than resolving nothing (#1048).
+/// An adapter aoe pins runs only from its own installed copy, never from PATH,
+/// so the version aoe tested is the one that starts. Anything else resolves
+/// from PATH, then the node-version-manager dirs (#1048). Uncached, so an
+/// `nvm use` after daemon start takes effect immediately.
 pub fn resolve_agent_command(
     command: &str,
     app_dir: Option<&std::path::Path>,
@@ -38,69 +32,127 @@ pub fn resolve_agent_command(
     if !is_bare_command(command) {
         return Err(Unresolved::NotBare);
     }
-
-    if let Some(path) = find_in_path_env(command) {
-        let bundled = app_dir.and_then(|d| crate::acp::adapters::bundled_adapter_bin(d, command));
-        // Probe only when a bundle exists to fall back to.
-        match bundled {
-            Some(bundled_path) if path_copy_below_floor(command, &path) => {
-                warn!(
-                    target: "acp.adapters",
-                    adapter = command,
-                    path = %path.display(),
-                    "PATH copy is below the supported version floor; using the bundled pinned copy"
-                );
-                return Ok(bundled_resolution(bundled_path, app_dir, command));
-            }
-            _ => {
-                let dir = path
-                    .parent()
-                    .map(|p| p.to_path_buf())
-                    .unwrap_or_else(std::path::PathBuf::new);
-                return Ok(ResolvedAgentCommand {
+    if crate::acp::adapters::is_bundled(command) {
+        if let Some(dir) = crate::acp::adapters::prebuilt_dir() {
+            let path = dir.join(command);
+            return match path.is_file() {
+                true => Ok(ResolvedAgentCommand {
                     path,
                     prepend_paths: vec![dir],
-                });
+                }),
+                false => Err(Unresolved::NotInstalled),
+            };
+        }
+        return match app_dir {
+            Some(dir) if crate::acp::adapters::installation_is_current(dir, command) => {
+                let path = crate::acp::adapters::bundled_adapter_bin(dir, command)
+                    .ok_or(Unresolved::NotInstalled)?;
+                bundled_resolution(path, dir, command)
             }
-        }
+            _ => Err(Unresolved::NotInstalled),
+        };
     }
+    let path = find_agent_binary(command).ok_or(Unresolved::NotFound)?;
+    let dir = path.parent().map(std::path::Path::to_path_buf);
+    Ok(ResolvedAgentCommand {
+        path,
+        prepend_paths: dir.into_iter().collect(),
+    })
+}
 
-    if let Some(path) = app_dir.and_then(|d| crate::acp::adapters::bundled_adapter_bin(d, command))
-    {
-        if app_dir.is_some_and(|d| crate::acp::adapters::installed_copy_is_stale(d, command)) {
-            warn!(
-                target: "acp.adapters",
-                adapter = command,
-                "installed copy predates this aoe build; refusing it until it is reinstalled"
-            );
-            return Err(Unresolved::StaleBundle);
-        }
-        if let Some(found) =
-            app_dir.and_then(|d| crate::acp::adapters::runtime_too_old_for(d, command))
-        {
-            warn!(
-                target: "acp.adapters",
-                adapter = command,
-                found,
-                "Node cannot run this adapter's sources (needs {}.{}); refusing it",
-                crate::acp::node::MIN_NODE_MAJOR,
-                crate::acp::node::MIN_NODE_MINOR
-            );
-            return Err(Unresolved::NodeTooOld(found));
-        }
-        return Ok(bundled_resolution(path, app_dir, command));
+/// The pinned adapter a host Session runs from aoe's own install. A sandbox
+/// runs its image's copy, and a prebuilt dir replaces the install.
+fn host_pinned_adapter(config: &super::SpawnConfig) -> Option<&'static str> {
+    let sandboxed = config
+        .sandbox_info
+        .as_ref()
+        .is_some_and(|info| info.enabled);
+    if sandboxed || crate::acp::adapters::prebuilt_dir().is_some() {
+        return None;
     }
+    crate::acp::adapters::lookup(&config.spec.command).map(|adapter| adapter.binary)
+}
 
-    for dir in node_search_dirs() {
-        let candidate = dir.join(command);
-        if candidate.is_file() {
-            return Ok(ResolvedAgentCommand {
-                path: candidate,
-                prepend_paths: vec![dir],
-            });
+fn setup_error(adapter: &str, error: impl std::fmt::Display) -> super::AcpError {
+    super::AcpError::AdapterSetup {
+        adapter: adapter.to_string(),
+        message: error.to_string(),
+    }
+}
+
+/// Point a pinned adapter at the user's agent CLI: aoe's install omits the
+/// copy the adapter would bundle.
+pub fn inject_agent_cli_env(config: &mut super::SpawnConfig) -> Result<(), super::AcpError> {
+    let Some(binary) = host_pinned_adapter(config) else {
+        return Ok(());
+    };
+    // The inherited layer is applied before `host_environment`, which outranks it.
+    let environment: Vec<(String, String)> = super::spawn::inherited_host_env_pairs(config)
+        .into_iter()
+        .chain(config.host_environment.iter().cloned())
+        .collect();
+    let cli =
+        crate::acp::adapters::agent_cli_env(binary, &environment).map_err(|error| match error {
+            crate::acp::adapters::AdapterError::AgentCliMissing { display_name, .. } => {
+                super::AcpError::AgentCliMissing {
+                    agent: display_name.to_string(),
+                    message: error.to_string(),
+                }
+            }
+            error => setup_error(binary, error),
+        })?;
+    if let Some((key, path)) = cli {
+        if !environment.iter().any(|(k, _)| k == key) {
+            let value = path.to_string_lossy().into_owned();
+            config.host_environment.push((key.to_string(), value));
         }
     }
-    Err(Unresolved::NotFound)
+    Ok(())
+}
+
+/// The pinned adapter to install before this Session starts: missing or
+/// predating this build, with `acp.auto_install_adapters` on.
+pub async fn adapter_needing_setup(config: &super::SpawnConfig) -> Option<&'static str> {
+    let binary = host_pinned_adapter(config)?;
+    tokio::task::spawn_blocking(move || {
+        let app_dir = crate::session::get_app_dir().ok()?;
+        let wanted = !crate::acp::adapters::runtime_is_ready(&app_dir, binary)
+            && crate::session::Config::load_or_warn()
+                .acp
+                .auto_install_adapters;
+        wanted.then_some(binary)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+pub async fn install_pinned_adapter(binary: &'static str) -> Result<(), super::AcpError> {
+    const SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+    let app_dir = crate::session::get_app_dir().map_err(|e| setup_error(binary, e))?;
+    crate::acp::adapters::ensure(&app_dir, binary, Some(SETUP_TIMEOUT))
+        .await
+        .map_err(|e| match e {
+            // A retry or doctor keeps the same override, so name it as spawn does.
+            crate::acp::adapters::AdapterError::NodeTooOld { .. }
+            | crate::acp::adapters::AdapterError::Node(crate::acp::node::NodeError::TooOld {
+                ..
+            }) if super::errors::node_overridden() => {
+                super::AcpError::node_override_too_old(binary)
+            }
+            e => setup_error(binary, e),
+        })
+}
+
+/// A bare binary on PATH, else in a node-version-manager or user bin dir the
+/// Daemon's PATH, frozen at its launch, may lack.
+pub fn find_agent_binary(binary: &str) -> Option<std::path::PathBuf> {
+    which::which(binary).ok().or_else(|| {
+        node_search_dirs()
+            .into_iter()
+            .map(|dir| dir.join(binary))
+            .find(|candidate| candidate.is_file())
+    })
 }
 
 /// A plain name to look up, as opposed to a path or a `${placeholder}`.
@@ -129,91 +181,62 @@ pub fn on_agent_path(
 
 /// The npm `.bin` shim is `#!/usr/bin/env node`, so the interpreter must also
 /// be reachable: add the Node aoe uses for the adapter to the child PATH.
-pub(super) fn bundled_resolution(
+fn bundled_resolution(
     path: std::path::PathBuf,
-    app_dir: Option<&std::path::Path>,
+    app_dir: &std::path::Path,
     command: &str,
-) -> ResolvedAgentCommand {
-    let mut prepend_paths = Vec::new();
-    if let Some(dir) = path.parent() {
-        prepend_paths.push(dir.to_path_buf());
-    }
+) -> Result<ResolvedAgentCommand, Unresolved> {
     let sources = crate::acp::adapters::ships_sources(command);
-    if let Some(node) = app_dir.and_then(|d| crate::acp::node::resolve_for("", d, sources).ok()) {
-        if let Some(node_bin) = node.path.parent() {
-            prepend_paths.push(node_bin.to_path_buf());
-        }
+    let node = crate::acp::node::resolve_for("", app_dir, sources);
+    if sources
+        && !node
+            .as_ref()
+            .is_ok_and(|n| crate::acp::node::supports_strip_types(&n.version))
+    {
+        return Err(Unresolved::NodeTooOld);
     }
-    ResolvedAgentCommand {
+    let node_bin = node
+        .ok()
+        .and_then(|node| node.path.parent().map(std::path::Path::to_path_buf));
+    Ok(ResolvedAgentCommand {
+        prepend_paths: path
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .into_iter()
+            .chain(node_bin)
+            .collect(),
         path,
-        prepend_paths,
+    })
+}
+
+/// Escape hatch for a test that pins `PATH` to prove a bare command is installed nowhere: the
+/// scan below also reads fixed directories `PATH` cannot hide.
+#[cfg(test)]
+static SKIP_FIXED_SEARCH_DIRS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Hides the fixed directories for the guard's lifetime; see [`SKIP_FIXED_SEARCH_DIRS`].
+#[cfg(test)]
+pub(crate) struct SkipFixedSearchDirs(bool);
+
+#[cfg(test)]
+impl Drop for SkipFixedSearchDirs {
+    fn drop(&mut self) {
+        SKIP_FIXED_SEARCH_DIRS.store(self.0, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
-/// Conservative: a failed probe or unparseable output reads as false, so an
-/// unknown version keeps the user's own copy.
-pub(super) fn path_copy_below_floor(command: &str, path: &std::path::Path) -> bool {
-    let Some(gate) = crate::acp::agent_compat::version_gate_for(
-        crate::acp::agent_compat::ExpectedAgent::from_command(command),
-    ) else {
-        return false;
-    };
-    let Ok(min) = semver::Version::parse(gate.min_version) else {
-        return false;
-    };
-    let Some(raw) = probe_version_bounded(Command::new(path).arg("--version")) else {
-        return false;
-    };
-    crate::acp::version_probe::whitespace_token_below_floor(&raw, min)
-}
-
-/// Bounded to the synchronous spawn path's budget.
-fn probe_version_bounded(command: &mut Command) -> Option<String> {
-    const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-    const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
-
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-
-    let deadline = std::time::Instant::now() + PROBE_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                let out = child.wait_with_output().ok()?;
-                return Some(String::from_utf8_lossy(&out.stdout).into_owned());
-            }
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    // Reap it so the probe never leaves a zombie behind.
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    warn!(
-                        target: "acp.adapters",
-                        path = %std::path::Path::new(command.get_program()).display(),
-                        "version probe timed out; keeping the PATH copy"
-                    );
-                    return None;
-                }
-                std::thread::sleep(POLL_INTERVAL);
-            }
-            Err(_) => return None,
-        }
-    }
-}
-
-pub(super) fn find_in_path_env(binary: &str) -> Option<std::path::PathBuf> {
-    which::which(binary).ok()
+#[cfg(test)]
+pub(crate) fn skip_fixed_search_dirs() -> SkipFixedSearchDirs {
+    SkipFixedSearchDirs(SKIP_FIXED_SEARCH_DIRS.swap(true, std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Node bin dirs the adapter is likely installed into. First hit wins.
 pub(super) fn node_search_dirs() -> Vec<std::path::PathBuf> {
+    #[cfg(test)]
+    if SKIP_FIXED_SEARCH_DIRS.load(std::sync::atomic::Ordering::Relaxed) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     if let Some(home) = dirs::home_dir() {
         // nvm: `~/.nvm/versions/node/v<ver>/bin/<binary>`
@@ -244,7 +267,7 @@ pub(super) fn node_search_dirs() -> Vec<std::path::PathBuf> {
     out
 }
 
-pub(super) fn push_subdirs(out: &mut Vec<std::path::PathBuf>, root: &std::path::Path, leaf: &str) {
+fn push_subdirs(out: &mut Vec<std::path::PathBuf>, root: &std::path::Path, leaf: &str) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
@@ -260,123 +283,129 @@ pub(super) fn push_subdirs(out: &mut Vec<std::path::PathBuf>, root: &std::path::
 mod tests {
     use super::*;
 
-    /// The probe reads a version off a cooperative binary and abandons one
-    /// that hangs, proving through `entered` that it really did start.
+    /// The agent CLI comes from the configured layer, then the inherited one, then a PATH
+    /// lookup; only a looked-up path is injected.
+    /// Setup keeps a too-old `AOE_ACP_NODE` typed: neither Retry nor doctor replaces it.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn setup_names_a_node_override_that_is_too_old() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let node = dir.path().join("node");
+        std::fs::write(&node, "#!/bin/sh\necho v10.0.0\n").unwrap();
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _env =
+            crate::session::test_support::isolate_home(dir.path()).and_set("AOE_ACP_NODE", &node);
+        match super::install_pinned_adapter("claude-agent-acp").await {
+            Err(super::super::AcpError::AdapterUnavailable { reason, .. }) => assert_eq!(
+                reason,
+                crate::acp::state::AdapterUnavailable::NodeOverrideTooOld
+            ),
+            other => panic!("expected the override cause, got {other:?}"),
+        }
+    }
+
     #[cfg(unix)]
     #[test]
-    fn probe_version_bounded_reads_output_and_gives_up_on_a_hang() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let prints = dir.path().join("prints");
-        std::fs::write(&prints, "echo 0.61.0\n").unwrap();
-        // Reproduce a concurrent fork retaining the fixture writer.
-        let _writer = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&prints)
-            .unwrap();
-        let out = probe_version_bounded(Command::new("/bin/sh").arg(&prints))
-            .expect("should capture stdout");
-        assert_eq!(out.trim(), "0.61.0");
-
-        let hangs = dir.path().join("hangs");
-        let entered = dir.path().join("entered");
-        std::fs::write(&hangs, "printf entered > \"$1\"\nexec /bin/sleep 30\n").unwrap();
-        let started = std::time::Instant::now();
-        assert!(probe_version_bounded(Command::new("/bin/sh").arg(&hangs).arg(&entered)).is_none());
-        assert_eq!(std::fs::read(&entered).unwrap(), b"entered");
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(10),
-            "probe should abandon a hanging binary"
+    #[serial_test::serial]
+    fn inject_agent_cli_env_keeps_an_override_from_either_layer() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        crate::session::test_support::write_stub_adapter(&bin, "codex");
+        let _env = crate::session::test_support::isolate_home(tmp.path())
+            .and_set("PATH", &bin)
+            .and_set("CODEX_PATH", "/opt/inherited/codex");
+        let _unset = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR"]);
+        let _fixed = skip_fixed_search_dirs();
+        let injected = |inherit: bool, configured: &[(&str, &str)]| {
+            crate::session::config::update_config(|c| c.session.inherit_host_environment = inherit)
+                .unwrap();
+            let mut config =
+                super::super::test_helpers::reset_fake_spawn_config(&bin.join("codex"), tmp.path());
+            config.spec.command = "codex-acp".into();
+            config.host_environment = configured
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            let before = config.host_environment.len();
+            inject_agent_cli_env(&mut config).unwrap();
+            config.host_environment[before..].to_vec()
+        };
+        assert_eq!(injected(true, &[]), [], "inherited CODEX_PATH is kept");
+        assert_eq!(injected(true, &[("CODEX_PATH", "/opt/configured")]), []);
+        assert_eq!(
+            injected(false, &[]),
+            [(
+                "CODEX_PATH".to_string(),
+                bin.join("codex").display().to_string()
+            )],
+            "without passthrough the CLI is looked up"
         );
     }
 
-    /// #1048: without an app dir, resolution still falls through to PATH.
+    /// A pinned adapter starts only from aoe's current copy, even with a copy
+    /// on PATH; anything else resolves from PATH (#1048: also without an app dir).
     #[test]
     #[serial_test::serial]
     fn resolve_agent_command_cases() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let bin = dir.path().join("aoe-test-resolver-fake");
-        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        use crate::acp::adapters::test_fixtures::{touch_bin, write_digest};
+        let path_dir = tempfile::TempDir::new().unwrap();
+        for name in ["claude-agent-acp", "aoe-test-resolver-fake"] {
+            let bin = path_dir.path().join(name);
+            std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
         }
-        let _path = crate::session::test_support::path_prepended(dir.path());
-        let resolved = resolve_agent_command("aoe-test-resolver-fake", None)
-            .expect("binary should resolve from PATH");
-        assert_eq!(resolved.path, bin);
-        assert_eq!(resolved.prepend_paths, vec![dir.path().to_path_buf()]);
+        let _path = crate::session::test_support::EnvGuard::set(&[("PATH", path_dir.path())]);
+        let app = tempfile::TempDir::new().unwrap();
+        let pinned = "claude-agent-acp";
+
+        let resolved = resolve_agent_command("aoe-test-resolver-fake", None).unwrap();
+        assert_eq!(
+            resolved.path,
+            path_dir.path().join("aoe-test-resolver-fake")
+        );
         assert_eq!(
             resolve_agent_command("aoe-definitely-not-installed", None).err(),
             Some(Unresolved::NotFound)
         );
-
-        // A path or a `${placeholder}` is already resolved, so it is left alone.
-        let app = std::path::Path::new("/nonexistent-app-dir");
-        for command in [
-            "/usr/local/bin/claude-agent-acp",
-            "./relative/path",
-            "${aoe_data_dir}/acp-worker/dist/aoe-agent",
-        ] {
+        for command in ["/usr/local/bin/claude-agent-acp", "${aoe_data_dir}/x"] {
             assert_eq!(
-                resolve_agent_command(command, Some(app)).err(),
-                Some(Unresolved::NotBare),
-                "{command}"
+                resolve_agent_command(command, Some(app.path())).err(),
+                Some(Unresolved::NotBare)
             );
         }
 
-        {
-            // PATH-scrubbed because the adapter names are real: a dev machine
-            // with a global `claude-agent-acp` would (correctly) resolve that
-            // copy instead of the bundled one.
-            let app = tempfile::TempDir::new().unwrap();
-            let name = "claude-agent-acp";
-            let bin_dir = app
-                .path()
-                .join("acp-worker/adapters/claude-agent-acp/node_modules/.bin");
-            std::fs::create_dir_all(&bin_dir).unwrap();
-            let bin = bin_dir.join(name);
-            std::fs::write(&bin, "#!/usr/bin/env node\n").unwrap();
+        assert_eq!(
+            resolve_agent_command(pinned, Some(app.path())).err(),
+            Some(Unresolved::NotInstalled),
+            "a PATH copy never stands in for the pinned one"
+        );
+        touch_bin(app.path(), pinned);
+        assert_eq!(
+            resolve_agent_command(pinned, Some(app.path())).err(),
+            Some(Unresolved::NotInstalled),
+            "a copy without this build's digest is stale"
+        );
+        write_digest(app.path(), pinned);
+        let resolved = resolve_agent_command(pinned, Some(app.path())).unwrap();
+        assert!(resolved.path.starts_with(app.path()));
 
-            let empty = tempfile::TempDir::new().unwrap();
-            let _path = crate::session::test_support::EnvGuard::set(&[("PATH", empty.path())]);
-            let resolved = resolve_agent_command(name, Some(app.path()))
-                .expect("should resolve from the bundled adapter dir");
-            assert_eq!(resolved.path, bin);
-            assert_eq!(resolved.prepend_paths.first(), Some(&bin_dir));
-        }
-
-        // A bundled copy aoe refuses says why, not just "not found".
-        {
-            use crate::acp::adapters::test_fixtures::{touch_bin, write_digest};
-            let name = crate::acp::install_hints::AOE_AGENT_BINARY;
-            let node_dir = tempfile::TempDir::new().unwrap();
-            let node = |version: &str| {
-                let path = node_dir.path().join(format!("node-{version}"));
-                std::fs::write(&path, format!("#!/bin/sh\necho {version}\n")).unwrap();
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-                path
-            };
-            let (old, new) = (node("v22.1.0"), node("v22.6.0"));
-            let empty = tempfile::TempDir::new().unwrap();
-            for (current, node, expected) in [
-                (false, &new, Err(Unresolved::StaleBundle)),
-                (true, &old, Err(Unresolved::NodeTooOld("v22.1.0".into()))),
-                (true, &new, Ok(())),
-            ] {
-                let app = tempfile::TempDir::new().unwrap();
-                touch_bin(app.path(), name);
-                if current {
-                    write_digest(app.path(), name);
-                }
-                let _env = crate::session::test_support::EnvGuard::set(&[
-                    ("PATH", empty.path()),
-                    ("AOE_ACP_NODE", node.as_path()),
-                ]);
-                let got = resolve_agent_command(name, Some(app.path())).map(|_| ());
-                assert_eq!(got, expected, "current={current} node={}", node.display());
-            }
-        }
+        let _prebuilt = crate::session::test_support::EnvGuard::set(&[(
+            "AOE_ACP_ADAPTERS_DIR",
+            path_dir.path(),
+        )]);
+        let resolved = resolve_agent_command(pinned, Some(app.path())).unwrap();
+        assert_eq!(resolved.path, path_dir.path().join(pinned));
+        assert_eq!(
+            resolve_agent_command("codex-acp", Some(app.path())).err(),
+            Some(Unresolved::NotInstalled),
+            "a prebuilt dir replaces aoe's install for every pinned adapter"
+        );
     }
 }

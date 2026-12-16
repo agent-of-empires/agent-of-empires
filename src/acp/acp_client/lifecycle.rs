@@ -188,6 +188,17 @@ impl TerminalClaim {
         true
     }
 
+    pub(super) fn begin_remote_after_failure(&self) -> bool {
+        let mut state = self.state.lock().expect("terminal claim mutex poisoned");
+        if !state.failed {
+            return false;
+        }
+        state.epoch += 1;
+        state.claimed = false;
+        state.failed = false;
+        true
+    }
+
     pub(super) fn clear_failed_outcome(&self) {
         self.state
             .lock()
@@ -673,6 +684,7 @@ mod tests {
             || {
                 old_permit.send(Event::Stopped {
                     reason: "reattach_idle".into(),
+                    initiator: None,
                 });
             }
         ));
@@ -685,11 +697,12 @@ mod tests {
             || {
                 permit.send(Event::Stopped {
                     reason: "prompt_failed".into(),
+                    initiator: None,
                 });
             }
         ));
         assert!(
-            matches!(received.try_recv(), Ok(Event::Stopped { reason }) if reason == "prompt_failed")
+            matches!(received.try_recv(), Ok(Event::Stopped { reason, .. }) if reason == "prompt_failed")
         );
         assert!(matches!(
             received.try_recv(),

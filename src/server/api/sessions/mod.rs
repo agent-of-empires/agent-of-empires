@@ -18,9 +18,10 @@ use crate::daemon::{
     ContextResumeUnavailableReason, CreateSessionBody, DeleteSessionBody, ListSessionsQuery,
     PendingApproval, PlanSummary, PurgeOutcome, ReclaimOwnershipBody, SessionResponse,
     TrashSessionBody, Tristate, UpdateArchiveBody, UpdateDiffBaseBody, UpdateGroupBody,
-    UpdateIgnoredBody, UpdateNotificationsBody, UpdatePinBody, UpdateSnoozeBody, UpdateUnreadBody,
-    WorkspaceRepoSummary,
+    UpdateIgnoredBody, UpdateMcpAccessBody, UpdateNotificationsBody, UpdatePinBody,
+    UpdateSnoozeBody, UpdateUnreadBody, WorkspaceRepoSummary,
 };
+use aoe_daemon_client::ResolveAccessRequestBody;
 
 use crate::git::error::GitError;
 use crate::session::config::SessionConfig;
@@ -46,10 +47,13 @@ mod model;
 mod rename;
 mod search;
 mod send;
+mod surfaces;
 mod update;
 
 pub use artifacts::*;
-pub(crate) use cli_create::resolve_cli_parent;
+pub(crate) use cli_create::{
+    default_sandbox, resolve_cli_parent, resolve_offer_tool, unknown_agent_message,
+};
 pub use create::*;
 pub use delete::*;
 pub use diff::*;
@@ -64,6 +68,7 @@ use model::*;
 pub use rename::*;
 pub use search::*;
 pub use send::*;
+pub use surfaces::*;
 pub use update::*;
 
 /// Shell-metacharacter gate for the free-form spawn fields a client can set
@@ -81,7 +86,4 @@ pub(super) fn validate_shell_fields(checks: &[(&str, &str)]) -> Result<(), Strin
 }
 
 #[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-pub(in crate::server) use tests::terminal_custody;
+pub(crate) mod tests;

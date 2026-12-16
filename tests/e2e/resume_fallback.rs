@@ -125,6 +125,85 @@ impl Drop for StopSessionOnDrop<'_> {
 
 #[test]
 #[parallel]
+fn local_restart_settles_transient_probe_failure_before_exit() {
+    require_tmux!();
+    let real_tmux = which::which("tmux").expect("resolve tmux before installing the shim");
+    let mut h = TuiTestHarness::new_in_tmp("resume_transient_probe");
+    let log = install_fake_agent(&mut h, false);
+    let project = h.project_path();
+    h.run_cli_ok(&[
+        "add",
+        project.to_str().unwrap(),
+        "--cmd",
+        FAKE_AGENT,
+        "-t",
+        TITLE,
+    ]);
+    let transcript = seed_claude_transcript(&h, &project, STALE_SID);
+    patch_session(&h, TITLE, |row| {
+        row.insert("agent_session_id".into(), Value::String(STALE_SID.into()));
+        row.insert(
+            "agent_session_binding".into(),
+            serde_json::json!({
+                "session_id": STALE_SID,
+                "execution": null,
+                "provenance": "unknown",
+                "transcript_path": null
+            }),
+        );
+        row.remove("active_execution");
+    });
+    let bin = h.install_path_command("tmux");
+    let shim = bin.join("tmux");
+    let launch = h.home_path().join("restart-dispatched");
+    let failures = h.home_path().join("restart-probe-failures");
+    fs::write(
+        shim,
+        format!(
+            "#!/bin/sh\ncase \" $* \" in\n\
+             *' new-session '*) : > {launch};;\n\
+             *' display-message '*'#{{window_linked}}'*)\n\
+             if [ -e {launch} ] && [ \"$(wc -l < {failures})\" -lt 4 ]; then\n\
+               echo failure >> {failures}; exit 1\n\
+             fi;;\nesac\nexec {tmux} \"$@\"\n",
+            launch = sh_quote(&launch),
+            failures = sh_quote(&failures),
+            tmux = sh_quote(&real_tmux),
+        ),
+    )
+    .unwrap();
+    fs::write(&failures, "").unwrap();
+    let _cleanup = StopSessionOnDrop { h: &h };
+
+    let restarted = h.run_cli(&["session", "restart", TITLE]);
+    assert!(
+        !restarted.status.success(),
+        "uncertain launch must still be refused"
+    );
+    assert!(restarted.stdout.is_empty(), "{restarted:?}");
+    let stderr = String::from_utf8_lossy(&restarted.stderr);
+    assert_eq!(
+        stderr.matches("Restart finalization is pending").count(),
+        1,
+        "{stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(&failures).unwrap(),
+        "failure\nfailure\nfailure\nfailure\n"
+    );
+    let sessions = h.read_sessions();
+    let row = session_by_title(&sessions, TITLE);
+    assert!(row["lifecycle_reservation"].is_null(), "{row}");
+    assert!(row["unproven_native_birth_generation"].is_null(), "{row}");
+    assert_eq!(row["agent_session_id"].as_str(), Some(STALE_SID));
+    assert_eq!(fs::read_to_string(transcript).unwrap(), "{}\n");
+    assert!(wait_for_logged_args(&log, STALE_SID)
+        .iter()
+        .any(|line| line.contains("--resume")));
+}
+
+#[test]
+#[parallel]
 fn migrated_unknown_restart_resumes_the_stored_conversation() {
     require_tmux!();
     let mut h = TuiTestHarness::new_in_tmp("resume_unknown_restart");
@@ -159,6 +238,7 @@ fn migrated_unknown_restart_resumes_the_stored_conversation() {
     });
     let restarted = h.run_cli(&["session", "restart", TITLE]);
     assert!(restarted.status.success(), "{restarted:?}");
+    assert!(!String::from_utf8_lossy(&restarted.stderr).contains("Restart finalization is pending"));
     let lines = wait_for_logged_args(&log, STALE_SID);
     assert!(
         lines

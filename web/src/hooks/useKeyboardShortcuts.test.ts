@@ -2,6 +2,7 @@
 
 import { describe, expect, it, vi } from "vitest";
 import { renderHook } from "@testing-library/react";
+import { IS_MAC } from "../lib/shortcuts";
 import { useKeyboardShortcuts, type ShortcutActions } from "./useKeyboardShortcuts";
 
 function dispatch(target: EventTarget, init: KeyboardEventInit) {
@@ -52,6 +53,23 @@ describe("useKeyboardShortcuts", () => {
     dispatch(field, { key: "Escape" });
     expect(actions.onEscape).toHaveBeenCalledTimes(calls);
     field.remove();
+    unmount();
+  });
+
+  it.each<[string, KeyboardEventInit, ActionName | null]>([
+    ["a bare letter does nothing", { key: "n" }, null],
+    ["Escape still closes it", { key: "Escape" }, "onEscape"],
+    ["a modifier shortcut still works", { key: "k", metaKey: true, ctrlKey: true }, "onPalette"],
+  ])("inside a form that blocks bare shortcuts, %s", (_label, init, expected) => {
+    const { actions, unmount } = mount();
+    const form = document.createElement("div");
+    form.setAttribute("data-no-bare-shortcuts", "true");
+    const button = document.createElement("button");
+    form.append(button);
+    document.body.append(form);
+    dispatch(button, init);
+    for (const [name, fn] of Object.entries(actions)) expect(fn, name).toHaveBeenCalledTimes(name === expected ? 1 : 0);
+    form.remove();
     unmount();
   });
 
@@ -193,6 +211,33 @@ describe("useKeyboardShortcuts", () => {
     expect(document.documentElement.dataset.shortcutsReady).toBeUndefined();
     rerender({ ready: true });
     expect(document.documentElement.dataset.shortcutsReady).toBe("true");
+    unmount();
+  });
+
+  it("runs a page chord and skips a bare key while the page is typing", () => {
+    const { actions, unmount } = mount();
+    const mod = IS_MAC ? { metaKey: true, ctrlKey: false } : { metaKey: false, ctrlKey: true };
+    window.dispatchEvent(
+      new CustomEvent("aoe-page-key", {
+        detail: { key: "k", code: "KeyK", altKey: false, shiftKey: false, repeat: false, typing: true, ...mod },
+      }),
+    );
+    window.dispatchEvent(
+      new CustomEvent("aoe-page-key", {
+        detail: {
+          key: "n",
+          code: "KeyN",
+          metaKey: false,
+          ctrlKey: false,
+          altKey: false,
+          shiftKey: false,
+          repeat: false,
+          typing: true,
+        },
+      }),
+    );
+    expect(actions.onPalette).toHaveBeenCalledOnce();
+    expect(actions.onNew).not.toHaveBeenCalled();
     unmount();
   });
 });

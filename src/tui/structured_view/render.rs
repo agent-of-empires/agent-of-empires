@@ -125,22 +125,77 @@ fn render_choice_picker(
         |(_, label)| vec![label.clone()],
     );
     let rows = lines.len();
-    let context_cap = CHOICE_CONTEXT_MAX_ROWS.min(budget.saturating_sub(rows + detail_rows));
-    let context_rows = picker.context.as_deref().map_or(0, |context| {
+    let free_rows = budget.saturating_sub(rows + detail_rows);
+    // A link is shown whole: cutting it would hide what the user is approving.
+    let context_cap = if matches!(
+        picker.purpose,
+        super::state::ChoicePurpose::ElicitationUrl { .. }
+    ) {
+        free_rows
+    } else {
+        CHOICE_CONTEXT_MAX_ROWS.min(free_rows)
+    };
+    let link = match &picker.purpose {
+        super::state::ChoicePurpose::ElicitationUrl { url, .. } => Some(url.as_str()),
+        _ => None,
+    };
+    let mut link_clipped = false;
+    let context_rows = if link.is_some() || picker.context.is_some() {
         let style = Style::default().fg(theme.hint);
         let mut wrapped = Vec::new();
-        for text in context.lines() {
+        // Only the link's own rows decide whether it fits.
+        if let Some(url) = link {
             wrap_line_into(
-                Line::styled(text.to_string(), style),
+                Line::styled(url.to_string(), style),
                 body_width,
                 &mut wrapped,
             );
         }
-        cap_rows(&mut wrapped, context_cap, style);
+        let url_rows = wrapped.len();
+        link_clipped = url_rows > context_cap;
+        if link_clipped {
+            cap_rows(&mut wrapped, context_cap, style);
+        } else if let Some(context) = picker.context.as_deref() {
+            let mut message = Vec::new();
+            for text in context.lines() {
+                wrap_line_into(
+                    Line::styled(text.to_string(), style),
+                    body_width,
+                    &mut message,
+                );
+            }
+            cap_rows(&mut message, context_cap - url_rows, style);
+            wrapped.extend(message);
+        }
+        if link_clipped && context_cap > 0 {
+            wrapped.pop();
+            wrapped.push(Line::styled(
+                LINK_CLIPPED_HINT,
+                Style::default().fg(theme.error),
+            ));
+        }
         let count = wrapped.len() as u16;
         lines.splice(0..0, wrapped);
         count
-    });
+    } else {
+        0
+    };
+    state.link_clipped.set(link_clipped);
+    if link_clipped {
+        // Open stays visible but cannot be accepted until the link fits.
+        for (offset, line) in lines.iter_mut().skip(context_rows as usize).enumerate() {
+            if picker
+                .options
+                .get(first + offset)
+                .is_some_and(|(v, _)| v == super::URL_OPEN)
+            {
+                line.style = Style::default().fg(theme.dimmed);
+                line.spans
+                    .iter_mut()
+                    .for_each(|span| span.style = span.style.fg(theme.dimmed));
+            }
+        }
+    }
     // The highlighted option carries its own detail, so the answer being
     // considered reads in full without opening the web form.
     let detail_style = Style::default()
@@ -159,6 +214,9 @@ fn render_choice_picker(
     let drawn = render_popup_above(frame, composer_area, theme, picker.title.clone(), lines);
     record_picker(state, PickerKind::Choice, drawn, first, rows, context_rows);
 }
+
+pub(super) const LINK_CLIPPED_HINT: &str =
+    "Terminal too small to show the full link. Enlarge it to open.";
 
 /// Rows `detail` takes at `width`, counted the way it is painted.
 fn detail_row_count(detail: &str, width: u16) -> usize {
@@ -573,6 +631,11 @@ fn render_notices(
 }
 
 fn render_queue(frame: &mut Frame, area: Rect, theme: &Theme, state: &StructuredViewState) {
+    let hint = if state.queue.has_held_prompt() {
+        "Delivery unconfirmed · Ctrl+X clear all · Ctrl+O open Web"
+    } else {
+        "↑ edit latest · Ctrl+X clear · sends when ready"
+    };
     let line = Line::from(vec![
         Span::styled(
             format!(" Queued {} ", state.queue.len()),
@@ -580,10 +643,7 @@ fn render_queue(frame: &mut Frame, area: Rect, theme: &Theme, state: &Structured
                 .fg(theme.title)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(
-            "↑ edit latest · Ctrl+X clear · sends when ready",
-            Style::default().fg(theme.hint),
-        ),
+        Span::styled(hint, Style::default().fg(theme.hint)),
     ]);
     frame.render_widget(Paragraph::new(line), area);
 }
@@ -1111,29 +1171,11 @@ fn render_transcript(
             state.scroll_offset.set(first);
         }
     }
-    // The topmost row with content is the one to find again: a blank separator
-    // says nothing about which row the reader is on.
-    let top_row = text
-        .lines
-        .iter()
-        .enumerate()
-        .skip(first as usize)
-        .take(text_area.height as usize)
-        .find_map(|(index, line)| {
-            let content = line_text(line);
-            if content.trim().is_empty() {
-                return None;
-            }
-            let group = groups.get(index)?.as_ref()?;
-            let (start, _) = group_bounds(&groups, group)?;
-            Some(ScrollAnchor {
-                group: group.clone(),
-                row: (index - start).min(u16::MAX as usize) as u16,
-                pane_row: (index - first as usize).min(u16::MAX as usize) as u16,
-                text: content,
-            })
-        });
-    state.note_top_row(top_row);
+    let height = text_area.height as usize;
+    state.note_top_row(
+        pane_top_row(&text.lines, &groups, first as usize, height),
+        pane_top_row(&text.lines, &groups, 0, height),
+    );
     let para = Paragraph::new(text).scroll((first, 0));
     frame.render_widget(para, text_area);
     TranscriptGeometry {
@@ -1141,6 +1183,35 @@ fn render_transcript(
         first_line: first as usize,
         total_lines: total as usize,
     }
+}
+
+/// The topmost row with content in a pane starting at `first`: a blank separator
+/// says nothing about which row the reader is on.
+fn pane_top_row(
+    lines: &[Line<'static>],
+    groups: &[Option<String>],
+    first: usize,
+    height: usize,
+) -> Option<ScrollAnchor> {
+    lines
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(height)
+        .find_map(|(index, line)| {
+            let content = line_text(line);
+            if content.trim().is_empty() {
+                return None;
+            }
+            let group = groups.get(index)?.as_ref()?;
+            let (start, _) = group_bounds(groups, group)?;
+            Some(ScrollAnchor {
+                group: group.clone(),
+                row: (index - start).min(u16::MAX as usize) as u16,
+                pane_row: (index - first).min(u16::MAX as usize) as u16,
+                text: content,
+            })
+        })
 }
 
 /// The plain content of one rendered row.
@@ -1847,6 +1918,17 @@ fn render_status(
             Style::default().fg(color).add_modifier(Modifier::BOLD),
         ));
     }
+    if state.transcript.pending_elicitations.iter().any(|p| {
+        matches!(
+            p.kind,
+            crate::acp::elicitations::ElicitationKind::Url { .. }
+        )
+    }) {
+        spans.push(Span::styled(
+            " link request pending, a to review ",
+            Style::default().fg(theme.title),
+        ));
+    }
     spans.push(Span::styled(
         format!(" {} ", state.session_id),
         Style::default().fg(theme.accent),
@@ -1909,12 +1991,6 @@ fn render_status(
     if state.transcript.context_primer_pending() {
         spans.push(Span::styled(
             " context lost; include needed context ",
-            Style::default().fg(theme.error),
-        ));
-    }
-    if state.transcript.lagged {
-        spans.push(Span::styled(
-            " broadcast lagged; refetching ",
             Style::default().fg(theme.error),
         ));
     }
@@ -2339,7 +2415,7 @@ fn transcript_lines(
             TranscriptRowKind::ToolComplete
             | TranscriptRowKind::ToolError
             | TranscriptRowKind::ToolStopped => {
-                // Rendered with their `tool_start`, which the server always provides.
+                // Rendered with their `tool_start`, which the server or the row merge provides.
             }
             TranscriptRowKind::ElicitationAnswered => {
                 if row.elicitation_answers.is_empty() {
@@ -3341,6 +3417,19 @@ mod tests {
     }
 
     #[test]
+    fn a_held_queue_shows_the_recovery_hint() {
+        let mut state = test_state();
+        state.queue.push("queued before restart".into());
+        let mut row = state.queue.entries()[0].clone();
+        row.held = true;
+        state.set_queue_snapshot(vec![row]);
+
+        let rendered = render_dump(&state, 80, 24);
+        assert!(rendered.contains("Delivery unconfirmed"), "{rendered}");
+        assert!(rendered.contains("Ctrl+X clear all"), "{rendered}");
+    }
+
+    #[test]
     fn layout_heights() {
         let mut state = test_state();
         assert_eq!(queued_strip_height(&state), 0);
@@ -3907,6 +3996,122 @@ mod tests {
             ),
             Some((PickerKind::Choice, 0))
         );
+    }
+
+    #[test]
+    fn url_picker_shows_a_long_link_in_full() {
+        use super::super::state::{ChoicePicker, ChoicePurpose};
+        let url = format!("https://example.com/{}", "a".repeat(280));
+        let mut state = test_state();
+        state.choice = Some(ChoicePicker {
+            title: " Open this link? ".into(),
+            context: Some("Sign in".into()),
+            options: vec![
+                ("open".into(), "Open link".into()),
+                ("decline".into(), "Decline".into()),
+            ],
+            details: Vec::new(),
+            selected: 0,
+            purpose: ChoicePurpose::ElicitationUrl {
+                nonce: "n-1".into(),
+                url: url.clone(),
+            },
+        });
+        let dump = render_dump(&state, 80, 40);
+        let shown: String = dump
+            .lines()
+            .flat_map(|line| line.chars())
+            .filter(|c| *c == 'a')
+            .collect();
+        assert!(shown.len() >= 281, "link was cut:\n{dump}");
+    }
+
+    #[test]
+    fn open_link_is_withheld_until_the_whole_link_fits() {
+        use super::super::state::{ChoicePicker, ChoicePurpose};
+        let url = format!("https://example.com/{}", "a".repeat(280));
+        let mut state = test_state();
+        state.choice = Some(ChoicePicker {
+            title: " Open this link? ".into(),
+            context: Some("Sign in".into()),
+            options: vec![
+                ("open".into(), "Open link".into()),
+                ("decline".into(), "Decline".into()),
+            ],
+            details: Vec::new(),
+            selected: 0,
+            purpose: ChoicePurpose::ElicitationUrl {
+                nonce: "n-1".into(),
+                url,
+            },
+        });
+        let dump = render_dump(&state, 80, 10);
+        assert!(dump.contains("Terminal too small"), "{dump}");
+        assert!(dump.contains("Decline"), "{dump}");
+        assert!(super::super::open_withheld(&state));
+        state.choice.as_mut().unwrap().selected = 1;
+        assert!(!super::super::open_withheld(&state));
+        state.choice.as_mut().unwrap().selected = 0;
+
+        render_dump(&state, 80, 40);
+        assert!(!super::super::open_withheld(&state));
+    }
+
+    #[test]
+    fn a_canonical_link_renders_whole_and_its_message_stays_separate() {
+        use super::super::state::{ChoicePicker, ChoicePurpose};
+        let url = reqwest::Url::parse("https://EXA\nMPLE.com/a\tb").unwrap();
+        let url = url.as_str().to_string();
+        assert_eq!(url, "https://example.com/ab");
+        let mut state = test_state();
+        state.choice = Some(ChoicePicker {
+            title: " Open this link? ".into(),
+            context: Some("MESSAGE-ONLY".into()),
+            options: vec![
+                ("open".into(), "Open link".into()),
+                ("decline".into(), "Decline".into()),
+            ],
+            details: Vec::new(),
+            selected: 0,
+            purpose: ChoicePurpose::ElicitationUrl {
+                nonce: "n-1".into(),
+                url: url.clone(),
+            },
+        });
+        let dump = render_dump(&state, 80, 24);
+        assert!(dump.contains(&url), "{dump}");
+        assert!(dump.contains("MESSAGE-ONLY"), "{dump}");
+        assert!(!super::super::open_withheld(&state));
+    }
+
+    #[test]
+    fn a_long_message_never_withholds_open_for_a_short_link() {
+        use super::super::state::{ChoicePicker, ChoicePurpose};
+        let url = "https://example.com/auth".to_string();
+        let message = (0..40)
+            .map(|i| format!("word{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut state = test_state();
+        state.choice = Some(ChoicePicker {
+            title: " Open this link? ".into(),
+            context: Some(message),
+            options: vec![
+                ("open".into(), "Open link".into()),
+                ("decline".into(), "Decline".into()),
+            ],
+            details: Vec::new(),
+            selected: 0,
+            purpose: ChoicePurpose::ElicitationUrl {
+                nonce: "n-1".into(),
+                url: url.clone(),
+            },
+        });
+        let dump = render_dump(&state, 40, 12);
+        assert!(dump.contains(&url), "{dump}");
+        assert!(dump.contains('…'), "{dump}");
+        assert!(!dump.contains("Terminal too small"), "{dump}");
+        assert!(!super::super::open_withheld(&state));
     }
 
     /// The approval shelf has to show the request itself: the tool name and an
@@ -4761,6 +4966,7 @@ mod tests {
             let mut events = vec![tool_event("msg-1", "Explore repo", None)];
             events.push(Event::Stopped {
                 reason: "end_turn".into(),
+                initiator: None,
             });
             t.set_rows(server_rows(&events));
             t.set_subagents(vec![SubagentRecord {
@@ -5040,6 +5246,24 @@ mod tests {
         state.compaction_reminder_percent = Some(75);
         state.transcript.usage = Some(usage(160_000, 200_000));
         assert!(render_dump(&state, 100, 24).contains("/compact"));
+    }
+
+    #[test]
+    fn status_line_hints_while_a_url_request_is_pending() {
+        let mut state = test_state();
+        state.transcript.pending_elicitations =
+            vec![crate::tui::structured_view::reducer::PendingElicitation {
+                nonce: "n-1".into(),
+                message: "Sign in".into(),
+                kind: crate::acp::elicitations::ElicitationKind::Url {
+                    url: "https://example.com/auth".into(),
+                    elicitation_id: "el-1".into(),
+                },
+            }];
+        assert!(render_dump(&state, 100, 24).contains("link request pending"));
+
+        state.transcript.pending_elicitations.clear();
+        assert!(!render_dump(&state, 100, 24).contains("link request pending"));
     }
 
     #[test]

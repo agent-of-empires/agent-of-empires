@@ -100,7 +100,6 @@ fn linked_ids(grid: &mut Grid) -> std::collections::HashSet<u16> {
     grid.screen_mut().set_scrollback(saved);
     ids
 }
-const INPUT_WRITE_BUDGET: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Osc52State {
@@ -844,7 +843,7 @@ fn notify_change_wakeup(slot: &Mutex<Option<ChangeWakeup>>) {
 /// immediately, not just the visible screen.
 pub(crate) const SCROLLBACK_LINES: usize = 2000;
 
-pub(crate) fn lookup(session: &str) -> Option<Arc<VtChannel>> {
+fn lookup(session: &str) -> Option<Arc<VtChannel>> {
     REGISTRY
         .lock()
         .unwrap()
@@ -854,6 +853,7 @@ pub(crate) fn lookup(session: &str) -> Option<Arc<VtChannel>> {
 
 /// The tmux server's pid, which tells a restarted server apart: it renumbers
 /// panes from `%0`, so an id alone can name an unrelated pane.
+#[cfg(test)]
 pub(super) fn server_pid(
     target: &str,
     deadline: &crate::tmux::TmuxCommandDeadline,
@@ -893,6 +893,31 @@ fn lookup_osc52(session: &str) -> Option<Arc<Osc52Channel>> {
         .and_then(Weak::upgrade)
 }
 
+/// DECCKM state of `session`'s pane as its *live* grid last saw it, readable
+/// whether or not the channel accepts socket input: `send-keys -H` is as
+/// literal as the socket, so the web terminal re-encodes cursor keys either
+/// way. `None` when no live channel exists.
+pub(crate) fn cursor_mode(session: &str) -> Option<bool> {
+    lookup(session)
+        .filter(|c| c.is_alive())
+        .map(|c| c.app_cursor.load(Ordering::Relaxed))
+}
+
+/// Select the live input writer before attempting delivery. A failed write must
+/// not fall back to another writer because it may already have delivered bytes.
+pub(crate) fn live_input_writer(session: &str) -> Option<Arc<VtChannel>> {
+    lookup(session).filter(|channel| channel.input && channel.is_alive())
+}
+
+pub(crate) fn cursor_mode_for_pane(
+    session: &str,
+    pane: &crate::session::LegacyToolObservation,
+) -> Option<bool> {
+    lookup(session)
+        .filter(|channel| channel.is_alive() && channel.matches_input_pane(pane))
+        .map(|channel| channel.input_cursor_mode())
+}
+
 /// tmux's paste: LF becomes CR, wrapped in bracketed-paste markers only when the pane
 /// enabled DECSET 2004.
 fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
@@ -907,19 +932,6 @@ fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
 /// Single-quote a path for the `/bin/sh -c` line `tmux pipe-pane` runs.
 fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
-}
-
-fn pipe_executable() -> Option<PathBuf> {
-    #[cfg(test)]
-    if let Some(executable) = crate::process::test_support::executable() {
-        return Some(executable);
-    }
-    std::env::current_exe().ok()
-}
-
-#[cfg(test)]
-pub(crate) fn pipe_input_supported_for_test() -> bool {
-    tmux_supports_pipe_pane_input(&crate::tmux::TmuxCommandDeadline::new())
 }
 
 /// The pane's geometry AND cursor in one `display-message` fork:
@@ -1072,11 +1084,16 @@ struct PaneSeedState {
     /// pane content, so a body captured before it pairs with stale geometry
     /// even when height, history, and cursor all happen to compare equal.
     pane_width: u16,
+    /// `#{bracket_paste_flag}`: DECSET 2004. A paste through the channel is
+    /// wrapped in bracketed-paste markers only when the parser has this mode,
+    /// so a channel armed after the app enabled it (agents set it once at
+    /// startup) would otherwise send each pasted line break as Enter.
+    bracketed_paste: bool,
 }
 
 /// The `display-message` format both seed probes share. Field order matches
 /// [`parse_seed_state`].
-const SEED_STATE_FMT: &str = "#{alternate_on} #{mouse_any_flag} #{mouse_sgr_flag} #{mouse_all_flag} #{cursor_x} #{cursor_y} #{cursor_flag} #{keypad_cursor_flag} #{history_size} #{pane_height} #{pane_width}";
+const SEED_STATE_FMT: &str = "#{alternate_on} #{mouse_any_flag} #{mouse_sgr_flag} #{mouse_all_flag} #{cursor_x} #{cursor_y} #{cursor_flag} #{keypad_cursor_flag} #{history_size} #{pane_height} #{pane_width} #{bracket_paste_flag}";
 
 /// Parse one [`SEED_STATE_FMT`] line. Missing or malformed fields fall back to
 /// the same defaults the old single-probe parser used, so a truncated line
@@ -1094,6 +1111,7 @@ fn parse_seed_state(line: &str) -> PaneSeedState {
     let history_size = it.next().and_then(|f| f.parse().ok()).unwrap_or(0);
     let pane_height = it.next().and_then(|f| f.parse().ok()).unwrap_or(0);
     let pane_width = it.next().and_then(|f| f.parse().ok()).unwrap_or(0);
+    let bracketed_paste = it.next().map(|f| f == "1").unwrap_or(false);
     PaneSeedState {
         alt,
         mouse,
@@ -1106,6 +1124,7 @@ fn parse_seed_state(line: &str) -> PaneSeedState {
         history_size,
         pane_height,
         pane_width,
+        bracketed_paste,
     }
 }
 
@@ -1565,9 +1584,11 @@ struct SeedBody {
 /// token numeric. Guards the one hole in the chained transport, verified
 /// against tmux 3.6: the invocation exits 0 even when its `display-message`
 /// half silently fails (the pane died between the sub-commands), so status
-/// alone cannot prove the probe line is present.
+/// alone cannot prove the probe line is present. The last field,
+/// `#{bracket_paste_flag}`, expands to nothing on a tmux that predates it, so a
+/// line one token short is still the probe (2004 then seeds off, as before).
 fn is_probe_line(line: &str) -> bool {
-    let expected = SEED_STATE_FMT.split_whitespace().count();
+    let full = SEED_STATE_FMT.split_whitespace().count();
     let mut tokens = 0usize;
     for tok in line.split_whitespace() {
         if tok.bytes().any(|b| !b.is_ascii_digit()) {
@@ -1575,7 +1596,7 @@ fn is_probe_line(line: &str) -> bool {
         }
         tokens += 1;
     }
-    tokens == expected
+    tokens == full || tokens == full - 1
 }
 
 /// Split a chained `capture-pane ; display-message` output into the capture
@@ -1601,8 +1622,8 @@ fn split_seed_capture(raw: &[u8]) -> (&[u8], &str) {
 ///
 /// Order matters: the DEC private-mode SETs come first (the body carries none),
 /// then the CRLF-normalised body (capture-pane joins rows with bare LF; the
-/// parser needs CR to reset the column or each row staircases), then an
-/// absolute CUP and the DECTCEM show/hide.
+/// parser needs CR to reset the column or each row staircases), then an SGR
+/// reset, an absolute CUP and the DECTCEM show/hide.
 ///
 /// The body is fed faithfully, including the blank rows capture-pane pads out to
 /// the full pane height, so the parser's visible screen replicates the pane
@@ -1642,7 +1663,17 @@ fn assemble_seed_stream(
     if state.app_cursor {
         out.extend_from_slice(b"\x1b[?1h");
     }
+    // DECSET 2004: seed bracketed paste so the input writer wraps a paste in
+    // markers from the first paste after arming, instead of sending each line
+    // break as Enter until the app happens to re-emit the mode.
+    if state.bracketed_paste {
+        out.extend_from_slice(b"\x1b[?2004h");
+    }
     out.extend_from_slice(&seed_rows(body, wraps, cols));
+    // capture-pane's trailing SGR is the last captured cell's style, not the
+    // pane's pen, which tmux does not report. Apps send no SGR for plain text
+    // after their own reset, so continuing that style would paint it on.
+    out.extend_from_slice(b"\x1b[0m");
     // 1-based CUP, clamped to the grid.
     let cy = seeded_cursor_row(body, state, rows).min(rows.saturating_sub(1)) + 1;
     let cx = state.cursor_x + 1;
@@ -1790,7 +1821,7 @@ fn cached_tmux_support(
     supported
 }
 
-fn parse_tmux_pipe_support(version: &str) -> Option<bool> {
+pub(super) fn parse_tmux_pipe_support(version: &str) -> Option<bool> {
     parse_tmux_version(version).map(|v| v >= (3, 4))
 }
 
@@ -2208,11 +2239,7 @@ fn run_reader_with_wait(
     };
     // Publish the writable half so input dispatch can reach the pane.
     if let Ok(w) = conn.try_clone() {
-        // Keep raw transport blocking, but do not pin native lifecycle exclusion
-        // indefinitely when the receiving PTY stops draining. Failure is never replayed.
-        if w.set_write_timeout(Some(INPUT_WRITE_BUDGET)).is_ok() {
-            *ctx.stream.lock().unwrap() = Some(w);
-        }
+        *ctx.stream.lock().unwrap() = Some(w);
     }
     // Now the live single-writer; `acquire` waits for this.
     VtLifecycle::Live.store(&ctx.lifecycle);
@@ -2341,8 +2368,8 @@ pub(crate) struct VtChannel {
     owner_id: String,
     /// Server-unique pane ID, fixed for this channel generation.
     target: String,
-    physical: Option<Arc<crate::session::LegacyToolObservation>>,
     server_pid: String,
+    physical: Option<crate::session::LegacyToolObservation>,
     parser: Arc<Mutex<Grid>>,
     /// Writable half of the socket, `Some` once the forwarder connects. Shared
     /// with the reader thread, which fills it after `accept`.
@@ -2601,7 +2628,7 @@ impl VtChannel {
     ) -> Result<Arc<VtChannel>, VtUnavailable> {
         // A dead entry (the session was recreated) must not be reused.
         if let Some(ch) = lookup(session) {
-            if ch.lifecycle() == VtLifecycle::Live {
+            if ch.matches_live_pane(deadline) {
                 return Ok(ch);
             }
         }
@@ -2615,9 +2642,10 @@ impl VtChannel {
         let result = {
             let _armed = arm_lock.lock().unwrap();
             if let Some(ch) = lookup(session) {
-                if ch.lifecycle() == VtLifecycle::Live {
+                if ch.matches_live_pane(deadline) {
                     Ok(ch)
                 } else {
+                    ch.shutdown_with_deadline(deadline);
                     Self::arm_and_register(session, deadline)
                 }
             } else {
@@ -2636,6 +2664,15 @@ impl VtChannel {
         result
     }
 
+    fn matches_live_pane(&self, deadline: &crate::tmux::TmuxCommandDeadline) -> bool {
+        self.lifecycle() == VtLifecycle::Live
+            && self.physical.as_ref().is_none_or(|physical| {
+                crate::tmux::utils::probe_owned_pane(&self.name, physical, deadline).is_ok_and(
+                    |probe| probe.is_some_and(|p| p.state == crate::tmux::utils::PaneProbe::Alive),
+                )
+            })
+    }
+
     fn arm_and_register(
         session: &str,
         deadline: &crate::tmux::TmuxCommandDeadline,
@@ -2652,18 +2689,14 @@ impl VtChannel {
         if !tmux_supports_pipe_pane_io(deadline) {
             return Err(VtUnavailable::Other);
         }
-        let (physical, state, _) = super::utils::observe_pane(name, deadline)
+        let (physical, _, _) = super::utils::observe_pane(name, deadline)
             .map_err(|_| VtUnavailable::Other)?
             .ok_or(VtUnavailable::Other)?;
-        if state != crate::tmux::utils::PaneProbe::Alive {
-            return Err(VtUnavailable::Other);
-        }
-        let physical = Arc::new(physical);
         let target = physical.identity.pane_id.clone();
         // Arming only needs the geometry; the cursor rides along because the
         // probe is shared with `reconcile_grid` and costs one fork either way.
         let (cols, rows, _, _) = pane_size_cursor(&target, deadline).ok_or(VtUnavailable::Other)?;
-        let server_pid = server_pid(&target, deadline).ok_or(VtUnavailable::Other)?;
+        let server_pid = physical.server.pid.to_string();
         // `pipe-pane` is exclusive per pane, so defer to another live VT owner.
         let session = crate::tmux::Session::from_name(name);
         let owner = new_pipe_owner_id();
@@ -2717,7 +2750,7 @@ impl VtChannel {
             session.release_vt_owner_with_deadline(&owner, deadline);
             return Err(VtUnavailable::Other);
         };
-        let Some(exe) = pipe_executable() else {
+        let Some(exe) = std::env::current_exe().ok() else {
             let _ = std::fs::remove_dir_all(&sock_dir);
             session.release_vt_owner_with_deadline(&owner, deadline);
             return Err(VtUnavailable::Other);
@@ -2836,19 +2869,18 @@ impl VtChannel {
                 VtRefreshResult::Busy => {}
             }
         }
-        if seed_result != VtRefreshResult::Refreshed
-            || !matches!(
-                super::utils::probe_owned_pane(name, &physical, deadline),
-                Ok(Some(super::utils::OwnedPaneProbe {
-                    state: crate::tmux::utils::PaneProbe::Alive,
-                    ..
-                }))
-            )
-        {
+        let still_armed = || {
+            super::utils::observe_pane(name, deadline).is_ok_and(|observed| {
+                observed.is_some_and(|(current, state, _)| {
+                    current == physical && state == super::utils::PaneProbe::Alive
+                })
+            })
+        };
+        if seed_result != VtRefreshResult::Refreshed || !still_armed() {
             tracing::warn!(
                 %target,
                 result = ?seed_result,
-                "vt: initial seed or physical validation failed; falling back to capture"
+                "vt: initial seed failed; falling back to capture"
             );
             stop_and_wake_reader(&stop, &sock_path);
             let _ = UnixStream::connect(&control_path);
@@ -2871,8 +2903,8 @@ impl VtChannel {
             input,
             owner_id: owner,
             target,
-            physical: Some(physical),
             server_pid,
+            physical: Some(physical),
             parser,
             stream,
             app_cursor,
@@ -3443,26 +3475,22 @@ impl VtChannel {
         Some((since_last, self.prev_gap_ms.load(Ordering::Relaxed)))
     }
 
-    pub(crate) fn belongs_to(
+    pub(crate) fn matches_input_pane(
         &self,
-        physical: Option<&crate::session::LegacyToolObservation>,
+        physical: &crate::session::LegacyToolObservation,
     ) -> bool {
-        self.physical.as_deref() == physical
+        self.physical.as_ref() == Some(physical)
     }
 
-    pub(crate) fn input_mode(&self) -> Option<bool> {
-        (self.input && self.is_alive()).then(|| self.app_cursor.load(Ordering::Relaxed))
+    pub(crate) fn input_cursor_mode(&self) -> bool {
+        self.app_cursor.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn cursor_mode(&self) -> Option<bool> {
-        self.is_alive()
-            .then(|| self.app_cursor.load(Ordering::Relaxed))
+    pub(crate) fn is_current_input_writer(self: &Arc<Self>) -> bool {
+        live_input_writer(&self.name).is_some_and(|current| Arc::ptr_eq(&current, self))
     }
 
-    pub(crate) fn paste_text(&self, text: &str) -> bool {
-        if self.input_mode().is_none() {
-            return false;
-        }
+    pub(crate) fn paste_input(&self, text: &str) -> bool {
         let bracketed = self
             .parser
             .lock()
@@ -3472,46 +3500,14 @@ impl VtChannel {
 
     pub(crate) fn write_input(&self, bytes: &[u8]) -> bool {
         use std::io::Write;
-        if !self.input || !self.is_alive() {
+        if !self.input {
             return false;
         }
         let mut guard = self.stream.lock().unwrap();
-        let Some(stream) = guard.as_mut() else {
-            return false;
-        };
-        let deadline = Instant::now() + INPUT_WRITE_BUDGET;
-        let mut pending = bytes;
-        let mut adjusted = false;
-        let delivered = loop {
-            if pending.is_empty() {
-                break true;
-            }
-            match stream.write(pending) {
-                Ok(0) => break false,
-                Ok(count) => pending = &pending[count..],
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => break false,
-            }
-            if pending.is_empty() {
-                break true;
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break false;
-            }
-            // SO_SNDTIMEO alone bounds one write, not a progressively drained
-            // batch. Only the uncommon partial/EINTR path adjusts the remainder.
-            if stream.set_write_timeout(Some(remaining)).is_err() {
-                break false;
-            }
-            adjusted = true;
-        };
-        if adjusted && stream.set_write_timeout(Some(INPUT_WRITE_BUDGET)).is_err() {
-            // Do not change a confirmed prefix/full write into a replay request.
-            // Retire only this writer; output has its own read-side descriptor.
-            *guard = None;
+        match guard.as_mut() {
+            Some(stream) => stream.write_all(bytes).is_ok(),
+            None => false,
         }
-        delivered
     }
     pub(crate) fn shutdown_with_deadline(&self, deadline: &crate::tmux::TmuxCommandDeadline) {
         if self.stop.swap(true, Ordering::Relaxed) {
@@ -3651,7 +3647,7 @@ impl Osc52Channel {
             session.release_vt_owner_with_deadline(&owner, deadline);
             return None;
         };
-        let Some(exe) = pipe_executable() else {
+        let Some(exe) = std::env::current_exe().ok() else {
             let _ = std::fs::remove_dir_all(&sock_dir);
             session.release_vt_owner_with_deadline(&owner, deadline);
             return None;
@@ -3859,27 +3855,14 @@ pub(crate) fn dummy_channel_with_input(
     dir: &std::path::Path,
     input: bool,
 ) -> (Arc<VtChannel>, Arc<AtomicU8>) {
-    dummy_channel_with_physical(name, dir, input, None)
-}
-
-#[cfg(test)]
-fn dummy_channel_with_physical(
-    name: &str,
-    dir: &std::path::Path,
-    input: bool,
-    physical: Option<Arc<crate::session::LegacyToolObservation>>,
-) -> (Arc<VtChannel>, Arc<AtomicU8>) {
     let lifecycle = Arc::new(AtomicU8::new(VtLifecycle::Starting as u8));
     let ch = Arc::new(VtChannel {
         name: name.to_string(),
         input,
         owner_id: new_pipe_owner_id(),
-        target: physical
-            .as_ref()
-            .map(|pane| pane.identity.pane_id.clone())
-            .unwrap_or_else(|| format!("={name}:^")),
-        physical,
+        target: format!("={name}:^"),
         server_pid: String::new(),
+        physical: None,
         parser: Arc::new(Mutex::new(new_parser(4, 20, SCROLLBACK_LINES))),
         stream: Arc::new(Mutex::new(None)),
         app_cursor: Arc::new(AtomicBool::new(false)),
@@ -3929,6 +3912,17 @@ pub(crate) fn register_live_for_test(
     channel
 }
 
+#[cfg(test)]
+pub(crate) fn register_live_input_peer_for_test(
+    name: &str,
+    dir: &std::path::Path,
+) -> (Arc<VtChannel>, UnixStream) {
+    let channel = register_live_for_test(name, dir, true, false);
+    let (writer, peer) = UnixStream::pair().expect("native input socket pair");
+    *channel.stream.lock().unwrap() = Some(writer);
+    (channel, peer)
+}
+
 /// [`register_live_for_test`] holding `target`, as a channel armed on that pane would.
 #[cfg(test)]
 pub(crate) fn register_live_target_for_test(
@@ -3944,28 +3938,6 @@ pub(crate) fn register_live_target_for_test(
         .unwrap()
         .insert(name.to_string(), Arc::downgrade(&channel));
     channel
-}
-
-#[cfg(test)]
-pub(crate) fn register_live_with_physical_for_test(
-    name: &str,
-    dir: &std::path::Path,
-    physical: Arc<crate::session::LegacyToolObservation>,
-    app_cursor: bool,
-) -> (Arc<VtChannel>, UnixStream) {
-    let (channel, lifecycle) = dummy_channel_with_physical(name, dir, true, Some(physical));
-    let (stream, peer) = UnixStream::pair().expect("input pair");
-    stream
-        .set_write_timeout(Some(INPUT_WRITE_BUDGET))
-        .expect("bounded input writer");
-    *channel.stream.lock().unwrap() = Some(stream);
-    channel.app_cursor.store(app_cursor, Ordering::Relaxed);
-    VtLifecycle::Live.store(&lifecycle);
-    REGISTRY
-        .lock()
-        .unwrap()
-        .insert(name.to_owned(), Arc::downgrade(&channel));
-    (channel, peer)
 }
 
 #[cfg(test)]
@@ -4697,6 +4669,47 @@ mod tests {
     }
 
     #[test]
+    fn seed_leaves_no_pen_from_a_last_row_ending_styled() {
+        // capture-pane leaves a row's style open when it runs to the edge.
+        for (last_row, style) in [
+            (
+                "\x1b[38;5;244m\u{2500}\u{2500}\u{2500}\u{2500}",
+                (vt100::Color::Idx(244), false),
+            ),
+            ("\x1b[4mlink", (vt100::Color::Default, true)),
+        ] {
+            let body = format!("hi\n{last_row}\n");
+            let state = PaneSeedState {
+                cursor_y: 0,
+                pane_height: 2,
+                ..PaneSeedState::default()
+            };
+            let mut grid = new_parser(2, 4, 0);
+            feed_whole(
+                &mut grid,
+                &assemble_seed_stream(body.as_bytes(), &[], &state, (4, 2)),
+            );
+            // The app's pen is already reset, so its next write sends no SGR.
+            feed_whole(&mut grid, b"\x1b[1;1Hok");
+            let style_at = |row, col| {
+                let cell = grid.screen().cell(row, col).unwrap();
+                (cell.fgcolor(), cell.underline())
+            };
+            assert_eq!(
+                style_at(1, 0),
+                style,
+                "seeded row keeps its style: {last_row:?}"
+            );
+            assert_eq!(grid.screen().cell(0, 0).unwrap().contents(), "o");
+            assert_eq!(
+                style_at(0, 0),
+                (vt100::Color::Default, false),
+                "pen: {last_row:?}"
+            );
+        }
+    }
+
+    #[test]
     fn seeded_cursor_row_reduces_to_cursor_y_when_heights_agree() {
         // The mapping must be the identity on the normal path (any scrollback
         // depth, grid as tall as the pane) and fall back to it when the probe
@@ -4746,6 +4759,11 @@ mod tests {
             (s.history_size, s.pane_height, s.pane_width),
             (345, 48, 120)
         );
+        assert!(
+            !s.bracketed_paste,
+            "a probe without the flag field leaves 2004 off"
+        );
+        assert!(parse_seed_state("1 0 1 0 7 12 0 1 345 48 120 1").bracketed_paste);
         // A truncated line falls back to the old defaults instead of erroring,
         // so a probe against an odd tmux build still seeds something usable.
         let short = parse_seed_state("0 0 0 0 3 4");
@@ -4792,9 +4810,12 @@ mod tests {
         // Shell-ish pane content.
         assert!(!is_probe_line("$ cargo build --release"));
         assert!(!is_probe_line("zsh: command not found: python"));
-        // Numeric but truncated (an old tmux missing a format variable, or a
-        // half-written line).
-        assert!(!is_probe_line(&vec!["1"; fields - 1].join(" ")));
+        // A tmux older than 3.7 expands `#{bracket_paste_flag}`, the last
+        // field, to nothing: still the probe.
+        assert!(is_probe_line(&vec!["1"; fields - 1].join(" ")));
+        // Numeric but truncated further (an old tmux missing another format
+        // variable, or a half-written line).
+        assert!(!is_probe_line(&vec!["1"; fields - 2].join(" ")));
         // One extra field is just as wrong as one missing.
         assert!(!is_probe_line(&vec!["1"; fields + 1].join(" ")));
         assert!(!is_probe_line(""));
@@ -4850,8 +4871,13 @@ mod tests {
                 .unwrap()
                 .insert(name.clone(), Arc::downgrade(&channel));
 
-            assert_eq!(channel.input_mode().is_some(), delivered, "input={input}");
-            assert_eq!(channel.write_input(b"x"), delivered, "input={input}");
+            let writer = live_input_writer(&name);
+            assert_eq!(writer.is_some(), delivered, "input={input}");
+            assert_eq!(
+                writer.is_some_and(|writer| writer.write_input(b"x")),
+                delivered,
+                "input={input}"
+            );
             let mut buf = [0u8; 8];
             let got = pane_side.read(&mut buf).unwrap_or(0);
             let want: &[u8] = if delivered { b"x" } else { b"" };
@@ -4870,11 +4896,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let channel = register_live_for_test(&name, dir.path(), false, true);
 
-        assert_eq!(channel.cursor_mode(), Some(true));
-        assert_eq!(channel.input_mode(), None);
+        assert_eq!(cursor_mode(&name), Some(true));
+        assert!(live_input_writer(&name).is_none());
 
         VtLifecycle::fail(&channel.lifecycle);
-        assert_eq!(channel.cursor_mode(), None, "a dead grid's mode is stale");
+        assert_eq!(cursor_mode(&name), None, "a dead grid's mode is stale");
 
         unregister_for_test(&name);
     }
@@ -5290,6 +5316,36 @@ mod tests {
         assert!(
             !p.screen().application_cursor(),
             "keypad_cursor_flag=0 must leave DECCKM off"
+        );
+    }
+
+    #[test]
+    fn seed_replays_bracketed_paste_mode() {
+        // An agent enables DECSET 2004 once at startup. A channel armed later
+        // seeds from `capture-pane`, which carries no modes, so the flag must be
+        // replayed or the input writer sends a multi-line paste unbracketed and
+        // the agent submits it line by line.
+        let on = PaneSeedState {
+            bracketed_paste: true,
+            ..Default::default()
+        };
+        let mut p = new_parser(4, 10, 0);
+        p.process(&assemble_seed_stream(b"hi\n", &[], &on, (80, 4)));
+        assert!(
+            p.screen().bracketed_paste(),
+            "bracket_paste_flag=1 must seed DECSET 2004"
+        );
+
+        let mut p = new_parser(4, 10, 0);
+        p.process(&assemble_seed_stream(
+            b"hi\n",
+            &[],
+            &PaneSeedState::default(),
+            (80, 4),
+        ));
+        assert!(
+            !p.screen().bracketed_paste(),
+            "bracket_paste_flag=0 must leave DECSET 2004 off"
         );
     }
 

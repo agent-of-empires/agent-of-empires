@@ -70,6 +70,19 @@ impl HomeView {
         self.target_pane_is_warm(session_id, &self.pending_send_target)
     }
 
+    /// Live send as entered, with no session or send worker behind it.
+    #[cfg(test)]
+    pub(in crate::tui) fn enter_live_send_for_test(&mut self) {
+        self.live_send = Some(live_send::LiveSendState {
+            session_id: "live-send-test".into(),
+            title: "live send".into(),
+            tmux_name: "aoe_test_live_send".into(),
+            target: live_send::LiveSendTarget::Agent,
+            exit_chords: live_send::parse_chord_list(live_send::DEFAULT_EXIT_CHORD),
+            leader: None,
+        });
+    }
+
     /// Size to boot a cold/dead pane at on live-send entry: the visible
     /// preview output rect when known, else the full terminal. Seeding the boot
     /// here avoids an initial reflow; any post-toast geometry change is queued
@@ -205,7 +218,11 @@ impl HomeView {
         // pre-#1485 path; control-mode was tried as an optimization
         // but turned out to be unreliable on real-world tmux setups
         // and was removed in favor of this simpler model).
-        self.live_send_worker = Some(live_send::LiveSendWorker::spawn(capture_wake, lease));
+        self.live_send_worker = Some(live_send::LiveSendWorker::spawn(
+            tmux_name,
+            capture_wake,
+            lease,
+        ));
         // Start every live-mode entry (including a switch from another
         // session) with a disarmed leader menu, so a half-entered chord
         // can't carry over from a prior target.

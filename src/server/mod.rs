@@ -1,6 +1,7 @@
 //! The daemon.
 
 pub(crate) mod access;
+pub(crate) mod access_requests;
 pub(crate) mod acp_events;
 pub mod acp_reconciler;
 pub mod acp_ws;
@@ -14,6 +15,7 @@ pub mod callback;
 pub(crate) mod create_progress;
 pub(crate) mod daemon_endpoint;
 pub(crate) mod disk_watch;
+pub mod exposure_auth;
 pub(crate) mod idle_reap;
 pub(crate) mod ingress;
 pub(crate) mod ip_discovery;
@@ -21,7 +23,10 @@ pub mod lifecycle_feed;
 pub mod live_ws;
 pub mod login;
 mod mcp;
+pub mod mcp_auth;
+pub(crate) mod mcp_oauth_proxy;
 mod mcp_plugins;
+pub mod mcp_probe;
 mod pane;
 pub mod passkeys;
 pub(crate) mod peer;
@@ -38,7 +43,7 @@ pub(crate) mod runtime_ws;
 pub(crate) mod sandbox_login;
 mod secure_store;
 pub(crate) mod serve_snapshot;
-pub(crate) mod session_credential;
+pub mod session_credential;
 pub(crate) mod session_identity;
 pub(crate) mod session_service;
 pub(crate) mod session_spawn;

@@ -6,6 +6,8 @@ on:
   # No branch filter: stacked PRs also need checks.
   pull_request:
   merge_group:
+  # Lets the release gate re-run this workflow on a tagged commit.
+  workflow_dispatch:
 
 # The event keeps a queue run and the push of its fast-forwarded commit apart.
 # Queue generations have distinct refs; cancel-obsolete-queue-runs handles them.
@@ -72,10 +74,10 @@ jobs:
       contents: read
       id-token: write
     env:
-      # A missing required tool (tmux, node, jq, python3, curl, perl, ACP shim)
-      # fails its test instead of skipping it. Every leg installs or provides
-      # the first four below; the ACP shim deps are only probed by the
-      # integration tests that core-rest runs.
+      # A missing required tool (tmux, node, jq, python3, curl, perl, ACP shim,
+      # aoe-agent adapter) fails its test instead of skipping it. Every leg
+      # installs or provides the first four below; the ACP shim and adapter deps
+      # are only probed by the integration tests that core-rest runs.
       AOE_REQUIRE_TOOLS: '1'
     strategy:
       fail-fast: false
@@ -98,6 +100,7 @@ jobs:
           cache-dependency-path: |
             web/package-lock.json
             acp-worker/test-shim/package-lock.json
+            acp-worker/aoe-agent/package-lock.json
       - name: Validate web lockfile
         if: matrix.leg == 'web-e2e'
         working-directory: web
@@ -107,7 +110,7 @@ jobs:
       - uses: $/.github/actions/kache
         with:
           manifest-key: test-${{ matrix.leg }}
-      - uses: taiki-e/install-action@v2.90.8
+      - uses: taiki-e/install-action@v2.90.11
         with:
           tool: cargo-nextest
       - name: Install runtime test prerequisites
@@ -143,6 +146,14 @@ jobs:
       - name: Install ACP shim deps
         if: matrix.leg == 'core-rest'
         working-directory: acp-worker/test-shim
+        run: npm ci
+      # tests/integration/acp_aoe_agent.rs spawns the in-tree aoe-agent adapter,
+      # which needs the same deps installed; AOE_REQUIRE_TOOLS=1 above turns a
+      # missing-dep skip into a failure, so core-rest proves the adapter tests
+      # ran rather than skip silently.
+      - name: Install aoe-agent adapter deps
+        if: matrix.leg == 'core-rest'
+        working-directory: acp-worker/aoe-agent
         run: npm ci
       # Built before the 10 minute suite so a bad download fails fast.
       - name: Cache tmux 3.8
@@ -503,7 +514,7 @@ jobs:
           python3 --version
       - name: Check tmux
         run: tmux -V
-      - uses: taiki-e/install-action@v2.90.8
+      - uses: taiki-e/install-action@v2.90.11
         with:
           tool: cargo-nextest
       - uses: actions/setup-node@v7.1.0

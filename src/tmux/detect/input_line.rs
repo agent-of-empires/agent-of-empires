@@ -17,6 +17,19 @@ pub enum InputLine {
     Unknown,
 }
 
+/// What waiting for the input line to clear ended as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputLineWait {
+    /// The box is clear, or the agent has no input-line rule to read it with.
+    Cleared,
+    /// A person's draft stayed in the box for the whole budget.
+    Busy,
+    /// A blocker the caller passed matched the same read that would have cleared the box.
+    Blocked,
+    /// The pane could not be read, so a caller looking for a blocker saw nothing at all.
+    Unreadable,
+}
+
 impl InputLine {
     pub const BUSY_MESSAGE: &'static str =
         "The agent's input box holds text someone typed and has not sent, so nothing was typed. \
@@ -29,12 +42,14 @@ enum Cell {
     Faint,
     Typed,
     Coloured,
+    Reverse,
 }
 
 #[derive(Default)]
 struct Style {
     faint: bool,
     coloured: bool,
+    reverse: bool,
 }
 
 impl Style {
@@ -45,7 +60,9 @@ impl Style {
             match code.parse::<u16>().unwrap_or(0) {
                 0 => *self = Self::default(),
                 2 => self.faint = true,
+                7 => self.reverse = true,
                 22 => self.faint = false,
+                27 => self.reverse = false,
                 39 => self.coloured = false,
                 30..=37 | 90..=97 => self.coloured = true,
                 extended @ (38 | 48 | 58) => {
@@ -74,6 +91,8 @@ impl Style {
             Cell::Faint
         } else if self.coloured {
             Cell::Coloured
+        } else if self.reverse {
+            Cell::Reverse
         } else {
             Cell::Typed
         }
@@ -145,16 +164,21 @@ pub(super) fn classify(prompt: &Regex, capture: &str) -> InputLine {
         return InputLine::Unknown;
     };
     let glyph = text[..glyph.end()].chars().count();
-    let cells = cells[glyph..]
+    let mut cells = cells[glyph..]
         .iter()
-        .chain(lines[top + 2..bottom].iter().flat_map(|(_, c)| c));
+        .chain(lines[top + 2..bottom].iter().flat_map(|(_, c)| c))
+        .filter(|cell| **cell != Cell::Blank)
+        .peekable();
     let mut coloured = false;
-    for cell in cells {
+    let mut first = true;
+    while let Some(cell) = cells.next() {
         match cell {
-            Cell::Typed => return InputLine::Draft,
+            Cell::Reverse if first && matches!(cells.peek(), Some(Cell::Faint)) => {}
+            Cell::Typed | Cell::Reverse => return InputLine::Draft,
             Cell::Coloured => coloured = true,
             Cell::Blank | Cell::Faint => {}
         }
+        first = false;
     }
     if coloured {
         InputLine::Unknown
@@ -215,6 +239,34 @@ mod tests {
             ),
             (
                 format!("{RULE}\n❯\u{a0}keep this\n  ❯\u{a0}\n{RULE}"),
+                InputLine::Draft,
+            ),
+            (
+                format!("{RULE}\n\x1b[39m❯\u{a0}\x1b[7mL\x1b[0;2mist files\x1b[0m\n{RULE}"),
+                InputLine::Empty,
+            ),
+            (
+                format!("{RULE}\n\x1b[39m❯\u{a0}\x1b[7mL\x1b[27;2mist files\x1b[0m\n{RULE}"),
+                InputLine::Empty,
+            ),
+            (
+                format!("{RULE}\n❯\u{a0}\x1b[2;7mL\x1b[27mist files\x1b[0m\n{RULE}"),
+                InputLine::Empty,
+            ),
+            (
+                format!("{RULE}\n❯\u{a0}\x1b[7m \x1b[0m\n{RULE}"),
+                InputLine::Empty,
+            ),
+            (
+                format!("{RULE}\n❯\u{a0}\x1b[7mL\x1b[0mist\n{RULE}"),
+                InputLine::Draft,
+            ),
+            (
+                format!("{RULE}\n❯\u{a0}\x1b[7mL\x1b[0m\n{RULE}"),
+                InputLine::Draft,
+            ),
+            (
+                format!("{RULE}\n❯\u{a0}\x1b[2mgho\x1b[22;7mst\x1b[0m\n{RULE}"),
                 InputLine::Draft,
             ),
             // Not the layout the rules expect: fail open.

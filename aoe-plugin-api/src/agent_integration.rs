@@ -35,7 +35,7 @@ pub struct AgentIntegrationContribution {
     /// Requires API 22 and a host that implements the capture protocol.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<AgentSessionIdDeclaration>,
-    /// Requires API 28: where and which status hooks the host installs for the agent.
+    /// Requires API 28: where and which agent hooks the host installs for the agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hooks: Option<AgentHooksDeclaration>,
     /// Requires API 28: the folder-trust record the host writes before launch.
@@ -44,6 +44,149 @@ pub struct AgentIntegrationContribution {
     /// Requires API 35: how clients render and drive the agent's structured view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<AgentProfileDeclaration>,
+    /// Requires API 37 and `acp.agent.provide`: the plugin supplies the agent's ACP adapter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp: Option<AcpDeclaration>,
+    /// Requires API 46: the companion extension files AoE installs into the
+    /// agent's own config directory, and only after the user asks for them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<AgentExtensionDeclaration>,
+}
+
+/// Proxy wire versions the host speaks; `AcpProxy` must declare exactly these.
+pub const ACP_PROXY_PROTOCOL_VERSION: u32 = 1;
+
+/// The only `compat.capability_min_versions` key the host enforces: it floors `_session/steering`.
+pub const ACP_STEERING_CAPABILITY: &str = "steering";
+pub const ACP_PRIMITIVE_SCHEMA_VERSION: u32 = 3;
+
+/// How a plugin supplies an agent's ACP adapter and proxy.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcpDeclaration {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    pub display_name: String,
+    pub proxy: AcpProxy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<AcpAdapter>,
+    /// Requires API 42: the adapter command's arguments, passed verbatim with no shell.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adapter_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "AcpEnv::is_empty")]
+    pub env: AcpEnv,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compat: Option<AcpCompat>,
+    #[serde(default, skip_serializing_if = "AcpProfile::is_empty")]
+    pub profile: AcpProfile,
+    pub failure_policy: AcpFailurePolicy,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcpProxy {
+    /// Plugin-relative path of the proxy executable.
+    pub command: String,
+    pub protocol_version: u32,
+    pub primitive_schema_version: u32,
+}
+
+/// The upstream adapter package the host installs for the proxy to wrap.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcpAdapter {
+    pub upstream_package: String,
+    /// Exact upstream version, no range operators.
+    pub upstream_pin: String,
+    /// Plugin-relative directory holding the lockfile and install inputs.
+    pub package_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary: Option<AcpAdapterBinary>,
+}
+
+/// A prebuilt standalone adapter the host prefers over the package install.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcpAdapterBinary {
+    /// Release asset name per Rust target triple, such as `aarch64-apple-darwin`.
+    pub assets: BTreeMap<String, String>,
+    pub digests: AcpDigestSource,
+}
+
+/// Where the host reads the expected digest of a release asset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpDigestSource {
+    /// A `<asset>.sha256` file in the same release.
+    Sha256Asset,
+    /// The digest the release API reports for the asset.
+    ReleaseApi,
+}
+
+/// Environment the host passes to the adapter process.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcpEnv {
+    /// Exact variable names forwarded from the host environment.
+    #[serde(default)]
+    pub allowlist: Vec<String>,
+    /// Allowlisted variables kept out of sandboxed containers.
+    #[serde(default)]
+    pub host_only: Vec<String>,
+    /// Values set when the host environment does not provide the variable.
+    #[serde(default)]
+    pub defaults: BTreeMap<String, String>,
+}
+
+impl AcpEnv {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcpCompat {
+    /// `agentInfo.name` the adapter must report in `initialize`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_agent_name: Option<String>,
+    /// Lowest adapter version the host accepts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_version: Option<String>,
+    /// Lowest adapter version that offers each named capability; only `steering` is accepted.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub capability_min_versions: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcpProfile {
+    #[serde(default)]
+    pub modes: Vec<AcpMode>,
+}
+
+impl AcpProfile {
+    fn is_empty(&self) -> bool {
+        self.modes.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcpMode {
+    pub id: String,
+    pub approval_class: crate::acp::ApprovalClass,
+}
+
+/// What the host does when the plugin's adapter cannot start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpFailurePolicy {
+    /// Start the session on the neutral bundled boot.
+    NeutralBoot,
+    /// Fail the session.
+    Refuse,
 }
 
 /// Hook events the host knows how to install into a JSON settings file.
@@ -70,6 +213,8 @@ pub const AGENT_DISPLAY_NAME_MAX: usize = 40;
 pub const AGENT_PROFILE_LIST_MAX: usize = 32;
 pub const AGENT_PROFILE_STRING_MAX: usize = 128;
 pub const AGENT_PROFILE_REGEX_MAX: usize = 256;
+pub const AGENT_FREE_TEXT_LABELS_MAX: usize = 8;
+pub const AGENT_FREE_TEXT_SELECTED_MAX: usize = 4;
 
 /// Structured-view behavior of an agent; field names mirror the host's agent profile.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -89,6 +234,17 @@ pub struct AgentProfileDeclaration {
     /// Matched in the browser, so it must also avoid nested quantifiers.
     pub memory_path_regex: Option<String>,
     pub mobile_monitor_only: bool,
+    pub free_text_options: Option<AgentFreeTextOptionsDeclaration>,
+}
+
+/// Options that ask for typed text, sent to Clients so they can recognise one on screen.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentFreeTextOptionsDeclaration {
+    /// The marker drawn before the highlighted option, such as `❯`.
+    pub selected: String,
+    /// The options' labels, taken literally.
+    pub labels: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -112,7 +268,7 @@ pub struct AgentSpecialTitlesDeclaration {
     pub workflow_names: Vec<String>,
 }
 
-/// Status hooks installed into the agent's JSON settings file.
+/// Agent hooks installed into the agent's JSON settings file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentHooksDeclaration {
@@ -319,6 +475,18 @@ pub struct AgentLaunchDeclaration {
     pub model_flag: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub container_env: BTreeMap<String, String>,
+    /// Environment this provider's launch adds on the host and in a container.
+    /// Values are templates over [`LAUNCH_ENV_VARIABLES`]: another name fails
+    /// validation at install, and one whose value no launch can resolve refuses
+    /// that launch. `container_env` is applied after this one, so in a sandbox
+    /// it wins a shared key.
+    ///
+    /// Validated but not applied by this host version: hosts that predate the
+    /// field reject the manifest at this `api_version`, and one that accepts it
+    /// renders nothing yet, so a plugin must not rely on it until a host release
+    /// says it applies `launch.env`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install_hint: Option<String>,
     #[serde(default)]
@@ -332,6 +500,13 @@ pub struct AgentLaunchDeclaration {
     /// cannot be told from a dialog, so a prompt is refused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ready_markers: Vec<String>,
+    /// Case-insensitive screen substrings that show the agent is blocking input
+    /// on something of its own even though its input box is drawn: a question
+    /// modal, an account limit, a first-run dialog. Any one match refuses the
+    /// prompt, whatever the ready markers say, because a marker can only say
+    /// the box exists, never that the box is the thing accepting input.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_markers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume: Option<AgentResumeDeclaration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -407,12 +582,86 @@ pub struct AgentCaptureDeclaration {
 #[serde(deny_unknown_fields)]
 pub struct AgentDetectionDeclaration {
     pub mode: AgentDetectionMode,
+    /// Pane rules the host applies when no report describes the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane: Option<Vec<AgentPaneRuleDeclaration>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentDetectionMode {
+    /// The integration owns status: no report means `Unknown`.
     NativeOnly,
+    /// A report decides status when it describes the session, otherwise the
+    /// declared pane rules do.
+    NativeOrPane,
+}
+
+impl AgentDetectionMode {
+    pub fn reads_pane(self) -> bool {
+        matches!(self, Self::NativeOrPane)
+    }
+}
+
+/// An agent-side extension the plugin ships and AoE installs on request.
+///
+/// The files run inside the agent process, so AoE treats them as the plugin's
+/// own: it writes them only into the agent's config directory, records what it
+/// wrote, replaces and removes only those files, and leaves any file it did not
+/// install untouched.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentExtensionDeclaration {
+    /// The agent's config directory under the home directory, such as `.omp/agent`.
+    pub config_dir: String,
+    /// Environment variable that relocates `config_dir` on the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir_env_var: Option<String>,
+    pub files: Vec<AgentExtensionFileDeclaration>,
+}
+
+/// One file, shipped in the plugin tree and written under the agent's config directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentExtensionFileDeclaration {
+    /// Plugin-relative path of the file AoE copies.
+    pub source: String,
+    /// Path under the agent's config directory the file is written to.
+    pub target: String,
+}
+
+pub const AGENT_EXTENSION_FILES_MAX: usize = 16;
+pub const AGENT_EXTENSION_PATH_MAX: usize = 256;
+
+/// One declared pane rule, matched against the whole ANSI-stripped capture in
+/// declaration order. The first match wins; no match reads `idle`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentPaneRuleDeclaration {
+    pub status: AgentIntegrationStatus,
+    /// Case-insensitive substring of the pane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contains: Option<String>,
+    /// Rust regex syntax, matched against the pane as written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regex: Option<String>,
+}
+
+impl AgentPaneRuleDeclaration {
+    /// The one matcher a rule carries, or a reason it carries none.
+    pub fn matcher(&self) -> Result<PaneRuleMatcher<'_>, &'static str> {
+        match (&self.contains, &self.regex) {
+            (Some(contains), None) => Ok(PaneRuleMatcher::Contains(contains)),
+            (None, Some(regex)) => Ok(PaneRuleMatcher::Regex(regex)),
+            (Some(_), Some(_)) => Err("must set exactly one of contains or regex"),
+            (None, None) => Err("must set contains or regex"),
+        }
+    }
+}
+
+pub enum PaneRuleMatcher<'a> {
+    Contains(&'a str),
+    Regex(&'a str),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -657,15 +906,84 @@ fn literal_word(word: &str) -> bool {
     })
 }
 
-fn valid_env_key(key: &str) -> bool {
+/// Whether a plugin's ACP `env` may not name `key`: aoe's own variables, infrastructure and
+/// dynamic-linker keys, and interpreter hooks that run code in the adapter. The host drops
+/// these at resolve time, so a manifest declaring one is refused.
+pub fn acp_env_denied(key: &str) -> bool {
+    const DENIED: &[&str] = &[
+        "PATH",
+        "HOME",
+        "USER",
+        "LANG",
+        "LC_ALL",
+        "TERM",
+        "NODE_OPTIONS",
+        "BASH_ENV",
+        "ENV",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "GIT_SSH_COMMAND",
+        "SHELL",
+        "TMPDIR",
+    ];
+    key.starts_with("AOE_")
+        || key.starts_with("LD_")
+        || key.starts_with("DYLD_")
+        || DENIED.contains(&key)
+}
+
+pub(crate) fn valid_env_key(key: &str) -> bool {
     let mut chars = key.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
         && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// The closed set of variables a launch declaration interpolates into
+/// [`AgentLaunchDeclaration::env`].
+///
+/// Values a provider needs at launch that a literal declaration cannot state
+/// come from here instead of from a worker call, so a launch has no plugin
+/// round trip to time out. Install rejects any other name, and a name in this
+/// set whose value cannot be resolved refuses that launch rather than starting
+/// the agent unwrapped.
+pub const LAUNCH_ENV_VARIABLES: [&str; 5] =
+    ["cwd", "home", "instance_dir", "instance_id", "launch_id"];
+
+/// The diagnostic names the rejected placeholder as well as the template, both
+/// escaped: the name comes from the manifest unchecked, and this text reaches
+/// install errors and the consent preview, so a control or format character in
+/// it must not be printed raw.
+fn unknown_launch_variable(name: &str, template: &str) -> String {
+    format!(
+        "unknown launch template variable {name:?} in {template:?}; expected one of {}",
+        LAUNCH_ENV_VARIABLES.join(", ")
+    )
+}
+
+/// Whether `template` names only [`LAUNCH_ENV_VARIABLES`], for manifest
+/// validation. A manifest carrying any other name is rejected at install rather
+/// than left for a launch to resolve.
+pub fn validate_launch_template(template: &str) -> Result<(), String> {
+    let mut rest = template;
+    loop {
+        let Some(open) = rest.find('{') else {
+            return Ok(());
+        };
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('}') else {
+            return Err(format!("unclosed `{{` in launch template {template:?}"));
+        };
+        let name = &after_open[..close];
+        if !LAUNCH_ENV_VARIABLES.contains(&name) {
+            return Err(unknown_launch_variable(name, template));
+        }
+        rest = &after_open[close + 1..];
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{direct_launch_words, launch_prefix};
+    use super::{direct_launch_words, launch_prefix, validate_launch_template};
 
     #[test]
     fn launch_prefix_stops_at_the_executable() {
@@ -754,5 +1072,47 @@ mod tests {
             launch_prefix("PATH=/opt/agents/bin\tacmebot  --flag"),
             Some((vec!["PATH=/opt/agents/bin", "acmebot"], 1))
         );
+    }
+
+    #[test]
+    fn launch_templates_accept_only_declared_variables() {
+        for template in [
+            "{cwd}",
+            "{home}/.agent/store",
+            "{instance_dir}/store",
+            "{instance_id}-{launch_id}",
+            "literal",
+            "",
+        ] {
+            assert_eq!(validate_launch_template(template), Ok(()), "{template:?}");
+        }
+        for template in ["{store}", "{cwd}{nope}", "{cwd", "{cwd}/{launch_id", "{}"] {
+            let error = validate_launch_template(template).unwrap_err();
+            assert!(
+                error.contains("unknown launch template variable")
+                    || error.contains("unclosed `{`"),
+                "{template:?}: {error}"
+            );
+        }
+    }
+
+    /// The rejected name reaches install errors and the consent preview, so it
+    /// is escaped like the template rather than printed raw.
+    #[test]
+    fn a_rejected_launch_variable_name_is_escaped_in_the_diagnostic() {
+        for hostile in ["store\u{202e}", "\u{1b}]8;;http://example.invalid\u{7}"] {
+            let template = format!("{{{hostile}}}");
+            let error = validate_launch_template(&template).unwrap_err();
+            assert!(
+                error.contains(&format!("{hostile:?}")),
+                "{template:?}: {error}"
+            );
+            assert!(
+                !error
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '\u{202e}' | '\u{202c}')),
+                "{template:?}: {error}"
+            );
+        }
     }
 }

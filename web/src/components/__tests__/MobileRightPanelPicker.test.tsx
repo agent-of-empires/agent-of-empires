@@ -87,6 +87,14 @@ describe("MobileRightPanelPicker", () => {
     expect(onSelect).toHaveBeenCalledWith("plugin:acme.kit:gh");
   });
 
+  it("is modal only while open, since the closed sheet stays mounted to slide out", () => {
+    setup({ open: false });
+    expect(screen.getByTestId("mobile-right-panel-picker").getAttribute("aria-modal")).toBe("false");
+    cleanup();
+    setup();
+    expect(screen.getByTestId("mobile-right-panel-picker").getAttribute("aria-modal")).toBe("true");
+  });
+
   it("closes on backdrop click and on Escape only", () => {
     const { onClose } = setup();
     fireEvent.keyDown(window, { key: "Enter" });

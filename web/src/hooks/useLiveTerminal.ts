@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef } from "react";
 import { useSnapshotStore } from "./useSnapshotStore";
-import { listen } from "./domEvents";
+import { hiddenLongEnough, listen, RESUME_DIAL_GRACE_MS } from "./domEvents";
 import { getOrCreateDeviceBindingSecret } from "../lib/deviceBinding";
 import { getToken } from "../lib/token";
 import { buttonMouseBytes, wheelMouseBytes } from "../lib/liveMouse";
@@ -18,6 +18,8 @@ const CLOSE_CODE_PTY_DEAD = 4001;
 const MAX_PENDING_INPUT_BYTES = 64 * 1024;
 // A close handshake can stall for a minute on a dead network, so a redial stops waiting for it.
 const REDIAL_CLOSE_TIMEOUT_MS = 2000;
+// A resumed socket silent for this long is dead, whatever its readyState claims.
+const RESUME_PROBE_MS = 3000;
 
 export interface LiveStats {
   frames: number;
@@ -91,11 +93,8 @@ export function useLiveTerminal(
   const retryCountRef = useRef(0);
   // The live socket a user redial closed; its onclose reconnects instead of backing off.
   const redialRef = useRef<WebSocket | null>(null);
-  // The next socket takes control outright instead of waiting for a vacant lock.
+  // A tap arms the next socket to open, including retries while write access remains.
   const claimOnOpenRef = useRef(false);
-  // Defer takeover until this scope reports its next grid.
-  const claimAfterResizeRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pendingClaimRef = useRef<(() => void) | null>(null);
   const connectRef = useRef<(() => void) | null>(null);
   const desiredRef = useRef<{
     resize: { cols: number; rows: number } | null;
@@ -105,34 +104,26 @@ export function useLiveTerminal(
   const readingRef = useRef(false);
   const telemetrySeenRef = useRef(false);
   // Binary keystrokes and JSON paste messages, in send order.
-  const pendingInputRef = useRef<{
-    ws: WebSocket;
-    messages: (Uint8Array<ArrayBuffer> | string)[];
-  } | null>(null);
+  const pendingInputRef = useRef<(Uint8Array<ArrayBuffer> | string)[]>([]);
   // Hold input until the server confirms this connection owns the pane.
   const ownerKnownRef = useRef(false);
-  const readOnlyRef = useRef(readOnly);
-  const inputScopeRef = useRef({ sessionId, wsPath });
-  const cancelPendingTakeover = useCallback(() => {
-    clearTimeout(claimAfterResizeRef.current ?? undefined);
-    claimAfterResizeRef.current = null;
+  const claimAfterResizeRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const pendingClaimRef = useRef<(() => void) | null>(null);
+  const cancelDeferredClaim = useCallback(() => {
+    clearTimeout(claimAfterResizeRef.current);
+    claimAfterResizeRef.current = undefined;
     pendingClaimRef.current = null;
-    claimOnOpenRef.current = false;
   }, []);
-  useLayoutEffect(() => {
-    inputScopeRef.current = { sessionId, wsPath };
-    pendingInputRef.current = null;
-    ownerKnownRef.current = false;
-    return cancelPendingTakeover;
-  }, [sessionId, wsPath, cancelPendingTakeover]);
+  const readOnlyRef = useRef(readOnly);
   useLayoutEffect(() => {
     readOnlyRef.current = readOnly;
-    if (pendingInputRef.current) pendingInputRef.current.messages = [];
     if (readOnly) {
+      pendingInputRef.current = [];
       desiredRef.current.resize = null;
-      cancelPendingTakeover();
+      claimOnOpenRef.current = false;
+      cancelDeferredClaim();
     }
-  }, [readOnly, cancelPendingTakeover]);
+  }, [readOnly, cancelDeferredClaim]);
 
   const { state, read, setState } = useSnapshotStore(() => INITIAL_STATE);
 
@@ -148,6 +139,31 @@ export function useLiveTerminal(
     [sendIfOpen],
   );
 
+  /** Waits for `ws` to close so the server releases its size claim, then redials; a stalled close still
+   *  redials on the deadline. The next socket's claim is whatever a tap armed. */
+  const closeAndRedial = useCallback(
+    (ws: WebSocket, reconnecting: boolean) => {
+      redialRef.current = ws;
+      setState((prev) => ({ ...prev, retryCount: 0 }));
+      retryTimerRef.current = setTimeout(() => {
+        if (redialRef.current !== ws) return;
+        redialRef.current = null;
+        setState((prev) => ({
+          ...prev,
+          connected: false,
+          isOwner: false,
+          ownerKnown: false,
+          ownerKind: null,
+          retryCount: 0,
+          ...(reconnecting ? { reconnecting: true } : {}),
+        }));
+        connectRef.current?.();
+      }, REDIAL_CLOSE_TIMEOUT_MS);
+      ws.close();
+    },
+    [setState],
+  );
+
   const setWindowInternal = useCallback(
     (lines: number) => {
       if (desiredRef.current.window === lines) return;
@@ -159,13 +175,13 @@ export function useLiveTerminal(
 
   useEffect(() => {
     if (!sessionId) {
-      pendingInputRef.current = null;
+      pendingInputRef.current = [];
       ownerKnownRef.current = false;
       return;
     }
 
     wsRef.current?.close();
-    pendingInputRef.current = null;
+    pendingInputRef.current = [];
     ownerKnownRef.current = false;
     if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
     retryCountRef.current = 0;
@@ -173,6 +189,43 @@ export function useLiveTerminal(
     setState(() => INITIAL_STATE);
 
     let disposed = false;
+    let hasDialed = false;
+    let resumeWindowEnd = 0;
+    // Bumped on every hide, so a hide voids the redial an earlier resume asked for.
+    let resumeEpoch = 0;
+    // Epoch of the resume redial still waiting for its socket's close, -1 when none is pending.
+    let resumeRedial = -1;
+    // When the page was hidden, 0 while it is visible.
+    let hiddenAt = 0;
+    let dialedAt = 0;
+    // The socket a resume is waiting on: a frame proves it alive, silence replaces it.
+    let probedSocket: WebSocket | null = null;
+    let probeTimer: ReturnType<typeof setTimeout> | null = null;
+    const stopProbe = () => {
+      if (probeTimer) clearTimeout(probeTimer);
+      probeTimer = null;
+      probedSocket = null;
+    };
+    const probeAlive = (ws: WebSocket) => {
+      if (probedSocket === ws) return;
+      stopProbe();
+      probedSocket = ws;
+      probeTimer = setTimeout(() => {
+        probeTimer = null;
+        probedSocket = null;
+        if (disposed || wsRef.current !== ws) return;
+        // A redial already waited for this socket's close and settled its claim; the verdict is moot.
+        if (redialRef.current === ws) return;
+        if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+        retryCountRef.current = 0;
+        resumeRedial = resumeEpoch;
+        // The socket never confirmed the ownership it last reported, so its replacement may not take
+        // the pane from a viewer that holds it now.
+        closeAndRedial(ws, true);
+      }, RESUME_PROBE_MS);
+      // A resync republishes even when the frame is unchanged, so any frame proves the socket alive.
+      ws.send(encodeControl({ type: "resync" }));
+    };
     const stats: LiveStats = { frames: 0, patches: 0, wireBytes: 0, resyncs: 0 };
     let inflater: FrameInflater | null = null;
     const disposeInflater = () => {
@@ -181,10 +234,21 @@ export function useLiveTerminal(
     };
 
     function connect() {
-      if (disposed || inputScopeRef.current.sessionId !== sessionId || inputScopeRef.current.wsPath !== wsPath) return;
-      pendingInputRef.current = null;
+      if (disposed) return;
+      dialedAt = Date.now();
+      // A dial that answers this resume keeps its grace open for the resume's later events.
+      if (resumeRedial === resumeEpoch) resumeWindowEnd = Date.now() + RESUME_DIAL_GRACE_MS;
+      resumeRedial = -1;
       disposeInflater();
+      if (hasDialed) pendingInputRef.current = [];
+      hasDialed = true;
       ownerKnownRef.current = false;
+      // A replaced socket's onclose returns early, so its ownership must not outlive it here.
+      setState((prev) =>
+        prev.ownerKnown || prev.isOwner || prev.ownerKind !== null
+          ? { ...prev, isOwner: false, ownerKnown: false, ownerKind: null }
+          : prev,
+      );
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
       const url = wsPath.startsWith("/")
         ? `${proto}//${location.host}${wsPath}`
@@ -202,25 +266,17 @@ export function useLiveTerminal(
       const ws = new WebSocket(url, protocols);
       ws.binaryType = "arraybuffer";
       wsRef.current = ws;
-      pendingInputRef.current = { ws, messages: [] };
 
       const flushPendingInput = () => {
-        const pending = pendingInputRef.current;
-        if (
-          readOnlyRef.current ||
-          wsRef.current !== ws ||
-          pending?.ws !== ws ||
-          !ownerKnownRef.current ||
-          ws.readyState !== WebSocket.OPEN
-        )
+        if (readOnlyRef.current || wsRef.current !== ws || !ownerKnownRef.current || ws.readyState !== WebSocket.OPEN)
           return;
-        const messages = pending.messages;
-        pending.messages = [];
-        for (const data of messages) ws.send(data);
+        const pending = pendingInputRef.current;
+        pendingInputRef.current = [];
+        for (const data of pending) ws.send(data);
       };
 
       ws.onopen = () => {
-        if (wsRef.current !== ws || pendingInputRef.current?.ws !== ws) return;
+        if (wsRef.current !== ws) return;
         if (!readOnlyRef.current && !telemetrySeenRef.current) {
           telemetrySeenRef.current = true;
           reportTelemetrySeen("web_terminal");
@@ -250,7 +306,7 @@ export function useLiveTerminal(
       let lastSeq: number | null = null;
       let resyncPending = false;
       const handleMessageText = (text: string) => {
-        if (wsRef.current !== ws || pendingInputRef.current?.ws !== ws) return;
+        if (wsRef.current !== ws) return;
         let msg: LiveServerMessage;
         try {
           msg = JSON.parse(text) as LiveServerMessage;
@@ -261,7 +317,6 @@ export function useLiveTerminal(
           const owner = msg.is_owner;
           const ownerKind = owner ? null : ownerKindOf(msg);
           ownerKnownRef.current = true;
-          if (!owner) pendingInputRef.current.messages = [];
           setState((prev) =>
             prev.isOwner === owner && prev.ownerKnown && prev.ownerKind === ownerKind
               ? prev
@@ -341,7 +396,8 @@ export function useLiveTerminal(
       };
 
       ws.onmessage = (event: MessageEvent) => {
-        if (wsRef.current !== ws || pendingInputRef.current?.ws !== ws) return;
+        if (wsRef.current !== ws) return;
+        if (probedSocket === ws) stopProbe();
         if (typeof event.data === "string") {
           stats.wireBytes += event.data.length;
           handleMessageText(event.data);
@@ -352,17 +408,10 @@ export function useLiveTerminal(
         }
       };
 
-      ws.onerror = () => {
-        if (disposed || wsRef.current !== ws) return;
-        pendingInputRef.current = null;
-        ownerKnownRef.current = false;
-        setState((prev) => ({ ...prev, connected: false, isOwner: false, ownerKnown: false }));
-      };
-
       ws.onclose = (event: CloseEvent) => {
         if (disposed || wsRef.current !== ws) return;
         disposeInflater();
-        pendingInputRef.current = null;
+        if (probedSocket === ws) stopProbe();
         ownerKnownRef.current = false;
         const paneDead = event.code === CLOSE_CODE_PTY_DEAD;
         const redial = redialRef.current === ws;
@@ -388,6 +437,8 @@ export function useLiveTerminal(
           setState((prev) => ({ ...prev, reconnecting: true, retryCount: count }));
           retryTimerRef.current = setTimeout(connect, retryDelayMs(count));
         } else {
+          // The retries are spent, so a tap's claim dies with them instead of taking a pane on a later dial.
+          claimOnOpenRef.current = false;
           setState((prev) => ({
             ...prev,
             reconnecting: false,
@@ -399,26 +450,66 @@ export function useLiveTerminal(
     connectRef.current = connect;
     connect();
 
-    const tryAutoReconnect = () => {
+    // A suspended page can leave its socket reporting OPEN or CONNECTING while it is dead, so a resume
+    // asks an OPEN socket to prove itself and replaces a CONNECTING one outright.
+    const tryAutoReconnect = (resumed = false) => {
       // A pending redial reconnects from its socket's onclose, after the server releases the old claim.
       if (redialRef.current) return;
-      const readyState = wsRef.current?.readyState;
-      if (readyState === WebSocket.OPEN || readyState === WebSocket.CONNECTING) return;
+      const ws = wsRef.current;
+      const readyState = ws?.readyState;
+      const now = Date.now();
+      const live = readyState === WebSocket.OPEN || readyState === WebSocket.CONNECTING;
+      // A socket this resume dialed is the redial it asked for, even once it opens: the events of one
+      // resume arrive seconds apart.
+      if (resumed && live && (now < resumeWindowEnd || now - dialedAt < RESUME_DIAL_GRACE_MS)) return;
+      if (resumed) resumeWindowEnd = now + RESUME_DIAL_GRACE_MS;
+      if (readyState === WebSocket.OPEN && ws) {
+        // An OPEN socket that answers is alive and keeps everything it holds, so a resume only ever
+        // replaces one that stays silent.
+        if (resumed) probeAlive(ws);
+        return;
+      }
+      if (readyState === WebSocket.CONNECTING && !resumed) return;
       if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
       retryCountRef.current = 0;
+      if (ws && readyState === WebSocket.CONNECTING) {
+        // It never claimed the pane, so nothing has to be released.
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onclose = null;
+        ws.close();
+      }
       connect();
     };
+    const onResume = () => {
+      // A hidden page redials when it becomes visible, not on the network event it saw meanwhile.
+      if (document.visibilityState !== "visible") return;
+      tryAutoReconnect(true);
+    };
     const onVisibility = () => {
-      if (document.visibilityState === "visible") tryAutoReconnect();
+      if (document.visibilityState === "hidden") {
+        // A hide gives the next show its own dial, even inside this resume's grace.
+        hiddenAt = Date.now();
+        resumeEpoch += 1;
+        resumeWindowEnd = 0;
+        return;
+      }
+      if (document.visibilityState !== "visible") return;
+      // Only a hide long enough to suspend the page can have left an OPEN socket dead, and only its resume or a
+      // network resume replaces a dial that never opened.
+      const suspended = hiddenLongEnough(hiddenAt);
+      hiddenAt = 0;
+      tryAutoReconnect(suspended);
     };
     const stopVisibility = listen(onVisibility, [document, "visibilitychange"]);
-    const stopNetwork = listen(tryAutoReconnect, [window, "online"], [window, "pageshow"]);
+    const stopNetwork = listen(onResume, [window, "online"], [window, "pageshow"]);
 
     return () => {
       disposed = true;
+      claimOnOpenRef.current = false;
+      cancelDeferredClaim();
       disposeInflater();
-      pendingInputRef.current = null;
-      ownerKnownRef.current = false;
+      stopProbe();
       stopVisibility();
       stopNetwork();
       if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
@@ -427,22 +518,19 @@ export function useLiveTerminal(
         ws.onopen = null;
         ws.onmessage = null;
         ws.onclose = null;
-        ws.onerror = null;
         ws.close();
       }
       wsRef.current = null;
       connectRef.current = null;
     };
-  }, [sessionId, wsPath, setState, read, setWindowInternal]);
+  }, [sessionId, wsPath, setState, read, setWindowInternal, closeAndRedial, cancelDeferredClaim]);
 
   /** Whether `message` was sent or queued for the owner confirmation. */
   const sendInput = useCallback(
     (message: Uint8Array<ArrayBuffer> | string): boolean => {
       if (readOnlyRef.current) return false;
       const ws = wsRef.current;
-      const pending = pendingInputRef.current;
-      if (!ws || pending?.ws !== ws || (ws.readyState !== WebSocket.CONNECTING && ws.readyState !== WebSocket.OPEN))
-        return false;
+      if (!ws || (ws.readyState !== WebSocket.CONNECTING && ws.readyState !== WebSocket.OPEN)) return false;
       const isOwner = read().isOwner;
       if (ownerKnownRef.current && isOwner && ws.readyState === WebSocket.OPEN) {
         ws.send(message);
@@ -452,9 +540,10 @@ export function useLiveTerminal(
       if (ownerKnownRef.current && !isOwner) return false;
       const size = (item: Uint8Array | string) =>
         typeof item === "string" ? new TextEncoder().encode(item).byteLength : item.byteLength;
-      const used = pending.messages.reduce((total, item) => total + size(item), 0);
+      const pending = pendingInputRef.current;
+      const used = pending.reduce((total, item) => total + size(item), 0);
       if (size(message) > MAX_PENDING_INPUT_BYTES - used) return false;
-      pending.messages.push(message);
+      pending.push(message);
       return true;
     },
     [read],
@@ -468,18 +557,38 @@ export function useLiveTerminal(
     [sendInput],
   );
 
+  /** Sends only to a confirmed owner over an open socket and never queues, for input that mustn't replay later. */
+  const sendNow = useCallback(
+    (message: Uint8Array<ArrayBuffer> | string): boolean => {
+      const ws = wsRef.current;
+      if (readOnlyRef.current || !ownerKnownRef.current || !read().isOwner || ws?.readyState !== WebSocket.OPEN)
+        return false;
+      ws.send(message);
+      return true;
+    },
+    [read],
+  );
+
+  /** Like `sendPaste` with Enter, but never queued (`sendNow`). */
+  const submitPaste = useCallback(
+    (text: string) => sendNow(encodeControl({ type: "paste", text, submit: true })),
+    [sendNow],
+  );
+
+  /** Like `sendData`, but never queued (`sendNow`): a key whose effect stacks, such as a mode-cycling Shift+Tab. */
+  const sendKeysNow = useCallback((data: string) => sendNow(new TextEncoder().encode(data)), [sendNow]);
+
+  // The Daemon resizes the pane to this socket's last reported grid when it grants a claim.
   const claim = useCallback(() => {
-    if (claimAfterResizeRef.current) clearTimeout(claimAfterResizeRef.current);
-    claimAfterResizeRef.current = null;
-    pendingClaimRef.current = null;
+    cancelDeferredClaim();
     sendMutationIfOpen(encodeControl({ type: "claim" }));
-  }, [sendMutationIfOpen]);
+  }, [cancelDeferredClaim, sendMutationIfOpen]);
   /** Claims once the view's next grid report goes out, so the claim resizes the pane to that grid only; a view
    *  that reports nothing within `deadlineMs` claims with the grid it last reported. */
   const claimAfterResize = useCallback(
     (deadlineMs: number) => {
       if (readOnlyRef.current) return;
-      if (claimAfterResizeRef.current) clearTimeout(claimAfterResizeRef.current);
+      clearTimeout(claimAfterResizeRef.current);
       claimAfterResizeRef.current = setTimeout(claim, deadlineMs);
       pendingClaimRef.current = claim;
     },
@@ -543,52 +652,46 @@ export function useLiveTerminal(
     [setState, setWindowInternal],
   );
 
-  const manualReconnect = useCallback(() => {
-    pendingInputRef.current = null;
-    ownerKnownRef.current = false;
-    const ws = wsRef.current;
-    if (ws && redialRef.current === ws) return;
-    if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
-    retryCountRef.current = 0;
-    // Wait for onclose so the server releases this socket's size claim before the redial asks for it.
-    if (ws?.readyState === WebSocket.OPEN) {
-      redialRef.current = ws;
-      setState((prev) => ({ ...prev, retryCount: 0 }));
-      retryTimerRef.current = setTimeout(() => {
-        if (redialRef.current !== ws) return;
-        redialRef.current = null;
-        setState((prev) => ({ ...prev, connected: false, isOwner: false, ownerKnown: false, ownerKind: null }));
-        connectRef.current?.();
-      }, REDIAL_CLOSE_TIMEOUT_MS);
-      ws.close();
-      return;
-    }
-    setState((prev) => ({
-      ...prev,
-      connected: false,
-      isOwner: false,
-      ownerKnown: false,
-      reconnecting: true,
-      retryCount: 0,
-    }));
-    if (!ws || ws.readyState === WebSocket.CLOSED) {
-      connectRef.current?.();
-    } else {
-      ws.close();
-    }
-  }, [setState]);
+  const redialNow = useCallback(
+    (claim: boolean) => {
+      const ws = wsRef.current;
+      // Only a tap arms a claim, so a Reconnect or a resume redial leaves one it did not ask for alone.
+      if (claim) claimOnOpenRef.current = true;
+      // A redial already waits on this socket's close; the claim above is what its replacement sends.
+      if (ws && redialRef.current === ws) return;
+      if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+      retryCountRef.current = 0;
+      // Wait for onclose so the server releases this socket's size claim before the redial asks for it.
+      if (ws?.readyState === WebSocket.OPEN) {
+        closeAndRedial(ws, false);
+        return;
+      }
+      setState((prev) => ({
+        ...prev,
+        connected: false,
+        reconnecting: true,
+        retryCount: 0,
+      }));
+      if (!ws || ws.readyState === WebSocket.CLOSED) connectRef.current?.();
+      else ws.close();
+    },
+    [setState, closeAndRedial],
+  );
+
+  const manualReconnect = useCallback(() => redialNow(false), [redialNow]);
 
   /** Redials and takes control on the new socket: a vacant-lock claim could lose to another visible tab. */
   const reconnectAndClaim = useCallback(() => {
     if (readOnlyRef.current) return;
-    claimOnOpenRef.current = true;
-    manualReconnect();
-  }, [manualReconnect]);
+    redialNow(true);
+  }, [redialNow]);
 
   return {
     state,
     sendData,
     sendPaste,
+    submitPaste,
+    sendKeysNow,
     forwardWheel,
     forwardButton,
     sendResize,

@@ -445,6 +445,7 @@ fn render_show(
         struct ShowJson {
             id: String,
             title: String,
+            default_name: bool,
             path: String,
             group: String,
             tool: String,
@@ -479,6 +480,7 @@ fn render_show(
         return json_lines(&ShowJson {
             id: session.id.clone(),
             title: session.title.clone(),
+            default_name: crate::session::civilizations::is_default_civ_name(&session.title),
             path: session.project_path.clone(),
             group: session.group_path.clone(),
             tool: session.tool.clone(),
@@ -846,6 +848,8 @@ fn render_projects(
             scope: &'static str,
             #[serde(skip_serializing_if = "Option::is_none")]
             default_base_branch: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            default_tool: Option<String>,
         }
         let rows: Vec<ProjectJson> = projects
             .iter()
@@ -854,6 +858,7 @@ fn render_projects(
                 path: project.path.clone(),
                 scope: project.scope.as_str(),
                 default_base_branch: project.default_base_branch.clone(),
+                default_tool: project.default_tool.clone(),
             })
             .collect();
         return json_lines(&rows);
@@ -871,6 +876,9 @@ fn render_projects(
         ));
         if let Some(branch) = &project.default_base_branch {
             output.push_str(&format!("      base branch: {}\n", terminal_text(branch)));
+        }
+        if let Some(tool) = &project.default_tool {
+            output.push_str(&format!("      default tool: {}\n", terminal_text(tool)));
         }
     }
     let count = projects.len();
@@ -1007,7 +1015,6 @@ mod tests {
             last_accessed_at: None,
             idle_entered_at: None,
             last_error: None,
-            last_error_evidence: None,
             archived_at: None,
             ignored_at: None,
             trashed_at: None,
@@ -1519,6 +1526,7 @@ mod tests {
             merge_key: "owned-project".into(),
             scope: ProjectScope::Global,
             default_base_branch: Some(text.into()),
+            default_tool: None,
             registered: true,
         });
         let cases: &[&[&str]] = &[
@@ -1714,6 +1722,24 @@ mod tests {
     }
 
     #[test]
+    fn show_json_says_whether_the_title_is_still_the_generated_one() {
+        for (title, generated) in [("Gurjaras", true), ("deploy fix", false)] {
+            let json = render_show(
+                &ShowArgs {
+                    identifier: Some(title.into()),
+                    json: true,
+                },
+                &snapshot(vec![session(title, WireStatus::Idle)]),
+                &source(),
+            )
+            .unwrap()
+            .stdout;
+            let shown: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(shown["default_name"], generated, "{title}");
+        }
+    }
+
+    #[test]
     #[serial_test::parallel]
     fn show_requires_an_identifier_without_tmux_context() {
         let _env = crate::session::test_support::EnvGuard::unset(&["TMUX_PANE"]);
@@ -1795,6 +1821,7 @@ mod tests {
             merge_key: "/srv/shared".into(),
             scope: ProjectScope::Global,
             default_base_branch: None,
+            default_tool: None,
             registered: true,
         }];
 
@@ -1855,6 +1882,7 @@ mod tests {
             merge_key: "/repo".into(),
             scope: ProjectScope::Profile,
             default_base_branch: None,
+            default_tool: None,
             registered: true,
         });
         let args = ProjectListArgs {
@@ -1886,6 +1914,7 @@ mod tests {
             merge_key: "/global".into(),
             scope: ProjectScope::Global,
             default_base_branch: None,
+            default_tool: None,
             registered: true,
         });
         let output = render_projects(&args, &value, &source())
@@ -1897,6 +1926,40 @@ mod tests {
         };
         value.global_projects.clear();
         assert_eq!(render_projects(&args, &value, &source()).unwrap(), "[]\n");
+    }
+
+    #[test]
+    fn a_projects_default_tool_renders_in_text_and_json_only_when_set() {
+        let mut with_tool = project(
+            "with-tool",
+            Path::new("/srv/with-tool"),
+            ProjectScope::Global,
+        );
+        with_tool.default_tool = Some("claude".into());
+        let without_tool = project("no-tool", Path::new("/srv/no-tool"), ProjectScope::Global);
+        let mut value = snapshot(vec![]);
+        value.global_projects = vec![with_tool, without_tool];
+        let render = |json| {
+            let args = ProjectListArgs {
+                json,
+                scope: ScopeFilter::Global,
+            };
+            render_projects(&args, &value, &source()).expect("a global list answers")
+        };
+
+        let text = render(false);
+        let (with_block, without_block) = text
+            .split_once("no-tool")
+            .expect("both projects are listed in order");
+        assert!(
+            with_block.contains("\n      default tool: claude\n"),
+            "{text}"
+        );
+        assert!(!without_block.contains("default tool"), "{text}");
+
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&render(true)).unwrap();
+        assert_eq!(rows[0]["default_tool"], "claude");
+        assert!(rows[1].get("default_tool").is_none(), "{:?}", rows[1]);
     }
 
     /// The local resolver takes the first title match and the first
@@ -2158,6 +2221,7 @@ mod tests {
             merge_key: crate::session::projects::canonical_key(path.to_string_lossy()),
             scope,
             default_base_branch: None,
+            default_tool: None,
             registered: true,
         }
     }

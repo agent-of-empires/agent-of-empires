@@ -8,22 +8,21 @@ use tui_input::Input;
 use super::bindings::{self, ActionId};
 use super::live_send::LiveKey;
 use super::{
-    live_send, DragKind, HomeView, NamespaceIntent, PermissionResponseTarget, PreviewSelection,
-    TerminalMode, ViewMode,
+    live_send, DragKind, HomeView, NamespaceIntent, PendingExtensionDecision,
+    PendingExtensionOffer, PermissionResponseTarget, PreviewSelection, TerminalMode, ViewMode,
 };
 use crate::session::config::repo_config;
 use crate::session::config::{
     load_config, update_app_state, update_config, GroupByMode, SidebarPosition, SortOrder,
-    StructuredView,
 };
 use crate::session::{list_profiles_for_display, Instance, Item, LifecycleOperation, Status};
 use crate::tui::app::Action;
 use crate::tui::dialogs::{
     builtin_commands, CommandPaletteDialog, ConfirmDialog, ContextMenuAction, ContextMenuDialog,
     DeleteDialogConfig, DialogResult, GroupDeleteOptions, GroupDeleteOptionsDialog,
-    HooksInstallDialog, InfoDialog, IntroOutcome, NewSessionData, NewSessionDialog, NoAgentsAction,
+    HooksInstallDialog, InfoDialog, NewSessionData, NewSessionDialog, NoAgentsAction,
     PaletteAction, PaletteCommand, PaletteGroup, Pick, ProfilePickerAction, ProjectsDialog,
-    RenameDialog, RenameMode, RepoTrustAction, RestartDialog, TipsDialog, TipsOutcome,
+    RenameDialog, RenameMode, RepoTrustAction, RestartDialog, Surface, TipsDialog, TipsOutcome,
     UnifiedDeleteDialog, WorktreeNameDialog,
 };
 use crate::tui::dialogs::{DashboardLaunch, ServeAction, ServeView};
@@ -58,24 +57,24 @@ pub(super) fn web_plugin_disabled() -> bool {
 }
 
 impl HomeView {
-    /// Tools the new-session dialog offers. A runnable bundled adapter is
+    /// Tools the new-session dialog and the project form offer. A runnable bundled adapter is
     /// offered alongside the terminal agents, so a machine with none still gets
     /// a dialog rather than the no-agents pointer, and the wizard's choice stays
     /// selectable where native tools exist.
-    fn dialog_tools(&self) -> crate::tmux::AvailableTools {
+    pub(super) fn dialog_tools(&self) -> crate::tmux::AvailableTools {
         self.dialog_tools_with_bundle(self.bundle_ready())
     }
 
-    /// Whether the bundled adapter could start a turn here, under the same
-    /// setting the launch honors. The readiness itself comes from the detection
-    /// worker: probing node here would spawn a process on the UI thread every
-    /// time the dialog opens.
+    /// Whether the dialog offers the bundled adapter, by the rule the web form
+    /// uses. The readiness itself comes from the detection worker: probing node
+    /// here would spawn a process on the UI thread every time the dialog opens.
     fn bundle_ready(&self) -> bool {
-        if !self.bundled_ready {
-            return false;
-        }
         let config = load_config().ok().flatten().unwrap_or_default();
-        config.acp.structured_view != StructuredView::Off
+        crate::acp::quickstart::bundled_offered(
+            &config,
+            &crate::acp::agent_policy::AgentPolicy::load(),
+            || self.bundled_ready,
+        )
     }
 
     pub(super) fn dialog_tools_with_bundle(
@@ -87,22 +86,6 @@ impl HomeView {
         }
         self.available_tools
             .with_tool(crate::acp::quickstart::BUNDLED_AGENT)
-    }
-
-    /// Hold the wizard's agent as the new-session dialog's default tool, native
-    /// or bundled. The dialog's tool list decides whether it can be honoured, so
-    /// seeding it here cannot offer something the dialog lacks.
-    pub(super) fn remember_first_session_agent(&mut self, agent: Option<&str>) {
-        self.first_session_agent = agent.map(str::to_string);
-    }
-}
-
-/// Open the new-session dialog on the wizard's agent. It is a default, not an
-/// override: the tool the dialog submits is the one the session runs, so a
-/// choice made there wins.
-fn seed_wizard_agent(agent: Option<&str>, dialog: &mut NewSessionDialog) {
-    if let Some(agent) = agent {
-        dialog.set_tool(agent);
     }
 }
 
@@ -124,149 +107,6 @@ fn same_row(a: &Item, b: &Item) -> bool {
         ) => a == b && a_profile == b_profile,
         (Item::Suggested { .. }, Item::Suggested { .. }) => true,
         _ => false,
-    }
-}
-
-impl HomeView {
-    /// Persist the first-run intro picks. The theme and attach mode are local
-    /// presentation preferences; the ACP default and the telemetry answer go to
-    /// the Daemon, which owns the config it reads (ADR 0004). A local write
-    /// hiccup cannot block startup, so those are only logged; the ACP default is
-    /// the pick a later action depends on, so its failure is reported instead.
-    fn apply_intro_outcome(&mut self, outcome: &IntroOutcome) {
-        if let Some(opt_in) = outcome.telemetry_opt_in {
-            crate::tui::telemetry::set_consent(opt_in);
-        }
-        if let Some(agent) = &outcome.acp_default_agent {
-            self.save_intro_acp_default(agent.clone(), outcome.acp_gateway_credential);
-        }
-        if outcome.final_theme.is_none() && outcome.final_attach_mode.is_none() {
-            return;
-        }
-        let result = update_config(|config| {
-            if let Some(theme) = &outcome.final_theme {
-                config.theme.name = theme.clone();
-            }
-            if let Some(mode) = outcome.final_attach_mode {
-                config.session.default_attach_mode = mode;
-            }
-        });
-        if let Err(e) = result {
-            tracing::warn!(target: "tui.input", "Failed to persist intro outcome: {e}");
-        }
-    }
-
-    /// Save the wizard's Structured-view default where the Daemon reads it. The
-    /// choice is explicit: the page preselects the saved default, so a different
-    /// row is the user asking for that default. The Daemon applies the same
-    /// `[acp] allowed_agents` and model rules `aoe setup` sends it.
-    ///
-    /// The agent is held here rather than seeded into the new-session dialog: a
-    /// creation that raced this write would submit no model override, resolve
-    /// the defaults it replaces, and launch the bundled adapter on its direct
-    /// provider instead of the gateway the wizard configured. New sessions are
-    /// refused until the write lands, and [`Self::take_intro_acp_save`] seeds the
-    /// agent once it does.
-    fn save_intro_acp_default(
-        &mut self,
-        agent: String,
-        gateway_credential: Option<crate::acp::quickstart::GatewayCredential>,
-    ) {
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            // No runtime means no write to wait for, so nothing may seed the
-            // first session either.
-            self.report_intro_acp_failure("the Daemon could not be reached".to_string());
-            return;
-        };
-        let seed = agent.clone();
-        let outcome = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let slot = std::sync::Arc::clone(&outcome);
-        runtime.spawn(async move {
-            let body = serde_json::json!({
-                "agent": agent,
-                "explicit": true,
-                "gateway_credential": gateway_credential,
-            });
-            let saved = async {
-                let endpoint = crate::acp::client::locate_daemon()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                crate::acp::client::HttpClient::new(endpoint)
-                    .map_err(|e| e.to_string())?
-                    .mutate(reqwest::Method::POST, "/api/acp/quickstart", Some(body))
-                    .await
-                    .map(drop)
-                    .map_err(|e| e.to_string())
-            }
-            .await;
-            if let Err(error) = &saved {
-                tracing::warn!(
-                    target: "tui.input",
-                    "Failed to persist the wizard's ACP default: {error}"
-                );
-            }
-            *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(saved);
-        });
-        self.intro_acp_save = Some(super::IntroAcpSave {
-            agent: seed,
-            outcome,
-        });
-    }
-
-    /// Whether the wizard's ACP default is still being written. A creation
-    /// admitted now would submit no model override and resolve the defaults that
-    /// write replaces, so it waits for the answer instead.
-    fn intro_acp_save_pending(&self) -> bool {
-        self.intro_acp_save.is_some()
-    }
-
-    /// Refuse a creation while the wizard's ACP default is unsaved, saying why.
-    /// Returns whether the caller was refused.
-    fn refuse_while_intro_acp_save_pending(&mut self) -> bool {
-        if !self.intro_acp_save_pending() {
-            return false;
-        }
-        self.info_dialog = Some(InfoDialog::new(
-            "Please Wait",
-            "The structured view default the wizard picked is still being saved. \
-             Start a session once it lands.",
-        ));
-        true
-    }
-
-    /// The wizard save's answer, once the Daemon gives it. A saved default is
-    /// what enables the first-session seed; a failed one is shown and the seed
-    /// stays off, so the new-session dialog never claims a default the config
-    /// does not hold. Returns whether anything changed for the renderer.
-    pub(in crate::tui) fn take_intro_acp_save(&mut self) -> bool {
-        let answered = self.intro_acp_save.as_ref().and_then(|save| {
-            save.outcome
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take()
-        });
-        let Some(answered) = answered else {
-            return false;
-        };
-        let agent = self.intro_acp_save.take().map(|save| save.agent);
-        match answered {
-            Ok(()) => self.remember_first_session_agent(agent.as_deref()),
-            Err(error) => self.report_intro_acp_failure(error),
-        }
-        true
-    }
-
-    /// Report a wizard ACP write that did not land. The wizard page it came from
-    /// is already closed, so the failure has to surface where the user can act.
-    fn report_intro_acp_failure(&mut self, error: String) {
-        self.info_dialog = Some(InfoDialog::sized_to_fit(
-            "Structured View Not Configured",
-            &format!(
-                "The default agent the wizard picked was not saved: {error}\n\n\
-                 Run `aoe setup` to configure it, or pick the agent in the \
-                 new-session dialog."
-            ),
-        ));
     }
 }
 
@@ -873,13 +713,6 @@ impl HomeView {
         self.preview_area.contains(Position::from((col, row)))
     }
 
-    /// Drain a theme name queued by intro-dialog clicks. `App` calls this after
-    /// `handle_dialog_click` and dispatches `Action::SetTheme`, so the live preview
-    /// applies through the same path as the keyboard route.
-    pub fn take_pending_intro_theme(&mut self) -> Option<String> {
-        self.pending_intro_theme.take()
-    }
-
     /// The diff pane, or the whole screen while a diff modal is open.
     pub fn hit_diff(&self, col: u16, row: u16) -> bool {
         self.diff_view.as_ref().is_some_and(DiffView::has_modal)
@@ -1101,6 +934,88 @@ impl HomeView {
             self.open_tips_dialog();
         }
         hit
+    }
+
+    /// The running web dashboard's URL, for the header link and the palette. None during a
+    /// runtime takeover, where the Serve key does nothing either.
+    pub(super) fn web_dashboard_link(&self) -> Option<&str> {
+        let connected = self.sidebar_source == crate::tui::session_feed::SidebarSource::Daemon;
+        if !self.serve_running || !connected || web_plugin_disabled() {
+            return None;
+        }
+        self.serve_url.as_deref()
+    }
+
+    /// Open the web dashboard in the browser. The flash never names the URL, which can
+    /// carry the token.
+    pub(super) fn open_web_dashboard(&mut self) {
+        let Some(url) = self.web_dashboard_link().map(str::to_owned) else {
+            return;
+        };
+        let status = match crate::util::open_url::open_url(&url) {
+            Ok(()) => "opened the web dashboard".to_owned(),
+            Err(e) => {
+                crate::tui::clipboard::copy_to_clipboard(&url);
+                format!("{e}; copied the web dashboard link")
+            }
+        };
+        self.flash_status(status);
+    }
+
+    /// Whether the sidebar header's web link takes clicks and shows hover; gated like the
+    /// tips badge.
+    pub(super) fn web_link_clickable(&self) -> bool {
+        !self.has_non_live_send_overlay() && self.diff_view.is_none()
+    }
+
+    /// Click on the sidebar header's web link.
+    pub fn handle_web_link_click(&mut self, col: u16, row: u16) -> bool {
+        if !self.web_link_clickable() {
+            return false;
+        }
+        let hit = self
+            .web_link_rect
+            .is_some_and(|r| r.contains(Position::from((col, row))));
+        if hit {
+            self.open_web_dashboard();
+        }
+        hit
+    }
+
+    /// Whether a bare `c` runs something on Home in some state, so a one-line prompt can't
+    /// offer it.
+    pub(super) fn home_takes_char(&self, c: char) -> bool {
+        let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        self.match_tool_hotkey(&key).is_some()
+            || bindings::binds_chord_in_any_context(&key, self.strict_hotkeys)
+            || bindings::resolve_action(&key, self.strict_hotkeys, &self.bindings_ctx(false))
+                .is_some()
+    }
+
+    /// Click on the usage-count line's `+ share` or `- no`, answering it like the key.
+    pub fn handle_telemetry_ask_click(&mut self, col: u16, row: u16) -> bool {
+        if self.has_non_live_send_overlay() {
+            return false;
+        }
+        let Some(opt_in) = crate::tui::dialogs::hit(&self.telemetry_ask_targets, col, row) else {
+            return false;
+        };
+        self.answer_telemetry_ask(opt_in);
+        true
+    }
+
+    pub fn handle_setting_notice_click(&mut self, col: u16, row: u16) -> bool {
+        if self.has_non_live_send_overlay() {
+            return false;
+        }
+        let Some(dismiss) = self.setting_notice_dismiss else {
+            return false;
+        };
+        if !crate::tui::dialogs::contains(dismiss, col, row) {
+            return false;
+        }
+        self.dismiss_setting_notice();
+        true
     }
 
     /// Cancel gestures tied to old screen coordinates before moving the sidebar.
@@ -1869,34 +1784,9 @@ impl HomeView {
         // The confirm dialog floats over settings, so it wins click routing the same way
         // the keyboard path checks `settings_close_confirm` before `settings_view`;
         // otherwise a click on Yes / No goes into settings and never reaches the modal.
-        if let Some(dialog) = &mut self.intro_dialog {
-            let click = dialog.handle_click(col, row);
-            let preview = dialog.take_pending_preview();
-            if let Some(url) = dialog.take_pending_link() {
-                self.open_link(url);
-            }
-            if let Some(result) = click {
-                match result {
-                    DialogResult::Continue => {}
-                    DialogResult::Cancel => {
-                        self.intro_dialog = None;
-                    }
-                    DialogResult::Submit(outcome) => {
-                        self.intro_dialog = None;
-                        // The seed waits for the Daemon to confirm the write.
-                        self.apply_intro_outcome(&outcome);
-                        // No pending_intro_theme: the live preview already applied
-                        // the chosen theme, and re-applying would force a
-                        // `clear_terminal` close-flash. Same as the keyboard Submit.
-                    }
-                }
-                if let Some(name) = preview {
-                    self.pending_intro_theme = Some(name);
-                }
-                return true;
-            }
-            if let Some(name) = preview {
-                self.pending_intro_theme = Some(name);
+        if let Some(dialog) = &mut self.welcome_dialog {
+            if let Some(result) = dialog.handle_click(col, row) {
+                self.pending_dialog_click_action = self.apply_welcome_result(result);
             }
             return true;
         }
@@ -1942,6 +1832,36 @@ impl HomeView {
         }
         // These follow-ups to a new-session submit float over the still-open
         // dialog, so they route first, matching `handle_key`.
+        if let Some(offer) = self
+            .extension_install_dialog
+            .as_ref()
+            .map(|dialog| dialog.offer().clone())
+        {
+            let result = self
+                .extension_install_dialog
+                .as_mut()
+                .and_then(|dialog| dialog.handle_click(col, row));
+            if let Some(result) = result {
+                let data = self.pending_extension_install_data.take();
+                match result {
+                    DialogResult::Continue => {}
+                    // Skipping is an answer, not a cancelled session.
+                    DialogResult::Cancel => {
+                        self.extension_install_dialog = None;
+                        if let Some(data) = data {
+                            self.record_extension_skip(&offer, data);
+                        }
+                    }
+                    DialogResult::Submit(_) => {
+                        self.extension_install_dialog = None;
+                        if let Some(data) = data {
+                            self.install_companion_extension(&offer, data);
+                        }
+                    }
+                }
+            }
+            return true;
+        }
         if let Some(dialog) = &self.hooks_install_dialog {
             if let Some(result) = dialog.handle_click(col, row) {
                 match result {
@@ -1958,7 +1878,7 @@ impl HomeView {
                                 self.hooks_install_dialog = None;
                                 if let Some(data) = self.pending_hooks_install_data.take() {
                                     self.pending_dialog_click_action =
-                                        self.maybe_confirm_volume_ignores_globs(data);
+                                        self.offer_companion_extension(data);
                                 }
                             }
                             Err(e) => {
@@ -2125,23 +2045,20 @@ impl HomeView {
             }
             return true;
         }
-        if let Some(dialog) = &self.telemetry_consent_dialog {
-            if let Some(result) = dialog.handle_click(col, row) {
-                let opt_in = match result {
-                    DialogResult::Submit(opt_in) => Some(opt_in),
-                    DialogResult::Cancel => Some(false),
-                    DialogResult::Continue => None,
-                };
-                if let Some(opt_in) = opt_in {
-                    self.telemetry_consent_dialog = None;
-                    crate::tui::telemetry::set_consent(opt_in);
-                }
-            }
-            return true;
-        }
         if let Some(dialog) = &mut self.snooze_duration_dialog {
             if let Some(DialogResult::Submit(minutes)) = dialog.handle_click(col, row) {
                 self.submit_snooze_duration(minutes);
+            }
+            return true;
+        }
+        if self.session_filter_dialog.is_some() {
+            let result = self
+                .session_filter_dialog
+                .as_mut()
+                .map(|dialog| dialog.handle_click(col, row));
+            self.sync_session_filter();
+            if !matches!(result, Some(DialogResult::Continue)) {
+                self.close_session_filter();
             }
             return true;
         }
@@ -2206,6 +2123,11 @@ impl HomeView {
             return true;
         }
         if let Some(dialog) = &mut self.sandbox_login_dialog {
+            let key = dialog.handle_click(col, row);
+            self.press_dialog_key(key);
+            return true;
+        }
+        if let Some(dialog) = &mut self.mcp_login_dialog {
             let key = dialog.handle_click(col, row);
             self.press_dialog_key(key);
             return true;
@@ -2342,16 +2264,55 @@ impl HomeView {
         false
     }
 
+    /// Act on the first-run welcome. Any answer, even Skip, ends first run on both surfaces
+    /// through the Daemon's setup record; Start opens the new-session form or hands off to
+    /// the dashboard.
+    pub(super) fn apply_welcome_result(&mut self, result: DialogResult<Surface>) -> Option<Action> {
+        if matches!(result, DialogResult::Continue) {
+            return None;
+        }
+        self.welcome_dialog = None;
+        // The gate reads the local state file, so the answer sticks even if the Daemon
+        // misses the setup patches below.
+        if let Err(e) = update_app_state(|state| state.has_seen_welcome = true) {
+            tracing::warn!(target: "tui.input", error = %e, "Failed to mark the welcome answered");
+        }
+        let DialogResult::Submit(surface) = result else {
+            crate::tui::first_run::report(serde_json::json!({ "deferred": true }));
+            return None;
+        };
+        let project_path = std::env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        match surface {
+            Surface::Terminal => {
+                crate::tui::first_run::report_terminal_pick(project_path);
+                self.open_new_session_dialog();
+                None
+            }
+            Surface::Browser => {
+                self.browser_handoff = Some(crate::tui::first_run::BrowserHandoff { project_path });
+                Some(Action::Quit)
+            }
+        }
+    }
+
     /// Act on a new-session dialog result, from a key or a click.
     fn apply_new_dialog_result(&mut self, result: DialogResult<NewSessionData>) -> Option<Action> {
         match result {
             DialogResult::Continue => None,
             DialogResult::Cancel => {
+                // A cancelled form drops a pending offer request or a sent answer;
+                // its result must not create a session.
+                self.pending_extension_offer = None;
+                self.pending_extension_decision = None;
                 // If creation is pending, mark it as cancelled
                 if self.is_creation_pending() {
                     self.cancel_creation();
                 } else {
-                    self.new_dialog = None;
+                    if let Some(dialog) = self.new_dialog.take() {
+                        dialog.remember_choices();
+                    }
                     // Backing out of `n` with a selection is the most contextual
                     // moment for the new-from-selection tip; queue it (a no-op until
                     // earned). Submit skips the pop so creation isn't interrupted and
@@ -2360,6 +2321,8 @@ impl HomeView {
                 }
                 None
             }
+            // The creation already continues once the sent answer is saved.
+            DialogResult::Submit(_) if self.pending_extension_decision.is_some() => None,
             DialogResult::Submit(data) => {
                 // Check if the tool uses hooks and user hasn't acknowledged yet
                 let tool_name = if data.tool.is_empty() {
@@ -2381,7 +2344,7 @@ impl HomeView {
                     data.command_override.clone()
                 };
                 let config = crate::session::config::load_config().ok().flatten();
-                let hooks_enabled = resolved_config.session.agent_status_hooks;
+                let hooks_enabled = resolved_config.session.agent_hooks;
                 let acknowledged = config
                     .as_ref()
                     .map(|c| c.app_state.has_acknowledged_agent_hooks)
@@ -2414,7 +2377,7 @@ impl HomeView {
                     return None;
                 }
 
-                self.maybe_confirm_volume_ignores_globs(data)
+                self.offer_companion_extension(data)
             }
         }
     }
@@ -2577,7 +2540,9 @@ impl HomeView {
                         ConfirmDialog::new(
                             "Turn on auto start",
                             &format!(
-                                "Auto start launches an agent on text written by others (issue and PR content) with no human check.{yolo}\n\nRight away, and after each refresh, this kind's suggestions start with their preset, up to 3 per refresh and once each. A suggestion with no single Start project, or whose hooks need a review, stays a normal suggestion with a note.\n\nTurn it on?"
+                                "Auto start launches an agent on text written by others (issue and PR content) with no human check.{yolo}\n\nRight away and from each refresh, this kind's suggestions start with their preset: up to {cap} per refresh, and {in_flight} running at once in a project. One with no single Start project, or whose hooks need a review, stays a suggestion with a note.\n\nTurn it on?",
+                                cap = crate::plugin::suggestions::DEFAULT_CAP,
+                                in_flight = crate::plugin::suggestions::DEFAULT_IN_FLIGHT,
                             ),
                             "suggestion_auto_start",
                         )
@@ -2678,6 +2643,7 @@ impl HomeView {
                 }
                 SettingsAction::Close => {
                     self.settings_view = None;
+                    self.drop_telemetry_ask_if_answered();
                     // Refresh config-dependent state in case settings changed
                     self.refresh_from_config(crate::tui::home::ConfigRefreshOrigin::Interactive);
                     // Reload the theme from the global config (theme is a global
@@ -2748,37 +2714,10 @@ impl HomeView {
             return None;
         }
 
-        // Intro and changelog dialogs take priority. Intro live-previews themes as the
-        // cursor moves, so drain any queued preview and emit it as `Action::SetTheme`,
-        // letting the root App switch without round-tripping through settings.
-        if let Some(dialog) = &mut self.intro_dialog {
+        // The welcome and changelog dialogs take priority.
+        if let Some(dialog) = &mut self.welcome_dialog {
             let result = dialog.handle_key(key);
-            let preview = dialog.take_pending_preview();
-            match result {
-                DialogResult::Continue => {
-                    if let Some(name) = preview {
-                        return Some(Action::SetTheme(name));
-                    }
-                    return None;
-                }
-                DialogResult::Cancel => {
-                    self.intro_dialog = None;
-                    if let Some(name) = preview {
-                        return Some(Action::SetTheme(name));
-                    }
-                    return None;
-                }
-                DialogResult::Submit(outcome) => {
-                    self.intro_dialog = None;
-                    // The seed waits for the Daemon to confirm the write.
-                    self.apply_intro_outcome(&outcome);
-                    // No SetTheme dispatch: the live preview already applied the theme
-                    // on the picker page, and re-dispatching would re-trigger
-                    // `set_theme -> needs_redraw`, forcing the close-flash
-                    // `clear_terminal` on the next loop iteration.
-                    return None;
-                }
-            }
+            return self.apply_welcome_result(result);
         }
 
         if let Some(dialog) = &mut self.changelog_dialog {
@@ -2786,23 +2725,6 @@ impl HomeView {
                 DialogResult::Continue => {}
                 DialogResult::Cancel | DialogResult::Submit(_) => {
                     self.changelog_dialog = None;
-                }
-            }
-            return None;
-        }
-
-        if let Some(dialog) = &mut self.telemetry_consent_dialog {
-            match dialog.handle_key(key) {
-                DialogResult::Continue => {}
-                DialogResult::Submit(opt_in) => {
-                    self.telemetry_consent_dialog = None;
-                    crate::tui::telemetry::set_consent(opt_in);
-                }
-                // Cancel can't be produced by this dialog (Esc maps to a
-                // decline), but treat it as a decline for completeness.
-                DialogResult::Cancel => {
-                    self.telemetry_consent_dialog = None;
-                    crate::tui::telemetry::set_consent(false);
                 }
             }
             return None;
@@ -2909,6 +2831,18 @@ impl HomeView {
             }
         }
 
+        if self.session_filter_dialog.is_some() {
+            let result = self
+                .session_filter_dialog
+                .as_mut()
+                .map(|dialog| dialog.handle_key(key));
+            self.sync_session_filter();
+            if !matches!(result, Some(DialogResult::Continue)) {
+                self.close_session_filter();
+            }
+            return None;
+        }
+
         // Handle other dialog input
         if self.show_help {
             match key.code {
@@ -2941,6 +2875,28 @@ impl HomeView {
             return None;
         }
 
+        if let Some(dialog) = &mut self.extension_install_dialog {
+            let result = dialog.handle_key(key);
+            let offer = dialog.offer().clone();
+            match result {
+                DialogResult::Continue => {}
+                // Skipping is an answer, not a cancelled session.
+                DialogResult::Cancel => {
+                    self.extension_install_dialog = None;
+                    if let Some(data) = self.pending_extension_install_data.take() {
+                        self.record_extension_skip(&offer, data);
+                    }
+                }
+                DialogResult::Submit(_) => {
+                    self.extension_install_dialog = None;
+                    if let Some(data) = self.pending_extension_install_data.take() {
+                        self.install_companion_extension(&offer, data);
+                    }
+                }
+            }
+            return None;
+        }
+
         if let Some(dialog) = &mut self.hooks_install_dialog {
             match dialog.handle_key(key) {
                 DialogResult::Continue => {}
@@ -2955,7 +2911,7 @@ impl HomeView {
                         Ok(()) => {
                             self.hooks_install_dialog = None;
                             if let Some(data) = self.pending_hooks_install_data.take() {
-                                return self.maybe_confirm_volume_ignores_globs(data);
+                                return self.offer_companion_extension(data);
                             }
                         }
                         Err(e) => tracing::warn!(target: "tui.input", "Failed to save config: {e}"),
@@ -3137,6 +3093,24 @@ impl HomeView {
                 DialogResult::Continue => {}
                 DialogResult::Cancel => self.close_sandbox_login(),
                 DialogResult::Submit(request) => self.run_sandbox_login_request(request),
+            }
+            return None;
+        }
+
+        if let Some(dialog) = &mut self.mcp_login_dialog {
+            match dialog.handle_key(key) {
+                DialogResult::Continue => {}
+                DialogResult::Cancel => {
+                    dialog.abandon();
+                    self.mcp_login_dialog = None;
+                }
+                DialogResult::Submit(crate::tui::dialogs::McpLoginRequest::CopyLink) => {
+                    if let Some(url) = dialog.url().map(crate::cli::mcp::printable) {
+                        crate::tui::clipboard::copy_to_clipboard(&url);
+                        self.flash_status("copied the login link");
+                    }
+                }
+                DialogResult::Submit(request) => dialog.dispatch(request),
             }
             return None;
         }
@@ -3635,8 +3609,10 @@ impl HomeView {
                 SidebarPosition::Right => self.shrink_list(),
             },
             KeyCode::Left | KeyCode::Char('h') => self.collapse_group_at_cursor(),
+            // Only Right enters the suggestions pane: with `l` too, `h` looked like the
+            // way back out but toggles the row instead. Tab and Enter also enter.
             KeyCode::Right | KeyCode::Char('l') => {
-                if self.focus_suggestions_pane() {
+                if key.code == KeyCode::Right && self.focus_suggestions_pane() {
                     return None;
                 }
                 if let Some(Item::Group {
@@ -3648,6 +3624,29 @@ impl HomeView {
                         self.toggle_group_collapsed(&path);
                     }
                 }
+            }
+            // After the registry, so a user binding on `+` or `-` still wins. Only a
+            // question on screen takes an answer.
+            KeyCode::Char(c @ ('+' | '-'))
+                if self.telemetry_ask
+                    && !self.telemetry_ask_targets.is_empty()
+                    && !self.home_takes_char(c)
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.answer_telemetry_ask(c == '+');
+            }
+            // After the registry, so a user binding on `.` still wins. Only a line on
+            // screen takes the key.
+            KeyCode::Char('.')
+                if self.setting_notice_dismiss.is_some()
+                    && !self.home_takes_char('.')
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.dismiss_setting_notice();
             }
             // Strict-mode typing guard: a bare lowercase letter bound to nothing opens
             // the compose dialog pre-filled with that character (the
@@ -3763,6 +3762,7 @@ impl HomeView {
                     | ActionId::Plugins
                     | ActionId::Skills
                     | ActionId::SandboxLogin
+                    | ActionId::McpLogin
                     | ActionId::Update
                     | ActionId::ToggleArchive
                     | ActionId::Delete
@@ -3771,6 +3771,8 @@ impl HomeView {
                     | ActionId::TogglePreviewInfo
                     | ActionId::ToggleHideStopped
                     | ActionId::ToggleNeedsYou
+                    | ActionId::SessionFilter
+                    | ActionId::ClearSessionFilter
                     | ActionId::ToggleDiagnostics
                     | ActionId::OpenSystemHealth
                     | ActionId::SortPicker
@@ -3784,6 +3786,7 @@ impl HomeView {
                     | ActionId::PreviewScrollUp
                     | ActionId::PreviewScrollDown
                     | ActionId::DismissUpdateBanner
+                    | ActionId::CancelImagePull
                     | ActionId::Activate
             )
         {
@@ -3909,7 +3912,8 @@ impl HomeView {
             ActionId::Profiles => self.show_profile_picker(),
             ActionId::Projects => {
                 let profile = self.config_profile();
-                self.projects_dialog = Some(ProjectsDialog::new(&profile));
+                self.projects_dialog =
+                    Some(ProjectsDialog::new(&profile).with_tools(&self.dialog_tools()));
             }
             ActionId::Plugins => {
                 self.plugin_manager_dialog = Some(crate::tui::dialogs::PluginManagerDialog::new());
@@ -3918,6 +3922,11 @@ impl HomeView {
                 self.skills_manager_dialog = Some(crate::tui::dialogs::SkillsManagerDialog::new());
             }
             ActionId::SandboxLogin => self.open_sandbox_login(),
+            ActionId::McpLogin => {
+                self.mcp_login_dialog = Some(crate::tui::dialogs::McpLoginDialog::open(
+                    self.active_profile.clone(),
+                ));
+            }
             ActionId::Restart => self.open_restart_dialog(),
             ActionId::Update => return self.run_update(update_info),
             ActionId::ToggleArchive => {
@@ -3967,6 +3976,8 @@ impl HomeView {
             ActionId::ToggleSplitTerminal => self.toggle_split_terminal(),
             ActionId::ToggleHideStopped => self.toggle_hide_stopped_in_groups(),
             ActionId::ToggleNeedsYou => self.toggle_needs_you_only(),
+            ActionId::SessionFilter => self.open_session_filter(),
+            ActionId::ClearSessionFilter => self.clear_session_filter(),
             ActionId::ToggleDiagnostics => self.toggle_diagnostics(),
             ActionId::OpenSystemHealth => self.open_system_health(),
             ActionId::SortPicker => self.show_sort_picker(),
@@ -4007,16 +4018,13 @@ impl HomeView {
                     self.preview_explicit_tail = self.preview_scroll_offset == 0;
                 }
             }
-            // `App` handles the chord before the home view sees it.
-            ActionId::DismissUpdateBanner => {}
+            // `App` handles these chords before the home view sees them.
+            ActionId::DismissUpdateBanner | ActionId::CancelImagePull => {}
         }
         None
     }
 
     fn open_new_from_selection(&mut self) {
-        if self.refuse_while_intro_acp_save_pending() {
-            return;
-        }
         if self.creating_stub_id.is_some() {
             self.info_dialog = Some(InfoDialog::new(
                 "Please Wait",
@@ -4028,7 +4036,7 @@ impl HomeView {
         // nothing to create, so point at setup instead. Keeps `'N'` and the group menu's
         // New Session in step with `'n'` and the empty-sidebar menu.
         let tools = self.dialog_tools();
-        if !tools.any_available() {
+        if !tools.any_in_profiles() {
             self.show_no_agents();
             return;
         }
@@ -4082,10 +4090,11 @@ impl HomeView {
                 list_profiles_for_display().unwrap_or_else(|_| vec![current_profile.clone()]);
             let mut dialog =
                 NewSessionDialog::new(tools, existing_groups, &current_profile, profiles);
-            seed_wizard_agent(self.first_session_agent.as_deref(), &mut dialog);
-            let has_prefilled_path = prefill_path.is_some();
+            dialog.set_recent_sessions(self.instances());
+            // With the path known, the user lands on naming the session.
             if let Some(path) = prefill_path {
                 dialog.set_path(path);
+                dialog.focus_title();
             }
             if let Some(group) = prefill_group {
                 dialog.set_group(group);
@@ -4097,12 +4106,6 @@ impl HomeView {
                 .and_then(|id| self.get_instance(id))
             {
                 dialog.inherit_session(inst);
-            }
-            // Skip to the title whenever the path is genuinely prefilled, inherited or
-            // borrowed, so the user lands on naming. Only an empty group leaves focus on
-            // the default cwd to be confirmed.
-            if has_prefilled_path {
-                dialog.focus_title();
             }
             self.new_dialog = Some(dialog);
             // The user just used N, so they've discovered it; suppress the tip
@@ -4258,7 +4261,7 @@ impl HomeView {
             ));
             return;
         }
-        if !self.available_tools.any_available() {
+        if !self.available_tools.any_in_profiles() {
             self.show_no_agents();
             return;
         }
@@ -4376,6 +4379,7 @@ impl HomeView {
             &current_profile,
             profiles,
         );
+        dialog.set_recent_sessions(self.instances());
         dialog.set_path(repo_path);
         if !group_path.is_empty() {
             dialog.set_group(group_path);
@@ -4827,6 +4831,7 @@ impl HomeView {
             session_selected: self.selected_session.is_some(),
             project_group_selected: self.project_group_at_cursor().is_some(),
             preview_scroll: live_send || (self.selected_is_trashed() && !self.system_health_open),
+            session_filter_active: self.sessions_filter.is_active(),
         }
     }
 
@@ -4962,6 +4967,17 @@ impl HomeView {
             });
         }
 
+        if self.web_dashboard_link().is_some() {
+            entries.push(PaletteCommand {
+                id: "open-web-dashboard",
+                title: "Open web dashboard".to_string(),
+                group: PaletteGroup::Actions,
+                keywords: vec!["web", "dashboard", "browser", "serve"],
+                hotkey: String::new(),
+                payload: PaletteAction::OpenWebDashboard,
+            });
+        }
+
         self.command_palette = Some(CommandPaletteDialog::new(entries));
     }
 
@@ -5019,6 +5035,10 @@ impl HomeView {
             PaletteAction::ToolSession(tool_name) => self.activate_tool(tool_name, false),
             PaletteAction::OpenLink(url) => {
                 self.open_link(&url);
+                None
+            }
+            PaletteAction::OpenWebDashboard => {
+                self.open_web_dashboard();
                 None
             }
             PaletteAction::Cheat(message) => Some(Action::SetTransientStatus(message)),
@@ -5378,6 +5398,7 @@ impl HomeView {
             }
         }
         self.sync_needs_you_kept();
+        self.sync_sessions_filter_kept();
         if self.selected_is_trashed() {
             self.exit_live_send_if_active();
         }
@@ -5728,13 +5749,10 @@ impl HomeView {
                 return true;
             }
         }
-        let Some(id) = self.selected_session.as_deref() else {
+        let Some(lease) = self.session_feed.native_input_lease() else {
             return false;
         };
-        let Some(lease) = self.session_feed.preview_input_lease(id, target) else {
-            return false;
-        };
-        live_send::send_key_oneshot(lease, key)
+        live_send::send_key_oneshot(target, key, lease)
     }
 
     /// The previewed agent's cursor when a mouse button event over the preview should go
@@ -6166,14 +6184,21 @@ impl HomeView {
                     super::Item::Session { id, .. } => self.session_switch_view_target(id),
                     _ => None,
                 };
-                ContextMenuDialog::for_session(
+                let menu = ContextMenuDialog::for_session(
                     anchor,
                     is_archived,
                     snooze,
                     unread,
                     can_fork,
                     switch_view,
-                )
+                );
+                match &self.flat_items[idx] {
+                    super::Item::Session { id, .. } => match self.get_instance(id) {
+                        Some(inst) => menu.with_mcp_access(id, inst.mcp_access),
+                        None => menu,
+                    },
+                    _ => menu,
+                }
             });
             return true;
         }
@@ -6232,6 +6257,10 @@ impl HomeView {
     /// site.
     pub(super) fn dispatch_context_menu_action(&mut self, action: ContextMenuAction) {
         let menu = self.context_menu.take();
+        let reach_target = menu
+            .as_ref()
+            .and_then(ContextMenuDialog::reach_target)
+            .map(str::to_owned);
         if let Some(target) = menu.as_ref().and_then(ContextMenuDialog::session_target) {
             let valid = target
                 .epoch
@@ -6307,6 +6336,15 @@ impl HomeView {
             // from selection" path: a session row prefills its own repo path and group, a
             // group row borrows a member's, as `'N'` does.
             ContextMenuAction::NewFromSelection => self.open_new_from_selection(),
+            ContextMenuAction::SetMcpAccess(level) => {
+                let result = match reach_target {
+                    Some(id) => self.set_mcp_access_for(id, level),
+                    None => Ok(()),
+                };
+                if let Err(e) = result {
+                    self.info_dialog = Some(InfoDialog::new("Reach not changed", &e.to_string()));
+                }
+            }
             ContextMenuAction::Fork => self.open_fork_from_selection(),
             ContextMenuAction::SwitchView => self.prompt_switch_view_for_selected(),
             ContextMenuAction::OpenSortPicker => self.show_sort_picker(),
@@ -6362,9 +6400,6 @@ impl HomeView {
     /// The dialog itself, for a toolset already resolved: the gate has to see
     /// the bundled adapter the dialog can offer, not only the native tools.
     pub(super) fn open_new_session_dialog_with(&mut self, tools: crate::tmux::AvailableTools) {
-        if self.refuse_while_intro_acp_save_pending() {
-            return;
-        }
         if self.creating_stub_id.is_some() {
             self.info_dialog = Some(InfoDialog::new(
                 "Please Wait",
@@ -6372,7 +6407,7 @@ impl HomeView {
             ));
             return;
         }
-        if !tools.any_available() {
+        if !tools.any_in_profiles() {
             self.show_no_agents();
             return;
         }
@@ -6387,7 +6422,7 @@ impl HomeView {
         let profiles =
             list_profiles_for_display().unwrap_or_else(|_| vec![current_profile.clone()]);
         let mut dialog = NewSessionDialog::new(tools, existing_groups, &current_profile, profiles);
-        seed_wizard_agent(self.first_session_agent.as_deref(), &mut dialog);
+        dialog.set_recent_sessions(self.instances());
         self.new_dialog = Some(dialog);
     }
 
@@ -7194,10 +7229,10 @@ impl HomeView {
         if let Some(dialog) = &mut self.update_confirm_dialog {
             overlay_changed |= dialog.handle_hover(col, row);
         }
-        if let Some(dialog) = &mut self.telemetry_consent_dialog {
+        if let Some(dialog) = &mut self.snooze_duration_dialog {
             overlay_changed |= dialog.handle_hover(col, row);
         }
-        if let Some(dialog) = &mut self.snooze_duration_dialog {
+        if let Some(dialog) = &mut self.session_filter_dialog {
             overlay_changed |= dialog.handle_hover(col, row);
         }
         if let Some(dialog) = &mut self.no_agents_dialog {
@@ -7225,6 +7260,9 @@ impl HomeView {
             overlay_changed |= dialog.handle_hover(col, row);
         }
         if let Some(dialog) = &mut self.sandbox_login_dialog {
+            overlay_changed |= dialog.handle_hover(col, row);
+        }
+        if let Some(dialog) = &mut self.mcp_login_dialog {
             overlay_changed |= dialog.handle_hover(col, row);
         }
         if let Some(dialog) = &mut self.new_group_dialog {
@@ -7269,7 +7307,7 @@ impl HomeView {
         if let Some(palette) = &mut self.command_palette {
             overlay_changed |= palette.handle_hover(col, row);
         }
-        if let Some(dialog) = &mut self.intro_dialog {
+        if let Some(dialog) = &mut self.welcome_dialog {
             overlay_changed |= dialog.handle_hover(col, row);
         }
         if let Some(dialog) = &mut self.info_dialog {
@@ -7309,10 +7347,18 @@ impl HomeView {
         let badge_changed = badge_hover != self.tips_badge_hovered;
         self.tips_badge_hovered = badge_hover;
 
+        // Tracked under overlays too, so the highlight is right the instant one closes;
+        // `render_web_link` paints it only while the link is clickable.
+        let web_link_changed = self
+            .web_link_hover
+            .update(col, row, self.web_link_rect.as_slice())
+            && self.web_link_clickable();
+
         overlay_changed
             || footer_changed
             || diagnostics_changed
             || badge_changed
+            || web_link_changed
             || prev_idx != new_idx
     }
 
@@ -7438,6 +7484,10 @@ impl HomeView {
             dialog.handle_paste(text);
             return;
         }
+        // The welcome has no text field; a paste over it goes nowhere.
+        if self.welcome_dialog.is_some() {
+            return;
+        }
         if let Some(ref mut dialog) = self.rename_dialog {
             dialog.handle_paste(text);
             return;
@@ -7447,6 +7497,10 @@ impl HomeView {
             return;
         }
         if let Some(ref mut dialog) = self.sandbox_login_dialog {
+            dialog.handle_paste(text);
+            return;
+        }
+        if let Some(ref mut dialog) = self.mcp_login_dialog {
             dialog.handle_paste(text);
             return;
         }
@@ -7496,7 +7550,7 @@ impl HomeView {
     fn open_restart_dialog(&mut self) {
         // Match the new-session paths: bail with the no-agents modal when no tool is
         // installed, rather than opening a picker with an empty tool list.
-        if !self.available_tools.any_available() {
+        if !self.available_tools.any_in_profiles() {
             self.show_no_agents();
             return;
         }
@@ -7522,7 +7576,6 @@ impl HomeView {
         let current_extra_args = inst.extra_args.clone();
         let profiles =
             list_profiles_for_display().unwrap_or_else(|_| vec![current_profile.clone()]);
-        let tools: Vec<String> = self.available_tools.available_list().to_vec();
         self.session_dialog_target = self.selected_dialog_target();
         self.restart_dialog = Some(RestartDialog::new(
             &current_title,
@@ -7531,7 +7584,7 @@ impl HomeView {
             &current_command,
             &current_extra_args,
             profiles,
-            tools,
+            self.available_tools.clone(),
         ));
     }
 
@@ -7950,15 +8003,6 @@ impl HomeView {
     /// Deliberately does not restore the window's sizing: the new owner already resized
     /// the window, and `window-size latest` would stomp it.
     pub(in crate::tui) fn poll_live_send_takeover(&mut self) -> bool {
-        if let Some(error) = self
-            .live_send_worker
-            .as_ref()
-            .and_then(|worker| worker.take_input_error())
-        {
-            self.teardown_live_send();
-            self.info_dialog = Some(InfoDialog::new("Live send ended", &error));
-            return true;
-        }
         if !self
             .live_send_worker
             .as_ref()
@@ -8279,6 +8323,10 @@ impl HomeView {
             dialog.handle_paste(&s);
             return;
         }
+        if let Some(ref mut dialog) = self.mcp_login_dialog {
+            dialog.handle_paste(&s);
+            return;
+        }
         if let Some(ref mut dialog) = self.new_group_dialog {
             dialog.handle_paste(&s);
             return;
@@ -8305,9 +8353,14 @@ impl HomeView {
     /// `search_matches` keeps stale indices, and `n`/`N` jumps to the wrong sessions
     /// (#2676).
     pub(super) fn rebuild_flat_items(&mut self) {
+        let had_matches = !self.search_matches.is_empty();
         self.refresh_flat_items();
-        if !self.search_matches.is_empty() {
+        if !self.search_query.value().is_empty() {
             self.refresh_search_matches();
+            if !had_matches && !self.search_matches.is_empty() {
+                // The next `n` increments to the first restored match instead of skipping it.
+                self.search_match_index = self.search_matches.len() - 1;
+            }
         }
     }
 
@@ -8419,11 +8472,85 @@ impl HomeView {
         }
     }
 
+    /// Ask the Daemon for the agent's companion extension offer, then carry on
+    /// with the creation. An agent no plugin claims, or one the user already
+    /// answered for, creates the session without a prompt.
+    pub(super) fn offer_companion_extension(&mut self, data: NewSessionData) -> Option<Action> {
+        if let Some(dialog) = &mut self.new_dialog {
+            dialog.set_waiting_message(Some(
+                "Waiting for the Daemon's companion extension offer...",
+            ));
+        }
+        self.pending_extension_offer = Some(PendingExtensionOffer {
+            result: crate::tui::companion_extension::fetch_offer(
+                data.profile.clone(),
+                data.path.clone(),
+                data.tool.clone(),
+                data.sandbox,
+            ),
+            data,
+        });
+        None
+    }
+
+    /// Send the install answer to the Daemon. The outcome lands in `tick_dialog`;
+    /// a failure leaves every target as it was and does not stop the session.
+    pub(super) fn install_companion_extension(
+        &mut self,
+        offer: &crate::daemon::AgentExtensionOffer,
+        data: NewSessionData,
+    ) {
+        self.show_extension_waiting_message();
+        self.pending_extension_decision = Some(PendingExtensionDecision {
+            result: crate::tui::companion_extension::submit_decision(extension_decision(
+                offer,
+                &data,
+                crate::daemon::AgentExtensionAction::Install,
+            )),
+            display_name: offer.display_name.clone(),
+            is_update: offer.is_update,
+            installed: true,
+            data,
+        });
+    }
+
+    /// Send the skip answer to the Daemon so the offer is not repeated for this agent.
+    pub(super) fn record_extension_skip(
+        &mut self,
+        offer: &crate::daemon::AgentExtensionOffer,
+        data: NewSessionData,
+    ) {
+        self.show_extension_waiting_message();
+        self.pending_extension_decision = Some(PendingExtensionDecision {
+            result: crate::tui::companion_extension::submit_decision(extension_decision(
+                offer,
+                &data,
+                crate::daemon::AgentExtensionAction::Skip,
+            )),
+            display_name: offer.display_name.clone(),
+            is_update: false,
+            installed: false,
+            data,
+        });
+    }
+
+    /// Show the waiting line on the form while the Daemon saves the answer.
+    fn show_extension_waiting_message(&mut self) {
+        if let Some(dialog) = &mut self.new_dialog {
+            dialog.set_waiting_message(Some(
+                "Waiting for the Daemon to save the companion extension choice...",
+            ));
+        }
+    }
+
     /// Gate sandbox creation on a one-time confirmation when the resolved config has glob
     /// `volume_ignores`: those are expanded against the workspace at create time, a
     /// snapshot that won't shadow directories a build creates later inside the container
     /// (#2045). Shown once, unless acknowledged or no glob is configured.
-    fn maybe_confirm_volume_ignores_globs(&mut self, data: NewSessionData) -> Option<Action> {
+    pub(super) fn maybe_confirm_volume_ignores_globs(
+        &mut self,
+        data: NewSessionData,
+    ) -> Option<Action> {
         if data.sandbox && !Self::volume_ignores_globs_acknowledged() {
             if let Some(message) = Self::volume_ignores_glob_confirm_message(&data) {
                 self.volume_ignores_glob_dialog = Some(
@@ -8656,6 +8783,23 @@ impl HomeView {
             Some(c) => dialog.confirmed_by(c),
             None => dialog,
         }
+    }
+}
+
+/// The decision body for one offered extension and the creation it pauses.
+fn extension_decision(
+    offer: &crate::daemon::AgentExtensionOffer,
+    data: &NewSessionData,
+    action: crate::daemon::AgentExtensionAction,
+) -> crate::daemon::AgentExtensionDecision {
+    crate::daemon::AgentExtensionDecision {
+        plugin_id: offer.plugin_id.clone(),
+        plugin_version: offer.plugin_version.clone(),
+        tool: offer.tool.clone(),
+        profile: data.profile.clone(),
+        path: data.path.clone(),
+        targets: offer.targets.clone(),
+        action,
     }
 }
 
@@ -9003,6 +9147,7 @@ mod tests {
             sandbox: true,
             sandbox_image: "ubuntu:latest".to_string(),
             yolo_mode: false,
+            mcp_access: aoe_daemon_client::McpAccess::Inherit,
             extra_env: Vec::new(),
             hook_env: Vec::new(),
             extra_args: String::new(),

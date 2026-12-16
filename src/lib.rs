@@ -16,6 +16,7 @@ pub mod github;
 pub mod hooks;
 pub mod json_probe;
 pub mod logging;
+pub mod mcp_oauth;
 pub mod migrations;
 pub mod plugin;
 pub mod process;

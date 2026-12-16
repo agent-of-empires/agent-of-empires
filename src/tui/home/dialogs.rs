@@ -3,9 +3,16 @@
 use super::*;
 
 impl HomeView {
-    pub fn show_intro(&mut self, current_theme: &str) {
-        tracing::info!(target: "tui.dialog", dialog = "intro", "opening");
-        self.intro_dialog = Some(IntroDialog::new(current_theme, &self.detection));
+    pub fn show_welcome(&mut self) {
+        tracing::info!(target: "tui.dialog", dialog = "welcome", "opening");
+        // `aoe serve` refuses while the aoe.web plugin is disabled.
+        let browser = cfg!(feature = "web") && !super::input::web_plugin_disabled();
+        self.welcome_dialog = Some(WelcomeDialog::new(browser));
+    }
+
+    /// The browser handoff the welcome asked for, if any; the TUI runs it after it exits.
+    pub fn take_browser_handoff(&mut self) -> Option<crate::tui::first_run::BrowserHandoff> {
+        self.browser_handoff.take()
     }
 
     pub fn show_no_agents(&mut self) {
@@ -40,9 +47,58 @@ impl HomeView {
         self.changelog_dialog = Some(ChangelogDialog::new(from_version));
     }
 
-    pub fn show_telemetry_consent(&mut self) {
-        tracing::info!(target: "tui.dialog", dialog = "telemetry_consent", "opening");
-        self.telemetry_consent_dialog = Some(crate::tui::dialogs::TelemetryConsentDialog::new());
+    /// Show the usage-count question as a line on Home; it never takes keys Home binds.
+    pub fn ask_telemetry(&mut self) {
+        tracing::info!(target: "tui.dialog", dialog = "telemetry_ask", "opening");
+        self.telemetry_ask = true;
+    }
+
+    /// Show pending setting notices one at a time, oldest first. A key the schema lacks is
+    /// skipped here and left in `state.toml`.
+    pub fn show_setting_notices(&mut self, notices: Vec<crate::session::config::SettingNotice>) {
+        self.setting_notices = notices
+            .into_iter()
+            .filter(|notice| setting_notice_text(notice).is_some())
+            .collect();
+        if !self.setting_notices.is_empty() {
+            tracing::info!(target: "tui.dialog", dialog = "setting_notice", "opening");
+        }
+    }
+
+    pub(super) fn current_setting_notice_text(&self) -> Option<String> {
+        setting_notice_text(self.setting_notices.first()?)
+    }
+
+    pub(super) fn dismiss_setting_notice(&mut self) {
+        if self.setting_notices.is_empty() {
+            return;
+        }
+        self.setting_notice_dismiss = None;
+        let key = self.setting_notices.remove(0).key;
+        if let Err(error) = crate::session::config::update_app_state(|state| {
+            state.setting_notices.retain(|notice| notice.key != key);
+        }) {
+            tracing::warn!(target: "tui.home", %key, %error, "could not clear a dismissed setting notice");
+        }
+    }
+
+    /// Record the answer, unless Settings or the dashboard already gave one; the Daemon
+    /// marks the question answered either way.
+    pub(super) fn answer_telemetry_ask(&mut self, opt_in: bool) {
+        self.drop_telemetry_ask_if_answered();
+        if std::mem::take(&mut self.telemetry_ask) {
+            crate::tui::telemetry::set_consent(opt_in);
+        }
+    }
+
+    /// Settings and the dashboard can answer the question too, so stop asking once one has.
+    pub(super) fn drop_telemetry_ask_if_answered(&mut self) {
+        if self.telemetry_ask
+            && crate::session::config::AppStateConfig::load()
+                .is_ok_and(|state| state.has_responded_to_telemetry)
+        {
+            self.telemetry_ask = false;
+        }
     }
 
     /// Show the profile picker for the profiles in the latest Daemon snapshot.
@@ -153,7 +209,8 @@ impl HomeView {
         let profile = self.config_profile();
         match crate::session::projects::load_merged(&profile) {
             Ok(projects) if projects.is_empty() => {
-                self.projects_dialog = Some(ProjectsDialog::new_adding(&profile));
+                self.projects_dialog =
+                    Some(ProjectsDialog::new_adding(&profile).with_tools(&self.dialog_tools()));
             }
             Ok(projects) => {
                 self.project_session_picker_dialog =
@@ -286,4 +343,27 @@ impl HomeView {
             },
         );
     }
+}
+
+fn setting_notice_text(notice: &crate::session::config::SettingNotice) -> Option<String> {
+    use crate::session::config::settings_schema::{descriptor, WidgetKind};
+    let (section, field) = notice.key.split_once('.')?;
+    let descriptor = descriptor(section, field)?;
+    let shown = |value: &str| match &descriptor.widget {
+        WidgetKind::Select { options } => options
+            .iter()
+            .find(|option| option.value == value)
+            .map_or(value, |option| option.label.as_str())
+            .to_string(),
+        _ => value.to_string(),
+    };
+    Some(format!(
+        "{} ({}) changed from {} to {} in {}. Set it back in Settings, {}.",
+        descriptor.label,
+        notice.key,
+        shown(&notice.from),
+        shown(&notice.to),
+        notice.version,
+        descriptor.category,
+    ))
 }

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef } from "react";
-import type { MouseEvent as ReactMouseEvent } from "react";
+import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from "react";
 
 export const HOLD_REPEAT_DELAY_MS = 400;
 export const HOLD_REPEAT_INTERVAL_MS = 80;
@@ -37,16 +37,21 @@ export function useHoldRepeat(fire: () => void, disabled = false) {
     };
   }, [disabled, stop]);
 
-  const onPointerDown = useCallback(() => {
-    stop();
-    heldRef.current = disabled;
-    if (disabled) return;
-    delayRef.current = setTimeout(() => {
-      heldRef.current = true;
-      fireRef.current();
-      intervalRef.current = setInterval(() => fireRef.current(), HOLD_REPEAT_INTERVAL_MS);
-    }, HOLD_REPEAT_DELAY_MS);
-  }, [disabled, stop]);
+  // Only a primary press (a touch, a pen, the left button) holds; a right or middle button is not an activation.
+  const onPointerDown = useCallback(
+    (e: ReactPointerEvent) => {
+      if (e.button > 0) return;
+      stop();
+      heldRef.current = disabled;
+      if (disabled) return;
+      delayRef.current = setTimeout(() => {
+        heldRef.current = true;
+        fireRef.current();
+        intervalRef.current = setInterval(() => fireRef.current(), HOLD_REPEAT_INTERVAL_MS);
+      }, HOLD_REPEAT_DELAY_MS);
+    },
+    [disabled, stop],
+  );
 
   const onClick = useCallback((e: ReactMouseEvent) => {
     e.preventDefault();

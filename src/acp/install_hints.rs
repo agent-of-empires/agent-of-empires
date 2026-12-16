@@ -28,16 +28,14 @@ pub fn install_hint_for(binary: &str) -> Option<&'static str> {
     })
 }
 
-/// The npm package spec for an agent the daemon can install itself via a
-/// plain `npm install -g <pkg>`, or `None` for agents that need a different
-/// installer (curl|bash, brew, manual).
-pub fn npm_package_for(binary: &str) -> Option<&'static str> {
-    Some(match binary {
-        "claude-agent-acp" => "@agentclientprotocol/claude-agent-acp@latest",
-        "codex-acp" => "@agentclientprotocol/codex-acp@latest",
-        "gemini" => "@google/gemini-cli",
-        _ => return None,
-    })
+/// The npm package an install of `binary` runs, at aoe's pinned version for
+/// the adapters aoe pins, so a container gets the version a host runs.
+pub fn npm_package_for(binary: &str) -> Option<String> {
+    match binary {
+        "claude-agent-acp" | "codex-acp" => crate::acp::adapters::pinned_npm_spec(binary),
+        "gemini" => Some("@google/gemini-cli".into()),
+        _ => None,
+    }
 }
 
 /// Operator env vars to forward to a given ACP binary, on top of the
@@ -58,6 +56,8 @@ pub fn env_allowlist_for(binary: &str) -> &'static [&'static str] {
             // An OpenAI-compatible gateway (`AOE_AGENT_MODEL=openai-compatible:...`).
             "OTARI_API_KEY",
             "OTARI_BASE_URL",
+            // Per-turn model-step budget (`stepBudget.ts`); not a credential.
+            "AOE_AGENT_MAX_STEPS",
         ],
         // Verified from codex-acp 1.3.0 (dist, `readApiKeyFromEnv`): it takes
         // CODEX_API_KEY first, then OPENAI_API_KEY.
@@ -179,7 +179,12 @@ mod tests {
             ("opencode", &["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]),
             (
                 AOE_AGENT_BINARY,
-                &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL"],
+                &[
+                    "ANTHROPIC_API_KEY",
+                    "OPENAI_API_KEY",
+                    "OPENAI_BASE_URL",
+                    "AOE_AGENT_MAX_STEPS",
+                ],
             ),
         ];
         for (binary, keys) in required {

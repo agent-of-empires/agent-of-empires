@@ -82,7 +82,7 @@ function SessionFileViewer({ sessionId, filePath, onBack, structured }: Props) {
       {!activeEditing && (
         <div className="px-3 py-2 border-b border-surface-700/50 flex items-center gap-2 shrink-0">
           {onBack && <BackButton label="Files" onClick={onBack} />}
-          <span className="font-mono text-[12px] text-text-primary truncate flex-1">{filePath}</span>
+          <span className="font-mono text-[12px] md:text-meta text-text-primary truncate flex-1">{filePath}</span>
           {isMarkdown && !data?.is_binary && <MarkdownToggle />}
           {settings.fileEditing && data && (
             <button
@@ -103,10 +103,13 @@ function SessionFileViewer({ sessionId, filePath, onBack, structured }: Props) {
       )}
 
       {!activeEditing && settings.fileEditing && data?.edit_disabled_reason && (
-        <div className="px-3 py-2 text-[12px] text-text-dim">{data.edit_disabled_reason}</div>
+        <div className="px-3 py-2 text-meta text-text-secondary">{data.edit_disabled_reason}</div>
       )}
       {saved && (
-        <div role="status" className="px-3 py-2 text-[12px] text-text-secondary flex gap-2 items-center flex-wrap">
+        <div
+          role="status"
+          className="px-3 py-2 text-[12px] md:text-meta text-text-secondary flex gap-2 items-center flex-wrap"
+        >
           <span>File saved.</span>
           {structured ? (
             <button

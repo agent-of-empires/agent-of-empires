@@ -5,6 +5,7 @@ pub mod agent_integration;
 pub mod auto_update;
 pub(crate) mod bundled_agents;
 pub mod changelog;
+pub mod companion_extension;
 pub mod contributions;
 pub mod discover;
 mod execution;
@@ -26,6 +27,7 @@ pub mod host;
 pub mod host_api;
 pub mod mcp_rewrite;
 pub mod mcp_serve;
+pub(crate) mod message_keys;
 pub mod protocol;
 pub mod provider_call;
 pub mod sandbox;
@@ -53,6 +55,25 @@ pub fn set_remote_exposure() {
 
 pub(crate) fn remote_exposure() -> bool {
     REMOTE_EXPOSURE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Remote exposure on until drop; hold it inside a serial test.
+#[cfg(test)]
+pub(crate) struct RemoteExposureGuard;
+
+#[cfg(test)]
+impl RemoteExposureGuard {
+    pub(crate) fn new() -> Self {
+        set_remote_exposure();
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for RemoteExposureGuard {
+    fn drop(&mut self) {
+        REMOTE_EXPOSURE.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 pub(crate) type NodeEnv = Vec<(&'static str, std::ffi::OsString)>;
@@ -125,7 +146,7 @@ pub(crate) async fn ensure_node() {
     let Ok(app_dir) = crate::session::get_app_dir() else {
         return;
     };
-    if let Err(error) = crate::acp::node::download(&app_dir).await {
+    if let Err(error) = crate::acp::node::download(&app_dir, None).await {
         tracing::warn!(target: "plugin.install", %error, "bundled Node download failed");
     }
 }
@@ -164,6 +185,7 @@ pub fn registry() -> Arc<PluginRegistry> {
     let config = crate::session::Config::load_or_warn();
     let reg = Arc::new(PluginRegistry::load(&config));
     *slot = Some(reg.clone());
+    agent_integration::install_pane_rules(&reg);
     reg
 }
 
@@ -180,6 +202,7 @@ pub fn reload_registry() -> Arc<PluginRegistry> {
     let config = crate::session::Config::load_or_warn();
     let reg = Arc::new(PluginRegistry::load(&config));
     *REGISTRY.write_safe() = Some(reg.clone());
+    agent_integration::install_pane_rules(&reg);
     reg
 }
 
@@ -196,7 +219,12 @@ pub(crate) struct TestRegistryGuard {
 #[cfg(test)]
 impl Drop for TestRegistryGuard {
     fn drop(&mut self) {
-        *REGISTRY.write_safe() = self.previous.take();
+        let previous = self.previous.take();
+        *REGISTRY.write_safe() = previous.clone();
+        match previous {
+            Some(registry) => agent_integration::install_pane_rules(&registry),
+            None => crate::tmux::detect::install_declared_pane_rules(Vec::new()),
+        }
     }
 }
 
@@ -205,9 +233,9 @@ pub(crate) fn install_test_registry(plugins: Vec<LoadedPlugin>) -> TestRegistryG
     let reload = REGISTRY_RELOAD
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let previous = REGISTRY
-        .write_safe()
-        .replace(Arc::new(PluginRegistry::from_test_plugins(plugins)));
+    let registry = Arc::new(PluginRegistry::from_test_plugins(plugins));
+    let previous = REGISTRY.write_safe().replace(registry.clone());
+    agent_integration::install_pane_rules(&registry);
     TestRegistryGuard {
         previous,
         _reload: reload,
@@ -282,6 +310,7 @@ command = {command}
                 grant: Some(CapabilityGrant {
                     manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(manifest.as_bytes()),
                     capabilities: capabilities.iter().map(|c| c.to_string()).collect(),
+                    env_policy: None,
                     granted_at: crate::time::Timestamp::now(),
                 }),
                 ..PluginConfig::default()

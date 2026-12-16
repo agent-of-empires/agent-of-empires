@@ -22,6 +22,7 @@ export const HOST_STATE_VARS = new Set([
   "AGENT_OF_EMPIRES_DEBUG",
   // Moves the profile dir and config.
   "AGENT_OF_EMPIRES_PROFILE",
+  "AOE_ACP_ADAPTERS_DIR", // host-built adapters that would replace aoe's pinned ones
   "AOE_ACP_AGENT_ENV", // the daemon -> runner env carrier, decoded into agents
   "AOE_ACP_NODE", // an arbitrary host Node executable for the ACP runner
   "AOE_CITYHALL_MODE", // serves the daemon as a client of a host CityHall
@@ -58,7 +59,6 @@ export const HOST_STATE_VARS = new Set([
   "AOE_TUI_TEST_ENTERED",
   "AOE_UDS_UMASK_TEST_CHILD",
   "AOE_UDS_UMASK_TEST_ENTERED",
-  "AOE_VT_BRIDGE_TEST_SOCKET",
   "AOE_GITHUB_CLONE_BASE", // redirects plugin clones at a host path or tree
   // Set by aoe for the sandbox MCP forwarder it spawns (a credential
   // reference plus the session it belongs to); a host value could only

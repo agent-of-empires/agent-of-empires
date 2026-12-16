@@ -64,8 +64,8 @@ function renderBanner({
   onSwitchToTerminal = vi.fn(),
   switchable = true,
   acpWorkerState = "absent",
-  sentStopped = false,
   retriedError = null,
+  restartFailed = false,
   restartEpoch = 0,
   onRetryStarted,
   onRetryFailed,
@@ -74,8 +74,8 @@ function renderBanner({
   onSwitchToTerminal?: () => void;
   switchable?: boolean;
   acpWorkerState?: AcpWorkerState;
-  sentStopped?: boolean;
   retriedError?: string | null;
+  restartFailed?: boolean;
   restartEpoch?: number;
   onRetryStarted?: (epoch: number, message: string) => void;
   onRetryFailed?: (epoch: number, detail: string) => void;
@@ -85,8 +85,8 @@ function renderBanner({
       sessionId="s-1"
       message={message}
       acpWorkerState={acpWorkerState}
-      sentStopped={sentStopped}
       retriedError={retriedError}
+      restartFailed={restartFailed}
       restartEpoch={restartEpoch}
       onRetryStarted={onRetryStarted}
       onRetryFailed={onRetryFailed}
@@ -215,26 +215,6 @@ describe("StartupErrorBanner layout", () => {
       actions: ["Retry", "Use Terminal view"],
     },
     {
-      label: "a stale bundled copy names the doctor fix, not npm",
-      info: claude({ install_allowed: true }),
-      message: `${SPAWN_PREFIX}aoe's bundled ACP adapter \`claude-agent-acp\` predates this aoe build, so it is refused until it is reinstalled. Reinstall it with: aoe acp doctor --fix --adapter claude-agent-acp`,
-      headline: "Claude couldn't start in Structured view",
-      command: null,
-      texts: ["older than this aoe build", "aoe acp doctor --fix --adapter claude-agent-acp"],
-      absent: ["connects AoE to", "isn't installed"],
-      actions: ["Retry", "Use Terminal view"],
-    },
-    {
-      label: "a Node too old for the adapter says to upgrade Node",
-      info: claude({ install_allowed: true }),
-      message: `${SPAWN_PREFIX}\`claude-agent-acp\` needs Node 22.6 or newer to run its sources; found v22.1.0. Upgrade Node, or point AOE_ACP_NODE at a newer one, then retry`,
-      headline: "Claude couldn't start in Structured view",
-      command: null,
-      texts: ["needs Node 22.6 or newer, and the Daemon found v22.1.0", "AOE_ACP_NODE", "won't help"],
-      absent: ["connects AoE to", "isn't installed"],
-      actions: ["Retry", "Use Terminal view"],
-    },
-    {
       label: "no switch handler: no Use Terminal view",
       info: claude(),
       switchable: false,
@@ -276,11 +256,11 @@ describe("StartupErrorBanner layout", () => {
   });
 
   it.each([
-    [true, "The message you sent was stopped. Send it again once Claude is ready."],
+    [true, "Any message you sent was stopped. Send it again once Claude is ready."],
     [false, null],
-  ])("with a restart's stopped message %s, says to send it again", async (sentStopped, caption) => {
+  ])("with a failed restart %s, says to send it again", async (restartFailed, caption) => {
     stubApi({ info: json(claude()) });
-    const { findByText, queryByTestId } = renderBanner({ sentStopped });
+    const { findByText, queryByTestId } = renderBanner({ restartFailed });
     await findByText("Claude couldn't start in Structured view");
     expect(queryByTestId("startup-error-banner-sent-stopped")?.textContent ?? null).toBe(caption);
   });
@@ -355,8 +335,8 @@ describe("StartupErrorBanner primary action", () => {
     expect(classes).not.toContain("text-white");
   });
 
-  // resolved.rs checks text-primary, text-subtle and status-error-text on the tint and on
-  // surface-950; the raw secondary, dim and running colours fail there in light themes.
+  // resolved.rs checks text-primary, text-secondary and status-error-text on the tint and on
+  // surface-950; the decorative dim and the running hue are not body text there.
   it.each([
     [
       "a failed install with Details and a truncated log open",
@@ -392,8 +372,8 @@ describe("StartupErrorBanner primary action", () => {
     const view = renderBanner();
     await open(view);
     const banner = view.getByTestId("startup-error-banner");
-    expect(banner.querySelectorAll(".text-text-secondary, .text-text-dim, .text-status-running")).toHaveLength(0);
-    expect(banner.querySelectorAll(".text-text-subtle").length).toBeGreaterThan(0);
+    expect(banner.querySelectorAll(".text-text-dim, .text-text-subtle, .text-status-running")).toHaveLength(0);
+    expect(banner.querySelectorAll(".text-text-secondary").length).toBeGreaterThan(0);
   });
 });
 
@@ -733,5 +713,45 @@ describe("StartupErrorBanner sandbox login", () => {
     // The refusal is the guidance: the adapter and credentials remediation does not apply.
     expect(container.textContent).not.toContain("claude /login");
     expect(container.textContent).not.toContain("aoe acp doctor");
+  });
+});
+
+describe("StartupErrorBanner for an adapter aoe installs", () => {
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    [{ kind: "agent_cli_missing", agent: "Claude Code" }, "Claude Code isn't installed where the Daemon runs."],
+    [{ kind: "adapter_setup_failed", adapter: "claude-agent-acp" }, "aoe acp doctor --fix --adapter claude-agent-acp"],
+    [
+      { kind: "adapter_unavailable", adapter: "codex-acp", reason: "auto_install_off" },
+      "aoe acp doctor --fix --adapter codex-acp where the Daemon runs, or turn the setting on",
+    ],
+    [
+      { kind: "adapter_unavailable", adapter: "codex-acp", reason: "not_in_adapters_dir" },
+      "isn't in AOE_ACP_ADAPTERS_DIR",
+    ],
+    [
+      { kind: "adapter_unavailable", adapter: "codex-acp", reason: "node_too_old" },
+      "Run aoe acp doctor --fix --adapter codex-acp where the Daemon runs, which downloads one",
+    ],
+    [
+      { kind: "adapter_unavailable", adapter: "codex-acp", reason: "node_override_too_old" },
+      "than AOE_ACP_NODE points at",
+    ],
+  ] as const)("names the fix for %o instead of an npm install", async (cause, says) => {
+    // Even an install-info that still offers npm doesn't bring back Install and retry.
+    const spy = stubApi({ info: json(claude({ install_allowed: true, install_blocked: null })) });
+    const { container, queryByRole } = render(
+      <StartupErrorBanner sessionId="s-1" acpWorkerState="absent" message={`${SPAWN_PREFIX}failed`} cause={cause} />,
+    );
+    await waitFor(() => expect(calls(spy, "/acp/install-info")).toBe(1));
+    expect(container.textContent).toContain(says);
+    expect(container.textContent).not.toContain("usually missing or out of date");
+    expect(container.textContent).not.toContain(CLAUDE_NPM);
+    expect(queryByRole("button", { name: "Install and retry" })).toBeNull();
+    expect(queryByRole("button", { name: "Retry" })).not.toBeNull();
   });
 });

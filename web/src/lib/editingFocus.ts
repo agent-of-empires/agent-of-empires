@@ -1,7 +1,5 @@
-// iOS 26 installed web apps report `100dvh` short by the top safe-area inset, leaving a dead band at the bottom;
-// only `100lvh` spans the screen. On iOS standalone this marks <html data-ios-standalone>, plus data-editing while a
-// control that raises the soft keyboard has focus, so index.css uses `100lvh` only with no keyboard and leaves the
-// `100dvh` keyboard shrink alone. Every other platform, Android included, keeps `100dvh` untouched.
+// An installed iOS app's viewport units can miss its window, so on iOS standalone this marks <html data-ios-standalone>
+// and index.css sizes the app from its window there. Every other platform keeps `100dvh`.
 
 import { isIOS, isStandalone } from "./platform";
 
@@ -13,19 +11,35 @@ export function raisesKeyboard(el: Element | null): boolean {
   return el instanceof HTMLElement && el.isContentEditable === true;
 }
 
-export function installEditingFocus(doc: Document = document, iosStandalone = isIOS() && isStandalone()): () => void {
+/** The same typing test `useKeyboardShortcuts` uses for bare keys. */
+export function isShortcutInput(target: EventTarget | null): boolean {
+  return (
+    target instanceof HTMLElement &&
+    (target.tagName === "INPUT" ||
+      target.tagName === "TEXTAREA" ||
+      target.tagName === "SELECT" ||
+      target.isContentEditable ||
+      !!target.closest("[data-no-bare-shortcuts]"))
+  );
+}
+
+// null until a plugin page reports; false only after it says its focus is not a text field.
+let pluginPageKeyboard: boolean | null = null;
+
+export function setPluginPageTextFocused(keyboard: boolean | null) {
+  pluginPageKeyboard = keyboard;
+}
+
+/** A soft keyboard is up for a focused editable. A plugin page reports its own; any other iframe may have one. */
+export function mayHaveSoftKeyboard(el: Element | null): boolean {
+  if (el instanceof HTMLIFrameElement) {
+    return !(el.hasAttribute("data-aoe-plugin-page") && pluginPageKeyboard === false);
+  }
+  return raisesKeyboard(el);
+}
+
+export function markIosStandalone(doc: Document = document, iosStandalone = isIOS() && isStandalone()): () => void {
   if (!iosStandalone) return () => {};
-  const html = doc.documentElement;
-  html.setAttribute("data-ios-standalone", "");
-  const sync = () => html.toggleAttribute("data-editing", raisesKeyboard(doc.activeElement));
-  // Between focusout and the next focusin the active element is <body>; settle after both.
-  const syncSoon = () => queueMicrotask(sync);
-  doc.addEventListener("focusin", sync);
-  doc.addEventListener("focusout", syncSoon);
-  sync();
-  return () => {
-    html.removeAttribute("data-ios-standalone");
-    doc.removeEventListener("focusin", sync);
-    doc.removeEventListener("focusout", syncSoon);
-  };
+  doc.documentElement.setAttribute("data-ios-standalone", "");
+  return () => doc.documentElement.removeAttribute("data-ios-standalone");
 }

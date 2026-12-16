@@ -5,6 +5,10 @@ use super::*;
 #[error("Owned pane was removed, but runtime cleanup failed")]
 pub(super) struct RuntimeRemovedCleanupFailed;
 
+#[derive(Debug, thiserror::Error)]
+#[error("The captured pane changed state before removal was attempted")]
+pub(crate) struct RevivalStateChangedBeforeRemoval;
+
 pub(crate) struct PiSidecarUpdate {
     session_id: Option<String>,
     path: Option<String>,
@@ -35,7 +39,6 @@ impl Instance {
     pub(crate) fn flush_published_conversation(
         &self,
         storage: &dyn crate::session::SessionStore,
-        mut selection: Option<&mut [u8; 32]>,
     ) -> Option<SidWrite> {
         let observation = if self.prime_runtime().is_some() {
             match self.prime_root_publication(true)? {
@@ -50,36 +53,24 @@ impl Instance {
                         return None;
                     }
                     let expected = self.conversation_state();
-                    let mut next_selection = None;
-                    let outcome = storage
-                        .update(|rows, _| {
-                            let Some(row) = rows.iter_mut().find(|row| row.id == self.id) else {
-                                return Ok(SidWrite::Failed);
-                            };
-                            if let Some(expected) = selection.as_deref() {
-                                if row.native_preparation_selection()? != *expected {
+                    return Some(
+                        storage
+                            .update(|rows, _| {
+                                let Some(row) = rows.iter_mut().find(|row| row.id == self.id)
+                                else {
+                                    return Ok(SidWrite::Failed);
+                                };
+                                if !expected.matches(row) {
                                     return Ok(SidWrite::Skipped);
                                 }
-                            }
-                            if !expected.matches(row) {
-                                return Ok(SidWrite::Skipped);
-                            }
-                            if !row.resume_intent.is_default() {
-                                return Ok(SidWrite::PinnedForeign);
-                            }
-                            row.set_agent_conversation(None, None, None);
-                            if selection.is_some() {
-                                next_selection = Some(row.native_preparation_selection()?);
-                            }
-                            Ok(SidWrite::Applied)
-                        })
-                        .unwrap_or(SidWrite::Failed);
-                    if outcome == SidWrite::Applied {
-                        if let (Some(selection), Some(next)) = (selection, next_selection) {
-                            *selection = next;
-                        }
-                    }
-                    return Some(outcome);
+                                if !row.resume_intent.is_default() {
+                                    return Ok(SidWrite::PinnedForeign);
+                                }
+                                row.set_agent_conversation(None, None, None);
+                                Ok(SidWrite::Applied)
+                            })
+                            .unwrap_or(SidWrite::Failed),
+                    );
                 }
             }
         } else {
@@ -93,7 +84,6 @@ impl Instance {
             &self.id,
             &observation,
             &self.conversation_state(),
-            selection.as_deref_mut(),
         )
         .outcome;
         if outcome != SidWrite::Skipped {
@@ -112,7 +102,6 @@ impl Instance {
                 &self.id,
                 &observation,
                 &retry.conversation_state(),
-                selection,
             )
             .outcome,
         )
@@ -174,18 +163,22 @@ impl Instance {
     }
 
     pub(super) fn kill_clean_locked(&self) -> Result<()> {
-        use crate::tmux::utils::{observe_pane, remove_owned_dead_pane, PaneProbe};
+        use crate::tmux::utils::{probe_pane, PaneProbe};
         self.capture_poller.stop();
         let pane = self.tmux_session().and_then(|session| {
-            let deadline = crate::tmux::TmuxCommandDeadline::new();
-            match observe_pane(session.name(), &deadline)? {
-                None => return Ok(()),
-                Some((corpse, PaneProbe::Dead, _)) => return remove_owned_dead_pane(&corpse),
-                Some((_, PaneProbe::Alive, _)) => {}
-                Some(_) => anyhow::bail!(
+            match probe_pane(session.name()) {
+                PaneProbe::Missing => return Ok(()),
+                PaneProbe::Unknown => anyhow::bail!(
                     "cannot prove tmux pane state for {} before teardown",
                     session.name()
                 ),
+                PaneProbe::Alive => {}
+                PaneProbe::Dead => {
+                    let shell = crate::session::environment::user_shell();
+                    if let Err(error) = session.respawn_dead_pane(&self.project_path, Some(&shell)) {
+                        tracing::warn!(target: "session.store", %error, "respawn_dead_pane failed before teardown");
+                    }
+                }
             }
             session.kill()?;
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -220,13 +213,13 @@ impl Instance {
         let (processes, removed_pane) = match removed {
             Ok(removed) => removed,
             Err(error) => {
-                let cause = error
-                    .downcast_ref::<LaunchIndeterminateCause>()
-                    .copied()
-                    .unwrap_or(LaunchIndeterminateCause::OwnershipUnproven);
                 tracing::warn!(target: "session.store", session = %self.id, %error,
                     "revival ownership, state or exclusivity unproven; runtime retained");
-                return Err(cause.into());
+                return Err(if error.is::<LaunchIndeterminateCause>() {
+                    error
+                } else {
+                    LaunchIndeterminateCause::OwnershipUnproven.into()
+                });
             }
         };
         self.finish_removed_runtime_cleanup(processes, removed_pane)?;
@@ -253,9 +246,19 @@ impl Instance {
         )?
         .ok_or(LaunchIndeterminateCause::OwnershipUnproven)?;
         anyhow::ensure!(
-            observation.exclusive
-                && state.is_none_or(|state| state == observation.state)
-                && matches!(observation.state, PaneProbe::Alive | PaneProbe::Dead),
+            observation.exclusive,
+            LaunchIndeterminateCause::NonExclusivePane
+        );
+        if let Some(state) = state {
+            if state != observation.state {
+                return Err(
+                    anyhow::Error::from(LaunchIndeterminateCause::OwnershipUnproven)
+                        .context(RevivalStateChangedBeforeRemoval),
+                );
+            }
+        }
+        anyhow::ensure!(
+            matches!(observation.state, PaneProbe::Alive | PaneProbe::Dead),
             LaunchIndeterminateCause::OwnershipUnproven
         );
         let processes = if observation.state == PaneProbe::Alive {
@@ -590,10 +593,27 @@ impl Instance {
         }
     }
 
-    pub(crate) fn stop_resources_locked(&self) -> Result<()> {
+    pub(crate) fn stop_resources_locked(
+        &self,
+        publication_store: Option<&dyn crate::session::SessionStore>,
+    ) -> Result<()> {
+        self.capture_poller.stop();
+        let flushed =
+            publication_store.and_then(|storage| self.flush_published_conversation(storage));
+        let publication_failed = matches!(flushed, Some(SidWrite::Failed | SidWrite::Skipped));
+        anyhow::ensure!(
+            !publication_failed || self.prime_runtime().is_none(),
+            "could not persist final conversation publication; native evidence retained"
+        );
+
         self.kill_locked()?;
         self.release_scope()?;
-        crate::session::worktree_edit::stop_sandbox_container(&self.id, self.is_sandboxed())
+        crate::session::worktree_edit::stop_sandbox_container(&self.id, self.is_sandboxed())?;
+        anyhow::ensure!(
+            !publication_failed,
+            "could not persist final conversation publication; hook evidence retained"
+        );
+        Ok(())
     }
 
     /// Stops the session's scope, sweeping processes that escaped the pane.
@@ -641,32 +661,7 @@ impl Instance {
                 current.lifecycle_reservation_is_owned(LifecycleOperation::Stop, generation),
                 "Session changed during stop; resources retained"
             );
-            let flushed = current.flush_published_conversation(&storage, None);
-            if current.prime_runtime().is_some()
-                && matches!(flushed, Some(SidWrite::Failed | SidWrite::Skipped))
-            {
-                anyhow::bail!(
-                    "could not persist final conversation publication; native evidence retained"
-                );
-            }
-            current.kill_locked()?;
-            current.release_scope()?;
-            let container_result = crate::session::worktree_edit::stop_sandbox_container(
-                &current.id,
-                current.is_sandboxed(),
-            );
-            match flushed {
-                Some(SidWrite::PinnedForeign) | Some(SidWrite::OwnershipConflict) => {
-                    container_result
-                }
-                Some(SidWrite::Applied) | None => container_result,
-                Some(SidWrite::Failed) | Some(SidWrite::Skipped) => {
-                    container_result?;
-                    anyhow::bail!(
-                        "could not persist final conversation publication; hook evidence retained"
-                    )
-                }
-            }
+            current.stop_resources_locked(Some(&storage))
         })();
         match teardown {
             Ok(()) => {
@@ -701,70 +696,6 @@ impl Instance {
 mod tests {
 
     use super::*;
-
-    #[test]
-    #[serial_test::serial]
-    fn clean_kill_removes_the_dead_pane_without_respawning_a_shell() {
-        use crate::tmux::test_helpers::{only_pane_id, wait_for_pane_dead, TmuxTestSession};
-        if crate::tmux::tmux_command()
-            .arg("-V")
-            .output()
-            .map(|output| !output.status.success())
-            .unwrap_or(true)
-        {
-            return;
-        }
-        let root = tempfile::tempdir().unwrap();
-        let _app = crate::session::test_support::isolate_app_dir_at(root.path());
-        let instance = Instance::new("dead cleanup", root.path().to_str().unwrap());
-        let name = crate::tmux::Session::generate_name(&instance.id, &instance.title);
-        let guard = TmuxTestSession::from_name(name);
-        assert!(crate::tmux::tmux_command()
-            .args(["new-session", "-d", "-s", guard.name(), "sleep 60"])
-            .status()
-            .unwrap()
-            .success());
-        let pane = only_pane_id(guard.name());
-        assert!(crate::tmux::tmux_command()
-            .args([
-                "set-option",
-                "-p",
-                "-t",
-                &pane,
-                "remain-on-exit",
-                "on",
-                ";",
-                "respawn-pane",
-                "-k",
-                "-t",
-                &pane,
-                "exit 0"
-            ])
-            .status()
-            .unwrap()
-            .success());
-        wait_for_pane_dead(&pane);
-        let marker = root.path().join("respawned");
-        let native_tmux = which::which("tmux").unwrap();
-        // Arm only after corpse preparation. Observe real native invocations and
-        // forward every argument unchanged; tmux has no after-respawn-pane hook.
-        let _observer = crate::session::test_support::install_login_shell_path_command(
-            root.path(), "tmux",
-            &format!(
-                "#!/bin/sh\nfor arg do\ncase \"$arg\" in *respawn-pane*) printf 'respawn\\n' >> {};; esac\ndone\nexec {} \"$@\"\n",
-                crate::session::environment::shell_escape_script_word(marker.to_str().unwrap()),
-                crate::session::environment::shell_escape_script_word(native_tmux.to_str().unwrap()),
-            ),
-        );
-        crate::tmux::refresh_session_cache();
-        instance.kill_clean_locked().unwrap();
-        assert!(!crate::tmux::tmux_command()
-            .args(["has-session", "-t", guard.name()])
-            .status()
-            .unwrap()
-            .success());
-        assert!(!marker.exists(), "dead cleanup must never spawn a shell");
-    }
 
     #[test]
     #[serial_test::serial]
@@ -857,10 +788,12 @@ mod tests {
             .capture_revival_target()
             .unwrap()
             .expect("linked-window fixture must expose its actual original pane");
-        let result = instance.kill_for_revival_locked(Some(&captured));
-        assert!(
-            result.is_err(),
-            "revival must not kill the process shared by another session: {result:?}"
+        let error = instance
+            .kill_for_revival_locked(Some(&captured))
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<LaunchIndeterminateCause>(),
+            Some(&LaunchIndeterminateCause::NonExclusivePane)
         );
         assert!(owner_session.exists_live());
         assert!(alias_session.exists_live());
@@ -1104,7 +1037,7 @@ mod tests {
             .unwrap();
         crate::session::config::update_config(|config| {
             config.systemd.enabled = false;
-            config.session.agent_status_hooks = false;
+            config.session.agent_hooks = false;
             config.session.smart_rename = false;
         })
         .unwrap();
@@ -1277,8 +1210,7 @@ mod tests {
     #[serial_test::serial]
     fn prime_stop_flushes_the_owned_root_before_disposal_and_retains_failed_publication_evidence() {
         use std::os::unix::fs::PermissionsExt;
-        for (conflict, with_witness) in [(false, false), (false, true), (true, false), (true, true)]
-        {
+        for conflict in [false, true] {
             let temp = tempfile::tempdir().unwrap();
             let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
             let project = temp.path().join("project");
@@ -1378,35 +1310,6 @@ mod tests {
                     Ok(())
                 })
                 .unwrap();
-            if with_witness {
-                let _lifecycle = storage
-                    .acquire_instance_lifecycle_lock(&instance.id)
-                    .unwrap();
-                let mut selection = instance.native_preparation_selection().unwrap();
-                let original_selection = selection;
-                instance
-                    .stop_and_flush_poller_lifecycle_locked(&storage, Some(&mut selection))
-                    .unwrap();
-                let durable = storage.load().unwrap().remove(0);
-                if conflict {
-                    assert_eq!(
-                        selection, original_selection,
-                        "a refused CAS cannot advance admission"
-                    );
-                } else {
-                    assert_ne!(selection, original_selection);
-                    assert_eq!(selection, durable.native_preparation_selection().unwrap());
-                    assert_eq!(selection, instance.native_preparation_selection().unwrap());
-                }
-                assert!(
-                    runtime.directory.exists(),
-                    "final capture does not dispose the Native route"
-                );
-                assert!(
-                    !at_shutdown.exists(),
-                    "capture is not Native shutdown authority"
-                );
-            }
             let result = instance.stop();
             if conflict {
                 assert!(result.is_err());

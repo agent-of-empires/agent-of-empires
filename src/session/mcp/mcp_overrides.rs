@@ -525,9 +525,11 @@ pub fn classify_missing(
     let McpWriteError::NotFound(name) = error else {
         return error;
     };
-    let in_other_layer = super::mcp_model::resolve_surface(agent, profile, cwd)
+    let view = super::mcp_model::resolve_surface(agent, profile, cwd, None);
+    let in_other_layer = view
         .effective
         .iter()
+        .chain(&view.disabled)
         .any(|s| s.def.name == name);
     if in_other_layer {
         McpWriteError::ReadOnly(format!(

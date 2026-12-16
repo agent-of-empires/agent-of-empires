@@ -3,7 +3,7 @@
 use tracing::info;
 
 use super::{
-    publish_next_persisted, publish_with_next_seq, BroadcastSink, PromptDisposition,
+    publish_next_persisted, publish_with_next_seq, BroadcastSink, Persisted, PromptDisposition,
     PublishedPrompt, SeqMap, Supervisor, WorkerKind,
 };
 use crate::acp::approvals::ApprovalDecision;
@@ -48,6 +48,49 @@ impl<S: BroadcastSink> Supervisor<S> {
         self.publish_next(session_id, &Event::AgentStartupError { message, cause });
     }
 
+    /// Allocate a startup error's seq and queue it while `claim` holds, checked under the
+    /// session's counter lock; `None` if it no longer does. The claim is released once the seq is
+    /// allocated, and queueing can wait on a full write queue. The receipt waits for the store,
+    /// which refuses the error if a purge retired this counter's life meanwhile.
+    pub(crate) fn queue_startup_error_for(
+        &self,
+        session_id: &str,
+        message: String,
+        cause: Option<StartupCause>,
+        claim: crate::server::acp_events::StartupErrorClaim<'_>,
+    ) -> Option<Persisted> {
+        let event = Event::AgentStartupError { message, cause };
+        #[cfg(test)]
+        super::sink::blocking_io(|| {
+            crate::server::acp_events::retry_test_gate::BlockingGate::wait(&format!(
+                "{session_id}#fetch"
+            ))
+        });
+        let counter = super::session_seq(&self.next_seqs, session_id);
+        super::sink::blocking_io(|| {
+            #[cfg(test)]
+            crate::server::acp_events::retry_test_gate::BlockingGate::wait(&format!(
+                "{session_id}#counter"
+            ));
+            let mut last = super::lock_recover(&counter.next);
+            let owned = claim.owned()?;
+            #[cfg(test)]
+            crate::server::acp_events::retry_test_gate::BlockingGate::wait(&format!(
+                "{session_id}#allocate"
+            ));
+            let seq = counter.allocate(&mut last);
+            drop(owned);
+            #[cfg(test)]
+            crate::server::acp_events::retry_test_gate::BlockingGate::wait(&format!(
+                "{session_id}#queue"
+            ));
+            Some(
+                self.sink
+                    .queue_persisted_in_life(session_id, seq, &event, counter.life),
+            )
+        })
+    }
+
     /// The startup error of a launch held for the sandbox login: the instruction, and the
     /// `command` and `profile` the recovery needs, as the 409 body carries them.
     pub fn publish_login_required(
@@ -75,6 +118,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             session_id,
             &Event::Stopped {
                 reason: reason.to_string(),
+                initiator: None,
             },
             expected_seq,
         )
@@ -143,6 +187,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             session_id,
             &Event::Stopped {
                 reason: reason.to_string(),
+                initiator: None,
             },
         );
         info!(
@@ -190,7 +235,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             None => self.profile_for_session(session_id, &text).await,
         };
         let is_clear = profile.is_clear_command(&text);
-        let disposition = if is_clear && profile.clear_requires_driven_reset {
+        let disposition = if profile.drives_reset(&text) {
             PromptDisposition::ResetContext
         } else {
             PromptDisposition::Forward
@@ -271,7 +316,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// The session's agent profile, read from its worker or registry record. A session with
     /// neither predates the key and runs `claude`.
-    async fn profile_for_session(
+    pub(crate) async fn profile_for_session(
         &self,
         session_id: &str,
         text: &str,
@@ -438,6 +483,9 @@ pub(super) fn detach_orphaned_background_agents_on<S: BroadcastSink>(
             session_id,
             &Event::BackgroundTaskFinished {
                 task_id,
+                // Tracking ended; this does not prove the process died.
+                status: Some(crate::acp::state::BackgroundTaskStatus::Stopped),
+                exit_code: None,
                 ended_at: Some(crate::time::Timestamp::now()),
             },
         );
@@ -559,6 +607,7 @@ pub(super) fn cancel_orphaned_requests_on<S: BroadcastSink>(
         }
         publish(Event::Stopped {
             reason: "approval_cancelled_on_restart".to_string(),
+            initiator: None,
         });
     }
     let elicitations = sink.unresolved_elicitation_nonces(session_id);
@@ -630,6 +679,7 @@ mod tests {
         assert_eq!(
             *cause,
             Some(StartupCause::SandboxLoginRequired {
+                tool: Some("claude".to_string()),
                 command: Some("my claude".to_string()),
                 profile: Some("work".to_string()),
             })
@@ -638,7 +688,7 @@ mod tests {
         let wire = serde_json::to_value(&frames[1].2).unwrap();
         assert_eq!(
             wire["AgentStartupError"]["cause"],
-            serde_json::json!({ "kind": "sandbox_login_required" }),
+            serde_json::json!({ "kind": "sandbox_login_required", "tool": "claude" }),
             "{wire}"
         );
     }
@@ -717,7 +767,7 @@ mod tests {
             "must land immediately after the observed seq"
         );
         assert!(
-            matches!(&frames[0].2, Event::Stopped { reason } if reason == "inferred_prompt_complete")
+            matches!(&frames[0].2, Event::Stopped { reason, .. } if reason == "inferred_prompt_complete")
         );
         assert!(!sup.publish_stopped_if_seq("s-1", "inferred_prompt_complete", 7));
     }
@@ -933,7 +983,7 @@ inherits-claude = "claude"
                     assert_eq!(*decision, ApprovalDecision::Cancelled);
                     format!("approval:{}", nonce.0)
                 }
-                Event::Stopped { reason } => format!("stopped:{reason}"),
+                Event::Stopped { reason, .. } => format!("stopped:{reason}"),
                 Event::ElicitationResolved { nonce, outcome, .. } => {
                     assert!(matches!(outcome, ElicitationOutcome::Cancelled));
                     format!("elicitation:{}", nonce.0)

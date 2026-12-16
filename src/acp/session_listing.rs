@@ -11,10 +11,11 @@ pub async fn list_agent_sessions(
     profile: &str,
     owned: &Owned,
 ) -> Result<ImportableList, ListSessionsError> {
-    let Some(mut spec) = AgentRegistry::with_defaults().get(agent).cloned() else {
-        return Err(ListSessionsError::UnknownAgent);
-    };
-    if !crate::cli::acp::command_present(&spec.command) {
+    let mut spec = in_proc_spec(&AgentRegistry::with_defaults(), agent)?;
+    // A pinned adapter is checked at spawn, against the profile's launch environment.
+    if !crate::acp::adapters::is_bundled(&spec.command)
+        && !crate::cli::acp::command_present(&spec.command)
+    {
         return Err(ListSessionsError::NotInstalled);
     }
     if spec.command.contains("${aoe_data_dir}") {
@@ -31,6 +32,18 @@ pub async fn list_agent_sessions(
     .await
     .map_err(|e| ListSessionsError::Failed(format!("config load task failed: {e}")))?;
     list_with_spec(agent, spec, &cfg, profile, owned).await
+}
+
+/// The adapter spec to list from. A row behind a proxy is unsupported: the in-proc list spawn
+/// has no proxy, so it would read the direct adapter's store.
+fn in_proc_spec(registry: &AgentRegistry, agent: &str) -> Result<AgentSpec, ListSessionsError> {
+    let row = registry
+        .resolved(agent)
+        .ok_or(ListSessionsError::UnknownAgent)?;
+    if row.proxy.is_some() {
+        return Err(ListSessionsError::Unsupported);
+    }
+    Ok(row.spec.clone())
 }
 
 async fn list_with_spec(
@@ -82,6 +95,7 @@ async fn list_with_spec(
         artifact_dir: None,
         proxy: None,
         degraded: None,
+        adapter_compat: None,
         claude_store_pin: None,
         base_host_environment,
     };
@@ -91,6 +105,60 @@ async fn list_with_spec(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::acp::acp_client::{ProxyFailurePolicy, ProxySpec};
+
+    #[test]
+    fn proxy_row_is_unsupported_for_listing() {
+        let mut registry = AgentRegistry::with_snapshot(
+            &crate::plugin::PluginRegistry::from_test_plugins(Vec::new()),
+        );
+        assert!(in_proc_spec(&registry, "codex").is_ok());
+        assert!(matches!(
+            in_proc_spec(&registry, "no-such-agent"),
+            Err(ListSessionsError::UnknownAgent)
+        ));
+        registry.agents.get_mut("codex").unwrap().proxy = Some(ProxySpec {
+            plugin_id: "p".into(),
+            command: "/bin/proxy".into(),
+            args: Vec::new(),
+            failure_policy: ProxyFailurePolicy::Refuse,
+            display_name: "P".into(),
+            compat: Default::default(),
+            adapter: None,
+        });
+        assert!(matches!(
+            in_proc_spec(&registry, "codex"),
+            Err(ListSessionsError::Unsupported)
+        ));
+    }
+
+    /// A CLI only the profile supplies passes the pinned-adapter check; with automatic
+    /// installs off, the listing then names the missing install instead of NotInstalled.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_pinned_adapter_is_checked_against_the_profiles_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        let _env = crate::session::test_support::isolate_home(dir.path()).and_set("PATH", &empty);
+        let _unset =
+            crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR", "CODEX_PATH"]);
+        let _fixed = crate::acp::acp_client::skip_fixed_search_dirs();
+        let codex = dir.path().join("codex");
+        std::fs::write(&codex, "#!/bin/sh\n").unwrap();
+        crate::session::config::update_config(|config| {
+            config.acp.auto_install_adapters = false;
+            config.environment = vec![format!("CODEX_PATH={}", codex.display())];
+        })
+        .unwrap();
+        let error = list_agent_sessions("codex", "", &Owned::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, ListSessionsError::Failed(message) if message.contains("auto_install_adapters")),
+            "{error:?}"
+        );
+    }
 
     #[tokio::test]
     async fn list_spawn_sees_configured_host_environment() {
@@ -116,6 +184,7 @@ done
             args: vec![script.to_string_lossy().into_owned()],
             description: "list env stub".into(),
             env_allowlist: None,
+            plugin_env: None,
         };
         let cfg = crate::session::Config {
             environment: vec![

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{SessionResponse, SidebarView};
 
-pub const RUNTIME_PROTOCOL_VERSION: u16 = 5;
+pub const RUNTIME_PROTOCOL_VERSION: u16 = 7;
 pub const RUNTIME_EPOCH_HEADER: &str = "aoe-runtime-epoch";
 pub const RUNTIME_REVISION_HEADER: &str = "aoe-runtime-revision";
 
@@ -31,9 +31,9 @@ pub enum SessionMutation {
     AbandonPurge(super::AbandonPurgeBody),
     Archive(super::UpdateArchiveBody),
     Access,
-    InputRecency(super::InputRecencyBody),
     Pin(super::UpdatePinBody),
     Group(super::UpdateGroupBody),
+    McpAccess(super::UpdateMcpAccessBody),
     Notifications(super::UpdateNotificationsBody),
     Snooze(super::UpdateSnoozeBody),
     Unread(super::UpdateUnreadBody),
@@ -50,9 +50,9 @@ impl SessionMutation {
             Self::AbandonPurge(_) => "purge/abandon",
             Self::Archive(_) => "archive",
             Self::Access => "access",
-            Self::InputRecency(_) => "input-recency",
             Self::Pin(_) => "pin",
             Self::Group(_) => "group",
+            Self::McpAccess(_) => "mcp-access",
             Self::Notifications(_) => "notifications",
             Self::Snooze(_) => "snooze",
             Self::Unread(_) => "unread",
@@ -146,6 +146,12 @@ pub struct RuntimeInfo {
     /// Supports profile-fenced worktree name edits with a committed outcome.
     #[serde(default)]
     pub cli_set_worktree_name: bool,
+    /// Honours `cli.no_sandbox`.
+    #[serde(default)]
+    pub cli_no_sandbox: bool,
+    /// Supports the epoch- and profile-fenced Terminal stop route.
+    #[serde(default)]
+    pub cli_terminal_stop: bool,
     pub epoch: String,
     pub namespace: String,
     pub tmux_socket: Option<String>,

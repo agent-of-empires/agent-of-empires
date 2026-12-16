@@ -657,7 +657,6 @@ async fn sandbox_lifecycle_waits_past_the_default_rpc_deadline() {
                             tool_name: "shell".into(),
                             size: None,
                             adoption: None,
-                            expected: None,
                         },
                         "epoch-1",
                     )

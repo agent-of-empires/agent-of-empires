@@ -9,7 +9,7 @@ import {
 } from "@assistant-ui/react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type SetStateAction } from "react";
 
-import { useAcpSession } from "../../hooks/useAcpSession";
+import { useAcpSession, type PromptSendOutcome } from "../../hooks/useAcpSession";
 import { useHistoryWindow } from "../../hooks/useHistoryWindow";
 import {
   clearDraft,
@@ -54,6 +54,8 @@ export interface AcpContext {
   hasEverOpened: boolean;
   /** A replay delivered events while the socket was down. */
   replayedWhileDown: boolean;
+  /** The current connection has delivered its first authoritative state snapshot. */
+  snapshotSeen: boolean;
   /** The auto-reconnect backoff is armed between a close and the next dial. */
   reconnecting: boolean;
   retryCount: number;
@@ -61,7 +63,10 @@ export interface AcpContext {
   manualReconnect: () => void;
   resolveApproval: (nonce: string, decision: ApprovalDecision, optionId?: string) => Promise<void>;
   resolveElicitation: (nonce: string, resolution: ElicitationResolution) => Promise<void>;
-  sendPrompt: (text: string, attachments?: PromptAttachmentInput[]) => Promise<void>;
+  /** Reports the id the prompt was submitted under, or that nothing was submitted. */
+  sendPrompt: (text: string, attachments?: PromptAttachmentInput[]) => Promise<PromptSendOutcome>;
+  queueClearState: Session["queueClearState"];
+  resumeAfterClear: () => void;
   retryRejectedPrompt: (prompt: RejectedPrompt) => Promise<void>;
   /** The composer's Stop, escalating a cancel the Agent ignores. */
   stopTurn: () => void;
@@ -74,13 +79,13 @@ export interface AcpContext {
   dismissError: () => void;
   dismissPrimer: () => void;
   /** After this dashboard's restart of a start in progress succeeds. */
-  markRestartStarted: (epoch: number, stoppedSent: boolean, retriedError?: string) => void;
+  markRestartStarted: (epoch: number, retriedError?: string) => void;
   /** After this dashboard's restart fails once it has stopped the Worker. */
-  markRestartFailed: (epoch: number, message: string, stoppedSent: boolean) => void;
+  markRestartFailed: (epoch: number, message: string) => void;
   dismissCompactionReminder: () => void;
   removeQueuedPrompt: (id: string) => void;
-  editQueuedPrompt: (id: string, text: string) => void;
-  clearQueue: () => void;
+  editQueuedPrompt: Session["editQueuedPrompt"];
+  clearQueue: Session["clearQueue"];
   sendQueuedNow: Session["sendQueuedNow"];
   canSendQueuedNow: boolean;
   sendNowInterruptsTurn: boolean;
@@ -240,6 +245,7 @@ export function AcpRuntime({
         status: acp.status,
         hasEverOpened: acp.hasEverOpened,
         replayedWhileDown: acp.replayedWhileDown,
+        snapshotSeen: acp.snapshotSeen,
         reconnecting: acp.reconnecting,
         retryCount: acp.retryCount,
         maxRetries: acp.maxRetries,
@@ -247,6 +253,8 @@ export function AcpRuntime({
         resolveApproval: acp.resolveApproval,
         resolveElicitation: acp.resolveElicitation,
         sendPrompt: acp.sendPrompt,
+        queueClearState: acp.queueClearState,
+        resumeAfterClear: acp.resumeAfterClear,
         retryRejectedPrompt: acp.retryRejectedPrompt,
         stopTurn: () => void onCancel(),
         pendingAttachments,

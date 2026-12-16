@@ -14,7 +14,7 @@ use serial_test::serial;
 
 use crate::common::{set_temp_home, shim_node, shim_path, shim_ready};
 
-const PROXY_SPEC_JSON: &str = r#"{"plugin_id":"fake-proxy","command":"p","args":[],"failure_policy":"neutral_boot","display_name":"Fake","compat":{"agent_names":[],"version_req":null}}"#;
+const PROXY_SPEC_JSON: &str = r#"{"plugin_id":"fake-proxy","command":"p","args":[],"failure_policy":"neutral_boot","display_name":"Fake","compat":{"agent_names":[],"min_version":null}}"#;
 
 fn wait_for(path: &Path, what: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -326,6 +326,7 @@ mod attach {
             failure_policy: ProxyFailurePolicy::Refuse,
             display_name: "Fake".into(),
             compat: ProxyCompat::default(),
+            adapter: Default::default(),
         }
     }
 
@@ -362,6 +363,7 @@ mod attach {
             None,
             Some(proxy_spec()),
             false,
+            proxy_spec().adapter,
         )
         .await
     }
@@ -406,7 +408,7 @@ mod attach {
                 });
                 if let Some(after) = after {
                     update["_meta"] = serde_json::json!({
-                        "aoe": {"v": 2, "key": text, "after_adapter_sequence": after}
+                        "aoe": {"v": 3, "key": text, "after_adapter_sequence": after}
                     });
                 }
                 let frame = serde_json::json!({
@@ -580,6 +582,7 @@ async fn killing_the_proxy_mid_turn_loses_the_integration() {
             ],
             description: "fake proxy over the test shim".into(),
             env_allowlist: None,
+            plugin_env: None,
         },
         config_path: cwd.clone(),
         cwd,
@@ -612,6 +615,7 @@ async fn killing_the_proxy_mid_turn_loses_the_integration() {
         proxy: None,
         mcp_credentials: Default::default(),
         degraded: None,
+        adapter_compat: None,
         sandbox_info: None,
         workspace_info: None,
         source_profile: None,

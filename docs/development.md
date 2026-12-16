@@ -24,12 +24,10 @@ The core-rest CI leg requires the scoped cancellation case to run with
 may skip the scoped case when no usable user manager exists; unscoped
 cancellation still runs.
 
-The aoe-agent contract test needs `npm ci` in `acp-worker/aoe-agent` and skips
-without it. Set `AOE_REQUIRE_AOE_AGENT_TESTS=1` in a job that installs those
-dependencies to fail instead of skip.
-
 CI sets `AOE_REQUIRE_TOOLS=1`: a test that would skip for a missing required tool
-such as tmux, node, jq, python3, curl, perl or the ACP shim fails instead. Local runs keep skipping.
+such as tmux, node, jq, python3, curl, perl, the ACP shim or the aoe-agent
+adapter deps (`npm ci` in `acp-worker/aoe-agent`) fails instead. Local runs keep
+skipping.
 
 The process-inspection executor test is ignored by default on Linux because it
 requires Python 3 and private user, mount and PID namespaces. Run it explicitly
@@ -56,7 +54,7 @@ Live web fixtures own any Daemon started by `seedFn`, including when seeding
 fails. Teardown stops that Daemon before its runners and removes the isolated
 HOME only after cleanup succeeds. A shutdown failure retains HOME for diagnosis.
 
-When adding a mutating REST route, keep CityHall's fail-closed allow table in `src/server/access.rs` current. Exercise admission through real router requests, including malformed bodies, read-only policy, authentication and elevation precedence. Read-only attach/ensure may view existing agents but must not revive them; test that distinction instead of inspecting handler source text.
+When adding a mutating REST route, classify it in the CityHall allow or deny table in `src/server/access.rs`. Audit its handler or declare an exact, justified exemption in `src/server/api/mod.rs`.
 
 Debug builds carry line tables only, and dependencies carry no debug info, to keep `target/` small across worktrees. Panics still name the file and line in this crate, but a debugger has no local values; rebuild with `RUSTFLAGS="-Cdebuginfo=2"` for a full debugging session.
 
@@ -78,9 +76,9 @@ native and dashboard failures consistently. Every explicit tracing target in
 `src/` or `aoe-daemon-client/src/` must have a root listed in `DEFAULT_TARGET_ROOTS`
 in `src/logging.rs`. A unit test checks both trees. Targets outside the default
 roots log at `warn` and above unless overridden. Clearing one override in
-Settings > Logging restores inheritance without clearing other targets.
+Settings > Logs (Settings > Logging in the TUI) restores inheritance without clearing other targets.
 
-Filter changes saved in Settings > Logging apply to the TUI, running daemon and structured runners in the same app namespace (runners pick up filter changes within about 10 s). Sink and rotation changes require restart. No-op and unrelated saves preserve temporary runtime filters.
+Filter changes saved in the dashboard's Settings > Logs or the TUI's Settings > Logging apply to the TUI, running daemon and structured runners in the same app namespace (runners pick up filter changes within about 10 s). Sink and rotation changes require restart. No-op and unrelated saves preserve temporary runtime filters.
 
 Debug builds are isolated from installed release state:
 

@@ -207,6 +207,20 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
         Some(ApiErrorCode::LifecycleLocked) => {
             "Session is busy with another operation; nothing changed, retry when it finishes".into()
         }
+        // The body is the refusal's own explanation, written for the person reading it.
+        Some(ApiErrorCode::AgentExtensionRefused) if !body.is_empty() => {
+            serde_json::from_str::<serde_json::Value>(body)
+                .ok()
+                .and_then(|value| value.get("message")?.as_str().map(str::to_owned))
+                .unwrap_or_else(|| body.into())
+        }
+        Some(ApiErrorCode::AgentExtensionRefused) => {
+            "The companion extension was refused; nothing changed".into()
+        }
+        Some(ApiErrorCode::AgentExtensionBusy) if !body.is_empty() => body.into(),
+        Some(ApiErrorCode::AgentExtensionBusy) => {
+            "Another plugin operation is running; inspect its outcome before retrying".into()
+        }
         Some(ApiErrorCode::TrashIncomplete) => {
             "Trash is in progress or unfinished; if interrupted, retry `aoe rm <id>` before another lifecycle action".into()
         }
@@ -410,6 +424,37 @@ impl DaemonClient {
             .map_err(|_| DaemonClientError::Transport)?;
         let rows: Vec<ProfileRow> = self.request_json(self.http.get(url)).await?;
         default_of(rows).ok_or(DaemonClientError::Transport)
+    }
+
+    /// `GET /api/plugins/agent-extensions/offer`: the companion extension to offer a
+    /// tool, or `None` when there is nothing to ask.
+    pub async fn agent_extension_offer(
+        &self,
+        query: &AgentExtensionOfferQuery,
+    ) -> Result<Option<AgentExtensionOffer>, DaemonClientError> {
+        let url = self
+            .sessions_url
+            .join("plugins/agent-extensions/offer")
+            .map_err(|_| DaemonClientError::Transport)?;
+        let response: AgentExtensionOfferResponse =
+            self.request_json(self.http.get(url).query(query)).await?;
+        Ok(response.offer)
+    }
+
+    /// `POST /api/plugins/agent-extensions/decision`: record the answer and, for an
+    /// install, write the files AoE owns.
+    pub async fn decide_agent_extension(
+        &self,
+        body: &AgentExtensionDecision,
+    ) -> Result<(), DaemonClientError> {
+        let url = self
+            .sessions_url
+            .join("plugins/agent-extensions/decision")
+            .map_err(|_| DaemonClientError::Transport)?;
+        let mut response = self
+            .request_response(self.http.post(url).json(body))
+            .await?;
+        discard_bounded_body(&mut response).await
     }
 
     #[cfg(unix)]
@@ -763,8 +808,31 @@ impl DaemonClient {
             SessionMutation::StopAuxiliary(target) => self.http.post(url).json(target),
             SessionMutation::Stop => self.http.post(url),
             SessionMutation::Access => self.http.patch(url),
-            SessionMutation::InputRecency(body) => self.http.patch(url).json(body),
             _ => self.http.patch(url).json(mutation),
+        })
+    }
+
+    pub async fn stop_terminal_session(
+        &self,
+        session_id: &str,
+        body: &StopTerminalBody,
+        epoch: &str,
+    ) -> Result<MutationReceipt<StopTerminalOutcome>, DaemonClientError> {
+        let url = format!(
+            "{}/{}/stop-terminal",
+            self.sessions_url,
+            transport::path_segment(session_id)?
+        );
+        #[derive(serde::Deserialize)]
+        struct Body {
+            outcome: StopTerminalOutcome,
+        }
+        let receipt: MutationReceipt<Body> = self
+            .request_mutation_with_outcome(self.http.post(url).json(body), epoch)
+            .await?;
+        Ok(MutationReceipt {
+            cursor: receipt.cursor,
+            outcome: receipt.outcome.outcome,
         })
     }
 
@@ -1177,7 +1245,11 @@ impl DaemonClient {
             && (!self.is_unix()
                 || matches!(
                     code,
-                    Some(ApiErrorCode::CreateHookFailed | ApiErrorCode::WorktreeRestoreFailed)
+                    Some(
+                        ApiErrorCode::CreateHookFailed
+                            | ApiErrorCode::WorktreeRestoreFailed
+                            | ApiErrorCode::AgentExtensionRefused
+                    )
                 ))
     }
 

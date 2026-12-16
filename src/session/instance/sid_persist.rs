@@ -120,7 +120,7 @@ pub(crate) fn persist_session_to_storage(
             return CaptureCommit::unapplied(SidWrite::Failed);
         }
     };
-    persist_session_with_storage(&storage, instance_id, observation, expected, None)
+    persist_session_with_storage(&storage, instance_id, observation, expected)
 }
 
 impl Instance {
@@ -445,7 +445,6 @@ pub(crate) fn persist_session_with_storage(
     instance_id: &str,
     observation: &crate::session::poller::SessionIdObservation,
     expected: &ConversationState,
-    selection: Option<&mut [u8; 32]>,
 ) -> CaptureCommit {
     let session_id = observation.sid.as_str();
     if !is_valid_session_id(session_id) {
@@ -455,7 +454,6 @@ pub(crate) fn persist_session_with_storage(
         return CaptureCommit::unapplied(SidWrite::Skipped);
     }
     let binding = observation.conversation_binding();
-    let mut next_selection = None;
     let result = storage.update(|instances, _groups| {
         let Some(index) = instances
             .iter()
@@ -464,11 +462,6 @@ pub(crate) fn persist_session_with_storage(
             return Ok(CaptureCommit::unapplied(SidWrite::Failed));
         };
         let instance = &instances[index];
-        if let Some(expected) = selection.as_deref() {
-            if instance.native_preparation_selection()? != *expected {
-                return Ok(CaptureCommit::unapplied(SidWrite::Skipped));
-            }
-        }
         if !expected.matches(instance) {
             return Ok(CaptureCommit::unapplied(SidWrite::Skipped));
         }
@@ -531,23 +524,13 @@ pub(crate) fn persist_session_with_storage(
             instance.resume_intent = ResumeIntent::Default;
             instance.resume_binding = None;
         }
-        if selection.is_some() {
-            next_selection = Some(instance.native_preparation_selection()?);
-        }
         Ok(CaptureCommit {
             outcome: SidWrite::Applied,
             failed_sid: instance.resume_probe_failed_sid.clone(),
         })
     });
     match result {
-        Ok(outcome) => {
-            if outcome.outcome == SidWrite::Applied {
-                if let (Some(selection), Some(next)) = (selection, next_selection) {
-                    *selection = next;
-                }
-            }
-            outcome
-        }
+        Ok(outcome) => outcome,
         Err(error) => {
             tracing::warn!(target: "session.store", "Cannot persist captured conversation: {error}");
             CaptureCommit::unapplied(SidWrite::Failed)
@@ -619,125 +602,6 @@ mod tests {
             .find(|i| i.id == id)
             .unwrap()
             .agent_session_id
-    }
-
-    #[test]
-    #[serial]
-    fn capture_selection_witness_requires_an_applied_confirmed_cas() {
-        struct CommitThenFail<'a>(&'a Storage);
-        impl crate::session::SessionStore for CommitThenFail<'_> {
-            fn storage(&self) -> &Storage {
-                self.0
-            }
-            fn load(&self) -> Result<Vec<Instance>> {
-                crate::session::SessionStore::load(self.0)
-            }
-            fn check_available(&self) -> Result<()> {
-                crate::session::SessionStore::check_available(self.0)
-            }
-            fn configuration(
-                &self,
-                profile: Option<&str>,
-            ) -> Result<crate::session::config::Config> {
-                crate::session::SessionStore::configuration(self.0, profile)
-            }
-            fn commit(&self, mutation: &mut crate::session::SessionMutation<'_>) -> Result<()> {
-                crate::session::SessionStore::commit(self.0, mutation)?;
-                Err(crate::session::SessionCommitApplied.into())
-            }
-            fn managed_capture_store_is_exclusive(
-                &self,
-                current: &Instance,
-                backend: crate::agents::SessionCaptureBackend,
-                current_store: &std::path::Path,
-            ) -> Result<bool> {
-                crate::session::SessionStore::managed_capture_store_is_exclusive(
-                    self.0,
-                    current,
-                    backend,
-                    current_store,
-                )
-            }
-            fn commit_sandbox_checkpoint(
-                &self,
-                checkpoint: crate::migrations::v027_isolate_sandbox_stores::LockedSandboxCheckpoint<
-                    '_,
-                >,
-            ) -> Result<()> {
-                crate::session::SessionStore::commit_sandbox_checkpoint(self.0, checkpoint)
-            }
-            fn migrate_sandbox_store(
-                &self,
-                id: &str,
-                runtime: &crate::containers::ContainerRuntime,
-            ) -> Result<()> {
-                crate::session::SessionStore::migrate_sandbox_store(self.0, id, runtime)
-            }
-        }
-        const BEFORE: &str = "22f13307-461c-4161-908e-95a247fac750";
-        for case in ["applied", "foreign-before-cas", "pinned", "applied-io"] {
-            let mut inst = make_inst("capture-selection-witness", case);
-            inst.tool = "pi".into();
-            inst.agent_session_id = Some(BEFORE.into());
-            if case == "pinned" {
-                inst.resume_intent = ResumeIntent::Use(BEFORE.into());
-            }
-            let (_temp, _home, storage) = seeded("capture-selection-witness", &[&inst]);
-            let mut witness = inst.native_preparation_selection().unwrap();
-            let original = witness;
-            if case == "foreign-before-cas" {
-                storage
-                    .update(|rows, _| {
-                        rows[0].extra_args = "--peer-selection".into();
-                        Ok(())
-                    })
-                    .unwrap();
-            }
-            let path = format!("/tmp/transcript_{VALID_SID}.jsonl");
-            let observed = crate::session::poller::SessionIdObservation::instance_sidecar(
-                VALID_SID.into(),
-                Some(path),
-            );
-            let failing = CommitThenFail(&storage);
-            let store: &dyn crate::session::SessionStore = if case == "applied-io" {
-                &failing
-            } else {
-                &storage
-            };
-            let commit = persist_session_with_storage(
-                store,
-                &inst.id,
-                &observed,
-                &inst.conversation_state(),
-                Some(&mut witness),
-            );
-            let durable = storage.load().unwrap().remove(0);
-            match case {
-                "applied" => {
-                    assert_eq!(commit.outcome, SidWrite::Applied);
-                    assert_ne!(witness, original);
-                    assert_eq!(witness, durable.native_preparation_selection().unwrap());
-                }
-                "foreign-before-cas" => {
-                    assert_eq!(commit.outcome, SidWrite::Skipped);
-                    assert_eq!(witness, original);
-                    assert_eq!(durable.agent_session_id.as_deref(), Some(BEFORE));
-                    assert_eq!(durable.extra_args, "--peer-selection");
-                }
-                "pinned" => {
-                    assert_eq!(commit.outcome, SidWrite::PinnedForeign);
-                    assert_eq!(witness, original);
-                    assert_eq!(durable.resume_intent, ResumeIntent::Use(BEFORE.into()));
-                }
-                "applied-io" => {
-                    assert_eq!(commit.outcome, SidWrite::Failed);
-                    assert_eq!(witness, original);
-                    assert_eq!(durable.agent_session_id.as_deref(), Some(VALID_SID));
-                    assert_ne!(witness, durable.native_preparation_selection().unwrap());
-                }
-                _ => unreachable!(),
-            }
-        }
     }
 
     #[test]
@@ -849,11 +713,13 @@ mod tests {
                     })
                     .unwrap();
             }
-            let _ = inst.persist_session_id_with_storage(&storage, &expected);
+            let outcome = inst.persist_session_id_with_storage(&storage, &expected);
+            assert_eq!(outcome, SidPersistOutcome::Published);
             let disk = storage.load().unwrap();
             if conflict == "after" {
                 assert_eq!(disk[0].resume_intent, ResumeIntent::Cleared);
                 assert!(disk[0].active_execution.is_none());
+                assert!(disk[0].conversation_state().matches(&inst));
             } else {
                 assert_eq!(
                     disk[0]
@@ -890,7 +756,8 @@ mod tests {
         assert!(expected.awaits_fork_child());
 
         // Launch finalization with no child observed keeps the fork target.
-        let _ = inst.persist_session_id_with_storage(&storage, &expected);
+        let outcome = inst.persist_session_id_with_storage(&storage, &expected);
+        assert_eq!(outcome, SidPersistOutcome::Published);
         let row = storage.load().unwrap().remove(0);
         assert_eq!(
             row.resume_intent,
@@ -904,7 +771,7 @@ mod tests {
         // The parent id is not the child.
         let expected = row.conversation_state();
         let parent_commit =
-            persist_session_with_storage(&storage, &inst.id, &observation(PARENT), &expected, None);
+            persist_session_with_storage(&storage, &inst.id, &observation(PARENT), &expected);
         assert_eq!(parent_commit.outcome, SidWrite::Skipped);
         assert!(matches!(
             storage.load().unwrap()[0].resume_intent,
@@ -912,13 +779,8 @@ mod tests {
         ));
 
         // The captured child binds and retires the fork target in one commit.
-        let commit = persist_session_with_storage(
-            &storage,
-            &inst.id,
-            &observation(VALID_SID),
-            &expected,
-            None,
-        );
+        let commit =
+            persist_session_with_storage(&storage, &inst.id, &observation(VALID_SID), &expected);
         assert_eq!(commit.outcome, SidWrite::Applied);
         let row = storage.load().unwrap().remove(0);
         assert_eq!(row.agent_session_id.as_deref(), Some(VALID_SID));
@@ -943,8 +805,7 @@ mod tests {
         let observed =
             crate::session::poller::SessionIdObservation::instance_sidecar(VALID_SID.into(), None);
         assert_eq!(
-            persist_session_with_storage(&storage, &snapshot.id, &observed, &expected, None)
-                .outcome,
+            persist_session_with_storage(&storage, &snapshot.id, &observed, &expected).outcome,
             SidWrite::Skipped
         );
         assert!(storage.load().unwrap()[0].agent_session_id.is_none());
@@ -1021,8 +882,7 @@ mod tests {
             let expected = inst.conversation_state();
 
             assert_eq!(
-                persist_session_with_storage(&storage, &inst.id, &observed, &expected, None)
-                    .outcome,
+                persist_session_with_storage(&storage, &inst.id, &observed, &expected).outcome,
                 SidWrite::Applied,
                 "{case}"
             );
@@ -1060,14 +920,8 @@ mod tests {
         let expected = inst.conversation_state();
 
         assert_eq!(
-            persist_session_with_storage(
-                &storage,
-                &inst.id,
-                &observation(OTHER_SID),
-                &expected,
-                None
-            )
-            .outcome,
+            persist_session_with_storage(&storage, &inst.id, &observation(OTHER_SID), &expected)
+                .outcome,
             SidWrite::PinnedForeign
         );
         let disk = storage.load().unwrap();
@@ -1075,14 +929,8 @@ mod tests {
         assert_eq!(disk[0].resume_intent, ResumeIntent::Use(VALID_SID.into()));
 
         assert_eq!(
-            persist_session_with_storage(
-                &storage,
-                &inst.id,
-                &observation(VALID_SID),
-                &expected,
-                None
-            )
-            .outcome,
+            persist_session_with_storage(&storage, &inst.id, &observation(VALID_SID), &expected)
+                .outcome,
             SidWrite::Applied,
             "the pin must still accept its own conversation"
         );
@@ -1182,7 +1030,6 @@ mod tests {
                 &claimant.id,
                 &observation(sid),
                 &claimant.conversation_state(),
-                None,
             )
             .outcome,
             SidWrite::OwnershipConflict
@@ -1282,7 +1129,6 @@ mod tests {
                     &claimant.id,
                     &observed,
                     &claimant.conversation_state(),
-                    None,
                 )
                 .outcome,
                 SidWrite::OwnershipConflict,
@@ -1332,7 +1178,6 @@ mod tests {
                 &claimant.id,
                 &observed,
                 &claimant.conversation_state(),
-                None,
             )
             .outcome,
             SidWrite::Applied,
@@ -1612,8 +1457,7 @@ mod tests {
                 &storage,
                 &inst.id,
                 &observation,
-                &inst.conversation_state(),
-                None,
+                &inst.conversation_state()
             )
             .outcome,
             SidWrite::Applied
@@ -1648,14 +1492,8 @@ mod tests {
         let next_sid = "019342aa-2222-7eee-8fff-aaaabbbbcccc";
         let expected = storage.load().unwrap()[0].conversation_state();
         assert_eq!(
-            persist_session_with_storage(
-                &storage,
-                &inst.id,
-                &observation(next_sid),
-                &expected,
-                None
-            )
-            .outcome,
+            persist_session_with_storage(&storage, &inst.id, &observation(next_sid), &expected)
+                .outcome,
             SidWrite::Applied
         );
         assert_eq!(disk_sid(profile, &inst.id).as_deref(), Some(next_sid));
@@ -1843,6 +1681,7 @@ mod tests {
 
             let profile = "publish-applied";
             let mut inst = omp_inst(profile, "fpaw");
+            inst.project_path = crate::session::test_support::project_dir(temp.path());
             inst.pending_host_env = vec![
                 ("OMP_PROFILE".to_string(), "work".to_string()),
                 ("PI_CONFIG_DIR".to_string(), "/custom".to_string()),

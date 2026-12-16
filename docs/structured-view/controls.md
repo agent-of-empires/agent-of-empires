@@ -34,6 +34,8 @@ destructive_require_double_confirm = true
 
 The card clears as soon as your decision is accepted, and resolving one that already settled (a concurrent decision, or the watchdog) clears it quietly instead of erroring. An expired approval sends the agent a structured cancellation, so it usually asks again.
 
+On a phone, a pending approval, plan or question also shows in a bar just above the composer, which stays while the composer is folded away. A new request never opens anything by itself. **Answer** opens a sheet on the oldest request, with the same buttons as its card (a destructive one keeps its hold), and its arrows step through the rest. **Show in chat**, Escape or a swipe down folds the sheet back to the bar and keeps what you had typed; Show in chat also scrolls to the request's card. On a plan, **Keep planning** declines it and puts the cursor in the composer for your reply.
+
 Some agents put a **question** in the permission options rather than an allow/deny vocabulary (pi's `ask_user_question` sends one `allow_once` option per answer). The daemon spots that (every option carries the same kind, so there is no allow/deny meaning to read) and renders the labels as one button each. **Dismiss** cancels the request rather than answering it, so the agent is never handed an answer you did not pick, and a destructive tool keeps its hold-to-confirm on every answer that would run it. Lists mixing kinds stay on the Allow / Always / Deny buttons.
 
 ### Approving from the TUI home list
@@ -42,12 +44,14 @@ Select a structured session and press `a` to answer its first pending approval w
 
 ## Questions (AskUserQuestion)
 
-Some agents ask a structured question mid-turn rather than guessing. The daemon advertises the ACP form-elicitation capability, so with `claude-agent-acp` the built-in `AskUserQuestion` tool renders as a question card, and an MCP server attached to the agent can collect arbitrary structured input through the same card.
+Some agents ask a structured question mid-turn rather than guessing. The daemon advertises the ACP elicitation capability in both modes (form and url), so with `claude-agent-acp` the built-in `AskUserQuestion` tool renders as a question card, and an MCP server attached to the agent can collect arbitrary structured input through the same card.
 
 - **Single-choice** questions render as radio buttons and **multi-choice** as checkboxes, each with its own free-text "Other" box. An option's explanation renders as a second line.
 - MCP forms can add **text** fields (typed by format, so email / URL / date get the matching control), **number** and **integer** fields, and yes/no checkboxes, pre-filled with any default the agent supplies.
 - **Submit** sends your answers and the turn continues. **Skip** answers nothing and leaves a short note; **Cancel** aborts the tool call.
 - Your answer is recorded in the transcript as your turn, so the history shows what you chose.
+- A URL-mode elicitation renders as an **Open link** card in the web dashboard, showing the link's host and full URL. Open link opens it in a new tab and confirms with an explicit `open` action: that means you opened the link (consent), not that the sign-in finished. A generic `accept` on a URL request is rejected. The card never opens the link by itself, and only `http` and `https` links open (`http` shows a warning). If the browser blocks the popup, the request stays pending and the card shows the link to open by hand, then an **I opened the link** button confirms. When the dashboard is not on a loopback host, the card warns that sign-in returning to localhost may not finish from another machine (#6656). **Decline** and **Cancel** behave as above.
+- In the TUI a URL request never opens anything by itself. A toast and a status-line hint mark it pending. `a` in the transcript pane opens a picker with the full URL and the agent's message. Enter on **Open link** opens it in the browser and confirms with `open`, **Decline** declines, and Esc dismisses the picker and leaves the request pending. A failed open toasts and leaves the request pending. After a disconnect or lag, Open keeps the picker open until fresh session state arrives and asks you to try again.
 - Required fields and every schema constraint (selection min/max, text length, pattern, numeric range) are enforced before Submit, and the daemon re-validates, so a stale or malformed answer never reaches the agent.
 
 The rich form is web-first. The TUI answers the common case natively: when every required question is single-select, `a` in the transcript pane opens a picker per question and submits the choices (the free-text box is omitted). Forms with required text, multi-select, or number fields point at the dashboard, and `s` / `c` skip or cancel, so a TUI-only session never stalls on a question.
@@ -56,7 +60,7 @@ The rich form is web-first. The TUI answers the common case natively: when every
 
 When an approval lands and you are away from the dashboard, two channels fire:
 
-- **Web push**, tagged `acp-approval-<session>`, deep-linking back to the session. Unlike status pushes, approval pushes are not suppressed when the dashboard or TUI is active; focused clients get an in-app toast. See [Push notifications](../push-notifications.md).
+- **Web push**, tagged per request (`acp-approval-<session>:<nonce>`), deep-linking back to the session. It waits `web.notify_wait_for_response_secs` for an answer in AoE, then, unlike status pushes, is not suppressed when the dashboard or TUI is active: focused clients get an in-app toast. See [Push notifications](../push-notifications.md).
 - **Browser sound**: the dashboard plays the built-in approval chime whenever pending approvals go from zero to non-zero (`[sound] browser_approval_enabled`). It plays client-side because `aoe serve` often runs on a remote box. See [Sound effects](../sounds.md).
 
 ## Model and reasoning effort

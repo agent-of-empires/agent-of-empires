@@ -190,6 +190,9 @@ pub struct SessionNotice {
 /// Key of the notice a `neutral_boot` fallback posts; it lasts as long as the degraded session.
 pub const PROXY_DEGRADED_NOTICE_KEY: &str = "proxy-degraded";
 
+/// Key of the notice that reports installing aoe's pinned adapter at a Session start.
+pub const ADAPTER_SETUP_NOTICE_KEY: &str = "adapter-setup";
+
 /// A keyed notice keeps one id across updates; others are minted from the seq.
 pub fn notice_id(key: Option<&str>, seq: u64) -> String {
     match key {
@@ -356,10 +359,12 @@ pub struct ConfigOptionSwitchFailure {
 pub enum StartupCause {
     /// The sandboxed Session's container no longer exists, so a respawn can't reach it.
     ContainerMissing,
-    /// The launch waits for the sandbox login. `command` and `profile` are what its
-    /// `aoe sandbox login` needs, as the 409 body carries them: the session's profile and, only
-    /// when it matters, its command.
+    /// The launch waits for the sandbox login. `tool`, `command` and `profile` are what its
+    /// `aoe sandbox login` needs: the session's tool and profile and, only when it matters,
+    /// its command.
     SandboxLoginRequired {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         command: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -367,9 +372,71 @@ pub enum StartupCause {
     },
     /// The container runtime cannot run the sandbox login; the setting or the runtime has to change.
     SandboxLoginUnsupported,
+    /// aoe could not install its pinned copy of the adapter.
+    AdapterSetupFailed { adapter: String },
+    /// The agent CLI the adapter drives, named by `agent`, isn't installed where the Daemon runs.
+    AgentCliMissing { agent: String },
+    /// aoe's copy of `adapter` can't start until the user acts on `reason`.
+    AdapterUnavailable {
+        adapter: String,
+        reason: AdapterUnavailable,
+    },
     /// A cause a newer daemon wrote that this reader does not know.
     #[serde(other)]
     Unknown,
+}
+
+/// Why a pinned adapter can't start without a step from the user.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AdapterUnavailable {
+    /// Not installed, and `acp.auto_install_adapters` is off.
+    AutoInstallOff,
+    /// Missing from `AOE_ACP_ADAPTERS_DIR`, which replaces aoe's installs.
+    NotInAdaptersDir,
+    /// The Node aoe found can't run its sources.
+    NodeTooOld,
+    /// `AOE_ACP_NODE` names a Node too old to run its sources.
+    NodeOverrideTooOld,
+    #[serde(other)]
+    Unknown,
+}
+
+impl StartupCause {
+    /// How to fix this cause, usually a command, if aoe knows one.
+    pub fn hint(&self) -> Option<String> {
+        match self {
+            Self::SandboxLoginRequired {
+                tool: Some(tool),
+                command,
+                profile,
+            } => Some(crate::session::sandbox_login_command(
+                profile.as_deref(),
+                tool,
+                command.as_deref(),
+            )),
+            Self::AdapterSetupFailed { adapter } => Some(format!(
+                "Retry; if it fails again, run `aoe acp doctor --fix --adapter {adapter}`"
+            )),
+            Self::AgentCliMissing { agent } => Some(format!("Install {agent}, then Retry")),
+            Self::AdapterUnavailable { adapter, reason } => match reason {
+                AdapterUnavailable::AutoInstallOff | AdapterUnavailable::NodeTooOld => Some(
+                    format!("Run `aoe acp doctor --fix --adapter {adapter}`, then Retry"),
+                ),
+                AdapterUnavailable::NotInAdaptersDir => Some(format!(
+                    "Add `{adapter}` to AOE_ACP_ADAPTERS_DIR, then Retry"
+                )),
+                AdapterUnavailable::NodeOverrideTooOld => {
+                    Some("Point AOE_ACP_NODE at a newer Node or unset it, then Retry".into())
+                }
+                AdapterUnavailable::Unknown => None,
+            },
+            Self::SandboxLoginRequired { tool: None, .. }
+            | Self::ContainerMissing
+            | Self::SandboxLoginUnsupported
+            | Self::Unknown => None,
+        }
+    }
 }
 
 impl Event {
@@ -557,20 +624,37 @@ pub struct ArmedMonitor {
     worked: bool,
 }
 
-/// Finished shells kept for the Background panel's Recent group.
-pub const MAX_FINISHED_BACKGROUND_SHELLS: usize = 20;
+/// Finished background tasks, and finished background agents, kept for the
+/// Background panel's Recent group.
+pub const MAX_FINISHED_BACKGROUND_TASKS: usize = 20;
 
-/// A Bash `run_in_background` task.
+/// How a background task stands. Everything but `Running` is terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundTaskStatus {
+    Running,
+    Completed,
+    Failed,
+    Stopped,
+    Killed,
+}
+
+/// A Bash `run_in_background` task or a workflow run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BackgroundShellRecord {
+pub struct BackgroundTaskRecord {
     pub task_id: String,
+    /// The Bash command, or the workflow's name.
     pub command: String,
+    pub status: BackgroundTaskStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<Timestamp>,
-    #[serde(default)]
-    pub finished: bool,
+    /// A workflow run's task, not a shell command.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workflow: bool,
 }
 
 /// The workflow run and phase a background sub-agent belongs to.
@@ -696,7 +780,7 @@ pub struct BackgroundAgentRecord {
 
 /// What the main turn is doing for the sidebar. Kept apart from `turn_active`,
 /// which dispatch reads and which must not follow display-only signals.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SidebarPhase {
     #[default]
     Idle,
@@ -704,6 +788,16 @@ pub enum SidebarPhase {
     Waiting,
     Error,
     PromptFailed,
+    PromptFailedDisconnected,
+}
+
+impl SidebarPhase {
+    fn is_error(self) -> bool {
+        matches!(
+            self,
+            Self::Error | Self::PromptFailed | Self::PromptFailedDisconnected
+        )
+    }
 }
 
 /// One turn of one worker: the worker's lifecycle epoch and a per-turn ordinal.
@@ -765,12 +859,10 @@ pub struct AcpState {
     pub background_agents: Vec<BackgroundAgentRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subagents: Vec<SubagentRecord>,
-    /// Ids of running background tasks that are not sub-agents.
+    /// Background tasks that are not sub-agents, running and recently
+    /// finished, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub background_tasks: Vec<String>,
-    /// Background shells, running and recently finished, oldest first.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub background_shells: Vec<BackgroundShellRecord>,
+    pub background_tasks: Vec<BackgroundTaskRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workflow_runs: Vec<WorkflowRunRecord>,
     /// Open workflow runs reported through `_meta.aoe`, not a Claude `Workflow`.
@@ -787,7 +879,7 @@ pub struct AcpState {
     /// `has_active_background_agent()`.
     #[serde(default)]
     pub turn_active: bool,
-    /// Sidebar projection input; rebuilt from the log, so never serialized.
+    /// Sidebar projection input. Off the wire; a checkpoint persists it.
     #[serde(skip)]
     pub sidebar_phase: SidebarPhase,
     /// A mid-turn prompt is injected into the running turn rather than queued.
@@ -813,6 +905,96 @@ pub struct AcpState {
 
     pub last_seq: u64,
     pub updated_at: Timestamp,
+}
+
+/// Version of a persisted fold checkpoint. Bump it whenever `apply_event`
+/// semantics or `AcpState`'s fields change: a checkpoint from another version
+/// is discarded and the log replayed from the start. Bump it too when
+/// `AcpState::sidebar_status` changes, since boot trusts the stored status.
+pub const FOLD_VERSION: u32 = 4;
+
+/// A fold as persisted: `AcpState`'s wire form omits fields the fold needs.
+#[derive(Serialize)]
+struct CheckpointRef<'a> {
+    state: &'a AcpState,
+    sidebar_phase: SidebarPhase,
+    armed_monitor_worked: bool,
+}
+
+#[derive(Deserialize)]
+struct Checkpoint {
+    state: AcpState,
+    sidebar_phase: SidebarPhase,
+    armed_monitor_worked: bool,
+}
+
+impl AcpState {
+    /// The whole fold as JSON, for [`Self::from_checkpoint`].
+    pub fn to_checkpoint(&self) -> serde_json::Result<String> {
+        // Exhaustive, so a new field fails to compile here: make sure it
+        // survives the round trip, then bump `FOLD_VERSION`.
+        let AcpState {
+            session_id: _,
+            agent: _,
+            model: _,
+            mode: _,
+            current_plan: _,
+            todos: _,
+            in_flight_tool: _,
+            pending_approvals: _,
+            pending_elicitations: _,
+            recent_diffs: _,
+            thinking: _,
+            rate_limit: _,
+            usage: _,
+            available_commands: _,
+            available_modes: _,
+            current_mode_id: _,
+            auth_status: _,
+            last_agent_switch: _,
+            startup_error: _,
+            integration_lost: _,
+            operation_error: _,
+            config_options: _,
+            config_option_switch_failed: _,
+            session_notices: _,
+            background_agents: _,
+            subagents: _,
+            background_tasks: _,
+            workflow_runs: _,
+            lifecycle_runs: _,
+            pending_wakeup: _,
+            armed_monitor,
+            turn_active: _,
+            sidebar_phase,
+            steering: _,
+            cancelling: _,
+            turn_seq: _,
+            turn_identity: _,
+            compacting: _,
+            compaction_tool_id: _,
+            last_seq: _,
+            updated_at: _,
+        } = self;
+        serde_json::to_string(&CheckpointRef {
+            state: self,
+            sidebar_phase: *sidebar_phase,
+            armed_monitor_worked: armed_monitor.as_ref().is_some_and(|m| m.worked),
+        })
+    }
+
+    pub fn from_checkpoint(json: &str) -> serde_json::Result<Self> {
+        let Checkpoint {
+            mut state,
+            sidebar_phase,
+            armed_monitor_worked,
+        } = serde_json::from_str(json)?;
+        state.sidebar_phase = sidebar_phase;
+        if let Some(monitor) = state.armed_monitor.as_mut() {
+            monitor.worked = armed_monitor_worked;
+        }
+        Ok(state)
+    }
 }
 
 #[derive(Debug, Error)]
@@ -1048,6 +1230,11 @@ pub enum Event {
     /// A background task reached a terminal state.
     BackgroundTaskFinished {
         task_id: String,
+        /// Absent in older logs, read as `Completed`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<BackgroundTaskStatus>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ended_at: Option<Timestamp>,
     },
@@ -1077,6 +1264,8 @@ pub enum Event {
     },
     Stopped {
         reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initiator: Option<String>,
     },
     /// The agent failed to spawn or never completed `initialize`.
     AgentStartupError {
@@ -1242,7 +1431,9 @@ impl AcpState {
     /// abort timeout gives up without a clean `end_turn`), and that record is
     /// done like any other (#4001).
     pub fn has_active_background_agent(&self) -> bool {
-        !self.background_tasks.is_empty()
+        self.background_tasks
+            .iter()
+            .any(|t| t.status == BackgroundTaskStatus::Running)
             || !self.lifecycle_runs.is_empty()
             || self.background_agents.iter().any(|a| a.ended_at.is_none())
             || self.subagents.iter().any(|s| s.state.is_active())
@@ -1274,9 +1465,12 @@ impl AcpState {
 
     /// The sidebar status this state implies. A live background agent keeps
     /// the row `Running` between main turns.
+    // A change to this fold's semantics needs a FOLD_VERSION bump.
     pub fn sidebar_status(&self) -> Status {
         match self.sidebar_phase {
-            SidebarPhase::Error | SidebarPhase::PromptFailed => Status::Error,
+            SidebarPhase::Error
+            | SidebarPhase::PromptFailed
+            | SidebarPhase::PromptFailedDisconnected => Status::Error,
             SidebarPhase::Waiting => Status::Waiting,
             // Subagent and late parent events re-arm `Active` while a question is open.
             SidebarPhase::Active if self.has_pending_request() => Status::Waiting,
@@ -1286,10 +1480,18 @@ impl AcpState {
         }
     }
 
+    pub(crate) fn prompt_failed(&self) -> bool {
+        matches!(
+            self.sidebar_phase,
+            SidebarPhase::PromptFailed | SidebarPhase::PromptFailedDisconnected
+        )
+    }
+
     fn has_pending_request(&self) -> bool {
         !self.pending_approvals.is_empty() || !self.pending_elicitations.is_empty()
     }
 
+    // A change to this fold's semantics needs a FOLD_VERSION bump.
     pub fn apply_event(&mut self, seq: u64, event: Event) -> Result<u64, StateError> {
         match event {
             Event::PlanUpdated { plan } => self.current_plan = Some(plan),
@@ -1304,10 +1506,7 @@ impl AcpState {
             }
             Event::TodoListUpdated { todos } => self.todos = todos,
             Event::ToolCallStarted { tool_call } => {
-                if !matches!(
-                    self.sidebar_phase,
-                    SidebarPhase::Error | SidebarPhase::PromptFailed
-                ) {
+                if !self.sidebar_phase.is_error() {
                     self.sidebar_phase = SidebarPhase::Active;
                 }
                 self.start_tool_call(tool_call)
@@ -1358,10 +1557,7 @@ impl AcpState {
                 }
             }
             Event::ApprovalRequested { approval } => {
-                if !matches!(
-                    self.sidebar_phase,
-                    SidebarPhase::Error | SidebarPhase::PromptFailed
-                ) {
+                if !self.sidebar_phase.is_error() {
                     self.sidebar_phase = SidebarPhase::Waiting;
                 }
                 self.pending_approvals.push(approval)
@@ -1375,10 +1571,7 @@ impl AcpState {
                 if self.pending_approvals.remove(pos).resolved.is_some() {
                     return Err(StateError::ApprovalAlreadyResolved(nonce));
                 }
-                if !matches!(
-                    self.sidebar_phase,
-                    SidebarPhase::Error | SidebarPhase::PromptFailed
-                ) {
+                if !self.sidebar_phase.is_error() {
                     self.sidebar_phase = SidebarPhase::Active;
                 }
             }
@@ -1390,20 +1583,14 @@ impl AcpState {
                 {
                     self.in_flight_tool = None;
                 }
-                if !matches!(
-                    self.sidebar_phase,
-                    SidebarPhase::Error | SidebarPhase::PromptFailed
-                ) {
+                if !self.sidebar_phase.is_error() {
                     self.sidebar_phase = SidebarPhase::Waiting;
                 }
                 self.pending_elicitations.push(elicitation)
             }
             Event::ElicitationResolved { nonce, .. } => {
                 self.pending_elicitations.retain(|e| e.nonce != nonce);
-                if !matches!(
-                    self.sidebar_phase,
-                    SidebarPhase::Error | SidebarPhase::PromptFailed
-                ) {
+                if !self.sidebar_phase.is_error() {
                     self.sidebar_phase = SidebarPhase::Active;
                 }
             }
@@ -1416,10 +1603,10 @@ impl AcpState {
                 self.recent_diffs.drain(..excess);
             }
             Event::ThinkingStarted | Event::AgentThoughtChunk { .. } => {
-                self.thinking = Some(ThinkingSignal {
-                    started_at: Timestamp::now(),
-                });
-                if self.sidebar_phase != SidebarPhase::PromptFailed {
+                if !self.prompt_failed() {
+                    self.thinking = Some(ThinkingSignal {
+                        started_at: Timestamp::now(),
+                    });
                     self.turn_active = true;
                     self.sidebar_phase = SidebarPhase::Active;
                 }
@@ -1500,20 +1687,20 @@ impl AcpState {
                 self.turn_active = false;
                 self.clear_turn_token();
                 self.cancelling = false;
-                self.sidebar_phase = SidebarPhase::Error;
+                self.mark_connection_error();
             }
             Event::CancelRequested { .. } => self.cancelling = true,
-            Event::Stopped { reason } => self.end_turn(&reason),
+            Event::Stopped { reason, .. } => self.end_turn(&reason),
             Event::IncompatibleAgent { detail } => {
                 self.startup_error = Some(detail);
-                self.sidebar_phase = SidebarPhase::Error;
+                self.mark_connection_error();
             }
             Event::IntegrationLost { reason } => {
                 self.integration_lost = Some(reason);
                 self.turn_active = false;
                 self.clear_turn_token();
                 self.cancelling = false;
-                self.sidebar_phase = SidebarPhase::Error;
+                self.mark_connection_error();
             }
             Event::UserPromptSent { .. } | Event::UserDiffCommentsPrompt { .. } => self.open_turn(),
             Event::PromptCapabilities { steering, .. } => self.steering = steering,
@@ -1523,8 +1710,15 @@ impl AcpState {
                 self.rate_limit = None;
                 // A degraded worker re-asserts the notice after assignment.
                 let degraded = notice_id(Some(PROXY_DEGRADED_NOTICE_KEY), 0);
-                self.session_notices.retain(|n| n.id != degraded);
-                self.heal_sidebar_phase();
+                // A failed install is stale once a start succeeds, even one another Session installed for.
+                let setup = notice_id(Some(ADAPTER_SETUP_NOTICE_KEY), 0);
+                self.session_notices
+                    .retain(|n| n.id != degraded && !(n.id == setup && n.severity == "error"));
+                if self.sidebar_phase == SidebarPhase::PromptFailedDisconnected {
+                    self.sidebar_phase = SidebarPhase::PromptFailed;
+                } else {
+                    self.heal_sidebar_phase();
+                }
             }
             Event::RateLimitAutoResumed { .. } => self.heal_sidebar_phase(),
             Event::SessionContextReset { .. } => {
@@ -1541,9 +1735,7 @@ impl AcpState {
                 self.armed_monitor = None;
                 self.usage = None;
                 self.operation_error = None;
-                if self.sidebar_phase == SidebarPhase::PromptFailed {
-                    self.sidebar_phase = SidebarPhase::Idle;
-                }
+                self.clear_failed_prompt();
                 self.current_plan = None;
                 self.mode = SessionMode::Default;
                 self.pending_approvals = Vec::new();
@@ -1637,8 +1829,12 @@ impl AcpState {
                         a.tools = tools;
                     }
                 }
+                self.cap_finished_background_agents();
             }
-            Event::SubagentUpdated { subagent, at } => self.apply_subagent(subagent, at),
+            Event::SubagentUpdated { subagent, at } => {
+                self.apply_subagent(subagent, at);
+                self.cap_finished_background_agents();
+            }
             Event::BackgroundTaskStarted {
                 task_id,
                 tool_call_id,
@@ -1648,19 +1844,23 @@ impl AcpState {
             } => {
                 // A reused task id replaces whatever run held it.
                 self.close_workflow_run(&task_id, None);
-                self.background_shells.retain(|s| s.task_id != task_id);
-                if workflow.is_none() {
-                    self.background_shells.push(BackgroundShellRecord {
-                        task_id: task_id.clone(),
-                        command: description.unwrap_or_default(),
-                        started_at,
-                        ended_at: None,
-                        finished: false,
-                    });
-                }
+                self.background_tasks.retain(|t| t.task_id != task_id);
+                self.background_tasks.push(BackgroundTaskRecord {
+                    task_id: task_id.clone(),
+                    command: workflow
+                        .as_ref()
+                        .map_or(description.unwrap_or_default(), |workflow| {
+                            workflow.name.clone()
+                        }),
+                    status: BackgroundTaskStatus::Running,
+                    exit_code: None,
+                    started_at,
+                    ended_at: None,
+                    workflow: workflow.is_some(),
+                });
                 if let (Some(workflow), Some(tool_call_id)) = (workflow, tool_call_id) {
                     self.workflow_runs.push(WorkflowRunRecord {
-                        task_id: task_id.clone(),
+                        task_id,
                         tool_call_id,
                         name: workflow.name,
                         summary: workflow.summary,
@@ -1668,26 +1868,43 @@ impl AcpState {
                         ended_at: None,
                     });
                 }
-                if !self.background_tasks.contains(&task_id) {
-                    self.background_tasks.push(task_id);
-                }
             }
-            Event::BackgroundTaskFinished { task_id, ended_at } => {
+            Event::BackgroundTaskFinished {
+                task_id,
+                status,
+                exit_code,
+                ended_at,
+            } => {
                 self.close_workflow_run(&task_id, ended_at);
-                self.background_tasks.retain(|id| *id != task_id);
-                if let Some(shell) = self
-                    .background_shells
+                if let Some(task) = self
+                    .background_tasks
                     .iter_mut()
-                    .find(|s| s.task_id == task_id)
+                    .find(|t| t.task_id == task_id && t.status == BackgroundTaskStatus::Running)
                 {
-                    shell.finished = true;
-                    shell.ended_at = ended_at;
+                    task.status = status
+                        .filter(|s| *s != BackgroundTaskStatus::Running)
+                        .unwrap_or(BackgroundTaskStatus::Completed);
+                    task.exit_code = exit_code;
+                    task.ended_at = ended_at;
                 }
-                let finished = self.background_shells.iter().filter(|s| s.finished).count();
-                for _ in MAX_FINISHED_BACKGROUND_SHELLS..finished {
-                    if let Some(i) = self.background_shells.iter().position(|s| s.finished) {
-                        self.background_shells.remove(i);
-                    }
+                // Workflows are capped apart from shells so they cannot evict one.
+                for workflow in [false, true] {
+                    let finished = |t: &BackgroundTaskRecord| {
+                        t.workflow == workflow && t.status != BackgroundTaskStatus::Running
+                    };
+                    let excess = self
+                        .background_tasks
+                        .iter()
+                        .filter(|t| finished(t))
+                        .count()
+                        .saturating_sub(MAX_FINISHED_BACKGROUND_TASKS);
+                    let mut drop = excess;
+                    self.background_tasks.retain(|t| {
+                        !(finished(t) && drop > 0 && {
+                            drop -= 1;
+                            true
+                        })
+                    });
                 }
             }
             Event::WorkflowRunStarted { run_id, started_at } => {
@@ -1722,7 +1939,7 @@ impl AcpState {
                 });
             }
             Event::AgentMessageChunk { .. } => {
-                if self.sidebar_phase != SidebarPhase::PromptFailed {
+                if !self.prompt_failed() {
                     self.sidebar_phase = SidebarPhase::Active;
                 }
             }
@@ -1787,9 +2004,25 @@ impl AcpState {
         self.session_notices.retain(|n| n.id == degraded);
     }
 
-    fn clear_turn_token(&mut self) {
+    pub(crate) fn clear_turn_token(&mut self) {
         self.turn_seq = None;
         self.turn_identity = None;
+    }
+
+    fn mark_connection_error(&mut self) {
+        self.sidebar_phase = if self.prompt_failed() {
+            SidebarPhase::PromptFailedDisconnected
+        } else {
+            SidebarPhase::Error
+        };
+    }
+
+    fn clear_failed_prompt(&mut self) {
+        self.sidebar_phase = match self.sidebar_phase {
+            SidebarPhase::PromptFailed => SidebarPhase::Idle,
+            SidebarPhase::PromptFailedDisconnected => SidebarPhase::Error,
+            phase => phase,
+        };
     }
 
     /// A fresh worker attached: a startup error no longer holds the row.
@@ -1806,11 +2039,17 @@ impl AcpState {
             self.armed_monitor = None;
         }
         self.clear_turn_token();
-        // A lost integration is an error until a new connection restores it.
-        if self.integration_lost.is_none() {
-            self.sidebar_phase = if matches!(reason, "prompt_failed" | "prompt_rejected") {
+        // Only a new turn or a context change clears a failed prompt.
+        if matches!(reason, "prompt_failed" | "prompt_rejected") {
+            self.sidebar_phase = if self.integration_lost.is_some()
+                || self.sidebar_phase == SidebarPhase::PromptFailedDisconnected
+            {
+                SidebarPhase::PromptFailedDisconnected
+            } else {
                 SidebarPhase::PromptFailed
-            } else if reason == "session_reset_failed" {
+            };
+        } else if self.integration_lost.is_none() && !self.prompt_failed() {
+            self.sidebar_phase = if reason == "session_reset_failed" {
                 SidebarPhase::Error
             } else {
                 SidebarPhase::Idle
@@ -1831,9 +2070,7 @@ impl AcpState {
         self.agent = AgentName(to.clone());
         self.rate_limit = None;
         self.operation_error = None;
-        if self.sidebar_phase == SidebarPhase::PromptFailed {
-            self.sidebar_phase = SidebarPhase::Idle;
-        }
+        self.clear_failed_prompt();
         // The prior agent's advisories say nothing about the new one.
         self.session_notices.clear();
         self.in_flight_tool = None;
@@ -1865,6 +2102,7 @@ impl AcpState {
             Some(existing) => *existing = record,
             None => self.background_agents.push(record),
         }
+        self.cap_finished_background_agents();
     }
 
     /// The RFD snapshot is authoritative for the async agent that child
@@ -1895,6 +2133,23 @@ impl AcpState {
                 self.subagents.push(subagent);
             }
         }
+    }
+
+    /// Drop the oldest finished agents past the cap. A dropped agent's
+    /// record does not come back if its child runs again.
+    fn cap_finished_background_agents(&mut self) {
+        let mut drop = self
+            .background_agents
+            .iter()
+            .filter(|a| a.ended_at.is_some())
+            .count()
+            .saturating_sub(MAX_FINISHED_BACKGROUND_TASKS);
+        self.background_agents.retain(|a| {
+            !(a.ended_at.is_some() && drop > 0 && {
+                drop -= 1;
+                true
+            })
+        });
     }
 
     fn background_agent(&mut self, agent_id: &str) -> Option<&mut BackgroundAgentRecord> {
@@ -2023,13 +2278,22 @@ pub(crate) mod test_support {
     pub(crate) fn stopped(reason: &str) -> Event {
         Event::Stopped {
             reason: reason.into(),
+            initiator: None,
         }
+    }
+
+    /// Every field of a fold, with `updated_at` (the wall clock of the last
+    /// apply) cleared.
+    pub(crate) fn comparable(state: &super::AcpState) -> String {
+        let mut state = state.clone();
+        state.updated_at = crate::time::Timestamp::default();
+        format!("{state:?}")
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{chunk, prompt, stopped};
+    use super::test_support::{chunk, comparable, prompt, stopped};
     use super::*;
 
     fn fresh_state() -> AcpState {
@@ -2084,7 +2348,9 @@ mod tests {
             title: None,
             description: None,
             tool_call_id: None,
-            questions: Vec::new(),
+            kind: crate::acp::elicitations::ElicitationKind::Form {
+                questions: Vec::new(),
+            },
             requested_at: crate::time::Timestamp::now(),
             resolved: None,
         });
@@ -2330,6 +2596,54 @@ mod tests {
         }
     }
 
+    #[test]
+    fn failed_prompt_survives_transport_recovery_until_the_next_prompt() {
+        let startup_error = || Event::startup_error("runner lost connection");
+        for recovery in [
+            vec![startup_error()],
+            vec![
+                Event::IntegrationLost {
+                    reason: IntegrationLostReason::ProxyExited,
+                },
+                stopped("runner_control_lost"),
+            ],
+        ] {
+            let mut state = AcpState::default();
+            let assignment_index = 3 + recovery.len();
+            let events = [
+                prompt("first"),
+                Event::PromptRuntimeError {
+                    message: "first failed".into(),
+                    evidence: None,
+                },
+                stopped("prompt_failed"),
+            ]
+            .into_iter()
+            .chain(recovery)
+            .chain([Event::AcpSessionAssigned {
+                acp_session_id: "native-id".into(),
+            }]);
+            for (index, event) in events.enumerate() {
+                state.apply_event(index as u64 + 1, event).unwrap();
+                if index >= 2 {
+                    assert!(state.prompt_failed());
+                    assert_eq!(state.sidebar_status(), Status::Error);
+                    assert!(!state.turn_active);
+                    assert_eq!(
+                        state.accepts_queue_drain(),
+                        index == 2 || index == assignment_index
+                    );
+                }
+            }
+            let mut state = AcpState::from_checkpoint(&state.to_checkpoint().unwrap()).unwrap();
+            assert_eq!(state.sidebar_phase, SidebarPhase::PromptFailed);
+            state
+                .apply_event(state.last_seq + 1, prompt("explicit retry"))
+                .unwrap();
+            assert_eq!(state.sidebar_status(), Status::Running);
+        }
+    }
+
     /// The sidebar projection over event sequences, including the ones the old
     /// per-event table got right only by reading outside activity flags.
     #[test]
@@ -2355,7 +2669,9 @@ mod tests {
             title: None,
             description: None,
             tool_call_id: None,
-            questions: Vec::new(),
+            kind: crate::acp::elicitations::ElicitationKind::Form {
+                questions: Vec::new(),
+            },
             requested_at: Timestamp::now(),
             resolved: None,
         };
@@ -2581,6 +2897,34 @@ mod tests {
             description: None,
             key: None,
         }
+    }
+
+    #[test]
+    fn assignment_retires_a_failed_adapter_install_but_keeps_a_finished_one() {
+        let setup = |severity: &str, title: &str| Event::SessionNotice {
+            severity: severity.into(),
+            title: title.into(),
+            description: None,
+            key: Some(ADAPTER_SETUP_NOTICE_KEY.into()),
+        };
+        let assigned = || Event::AcpSessionAssigned {
+            acp_session_id: "a".into(),
+        };
+        let failed = applied([setup("error", "Couldn't install x."), assigned()]);
+        assert!(failed.session_notices.is_empty());
+        let installed = applied([setup("info", "Installed x."), assigned()]);
+        assert_eq!(installed.session_notices[0].title, "Installed x.");
+
+        // The start that recovers leaves an earlier failed prompt as it was.
+        let recovered = applied([
+            prompt("first"),
+            stopped("prompt_failed"),
+            setup("error", "Couldn't install x."),
+            Event::startup_error("npm ci failed"),
+            assigned(),
+        ]);
+        assert!(recovered.session_notices.is_empty());
+        assert_eq!(recovered.sidebar_phase, SidebarPhase::PromptFailed);
     }
 
     #[test]
@@ -2865,6 +3209,7 @@ mod tests {
                 Event::AgentStartupError {
                     message: "x".into(),
                     cause: Some(StartupCause::SandboxLoginRequired {
+                        tool: None,
                         command: Some("my claude".into()),
                         profile: Some("work".into()),
                     }),
@@ -2878,6 +3223,7 @@ mod tests {
                 Event::AgentStartupError {
                     message: "x".into(),
                     cause: Some(StartupCause::SandboxLoginRequired {
+                        tool: None,
                         command: None,
                         profile: None,
                     }),
@@ -3183,7 +3529,9 @@ mod tests {
                 title: None,
                 description: None,
                 tool_call_id: Some(tool_call_id.into()),
-                questions: Vec::new(),
+                kind: crate::acp::elicitations::ElicitationKind::Form {
+                    questions: Vec::new(),
+                },
                 requested_at: Timestamp::now(),
                 resolved: None,
             },
@@ -3288,6 +3636,97 @@ mod tests {
             s.background_agents[0].status,
             BackgroundAgentStatus::Running
         );
+    }
+
+    /// Finished agents past the cap drop oldest first; running ones stay,
+    /// and a dropped agent's child running again does not bring it back.
+    #[test]
+    fn finished_background_agents_are_capped_oldest_first() {
+        let launch = |id: &str| Event::BackgroundAgentLaunched {
+            agent_id: id.into(),
+            tool_call_id: format!("tc-{id}"),
+            description: String::new(),
+            prompt: String::new(),
+            model: String::new(),
+            output_file: String::new(),
+            started_at: Timestamp::now(),
+            workflow: None,
+        };
+        let complete = |id: &str| Event::BackgroundAgentCompleted {
+            agent_id: id.into(),
+            status: BackgroundAgentStatus::Completed,
+            tools: vec![],
+            result: None,
+            warning: None,
+            ended_at: Timestamp::now(),
+        };
+        let mut s = applied([launch("run")]);
+        for i in 0..MAX_FINISHED_BACKGROUND_TASKS + 3 {
+            let id = format!("a{i}");
+            s.apply_event(s.last_seq + 1, launch(&id)).unwrap();
+            s.apply_event(s.last_seq + 1, complete(&id)).unwrap();
+        }
+        let ids: Vec<_> = s
+            .background_agents
+            .iter()
+            .map(|a| a.agent_id.as_str())
+            .collect();
+        assert_eq!(ids.len(), MAX_FINISHED_BACKGROUND_TASKS + 1);
+        assert_eq!(ids[0], "run", "running is never dropped");
+        assert_eq!(ids[1], "a3", "oldest finished dropped first");
+
+        let reopened = Event::SubagentUpdated {
+            subagent: SubagentRecord {
+                session_id: "child-a0".into(),
+                parent_session_id: "root".into(),
+                parent_tool_call_id: Some("tc-a0".into()),
+                title: None,
+                description: None,
+                state: SubagentState::Running,
+                stop_reason: None,
+                error: None,
+                cancel_capable: true,
+                model: None,
+                background: true,
+                runs: 0,
+            },
+            at: Timestamp::now(),
+        };
+        s.apply_event(s.last_seq + 1, reopened).unwrap();
+        assert!(s.background_agents.iter().all(|a| a.agent_id != "a0"));
+    }
+
+    /// A launch whose child already finished adds a finished record, which
+    /// must respect the cap like any other finish.
+    #[test]
+    fn a_launch_of_an_already_finished_agent_respects_the_cap() {
+        let mut events = Vec::new();
+        for i in 0..MAX_FINISHED_BACKGROUND_TASKS {
+            events.push(Event::BackgroundAgentLaunched {
+                agent_id: format!("f{i}"),
+                tool_call_id: format!("tc-f{i}"),
+                description: String::new(),
+                prompt: String::new(),
+                model: String::new(),
+                output_file: String::new(),
+                started_at: Timestamp::now(),
+                workflow: None,
+            });
+            events.push(Event::BackgroundAgentCompleted {
+                agent_id: format!("f{i}"),
+                status: BackgroundAgentStatus::Completed,
+                tools: vec![],
+                result: None,
+                warning: None,
+                ended_at: Timestamp::now(),
+            });
+        }
+        events.push(subagent(SubagentState::Idle, Some("end_turn")));
+        events.push(launched());
+        let s = applied(events);
+        assert_eq!(s.background_agents.len(), MAX_FINISHED_BACKGROUND_TASKS);
+        assert_eq!(s.background_agents[0].agent_id, "f1", "oldest dropped");
+        assert_eq!(s.background_agents.last().unwrap().agent_id, "a1");
     }
 
     fn launched() -> Event {
@@ -3525,6 +3964,8 @@ mod tests {
         };
         let finished = |id: &str| Event::BackgroundTaskFinished {
             task_id: id.into(),
+            status: None,
+            exit_code: None,
             ended_at: None,
         };
         let mut s = applied([prompt("go"), started("t-1"), started("t-2"), stopped("end")]);
@@ -3549,23 +3990,31 @@ mod tests {
             started_at: None,
         };
         let mut s = applied([prompt("go"), started.clone(), started, stopped("end")]);
-        assert_eq!(s.background_tasks, ["g"], "a renewal adds no second entry");
-        assert_eq!(s.background_shells.len(), 1);
-        assert_eq!(s.background_shells[0].task_id, "g");
-        assert_eq!(s.background_shells[0].command, "");
-        assert!(!s.background_shells[0].finished);
+        assert_eq!(
+            s.background_tasks.len(),
+            1,
+            "a renewal adds no second entry"
+        );
+        assert_eq!(s.background_tasks[0].task_id, "g");
+        assert_eq!(s.background_tasks[0].command, "");
+        assert_eq!(s.background_tasks[0].status, BackgroundTaskStatus::Running);
         assert!(s.workflow_runs.is_empty());
         assert!(s.has_active_background_agent());
         s.apply_event(
             s.last_seq + 1,
             Event::BackgroundTaskFinished {
                 task_id: "g".into(),
+                status: None,
+                exit_code: None,
                 ended_at: None,
             },
         )
         .unwrap();
         assert!(!s.has_active_background_agent());
-        assert!(s.background_shells[0].finished);
+        assert_eq!(
+            s.background_tasks[0].status,
+            BackgroundTaskStatus::Completed
+        );
     }
 
     #[test]
@@ -3701,16 +4150,19 @@ mod tests {
     }
 
     #[test]
-    fn background_shells_keep_command_and_outlive_their_task() {
+    fn background_task_records_keep_how_each_task_ended() {
+        use BackgroundTaskStatus::*;
         let started = |id: &str, workflow: Option<WorkflowLaunch>| Event::BackgroundTaskStarted {
             task_id: id.into(),
-            tool_call_id: None,
+            tool_call_id: workflow.as_ref().map(|_| format!("call-{id}")),
             description: Some(format!("cmd {id}")),
             workflow,
             started_at: None,
         };
-        let finished = |id: &str| Event::BackgroundTaskFinished {
+        let finished = |id: &str, status, exit_code| Event::BackgroundTaskFinished {
             task_id: id.into(),
+            status,
+            exit_code,
             ended_at: None,
         };
         let wf = WorkflowLaunch {
@@ -3719,26 +4171,94 @@ mod tests {
             summary: None,
             transcript_dir: String::new(),
         };
-        let mut s = applied([started("a", None), started("wf", Some(wf))]);
-        assert_eq!(s.background_shells.len(), 1, "workflows are not shells");
-        assert_eq!(s.background_shells[0].command, "cmd a");
-        assert!(!s.background_shells[0].finished);
+        let view = |s: &AcpState| {
+            s.background_tasks
+                .iter()
+                .map(|t| (t.task_id.clone(), t.command.clone(), t.status, t.exit_code))
+                .collect::<Vec<_>>()
+        };
+        let cases = [
+            ("legacy finish", None, None, Completed, None),
+            (
+                "running is not terminal",
+                Some(Running),
+                None,
+                Completed,
+                None,
+            ),
+            ("failed", Some(Failed), Some(2), Failed, Some(2)),
+            ("stopped", Some(Stopped), None, Stopped, None),
+            ("killed", Some(Killed), Some(-9), Killed, Some(-9)),
+        ];
+        for (label, status, code, want, want_code) in cases {
+            let mut s = applied([started("a", None), started("wf", Some(wf.clone()))]);
+            assert_eq!(
+                view(&s),
+                [
+                    ("a".into(), "cmd a".into(), Running, None),
+                    ("wf".into(), "drafts".into(), Running, None)
+                ],
+                "{label}"
+            );
+            assert_eq!(s.workflow_runs.len(), 1, "{label}");
+            let flags = |s: &AcpState| {
+                s.background_tasks
+                    .iter()
+                    .map(|t| t.workflow)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(flags(&s), [false, true], "{label}");
+            s.apply_event(s.last_seq + 1, started("wf", None)).unwrap();
+            assert_eq!(
+                flags(&s),
+                [false, false],
+                "{label}: a reused id sheds the flag"
+            );
+            s.apply_event(s.last_seq + 1, started("wf", Some(wf.clone())))
+                .unwrap();
+            s.apply_event(s.last_seq + 1, finished("a", status, code))
+                .unwrap();
+            assert_eq!(
+                view(&s)[0],
+                ("a".into(), "cmd a".into(), want, want_code),
+                "{label}"
+            );
+            assert!(
+                s.has_active_background_agent(),
+                "{label}: the workflow runs"
+            );
 
-        s.apply_event(s.last_seq + 1, finished("a")).unwrap();
-        assert!(s.background_tasks.iter().all(|id| id != "a"));
-        assert!(
-            s.background_shells[0].finished,
-            "finished shell stays listed"
+            // A duplicate finish does not rewrite a terminal record.
+            s.apply_event(s.last_seq + 1, finished("a", Some(Killed), Some(1)))
+                .unwrap();
+            assert_eq!(view(&s)[0].2, want, "{label}");
+        }
+
+        let mut s = applied([
+            started("a", None),
+            finished("a", Some(Failed), Some(1)),
+            started("a", None),
+        ]);
+        assert_eq!(
+            view(&s),
+            [("a".into(), "cmd a".into(), Running, None)],
+            "a reused id replaces its finished record"
         );
 
-        for i in 0..MAX_FINISHED_BACKGROUND_SHELLS + 3 {
+        s = applied([started("run", None)]);
+        for i in 0..MAX_FINISHED_BACKGROUND_TASKS + 3 {
             let id = format!("t{i}");
             s.apply_event(s.last_seq + 1, started(&id, None)).unwrap();
-            s.apply_event(s.last_seq + 1, finished(&id)).unwrap();
+            s.apply_event(s.last_seq + 1, finished(&id, None, None))
+                .unwrap();
         }
-        assert_eq!(s.background_shells.len(), MAX_FINISHED_BACKGROUND_SHELLS);
+        assert_eq!(s.background_tasks.len(), MAX_FINISHED_BACKGROUND_TASKS + 1);
         assert_eq!(
-            s.background_shells[0].task_id, "t3",
+            s.background_tasks[0].task_id, "run",
+            "running is never pruned"
+        );
+        assert_eq!(
+            s.background_tasks[1].task_id, "t3",
             "oldest finished dropped first"
         );
     }
@@ -3788,11 +4308,15 @@ mod tests {
             },
             Event::BackgroundTaskFinished {
                 task_id: "wfy".into(),
+                status: None,
+                exit_code: None,
                 ended_at,
             },
             // The command reusing `wfx` ends; the replaced run keeps no time.
             Event::BackgroundTaskFinished {
                 task_id: "wfx".into(),
+                status: None,
+                exit_code: None,
                 ended_at,
             },
         ] {
@@ -4000,6 +4524,7 @@ mod tests {
         };
         let stopped = Event::Stopped {
             reason: "end_turn".into(),
+            initiator: None,
         };
         let assigned = Event::AcpSessionAssigned {
             acp_session_id: "s2".into(),
@@ -4011,5 +4536,76 @@ mod tests {
         state.apply_event(3, assigned).unwrap();
         assert!(state.integration_lost.is_none());
         assert_ne!(state.sidebar_phase, SidebarPhase::Error);
+    }
+
+    /// Restoring a checkpoint taken at any seq and folding the rest of the log
+    /// must give the fold the whole log gives.
+    #[test]
+    fn a_checkpoint_plus_its_tail_folds_like_the_whole_log() {
+        let start = |id: &str| Event::ToolCallStarted {
+            tool_call: tool_call(id),
+        };
+        let approval = || Event::ApprovalRequested {
+            approval: crate::acp::permissions::build_approval(tool_call("t-a"), Vec::new()),
+        };
+        let monitor = || Event::MonitorArmed {
+            description: Some("watch".into()),
+        };
+        let events = vec![
+            // Steering is only ever reported in the handshake.
+            caps(true),
+            prompt("go"),
+            turn_started(1),
+            start("t-1"),
+            approval(),
+            Event::ElicitationRequested {
+                elicitation: Elicitation {
+                    nonce: Nonce("e-1".into()),
+                    message: "Pick".into(),
+                    title: None,
+                    description: None,
+                    tool_call_id: None,
+                    kind: crate::acp::elicitations::ElicitationKind::Form {
+                        questions: Vec::new(),
+                    },
+                    requested_at: Timestamp::now(),
+                    resolved: None,
+                },
+            },
+            launched(),
+            Event::ConversationCompactionStarted,
+            cancel(),
+            stopped("cancelled"),
+            prompt("again"),
+            Event::ConversationCompacted,
+            subagent(SubagentState::Running, None),
+            stopped("end_turn"),
+            // Ends mid-turn, with a monitor that has seen work and a question open.
+            prompt("third"),
+            monitor(),
+            start("t-2"),
+            approval(),
+        ];
+        let fold = |state: &mut AcpState, events: &[Event], first: u64| {
+            for (i, event) in events.iter().enumerate() {
+                let _ = state.apply_event(first + i as u64, event.clone());
+            }
+        };
+        let mut full = fresh_state();
+        fold(&mut full, &events, 1);
+        assert_eq!(full.sidebar_status(), Status::Waiting);
+        for cut in 0..=events.len() {
+            let mut head = fresh_state();
+            fold(&mut head, &events[..cut], 1);
+            let mut resumed = AcpState::from_checkpoint(&head.to_checkpoint().unwrap()).unwrap();
+            fold(&mut resumed, &events[cut..], cut as u64 + 1);
+            assert_eq!(comparable(&resumed), comparable(&full), "cut at {cut}");
+            assert_eq!(
+                resumed.armed_monitor.as_ref().map(|m| m.worked),
+                Some(true),
+                "cut at {cut}"
+            );
+            assert!(resumed.steering, "cut at {cut}");
+        }
     }
 }

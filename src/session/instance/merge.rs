@@ -76,6 +76,13 @@ impl Instance {
         self.last_start_time = prior.last_start_time;
         self.retroactive_capture_excludes = prior.retroactive_capture_excludes;
         self.force_fresh_next_launch = prior.force_fresh_next_launch;
+        // Launch-scoped: the launch sets these after its merge, and a launch that ran clears
+        // them on the row it adopts, so only the launch that still owes a prompt carries them.
+        self.extra_args_delivered_turns = prior.extra_args_delivered_turns;
+        self.replaced_extra_args = prior.replaced_extra_args;
+        self.command_delivered_turns = prior.command_delivered_turns;
+        self.replaced_command = prior.replaced_command;
+        self.launch_created_pane = prior.launch_created_pane;
         self.recovered_fork_child = prior.recovered_fork_child;
         self.pending_host_env = prior.pending_host_env;
         self.launch_admission = prior.launch_admission;
@@ -113,6 +120,7 @@ impl Instance {
             self.idle_entered_at = src.idle_entered_at;
             self.last_accessed_at = src.last_accessed_at;
             self.last_error = src.last_error.clone();
+            self.last_idle_at = self.last_idle_at.max(src.last_idle_at);
             self.last_error_check = src.last_error_check;
             self.last_error_evidence = src.last_error_evidence;
         }
@@ -214,6 +222,8 @@ impl Instance {
         });
         self.last_start_time = previous.last_start_time;
         self.plugin_revival_pending = previous.plugin_revival_pending;
+        self.first_turn_handoff = previous.first_turn_handoff.clone();
+        self.first_turn_handoff_baseline = None;
         self.capture_poller.adopt_reload(
             &previous.capture_poller,
             previous.held(),
@@ -256,6 +266,7 @@ impl Instance {
             self.status = src.status;
             self.last_accessed_at = self.last_accessed_at.max(src.last_accessed_at);
             self.idle_entered_at = src.idle_entered_at;
+            self.last_idle_at = self.last_idle_at.max(src.last_idle_at);
             // A snapshot taken before a peer archived the row carries a
             // pre-archive observation of a pane that no longer exists.
             if self.is_archived() {
@@ -365,7 +376,9 @@ impl Instance {
     /// Everything [`Self::swap_tool`] clears is cleared because it names
     /// something in the outgoing agent's namespace: a session id, a model, an
     /// effort vocabulary, a structured-view agent. None of that changes when
-    /// only the account does, so all of it survives. What the incoming account
+    /// only the account does, so all of it survives, except an `agent_name`
+    /// naming the outgoing account, which would keep launching it. A swap to the tool the row
+    /// already has repairs a row whose `agent_name` names another account. What the incoming account
     /// lacks is the transcript itself, which
     /// [`crate::session::conversation_carry`] copies into its config root.
     ///
@@ -377,7 +390,23 @@ impl Instance {
     /// Persistence has the same contract as [`Self::swap_tool`]: the caller
     /// writes the result to disk, or `reconcile_from_disk` reverts it.
     pub(crate) fn swap_account(&mut self, new_tool: &str) {
+        self.swap_account_from(new_tool, false);
+    }
+
+    /// [`Self::swap_account`] for a row whose `agent_name` may still launch another account of
+    /// the agent (`launched`, as [`crate::session::conversation_carry::launched_account`]
+    /// decides from the configuration). That name goes, unless it is the incoming tool itself.
+    pub(crate) fn swap_account_from(&mut self, new_tool: &str, launched: bool) {
+        if self.agent_name.as_deref() == Some(self.tool.as_str())
+            || (launched && self.agent_name.as_deref() != Some(new_tool))
+        {
+            self.agent_name = None;
+        }
         if new_tool == self.tool {
+            if launched {
+                self.resume_probe_failed_sid = None;
+                self.acp_load_session_capable = None;
+            }
             return;
         }
         self.adopt_tool(new_tool);
@@ -445,7 +474,7 @@ impl Instance {
         }
         self.lifecycle_generation = patch.lifecycle_generation;
         self.status = patch.status;
-        self.idle_entered_at = patch.idle_entered_at;
+        self.set_idle_entry(patch.idle_entered_at);
         // Ignore pane observations captured before a concurrent archive.
         if self.is_archived() {
             self.settle_archived_status();
@@ -659,6 +688,23 @@ mod tests {
         assert_eq!(live.sandbox_launch, None);
     }
 
+    /// A reload or a committed profile move keeps the first-turn handoff claim.
+    #[test]
+    fn reload_and_profile_move_preserve_first_turn_handoff() {
+        let mut previous = inst();
+        previous.arm_first_turn_handoff("turn");
+        previous.mark_first_turn_delivered();
+        let handoff = previous.first_turn_handoff.clone();
+
+        let mut reloaded = inst();
+        reloaded.merge_runtime_from_reload(&previous);
+        assert_eq!(reloaded.first_turn_handoff, handoff);
+
+        let mut moved = inst();
+        moved.merge_runtime_for_profile_move(&previous);
+        assert_eq!(moved.first_turn_handoff, handoff);
+    }
+
     /// An error that never reached disk survives a reload of the same turn of
     /// the same launch, legacy turns included, and marks no other turn.
     #[test]
@@ -671,6 +717,7 @@ mod tests {
             error_code: error.map(|_| "code".to_string()),
             id: id.into(),
             origin: crate::daemon::PromptOrigin::Unknown,
+            origin_session: None,
         };
         for (prior_id, fresh_id, fresh_text, generation, kept) in [
             ("a", "a", "same", 0, true),
@@ -1829,6 +1876,16 @@ mod tests {
     }
 
     #[test]
+    fn swap_account_drops_only_an_agent_name_bound_to_the_outgoing_account() {
+        for (agent_name, expected) in [("claude-1", None), ("claude-code", Some("claude-code"))] {
+            let mut inst = tool_instance("claude-1", "/tmp/x");
+            inst.agent_name = Some(agent_name.to_string());
+            inst.swap_account("claude");
+            assert_eq!(inst.agent_name.as_deref(), expected, "{agent_name}");
+        }
+    }
+
+    #[test]
     fn swap_tool_reresolves_detect_as() {
         const PROFILE: &str = "detect-as-swap-test";
         let _registry = install_aliases(
@@ -2012,5 +2069,20 @@ mod tests {
             reloaded.inherit_runtime(prior, false);
             assert_eq!(reloaded.detection.captured_at, want, "{fresh:?}");
         }
+    }
+    #[test]
+    fn merge_from_tui_never_moves_last_idle_at_back() {
+        let early = Timestamp::now() - crate::time::Duration::hours(2);
+        let late = early + crate::time::Duration::hours(1);
+        let mut stored = Instance::new("s", "/tmp/x");
+        stored.last_idle_at = Some(late);
+        let mut src = Instance::new("s", "/tmp/x");
+        src.last_idle_at = Some(early);
+        stored.merge_from_tui(&src);
+        assert_eq!(stored.last_idle_at, Some(late));
+
+        src.last_idle_at = Some(late + crate::time::Duration::hours(1));
+        stored.merge_from_tui(&src);
+        assert_eq!(stored.last_idle_at, src.last_idle_at);
     }
 }

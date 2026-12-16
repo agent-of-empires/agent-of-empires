@@ -102,6 +102,7 @@ impl Runner {
             None,
             None,
             false,
+            None,
         )
         .await
         .unwrap();
@@ -214,7 +215,7 @@ async fn stopped(client: &mut AcpClient) -> String {
     timeout(Duration::from_secs(5), async {
         loop {
             match client.next_event().await.unwrap() {
-                Event::Stopped { reason } => return reason,
+                Event::Stopped { reason, .. } => return reason,
                 Event::AgentStartupError { message, .. } => panic!("{message}"),
                 _ => {}
             }
@@ -222,6 +223,35 @@ async fn stopped(client: &mut AcpClient) -> String {
     })
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn reattach_judges_the_adapter_by_the_compat_it_launched_under() {
+    let _env = crate::session::test_support::EnvGuard::read_lock();
+    let runner = Runner::new();
+    let mut first = runner.attach(false).await;
+    first.reattach.as_mut().unwrap().adapter_compat =
+        Some(crate::acp::agent_compat::DeclaredCompat {
+            min_version: Some(semver::Version::new(9, 0, 0)),
+            ..Default::default()
+        });
+    runner.disconnect(&mut first).await;
+    let lease = LifecycleTable::new(1)
+        .admit("recovery", ResumeKind::Attach)
+        .unwrap();
+    let refused = first
+        .reattach(
+            "native".into(),
+            false,
+            Instant::now() + Duration::from_secs(5),
+            lease,
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(AcpError::IncompatibleAgent(_))),
+        "{:?}",
+        refused.err()
+    );
 }
 
 #[tokio::test]
@@ -350,20 +380,13 @@ async fn terminal_publication_survives_eof_while_the_event_channel_is_full() {
         .unwrap();
         assert_eq!(first.inbound.as_ref().unwrap().len(), capacity);
         runner.send.send(None).await.unwrap();
-        timeout(Duration::from_secs(5), async {
-            while !first
-                .connection_task
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .is_finished()
-            {
-                tokio::task::yield_now().await;
-            }
-        })
+        let state = &first.reattach.as_ref().unwrap().state;
+        timeout(
+            Duration::from_secs(5),
+            state.transport_settlement_waiting.notified(),
+        )
         .await
-        .expect("the transport must close while terminal publication is backpressured");
+        .expect("EOF must wait for the backpressured terminal");
         // EOF may still snapshot the turn as active; if recovery then fails,
         // the fallback must not end the claimed turn a second time.
         let loss = control::ControlLoss {
@@ -789,7 +812,7 @@ async fn recovered_completion_orders_updates_and_applies_rate_limit_parking() {
                     limited = true;
                     assert_eq!(info.resets_at.unwrap().as_unix_secs(), resets_at);
                 }
-                Event::Stopped { reason } => {
+                Event::Stopped { reason, .. } => {
                     assert_eq!(
                         reason,
                         if parked {
@@ -897,7 +920,7 @@ async fn rejected_prompt_over_the_runner_keeps_the_connection() {
                     Event::PromptRejected {
                         text, attachments, ..
                     } => returned = Some((text, attachments)),
-                    Event::Stopped { reason } => return reason,
+                    Event::Stopped { reason, .. } => return reason,
                     _ => {}
                 }
             }

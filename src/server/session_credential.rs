@@ -12,14 +12,41 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
 use super::secure_store::{check_path_security, write_private};
+use crate::session::mcp::mcp_auth::McpAuthKeyId;
 
 type HmacSha256 = Hmac<Sha256>;
 
 const SECRET_LEN: usize = 32;
 const PLUGIN_SERVER_DOMAIN: &[u8] = b"aoe-plugin-mcp-v1";
 const SCOPED_MCP_DOMAIN: &[u8] = b"aoe-scoped-mcp-v1";
+const OAUTH_PROXY_DOMAIN: &[u8] = b"aoe-mcp-oauth-proxy-v1";
 
 pub struct McpSessionSecret([u8; SECRET_LEN]);
+
+pub struct McpSecrets {
+    pub session: Option<std::sync::Arc<McpSessionSecret>>,
+    pub oauth_proxy: Option<std::sync::Arc<McpSessionSecret>>,
+}
+
+impl McpSecrets {
+    pub fn load(app_dir: anyhow::Result<std::path::PathBuf>, plugin_endpoints: bool) -> Self {
+        let loaded = app_dir
+            .and_then(|dir| McpSessionSecret::load_or_generate(&dir.join("mcp_session_secret")));
+        let secret = match loaded {
+            Ok(secret) => Some(std::sync::Arc::new(secret)),
+            Err(e) => {
+                tracing::warn!(target: "http.middleware",
+                    error = format!("{e:#}"),
+                    "MCP session credentials disabled: failed to load the secret");
+                None
+            }
+        };
+        Self {
+            session: secret.clone().filter(|_| plugin_endpoints),
+            oauth_proxy: secret,
+        }
+    }
+}
 
 impl McpSessionSecret {
     /// Load the secret from `path`, or generate and persist a new one if it does not exist yet.
@@ -66,7 +93,7 @@ impl McpSessionSecret {
 
     /// The credential an injected `aoe` entry carries for `session_id`. Distinct from
     /// `credential_for`, which never passes the passphrase login: this one does, on `/mcp`
-    /// alone, so the daemon confines its holder to that session and the sessions it started.
+    /// alone, so the daemon confines its holder to what its session's access level reaches.
     pub fn scoped_mcp_credential_for(&self, session_id: &str) -> String {
         let mut input = SCOPED_MCP_DOMAIN.to_vec();
         input.extend_from_slice(&(session_id.len() as u32).to_be_bytes());
@@ -90,6 +117,27 @@ impl McpSessionSecret {
     ) -> bool {
         super::auth::constant_time_eq(
             &self.plugin_server_credential_for(plugin_id, server, session_id),
+            presented,
+        )
+    }
+
+    pub fn oauth_proxy_credential_for(&self, session_id: &str, key_id: &McpAuthKeyId) -> String {
+        let mut input = OAUTH_PROXY_DOMAIN.to_vec();
+        for part in [key_id.as_str(), session_id] {
+            input.extend_from_slice(&(part.len() as u32).to_be_bytes());
+            input.extend_from_slice(part.as_bytes());
+        }
+        self.hex_hmac(&input)
+    }
+
+    pub fn verify_oauth_proxy(
+        &self,
+        session_id: &str,
+        key_id: &McpAuthKeyId,
+        presented: &str,
+    ) -> bool {
+        super::auth::constant_time_eq(
+            &self.oauth_proxy_credential_for(session_id, key_id),
             presented,
         )
     }
@@ -199,6 +247,27 @@ mod tests {
         assert!(!secret.verify_plugin_server("plug", "other", "sess", &cred));
         assert!(!secret.verify_plugin_server("plug", "srv", "other", &cred));
         assert!(!secret.verify("sess", &cred), "must not work on /mcp");
+    }
+
+    #[test]
+    fn oauth_proxy_credential_is_scoped_to_session_and_key() {
+        let secret = McpSessionSecret([0x7; SECRET_LEN]);
+        let key = McpAuthKeyId::parse(&"a".repeat(64)).unwrap();
+        let other_key = McpAuthKeyId::parse(&"b".repeat(64)).unwrap();
+        let cred = secret.oauth_proxy_credential_for("sess", &key);
+        assert_eq!(cred, secret.oauth_proxy_credential_for("sess", &key));
+        assert!(secret.verify_oauth_proxy("sess", &key, &cred));
+        assert!(!secret.verify_oauth_proxy("sess", &key, "garbage"));
+        assert!(!secret.verify_oauth_proxy("other", &key, &cred));
+        assert!(!secret.verify_oauth_proxy("sess", &other_key, &cred));
+        assert!(!secret.verify("sess", &cred));
+        assert!(!secret.verify_plugin_server(key.as_str(), "sess", "sess", &cred));
+        let plugin = secret.plugin_server_credential_for(key.as_str(), "", "sess");
+        assert!(!secret.verify_oauth_proxy("sess", &key, &plugin));
+        assert!(!secret.verify_oauth_proxy("sess", &key, &secret.credential_for("sess")));
+        let scoped = secret.scoped_mcp_credential_for("sess");
+        assert!(!secret.verify_oauth_proxy("sess", &key, &scoped));
+        assert!(!secret.verify_scoped_mcp("sess", &cred));
     }
 
     #[test]

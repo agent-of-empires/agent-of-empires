@@ -2,14 +2,6 @@
 
 use super::*;
 
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
-pub(super) enum LaunchPublicationFailure {
-    #[error("durable publication was refused; the original launch requires owned cleanup")]
-    Refused,
-    #[error("durable publication was not confirmed; native ownership must be reconciled")]
-    Unconfirmed,
-}
-
 #[cfg(test)]
 pub(super) mod test_support {
     use super::Instance;
@@ -185,37 +177,38 @@ impl Instance {
         self.ensure_startable()?;
         // Capture state and identity together; a replacement after this observation
         // must not become the corpse this call is authorized to retire.
-        let Some(admission) = self.admit_native_start()? else {
-            let unproven_birth = if require_tracked_row {
-                self.unproven_native_birth_generation.is_some()
-            } else {
-                storage
-                    .load()?
-                    .iter()
-                    .any(|row| row.id == self.id && row.unproven_native_birth_generation.is_some())
-            };
-            anyhow::ensure!(!unproven_birth, LaunchIndeterminateCause::OwnershipUnproven);
-            if let Some((key, _)) = handoff {
-                self.complete_terminal_handoff_live_in(storage, key)?;
-            }
-            return Ok(LaunchSidOutcome::Skipped);
-        };
-        let revival = admission.revival_target();
-        if revival.is_some() {
-            if let Some((key, _)) = handoff {
-                if let Some(launch) = self
-                    .validate_terminal_handoff(storage, key)?
-                    .launch
-                    .as_ref()
-                {
-                    Self::ensure_terminal_handoff_pane_matches(
-                        &admission.tmux_session,
-                        key,
-                        launch,
-                    )?;
+        let session = self.tmux_session()?;
+        let revival = self.capture_revival_target()?;
+        let corpse_pane = match revival.as_ref().map(|target| target.state) {
+            Some(crate::tmux::utils::PaneProbe::Alive) => {
+                let unproven_birth = if require_tracked_row {
+                    self.unproven_native_birth_generation.is_some()
+                } else {
+                    storage.load()?.iter().any(|row| {
+                        row.id == self.id && row.unproven_native_birth_generation.is_some()
+                    })
+                };
+                anyhow::ensure!(!unproven_birth, LaunchIndeterminateCause::OwnershipUnproven);
+                if let Some((key, _)) = handoff {
+                    self.complete_terminal_handoff_live_in(storage, key)?;
                 }
+                return Ok(LaunchSidOutcome::Skipped);
             }
-        }
+            Some(crate::tmux::utils::PaneProbe::Dead) => {
+                if let Some((key, _)) = handoff {
+                    if let Some(launch) = self
+                        .validate_terminal_handoff(storage, key)?
+                        .launch
+                        .as_ref()
+                    {
+                        Self::ensure_terminal_handoff_pane_matches(session.name(), key, launch)?;
+                    }
+                }
+                true
+            }
+            None => false,
+            Some(_) => return Err(LaunchIndeterminateCause::ObservationFailed.into()),
+        };
         if !require_tracked_row {
             // A default-store no-op on a live pane needs no durable launch row.
             // A real launch still requires and rechecks its authoritative row.
@@ -270,16 +263,6 @@ impl Instance {
         if let Some((key, _)) = handoff {
             self.validate_terminal_handoff_target(storage, key)?;
         }
-        if handoff.is_none() {
-            if let Err(error) = admission.verify_context(self) {
-                self.fail_reserved_launch(storage, generation, &error, None, None);
-                return Err(error);
-            }
-        }
-        if let Err(error) = admission.verify() {
-            self.fail_reserved_launch(storage, generation, &error, None, None);
-            return Err(error);
-        }
         self.reconcile_sidecar_into_disk_in(storage)?;
         let expected = self.apply_fresh_launch_intent_in(storage);
         self.capture_resume_launch_target_in(CaptureStorage::Scoped(storage));
@@ -299,7 +282,7 @@ impl Instance {
             };
         let mut failed_birth: Option<(resume::LaunchProbe, Option<ConversationState>)> = None;
         let result: Result<LaunchSidOutcome> = (|| {
-            if revival.is_some() {
+            if corpse_pane {
                 let publication = self.prime_root_publication(true);
                 if let Err(error) = self.kill_for_revival_locked(revival.as_ref()) {
                     self.adopt_conversation_state(prepared.expected_conversation);
@@ -310,9 +293,6 @@ impl Instance {
                     prepared,
                     publication,
                 )?;
-            }
-            if revival.is_none() {
-                admission.verify()?;
             }
             let (outcome, probe) = match self.spawn_prepared_launch(size, storage, prepared) {
                 Ok(spawned) => spawned,
@@ -591,7 +571,7 @@ impl Instance {
                 at: Timestamp::now(),
             });
             row.status = Status::Starting;
-            row.idle_entered_at = None;
+            row.set_idle_entry(None);
             let pending = row.terminal_handoff.as_mut().expect("validated handoff");
             pending.generation = generation;
             pending.launch_started = true;
@@ -837,7 +817,7 @@ impl Instance {
             // for either would then be watching the pane this launch is replacing.
             self.capture_poller.clear();
             if !self.is_sandboxed() {
-                self.with_hook_agent(|this, agent| this.install_agent_status_hooks(agent));
+                self.with_hook_agent(|this, agent| this.install_agent_hooks(agent));
                 // A plugin-declared tool's extension ships with the plugin, so core
                 // installs no hook file that would mark it launched.
                 if self.resolved_capture_backend()
@@ -873,6 +853,11 @@ impl Instance {
             );
 
             self.clear_pane_identity_sidecar();
+            // The outgoing process is gone, so its last status says nothing about this launch.
+            if let Err(error) = crate::hooks::unlink_status_via_guard(&self.id) {
+                tracing::warn!(target: "hooks.status", session = %self.id, %error,
+                    "could not clear the previous process's status");
+            }
 
             let mut omp_capture_metadata = if let Some(plan) = prepared.omp_capture_plan.take() {
                 let launched_at_ms = SystemTime::now()
@@ -992,6 +977,7 @@ impl Instance {
                 }
                 if handoff_key.is_none() {
                     row.unproven_native_birth_generation = Some(generation);
+                    row.native_birth_checkpoint = None;
                 }
                 if let Some(resolved) = resolved_scopes.as_ref() {
                     if row.terminal_scopes == recorded_scopes {
@@ -1027,9 +1013,11 @@ impl Instance {
                     &prepared.launch_env.pane,
                     &prepared.launch_env.container,
                     scope.as_ref(),
-                )
-                .map_err(|error| error.context(LaunchIndeterminateCause::ObservationFailed))?
+                )?
                 .ok_or(LaunchIndeterminateCause::OwnershipUnproven)?;
+            // The pane runs the command from here on, so its startup prompt may be read before
+            // any later step of this launch can still fail.
+            self.launch_created_pane = true;
             if let Some(metadata) = omp_capture_metadata.as_ref() {
                 let pane_generation = crate::tmux::env::get_env(
                     session.name(),
@@ -1046,15 +1034,6 @@ impl Instance {
                 self.apply_prepared_launch_state(&mut prepared, omp_capture_metadata.as_ref());
             }
             let pane = std::sync::Arc::new(pane);
-            self.agent_pane = PaneObservation {
-                state: PanePresence::Alive,
-                tmux_session: Some(session.name().to_owned()),
-                physical: Some(std::sync::Arc::clone(&pane)),
-                legacy_tool: None,
-            };
-            self.last_error.clear();
-            self.last_error_evidence = None;
-            self.last_error_check = None;
             let receipt = handoff_key.map(|_| std::sync::Arc::clone(&pane));
             born = Some(resume::LaunchProbe {
                 tmux_session: session.name().to_owned(),
@@ -1107,6 +1086,35 @@ impl Instance {
                     None,
                 )?;
             }
+            if handoff_key.is_none() {
+                let checkpoint = NativeBirthCheckpoint {
+                    generation,
+                    session_name: session.name().to_owned(),
+                    receipt: born
+                        .as_ref()
+                        .and_then(|probe| probe.pane.clone())
+                        .ok_or(LaunchIndeterminateCause::OwnershipUnproven)?,
+                    prior: prepared.expected_conversation.clone(),
+                    launched: self.published_launch_conversation(),
+                    capture_started_at: self.capture_started_at,
+                    launch_executable: self.launch_executable.clone(),
+                    omp_capture_metadata: omp_capture_metadata.clone(),
+                };
+                storage.update(|rows, _| {
+                    let row = rows
+                        .iter_mut()
+                        .find(|row| row.id == self.id)
+                        .ok_or(LifecycleReservationError::Superseded)?;
+                    anyhow::ensure!(
+                        row.lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation)
+                            && row.unproven_native_birth_generation == Some(generation)
+                            && checkpoint.prior.matches(row),
+                        LifecycleReservationError::Superseded
+                    );
+                    row.native_birth_checkpoint = Some(Box::new(checkpoint));
+                    Ok(())
+                })?;
+            }
             #[cfg(test)]
             test_support::observe(self, test_support::FinalizePhase::Before);
 
@@ -1144,6 +1152,54 @@ impl Instance {
             };
             Box::new(resume::LaunchFailure { error, born })
         })
+    }
+
+    pub(crate) fn recover_native_birth_in(
+        &mut self,
+        storage: &dyn crate::session::SessionStore,
+    ) -> Result<()> {
+        let _title = crate::session::acquire_session_title_lock(&self.id)?;
+        let _lifecycle = storage
+            .storage()
+            .acquire_instance_lifecycle_lock(&self.id)?;
+        let Some(row) = storage.load()?.into_iter().find(|row| row.id == self.id) else {
+            return Ok(());
+        };
+        *self = row;
+        let Some(checkpoint) = self.native_birth_checkpoint.take() else {
+            return Ok(());
+        };
+        let generation = checkpoint.generation;
+        if self.is_structured()
+            || self.terminal_handoff.is_some()
+            || self.ensure_startable().is_err()
+            || self.unproven_native_birth_generation != Some(generation)
+            || !self.lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation)
+            || !(checkpoint.prior.matches(self) || checkpoint.launched.matches(self))
+        {
+            return Ok(());
+        }
+        let probe = resume::LaunchProbe {
+            tmux_session: checkpoint.session_name.clone(),
+            pane: Some(checkpoint.receipt),
+            expected: checkpoint.launched.clone(),
+        };
+        if !probe.probe_birth()? {
+            return Ok(());
+        }
+        self.capture_started_at = checkpoint.capture_started_at;
+        self.launch_executable = checkpoint.launch_executable;
+        if !checkpoint.launched.matches(self) {
+            self.adopt_conversation_state(checkpoint.launched);
+            self.finalize_launch_with_store(
+                &checkpoint.session_name,
+                storage,
+                &checkpoint.prior,
+                checkpoint.omp_capture_metadata,
+                true,
+            )?;
+        }
+        self.release_indeterminate_launch(storage, generation, &probe, None)
     }
 
     fn published_launch_conversation(&self) -> ConversationState {
@@ -1320,41 +1376,11 @@ impl Instance {
 
         let desired = confirm_desired_conversation.then(|| self.published_launch_conversation());
         let outcome = self.persist_session_id_with_storage(storage, expected);
-        if desired.as_ref().is_some_and(|desired| {
+        if desired.is_some_and(|desired| {
             !matches!(outcome, SidPersistOutcome::Published) || !desired.matches(self)
         }) {
-            // A failed commit may have applied. Read the exact bound store before
-            // classifying refusal; unreadable or desired-on-disk remains uncertain.
-            let disk = storage
-                .load()
-                .context(LaunchPublicationFailure::Unconfirmed)?
-                .into_iter()
-                .find(|row| row.id == self.id)
-                .ok_or(LifecycleReservationError::Superseded)
-                .context(LaunchPublicationFailure::Unconfirmed)?;
-            // Own conversation adoption may commit before its active-execution publication.
-            let refused = disk.created_at == self.created_at
-                && disk.lifecycle_reservation_is_owned(
-                    LifecycleOperation::Launch,
-                    self.lifecycle_generation,
-                )
-                && desired.as_ref().is_some_and(|desired| {
-                    !desired.matches(&disk)
-                        && !(expected.matches(&disk)
-                            && expected.tool == desired.tool
-                            && expected.session_id == desired.session_id
-                            && expected.binding == desired.binding
-                            && expected.intent == desired.intent
-                            && expected.resume_binding == desired.resume_binding
-                            && expected.pi_session_path == desired.pi_session_path)
-                });
-            self.reconcile_loaded(disk, storage.storage().profile());
-            return Err(if refused {
-                LaunchPublicationFailure::Refused
-            } else {
-                LaunchPublicationFailure::Unconfirmed
-            }
-            .into());
+            self.reconcile_from_store(storage)?;
+            anyhow::bail!("durable publication was not confirmed; durable reconciliation was attempted but may be unavailable, and the pane may remain if reservation verification or teardown fails");
         }
 
         // Skip outcomes leave AOE_CAPTURED_SESSION_ID untouched: this path
@@ -1606,6 +1632,90 @@ mod tests {
         }
     }
 
+    /// A launch replaces the process whose hooks wrote `status`, so that value must not be served
+    /// as the new process's, while the Session's other sidecars outlive it.
+    #[test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    fn a_relaunch_drops_only_the_previous_processs_hook_status() {
+        use crate::session::Status;
+        use crate::tmux::test_helpers::{pane_field, tmux_available, TmuxTestSession};
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_home(root.path());
+        let (_base, base, _tmp) = crate::hooks::test_support::BaseGuard::ready();
+        crate::session::config::update_config(|config| config.systemd.enabled = false).unwrap();
+        crate::session::config::update_app_state(|state| {
+            state.has_acknowledged_agent_hooks = true;
+        })
+        .unwrap();
+        let mut inst = Instance::new("stale status", root.path().to_str().unwrap());
+        inst.source_profile = "stale-status".into();
+        inst.command = "sleep 60".into();
+        crate::session::Storage::new_unwatched(&inst.source_profile)
+            .unwrap()
+            .update(|rows, _| {
+                rows.push(inst.clone());
+                Ok(())
+            })
+            .unwrap();
+        let name = inst.tmux_session().unwrap().name().to_owned();
+        let _pane = TmuxTestSession::from_name(&name);
+        let _ = inst.start_with_size_opts(None, true).unwrap();
+
+        let dir = base.join(&inst.id);
+        for path in ["restart", "start over a dead pane"] {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)
+                .unwrap();
+            std::fs::write(dir.join("status"), "running").unwrap();
+            std::fs::write(dir.join("attention.json"), r#"{"urgent":true}"#).unwrap();
+            std::fs::write(dir.join("session_path"), "/store/kept.jsonl").unwrap();
+            assert_eq!(
+                crate::hooks::read_hook_status(&inst.id),
+                Some(Status::Running)
+            );
+
+            let pid = pane_field(&name, "#{pane_pid}");
+            if path == "restart" {
+                inst.restart_with_size_opts(None, true).unwrap();
+            } else {
+                nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(pid.parse().unwrap()),
+                    nix::sys::signal::Signal::SIGKILL,
+                )
+                .unwrap();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while pane_field(&name, "#{pane_dead}") != "1" {
+                    assert!(std::time::Instant::now() < deadline, "pane did not exit");
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                let _ = inst.start_with_size_opts(None, true).unwrap();
+            }
+
+            assert_ne!(pane_field(&name, "#{pane_pid}"), pid, "{path}");
+            assert_eq!(crate::hooks::read_hook_status(&inst.id), None, "{path}");
+            assert!(crate::hooks::read_hook_urgent(&inst.id), "{path}");
+            assert_eq!(
+                crate::hooks::read_hook_session_path(&inst.id).as_deref(),
+                Some("/store/kept.jsonl"),
+                "{path}"
+            );
+            std::fs::write(dir.join("status"), "waiting").unwrap();
+            assert_eq!(
+                crate::hooks::read_hook_status(&inst.id),
+                Some(Status::Waiting),
+                "{path}: the new process's report"
+            );
+        }
+    }
+
     /// Legacy OpenCode's `--fork` mints a child no capture path records, so the
     /// launch spends the fork in memory and on disk, and a restart does not
     /// fork the parent again.
@@ -1708,7 +1818,7 @@ mod tests {
             crate::session::config::update_config(|config| {
                 config.systemd.enabled = false;
                 config.session.smart_rename = false;
-                config.session.agent_status_hooks = false;
+                config.session.agent_hooks = false;
             })
             .unwrap();
             let mut instance =
@@ -1777,66 +1887,57 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let foreign = std::rc::Rc::new(std::cell::Cell::new(None));
-            let observed = std::rc::Rc::new(std::cell::Cell::new(None));
             let captured_foreign = foreign.clone();
-            let captured_observed = observed.clone();
             let profile = instance.source_profile.clone();
-            let boundary =
+            let _boundary = crate::tmux::utils::owned_probe_test_support::BeforeRemoval::install(
+                move |expected| {
+                    let raw_pid = pane_field(&expected.identity.pane_id, "#{pane_pid}");
+                    let observed_pid = if raw_pid.is_empty() {
+                        None
+                    } else {
+                        Some(raw_pid.parse::<u32>().unwrap())
+                    };
+                    assert_eq!(
+                        expected.identity.pane_pid, observed_pid,
+                        "corpse cleanup must preserve its real displayed PID without live handles",
+                    );
+                },
+            );
+            let _supersession =
                 crate::tmux::utils::owned_probe_test_support::Observer::install(move |output| {
-                    if captured_observed.get().is_some() {
+                    if !superseded || captured_foreign.get().is_some() {
                         return;
                     }
                     assert!(
                         output.status.success(),
-                        "the actual owned-pane query must succeed"
+                        "supersession follows a real owned-pane probe"
                     );
                     let storage = crate::session::Storage::new_unwatched(&profile).unwrap();
-                    let (owned, replacement) = storage
+                    let generation = storage
                         .update(|rows, _| {
                             let row = &mut rows[0];
                             let generation = row.lifecycle_generation;
-                            assert!(
-                                row.lifecycle_reservation_is_owned(
-                                    LifecycleOperation::Launch,
-                                    generation,
-                                ),
-                                "the concurrent boundary must follow the real Launch reservation",
-                            );
-                            let replacement = if superseded {
-                                assert!(row.release_lifecycle_reservation_if_owned(
-                                    LifecycleOperation::Launch,
-                                    generation,
-                                ));
-                                Some(row.try_acquire_lifecycle_reservation(
-                                    LifecycleOperation::Launch,
-                                    Instance::LIFECYCLE_RESERVATION_TTL,
-                                    Timestamp::now(),
-                                )?)
-                            } else {
-                                None
-                            };
-                            Ok((generation, replacement))
+                            assert!(row.release_lifecycle_reservation_if_owned(
+                                LifecycleOperation::Launch,
+                                generation
+                            ));
+                            Ok(row.try_acquire_lifecycle_reservation(
+                                LifecycleOperation::Launch,
+                                Instance::LIFECYCLE_RESERVATION_TTL,
+                                Timestamp::now(),
+                            )?)
                         })
                         .unwrap();
-                    captured_observed.set(Some(owned));
-                    captured_foreign.set(replacement);
+                    captured_foreign.set(Some(generation));
                 });
             let refusal = instance.start_with_size_opts(None, true).unwrap_err();
             assert!(refusal.is::<LaunchIndeterminateCause>(), "{refusal:#}");
-            drop(boundary);
-            let owned = observed
-                .get()
-                .expect("the refusal must cross the post-reservation probe boundary");
             assert!(crate::process::process_birth_is_live(peer_pid, &peer_birth).unwrap());
             assert_eq!(pane_field(&corpse, "#{pane_dead}"), "1");
             if superseded {
                 let generation = foreign
                     .get()
                     .expect("foreign launch must supersede this call");
-                assert_ne!(
-                    generation, owned,
-                    "the fixture must really supersede this launch"
-                );
                 let row = storage.load().unwrap().remove(0);
                 assert!(
                     row.lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation),
@@ -1859,31 +1960,10 @@ mod tests {
                 .unwrap()
                 .status
                 .success());
-            let removal_seen = std::rc::Rc::new(std::cell::Cell::new(false));
-            let captured_removal = removal_seen.clone();
-            let _removal = crate::tmux::utils::owned_probe_test_support::BeforeRemoval::install(
-                move |expected| {
-                    let raw_pid = pane_field(&expected.identity.pane_id, "#{pane_pid}");
-                    let observed_pid = if raw_pid.is_empty() {
-                        None
-                    } else {
-                        Some(raw_pid.parse::<u32>().unwrap())
-                    };
-                    assert_eq!(
-                        expected.identity.pane_pid, observed_pid,
-                        "corpse cleanup must preserve its real displayed PID without live handles",
-                    );
-                    captured_removal.set(true);
-                },
-            );
             let retry = instance.start_with_size_opts(None, true);
             assert!(
                 retry.is_ok(),
                 "removing the split must permit immediate direct start: {retry:?}"
-            );
-            assert!(
-                removal_seen.get(),
-                "the retry must reach the actual corpse-removal guard"
             );
             assert!(storage.load().unwrap()[0].lifecycle_reservation.is_none());
         }
@@ -2026,12 +2106,6 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        instance = store
-            .load()
-            .unwrap()
-            .into_iter()
-            .find(|row| row.id == instance.id)
-            .expect("fresh durable action");
         let outcome = instance.start_with_size_opts(None, true).unwrap();
         assert_eq!(outcome, LaunchSidOutcome::Existing { sid: sid.into() });
         let replacement = only_pane_id(&name);
@@ -2083,75 +2157,14 @@ mod tests {
             return;
         }
         use crate::session::instance::test_helpers::{seed_disk_for_sidecar_test, tool_instance};
-        use std::sync::{
-            atomic::{AtomicBool, Ordering},
-            Arc,
-        };
-        struct CommitThenFail<'a> {
-            inner: &'a crate::session::Storage,
-            armed: Arc<AtomicBool>,
-        }
-        impl crate::session::SessionStore for CommitThenFail<'_> {
-            fn storage(&self) -> &crate::session::Storage {
-                self.inner
-            }
-            fn load(&self) -> Result<Vec<Instance>> {
-                crate::session::SessionStore::load(self.inner)
-            }
-            fn check_available(&self) -> Result<()> {
-                crate::session::SessionStore::check_available(self.inner)
-            }
-            fn configuration(
-                &self,
-                profile: Option<&str>,
-            ) -> Result<crate::session::config::Config> {
-                crate::session::SessionStore::configuration(self.inner, profile)
-            }
-            fn commit(&self, mutation: &mut crate::session::SessionMutation<'_>) -> Result<()> {
-                crate::session::SessionStore::commit(self.inner, mutation)?;
-                if self.armed.swap(false, Ordering::SeqCst) {
-                    return Err(crate::session::SessionCommitApplied.into());
-                }
-                Ok(())
-            }
-            fn managed_capture_store_is_exclusive(
-                &self,
-                current: &Instance,
-                backend: crate::agents::SessionCaptureBackend,
-                current_store: &std::path::Path,
-            ) -> Result<bool> {
-                crate::session::SessionStore::managed_capture_store_is_exclusive(
-                    self.inner,
-                    current,
-                    backend,
-                    current_store,
-                )
-            }
-            fn commit_sandbox_checkpoint(
-                &self,
-                checkpoint: crate::migrations::v027_isolate_sandbox_stores::LockedSandboxCheckpoint<
-                    '_,
-                >,
-            ) -> Result<()> {
-                crate::session::SessionStore::commit_sandbox_checkpoint(self.inner, checkpoint)
-            }
-            fn migrate_sandbox_store(
-                &self,
-                id: &str,
-                runtime: &crate::containers::ContainerRuntime,
-            ) -> Result<()> {
-                crate::session::SessionStore::migrate_sandbox_store(self.inner, id, runtime)
-            }
-        }
         const PARENT: &str = "ses_parent00000000000000000000000";
         const CHILD: &str = "ses_child000000000000000000000000";
         const SEED: &str = "ses_seed0000000000000000000000000";
-        for (fail_adoption, fail_final, peer_pin, commit_applied) in [
-            (true, false, false, false),
-            (false, true, false, false),
-            (true, true, false, false),
-            (false, false, true, false),
-            (false, false, false, true),
+        for (fail_adoption, fail_final, peer_pin) in [
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+            (false, false, true),
         ] {
             let logs = crate::session::test_support::LogCapture::start();
             let directory = tempfile::tempdir().unwrap();
@@ -2222,27 +2235,7 @@ else:
                 format!("FORK_RECORD={}", record.display()),
                 format!("FORK_COUNT={}", forks.display()),
             ];
-            std::fs::write(&config, format!("environment={}\n[session]\nagent_status_hooks=false\nsmart_rename=false\nname_agent_session=false\nopencode_preassign_session_id=false\n", serde_json::to_string(&environment).unwrap())).unwrap();
-            let hook_log = directory.path().join("launch-hooks");
-            let hook = format!(
-                "/bin/sh -c {}",
-                crate::session::environment::shell_escape_script_word(&format!(
-                    "printf 'hook\\n' >> {}",
-                    crate::session::environment::shell_escape_script_word(
-                        &hook_log.to_string_lossy()
-                    )
-                ))
-            );
-            use std::io::Write;
-            writeln!(
-                std::fs::OpenOptions::new()
-                    .append(true)
-                    .open(&config)
-                    .unwrap(),
-                "\n[hooks]\non_launch={}",
-                serde_json::to_string(&[hook]).unwrap()
-            )
-            .unwrap();
+            std::fs::write(config, format!("environment={}\n[session]\nagent_hooks=false\nsmart_rename=false\nname_agent_session=false\nopencode_preassign_session_id=false\n", serde_json::to_string(&environment).unwrap())).unwrap();
             let mut instance = tool_instance("opencode", project.to_str().unwrap());
             instance.source_profile = profile.into();
             let parent = instance.asserted_resume_binding(PARENT, None).unwrap();
@@ -2267,8 +2260,6 @@ else:
             let expected_parent = parent.clone();
             let invocations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
             let captured_invocations = invocations.clone();
-            let applied_fault = Arc::new(AtomicBool::new(false));
-            let arm = applied_fault.clone();
             let observer = test_support::FinalizeObserver::install(
                 instance.id.clone(),
                 move |instance, phase| {
@@ -2304,9 +2295,6 @@ else:
                         .unwrap();
                     assert!(census.status.success(), "{census:?}");
                     let first = captured_invocations.borrow().is_empty();
-                    if commit_applied && first {
-                        arm.store(true, Ordering::SeqCst);
-                    }
                     captured_invocations
                         .borrow_mut()
                         .push(String::from_utf8(census.stdout).unwrap());
@@ -2376,38 +2364,7 @@ else:
                 fail_adoption,
                 fail_final,
             );
-            let result = if commit_applied {
-                let storage = crate::session::Storage::new_unwatched(profile).unwrap();
-                let store = CommitThenFail {
-                    inner: &storage,
-                    armed: applied_fault.clone(),
-                };
-                let outcome = instance
-                    .orchestrate_resume_launch_in(
-                        &store,
-                        None,
-                        false,
-                        false,
-                        resume::ResumeLaunchOptions {
-                            resume_policy: resume::ResumeAttemptPolicy::Allow,
-                            restart: true,
-                            conversation_carry: None,
-                        },
-                    )
-                    .map(|_| ());
-                assert!(
-                    !applied_fault.load(Ordering::SeqCst),
-                    "real post-commit fault must fire"
-                );
-                assert_eq!(
-                    outcome
-                        .as_ref()
-                        .unwrap_err()
-                        .downcast_ref::<LaunchPublicationFailure>(),
-                    Some(&LaunchPublicationFailure::Unconfirmed)
-                );
-                outcome
-            } else if fail_adoption {
+            let result = if fail_adoption {
                 instance.restart_with_size_opts(None, false).map(|_| ())
             } else {
                 instance.start_with_size_opts(None, false).map(|_| ())
@@ -2417,18 +2374,11 @@ else:
                 "case ({fail_adoption}, {fail_final}, {peer_pin}): {result:?}\n{}",
                 logs.contents()
             );
-            assert_eq!(
-                result.is_ok(),
-                !fail_final && !peer_pin && !commit_applied,
-                "{result:?}"
-            );
+            assert_eq!(result.is_ok(), !fail_final && !peer_pin, "{result:?}");
             let storage = crate::session::storage::Storage::new_unwatched(profile).unwrap();
             let disk = storage.load().unwrap().remove(0);
-            // These fixture writes applied the desired child before confirmation failed.
-            // Never derive the preservation expectation from the caller's result.
-            let unconfirmed = commit_applied || (fail_final && !fail_adoption);
-            if fail_final || peer_pin || commit_applied {
-                if peer_pin || unconfirmed {
+            if fail_final || peer_pin {
+                if peer_pin {
                     assert_eq!(invocations.borrow().len(), 1, "{:?}", invocations.borrow());
                     let (pane, native_pid, native_birth, generation) =
                         physical.borrow_mut().take().unwrap();
@@ -2455,17 +2405,8 @@ else:
                         crate::process::process_birth_is_live(native_pid, &native_birth).unwrap()
                     );
                     assert_eq!(disk.lifecycle_generation, generation);
-                    if peer_pin {
-                        assert_eq!(disk.agent_session_binding.as_ref(), Some(&expected_parent));
-                        assert_eq!(disk.resume_binding.as_ref(), Some(&expected_parent));
-                    } else {
-                        assert_eq!(
-                            disk.agent_session_binding.as_ref().unwrap().session_id,
-                            CHILD
-                        );
-                        assert_eq!(disk.agent_session_id.as_deref(), Some(CHILD));
-                        assert_eq!(disk.resume_intent, ResumeIntent::Default);
-                    }
+                    assert_eq!(disk.agent_session_binding.as_ref(), Some(&expected_parent));
+                    assert_eq!(disk.resume_binding.as_ref(), Some(&expected_parent));
                     assert!(!record.with_extension("json.input").exists());
                     let births = || {
                         std::fs::read_to_string(record.with_extension("json.births"))
@@ -2508,42 +2449,6 @@ else:
                         initial_births,
                         "retry must not invoke another native agent"
                     );
-                    if commit_applied {
-                        assert_eq!(std::fs::read_to_string(&hook_log).unwrap(), "hook\n");
-                        std::fs::remove_file(&record).unwrap();
-                        std::fs::remove_file(record.with_extension("json.pid")).unwrap();
-                        let restarted = instance
-                            .orchestrate_resume_launch_in(
-                                &storage,
-                                None,
-                                false,
-                                false,
-                                resume::ResumeLaunchOptions {
-                                    resume_policy: resume::ResumeAttemptPolicy::Allow,
-                                    restart: true,
-                                    conversation_carry: None,
-                                },
-                            )
-                            .unwrap();
-                        assert_eq!(restarted, StartOutcome::Resumed);
-                        assert!(
-                            !crate::process::process_birth_is_live(native_pid, &native_birth)
-                                .unwrap()
-                        );
-                        let new_births = births();
-                        assert_eq!(new_births.len(), 2, "{new_births:?}");
-                        let new_pid =
-                            u32::try_from(new_births[1]["pid"].as_u64().unwrap()).unwrap();
-                        let new_birth = crate::process::process_birth_identity(new_pid)
-                            .unwrap()
-                            .unwrap();
-                        assert!(crate::process::process_birth_is_live(new_pid, &new_birth).unwrap());
-                        let after_restart = storage.load().unwrap().remove(0);
-                        assert_eq!(after_restart.lifecycle_generation, generation + 1);
-                        assert_eq!(after_restart.agent_session_id.as_deref(), Some(CHILD));
-                        assert_eq!(std::fs::read_to_string(&hook_log).unwrap(), "hook\nhook\n");
-                        assert!(!record.with_extension("json.input").exists());
-                    }
                 } else {
                     assert!(
                         !instance.tmux_session().unwrap().exists(),
@@ -2554,9 +2459,6 @@ else:
                 if peer_pin {
                     assert_eq!(disk.agent_session_id.as_deref(), Some(PARENT));
                     assert_eq!(disk.resume_intent, ResumeIntent::Use(PARENT.into()));
-                } else if unconfirmed {
-                    assert_eq!(disk.agent_session_id.as_deref(), Some(CHILD));
-                    assert_eq!(disk.resume_intent, ResumeIntent::Default);
                 } else if fail_adoption {
                     assert_eq!(disk.agent_session_id.as_deref(), Some(SEED));
                     assert_eq!(

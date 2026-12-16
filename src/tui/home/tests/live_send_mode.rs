@@ -111,6 +111,7 @@ fn degraded_snapshot_closes_live_send_without_disconnecting_sidebar() {
 fn a_takeover_ends_live_mode_with_a_footer_line_not_a_dialog() {
     use crate::tui::home::live_send::{LiveSendWorker, LiveTakeover, TakenLive};
     let mut env = create_test_env_with_sessions(2);
+    pin_tmux_attach();
     let _native_driver = env.view.session_feed.terminal_driver_for_test();
     let id = install_live_for_first_session(&mut env);
     let tmux_name = env.view.live_send.as_ref().unwrap().tmux_name.clone();
@@ -121,7 +122,11 @@ fn a_takeover_ends_live_mode_with_a_footer_line_not_a_dialog() {
             taker,
         })
     };
-    env.view.live_send_worker = Some(LiveSendWorker::notification_fixture_for_test());
+    env.view.live_send_worker = Some(LiveSendWorker::spawn(
+        "fake".to_string(),
+        None,
+        crate::tui::session_feed::NativeLease::valid_for_test(),
+    ));
 
     // Flag not set: the poll is a no-op and live mode stays.
     assert!(!env.view.poll_live_send_takeover());
@@ -183,28 +188,6 @@ fn a_takeover_ends_live_mode_with_a_footer_line_not_a_dialog() {
     assert_eq!(env.view.live_takeover, taken(LiveTakeover::Web));
 }
 
-#[test]
-#[serial]
-fn unavailable_native_input_scope_ends_live_mode_without_restart() {
-    use crate::tui::home::live_send::LiveSendWorker;
-    let mut env = create_test_env_with_sessions(1);
-    let _native_driver = env.view.session_feed.terminal_driver_for_test();
-    install_live_for_first_session(&mut env);
-    env.view.live_send_worker = Some(LiveSendWorker::spawn(
-        None,
-        crate::tui::session_feed::NativeLease::valid_for_test(),
-    ));
-    assert!(env.view.poll_live_send_takeover());
-    assert!(env.view.live_send.is_none());
-    assert!(env.view.live_send_worker.is_none());
-    let dialog = env
-        .view
-        .info_dialog
-        .as_ref()
-        .expect("input refusal is visible");
-    assert_eq!(dialog.title(), "Live send ended");
-    assert!(dialog.message().contains("ownership"));
-}
 /// A takeover leaves the taken pane on capture-pane, so the new owner can arm the VT
 /// pipe this process's preview would otherwise keep leased. Moving to another session or
 /// entering live mode again lifts the yield.
@@ -221,7 +204,11 @@ fn a_takeover_yields_the_previewed_panes_vt_pipe_until_live_or_reselect() {
         let id = install_live_for_first_session(&mut env);
         let tmux_name = env.view.live_send.as_ref().unwrap().tmux_name.clone();
         assert!(env.view.preview_vt_enabled(Some(&tmux_name)), "{lifts_by}");
-        env.view.live_send_worker = Some(LiveSendWorker::notification_fixture_for_test());
+        env.view.live_send_worker = Some(LiveSendWorker::spawn(
+            "fake".to_string(),
+            None,
+            crate::tui::session_feed::NativeLease::valid_for_test(),
+        ));
         env.view
             .live_send_worker
             .as_ref()
@@ -262,7 +249,6 @@ fn a_takeover_yields_the_previewed_panes_vt_pipe_until_live_or_reselect() {
                         crate::tui::session_feed::NativeLease::valid_for_test(),
                     )
                     .expect("live entry");
-                env.view.live_send_worker = Some(LiveSendWorker::notification_fixture_for_test());
             }
         }
         assert!(env.view.preview_vt_enabled(Some(&tmux_name)), "{lifts_by}");
@@ -409,7 +395,6 @@ fn drift_check_does_not_exit_for_tool_target_named_via_tool_session() {
                     tool_name: "lazygit".to_owned(),
                 },
                 pane: crate::session::PaneObservation {
-                    physical: None,
                     state: crate::session::PanePresence::Alive,
                     tmux_session: Some("tool".into()),
                     legacy_tool: None,
@@ -466,6 +451,7 @@ fn tab_enters_live_send_only_for_a_selected_session() {
     drop(empty);
 
     let mut env = create_test_env_with_sessions(1);
+    pin_tmux_attach();
     env.view.cursor = 0;
     env.view.update_selected();
     let id = env
@@ -803,7 +789,6 @@ fn warm_predicates_stay_cold_without_a_live_pane() {
                     state,
                     tmux_session: Some("host".into()),
                     legacy_tool: None,
-                    physical: None,
                 },
             }];
         });
@@ -1440,12 +1425,7 @@ fn tool_admission_rejects_reserved_rows_and_uses_fresh_configuration() {
             Ok(())
         })
         .unwrap();
-    let mut released = storage
-        .load_instances_complete()
-        .unwrap()
-        .into_iter()
-        .find(|row| row.id == id)
-        .expect("fresh durable action");
+    let mut released = env.view.get_instance(&id).cloned().expect("instance");
     released
         .start_tool_with_size_in("probe", None, &storage, None, None)
         .unwrap();
@@ -1551,8 +1531,8 @@ fn a_refused_send_keeps_its_text() {
         StartBlocked,
         /// The row is gone when the receipt arrives.
         SessionGone,
-        /// The lease cannot prove ownership of the pane.
-        Ownership,
+        /// The stored row is gone, so the input lock refuses.
+        InputLock,
         /// The pane preparation at submit refuses a trashed row.
         Prepare,
         /// The Daemon refuses the agent preparation for an archived row.
@@ -1603,11 +1583,7 @@ fn a_refused_send_keeps_its_text() {
             &*crate::session::StartBlocked::Archived.to_string(),
         ),
         ("session-gone", Refused::SessionGone, SESSION_GONE),
-        (
-            "ownership",
-            Refused::Ownership,
-            "Native target ownership changed or is unavailable; input delivery stopped without retry",
-        ),
+        ("input-lock", Refused::InputLock, "session no longer exists"),
         ("prepare", Refused::Prepare, TRASH_READ_ONLY),
         (
             "daemon",
@@ -1932,13 +1908,6 @@ fn a_refused_send_keeps_its_text() {
             }
             _ => crate::tui::session_feed::NativeLease::valid_for_test(),
         };
-        let terminal = std::sync::Arc::new(crate::daemon::TerminalTarget {
-            tmux_session: "unused".into(),
-            status: crate::daemon::TerminalTargetStatus::Alive,
-            lifecycle_generation: 0,
-            profile: "test".into(),
-            physical: None,
-        });
         match refused {
             Refused::AtDelivery => {
                 env.view
@@ -1970,7 +1939,6 @@ fn a_refused_send_keeps_its_text() {
                     status: crate::daemon::TerminalTargetStatus::Alive,
                     lifecycle_generation: 0,
                     profile: "test".into(),
-                    physical: None,
                 };
                 assert!(
                     native(Err(refusal.into()), Some(target)).is_some(),
@@ -1982,11 +1950,11 @@ fn a_refused_send_keeps_its_text() {
             Refused::NativeAtReceipt => {
                 drop(native);
                 env.view
-                    .finish_send(&id, &terminal, LiveSendTarget::Agent, "hello", &lease);
+                    .finish_send(&id, "unused", LiveSendTarget::Agent, "hello", &lease);
             }
             _ => env
                 .view
-                .finish_send(&id, &terminal, LiveSendTarget::Agent, "hello", &lease),
+                .finish_send(&id, "unused", LiveSendTarget::Agent, "hello", &lease),
         }
         if matches!(refused, Refused::SessionGone) {
             assert!(
@@ -2285,7 +2253,6 @@ fn a_send_draft_belongs_to_its_session_until_sent() {
                     status: crate::daemon::TerminalTargetStatus::Alive,
                     lifecycle_generation: 0,
                     profile: "test".into(),
-                    physical: None,
                 };
                 assert!(
                     native(Ok(snapshot.cursor.clone()), Some(target)).is_some(),

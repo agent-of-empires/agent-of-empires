@@ -36,6 +36,18 @@ describe("SessionRow chips", () => {
     ["smart_rename running", { view: "structured", smart_rename: "running" }, ["Naming"], ["Will auto-name"]],
     ["smart_rename inactive", { view: "structured", smart_rename: "inactive" }, [], ["Naming", "Will auto-name"]],
     ["worker stopping", { view: "structured", acp_worker_state: "stopping" }, ["Stopping"], []],
+    [
+      "worker resuming",
+      { view: "structured", acp_worker_state: "resuming", acp_worker_start: { kind: "resume", started_at: PAST } },
+      ["Resuming"],
+      ["Starting"],
+    ],
+    [
+      "worker on its first start",
+      { view: "structured", acp_worker_state: "resuming", acp_worker_start: { kind: "first_start", started_at: PAST } },
+      ["Starting"],
+      ["Resuming"],
+    ],
     ["armed monitor", { monitor_active: true, monitor_description: "clippy passes" }, ["Monitoring clippy passes"], []],
     ["no monitor", {}, [], [/^Monitoring/]],
   ] as [string, Partial<SessionResponse>, (string | RegExp)[], (string | RegExp)[]][])(
@@ -303,7 +315,7 @@ describe("SessionRow focus-mode entries", () => {
     fireEvent.contextMenu(screen.getByTestId("sidebar-session-row"));
     click("sidebar-context-menu-more");
     click("sidebar-context-menu-own-window");
-    expect(open).toHaveBeenCalledWith("/session/s%201?focus=1", "_blank");
+    expect(open).toHaveBeenCalledWith("/session/s%201?focus=1", "_blank", "noopener");
     expect(replace).toHaveBeenCalledTimes(1);
   });
 

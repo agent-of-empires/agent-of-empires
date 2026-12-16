@@ -4,6 +4,7 @@ mod app;
 mod approval_poller;
 mod boot_spinner;
 pub(crate) mod clipboard;
+pub(crate) mod companion_extension;
 mod components;
 pub mod dialogs;
 pub mod diff;
@@ -11,12 +12,14 @@ mod draw_rate;
 pub(crate) mod home;
 mod host_title;
 pub mod hyperlink;
+mod image_pull;
 pub(crate) mod links;
 pub(crate) mod markdown;
 mod metrics_poller;
 pub(crate) mod plugin_ui;
 pub(crate) mod plugin_ui_poller;
 
+mod first_run;
 pub(crate) mod remote_home;
 pub(crate) mod responsive;
 mod sandbox_login_poller;
@@ -394,6 +397,7 @@ pub async fn run(profile: &str, startup_warning: Option<String>) -> Result<()> {
     let backend = crate::tui::hyperlink::HyperlinkBackend::new(io::stdout(), app.hyperlink_cells());
     let mut terminal = Terminal::new(backend)?;
     let result = app.run(&mut terminal, prepared).await;
+    let browser_handoff = app.take_browser_handoff();
 
     crate::session::clear_tui_heartbeat();
 
@@ -405,6 +409,9 @@ pub async fn run(profile: &str, startup_warning: Option<String>) -> Result<()> {
     }
     if let Some(message) = telemetry::finish_pending_consent().await {
         eprintln!("{message}");
+    }
+    if let (Ok(()), Some(handoff)) = (&result, browser_handoff) {
+        first_run::hand_off_to_browser(profile, handoff).await;
     }
     result
 }

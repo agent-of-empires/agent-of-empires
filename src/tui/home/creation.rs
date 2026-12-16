@@ -133,7 +133,9 @@ impl HomeView {
             self.cursor = pos;
             self.update_selected();
         }
-        self.new_dialog = None;
+        if let Some(dialog) = self.new_dialog.take() {
+            dialog.remember_choices();
+        }
 
         // The dialog owns the tool, so the ACP agent is the one it submitted.
         // The wizard's agent only seeded that dialog's initial default.
@@ -159,9 +161,6 @@ impl HomeView {
             ));
             return Err(Box::new(request));
         }
-        // Consumed: later sessions follow the tool, which is what an explicit
-        // choice on the dialog means.
-        self.first_session_agent = None;
         self.pending_creation = Some(PendingCreation {
             request,
             daemon_id: None,
@@ -533,6 +532,10 @@ impl HomeView {
             CreationConfirmation::Receipt(receipt) => &receipt.outcome,
             CreationConfirmation::Canonical(row) => row,
         };
+        crate::tui::dialogs::remember_launch(
+            &pending.request.data.tool,
+            &pending.request.data.path,
+        );
         let loaded = if self
             .active_profile
             .as_deref()
@@ -769,6 +772,7 @@ fn wizard_create_body(
         idempotency_key: None,
         retry_origin: None,
         parent_session_id: None,
+        mcp_access: Some(data.mcp_access).filter(|level| !level.is_inherit()),
         cli: None,
     }
 }
@@ -839,6 +843,29 @@ impl HomeView {
             self.update_selected();
         } else {
             self.selected_session = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aoe_daemon_client::McpAccess;
+
+    #[test]
+    fn the_create_body_carries_a_chosen_level_and_leaves_inherit_unset() {
+        for (level, expected) in [
+            (McpAccess::Inherit, None),
+            (McpAccess::Tree, Some(McpAccess::Tree)),
+            (McpAccess::Profile, Some(McpAccess::Profile)),
+            (McpAccess::Full, Some(McpAccess::Full)),
+        ] {
+            let data = NewSessionData {
+                mcp_access: level,
+                ..NewSessionData::default()
+            };
+            let body = wizard_create_body(&data, None, None, None);
+            assert_eq!(body.mcp_access, expected, "{level:?}");
         }
     }
 }

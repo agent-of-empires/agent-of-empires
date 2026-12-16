@@ -59,6 +59,9 @@ pub struct WorkerRecord {
     /// Display name of the proxy a `neutral_boot` fallback dropped; the adapter runs raw.
     #[serde(default)]
     pub degraded: Option<String>,
+    /// The compat the adapter was launched under, which a reattach judges it by again.
+    #[serde(default)]
+    pub adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
     pub scope: ScopeOwnership,
     pub started_at: u64,
     pub last_attached_at: Option<u64>,
@@ -99,6 +102,7 @@ impl WorkerRecord {
             generation: 0,
             proxy: None,
             degraded: None,
+            adapter_compat: None,
             scope: ScopeOwnership::Unscoped,
             started_at: now_secs(),
             last_attached_at: None,
@@ -114,6 +118,11 @@ impl WorkerRecord {
 
 #[cfg(test)]
 pub(crate) fn persisted_sample() -> serde_json::Value {
+    let declared = serde_json::json!({
+        "expected_agent_name": "claude",
+        "min_version": "1.0.0",
+        "steering_min_version": "2.0.0",
+    });
     crate::session::test_support::round_trip_sample::<WorkerRecord>(serde_json::json!({
         "runner_version": RUNNER_VERSION,
         "build_version": "1.2.3",
@@ -137,8 +146,10 @@ pub(crate) fn persisted_sample() -> serde_json::Value {
             "args": ["--x"],
             "failure_policy": "neutral_boot",
             "display_name": "Proxy",
-            "compat": {"agent_names": ["claude"], "version_req": ">=1.0.0"},
+            "compat": {"agent_names": ["claude"], "min_version": "1.0.0"},
+            "adapter": declared.clone(),
         },
+        "adapter_compat": declared,
         "degraded": "Proxy",
         "scope": {"state": "owned", "unit": "u"},
         "started_at": 5_000_000_000_u64,

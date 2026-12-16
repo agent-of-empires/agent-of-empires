@@ -56,12 +56,7 @@ pub(crate) fn classify_rate_limit_error(
     };
     let kind = data.get("errorKind")?.as_str()?;
     let kind = *ACCOUNT_LIMIT_KINDS.iter().find(|k| **k == kind)?;
-    Some(limit_info(
-        super::errors::public_error_message(err),
-        kind,
-        captured,
-        now,
-    ))
+    Some(limit_info(&err.message, kind, captured, now))
 }
 
 /// Fallback for an outer error that kept only the serialized `errorKind`.
@@ -72,31 +67,25 @@ fn classify_rate_limit_from_message(
 ) -> Option<RateLimitInfo> {
     let (prose, kind) = flattened_error(message)?;
     let kind = *ACCOUNT_LIMIT_KINDS.iter().find(|k| **k == kind)?;
-    Some(limit_info(
-        super::errors::public_error_text(prose, None),
-        kind,
-        captured,
-        now,
-    ))
+    Some(limit_info(prose, kind, captured, now))
 }
 
 fn limit_info(
-    status: String,
+    prose: &str,
     kind: &str,
     captured: Option<&CapturedReset>,
     now: crate::time::Timestamp,
 ) -> RateLimitInfo {
     // A captured window is a quota window's: a billing error keeps its own kind and takes no reset.
     let captured = captured.filter(|_| kind == "rate_limit");
-    refine_from_status(
-        RateLimitInfo {
-            status,
-            resets_at: captured.map(|c| c.resets_at),
-            kind: captured.map_or_else(|| kind.to_string(), CapturedReset::kind),
-        },
-        now,
-        Observation::Live,
-    )
+    let mut resets_at = captured.map(|c| c.resets_at);
+    let mut kind = captured.map_or_else(|| kind.to_string(), CapturedReset::kind);
+    refine_window(prose, &mut kind, &mut resets_at, now, Observation::Live);
+    RateLimitInfo {
+        status: super::errors::public_error_text(prose, None),
+        resets_at,
+        kind,
+    }
 }
 
 /// What the reference time of a status reading is. A live report is read at the moment it was
@@ -117,31 +106,40 @@ pub(crate) fn refine_from_status(
     now: crate::time::Timestamp,
     observation: Observation,
 ) -> RateLimitInfo {
+    // A stored status may still carry the serialized error data behind its prose.
+    let prose = flattened_error(&info.status).map_or(info.status.as_str(), |(prose, _)| prose);
+    refine_window(prose, &mut info.kind, &mut info.resets_at, now, observation);
+    info
+}
+
+fn refine_window(
+    prose: &str,
+    kind: &mut String,
+    resets_at: &mut Option<crate::time::Timestamp>,
+    now: crate::time::Timestamp,
+    observation: Observation,
+) {
     let beyond_five_hours = |reset: crate::time::Timestamp| {
         reset.as_unix_secs() - now.as_unix_secs() > FIVE_HOUR_WINDOW_SECS
     };
-    // A stored status may still carry the serialized error data behind its prose.
-    let prose = flattened_error(&info.status).map_or(info.status.as_str(), |(prose, _)| prose);
-    if info.kind == "rate_limit" {
+    if kind == "rate_limit" {
         // A captured reset a five-hour window cannot reach keeps the generic kind.
-        let incompatible = status_window(prose) == Some("five_hour")
-            && info.resets_at.is_some_and(beyond_five_hours);
+        let incompatible =
+            status_window(prose) == Some("five_hour") && resets_at.is_some_and(beyond_five_hours);
         if let Some(window) = status_window(prose).filter(|_| !incompatible) {
-            info.kind = window.to_string();
+            *kind = window.to_string();
         }
     }
-    if info.resets_at.is_none() {
-        info.resets_at = status_reset(prose, now, observation)
-            .filter(|reset| info.kind != "five_hour" || !beyond_five_hours(*reset));
-        if info.resets_at.is_none() && prose.contains("resets ") {
+    if resets_at.is_none() {
+        *resets_at = status_reset(prose, now, observation)
+            .filter(|reset| kind != "five_hour" || !beyond_five_hours(*reset));
+        if resets_at.is_none() && prose.contains("resets ") {
             tracing::debug!(
                 target: "acp.protocol",
-                status = %prose,
                 "usage-limit status names a reset that could not be read; keeping the timed schedule"
             );
         }
     }
-    info
 }
 
 /// A weekly window is the longest the status text can name; anything further out is misread.
@@ -833,6 +831,7 @@ mod tests {
         };
         let stopped = || Event::Stopped {
             reason: "agent_idle".into(),
+            initiator: None,
         };
         let tool = || Event::ToolCallStarted {
             tool_call: crate::acp::state::ToolCall {
@@ -957,6 +956,32 @@ mod tests {
             }
         }
         assert!(classify_rate_limit_from_message("connection refused", None, now()).is_none());
+    }
+
+    #[test]
+    fn quota_scheduling_uses_primary_prose_before_formatting() {
+        let primary = "weekly limit · resets Nov 18, 12am (UTC)";
+        for prefix in [String::new(), "diagnostic ".repeat(260)] {
+            let prose = format!("{prefix}{primary}");
+            let structured = err(
+                &prose,
+                Some(json!({
+                    "errorKind": "rate_limit",
+                    "details": "Previous window resets Nov 20, 12am (UTC)"
+                })),
+            );
+            let flattened = err(&format!(r#"{prose}: {{"errorKind":"rate_limit"}}"#), None);
+            for error in [&structured, &flattened] {
+                let info = classify_rate_limit_error(error, None, now()).unwrap();
+                assert_eq!(info.kind, "seven_day");
+                assert_eq!(info.resets_at, utc("2026-11-18T00:00:00Z"));
+                assert!(!info.status.contains("Previous window"));
+                assert_eq!(
+                    refine_from_status(info, now(), Observation::Recorded).resets_at,
+                    utc("2026-11-18T00:00:00Z"),
+                );
+            }
+        }
     }
 
     #[test]

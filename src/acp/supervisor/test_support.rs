@@ -6,7 +6,7 @@ use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc};
 
 use super::{
-    lock_recover, BroadcastSink, ChannelSink, Launcher, ResumeKind, ResumeReservation,
+    lock_recover, BroadcastSink, ChannelSink, Launcher, Persisted, ResumeKind, ResumeReservation,
     ResumeReservationOutcome, SpawnRequest, Supervisor, SupervisorError, WorkerHandle, WorkerKind,
 };
 use crate::acp::acp_client::{AcpClient, SpawnConfig, TurnTracker};
@@ -47,6 +47,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     pub(crate) fn with_launcher(mut self, launcher: Launcher) -> Self {
         self.launcher = launcher;
+        self.installs_adapters = false;
         self
     }
 
@@ -102,6 +103,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 kind: WorkerKind::Attached,
                 launch_epoch: lease.epoch(),
                 lease: lease.clone(),
+                container: None,
             },
         );
         drop(workers);
@@ -225,6 +227,19 @@ impl<S: BroadcastSink> Supervisor<S> {
             .await;
     }
 
+    pub(crate) async fn test_insert_worker_reset_error(
+        &self,
+        session_id: &str,
+        outcome: crate::acp::acp_client::ResetSessionOutcome,
+    ) {
+        let (client, _tx) = AcpClient::fake_for_test_reset_error(
+            AcpSessionId(format!("acp-{session_id}")),
+            outcome,
+        );
+        self.test_install_handle(session_id, client, WorkerKind::Stdio, None)
+            .await;
+    }
+
     /// A fake worker whose command loop records every command it receives.
     pub(crate) async fn test_insert_worker_cmd_recording(
         &self,
@@ -252,6 +267,36 @@ impl<S: BroadcastSink> Supervisor<S> {
         prompts
     }
 
+    /// A fake worker whose session is not assigned yet, as in a fresh start.
+    pub(crate) async fn test_insert_unassigned_worker(&self, session_id: &str) {
+        let (client, _tx, _cmds) =
+            AcpClient::fake_for_test_cmd_recording(AcpSessionId(format!("acp-{session_id}")));
+        self.test_install_handle(
+            session_id,
+            client.unassigned_for_test(),
+            WorkerKind::Stdio,
+            None,
+        )
+        .await;
+    }
+
+    /// Owes `session_id` a `Stopped` with `reason`, as a failed teardown write leaves it.
+    pub(crate) fn test_owe_stop(&self, session_id: &str, reason: &'static str) {
+        lock_recover(&self.orphan_stops)
+            .insert(session_id.into(), super::teardown::OrphanStop::owed(reason));
+    }
+
+    pub(crate) fn test_current_lease(&self, session_id: &str) -> Option<Lease> {
+        lock_recover(&self.lifecycle).current_lease(session_id)
+    }
+
+    pub(crate) async fn test_mark_worker_assigned(&self, session_id: &str) {
+        self.client_for_session(session_id)
+            .await
+            .expect("worker installed")
+            .mark_assigned_for_test();
+    }
+
     /// The event a fresh worker publishes once attached; it clears a startup error.
     pub(crate) fn test_publish_worker_attached(&self, session_id: &str) {
         self.publish_next(
@@ -265,6 +310,29 @@ impl<S: BroadcastSink> Supervisor<S> {
     pub(crate) async fn test_install_attached(&self, session_id: &str, identity: RunnerIdentity) {
         let (client, _tx) = AcpClient::fake_for_test(AcpSessionId(session_id.into()));
         self.test_install_handle(session_id, client, WorkerKind::Attached, Some(identity))
+            .await;
+    }
+
+    pub(super) async fn test_install_attached_in_container(
+        &self,
+        session_id: &str,
+        identity: RunnerIdentity,
+        container: &str,
+    ) -> Lease {
+        let (client, _tx) = AcpClient::fake_for_test(AcpSessionId(session_id.into()));
+        self.install_test_handle(
+            session_id,
+            client,
+            WorkerKind::Attached,
+            Some(identity),
+            Some(container.to_string()),
+        )
+        .await
+    }
+
+    pub(crate) async fn test_install_attached_without_runner(&self, session_id: &str) {
+        let (client, _tx) = AcpClient::fake_for_test(AcpSessionId(session_id.into()));
+        self.test_install_handle(session_id, client, WorkerKind::Attached, None)
             .await;
     }
 
@@ -295,6 +363,24 @@ impl<S: BroadcastSink> Supervisor<S> {
         client: AcpClient,
         kind: WorkerKind,
         identity: Option<RunnerIdentity>,
+    ) -> Lease {
+        let container = match &kind {
+            WorkerKind::Runner { spawn_config } => {
+                super::launch::enabled_container(spawn_config.sandbox_info.as_ref())
+            }
+            _ => None,
+        };
+        self.install_test_handle(session_id, client, kind, identity, container)
+            .await
+    }
+
+    async fn install_test_handle(
+        &self,
+        session_id: &str,
+        client: AcpClient,
+        kind: WorkerKind,
+        identity: Option<RunnerIdentity>,
+        container: Option<String>,
     ) -> Lease {
         let mut workers = self.workers.lock().await;
         let lease = {
@@ -329,6 +415,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 kind,
                 launch_epoch: lease.epoch(),
                 lease: lease.clone(),
+                container,
             },
         );
         lease
@@ -383,10 +470,54 @@ pub(super) fn stopped_reasons(sink: &VecSink, session_id: &str) -> Vec<String> {
         .iter()
         .filter(|(id, _, _)| id == session_id)
         .filter_map(|(_, _, ev)| match ev {
-            Event::Stopped { reason } => Some(reason.clone()),
+            Event::Stopped { reason, .. } => Some(reason.clone()),
             _ => None,
         })
         .collect()
+}
+
+/// Runs `hook` when a `Stopped` is written.
+pub(super) struct StoppedHook {
+    pub(super) inner: Arc<ChannelSink>,
+    pub(super) hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The write the hook ran for is reported as failed.
+    pub(super) fail_hooked_write: bool,
+}
+
+impl BroadcastSink for StoppedHook {
+    fn publish(&self, id: &str, seq: u64, event: &Event) {
+        self.inner.publish(id, seq, event);
+    }
+
+    fn publish_persisted(&self, id: &str, seq: u64, event: &Event) -> bool {
+        if matches!(event, Event::Stopped { .. }) {
+            if let Some(hook) = self.hook.lock().unwrap().take() {
+                hook();
+            }
+        }
+        self.inner.publish_persisted(id, seq, event)
+    }
+
+    /// Runs the write off the caller's thread, so a hook that blocks it
+    /// does not hold the session's seq lock.
+    fn queue_persisted(&self, id: &str, seq: u64, event: &Event) -> Persisted {
+        let (done, wait) = std::sync::mpsc::channel();
+        let hook = if matches!(event, Event::Stopped { .. }) {
+            self.hook.lock().unwrap().take()
+        } else {
+            None
+        };
+        let fail = hook.is_some() && self.fail_hooked_write;
+        let inner = Arc::clone(&self.inner);
+        let (id, event) = (id.to_string(), event.clone());
+        std::thread::spawn(move || {
+            if let Some(hook) = hook {
+                hook();
+            }
+            let _ = done.send(!fail && inner.publish_persisted(&id, seq, &event));
+        });
+        Persisted::pending(wait)
+    }
 }
 
 pub(super) fn channel_sink() -> (
@@ -464,7 +595,8 @@ pub(super) fn sandbox_info() -> crate::session::SandboxInfo {
         custom_instruction: None,
         before_start_env: Vec::new(),
         before_start_hook_env: Vec::new(),
-        container_workdir: None,
+        // None makes attach ask the host container runtime (#7021).
+        container_workdir: Some("/workspace/aoe-test-sandbox".into()),
         workspace_root_identity: None,
     }
 }
@@ -514,6 +646,7 @@ pub(super) fn runner_config(socket_path: PathBuf) -> SpawnConfig {
             args: vec![],
             description: "test fixture".into(),
             env_allowlist: None,
+            plugin_env: None,
         },
         cwd: std::env::temp_dir(),
         config_path: std::env::temp_dir(),
@@ -533,6 +666,7 @@ pub(super) fn runner_config(socket_path: PathBuf) -> SpawnConfig {
         artifact_dir: None,
         proxy: None,
         degraded: None,
+        adapter_compat: None,
         sandbox_info: None,
         workspace_info: None,
         source_profile: None,
