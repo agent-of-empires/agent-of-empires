@@ -2563,6 +2563,9 @@ function AppContent({
         />
       ) : undefined,
     });
+    // A maximized or sheeted dock covers the conversation, so a structured view
+    // there is not on screen.
+    const conversationShown = !rightSheetOpen && !(rightMaximized && !rightDockCollapsed);
     return (
       <div className="flex-1 flex flex-col min-h-0">
         <PaneDndController groupsByDock={groupsByDock} descriptorFor={dockDescriptor} onPlaceTab={placeVisibleTab}>
@@ -2591,7 +2594,7 @@ function AppContent({
                   {activeSession?.view === "structured" ? (
                     <StructuredSessionStack
                       onDeleteCreating={caps.readOnly ? undefined : handleDeleteSession}
-                      active={!fileShown}
+                      active={!fileShown && conversationShown}
                       activeSessionId={activeSessionId!}
                       sessions={sessions.filter((session) => session.view === "structured")}
                       persistent={webSettings.persistentStructuredViews}

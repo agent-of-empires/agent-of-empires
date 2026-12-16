@@ -654,6 +654,7 @@ fn project_form_agents(view: &mut HomeView) -> Vec<String> {
 fn switching_profile_changes_the_agents_new_session_and_the_project_form_offer() {
     let temp = TempDir::new().unwrap();
     let _guard = setup_test_home(&temp);
+    let _unset = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR"]);
     for (profile, agent) in [("alpha", "alpha-agent"), ("beta", "beta-agent")] {
         crate::session::create_profile(profile).unwrap();
         crate::session::test_support::declare_profile_agents(profile, &[agent], None);
@@ -667,14 +668,28 @@ fn switching_profile_changes_the_agents_new_session_and_the_project_form_offer()
     .unwrap();
 
     let offered = |view: &mut HomeView| (new_session_agents(view), project_form_agents(view));
-    let expected = |agent: &str| {
-        let list = vec!["claude".to_string(), agent.to_string()];
+    let expected = |agents: &[&str]| {
+        let list: Vec<String> = agents.iter().map(|agent| agent.to_string()).collect();
         (list.clone(), list)
     };
 
-    assert_eq!(offered(&mut view), expected("alpha-agent"));
-    view.switch_profile(Some("beta".to_string())).unwrap();
-    assert_eq!(offered(&mut view), expected("beta-agent"));
+    // A Session start installs the bundled agent, so both offer it before it is installed.
+    for (auto_install, profile, agents) in [
+        (true, "alpha", &["claude", "aoe-agent", "alpha-agent"][..]),
+        (true, "beta", &["claude", "aoe-agent", "beta-agent"]),
+        (false, "beta", &["claude", "beta-agent"]),
+    ] {
+        crate::session::config::update_config(|config| {
+            config.acp.auto_install_adapters = auto_install
+        })
+        .unwrap();
+        view.switch_profile(Some(profile.to_string())).unwrap();
+        assert_eq!(
+            offered(&mut view),
+            expected(agents),
+            "{profile}, auto-install {auto_install}"
+        );
+    }
 }
 
 /// Every overlay that takes the keyboard registers with `has_dialog`, which the mouse,
