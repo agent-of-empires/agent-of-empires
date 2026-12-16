@@ -6,50 +6,40 @@ import {
   parseExact,
   shellJoin,
   valueNode,
+  type PayloadItem,
   type PayloadSection,
   type PayloadValue,
-  type ValueNode,
 } from "./toolPayload";
 
 const none = () => false;
 const text = (s: string, long = false) => ({ t: "text", s, long });
 
+/** Nodes an item list holds, groups and list entries included. */
+const count = (items: PayloadItem[]): number =>
+  items.reduce(
+    (s, i) =>
+      s +
+      1 +
+      (i.kind === "group" ? count(i.items) : i.kind === "value" && i.value.t === "list" ? i.value.items.length : 0),
+    0,
+  );
+
 describe("valueNode", () => {
-  it("lays out scalars, short lists inline, longer lists as rows and objects as maps", () => {
-    expect(valueNode({ n: 3, ok: true, nothing: null, tags: ["a", "b"], files: ["x".repeat(50)], empty: {} })).toEqual({
-      t: "map",
-      entries: [
-        { key: "n", value: text("3") },
-        { key: "ok", value: text("true") },
-        { key: "nothing", value: text("null") },
-        { key: "tags", value: { t: "list", items: [text("a"), text("b")], inline: true } },
-        { key: "files", value: { t: "list", items: [text("x".repeat(50))], inline: false } },
-        { key: "empty", value: { t: "map", entries: [] } },
-      ],
-    });
+  it("lays out scalars as text, short lists inline, longer lists as rows and an empty object as {}", () => {
+    expect([3, true, null, ["a", "b"], ["x".repeat(50)], {}].map((v) => valueNode(v))).toEqual([
+      text("3"),
+      text("true"),
+      text("null"),
+      { t: "list", items: [text("a"), text("b")], inline: true },
+      { t: "list", items: [text("x".repeat(50))], inline: false },
+      { t: "json", s: "{}" },
+    ]);
   });
 
-  it("falls back to JSON text past the depth limit", () => {
-    let deep: unknown = "leaf";
-    for (let i = 0; i < 10; i++) deep = [deep];
-    let node = valueNode(deep);
-    while (node.t === "list") node = node.items[0]!;
-    expect(node.t).toBe("json");
-  });
-
-  it("caps each level and the whole tree, counting what it leaves out", () => {
+  it("caps a list, counting what it leaves out", () => {
     const wide = valueNode(Array.from({ length: 500 }, (_, i) => i));
     expect(wide.t === "list" && wide.items.length).toBe(101);
     expect(wide.t === "list" && wide.items.at(-1)).toEqual({ t: "more", n: 400 });
-
-    const count = (n: ReturnType<typeof valueNode>): number =>
-      n.t === "list"
-        ? 1 + n.items.reduce((s, i) => s + count(i), 0)
-        : n.t === "map"
-          ? 1 + n.entries.reduce((s, e) => s + count(e.value), 0)
-          : 1;
-    const grid = Array.from({ length: 100 }, () => Array.from({ length: 100 }, () => 1));
-    expect(count(valueNode(grid))).toBeLessThan(1700);
   });
 });
 
@@ -57,9 +47,11 @@ describe("parseExact", () => {
   it("keeps the digits of a number a double would round", () => {
     const parsed = parseExact('{"id":9007199254740993,"n":1.50,"small":3}') as Record<string, unknown>;
     expect(JSON.stringify(parsed)).toBe('{"id":9007199254740993,"n":1.50,"small":3}');
-    expect(valueNode(parsed)).toMatchObject({
-      entries: [{ value: text("9007199254740993") }, { value: text("1.50") }, { value: text("3") }],
-    });
+    expect((objectView(parsed, none).items as PayloadValue[]).map((i) => i.value)).toEqual([
+      text("9007199254740993"),
+      text("1.50"),
+      text("3"),
+    ]);
   });
 });
 
@@ -108,6 +100,89 @@ describe("objectView", () => {
     ]);
   });
 
+  it("lays out a nested object or a list of objects by the same rules as the top level, at every depth", () => {
+    const shape = (items: PayloadItem[]): unknown[] =>
+      items.map((i) =>
+        i.kind === "group" ? [i.key, shape(i.items)] : [i.key, i.kind === "value" ? i.value.t : i.kind],
+      );
+    const view = objectView(
+      {
+        session: {
+          id: "9e20",
+          agent_pane: { state: "absent", tmux_session: null },
+          auxiliary: [{ target: { kind: "host", index: 0 } }],
+          tags: ["a"],
+          empty: {},
+          none: [],
+          log: "word ".repeat(50),
+        },
+        steps: [{ name: "vet", command: ["bash", "-c", "go vet ./..."] }],
+      },
+      none,
+    );
+    expect(shape(view.items)).toEqual([
+      [
+        "session",
+        [
+          ["id", "text"],
+          [
+            "agent_pane",
+            [
+              ["state", "text"],
+              ["tmux_session", "text"],
+            ],
+          ],
+          [
+            "auxiliary",
+            [
+              [
+                "0",
+                [
+                  [
+                    "target",
+                    [
+                      ["kind", "text"],
+                      ["index", "text"],
+                    ],
+                  ],
+                ],
+              ],
+            ],
+          ],
+          ["tags", "list"],
+          ["empty", "json"],
+          ["none", "list"],
+          ["log", "text"],
+        ],
+      ],
+      [
+        "steps",
+        [
+          [
+            "0",
+            [
+              ["name", "text"],
+              ["command", "code"],
+            ],
+          ],
+        ],
+      ],
+    ]);
+  });
+
+  it("shows JSON once nesting passes the depth limit", () => {
+    let deep: unknown = "leaf";
+    for (let i = 0; i < 10; i++) deep = { k: deep };
+    let item = objectView({ deep }, none).items[0]!;
+    let depth = 0;
+    while (item.kind === "group") {
+      item = item.items[0]!;
+      depth++;
+    }
+    expect(depth).toBe(7);
+    expect(item.kind === "value" && item.value.t).toBe("json");
+  });
+
   it.each([
     [["bash", "-c", "gh run watch 1; echo 'done'"], "command · bash -c", "gh run watch 1; echo 'done'"],
     [["/bin/sh", "-ec", "ls\npwd"], "command · /bin/sh -ec", "ls\npwd"],
@@ -126,9 +201,11 @@ describe("objectView", () => {
       Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`k${i}`, Array(15).fill(0)])),
       none,
     ).items as PayloadValue[];
-    const count = (n: ValueNode): number => 1 + (n.t === "list" ? n.items.reduce((s, i) => s + count(i), 0) : 0);
-    expect(deep.reduce((s, f) => s + count(f.value), 0)).toBeLessThanOrEqual(1500 + deep.length);
+    expect(count(deep)).toBeLessThanOrEqual(1500 + deep.length);
     expect(deep.at(-1)?.value.t).toBe("more");
+
+    const grid = Array.from({ length: 100 }, () => Array.from({ length: 100 }, () => ({ n: 1 })));
+    expect(count(objectView({ grid }, none).items)).toBeLessThan(1700);
   });
 
   it("counts long texts against the per-level cap like any other value", () => {
@@ -165,10 +242,11 @@ describe("objectView", () => {
 });
 
 describe("outputView", () => {
-  it("lays out a JSON object exactly like an input, and keeps a top-level array as one list", () => {
+  it("lays out a JSON object exactly like an input, a list of plain values as one list, any other list by entry", () => {
     const result = { number: 7, body: "## Why\n\n- point", tags: ["a"] };
     expect(outputView(`  ${JSON.stringify(result)}\n`)).toEqual({ ...objectView(result, none, false), json: true });
     expect(outputView("[1, 2]")).toEqual({ items: [], list: valueNode([1, 2]), json: true });
+    expect(outputView('[{"a":1},"b"]')).toEqual({ ...objectView({ 0: { a: 1 }, 1: "b" }, none, false), json: true });
   });
 
   it.each([

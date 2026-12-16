@@ -68,8 +68,10 @@ test("a tool card lays out input and output with one header row per block", asyn
   const commandBox = (await command.boundingBox())!;
   expect(commandBox.x).toBeGreaterThan(inputBox.x + 4);
   expect(commandBox.x + commandBox.width).toBeLessThan(inputBox.x + inputBox.width - 4);
-  // Input and output draw one card per key, all one inset and width.
-  const cards = page.locator('[data-testid="payload-value"], [data-testid="payload-section"]');
+  // Input and output draw one card per top-level key, all one inset and width.
+  const cards = page.locator(
+    ":is([data-testid=payload-value], [data-testid=payload-section], [data-testid=payload-group]):not([data-testid=payload-group] *)",
+  );
   await expect(cards).toHaveCount(8);
   for (const card of await cards.all()) {
     const box = (await card.boundingBox())!;
@@ -101,10 +103,13 @@ test("a tool card lays out input and output with one header row per block", asyn
   expect(rawBox.height).toBeGreaterThanOrEqual(44);
 
   await expect(input.getByTestId("value-pill")).toHaveText(["web", "acp"]);
-  await expect(input.getByTestId("payload-value").filter({ hasText: "limits" }).locator("dt")).toHaveText([
-    "max_runtime",
-    "memory_max",
-  ]);
+  // A nested object is a card holding one card per field, inset inside it.
+  const limits = input.getByTestId("payload-group").filter({ hasText: "limits" });
+  await expect(limits.getByTestId("payload-value")).toHaveText(["max_runtime3600", "memory_max24G"]);
+  const limitsBox = (await limits.boundingBox())!;
+  const runtimeBox = (await limits.getByTestId("payload-value").first().boundingBox())!;
+  expect(runtimeBox.x).toBeGreaterThan(limitsBox.x + 4);
+  expect(runtimeBox.x + runtimeBox.width).toBeLessThan(limitsBox.x + limitsBox.width - 4);
   await expect(input.getByTestId("payload-section").filter({ hasText: "message" }).locator("li")).toHaveCount(2);
 
   await expect(output.getByTestId("payload-value")).toHaveCount(3);
@@ -120,7 +125,9 @@ test("a tool card lays out input and output with one header row per block", asyn
   await page.screenshot({ path: testInfo.outputPath("tool-payload-raw.png"), fullPage: true });
 });
 
-test("a list of objects under one key stays inside that key's card", async ({ page }, testInfo) => {
+test("a list of objects under one key shows each entry as a card inside that key's card", async ({
+  page,
+}, testInfo) => {
   const mock = await mockAcpSession(page, {
     title: "story-tool-payload-steps",
     initialEvents: [
@@ -164,9 +171,12 @@ test("a list of objects under one key stays inside that key's card", async ({ pa
     .tap();
 
   const input = page.getByTestId("tool-input");
-  const steps = input.getByTestId("payload-value").filter({ hasText: "steps" });
-  await expect(steps.locator("li")).toHaveCount(2);
-  await expect(input.getByTestId("payload-value")).toHaveCount(5);
+  const steps = input.getByTestId("payload-group").filter({ hasText: "steps" }).first();
+  const entries = steps.getByTestId("payload-group");
+  await expect(entries).toHaveCount(2);
+  await expect(entries.first().getByTestId("payload-value")).toHaveText(["namevet"]);
+  // A nested argv list reads as a command, as it does at the top level.
+  await expect(entries.first().getByTestId("payload-section")).toContainText("nix-shell -p go --run 'go vet ./...'");
 
   await input.screenshot({ path: testInfo.outputPath("tool-payload-steps-input.png") });
   const output = page.getByTestId("tool-output");
@@ -214,6 +224,8 @@ test("long keys and deep nesting keep every value on screen on a phone", async (
             "/home/user/projects/example/web/src/components/acp/ToolPayload.tsx": "modified",
             pattern: "a  b",
             ...deep,
+            agent_pane: { state: "absent", tmux_session: null },
+            auxiliary: [{ target: { kind: "host", index: 0 }, state: "absent" }],
             log: "word ".repeat(3000),
           }),
         },
@@ -227,7 +239,8 @@ test("long keys and deep nesting keep every value on screen on a phone", async (
   const output = page.getByTestId("tool-output");
   await expect(output).toContainText("the innermost value");
   const viewport = page.viewportSize()!;
-  const values = output.locator("dd");
+  await expect(output.getByTestId("payload-group").filter({ hasText: "level4" })).toHaveCount(3);
+  const values = output.getByTestId("payload-value");
   for (let i = 0; i < (await values.count()); i++) {
     const box = (await values.nth(i).boundingBox())!;
     expect(box.width).toBeGreaterThan(80);
@@ -242,6 +255,10 @@ test("long keys and deep nesting keep every value on screen on a phone", async (
   expect(pathBox.x + pathBox.width).toBeLessThanOrEqual(viewport.width);
   expect(await pathTitle.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
   await page.screenshot({ path: testInfo.outputPath("tool-payload-narrow.png"), fullPage: true });
+  // Tall enough that the floating title bar does not cover the cards in the element shot.
+  await page.setViewportSize({ width: viewport.width, height: 3000 });
+  await output.screenshot({ path: testInfo.outputPath("tool-payload-narrow-output.png") });
+  await page.setViewportSize(viewport);
 
   // A long text field starts wrapped like a paragraph. Its one line is a single row by count, but folds by
   // rendered height, and Show all keeps keyboard focus in the payload.
