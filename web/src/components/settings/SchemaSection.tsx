@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { CARD } from "../../lib/surfaces";
+import { primaryFields, visibleFields } from "../../lib/settingRow";
 import type { SettingsFieldDescriptor, SettingsValidation } from "../../lib/types";
 import {
   CollapsibleSection,
@@ -31,6 +32,8 @@ interface Props {
   hideFields?: readonly string[];
   /** A line under a text field's summary, drawn from the text as typed, that also describes the field. */
   notes?: Partial<Record<string, (typed: string) => ReactNode>>;
+  /** The heading above says "Needs restart" for every open row, so those rows leave it off. */
+  restartAbove?: boolean;
 }
 
 /** Client-side list-entry check mirroring the server rule. */
@@ -221,16 +224,11 @@ export function SchemaSection({
   onlyFields,
   hideFields,
   notes,
+  restartAbove = false,
 }: Props) {
   const [typed, setTyped] = useState<Record<string, string | null>>({});
-  const fields = schema.filter(
-    (d) =>
-      d.section === section &&
-      d.web_write.policy !== "local_only" &&
-      (!onlyFields || onlyFields.includes(d.field)) &&
-      !hideFields?.includes(d.field),
-  );
-  const primary = fields.filter((d) => !d.advanced && !d.tui_only);
+  const fields = visibleFields(schema, section, onlyFields, hideFields);
+  const primary = primaryFields(fields);
   const advanced = fields.filter((d) => d.advanced && !d.tui_only);
   const tuiOnly = fields.filter((d) => d.tui_only);
 
@@ -260,7 +258,7 @@ export function SchemaSection({
   const onDraftFor = (d: SettingsFieldDescriptor) =>
     notes?.[d.field] ? (text: string | null) => setTyped((prev) => ({ ...prev, [d.field]: text })) : undefined;
 
-  const wrap = (d: SettingsFieldDescriptor, node: (row: RowLabel) => React.ReactNode) => {
+  const wrap = (d: SettingsFieldDescriptor, node: (row: RowLabel) => React.ReactNode, open = false) => {
     const isTarget = d.field === targetField;
     return (
       <div
@@ -269,7 +267,13 @@ export function SchemaSection({
         data-settings-field={`${d.section}.${d.field}`}
         className={isTarget ? "animate-settings-highlight" : undefined}
       >
-        <SettingRow descriptor={d} placement={placement(d)} group={isGroup(d)} note={noteFor(d)}>
+        <SettingRow
+          descriptor={d}
+          placement={placement(d)}
+          group={isGroup(d)}
+          note={noteFor(d)}
+          restartAbove={open && restartAbove}
+        >
           {(row) => node(row)}
         </SettingRow>
       </div>
@@ -298,7 +302,7 @@ export function SchemaSection({
         // One raised card of rows split by hairlines, as a phone groups its settings; the folds below match it.
         <div className={CARD}>
           <div className="divide-y divide-surface-700/40">
-            {primary.map((d) => wrap(d, (row) => renderField(d, values, makeSave(d), row, onDraftFor(d))))}
+            {primary.map((d) => wrap(d, (row) => renderField(d, values, makeSave(d), row, onDraftFor(d)), true))}
           </div>
         </div>
       )}

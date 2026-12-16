@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { descriptor } from "../components/settings/__tests__/fixtures";
-import { settingTags } from "./settingRow";
+import { restartForAll, settingTags } from "./settingRow";
 
 describe("settingTags", () => {
   it.each([
@@ -32,5 +32,25 @@ describe("settingTags", () => {
     ],
   ])("%s", (_, d, tags) => {
     expect(settingTags(d)).toEqual(tags);
+  });
+});
+
+describe("settingTags with restartAbove", () => {
+  it("drops only Needs restart", () => {
+    const d = descriptor({ section: "acp", field: "f", label: "L", restart: true, web_only: true });
+    expect(settingTags(d, true)).toEqual(["Web dashboard only", "Structured view only"]);
+  });
+});
+
+describe("restartForAll", () => {
+  const f = (field: string, extra = {}) => descriptor({ section: "s", field, label: field, ...extra });
+  it.each([
+    ["every open row needs it", [f("a", { restart: true }), f("b", { restart: true })], true],
+    ["one open row doesn't", [f("a", { restart: true }), f("b")], false],
+    ["only folded rows need it", [f("a"), f("b", { restart: true, advanced: true })], false],
+    ["folded rows that don't need it are ignored", [f("a", { restart: true }), f("b", { advanced: true })], true],
+    ["no open rows", [f("b", { restart: true, tui_only: true })], false],
+  ])("%s", (_, fields, want) => {
+    expect(restartForAll(fields)).toBe(want);
   });
 });

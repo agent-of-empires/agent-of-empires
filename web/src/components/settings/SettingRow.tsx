@@ -3,6 +3,7 @@ import { Check, Copy, Lock } from "lucide-react";
 
 import type { SettingsFieldDescriptor } from "../../lib/types";
 import { settingKey, settingTags } from "../../lib/settingRow";
+import { SETTING_TAG } from "../../lib/surfaces";
 import { COMPACT_COPY_BUTTON_CLASS, useCopy } from "../acp/useCopy";
 import type { RowLabel } from "./rowLabel";
 
@@ -26,6 +27,7 @@ export function SettingRow({
   placement,
   group = false,
   note,
+  restartAbove = false,
   children,
 }: {
   descriptor: SettingsFieldDescriptor;
@@ -34,10 +36,12 @@ export function SettingRow({
   group?: boolean;
   /** A line under the summary that describes the control too, such as a preview of its value. */
   note?: ReactNode;
+  /** The section or page heading already says "Needs restart". */
+  restartAbove?: boolean;
   children: (row: RowLabel) => ReactNode;
 }) {
   const id = useId();
-  const tags = settingTags(d);
+  const tags = settingTags(d, restartAbove);
   const locked = d.web_write.policy === "requires_elevation";
   const metaId = `${id}-meta`;
   const summaryId = `${id}-summary`;
@@ -63,10 +67,7 @@ export function SettingRow({
           </span>
           <span id={metaId} className="contents">
             {tags.map((tag) => (
-              <span
-                key={tag}
-                className="whitespace-nowrap rounded border border-dashed border-surface-700 px-1 font-mono text-[11px] md:text-meta leading-4 text-text-secondary"
-              >
+              <span key={tag} className={SETTING_TAG}>
                 {tag}
               </span>
             ))}
