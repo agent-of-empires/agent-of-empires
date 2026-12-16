@@ -104,6 +104,8 @@ beforeEach(() => {
     .mockReset()
     .mockResolvedValue([agent("claude")]);
   vi.mocked(fetchCreateProgress).mockReset().mockResolvedValue(null);
+  vi.mocked(fetchAgentExtensionOffer).mockReset().mockResolvedValue({ ok: true, offer: null });
+  vi.mocked(decideAgentExtension).mockReset().mockResolvedValue({ ok: true });
   localStorage.clear();
   // Most cases drive the folded rows; the More options cases start folded.
   unfoldOnRender();
@@ -187,6 +189,8 @@ describe("SessionWizard companion extension offer", () => {
   };
   const openOffer = async () => {
     expect(await screen.findByText("Claude companion extension")).toBeTruthy();
+    // The dialog can be on screen before its key listener is attached.
+    await act(async () => {});
     passAnswerDelay();
   };
 
