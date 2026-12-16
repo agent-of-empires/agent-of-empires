@@ -108,6 +108,15 @@ const ALL_CHOICES: [(&str, PermissionResponseChoice); 3] = [
     ("Deny", PermissionResponseChoice::Deny),
 ];
 
+fn retry_choices(accepted: &str) -> Vec<(&'static str, PermissionResponseChoice)> {
+    match accepted {
+        "Allow" => vec![("Allow", PermissionResponseChoice::Allow)],
+        "AllowAlways" => vec![("Allow Always", PermissionResponseChoice::AllowAlways)],
+        "Deny" => vec![("Deny", PermissionResponseChoice::Deny)],
+        _ => ALL_CHOICES.to_vec(),
+    }
+}
+
 impl PermissionResponseDialog {
     pub fn new(session_title: &str, allow_always: Option<&[crate::agents::KeyToken<'_>]>) -> Self {
         Self::build(session_title, allow_always.is_some(), None)
@@ -119,6 +128,17 @@ impl PermissionResponseDialog {
             allow_always,
             Some(ApprovalDetail::Integration(prompt_title.to_owned())),
         )
+    }
+
+    /// A wake retry for an integration prompt, offering only the accepted choice.
+    pub fn integration_retry(session_title: &str, prompt_title: &str, accepted: &str) -> Self {
+        let mut dialog = Self::build(
+            session_title,
+            false,
+            Some(ApprovalDetail::Integration(prompt_title.to_owned())),
+        );
+        dialog.choices = retry_choices(accepted);
+        dialog
     }
 
     /// Show the ACP tool, target and destructive flag before resolving its request.
@@ -147,12 +167,6 @@ impl PermissionResponseDialog {
         destructive: bool,
         accepted: &str,
     ) -> Self {
-        let choices = match accepted {
-            "Allow" => vec![("Allow", PermissionResponseChoice::Allow)],
-            "AllowAlways" => vec![("Allow Always", PermissionResponseChoice::AllowAlways)],
-            "Deny" => vec![("Deny", PermissionResponseChoice::Deny)],
-            _ => ALL_CHOICES.to_vec(),
-        };
         let mut dialog = Self::build(
             session_title,
             false,
@@ -162,7 +176,7 @@ impl PermissionResponseDialog {
                 destructive,
             }),
         );
-        dialog.choices = choices;
+        dialog.choices = retry_choices(accepted);
         dialog
     }
 
@@ -459,6 +473,22 @@ mod tests {
         assert!(matches!(
             retry.handle_key(key(KeyCode::Enter)),
             DialogResult::Submit(PermissionResponseChoice::Allow)
+        ));
+    }
+
+    #[test]
+    fn an_integration_wake_retry_offers_only_its_accepted_choice() {
+        let mut retry =
+            PermissionResponseDialog::integration_retry("test", "Run command?", "AllowAlways");
+        assert_eq!(retry.choices.len(), 1);
+        assert_eq!(retry.choices[0].1, PermissionResponseChoice::AllowAlways);
+        assert!(matches!(
+            retry.handle_key(key(KeyCode::Char('a'))),
+            DialogResult::Continue
+        ));
+        assert!(matches!(
+            retry.handle_key(key(KeyCode::Enter)),
+            DialogResult::Submit(PermissionResponseChoice::AllowAlways)
         ));
     }
 

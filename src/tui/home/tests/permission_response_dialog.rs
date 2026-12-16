@@ -298,6 +298,27 @@ fn integration_snapshot(
 
 #[test]
 #[serial]
+fn an_archived_session_refusal_for_a_structured_approval_is_shown() {
+    let mut env = create_test_env_empty();
+    let id = add_session_with_tool(&mut env.view, "session-one", "claude");
+    env.view.mutate_instance(&id, |inst| {
+        inst.view = crate::session::View::Structured;
+        inst.archived_at = Some(crate::time::Timestamp::now());
+    });
+    let nonce = test_nonce();
+
+    env.view.resolve_structured_approval(
+        id,
+        nonce,
+        crate::tui::dialogs::PermissionResponseChoice::Deny,
+    );
+
+    let info = env.view.info_dialog.as_ref().expect("refusal dialog");
+    assert_eq!(info.title(), "Respond Failed");
+}
+
+#[test]
+#[serial]
 fn removed_integration_session_reports_response_not_sent() {
     use crate::tui::dialogs::{AgentQuestionDialog, PermissionResponseDialog};
 
