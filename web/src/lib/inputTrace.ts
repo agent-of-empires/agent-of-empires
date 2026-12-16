@@ -12,12 +12,15 @@ const TRACED_EVENTS = [
   "paste",
 ] as const;
 
-/** One recorder per input being traced; with none, nothing is recorded. */
-const traces = new Set<(e: Event) => void>();
+/** Each recorder's input; an input without one is not recorded. */
+const traces = new Map<(e: Event) => void, HTMLTextAreaElement>();
+/** Inputs that still held text when their trace began. A correction or recomposition can bring that text back in any
+ *  entry, so theirs show no text until the input is reset. */
+const withheld = new WeakSet<HTMLTextAreaElement>();
 let entries: string[] = [];
 const listeners = new Set<() => void>();
 
-const show = (s: string | null | undefined) => (s == null ? "-" : JSON.stringify(s));
+const show = (s: string | null | undefined, hide = false) => (s == null ? "-" : hide ? "…" : JSON.stringify(s));
 
 function push(line: string) {
   entries = [...entries.slice(-(MAX_ENTRIES - 1)), `${performance.now().toFixed(0)} ${line}`];
@@ -27,27 +30,24 @@ function push(line: string) {
 /** Whether a hidden input holds more than the line breaks it is reset to. */
 const holdsText = (ta: HTMLTextAreaElement) => /[^\n]/.test(ta.value);
 
-function formatEvent(label: string, e: Event, hideValue: boolean): string {
+function formatEvent(label: string, e: Event): string {
   const ta = e.target as HTMLTextAreaElement;
+  const hide = withheld.has(ta);
   const parts = [label, e.type];
-  if (e instanceof InputEvent) parts.push(e.inputType, show(e.data), e.isComposing ? "comp" : "");
+  if (e instanceof InputEvent) parts.push(e.inputType, show(e.data, hide), e.isComposing ? "comp" : "");
   else if (e instanceof KeyboardEvent) parts.push(show(e.key), e.isComposing ? "comp" : "");
-  else if (e instanceof CompositionEvent) parts.push(show(e.data));
+  else if (e instanceof CompositionEvent) parts.push(show(e.data, hide));
   const value = ta.value;
   const tail = value.length > VALUE_TAIL ? `…${value.slice(-VALUE_TAIL)}` : value;
-  parts.push(`sel=${ta.selectionStart},${ta.selectionEnd}/${value.length}`, `v=${hideValue ? "…" : show(tail)}`);
+  parts.push(`sel=${ta.selectionStart},${ta.selectionEnd}/${value.length}`, `v=${show(tail, hide)}`);
   return parts.filter(Boolean).join(" ");
 }
 
 /** Records the events on `ta`, in the capture phase so they are seen before any handler edits the value. */
 export function traceInputEvents(ta: HTMLTextAreaElement, label: string): () => void {
-  // The input keeps text typed before the trace began until its next reset, so its value stays hidden until then.
-  let heldBefore = holdsText(ta);
-  const record = (e: Event) => {
-    heldBefore &&= holdsText(ta);
-    push(formatEvent(label, e, heldBefore));
-  };
-  traces.add(record);
+  if (holdsText(ta)) withheld.add(ta);
+  const record = (e: Event) => push(formatEvent(label, e));
+  traces.set(record, ta);
   for (const type of TRACED_EVENTS) ta.addEventListener(type, record, true);
   return () => {
     traces.delete(record);
@@ -55,9 +55,14 @@ export function traceInputEvents(ta: HTMLTextAreaElement, label: string): () => 
   };
 }
 
-/** Records what a hidden input sent to the pane; a no-op while no trace is attached. */
-export function traceSent(label: string, deleted: number, inserted: string) {
-  if (traces.size > 0) push(`${label} SEND del=${deleted} ${show(inserted)}`);
+/** Records what a hidden input sent to the pane; a no-op while that input is not traced. */
+export function traceSent(ta: HTMLTextAreaElement, label: string, deleted: number, inserted: string) {
+  if ([...traces.values()].includes(ta)) push(`${label} SEND del=${deleted} ${show(inserted, withheld.has(ta))}`);
+}
+
+/** The input dropped its text, so its entries may show text again. */
+export function traceReset(ta: HTMLTextAreaElement) {
+  withheld.delete(ta);
 }
 
 export function subscribeInputTrace(notify: () => void) {

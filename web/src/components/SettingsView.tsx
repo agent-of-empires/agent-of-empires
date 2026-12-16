@@ -892,7 +892,6 @@ export function SettingsView({
                   advancedSubtitle="Sink and rotation; some fields require restarting aoe to take effect."
                 />
               ))}
-            <LiveDebugSetting />
             {/* A read-only Daemon keeps its log level visible but not its log output. */}
             {!readOnly && <LogsSettings />}
           </div>
@@ -1218,6 +1217,12 @@ export function SettingsView({
             >
               {renderTabContent()}
             </fieldset>
+            {/* Saved on this device, so it works offline too. */}
+            {activeTab === "logs" && (
+              <div className="pt-6">
+                <LiveDebugSetting />
+              </div>
+            )}
           </div>
         </div>
       </div>
