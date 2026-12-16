@@ -2096,6 +2096,19 @@
       "notes": "The Daemon's offer for the agent's companion extension pauses a create: Install or Update answers through the decision endpoint, Skip answers skip, and a stale or refused answer shows a toast and still sends the create. The Daemon endpoint tests cover install, skip, a stale offer, and a target the user owns."
     },
     {
+      "id": "wizard.companion-extension-offer.answers",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": ["tests/wizard.spec.ts", "src/components/session-wizard/__tests__/ConfirmCreateDialogs.test.tsx"],
+      "components": [
+        "web/src/App.tsx",
+        "web/src/components/dialogHooks.ts",
+        "web/src/components/session-wizard/AgentExtensionDialog.tsx",
+        "web/src/components/session-wizard/ConfirmCreateDialog.tsx"
+      ],
+      "notes": "The offer starts on Skip and ignores answers for a moment after it opens, so a second Enter or click on Launch decides nothing. Escape skips without closing the wizard, and the file names wrap."
+    },
+    {
       "id": "modal.focus-trap",
       "kind": "vitest",
       "risk": "medium",

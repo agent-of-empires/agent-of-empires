@@ -806,6 +806,17 @@ async fn prompt_companion_extension(
     for target in &offer.targets {
         eprintln!("  {target}");
     }
+    eprintln!(
+        "The extension runs inside the agent, so it can read what the agent sees, including prompts."
+    );
+    eprintln!(
+        "{}",
+        if offer.is_update {
+            "No keeps the installed files; AoE asks again when a later version changes them."
+        } else {
+            "No is remembered: AoE does not ask again for this agent."
+        }
+    );
     eprint!(
         "{} it for this machine? [y/N] ",
         if offer.is_update { "Update" } else { "Install" }

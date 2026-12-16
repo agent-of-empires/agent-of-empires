@@ -2246,6 +2246,8 @@ function AppContent({
             setPaletteQuery("");
             return;
           }
+          // The dialog takes Escape as its answer and still needs the wizard behind it.
+          if (document.querySelector("[data-answers-escape]")) return;
           // Only when the sheet is on top: Escape over Help, Settings or another dialog closes that first.
           if (rightSheetOpen && !showHelp && !showSessionWizard && !showSettings && !showAbout) {
             setDockCollapsed("right", true);

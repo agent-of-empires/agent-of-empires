@@ -2204,6 +2204,31 @@ it.each([
   expect(api.isDebugBuild(about as ServerAbout | null | undefined)).toBe(expected);
 });
 
+it("an extension answer the Daemon never confirms counts as failed", { timeout: 1000 }, async () => {
+  const stalls = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(stalls.signal);
+  try {
+    fetchSpy.mockImplementation(
+      (_, init) =>
+        new Promise((_resolve, reject) => init?.signal?.addEventListener("abort", () => reject(new Error("timeout")))),
+    );
+    const answer = api.decideAgentExtension({
+      plugin_id: "acme.omp",
+      plugin_version: "1.0.0",
+      tool: "claude",
+      profile: "",
+      path: "/tmp/proj",
+      targets: [],
+      action: "skip",
+    });
+    expect(timeout).toHaveBeenCalledWith(api.WRITE_RECEIPT_DEADLINE_MS);
+    stalls.abort();
+    expect(await answer).toMatchObject({ ok: false });
+  } finally {
+    timeout.mockRestore();
+  }
+});
+
 describe("profile settings write guard", () => {
   const field = (section: string): SettingsFieldDescriptor => ({
     section,
