@@ -10,8 +10,8 @@
 //!
 //! Under the `cursor` key the command is Cursor's by name: every Cursor install aoe detects provides
 //! `cursor-agent`, and an `agent` that is not Cursor's never ran Cursor. Under any other key `agent` can be
-//! Grok's, so it moves only where it is the same file as `cursor-agent`, as Cursor's installer links them,
-//! and stays as it is when that can't be told.
+//! Grok's. A config entry there stays as it is, as any later Session can pick an image with another `agent`.
+//! A row there moves only where `agent` is the same file as `cursor-agent`, as Cursor's installer links them.
 //!
 //! A file that does not parse is left untouched and listed in `PENDING_FILE`. `aoe migrate` moves the
 //! commands in those files once they read again, and touches no other file, so a command chosen after the
@@ -249,7 +249,7 @@ fn run_in(app_dir: &Path, pass: Pass, host_agent_is_cursors: &dyn Fn() -> bool) 
         if !path.exists() || (!every_file && !owed.contains(&name)) {
             continue;
         }
-        if move_config(&path, &app_dir.join("state.toml"), &on_host)? {
+        if move_config(&path, &app_dir.join("state.toml"))? {
             owed.remove(&name);
         } else {
             warn!(target: "migrations.v081", path = %path.display(), "Preserved a config that does not parse; repair it and run aoe migrate");
@@ -310,8 +310,8 @@ fn is_published_image(image: &str) -> bool {
     })
 }
 
-/// Move the commands in one config, or answer false when it does not parse.
-fn move_config(path: &Path, state: &Path, on_host: &dyn Fn() -> bool) -> Result<bool> {
+/// Move the `cursor` commands in one config, or answer false when it does not parse.
+fn move_config(path: &Path, state: &Path) -> Result<bool> {
     let mut parsed = false;
     let mut registered = Ok(());
     config_file::rewrite(path, |doc| {
@@ -321,23 +321,13 @@ fn move_config(path: &Path, state: &Path, on_host: &dyn Fn() -> bool) -> Result<
         };
         let mut changed = false;
         for field in ["agent_command_override", "custom_agents"] {
-            let Some(commands) = session.get_mut(field).and_then(toml::Value::as_table_mut) else {
+            let Some(command) = session.get_mut(field).and_then(|all| all.get_mut(TOOL)) else {
                 continue;
             };
-            let mut field_changed = false;
-            for (tool, command) in commands.iter_mut() {
-                let Some(next) = command
-                    .as_str()
-                    .and_then(|command| moved(tool, command, on_host))
-                else {
-                    continue;
-                };
-                *command = toml::Value::String(or_binary(next));
-                field_changed = true;
-            }
-            if !field_changed {
+            let Some(next) = command.as_str().and_then(renamed) else {
                 continue;
-            }
+            };
+            *command = toml::Value::String(or_binary(next));
             // Only the binary: the rest of the command can hold a secret.
             let notice = SettingNotice {
                 key: format!("session.{field}"),
@@ -477,7 +467,7 @@ mod tests {
     fn moves_only_a_cursor_override_off_agent() {
         assert_rewrites(
             "config.toml",
-            |config| move_config(config, &config.with_file_name("state.toml"), &|| false).map(drop),
+            |config| move_config(config, &config.with_file_name("state.toml")).map(drop),
             &[
                 (
                     Some("[session.agent_command_override]\ncursor = \"agent\"\nclaude = \"claude-dev\"\n"),
@@ -588,7 +578,7 @@ mod tests {
     }
 
     #[test]
-    fn a_custom_agent_moves_only_where_agent_is_cursors() {
+    fn another_tools_row_moves_only_where_agent_is_cursors_and_its_setting_stays() {
         const OWN_PATH: &str = "PATH=/opt/grok agent";
         for (ours, want) in [(true, "cursor-agent"), (false, "agent")] {
             let app = tempfile::tempdir().unwrap();
@@ -644,14 +634,14 @@ mod tests {
             assert_eq!(got, json!(after), "{ours}");
             let agents = &read_toml(&global)["session"]["custom_agents"];
             assert_eq!(agents["cursor"].as_str(), Some("cursor-agent --model x"));
-            assert_eq!(agents["cursor-work"].as_str(), Some(want));
+            assert_eq!(agents["cursor-work"].as_str(), Some(RETIRED));
             assert_eq!(agents["own-path"].as_str(), Some(OWN_PATH));
             assert_eq!(agents["other"].as_str(), Some("my-agent"));
             let session = &read_toml(&profile)["session"];
             assert_eq!(session["custom_agents"]["cursor"].as_str(), Some(BINARY));
             assert_eq!(
                 session["agent_command_override"]["cursor-work"].as_str(),
-                Some(format!("K=1 {want} --force").as_str())
+                Some("K=1 agent --force")
             );
             let notices = read_toml(&app.path().join("state.toml"));
             let keys: Vec<_> = notices["setting_notices"]
@@ -660,14 +650,7 @@ mod tests {
                 .iter()
                 .map(|notice| notice["key"].as_str().unwrap())
                 .collect();
-            let override_moved = ours.then_some("session.agent_command_override");
-            assert_eq!(
-                std::collections::BTreeSet::from_iter(keys),
-                override_moved
-                    .into_iter()
-                    .chain(["session.custom_agents"])
-                    .collect()
-            );
+            assert_eq!(keys, ["session.custom_agents"]);
         }
     }
 

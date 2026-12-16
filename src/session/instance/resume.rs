@@ -3573,7 +3573,10 @@ mod tests {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 };
                 let launched: Vec<_> = launched.lines().collect();
-                assert_eq!(launched[0], "cursor-agent", "{label}");
+                // Another key's setting keeps `agent`, so a new session of it is not managed as Cursor.
+                let managed = tool == "cursor" || resumes;
+                let program = if managed { "cursor-agent" } else { "agent" };
+                assert_eq!(launched[0], program, "{label}");
                 assert!(launched[1..].starts_with(args), "{label}: {launched:?}");
                 assert_eq!(
                     launched.windows(2).any(|pair| pair == ["--resume", SID]),
@@ -3582,7 +3585,7 @@ mod tests {
                 );
                 assert_eq!(
                     inst.execution_agent().map(|agent| agent.name).ok(),
-                    Some("cursor"),
+                    managed.then_some("cursor"),
                     "{label}"
                 );
             }
