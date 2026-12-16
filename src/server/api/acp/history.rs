@@ -1620,10 +1620,19 @@ done
                 "{context}"
             );
         }
-        let (_, shallow) =
+        let (shallow_rows, shallow) =
             rows_page_and_rows_read(&state, &id, Cursor::Since(shallow_since), Some(1)).await;
-        let (_, deep) =
+        let (deep_rows, deep) =
             rows_page_and_rows_read(&state, &id, Cursor::Since(deep_since), Some(1)).await;
+        for (since, rows) in [(shallow_since, &shallow_rows), (deep_since, &deep_rows)] {
+            let expected = rows_page(&today, &today_id, Cursor::Since(since), Some(1)).await;
+            assert!(!rows.is_empty(), "the page since {since} is empty");
+            assert_eq!(
+                without_grouping(rows),
+                without_grouping(&expected),
+                "the page since {since}"
+            );
+        }
         assert_eq!(
             deep, shallow,
             "a page at the end of the run reads as many rows as one near its start"
