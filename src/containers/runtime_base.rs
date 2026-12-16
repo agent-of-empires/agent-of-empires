@@ -166,6 +166,8 @@ pub(crate) struct RuntimeBase {
     /// `info --format` template plus the marker in its output that means a rootless daemon; `None` where `run` has no `--cgroup-parent`.
     pub cgroup_probe: Option<(&'static str, &'static str)>,
     pub supported_run_flags: &'static [RunFlag],
+    /// Whether `--init` accepts `=true` and `=false`.
+    pub init_takes_value: bool,
     /// Case-insensitive stderr substrings for "container does not exist".
     pub not_found_markers: &'static [&'static str],
     /// Case-sensitive stderr substrings for "daemon is not reachable".
@@ -199,6 +201,7 @@ impl RuntimeBase {
         supports_labels: true,
         cgroup_probe: Some(("{{.CgroupDriver}} {{.SecurityOptions}}", "name=rootless")),
         supported_run_flags: ALL_RUN_FLAGS,
+        init_takes_value: true,
         not_found_markers: &["no such container"],
         // Older CLIs say "daemon", current ones "API".
         daemon_down_markers: &[
@@ -230,6 +233,7 @@ impl RuntimeBase {
         supports_labels: true,
         cgroup_probe: None,
         supported_run_flags: &[RunFlag::CapAdd, RunFlag::CapDrop],
+        init_takes_value: false,
         // Avoid bare "not found": daemon errors like "socket not found" would read as absent.
         not_found_markers: &["notfound: \"container with id", "container not found"],
         daemon_down_markers: &["connect to container daemon"],
@@ -255,6 +259,7 @@ impl RuntimeBase {
             "true",
         )),
         supported_run_flags: ALL_RUN_FLAGS,
+        init_takes_value: true,
         not_found_markers: &["no such container"],
         daemon_down_markers: &["connect to Podman socket", "Cannot connect to Podman."],
         // Placeholder: Podman surfaces the OS socket error, which contains this.
@@ -744,7 +749,16 @@ impl RuntimeBase {
             }
         }
 
-        args.extend(policy.extra_run_args.iter().cloned());
+        args.extend(
+            policy
+                .extra_run_args
+                .iter()
+                .filter_map(|arg| match arg.as_str() {
+                    "--init=false" if !self.init_takes_value => None,
+                    "--init=true" if !self.init_takes_value => Some("--init".to_string()),
+                    _ => Some(arg.clone()),
+                }),
+        );
 
         args.push(image.to_string());
         args.push("sleep".to_string());
@@ -1728,16 +1742,19 @@ mod tests {
         for base in [&DOCKER, &PODMAN, &APPLE] {
             assert_eq!(inits(base, &[]), ["--init"], "{}", base.name);
         }
-        let cases: [(&[&str], &[&str]); 6] = [
-            (&["--pids-limit", "100"], &["--init"]),
-            (&["--init"], &["--init"]),
-            (&["--init=false"], &["--init=false"]),
-            (&["--pid=host"], &[]),
-            (&["--pid", "host"], &[]),
-            (&["--systemd=always"], &[]),
+        let cases: [(&RuntimeBase, &[&str], &[&str]); 9] = [
+            (&PODMAN, &["--pids-limit", "100"], &["--init"]),
+            (&PODMAN, &["--init"], &["--init"]),
+            (&PODMAN, &["--init=false"], &["--init=false"]),
+            (&PODMAN, &["--pid=host"], &[]),
+            (&PODMAN, &["--pid", "host"], &[]),
+            (&PODMAN, &["--systemd=always"], &[]),
+            (&DOCKER, &["--init=false"], &["--init=false"]),
+            (&APPLE, &["--init=false"], &[]),
+            (&APPLE, &["--init=true"], &["--init"]),
         ];
-        for (extra, expected) in cases {
-            assert_eq!(inits(&PODMAN, extra), expected, "{extra:?}");
+        for (base, extra, expected) in cases {
+            assert_eq!(inits(base, extra), expected, "{} {extra:?}", base.name);
         }
     }
 
