@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { SettingsFieldDescriptor } from "../../../lib/types";
 import {
   DefaultToolWidget,
@@ -20,6 +20,7 @@ const fetchThemes = vi.fn(() =>
     { name: "light", label: "Light" },
   ]),
 );
+const fetchResolvedTheme = vi.fn((_name: string): Promise<unknown> => Promise.resolve(null));
 const dispatchThemePickerChanged = vi.fn();
 let painted: { name: string } | null = null;
 const agent = (name: string, installed: boolean, oneshot_capable: boolean) => ({
@@ -46,7 +47,7 @@ const fetchAgents = vi.fn(() =>
 vi.mock("../../../lib/api", () => ({
   fetchThemes: () => fetchThemes(),
   fetchAgents: () => fetchAgents(),
-  fetchResolvedTheme: () => Promise.resolve(null),
+  fetchResolvedTheme: (name: string) => fetchResolvedTheme(name),
 }));
 vi.mock("../../../hooks/useResolvedTheme", () => ({
   dispatchThemePickerChanged: (t?: string) => dispatchThemePickerChanged(t),
@@ -55,6 +56,7 @@ vi.mock("../../../hooks/useResolvedTheme", () => ({
 
 beforeEach(() => {
   vi.clearAllMocks();
+  fetchResolvedTheme.mockImplementation(() => Promise.resolve(null));
   painted = null;
 });
 
@@ -134,6 +136,23 @@ describe("ThemeNameWidget", () => {
     // Both saves settle in pick order, so the rejected pick has had its turn once the accepted one repaints.
     await waitFor(() => expect(dispatchThemePickerChanged).toHaveBeenCalledWith("dark"));
     expect(dispatchThemePickerChanged.mock.calls).toEqual([["dark"]]);
+  });
+
+  it("shows a palette changed under the same name (a plugin update) after leaving Theme and coming back", async () => {
+    const palette = (background: string) => ({
+      web: { cssVars: { "--color-surface-900": background, "--color-brand-500": "#ff8800" } },
+    });
+    const bg = () =>
+      document.querySelector<HTMLElement>('[data-theme-swatch="dark"]')?.style.getPropertyValue("--swatch-bg");
+    fetchResolvedTheme.mockImplementation(() => Promise.resolve(palette("#111111")));
+    mount(ThemeNameWidget, "Theme", "");
+    await waitFor(() => expect(bg()).toBe("#111111"));
+    cleanup();
+
+    fetchResolvedTheme.mockImplementation(() => Promise.resolve(palette("#222222")));
+    mount(ThemeNameWidget, "Theme", "");
+    await waitFor(() => expect(bg()).toBe("#222222"));
+    expect(fetchResolvedTheme.mock.calls.filter(([n]) => n === "dark")).toHaveLength(2);
   });
 
   it("checks the painted theme until one is picked", async () => {

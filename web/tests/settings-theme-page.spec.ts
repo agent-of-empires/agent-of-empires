@@ -143,10 +143,9 @@ test("Tab reaches the picked swatch with a visible ring, and an arrow key picks 
   await expect.poll(() => rootVar(page, "--color-surface-900")).toBe("#282a36");
   await expect(dracula).toHaveAttribute("aria-checked", "true");
 
-  // One Tab stop: the next Tab leaves the group.
+  // One Tab stop: the next Tab leaves the group, from the focused radio too.
   await page.keyboard.press("Tab");
-  await expect(grid(page).getByRole("radio", { name: "light" })).not.toBeFocused();
-  await expect(dark).not.toBeFocused();
+  await expect.poll(() => grid(page).evaluate((g) => g.contains(document.activeElement))).toBe(false);
 });
 
 test("a swatch keeps its size while its colors load", async ({ page }) => {
@@ -176,6 +175,7 @@ test("the terminal app's idle highlight is on Layout, with the Profile picker, n
 const LONG_NAMES = ["catppuccin-latte", "tokyo-night-storm", "rose-pine", "dark"];
 
 for (const [width, height] of [
+  [375, 667],
   [390, 844],
   [1440, 900],
 ] as const) {
@@ -188,6 +188,11 @@ for (const [width, height] of [
     await page.setViewportSize({ width, height });
     await page.goto("/settings/theme");
     await expect(grid(page).getByRole("radio")).toHaveText(LONG_NAMES);
+    // A phone, the smallest included, keeps three columns.
+    if (width < 640) {
+      const columns = await grid(page).evaluate((g) => getComputedStyle(g).gridTemplateColumns.split(" ").length);
+      expect(columns, "columns").toBe(3);
+    }
 
     const lines = await grid(page)
       .locator("button > span:last-child")

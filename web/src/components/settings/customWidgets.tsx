@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { fetchAgents, fetchThemes, type ThemeChoice } from "../../lib/api";
 import { dispatchThemePickerChanged, useCurrentTheme } from "../../hooks/useResolvedTheme";
 import { ThemeSwatchGrid } from "../ThemeSwatchGrid";
+import { forgetThemeSwatches } from "../../lib/themeSwatches";
 import type { AgentInfo, SettingsFieldDescriptor } from "../../lib/types";
 import { CAPTION_INLINE } from "../../lib/surfaces";
 import { PanelMessage } from "../panelParts";
@@ -40,6 +41,8 @@ export function ThemeNameWidget({ value, save, row }: CustomWidgetProps) {
   const [themes, setThemes] = useState<ThemeChoice[]>([]);
   const painted = useCurrentTheme()?.name;
   useEffect(() => {
+    // Each visit reads the palettes again, so one changed since the last visit (a plugin update) shows.
+    forgetThemeSwatches();
     fetchThemes()
       .then(setThemes)
       .catch(() => setThemes([]));

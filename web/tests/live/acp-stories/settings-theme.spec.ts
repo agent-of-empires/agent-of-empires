@@ -128,11 +128,12 @@ test("PATCH 400 reports a rejection without changing dataset.theme or dispatchin
 
 test("per-profile settings stay isolated across profile switches", async ({ page, serve }) => {
   await page.goto(`${serve.baseUrl}/settings`);
+  // Theme applies to every Profile and has no Profile picker; Tmux is per Profile.
+  await openSettingsTab(page, "Tmux");
   await waitForSettingsLoaded(page);
   const profileSelect = settingsSelectByLabel(page, "Profile");
   const profileA = await profileSelect.inputValue();
 
-  await openSettingsTab(page, "Tmux");
   const statusBar = settingsSelectByLabel(page, "Status bar");
   await expect(statusBar).toBeVisible({ timeout: 10_000 });
   await statusBar.selectOption("disabled");

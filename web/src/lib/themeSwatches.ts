@@ -6,8 +6,13 @@ export interface ThemeSwatch {
   accent: string;
 }
 
-// One fetch per theme for the page's life; a failed one is dropped so the next caller retries it.
+// One fetch per theme while Theme is open; a failed one is dropped so the next caller retries it.
 const swatches = new Map<string, Promise<ThemeSwatch | null>>();
+
+/** Drops every cached swatch, so the next read refetches: a plugin or theme file can change a palette under its name. */
+export function forgetThemeSwatches(): void {
+  swatches.clear();
+}
 
 /** Reads the colors from the theme's resolved projection, so a picker never keeps its own copy of a palette. */
 export function loadThemeSwatch(name: string): Promise<ThemeSwatch | null> {

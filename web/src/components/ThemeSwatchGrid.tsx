@@ -70,7 +70,7 @@ export function ThemeSwatchGrid({ themes, value, onChange, labelledBy, described
       aria-labelledby={labelledBy}
       aria-describedby={describedBy}
       onKeyDown={onKeyDown}
-      className="grid grid-cols-[repeat(auto-fill,minmax(6rem,1fr))] gap-3"
+      className="grid grid-cols-3 gap-3 sm:grid-cols-[repeat(auto-fill,minmax(6rem,1fr))]"
     >
       {themes.map((theme, i) => {
         const on = i === checked;

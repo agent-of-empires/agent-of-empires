@@ -5,7 +5,10 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { fetchSettings } from "../../lib/api";
 import { SettingsView } from "../SettingsView";
 
-const PROFILES = [{ name: "main", is_default: true }];
+const PROFILES = [
+  { name: "main", is_default: true },
+  { name: "other", is_default: false },
+];
 
 const THEME_SCHEMA = [
   {
@@ -205,6 +208,22 @@ describe("SettingsView theme tab save routing", () => {
     fireEvent.change(idle, { target: { value: "5" } });
     fireEvent.blur(idle);
     await waitFor(() => expect(updateSettings).toHaveBeenCalledWith({ theme: { idle_decay_minutes: 5 } }, "main"));
+
+    // The same row on another Profile saves to that Profile.
+    await screen.findByRole("option", { name: "other" });
+    fireEvent.change(screen.getByLabelText("Editing profile"), { target: { value: "other" } });
+    await waitFor(() => expect(vi.mocked(fetchSettings)).toHaveBeenCalledWith("other"));
+    // A Profile's first load replaces the page with its loading line, so the fold comes back closed.
+    const fold = () => screen.getByRole("button", { name: /Terminal UI/ });
+    await waitFor(() => expect(fold().getAttribute("aria-expanded")).toBe("false"));
+    fireEvent.click(fold());
+    await screen.findByText("Idle Decay (minutes)");
+    const otherIdle = inputByLabel("Idle Decay (minutes)");
+    fireEvent.focus(otherIdle);
+    fireEvent.change(otherIdle, { target: { value: "7" } });
+    fireEvent.blur(otherIdle);
+    await waitFor(() => expect(updateSettings).toHaveBeenCalledWith({ theme: { idle_decay_minutes: 7 } }, "other"));
+    expect(updateSettings).not.toHaveBeenCalledWith({ theme: { idle_decay_minutes: 7 } }, "main");
     expect(updateTheme).not.toHaveBeenCalled();
   });
 
