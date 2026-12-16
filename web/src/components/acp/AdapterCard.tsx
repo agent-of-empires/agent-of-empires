@@ -146,16 +146,27 @@ export function AdapterCard({
     },
   }));
   const leaveWithFocus = useRef(onLeaveWithFocus);
+  // Recreate's dialog is portaled to the body, so focus in it is the card's too while it is open.
+  const dialogOpen = useRef(false);
   useLayoutEffect(() => {
     leaveWithFocus.current = onLeaveWithFocus;
+    dialogOpen.current = recreating;
   });
   // Runs before the card's nodes are removed, so it still sees whether focus was inside.
   useLayoutEffect(() => {
     const card = root.current;
     return () => {
-      if (card?.contains(document.activeElement)) leaveWithFocus.current?.();
+      const active = document.activeElement;
+      const inDialog = dialogOpen.current && !!active?.closest('[role="dialog"]');
+      if (card?.contains(active) || inDialog) leaveWithFocus.current?.();
     };
   }, []);
+  // Whether focus is on one of the card's controls. Removing the focused node doesn't reach onBlur, so the flag outlives
+  // an action a late answer moves under Details and focus follows it there. No deps: any render can move an action.
+  const holdsFocus = useRef(false);
+  useLayoutEffect(() => {
+    if (holdsFocus.current && document.activeElement === document.body) detailsToggle.current?.focus();
+  });
 
   const { state: respawnState, error: respawnError, respawn } = useRespawnSession(sessionId);
   // A version failure that arrives after a successful install is a new detail.
@@ -315,7 +326,16 @@ export function AdapterCard({
 
   return (
     // The alert wraps the whole card, so it is announced as the screen it replaced was.
-    <div ref={root} role="alert" aria-live="assertive" data-testid="startup-error-screen">
+    <div
+      ref={root}
+      role="alert"
+      aria-live="assertive"
+      data-testid="startup-error-screen"
+      onFocus={() => (holdsFocus.current = true)}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget)) holdsFocus.current = false;
+      }}
+    >
       <StateCard
         kind="adapter"
         tone="error"

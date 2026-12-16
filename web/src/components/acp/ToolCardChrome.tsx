@@ -53,15 +53,6 @@ export function useToolArgs(tool: ToolCall) {
   return useMemo(() => parseJsonObject(tool.args_preview), [tool.args_preview]);
 }
 
-/** Pretty-printed args minus bookkeeping keys and `omit`; the raw preview when unparseable. */
-export function useInputJson(tool: ToolCall, args: Record<string, unknown> | null, omit?: string) {
-  return useMemo<string>(() => {
-    if (!args) return tool.args_preview;
-    const rest = Object.fromEntries(Object.entries(args).filter(([k]) => !isAcpBookkeepingKey(k) && k !== omit));
-    return JSON.stringify(rest, null, 2);
-  }, [args, tool.args_preview, omit]);
-}
-
 /** Earliest start to latest completion across a run of calls; open-ended while any runs. */
 export function spanTimes(items: { tool: ToolCall; result?: ActivityRow }[]) {
   const startedAt = items
@@ -314,12 +305,22 @@ export function HighlightedBlock({
   language,
   maxLines = 20,
   unwrapFence = true,
+  label,
+  extra,
+  bare = false,
+  copyLabel,
 }: {
   text: string;
   language?: string;
   maxLines?: number;
   /** Adapters fence their output; a file's own fences are content. */
   unwrapFence?: boolean;
+  /** Title and extra controls on the wrap bar, which then serves as the block's header. */
+  label?: React.ReactNode;
+  extra?: React.ReactNode;
+  copyLabel?: string;
+  /** Inside a block that draws its own divider and background. */
+  bare?: boolean;
 }) {
   // Keyed by the inputs that produced it, so a superseded request resolving
   // before its effect cleanup renders nothing. Theme is left out of the key so
@@ -380,8 +381,15 @@ export function HighlightedBlock({
   const html = cached ?? (result && result.key === inputKey ? result.html : null);
 
   return (
-    <div className="border-t border-surface-800 bg-surface-950">
-      <WrapBar wrapped={wrapped} onToggle={toggleWrap} copyText={unwrapped.text} />
+    <div className={bare ? undefined : "border-t border-surface-800 bg-surface-950"}>
+      <WrapBar
+        wrapped={wrapped}
+        onToggle={toggleWrap}
+        copyText={unwrapped.text}
+        label={label}
+        extra={extra}
+        copyLabel={copyLabel}
+      />
       {ansi ? (
         <AnsiBlock text={shown} wrapped={wrapped} />
       ) : html ? (

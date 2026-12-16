@@ -422,8 +422,11 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
     } else {
         host_path(args.path.as_deref(), local)?
     };
+    let mut inherited_tool = None;
     if let Some(source) = args.fork_from.as_deref() {
-        path = select_source(&rows, &profile, source)?.project_path.clone();
+        let row = select_source(&rows, &profile, source)?;
+        path = row.project_path.clone();
+        inherited_tool = Some(row.tool.clone());
     }
     let mut title = args.title.as_deref().map(str::trim).map(str::to_owned);
     let review = client
@@ -476,12 +479,15 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
     };
     if args.interactive {
         let tool = args.tool.clone().unwrap_or_default();
-        let tool_name = if tool.is_empty() {
-            "claude".to_string()
-        } else {
-            tool
-        };
-        prompt_companion_extension(&client, &profile, &path, &tool_name, sandbox).await?;
+        prompt_companion_extension(
+            &client,
+            &profile,
+            &path,
+            &tool,
+            sandbox,
+            inherited_tool.as_deref(),
+        )
+        .await?;
     }
     let key = uuid::Uuid::new_v4().to_string();
     let body = CreateSessionBody {
@@ -756,6 +762,7 @@ async fn prompt_companion_extension(
     path: &str,
     tool: &str,
     sandbox: bool,
+    inherited_tool: Option<&str>,
 ) -> Result<()> {
     use std::io::Write;
     let query = crate::daemon::AgentExtensionOfferQuery {
@@ -763,9 +770,15 @@ async fn prompt_companion_extension(
         profile: profile.to_string(),
         path: path.to_string(),
         sandbox,
+        inherited_tool: inherited_tool.map(str::to_owned),
     };
-    let Some(offer) = client.agent_extension_offer(&query).await? else {
-        return Ok(());
+    let offer = match client.agent_extension_offer(&query).await {
+        Ok(Some(offer)) => offer,
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            eprintln!("warning: could not check the companion extension offer: {error}");
+            return Ok(());
+        }
     };
     eprintln!(
         "The plugin for {} ships {} companion extension. Files AoE writes:",
@@ -773,7 +786,7 @@ async fn prompt_companion_extension(
         if offer.is_update {
             "a new version of its"
         } else {
-            "an"
+            "a"
         }
     );
     for target in &offer.targets {
@@ -792,6 +805,7 @@ async fn prompt_companion_extension(
         tool: offer.tool,
         profile: profile.to_string(),
         path: path.to_string(),
+        targets: offer.targets,
         action: if input.trim().eq_ignore_ascii_case("y") {
             crate::daemon::AgentExtensionAction::Install
         } else {

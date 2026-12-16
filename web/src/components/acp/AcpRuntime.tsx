@@ -84,7 +84,7 @@ export interface AcpContext {
   dismissCompactionReminder: () => void;
   removeQueuedPrompt: (id: string) => void;
   editQueuedPrompt: Session["editQueuedPrompt"];
-  clearQueue: () => void;
+  clearQueue: Session["clearQueue"];
   sendQueuedNow: Session["sendQueuedNow"];
   canSendQueuedNow: boolean;
   sendNowInterruptsTurn: boolean;

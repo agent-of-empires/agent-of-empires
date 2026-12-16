@@ -53,13 +53,31 @@ pub async fn agent_extension_offer(
         return resp;
     }
     let profile = profile_or_served(&query.profile, &state);
+    if let Some(resp) = super::unknown_profile_response(&profile) {
+        return resp;
+    }
     let namespace = state.profile_namespace.clone().read_owned().await;
     let result = tokio::task::spawn_blocking(move || {
         let _namespace = namespace;
-        let config =
+        let mut config =
             crate::session::host_hook_disclosure_config_with_repo(&profile, Path::new(&query.path));
+        if !query.path.is_empty() {
+            if let Ok(Some(project)) = crate::session::projects::find_by_canonical_path_strict(
+                &profile,
+                Path::new(&query.path),
+            ) {
+                if let Some(tool) = project.overrides.default_tool {
+                    config.session.default_tool = Some(tool);
+                }
+            }
+        }
+        let tool = crate::server::api::sessions::resolve_offer_tool(
+            &query.tool,
+            query.inherited_tool.as_deref(),
+            &config,
+        );
         let Some(extension) =
-            companion_extension::pending_offer(&query.tool, &config, &profile, query.sandbox)
+            companion_extension::pending_offer(&tool, &config, &profile, query.sandbox)
         else {
             return Ok(None);
         };
@@ -99,6 +117,9 @@ pub async fn decide_agent_extension(
         return resp;
     }
     let profile = profile_or_served(&body.profile, &state);
+    if let Some(resp) = super::unknown_profile_response(&profile) {
+        return resp;
+    }
     let namespace = state.profile_namespace.clone().read_owned().await;
     let result = tokio::task::spawn_blocking(move || {
         let _namespace = namespace;
@@ -108,7 +129,7 @@ pub async fn decide_agent_extension(
     match result {
         Ok(Ok(())) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
         Ok(Err(DecisionError::Busy)) => api_error_with_code_header(
-            crate::daemon::ApiErrorCode::LifecycleLocked,
+            crate::daemon::ApiErrorCode::AgentExtensionBusy,
             "another plugin operation is running; inspect its outcome before retrying",
         ),
         Ok(Err(DecisionError::Refused(message))) => super::text_error_with_code_header(
@@ -143,9 +164,15 @@ fn decide(body: &AgentExtensionDecision, profile: &str) -> Result<(), DecisionEr
             body.tool
         )));
     };
+    let offered: Vec<String> = extension
+        .files
+        .iter()
+        .map(|file| extension.host_path(&file.target).display().to_string())
+        .collect();
     if extension.plugin_id != body.plugin_id
         || extension.plugin_version != body.plugin_version
         || extension.tool != body.tool
+        || body.targets != offered
     {
         return Err(DecisionError::Refused(format!(
             "the companion extension offered for {} changed since the prompt opened; open a new Session to review it",
@@ -188,7 +215,8 @@ mod tests {
     const FIRST: &str = "extensions/aoe-status.js";
     const SECOND: &str = "config/aoe.json";
     // Not in the sandbox config mount table, so the sandbox rule is visible.
-    const TOOL: &str = "acme-agent";
+    // No builtin alias appears in the tool name, so creation resolves it as this plugin's tool.
+    const TOOL: &str = "acme-tui";
 
     struct Fixture {
         temp: tempfile::TempDir,
@@ -201,6 +229,7 @@ mod tests {
     fn fixture(version: &str) -> Fixture {
         let temp = tempfile::tempdir().unwrap();
         let app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        crate::session::create_profile("default").unwrap();
         let plugin_dir = temp.path().join("plugins/acme.omp");
         std::fs::create_dir_all(plugin_dir.join("extension")).unwrap();
         std::fs::write(plugin_dir.join(SOURCE), "v1").unwrap();
@@ -227,7 +256,7 @@ mod tests {
     fn manifest(version: &str) -> String {
         format!(
             "id = \"acme.omp\"\nname = \"Acme\"\nversion = \"{version}\"\napi_version = 44\n\n\
-             [[agent_integrations]]\ntool = \"{TOOL}\"\ndisplay_name = \"Acme\"\ncommand = \"acme-agent\"\n\n\
+             [[agent_integrations]]\ntool = \"{TOOL}\"\ndisplay_name = \"Acme\"\ncommand = \"{TOOL}\"\n\n\
              [agent_integrations.extension]\nconfig_dir = \".acme/agent\"\n\
              [[agent_integrations.extension.files]]\nsource = \"{SOURCE}\"\ntarget = \"{FIRST}\"\n\
              [[agent_integrations.extension.files]]\nsource = \"{SOURCE}\"\ntarget = \"{SECOND}\"\n"
@@ -250,6 +279,14 @@ mod tests {
 
         fn target(&self, relative: &str) -> std::path::PathBuf {
             self.temp.path().join(".acme/agent").join(relative)
+        }
+
+        fn targets(&self) -> Vec<String> {
+            let root = self.temp.path().canonicalize().unwrap();
+            vec![
+                root.join(".acme/agent").join(FIRST).display().to_string(),
+                root.join(".acme/agent").join(SECOND).display().to_string(),
+            ]
         }
     }
 
@@ -276,7 +313,24 @@ mod tests {
             .unwrap()
     }
 
-    fn decision(plugin_id: &str, version: &str, action: &str, path: &str) -> Request<Body> {
+    fn decision(
+        fixture: &Fixture,
+        plugin_id: &str,
+        version: &str,
+        action: &str,
+        path: &str,
+    ) -> Request<Body> {
+        decision_with_targets(fixture, plugin_id, version, action, path, fixture.targets())
+    }
+
+    fn decision_with_targets(
+        _fixture: &Fixture,
+        plugin_id: &str,
+        version: &str,
+        action: &str,
+        path: &str,
+        targets: Vec<String>,
+    ) -> Request<Body> {
         Request::builder()
             .uri("/api/plugins/agent-extensions/decision")
             .method(Method::POST)
@@ -289,6 +343,7 @@ mod tests {
                     "tool": TOOL,
                     "profile": "default",
                     "path": path,
+                    "targets": targets,
                     "action": action,
                 })
                 .to_string(),
@@ -360,7 +415,13 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let (status, body) = send(
             &app,
-            decision("acme.omp", "1.0.0", "install", &path.display().to_string()),
+            decision(
+                &fixture,
+                "acme.omp",
+                "1.0.0",
+                "install",
+                &path.display().to_string(),
+            ),
         )
         .await;
 
@@ -388,12 +449,17 @@ mod tests {
         let path = fixture.project();
         let path = path.display().to_string();
 
-        let (status, body) = send(&app, decision("acme.omp", "9.9.9", "install", &path)).await;
+        let (status, body) = send(
+            &app,
+            decision(&fixture, "acme.omp", "9.9.9", "install", &path),
+        )
+        .await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert!(body.contains("changed since the prompt opened"), "{body}");
         assert!(!fixture.target(FIRST).exists());
 
-        let (status, body) = send(&app, decision("acme.omp", "1.0.0", "skip", &path)).await;
+        let (status, body) =
+            send(&app, decision(&fixture, "acme.omp", "1.0.0", "skip", &path)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(!fixture.target(FIRST).exists());
         let (_, body) = send(&app, get(&fixture.query(false))).await;
@@ -414,7 +480,13 @@ mod tests {
 
         let (status, body) = send(
             &app,
-            decision("acme.omp", "1.0.0", "install", &path.display().to_string()),
+            decision(
+                &fixture,
+                "acme.omp",
+                "1.0.0",
+                "install",
+                &path.display().to_string(),
+            ),
         )
         .await;
 
@@ -425,5 +497,76 @@ mod tests {
             "mine"
         );
         assert!(!fixture.target(SECOND).exists());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_decision_whose_targets_changed_is_refused_without_writing() {
+        let fixture = fixture("1.0.0");
+        let app = build_router_for_test(state_for_decision());
+        let path = fixture.project().display().to_string();
+        let mut changed = fixture.targets();
+        changed[0] = fixture
+            .temp
+            .path()
+            .join("elsewhere.js")
+            .display()
+            .to_string();
+
+        let (status, body) = send(
+            &app,
+            decision_with_targets(&fixture, "acme.omp", "1.0.0", "install", &path, changed),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body.contains("changed since the prompt opened"), "{body}");
+        assert!(!fixture.target(FIRST).exists());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_empty_tool_is_resolved_to_the_profile_default_for_the_offer() {
+        let fixture = fixture("1.0.0");
+        crate::session::config::profile_config::update_profile_config("default", |config| {
+            config
+                .overrides
+                .insert("session".to_string(), json!({ "default_tool": TOOL }));
+            Ok(())
+        })
+        .unwrap();
+        let app = build_router_for_test(state_for_decision());
+
+        let (status, body) = send(
+            &app,
+            get(&format!(
+                "/api/plugins/agent-extensions/offer?tool=&profile=default&path={}&sandbox=false",
+                fixture.project().display()
+            )),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let offer = offer_of(&body).expect("an offer");
+        assert_eq!(offer.tool, TOOL);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_unknown_profile_is_refused_before_it_can_select_a_config() {
+        let fixture = fixture("1.0.0");
+        let app = build_router_for_test(state_for_decision());
+
+        let (status, body) = send(
+            &app,
+            get(&format!(
+                "/api/plugins/agent-extensions/offer?tool={TOOL}&profile=../../evil&path={}&sandbox=false",
+                fixture.project().display()
+            )),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("profile_not_found"), "{body}");
     }
 }

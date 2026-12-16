@@ -2135,6 +2135,64 @@ fn setting_notice_dot_key_and_hint_follow_whether_home_binds_dot() {
     restore_default_keybinds();
 }
 
+#[test]
+#[serial]
+fn setting_notice_dot_hint_and_key_respect_pane_keyboard_ownership() {
+    let mut env = create_test_env_with_sessions(1);
+    env.view.suggestions_view = Some(crate::tui::suggestions::SuggestionsView::idle_for_test());
+    env.view.suggestions_focused = true;
+    assert!(env.view.home_takes_char('.'));
+    show_pending_notices(&mut env, vec![attach_mode_notice()]);
+    let shown = render_home_to_string(&mut env.view, 200, 24);
+    assert!(!shown.contains(". dismiss"), "{shown}");
+    let (col, row) = dismiss_cell(&shown).unwrap_or_else(|| panic!("no dismiss in\n{shown}"));
+    env.view.handle_key(key(KeyCode::Char('.')), None);
+    assert_eq!(pending_notice_keys(), ["session.default_attach_mode"]);
+    assert!(env.view.handle_setting_notice_click(col, row));
+    assert!(pending_notice_keys().is_empty());
+
+    let mut env = create_test_env_with_sessions(2);
+    let id = env.view.instance_at(0).id.clone();
+    env.view.mutate_instance(&id, |inst| {
+        inst.trashed_at = Some(crate::time::Timestamp::now())
+    });
+    env.view.select_session_by_id(&id);
+    let generation = env.view.instance_at(0).lifecycle_generation;
+    env.view.retained_focus = Some((id, generation));
+    assert!(env.view.retained_reader_focused());
+    assert!(env.view.home_takes_char('.'));
+    show_pending_notices(&mut env, vec![attach_mode_notice()]);
+    let shown = render_home_to_string(&mut env.view, 200, 24);
+    assert!(!shown.contains(". dismiss"), "{shown}");
+    env.view.handle_key(key(KeyCode::Char('.')), None);
+    assert_eq!(pending_notice_keys(), ["session.default_attach_mode"]);
+}
+
+#[test]
+#[serial]
+fn setting_notice_wraps_its_remainder_on_narrow_terminals() {
+    for width in [40, 60] {
+        let mut env = create_test_env_with_sessions(1);
+        show_pending_notices(&mut env, vec![attach_mode_notice()]);
+        let shown = render_home_to_string(&mut env.view, width, 24);
+        for part in [
+            "session.default_attach_mode",
+            "Tmux",
+            "Live mode",
+            "1.28.0",
+            "Interaction.",
+        ] {
+            assert!(
+                shown.contains(part),
+                "{width}: {part:?} missing from\n{shown}"
+            );
+        }
+        let (col, row) = dismiss_cell(&shown).unwrap_or_else(|| panic!("no dismiss in\n{shown}"));
+        assert!(env.view.handle_setting_notice_click(col, row));
+        assert!(pending_notice_keys().is_empty());
+    }
+}
+
 /// Live send relays `.` to the agent, so it hides the line and `.` cannot dismiss it; the
 /// line comes back once live send ends, and a key does not dismiss a line that was not drawn.
 #[test]
