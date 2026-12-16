@@ -1,6 +1,6 @@
 # Terminal View
 
-For tmux-backed sessions the dashboard renders the agent's pane as a live terminal in the page, plus an optional paired shell. This page covers both terminals, how they are streamed, reconnect behavior, and the close codes you may see when a connection fails. For the structured-view rendering used by ACP sessions, see the [Structured view overview](../../structured-view.md).
+For tmux-backed sessions the dashboard renders the agent's pane as a live terminal in the page, plus an optional paired shell, unless this browser is set to read that Session as cards on the plugin-fed [structured surface](../../structured-view/interface.md#tui-versus-web-dashboard). This page covers both terminals, how they are streamed, reconnect behavior, and the close codes you may see when a connection fails. For the structured-view rendering used by ACP sessions, see the [Structured view overview](../../structured-view.md).
 
 ![The agent terminal rendered in the browser](../../assets/web/terminal.png)
 
