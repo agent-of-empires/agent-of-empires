@@ -2733,10 +2733,10 @@ impl PluginManifest {
                 "split_view requires api_version >= 43".into(),
             );
         }
-        if self.api_version < 48 {
+        if self.api_version < 50 {
             check(
                 self.ui.iter().all(|u| u.visible_when.is_none()),
-                "visible_when requires api_version >= 48".into(),
+                "visible_when requires api_version >= 50".into(),
             );
         }
         if let Some(suggestions) = &self.suggestions {
@@ -3681,32 +3681,32 @@ mod tests {
                 "{HEAD}{api}\n\n[[ui]]\nslot = \"{slot}\"\nid = \"b\"\n{page}visible_when = \"{key}\"\n{SETTINGS}"
             )
         };
-        let m = PluginManifest::from_toml_str(&ui(48, "page", "desk")).expect("parses");
+        let m = PluginManifest::from_toml_str(&ui(50, "page", "desk")).expect("parses");
         assert_eq!(m.ui[0].visible_when.as_deref(), Some("desk"));
         rejects(&[
             (
-                "visible_when before api_version 48",
-                ui(47, "page", "desk"),
-                "visible_when requires api_version >= 48",
+                "visible_when before api_version 50",
+                ui(49, "page", "desk"),
+                "visible_when requires api_version >= 50",
             ),
             (
                 "visible_when on another slot",
-                ui(48, "card", "desk"),
+                ui(50, "card", "desk"),
                 "only valid on a page slot",
             ),
             (
                 "an undeclared setting",
-                ui(48, "page", "nope"),
+                ui(50, "page", "nope"),
                 "visible_when \"nope\" must name a bool setting",
             ),
             (
                 "a setting of another type",
-                ui(48, "page", "size"),
+                ui(50, "page", "size"),
                 "visible_when \"size\" must name a bool setting",
             ),
             (
                 "a setting declared twice",
-                ui(48, "page", "desk") + "\n[[settings]]\nkey = \"desk\"\ntype = \"string\"\n",
+                ui(50, "page", "desk") + "\n[[settings]]\nkey = \"desk\"\ntype = \"string\"\n",
                 "visible_when \"desk\" must name a bool setting",
             ),
         ]);
