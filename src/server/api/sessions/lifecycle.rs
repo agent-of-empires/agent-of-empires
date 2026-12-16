@@ -3854,6 +3854,36 @@ pub(crate) async fn recovery_restart(
     .await
 }
 
+fn check_agent_preparation_row(
+    row: &Instance,
+    now: crate::time::Timestamp,
+) -> Result<(), LifecycleTargetError> {
+    row.ensure_startable()
+        .map_err(LifecycleTargetError::Blocked)?;
+    if matches!(row.status, Status::Creating | Status::Deleting)
+        || row.has_fresh_lifecycle_reservation(now)
+    {
+        return Err(LifecycleTargetError::Busy);
+    }
+    Ok(())
+}
+
+fn check_preparation_observation(row: &Instance, snapshot: &Instance) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        row.created_at == snapshot.created_at
+            && row.lifecycle_generation == snapshot.lifecycle_generation
+            && row.title == snapshot.title
+            && row.tool == snapshot.tool
+            && row.command == snapshot.command
+            && row.terminal_handoff.is_some() == snapshot.terminal_handoff.is_some()
+            && row.unproven_native_birth_generation == snapshot.unproven_native_birth_generation
+            && row.active_execution == snapshot.active_execution
+            && snapshot.conversation_state().matches(row),
+        crate::session::LifecycleReservationError::Superseded
+    );
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn prepare_agent_session_inner(
     state: Arc<AppState>,
@@ -4340,6 +4370,8 @@ async fn prepare_agent_session_inner(
             moved
         } else {
             let store: &dyn crate::session::SessionStore = &native;
+            let terminal_start =
+                preparation == AgentPreparation::Start && !instance.is_structured();
             let observation = if worker_restart.is_none() {
                 let snapshot = store
                     .load()?
@@ -4351,23 +4383,44 @@ async fn prepare_agent_session_inner(
                     && snapshot.ensure_startable().is_ok()
                     && !matches!(snapshot.status, Status::Creating | Status::Deleting)
                     && !snapshot.has_fresh_lifecycle_reservation(crate::time::Timestamp::now())
-                    && (preparation == AgentPreparation::Ensure
+                    && (terminal_start
+                        || preparation == AgentPreparation::Ensure
                         || snapshot.status == Status::Stopped)
                 {
-                    Some(snapshot.capture_revival_target().and_then(|target| {
-                        if target.as_ref().is_some_and(|target| {
-                            target.state != crate::tmux::utils::PaneProbe::Dead
-                        }) {
-                            if super::ensure::ready_agent_session(&snapshot)?.is_some() {
-                                return Ok((None, true));
-                            }
-                            return Err(
-                                crate::session::LaunchIndeterminateCause::StabilizationExpired
-                                    .into(),
+                    if terminal_start {
+                        let outcome = snapshot.capture_terminal_start_target();
+                        if !matches!(&outcome, Ok((_, false))) {
+                            // Validate a no-op or an inconclusive probe without writing the row.
+                            let current = store
+                                .load()?
+                                .into_iter()
+                                .find(|row| row.id == instance.id)
+                                .ok_or(LifecycleTargetError::Missing)?;
+                            check_agent_preparation_row(&current, crate::time::Timestamp::now())?;
+                            check_preparation_observation(&current, &snapshot)?;
+                            anyhow::ensure!(
+                                !current.is_structured(),
+                                crate::session::LifecycleReservationError::Superseded
                             );
+                            return outcome.map(|_| None);
                         }
-                        Ok((target, false))
-                    }))
+                        Some(outcome)
+                    } else {
+                        Some(snapshot.capture_revival_target().and_then(|target| {
+                            if target.as_ref().is_some_and(|target| {
+                                target.state != crate::tmux::utils::PaneProbe::Dead
+                            }) {
+                                if super::ensure::ready_agent_session(&snapshot)?.is_some() {
+                                    return Ok((None, true));
+                                }
+                                return Err(
+                                    crate::session::LaunchIndeterminateCause::StabilizationExpired
+                                        .into(),
+                                );
+                            }
+                            Ok((target, false))
+                        }))
+                    }
                 } else {
                     None
                 };
@@ -4396,42 +4449,25 @@ async fn prepare_agent_session_inner(
                         crate::session::LifecycleReservationError::Superseded
                     );
                 }
-                // Re-read from the store under the lifecycle lock, so a peer
-                // that archived or trashed the row while this request waited
-                // is refused with its own code, not a generic busy (#4116).
-                if let Err(blocked) = row.ensure_startable() {
-                    return Err(LifecycleTargetError::Blocked(blocked).into());
-                }
-                if matches!(row.status, Status::Creating | Status::Deleting)
-                    || row.has_fresh_lifecycle_reservation(now)
-                {
-                    return Err(LifecycleTargetError::Busy.into());
+                check_agent_preparation_row(row, now)?;
+                if preparation == AgentPreparation::Start {
+                    anyhow::ensure!(
+                        row.is_structured() == instance.is_structured(),
+                        crate::session::LifecycleReservationError::Superseded
+                    );
                 }
                 if preparation == AgentPreparation::Ensure {
                     anyhow::ensure!(
                         !row.is_structured(),
                         "Structured sessions have no agent pane"
                     );
-                } else if row.status != Status::Stopped {
+                } else if !terminal_start && row.status != Status::Stopped {
                     return Ok(None);
                 }
                 if !row.is_structured() {
                     let (snapshot, observed) =
                         observation.ok_or(crate::session::LifecycleReservationError::Superseded)?;
-                    anyhow::ensure!(
-                        row.created_at == snapshot.created_at
-                            && row.lifecycle_generation == snapshot.lifecycle_generation
-                            && row.title == snapshot.title
-                            && row.tool == snapshot.tool
-                            && row.command == snapshot.command
-                            && row.terminal_handoff.is_some()
-                                == snapshot.terminal_handoff.is_some()
-                            && row.unproven_native_birth_generation
-                                == snapshot.unproven_native_birth_generation
-                            && row.active_execution == snapshot.active_execution
-                            && snapshot.conversation_state().matches(row),
-                        crate::session::LifecycleReservationError::Superseded
-                    );
+                    check_preparation_observation(row, &snapshot)?;
                     let (target, ready) =
                         observed.ok_or(crate::session::LifecycleReservationError::Superseded)??;
                     if ready {

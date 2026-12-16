@@ -704,6 +704,51 @@ impl Instance {
         }))
     }
 
+    /// The boolean marks a ready pane that needs no launch.
+    pub(crate) fn capture_terminal_start_target(&self) -> Result<(Option<RevivalTarget>, bool)> {
+        use crate::tmux::utils::PaneProbe;
+
+        anyhow::ensure!(
+            self.terminal_handoff.is_none(),
+            LifecycleReservationError::Busy(LifecycleOperation::Launch)
+        );
+        let Some(name) = crate::tmux::unique_agent_session_name(&self.id)? else {
+            return Ok((None, false));
+        };
+        let deadline = crate::tmux::TmuxCommandDeadline::new();
+        let metadata = crate::tmux::agent_pane_metadata_by_name(&name, &deadline)
+            .map_err(|error| self.probe_failure_cause(error))?
+            .ok_or(LaunchIndeterminateCause::OwnershipUnproven)?;
+        if !metadata.pane_dead {
+            anyhow::ensure!(
+                metadata.pane_pid.is_some()
+                    && metadata.pane_current_command.is_some()
+                    && self.pane_is_ready(&metadata, true)?,
+                LaunchIndeterminateCause::StabilizationExpired
+            );
+            return Ok((None, true));
+        }
+
+        // Retiring a corpse needs a physical receipt, not just its pane metadata.
+        let (pane, state, _) = crate::tmux::utils::observe_pane(&name, &deadline)
+            .map_err(|error| self.probe_failure_cause(error))?
+            .ok_or(LaunchIndeterminateCause::OwnershipUnproven)?;
+        anyhow::ensure!(
+            state == PaneProbe::Dead
+                && pane.identity.session_id == metadata.session_id
+                && pane.identity.pane_id == metadata.pane_id
+                && pane.identity.pane_pid == metadata.pane_pid,
+            LaunchIndeterminateCause::OwnershipUnproven
+        );
+        Ok((
+            Some(RevivalTarget {
+                pane: std::sync::Arc::new(pane),
+                state,
+            }),
+            false,
+        ))
+    }
+
     fn preserve_indeterminate_launch(
         &mut self,
         storage: &dyn crate::session::SessionStore,

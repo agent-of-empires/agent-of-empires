@@ -2604,6 +2604,243 @@ async fn terminal_stop_fences_the_target_and_keeps_the_existing_noop() -> anyhow
     Ok(())
 }
 
+async fn terminal_start_fixture(
+    row: Instance,
+) -> anyhow::Result<(std::sync::Arc<crate::server::state::AppState>, Storage)> {
+    crate::session::config::update_app_state(|state| {
+        state.has_acknowledged_agent_hooks = true;
+    })?;
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    let storage = Storage::new(&row.source_profile, state.file_watch.clone())?;
+    storage.update(|rows, _| {
+        rows.push(row);
+        Ok(())
+    })?;
+    *state.canonical_metadata.write().await =
+        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
+    Ok((state, storage))
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn terminal_start_repairs_stale_running_status_and_reuses_the_pane() -> anyhow::Result<()> {
+    use crate::tmux::test_helpers::{pane_field, settle_server, TmuxTestSession};
+
+    if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return Ok(());
+    }
+    let home = crate::session::test_support::isolate_app_dir();
+    let mut row = Instance::new("repair stale start", home.path().to_str().unwrap());
+    row.source_profile = "receipt".into();
+    row.command = "sleep 60".into();
+    row.status = Status::Running;
+    let id = row.id.clone();
+    let generation = row.lifecycle_generation;
+    let name = crate::tmux::Session::generate_name(&id, &row.title);
+    let pane = TmuxTestSession::from_name(name);
+    let (state, storage) = terminal_start_fixture(row).await?;
+    settle_server();
+    assert!(crate::tmux::unique_agent_session_name(&id)?.is_none());
+
+    assert_response_status(
+        start_session(State(state.clone()), Path(id.clone()), Ok(None))
+            .await
+            .into_response(),
+        StatusCode::OK,
+        "start with a stale Running row",
+    )
+    .await;
+    assert_eq!(
+        crate::tmux::unique_agent_session_name(&id)?.as_deref(),
+        Some(pane.name()),
+        "start must create a physical pane"
+    );
+    let identity = pane_field(pane.name(), "#{pane_id}:#{pane_pid}");
+    let started = storage.load()?.remove(0);
+    assert_eq!(started.lifecycle_generation, generation + 1);
+    assert!(started.lifecycle_reservation.is_none());
+
+    let no_write = storage.fail_writes_for_test();
+    assert_response_status(
+        start_session(State(state), Path(id), Ok(None))
+            .await
+            .into_response(),
+        StatusCode::OK,
+        "ready start must not write the store",
+    )
+    .await;
+    drop(no_write);
+    assert_eq!(pane_field(pane.name(), "#{pane_id}:#{pane_pid}"), identity);
+    assert_eq!(storage.load()?[0].lifecycle_generation, generation + 1);
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn terminal_start_refuses_an_unproven_agent_pane_without_effect() -> anyhow::Result<()> {
+    use crate::tmux::test_helpers::{
+        only_pane_id, pane_field, settle_server, wait_for_pane_command, wait_for_pane_shell,
+        TmuxTestSession,
+    };
+
+    if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return Ok(());
+    }
+    let home = crate::session::test_support::isolate_app_dir();
+    let mut row = Instance::new("start leftover shell", home.path().to_str().unwrap());
+    row.source_profile = "receipt".into();
+    row.tool = "claude".into();
+    row.command = "claude".into();
+    row.status = Status::Running;
+    let id = row.id.clone();
+    let generation = row.lifecycle_generation;
+    let name = crate::tmux::Session::generate_name(&id, &row.title);
+    let pane = TmuxTestSession::from_name(name);
+    settle_server();
+    let mut args = [
+        "new-session",
+        "-d",
+        "-s",
+        pane.name(),
+        "sh",
+        "-c",
+        "exec sh",
+    ]
+    .map(String::from)
+    .to_vec();
+    crate::tmux::utils::append_pane_base_index_args(&mut args, pane.name());
+    assert!(crate::tmux::tmux_command().args(args).status()?.success());
+    let pane_id = only_pane_id(pane.name());
+    wait_for_pane_shell(&pane_id);
+    let identity = pane_field(pane.name(), "#{pane_id}:#{pane_pid}");
+    let (state, storage) = terminal_start_fixture(row).await?;
+
+    let no_write = storage.fail_writes_for_test();
+    let response = assert_response_status(
+        start_session(State(state.clone()), Path(id.clone()), Ok(None))
+            .await
+            .into_response(),
+        StatusCode::CONFLICT,
+        "start with a live shell but no ready agent",
+    )
+    .await;
+    assert_eq!(
+        response.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "launch_indeterminate"
+    );
+    assert_eq!(pane_field(pane.name(), "#{pane_id}:#{pane_pid}"), identity);
+
+    assert!(crate::tmux::tmux_command()
+        .args([
+            "set-window-option",
+            "-t",
+            &pane_id,
+            "pane-base-index",
+            "1",
+            ";",
+            "respawn-pane",
+            "-k",
+            "-t",
+            &pane_id,
+            "sleep",
+            "60",
+        ])
+        .status()?
+        .success());
+    wait_for_pane_command(&pane_id, "sleep");
+    assert_eq!(pane_field(&pane_id, "#{pane_index}"), "1");
+    let identity = pane_field(&pane_id, "#{pane_id}:#{pane_pid}");
+    let response = assert_response_status(
+        start_session(State(state), Path(id), Ok(None))
+            .await
+            .into_response(),
+        StatusCode::CONFLICT,
+        "start with a live process outside the designated agent pane",
+    )
+    .await;
+    assert_eq!(
+        response.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "launch_indeterminate"
+    );
+    assert_eq!(pane_field(&pane_id, "#{pane_id}:#{pane_pid}"), identity);
+    drop(no_write);
+    let saved = storage.load()?.remove(0);
+    assert_eq!(saved.lifecycle_generation, generation);
+    assert!(saved.lifecycle_reservation.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn terminal_start_shares_the_launch_reservation_with_start_and_restart() -> anyhow::Result<()>
+{
+    use crate::tmux::test_helpers::{pane_field, settle_server, TmuxTestSession};
+    use lifecycle::launch_hook_gate::{arm, Stage};
+
+    if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return Ok(());
+    }
+    let home = crate::session::test_support::isolate_app_dir();
+    for (first_restart, second_restart) in [(false, false), (false, true), (true, false)] {
+        let mut row = Instance::new("concurrent terminal start", home.path().to_str().unwrap());
+        row.source_profile = format!("receipt-{first_restart}-{second_restart}");
+        row.command = "sleep 60".into();
+        row.status = Status::Running;
+        if !first_restart && second_restart {
+            row.lifecycle_generation = 1;
+            row.unproven_native_birth_generation = Some(1);
+        }
+        let id = row.id.clone();
+        let generation = row.lifecycle_generation;
+        let name = crate::tmux::Session::generate_name(&id, &row.title);
+        let pane = TmuxTestSession::from_name(name);
+        let (state, storage) = terminal_start_fixture(row).await?;
+        settle_server();
+        let call = |restart: bool| {
+            let state = state.clone();
+            let id = id.clone();
+            async move {
+                if restart {
+                    restart_session(State(state), Path(id), Ok(None)).await
+                } else {
+                    start_session(State(state), Path(id), Ok(None))
+                        .await
+                        .into_response()
+                }
+            }
+        };
+        let (entered, release) = arm(&id, Stage::BeforeHooks);
+        let (first, competitor) = tokio::join!(Box::pin(call(first_restart)), async {
+            tokio::time::timeout(std::time::Duration::from_secs(10), entered).await??;
+            let reserved = storage.load()?.remove(0);
+            assert!(reserved.lifecycle_reservation_is_owned(
+                crate::session::LifecycleOperation::Launch,
+                generation + 1
+            ));
+            assert!(crate::tmux::unique_agent_session_name(&id)?.is_none());
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                Box::pin(call(second_restart)),
+            )
+            .await?;
+            assert_eq!(storage.load()?[0].lifecycle_generation, generation + 1);
+            assert!(crate::tmux::unique_agent_session_name(&id)?.is_none());
+            release.send(()).expect("first launch is held at its hook");
+            anyhow::Ok(response)
+        });
+        assert_response_status(first, StatusCode::OK, "reservation owner starts").await;
+        assert_response_status(competitor?, StatusCode::CONFLICT, "competing launch").await;
+        assert!(!pane_field(pane.name(), "#{pane_pid}").is_empty());
+        let saved = storage.load()?.remove(0);
+        assert_eq!(saved.lifecycle_generation, generation + 1);
+        assert!(saved.lifecycle_reservation.is_none());
+    }
+    Ok(())
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn running_restart_respawns_while_start_remains_idempotent() -> anyhow::Result<()> {
