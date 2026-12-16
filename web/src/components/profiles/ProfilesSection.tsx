@@ -25,6 +25,7 @@ import {
   INPUT,
 } from "../../lib/surfaces";
 import { HooksReadOnlyPanel } from "./HooksReadOnlyPanel";
+import { lateFailure } from "./lateFailure";
 import { ProfileDescriptionField, type DraftState } from "./ProfileDescriptionField";
 import { forgetDeletedProfile, profileNamed, useRefusedDrafts } from "./refusedDrafts";
 import { McpToggles } from "../McpToggles";
@@ -209,7 +210,25 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs, editTabsError =
     });
   };
 
-  const reload = async () => setProfiles(await fetchProfiles());
+  // An action's list read answered after a newer read was asked for is dropped: it would bring back what the newer
+  // action removed. Its caller gets the list that applies instead, so a selection made from it names a Profile shown.
+  // The first load and its Try again come before any action, so they aren't counted.
+  const newestRead = useRef<Promise<ProfileInfo[]> | null>(null);
+  const readProfiles = async () => {
+    const read: Promise<ProfileInfo[]> = fetchProfiles().then((list) => {
+      if (newestRead.current === read) setProfiles(list);
+      return list;
+    });
+    newestRead.current = read;
+    let applied = read;
+    let list = await applied;
+    while (newestRead.current !== null && newestRead.current !== applied) {
+      applied = newestRead.current;
+      list = await applied;
+    }
+    return list;
+  };
+  const reload = async () => void (await readProfiles());
 
   // Try again after a failed first load selects as the first load does: the Profile a reload reopens, else the default.
   const showLoaded = (list: ProfileInfo[]) => {
@@ -266,11 +285,25 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs, editTabsError =
   }, []);
 
   const openInput = (input: NameInput) => {
+    parkedFailure.current = null;
     setNameInput(input);
     setConfirmingDelete(null);
     setError(null);
   };
 
+  const submission = useRef(0);
+  const newestFailed = useRef(false);
+  // An older submission's failure waits while the newer one's form is up, and shows once that form closes without an
+  // error of its own; a newer failure replaces it.
+  const parkedFailure = useRef<string | null>(null);
+  const formOpen = useRef(false);
+  useLayoutEffect(() => {
+    formOpen.current = nameInput !== null;
+    if (nameInput === null && parkedFailure.current !== null) {
+      setError(parkedFailure.current);
+      parkedFailure.current = null;
+    }
+  }, [nameInput]);
   const closeInput = () => {
     setNameInput(null);
     setError(null);
@@ -283,21 +316,37 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs, editTabsError =
     if (trimmed === from) return closeInput();
     const invalid = validateProfileName(trimmed);
     if (invalid) return setError(invalid);
-    await once(from !== null ? `rename:${from}` : `create:${trimmed}`, () =>
-      leave(from !== null ? `${refusedSave(from)}wasn't renamed.` : stillOpen(), async (here) => {
+    await once(from !== null ? `rename:${from}` : `create:${trimmed}`, () => {
+      // A submission that finishes after a newer one leaves the form to that one. Only an accepted submission counts,
+      // so an ignored repeat doesn't take the form from the one still out.
+      const mine = ++submission.current;
+      newestFailed.current = false;
+      return leave(from !== null ? `${refusedSave(from)}wasn't renamed.` : stillOpen(), async (here) => {
         if (!(await (from !== null ? renameProfile(from, trimmed) : createProfile(trimmed)))) {
-          return setError(from !== null ? `Couldn't rename ${from}.` : `Couldn't create ${trimmed}.`);
+          const failure = from !== null ? `Couldn't rename ${from}.` : `Couldn't create ${trimmed}.`;
+          const outcome = lateFailure({
+            newest: submission.current === mine,
+            newestFailed: newestFailed.current,
+            formOpen: formOpen.current,
+          });
+          if (submission.current === mine) {
+            newestFailed.current = true;
+            parkedFailure.current = null;
+          }
+          if (outcome === "show") setError(failure);
+          else if (outcome === "park") parkedFailure.current = failure;
+          return;
         }
         profileNamed(trimmed);
         if (from !== null) await onRenamed();
-        closeInput();
+        if (submission.current === mine) closeInput();
         await reload();
         selectAfter(here, from, trimmed);
         if (!here()) return;
         if (from === null) openDetail(trimmed);
         else if (named) openDetail(trimmed, true);
-      }),
-    );
+      });
+    });
   };
 
   // The description belongs to the Profile going away, so its outcome doesn't stop the delete.
@@ -311,8 +360,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs, editTabsError =
         }
         setError(null);
         forgetDeletedProfile(name);
-        const list = await fetchProfiles();
-        setProfiles(list);
+        const list = await readProfiles();
         selectAfter(here, name, list.find((p) => p.is_default)?.name ?? list[0]?.name ?? "");
         // The history entry names the deleted Profile at any width, so step back to the list as a phone's Back would.
         if (named && here()) navigate(-1);

@@ -2934,7 +2934,25 @@ impl SessionService {
     /// session's log (68ms at 20k events, 342ms at 100k). A miss starts from the
     /// persisted checkpoint and replays only the events after it.
     pub(crate) async fn fold_control_state(&self, id: &str) -> crate::acp::state::AcpState {
-        use crate::acp::state::{AcpSessionId, AcpState, AgentName};
+        self.try_fold_control_state(id).await.unwrap_or_else(|| {
+            use crate::acp::state::{AcpSessionId, AcpState, AgentName};
+            // The read failed or the blocking pool panicked or shut down. Assume
+            // a turn is in flight so a caller never mistakes this for idle.
+            let mut fallback =
+                AcpState::new(AcpSessionId(id.to_string()), AgentName(String::new()), None);
+            fallback.turn_active = true;
+            fallback
+        })
+    }
+
+    /// [`Self::fold_control_state`], but `None` when the fold could not be read.
+    /// A failed read answers with an empty fold, which a caller checking for a
+    /// pending request must not mistake for an answered one.
+    pub(crate) async fn try_fold_control_state(
+        &self,
+        id: &str,
+    ) -> Option<crate::acp::state::AcpState> {
+        use crate::acp::state::AgentName;
         let (agent, model) = {
             let instances = self.instances.read().await;
             instances
@@ -2955,7 +2973,7 @@ impl SessionService {
         // SQLite scan, so the whole thing goes off the runtime rather than just the scan.
         let hydrated = tokio::task::spawn_blocking(move || {
             let mark = cache.unresolved_mark(&sid);
-            let (fold, replay_boundary) = cache.get_or_hydrate(&sid, |gate| {
+            let (fold, replay_boundary, read_ok) = cache.get_or_hydrate_checked(&sid, |gate| {
                 let (fold, at_mark) =
                     crate::acp::control_cache::hydrate(&store, &sid, agent, model, mark, gate);
                 if let (Some(seq), Some(status)) = (mark, at_mark) {
@@ -2964,19 +2982,20 @@ impl SessionService {
                 fold
             });
             // Keep the fold off the async stack while checking the worker.
-            (Box::new(fold), replay_boundary)
+            (Box::new(fold), replay_boundary, read_ok)
         })
         .await;
-        let Ok((mut fold, replay_boundary)) = hydrated else {
-            // The blocking pool panicked or shut down.
-            let mut fallback =
-                AcpState::new(AcpSessionId(id.to_string()), AgentName(String::new()), None);
-            fallback.turn_active = true;
-            return fallback;
+        // A failed read, or a blocking pool that panicked or shut down, has no verdict.
+        let Ok((mut fold, replay_boundary, read_ok)) = hydrated else {
+            return None;
         };
-        self.confirm_replayed_turn(id, &mut fold, replay_boundary)
+        if !read_ok {
+            return None;
+        }
+        self.confirm_replayed_turn(id, &mut fold.state, replay_boundary)
             .await;
-        *fold
+        let crate::acp::control_cache::ControlFold { state, .. } = *fold;
+        Some(state)
     }
 
     pub(super) async fn confirm_replayed_turn(
@@ -3163,7 +3182,9 @@ impl SessionService {
                 || inst.is_trashed()
                 || !matches!(
                     inst.status,
-                    crate::session::Status::Idle | crate::session::Status::Running
+                    crate::session::Status::Idle
+                        | crate::session::Status::Running
+                        | crate::session::Status::Error
                 )
             {
                 return;

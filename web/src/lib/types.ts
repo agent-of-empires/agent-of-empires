@@ -1,4 +1,4 @@
-import type { RateLimitInfo } from "./acpTypes";
+import type { OperationErrorEvidence, RateLimitInfo } from "./acpTypes";
 import type { AgentProfile } from "./agentProfile";
 import type { SchemaSettings } from "./generated/settingsKeys";
 
@@ -48,6 +48,7 @@ export interface SessionResponse {
   /** Latest transition into Idle, kept after leaving Idle; only moves forward. */
   last_idle_at?: string | null;
   last_error: string | null;
+  last_error_evidence?: OperationErrorEvidence | null;
   /** Why the initial prompt was not typed into this terminal session. */
   initial_prompt_error?: string | null;
   /** `agent_folder_not_trusted`, `agent_bypass_not_accepted`, or absent for other causes. */
@@ -355,6 +356,8 @@ export interface AgentInfo {
   acp_always_yolo?: boolean;
   installed: boolean;
   install_hint: string;
+  /** A dev plugin's agent the remote Daemon keeps inactive; `install_hint` says why. Never selectable. */
+  held_by_remote?: boolean;
   /** Has a one-shot mode for smart rename. Always false for custom agents. */
   oneshot_capable?: boolean;
   acp_capable: boolean;
