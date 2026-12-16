@@ -3173,7 +3173,7 @@ impl<'a> InputPane<'a> {
             if index > 0 {
                 send.push(' ');
             }
-            send.push_str(&Self::quoted(word));
+            send.push_str(&Self::word(word));
         }
         send.push_str(" ; display-message -p aoe-input-applied");
         let branch = format!(
@@ -3227,6 +3227,19 @@ impl<'a> InputPane<'a> {
 
     fn quoted(word: &str) -> String {
         Session::tmux_command_string_literal(word)
+    }
+
+    /// Quote only words tmux would split or expand. Hex batches and key names
+    /// stay bare, so a guarded write stays well under the command limit.
+    fn word(word: &str) -> String {
+        if word.chars().all(|ch| {
+            ch.is_ascii_alphanumeric()
+                || matches!(ch, '-' | '_' | '.' | '/' | ':' | '@' | '%' | '+' | '=')
+        }) {
+            word.to_owned()
+        } else {
+            Self::quoted(word)
+        }
     }
 
     #[cfg(test)]
