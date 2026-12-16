@@ -13,7 +13,9 @@ import {
   themePayload,
   type BridgeCall,
   type BridgeId,
+  type PageTabs as PageTabList,
 } from "../../lib/pluginBridge";
+import { PageTabs } from "./PageTabs";
 import { runCall, type MenuArgs, type PageHost } from "./pageBridgeCalls";
 import { pageBackRef } from "../../lib/pageBackFocus";
 import { isDeepLinkValue } from "../../lib/pluginHref";
@@ -75,6 +77,7 @@ function contextPush(readOnly: boolean, cityhall: boolean, pluginId: string, pag
     bridgeVersion: BRIDGE_VERSION,
     link,
     inputBridge: true,
+    headerTabs: true,
   });
 }
 
@@ -234,11 +237,20 @@ export function PluginPageView({
     port.current?.postMessage(bridgePush("link", { link }));
   }, [link]);
 
+  // The tabs the open channel asked for; closing it drops them.
+  const [tabs, setTabs] = useState<PageTabList | null>(null);
+  const pickTab = (id: string) => {
+    setMaximizedId(null);
+    setTabs((list) => list && { ...list, selected: id });
+    port.current?.postMessage(bridgePush("tab", { id }));
+  };
+
   // The last request stays mounted after its menu closes, so a picker it opened can finish.
   const [menuRequest, setMenuRequest] = useState<SessionMenuRequest | null>(null);
   const menuResolve = useRef<((picked: string | null) => void) | null>(null);
   const menuKey = useRef(0);
   const [host] = useState(() => ({
+    setTabs: (list: PageTabList) => setTabs(list),
     openSession: (id: string, newTab: boolean) => (newTab ? openSessionTab(id) : openSessionRef.current(id)),
     openMenu: ({ x, y, ...rest }: MenuArgs): Promise<string | null> => {
       // The page sends frame coordinates, kept inside its frame; the menu floats in the dashboard viewport.
@@ -270,6 +282,7 @@ export function PluginPageView({
     frameRef.current = frame;
     loads.current = 0;
     closePort(port);
+    setTabs(null);
   }, []);
 
   // The frame load authenticates with the ticket this sets, so mint before rendering it.
@@ -320,6 +333,9 @@ export function PluginPageView({
         openSession: host.openSession,
         openMenu: (r) =>
           port.current === channel ? host.openMenu({ ...r, source: page.title }) : Promise.resolve(null),
+        setTabs: (list) => {
+          if (port.current === channel) host.setTabs(list);
+        },
       };
       runCall(resolved.call, page.plugin_id, live).then(
         (result) => reply((id) => bridgeReply(id, result)),
@@ -373,6 +389,7 @@ export function PluginPageView({
     if (loads.current === 1) setLoadedAttempt(attempt);
     if (loads.current > 1) {
       closePort(port);
+      setTabs(null);
       menuResolve.current?.(null);
       setMenuRequest(null);
       setLost(true);
@@ -451,6 +468,9 @@ export function PluginPageView({
         onBack={onBack}
         placement={pages == null ? null : page?.placement === "sidebar" ? "sidebar" : "header"}
         split={splittable ? { on: splitOn, toggle: toggleSplit } : null}
+        wide={wide}
+        tabs={tabs?.tabs.length ? tabs : null}
+        onPickTab={pickTab}
       />
       {banner && <div className={`md:hidden mx-4 mb-3 ${PHONE_BANNER_CARD}`}>{banner}</div>}
       {body}
@@ -476,37 +496,47 @@ function SplitToggle({ split }: { split: { on: boolean; toggle: () => void } }) 
   );
 }
 
-/** A header page uses the app header on a wide screen and a back row on a phone. A sidebar page puts its title in
- *  the header slot and draws nothing here on a phone. Until the page list arrives, it draws neither. */
+/** A header page uses the app header on a wide screen and a back row on a phone. A sidebar page uses the header
+ *  slot. The page's tabs take the place of its title, which TopBar hides where it draws that itself. Until the page
+ *  list arrives, it draws nothing. */
 function PageHeader({
   title,
   onBack,
   placement,
   split,
+  wide,
+  tabs,
+  onPickTab,
 }: {
   title: string;
   onBack: () => void;
   placement: "header" | "sidebar" | null;
   split: { on: boolean; toggle: () => void } | null;
+  wide: boolean;
+  tabs: PageTabList | null;
+  onPickTab: (id: string) => void;
 }) {
   const slot = useHeaderPageSlot();
   if (placement === null) return null;
-  if (placement === "sidebar") {
-    if (!slot) return null;
+  const bar = tabs && <PageTabs pageTitle={title} list={tabs} onPick={onPickTab} compact={!wide} />;
+  if (slot) {
     return createPortal(
       <>
-        <span
-          className="min-w-0 max-w-80 truncate text-[13px] md:text-body font-medium text-text-primary"
-          title={title}
-        >
-          {title}
-        </span>
+        {bar ??
+          (wide && placement === "sidebar" && (
+            <span
+              className="min-w-0 max-w-80 truncate text-[13px] md:text-body font-medium text-text-primary"
+              title={title}
+            >
+              {title}
+            </span>
+          ))}
         {split && <SplitToggle split={split} />}
       </>,
       slot,
     );
   }
-  if (slot) return split ? createPortal(<SplitToggle split={split} />, slot) : null;
+  if (placement === "sidebar") return null;
   return (
     <div data-testid="plugin-page-header" className="shrink-0 bg-surface-900 flex items-center gap-3 px-4 py-3">
       <button
@@ -518,7 +548,7 @@ function PageHeader({
       >
         <ChevronLeft className="size-5" strokeWidth={1.75} aria-hidden />
       </button>
-      <h1 className="min-w-0 truncate text-[22px] font-semibold text-text-primary">{title}</h1>
+      {bar ?? <h1 className="min-w-0 truncate text-[22px] font-semibold text-text-primary">{title}</h1>}
     </div>
   );
 }

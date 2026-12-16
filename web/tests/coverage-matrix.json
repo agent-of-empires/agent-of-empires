@@ -3510,6 +3510,38 @@
       "notes": "Focus on a plugin page's Back moves to the Back of the other layout when the window crosses 768px, in both directions; focus on the page frame, or on nothing, is left alone."
     },
     {
+      "id": "plugins.page-header-tabs",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": [
+        "tests/plugin-page-tabs.spec.ts",
+        "src/components/plugin/__tests__/PluginPageView.test.tsx",
+        "src/lib/__tests__/tabFit.test.ts",
+        "src/lib/__tests__/pluginBridge.test.ts"
+      ],
+      "components": [
+        "web/src/components/plugin/PageTabs.tsx",
+        "web/src/components/plugin/PluginPageView.tsx",
+        "web/src/components/TopBar.tsx",
+        "web/src/lib/pluginBridge.ts",
+        "web/src/lib/tabFit.ts"
+      ],
+      "notes": "A page's header.tabs request puts its tabs in place of its title, also read-only: after Back for a header page, in the title's pill on a phone. Unselected tabs lose their titles first, then the last ones move behind a +N menu; the selected one always shows. Vitest covers a refused list, picks (the selected tab's too), the keyboard, a maximized session pane, and the title coming back when the page reloads itself."
+    },
+    {
+      "id": "plugins.page-count",
+      "kind": "vitest",
+      "risk": "low",
+      "specs": ["src/components/plugin/__tests__/PluginPageButtons.test.tsx"],
+      "components": [
+        "web/src/lib/pluginPages.tsx",
+        "web/src/components/plugin/PluginPageButtons.tsx",
+        "web/src/components/plugin/TopBarPluginStrip.tsx",
+        "web/src/components/CornerCount.tsx"
+      ],
+      "notes": "The aoe.count of a page's pushed state shows on its sidebar row, drawer row and header button while the page is closed, and on the icon on the compact rail. A malformed one shows nothing."
+    },
+    {
       "id": "plugins.pages",
       "kind": "mocked-playwright",
       "risk": "high",
