@@ -62,7 +62,7 @@ export function UserMessage() {
         </div>
       )}
       {unconfirmed === true && (
-        <div data-testid="user-message-unconfirmed" className="text-meta text-status-warning text-right">
+        <div data-testid="user-message-unconfirmed" className="text-meta text-status-warning-text text-right">
           {UNCONFIRMED_SEND}
         </div>
       )}

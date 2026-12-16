@@ -95,6 +95,17 @@ describe("UserMessage attachment bubble", () => {
   });
 });
 
+describe("UserMessage send labels", () => {
+  // resolved.rs lifts status-warning-text to 4.5:1 on the transcript's surfaces; the raw hue is too light in some themes.
+  it("sets Not confirmed in the warning text colour", () => {
+    const rows: ActivityRow[] = [
+      { id: "p1", kind: "user_prompt", text: "Bump the changelog", at: "2026-10-06T00:00:00Z", unconfirmed: true },
+    ];
+    render(<Harness messages={activityToThreadMessages(rows, false)} />);
+    expect(screen.getByTestId("user-message-unconfirmed").className.split(/\s+/)).toContain("text-status-warning-text");
+  });
+});
+
 describe("UserMessage image click", () => {
   it("expands the attachment in an overlay and closes on Escape or backdrop click", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, blob: async () => new Blob(["x"]) }));

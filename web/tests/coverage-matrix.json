@@ -5140,6 +5140,8 @@
       "specs": [
         "tests/acp-unsent-prompt.spec.ts",
         "src/components/acp/__tests__/AcpRuntime.test.tsx",
+        "src/components/acp/ThreadMessages.test.tsx",
+        "src/components/__tests__/panelParts.test.tsx",
         "src/hooks/useAcpSession.test.ts",
         "src/components/acp/Composer.test.tsx"
       ],
@@ -5148,9 +5150,10 @@
         "web/src/components/acp/Composer.tsx",
         "web/src/components/acp/composerField.ts",
         "web/src/components/acp/ThreadMessages.tsx",
+        "web/src/components/panelParts.tsx",
         "web/src/hooks/useAcpSession.ts"
       ],
-      "notes": "A send nothing kept (a POST the Daemon refused with a 4xx, an archived Session, a failed snooze wake) no longer stays in the transcript looking sent until a reload. It goes back into the Session's composer on screen when the send settles (one reopened meanwhile included) if that holds nothing, with its attachments, and its transcript row goes. Otherwise it stays in the transcript labelled Not sent: over newer text, a recalled queued message (even with its text cleared) or staged files, and with no composer mounted, where nothing writes the stored draft. A send refused before it had a row gets a Not sent row with its attachments. A send that may have reached the Daemon (a 5xx, or no answer after the same-id retry) stays in the transcript labelled Not confirmed, and nothing goes back, since a resend would be a new prompt; its server row replaces it if it ran. Either way the error line shows as before. A dispatched, queued or Daemon-rejected send is untouched."
+      "notes": "A send nothing kept (a POST the Daemon refused with a 4xx, an archived Session, a failed snooze wake) no longer stays in the transcript looking sent until a reload. It goes back into the Session's composer on screen when the send settles (one reopened meanwhile included) if that holds nothing, with its attachments, and its transcript row goes. Otherwise it stays in the transcript labelled Not sent: over newer text, a recalled queued message (even with its text cleared) or staged files, and with no composer mounted, where nothing writes the stored draft. A send refused before it had a row gets a Not sent row with its attachments. A send that may have reached the Daemon (a 5xx, or no answer after the same-id retry) stays in the transcript labelled Not confirmed, and nothing goes back, since a resend would be a new prompt; its server row replaces it if it ran. Either way the error line shows as before. A dispatched, queued or Daemon-rejected send is untouched. The Not confirmed label and the warning strip its error raises use the theme's warning text colour, which the projection lifts to 4.5:1 where the warning hue is too pale to read."
     },
     {
       "id": "acp.lost-queued-response",
