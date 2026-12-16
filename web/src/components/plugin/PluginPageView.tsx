@@ -549,10 +549,6 @@ function PageHeader({
 }) {
   const slot = useHeaderPageSlot();
   const focusedTabRef = useRef<string | null>(null);
-  // Only a bar that moves gets its focus back, not one the page asks for later.
-  useEffect(() => {
-    if (!tabs) focusedTabRef.current = null;
-  }, [tabs]);
   if (placement === null) return null;
   const bar = tabs && (
     <PageTabs pageTitle={title} list={tabs} onPick={onPickTab} compact={!wide} focusedRef={focusedTabRef} />

@@ -147,6 +147,14 @@ export function PageTabs({
     focusId.current = null;
     if (id !== null) (tabRefs.current.get(id) ?? tabRefs.current.get(stop ?? ""))?.focus();
   });
+  useLayoutEffect(
+    () => () =>
+      // A moved bar mounts again at once and takes the focus. One the page asks for later must not.
+      queueMicrotask(() => {
+        if (document.activeElement === document.body) focusedRef.current = null;
+      }),
+    [focusedRef],
+  );
 
   const pick = (id: string) => {
     focusId.current = id;
@@ -224,8 +232,9 @@ export function PageTabs({
       onFocus={(e) => {
         focusedRef.current = e.target.closest<HTMLElement>("[data-tab]")?.dataset.tab ?? "";
       }}
-      onBlur={() => {
-        focusedRef.current = null;
+      onBlur={(e) => {
+        // At the phone breakpoint CSS hides the bar, which blurs it, before the next one is drawn.
+        if (e.target.checkVisibility?.() !== false) focusedRef.current = null;
       }}
       className={`relative flex-1 min-w-0 flex ${compact ? "md:hidden in-[header]:justify-center group-has-[[data-live-slow-notice]]/center:hidden" : ""}`}
     >
