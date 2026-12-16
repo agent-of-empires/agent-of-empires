@@ -968,10 +968,11 @@ async fn agent_terminal_plan(
         .acp_event_store
         .handoff_context_event(id, 0, source_event_seq)?;
     // A view switch records the Terminal conversation before any worker has loaded it, so
-    // Terminal can still resume it.
+    // Terminal can still resume it. Without the marker, only a sandbox's single store makes
+    // that safe: on a host, the id may belong to another store.
     let unloaded = resumes_earlier
         && matches!(instance.conversation_target(), Some((target, _, false)) if target == sid)
-        && (instance.import_pending == Some(true) || latest.is_none());
+        && (instance.import_pending == Some(true) || (instance.is_sandboxed() && latest.is_none()));
     match latest {
         Some((_, crate::acp::Event::AcpSessionAssigned { acp_session_id }))
             if acp_session_id == sid => {}
