@@ -224,7 +224,7 @@ impl Default for Theme {
         // Empire builtin through a raw no-default shape keeps empire.toml the
         // single source for fallback colors.
         let raw: RawThemeDefaults =
-            toml::from_str(include_str!("../../../themes/builtin/empire.toml"))
+            toml::from_str(include_str!("../../themes/builtin/empire.toml"))
                 .expect("embedded empire theme defaults must parse");
         raw.into()
     }
@@ -393,7 +393,7 @@ pub(super) mod hex_color {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::styles::{builtin_theme_names, load_theme};
+    use crate::theme::{builtin_theme_names, load_theme};
 
     #[test]
     fn downsample_to_palette_converts_all_fields() {
