@@ -2052,6 +2052,17 @@ impl HomeView {
             }
             return true;
         }
+        if self.session_filter_dialog.is_some() {
+            let result = self
+                .session_filter_dialog
+                .as_mut()
+                .map(|dialog| dialog.handle_click(col, row));
+            self.sync_session_filter();
+            if !matches!(result, Some(DialogResult::Continue)) {
+                self.close_session_filter();
+            }
+            return true;
+        }
         if let Some(dialog) = &self.no_agents_dialog {
             if let Some(DialogResult::Submit(action)) = dialog.handle_click(col, row) {
                 match action {
@@ -2815,6 +2826,18 @@ impl HomeView {
                 }
                 return None;
             }
+        }
+
+        if self.session_filter_dialog.is_some() {
+            let result = self
+                .session_filter_dialog
+                .as_mut()
+                .map(|dialog| dialog.handle_key(key));
+            self.sync_session_filter();
+            if !matches!(result, Some(DialogResult::Continue)) {
+                self.close_session_filter();
+            }
+            return None;
         }
 
         // Handle other dialog input
@@ -3745,6 +3768,8 @@ impl HomeView {
                     | ActionId::TogglePreviewInfo
                     | ActionId::ToggleHideStopped
                     | ActionId::ToggleNeedsYou
+                    | ActionId::SessionFilter
+                    | ActionId::ClearSessionFilter
                     | ActionId::ToggleDiagnostics
                     | ActionId::OpenSystemHealth
                     | ActionId::SortPicker
@@ -3948,6 +3973,8 @@ impl HomeView {
             ActionId::ToggleSplitTerminal => self.toggle_split_terminal(),
             ActionId::ToggleHideStopped => self.toggle_hide_stopped_in_groups(),
             ActionId::ToggleNeedsYou => self.toggle_needs_you_only(),
+            ActionId::SessionFilter => self.open_session_filter(),
+            ActionId::ClearSessionFilter => self.clear_session_filter(),
             ActionId::ToggleDiagnostics => self.toggle_diagnostics(),
             ActionId::OpenSystemHealth => self.open_system_health(),
             ActionId::SortPicker => self.show_sort_picker(),
@@ -4801,6 +4828,7 @@ impl HomeView {
             session_selected: self.selected_session.is_some(),
             project_group_selected: self.project_group_at_cursor().is_some(),
             preview_scroll: live_send || (self.selected_is_trashed() && !self.system_health_open),
+            session_filter_active: self.sessions_filter.is_active(),
         }
     }
 
@@ -5367,6 +5395,7 @@ impl HomeView {
             }
         }
         self.sync_needs_you_kept();
+        self.sync_sessions_filter_kept();
         if self.selected_is_trashed() {
             self.exit_live_send_if_active();
         }
@@ -7200,6 +7229,9 @@ impl HomeView {
         if let Some(dialog) = &mut self.snooze_duration_dialog {
             overlay_changed |= dialog.handle_hover(col, row);
         }
+        if let Some(dialog) = &mut self.session_filter_dialog {
+            overlay_changed |= dialog.handle_hover(col, row);
+        }
         if let Some(dialog) = &mut self.no_agents_dialog {
             overlay_changed |= dialog.handle_hover(col, row);
         }
@@ -8318,9 +8350,14 @@ impl HomeView {
     /// `search_matches` keeps stale indices, and `n`/`N` jumps to the wrong sessions
     /// (#2676).
     pub(super) fn rebuild_flat_items(&mut self) {
+        let had_matches = !self.search_matches.is_empty();
         self.refresh_flat_items();
-        if !self.search_matches.is_empty() {
+        if !self.search_query.value().is_empty() {
             self.refresh_search_matches();
+            if !had_matches && !self.search_matches.is_empty() {
+                // The next `n` increments to the first restored match instead of skipping it.
+                self.search_match_index = self.search_matches.len() - 1;
+            }
         }
     }
 

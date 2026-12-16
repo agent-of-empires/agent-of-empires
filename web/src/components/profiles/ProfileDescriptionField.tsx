@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type RefObject } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { updateProfileSettings, type SaveOutcome } from "../../lib/api";
 import { FIELD_HINT, INPUT } from "../../lib/surfaces";
 import { newestSave, refusedDraft, sendSave, setRefusedDraft, wasDeleted, watchRefusedDraft } from "./refusedDrafts";
@@ -80,7 +80,8 @@ export function ProfileDescriptionField({ profile, stored, readOnly, onDraft, fl
     return newestSave(profile) ?? "committed";
   };
 
-  useEffect(() => {
+  // Filed during the commit, so a click that lands before effects run still sends the text.
+  useLayoutEffect(() => {
     const all = flushers.current;
     all.set(profile, flush);
     return () => {
