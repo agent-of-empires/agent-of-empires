@@ -3108,7 +3108,7 @@ send_keys_enter_delay_ms = {delay_ms}
 
     #[test]
     #[serial_test::serial]
-    fn a_launch_only_declaration_keeps_the_fallback_identity_and_detector() {
+    fn a_launch_only_declaration_keeps_the_fallback_identity_without_a_detector() {
         let temp = tempfile::tempdir().unwrap();
         let _reload = super::super::ReloadRegistryOnDrop;
         let _env = crate::session::test_support::EnvGuard::set(&[
@@ -3183,16 +3183,17 @@ oneshot_flag = "-p"
             !roots.is_empty(),
             "a fresh sandbox must still own its native content roots"
         );
-        // And the pane detector still sees a running turn, so Smart rename does
-        // not fire its one-shot before the turn finishes.
+        // The fallback has no pane detector once OMP's adapter is gone: a running
+        // screen without a plugin's declared rules reads the default Idle.
         assert_eq!(
             crate::tmux::detect_status_from_content_in(
                 "",
                 "⠋ Working… ⟦esc⟧\n╭── π ─╮\n╰─ ─╯",
                 "omp"
             ),
-            crate::session::Status::Running
+            crate::session::Status::Idle
         );
+        assert!(!crate::tmux::has_pane_detector("", "omp"));
     }
 
     #[test]

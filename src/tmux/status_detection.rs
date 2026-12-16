@@ -7,6 +7,15 @@ use super::detect::{
 };
 use super::utils::strip_ansi;
 
+/// Whether a native definition actually reads the pane. A bundled launch fallback
+/// whose detector is the hook-only default reads no pane-derived status.
+fn has_builtin_pane_detector(agent: &crate::agents::AgentDef) -> bool {
+    !std::ptr::fn_addr_eq(
+        agent.detect_status,
+        detect_hook_only_status as fn(&str) -> Status,
+    )
+}
+
 /// Configured rules for `(profile, tool)` outrank the built-in detector.
 pub fn detect_status_from_content_in(profile: &str, content: &str, tool: &str) -> Status {
     // capture-pane runs with -e, so colors would split plain substring matches.
@@ -14,27 +23,28 @@ pub fn detect_status_from_content_in(profile: &str, content: &str, tool: &str) -
     if let Some(status) = super::status_rules::detect(profile, tool, &clean) {
         return status;
     }
-    // A launch-only declaration hides the fallback from the agent list, but a
-    // pane running that fallback still needs its detector: without it a Running
-    // pane reads as Idle, and Smart rename would run its one-shot mid-turn.
-    match crate::agents::get_agent(tool).or_else(|| crate::plugin::bundled_agents::definition(tool))
-    {
-        Some(agent) => (agent.detect_status)(&clean),
-        // A plugin-declared agent has no registry row, so its own pane rules
-        // are the only detector it has, and only while no custom command of that
-        // name replaces the program they describe.
-        None if detector_applies(profile, tool) => super::detect::declared_detection(tool, &clean)
-            .and_then(|detection| detection.status)
-            .unwrap_or(Status::Idle),
-        None => Status::Idle,
+    let native =
+        crate::agents::get_agent(tool).or_else(|| crate::plugin::bundled_agents::definition(tool));
+    if let Some(agent) = native.filter(|agent| has_builtin_pane_detector(agent)) {
+        return (agent.detect_status)(&clean);
     }
+    // A plugin-declared agent, or a launch-only fallback without a pane adapter,
+    // reads through its declared rules while no custom command of that name
+    // replaces the program they describe.
+    if detector_applies(profile, tool) {
+        return super::detect::declared_detection(tool, &clean)
+            .and_then(|detection| detection.status)
+            .unwrap_or(Status::Idle);
+    }
+    Status::Idle
 }
 
 /// Whether `detect_status_from_content_in` has a detector for `tool`, rather than
 /// answering Idle for lack of one. Configured status rules are checked separately.
 pub(crate) fn has_pane_detector(profile: &str, tool: &str) -> bool {
-    crate::agents::get_agent(tool).is_some()
-        || crate::plugin::bundled_agents::definition(tool).is_some()
+    crate::agents::get_agent(tool)
+        .or_else(|| crate::plugin::bundled_agents::definition(tool))
+        .is_some_and(has_builtin_pane_detector)
         || detector_applies(profile, tool)
 }
 
@@ -3175,6 +3185,31 @@ Final prose line.\n";
                 "{agent}",
             );
         }
+    }
+
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn declared_rules_reach_a_bundled_fallback_without_a_pane_parser() {
+        use crate::tmux::detect::DeclaredRule;
+        assert!(!has_pane_detector("pane-rules-test", "omp"));
+        assert_eq!(
+            detect_status_from_content_in("pane-rules-test", "Working (5s)", "omp"),
+            Status::Idle
+        );
+        crate::tmux::detect::install_declared_pane_rules(vec![(
+            "omp".to_string(),
+            vec![DeclaredRule {
+                status: Status::Running,
+                contains: Some("Working".to_string()),
+                regex: None,
+            }],
+        )]);
+        assert!(has_pane_detector("pane-rules-test", "omp"));
+        assert_eq!(
+            detect_status_from_content_in("pane-rules-test", "Working (5s)", "omp"),
+            Status::Running
+        );
+        crate::tmux::detect::install_declared_pane_rules(Vec::new());
     }
 
     #[test]

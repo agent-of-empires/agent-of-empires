@@ -2,7 +2,9 @@
 //!
 //! Only an active, approved declaration can supersede these defaults. Launch
 //! stays host-side so disabling a plugin leaves a launchable command; status
-//! does not, so a fallback with no declaration reads no pane-derived status.
+//! does not. Without a declaration, the OMP fallback reads no pane-derived
+//! status, while the Claude fallback reads pane status through
+//! `detect_claude_status`.
 
 use std::sync::LazyLock;
 
