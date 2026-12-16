@@ -2337,6 +2337,7 @@ mod tests {
             let response = crate::server::api::sessions::start_session(
                 State(Arc::clone(&state)),
                 Path(id.to_string()),
+                axum::http::HeaderMap::new(),
                 Ok(None),
             )
             .await

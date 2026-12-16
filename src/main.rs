@@ -417,6 +417,7 @@ async fn run(
                 | cli::session::SessionCommands::Unpin(_)
                 | cli::session::SessionCommands::SetBase(_)
                 | cli::session::SessionCommands::SetWorktreeName(_)
+                | cli::session::SessionCommands::Start(_)
                 | cli::session::SessionCommands::Stop(_)),
         }) => {
             return exit_zero(

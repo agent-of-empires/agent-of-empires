@@ -764,6 +764,43 @@ impl DaemonClient {
             .await
     }
 
+    pub async fn start_terminal_session(
+        &self,
+        session_id: &str,
+        start: StartSessionBody,
+        expected_profile: String,
+        epoch: &str,
+    ) -> Result<RuntimeCursor, DaemonClientError> {
+        let request = StartSessionRequest {
+            start,
+            expected_terminal_profile: Some(expected_profile),
+        };
+        self.request_mutation(
+            self.preparation_request(session_id, "start", &request)?,
+            epoch,
+        )
+        .await
+    }
+
+    fn preparation_request(
+        &self,
+        session_id: &str,
+        route: &str,
+        body: &impl serde::Serialize,
+    ) -> Result<reqwest::RequestBuilder, DaemonClientError> {
+        let url = format!(
+            "{}/{}/{}",
+            self.sessions_url,
+            transport::path_segment(session_id)?,
+            route,
+        );
+        Ok(self
+            .http
+            .post(url)
+            .json(body)
+            .timeout(SANDBOX_PREPARATION_WINDOW))
+    }
+
     pub async fn move_session_group(
         &self,
         session_id: &str,
@@ -787,23 +824,23 @@ impl DaemonClient {
         session_id: &str,
         mutation: &SessionMutation,
     ) -> Result<reqwest::RequestBuilder, DaemonClientError> {
+        let route = mutation.route();
+        match mutation {
+            SessionMutation::Start(body) => {
+                return self.preparation_request(session_id, route, body)
+            }
+            SessionMutation::Restart(body) => {
+                return self.preparation_request(session_id, route, body)
+            }
+            _ => {}
+        }
         let url = format!(
             "{}/{}/{}",
             self.sessions_url,
             transport::path_segment(session_id)?,
-            mutation.route(),
+            route,
         );
         Ok(match mutation {
-            SessionMutation::Start(body) => self
-                .http
-                .post(url)
-                .json(body)
-                .timeout(SANDBOX_PREPARATION_WINDOW),
-            SessionMutation::Restart(body) => self
-                .http
-                .post(url)
-                .json(body)
-                .timeout(SANDBOX_PREPARATION_WINDOW),
             SessionMutation::AbandonPurge(body) => self.http.post(url).json(body),
             SessionMutation::StopAuxiliary(target) => self.http.post(url).json(target),
             SessionMutation::Stop => self.http.post(url),

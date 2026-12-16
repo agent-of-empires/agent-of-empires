@@ -1529,7 +1529,7 @@ pub(super) enum LifecycleTargetError {
     #[error("session is not in structured view")]
     NotStructured,
     #[error("the selected Terminal session changed")]
-    TerminalStopStale,
+    TerminalTargetStale,
     /// A requested account swap that would not keep the conversation.
     #[error("{0}")]
     AccountSwapRefused(String),
@@ -1566,7 +1566,7 @@ pub(crate) fn lifecycle_rejection(
                 "Switch the session to structured view before stopping an ACP worker",
             ))
         }
-        Some(LifecycleTargetError::TerminalStopStale) => {
+        Some(LifecycleTargetError::TerminalTargetStale) => {
             return Some(crate::server::api::api_error_with_code_header(
                 ApiErrorCode::StaleTarget,
                 "The selected Terminal session changed",
@@ -2344,7 +2344,7 @@ fn check_terminal_stop_target(
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
         !row.is_structured() && profile == expected.expected_profile,
-        LifecycleTargetError::TerminalStopStale
+        LifecycleTargetError::TerminalTargetStale
     );
     Ok(())
 }
@@ -2553,16 +2553,37 @@ async fn stop_session_request(
     response
 }
 
-/// Resume a stopped session; structured workers restart through reconciliation.
+/// Resume a session; structured workers restart through reconciliation.
 pub async fn start_session(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     body: Result<
-        Option<Json<crate::daemon::StartSessionBody>>,
+        Option<Json<crate::daemon::StartSessionRequest>>,
         axum::extract::rejection::JsonRejection,
     >,
 ) -> impl IntoResponse {
-    prepare_agent_session(state, id, body, AgentPreparation::Start, None).await
+    if body.as_ref().is_ok_and(|body| {
+        body.as_ref()
+            .is_some_and(|Json(request)| request.expected_terminal_profile.is_some())
+    }) && !headers.contains_key(crate::daemon::RUNTIME_EPOCH_HEADER)
+    {
+        return crate::server::api::api_error_with_code_header(
+            ApiErrorCode::RuntimeEpochMismatch,
+            "An epoch is required for guarded Terminal start",
+        );
+    }
+    Box::pin(prepare_agent_session_inner(
+        state,
+        id,
+        body,
+        AgentPreparation::Start,
+        None,
+        None,
+        RestartOrigin::Explicit,
+        None,
+    ))
+    .await
 }
 
 pub async fn restart_session(
@@ -3611,7 +3632,14 @@ pub(super) async fn prepare_agent_session(
     Box::pin(prepare_agent_session_inner(
         state,
         id,
-        body,
+        body.map(|body| {
+            body.map(|Json(start)| {
+                Json(crate::daemon::StartSessionRequest {
+                    start,
+                    expected_terminal_profile: None,
+                })
+            })
+        }),
         preparation,
         restart,
         None,
@@ -3884,12 +3912,23 @@ fn check_preparation_observation(row: &Instance, snapshot: &Instance) -> anyhow:
     Ok(())
 }
 
+fn check_terminal_start_target(
+    row: &Instance,
+    profile: &str,
+    expected_profile: Option<&str>,
+) -> Result<(), LifecycleTargetError> {
+    if expected_profile.is_some_and(|expected| row.is_structured() || profile != expected) {
+        return Err(LifecycleTargetError::TerminalTargetStale);
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn prepare_agent_session_inner(
     state: Arc<AppState>,
     id: String,
     body: Result<
-        Option<Json<crate::daemon::StartSessionBody>>,
+        Option<Json<crate::daemon::StartSessionRequest>>,
         axum::extract::rejection::JsonRejection,
     >,
     preparation: AgentPreparation,
@@ -4022,6 +4061,14 @@ async fn prepare_agent_session_inner(
         Ok(body) => body.map(|Json(body)| body).unwrap_or_default(),
         Err(rejection) => return rejection.into_response(),
     };
+    if let Err(error) = check_terminal_start_target(
+        &instance,
+        &instance.source_profile,
+        body.expected_terminal_profile.as_deref(),
+    ) {
+        return lifecycle_rejection(&state, &error.into())
+            .unwrap_or_else(|| StatusCode::CONFLICT.into_response());
+    }
     if let Some(target) = restart.as_ref().and_then(|body| body.profile.as_deref()) {
         if !state
             .canonical_metadata
@@ -4142,7 +4189,7 @@ async fn prepare_agent_session_inner(
     let size = restart
         .as_ref()
         .and_then(|body| body.size.as_ref())
-        .or(body.size.as_ref())
+        .or(body.start.size.as_ref())
         .map(|size| (size.cols.get(), size.rows.get()));
     let expected_restart_generation = (instance.is_structured() && restart.is_some())
         .then_some(instance.lifecycle_generation)
@@ -4378,6 +4425,14 @@ async fn prepare_agent_session_inner(
                     .into_iter()
                     .find(|row| row.id == instance.id)
                     .ok_or(LifecycleTargetError::Missing)?;
+                if body.expected_terminal_profile.is_some() {
+                    snapshot.ensure_startable()?;
+                    check_terminal_start_target(
+                        &snapshot,
+                        &profile,
+                        body.expected_terminal_profile.as_deref(),
+                    )?;
+                }
                 let observed = if !snapshot.is_structured()
                     && !worker_state.cityhall_mode
                     && snapshot.ensure_startable().is_ok()
@@ -4397,6 +4452,11 @@ async fn prepare_agent_session_inner(
                                 .find(|row| row.id == instance.id)
                                 .ok_or(LifecycleTargetError::Missing)?;
                             check_agent_preparation_row(&current, crate::time::Timestamp::now())?;
+                            check_terminal_start_target(
+                                &current,
+                                &profile,
+                                body.expected_terminal_profile.as_deref(),
+                            )?;
                             check_preparation_observation(&current, &snapshot)?;
                             anyhow::ensure!(
                                 !current.is_structured(),
@@ -4450,6 +4510,11 @@ async fn prepare_agent_session_inner(
                     );
                 }
                 check_agent_preparation_row(row, now)?;
+                check_terminal_start_target(
+                    row,
+                    &profile,
+                    body.expected_terminal_profile.as_deref(),
+                )?;
                 if preparation == AgentPreparation::Start {
                     anyhow::ensure!(
                         row.is_structured() == instance.is_structured(),
@@ -5226,7 +5291,7 @@ mod durable_stop_tests {
                 release: Some(release_tx),
             };
             *ADOPTION_GATE.lock().unwrap() = Some((id.clone(), entered_tx, release_rx));
-            let request = start_session(State(request_state), Path(id), Ok(None));
+            let request = start_session(State(request_state), Path(id), HeaderMap::new(), Ok(None));
             tokio::pin!(request);
             tokio::time::timeout(std::time::Duration::from_secs(20), async {
                 tokio::select! {
@@ -5336,9 +5401,14 @@ mod durable_stop_tests {
                 )
                 .await
                 .into_response(),
-                _ => start_session(State(state.clone()), Path(row.id.clone()), Ok(None))
-                    .await
-                    .into_response(),
+                _ => start_session(
+                    State(state.clone()),
+                    Path(row.id.clone()),
+                    HeaderMap::new(),
+                    Ok(None),
+                )
+                .await
+                .into_response(),
             };
             let code = if deferred {
                 crate::daemon::ApiErrorCode::SandboxMigrationDeferred

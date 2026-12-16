@@ -934,6 +934,14 @@ pub struct StartSessionBody {
     pub size: Option<TerminalSize>,
 }
 
+#[derive(Default, Serialize, Deserialize)]
+pub struct StartSessionRequest {
+    #[serde(flatten)]
+    pub start: StartSessionBody,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_terminal_profile: Option<String>,
+}
+
 /// Explicit relaunch; omitted launch settings preserve the authoritative values.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
