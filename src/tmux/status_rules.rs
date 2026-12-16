@@ -208,11 +208,7 @@ pub fn has_rules(profile: &str, tool: &str) -> bool {
         .contains_key(&(profile, tool.to_string()))
 }
 
-/// `None` when `tool` has no rules under `profile`, `Some(Idle)` when none match.
-pub fn detect(profile: &str, tool: &str, clean_content: &str) -> Option<Status> {
-    let profile = crate::session::config::effective_profile(profile);
-    let reg = registry().read().unwrap_or_else(|p| p.into_inner());
-    let rules = reg.get(&(profile, tool.to_string()))?;
+fn first_match(tool: &str, rules: &[CompiledRule], clean_content: &str) -> Option<Status> {
     let lower = clean_content.to_lowercase();
     for rule in rules {
         let matched = match &rule.matcher {
@@ -225,8 +221,31 @@ pub fn detect(profile: &str, tool: &str, clean_content: &str) -> Option<Status> 
             return Some(rule.status);
         }
     }
-    tracing::trace!(target: "tmux.status", "status rules for '{tool}': no match -> Idle");
-    Some(Status::Idle)
+    None
+}
+
+/// The status of the first configured rule matching `clean_content`, or `None`
+/// when `tool` has no rules under `profile` or none match. Unlike [`detect`],
+/// a lack of a matching rule is not reported as `Idle`.
+pub fn matched_rule(profile: &str, tool: &str, clean_content: &str) -> Option<Status> {
+    let profile = crate::session::config::effective_profile(profile);
+    let reg = registry().read().unwrap_or_else(|p| p.into_inner());
+    let rules = reg.get(&(profile, tool.to_string()))?;
+    first_match(tool, rules, clean_content)
+}
+
+/// `None` when `tool` has no rules under `profile`, `Some(Idle)` when none match.
+pub fn detect(profile: &str, tool: &str, clean_content: &str) -> Option<Status> {
+    let profile = crate::session::config::effective_profile(profile);
+    let reg = registry().read().unwrap_or_else(|p| p.into_inner());
+    let rules = reg.get(&(profile, tool.to_string()))?;
+    match first_match(tool, rules, clean_content) {
+        Some(status) => Some(status),
+        None => {
+            tracing::trace!(target: "tmux.status", "status rules for '{tool}': no match -> Idle");
+            Some(Status::Idle)
+        }
+    }
 }
 
 /// The `agent_detect_as` alias for `tool`, or `""`. A non-empty persisted

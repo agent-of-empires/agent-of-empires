@@ -1,7 +1,10 @@
 //! Offline agent contracts, not installed plugins or implicit capability grants.
 //!
-//! Only an active, approved declaration can supersede these defaults.
-//! Pane parsing stays host-side so disabling/uninstalling a plugin is reversible.
+//! Only an active, approved declaration can supersede these defaults. Launch
+//! stays host-side so disabling a plugin leaves a launchable command; status
+//! does not. Without a declaration, the OMP fallback reads no pane-derived
+//! status, while the Claude fallback reads pane status through
+//! `detect_claude_status`.
 
 use std::sync::LazyLock;
 
@@ -64,7 +67,6 @@ static OMP: LazyLock<AgentDef<'static>> = LazyLock::new(|| {
         .definition(&OMP_MANIFEST.agent_integrations[0], false)
         .expect("bundled OMP fallback must declare a command");
     definition.display_name = "Oh My Pi";
-    definition.detect_status = crate::tmux::status_detection::detect_omp_status;
     definition.fork_strategy = ForkStrategy::ValueFlag("--fork");
     definition.fork_host_only = true;
     definition

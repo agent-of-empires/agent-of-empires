@@ -143,7 +143,8 @@ template, and [MAINTAINERS.md](MAINTAINERS.md) for review and merge rules.
   architectural or design direction a change touches. Agent support is migrating
   out of core into plugins (#5308, #5289): agent-specific behavior belongs in a
   plugin rather than in core, except the fallbacks the plan keeps there (for
-  example pane detection while a plugin is missing or disabled). A PR that
+  example pane detection while a plugin is missing or disabled, until that
+  tool's cutover lands; OMP's pane read now requires its plugin). A PR that
   contradicts an agreed migration plan is a blocking finding even when it is
   locally correct; name the issue or ADR it conflicts with.
 

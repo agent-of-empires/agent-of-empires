@@ -27,6 +27,17 @@ struct Registry {
 
 static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
 
+/// The declared rules currently installed, for tests that restore prior state.
+#[cfg(test)]
+pub(super) fn snapshot() -> Vec<(String, Vec<DeclaredRule>)> {
+    let registry = REGISTRY.lock().unwrap_or_else(|error| error.into_inner());
+    registry
+        .agents
+        .iter()
+        .map(|(agent, (rules, _))| (agent.clone(), rules.clone()))
+        .collect()
+}
+
 /// Replaces every declared agent's detector. An agent left out stops being read
 /// from its pane, and one whose rules do not compile keeps no detector.
 pub fn install(declarations: Vec<(String, Vec<DeclaredRule>)>) {
@@ -105,7 +116,7 @@ mod tests {
         let declared = detector("declared-agent").expect("declared agent has a detector");
         let detect = |screen: &str| {
             declared
-                .detect(screen, &super::super::Observation::new("", None, true))
+                .detect(screen, &super::super::Observation::new("", None))
                 .status
         };
         assert_eq!(detect("Working…\nproceed?"), Some(Status::Waiting));
@@ -136,7 +147,7 @@ mod tests {
         }
         assert_eq!(
             declared
-                .detect(&screen, &super::super::Observation::new("", None, true))
+                .detect(&screen, &super::super::Observation::new("", None))
                 .status,
             Some(Status::Waiting)
         );
@@ -159,7 +170,7 @@ mod tests {
         for line in 0..40 {
             screen.push_str(&format!("log line {line}\n"));
         }
-        let detection = declared.detect(&screen, &super::super::Observation::new("", None, true));
+        let detection = declared.detect(&screen, &super::super::Observation::new("", None));
         assert_eq!(detection.status, Some(Status::Waiting));
         assert!(
             !detection.visible,
@@ -222,7 +233,7 @@ mod tests {
     fn replacing_rules_changes_the_observation_key() {
         let key = |agent: &str| {
             detector(agent).map(|detector| {
-                detector.observation_key(&super::super::Observation::new("π", None, true))
+                detector.observation_key(&super::super::Observation::new("π", None))
             })
         };
         install(vec![(
