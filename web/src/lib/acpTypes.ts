@@ -659,12 +659,26 @@ export interface InteractionError {
 export type StartupCause =
   | { kind: "container_missing" }
   | { kind: "sandbox_login_required"; command?: string; profile?: string }
-  | { kind: "sandbox_login_unsupported" };
+  | { kind: "sandbox_login_unsupported" }
+  | { kind: "adapter_setup_failed"; adapter: string }
+  | { kind: "agent_cli_missing"; agent: string }
+  | { kind: "adapter_unavailable"; adapter: string; reason: AdapterUnavailableReason };
+
+/** Mirrors `AdapterUnavailable`; a newer Daemon's reason arrives as `unknown`. */
+export type AdapterUnavailableReason =
+  | "auto_install_off"
+  | "not_in_adapters_dir"
+  | "node_too_old"
+  | "node_override_too_old"
+  | "unknown";
 
 const STARTUP_CAUSE_KINDS: ReadonlyArray<string> = [
   "container_missing",
   "sandbox_login_required",
   "sandbox_login_unsupported",
+  "adapter_setup_failed",
+  "agent_cli_missing",
+  "adapter_unavailable",
 ];
 
 /** `error` of the 409 a launch held until the sandbox login exists answers with. */
@@ -1332,6 +1346,7 @@ function isSteeredContinuation(state: AcpState): boolean {
 }
 
 const PROXY_DEGRADED_NOTICE_ID = "notice-proxy-degraded";
+const ADAPTER_SETUP_NOTICE_ID = "notice-adapter-setup";
 
 function applyNewTurnResets(next: AcpState): void {
   next.startupRecoveries += 1;
@@ -1672,8 +1687,10 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
     next.agentUnresponsive = false;
     next.agentOrphaned = false;
     next.rateLimit = null;
-    // A degraded worker re-asserts the notice after assignment.
-    next.sessionNotices = next.sessionNotices.filter((n) => n.id !== PROXY_DEGRADED_NOTICE_ID);
+    // A degraded worker re-asserts the notice after assignment; a failed install is stale once a start succeeds.
+    next.sessionNotices = next.sessionNotices.filter(
+      (n) => n.id !== PROXY_DEGRADED_NOTICE_ID && !(n.id === ADAPTER_SETUP_NOTICE_ID && n.severity === "error"),
+    );
     next.rateLimitParked = false;
     return next;
   }

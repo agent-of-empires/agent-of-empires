@@ -165,12 +165,17 @@ pub(crate) fn write_stub_adapter(dir: &Path, name: &str) {
         .expect("make stub adapter executable");
 }
 
-/// Puts a stub `claude-agent-acp` on the configured `environment` PATH, ahead of the
-/// inherited one, so a structured `claude` create passes the adapter check without the
-/// real adapter. Call after isolating the app dir; keep the directory alive.
+/// Puts a stub `claude` CLI on the configured `environment` PATH, ahead of the
+/// inherited one, so a structured `claude` create passes the adapter check on a host
+/// without Claude Code. It stays up, so a terminal launch of it is not an early exit.
+/// Call after isolating the app dir; keep the directory alive.
 pub(crate) fn stub_claude_adapter_on_agent_path() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt as _;
     let bin = tempfile::tempdir().expect("stub adapter dir");
-    write_stub_adapter(bin.path(), "claude-agent-acp");
+    let stub = bin.path().join("claude");
+    std::fs::write(&stub, "#!/bin/sh\nexec sleep 300\n").expect("write stub claude");
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
+        .expect("make stub claude executable");
     let path = std::env::join_paths(
         std::iter::once(bin.path().to_path_buf()).chain(
             std::env::var_os("PATH")

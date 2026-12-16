@@ -732,6 +732,20 @@ pub struct AcpConfig {
     )]
     pub allow_agent_install: bool,
 
+    /// Install or refresh aoe's pinned copy of an ACP adapter (with Node, when
+    /// none fits) the first time a Session needs it. Off for an offline or
+    /// air-gapped host, where `aoe acp doctor --fix` installs it instead.
+    #[serde(default = "default_true")]
+    #[setting(
+        label = "Install Agent adapters automatically",
+        widget = "toggle",
+        web = "local_only:downloads and runs npm on the host as the daemon user",
+        global_only,
+        advanced,
+        summary = "Set up the adapter an Agent needs the first time a Session starts it."
+    )]
+    pub auto_install_adapters: bool,
+
     /// Per-agent structured-view startup defaults, keyed by agent name
     /// (`{"<agent>": {"model": "...", "effort": "...", "mode": "...",
     /// "effort_by_model": {"<model>": "..."}}}`). `model` is forwarded at spawn;
@@ -796,6 +810,7 @@ impl Default for AcpConfig {
             rate_limit_failover: false,
             rate_limit_failover_accounts: Vec::new(),
             allow_agent_install: false,
+            auto_install_adapters: true,
             acp_defaults: HashMap::new(),
         }
     }
