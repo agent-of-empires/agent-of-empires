@@ -4609,9 +4609,9 @@ time.sleep(60)
     async fn sandboxed_session_reaches_the_proxy_over_the_socket_or_is_told_why_not() {
         use crate::acp::mcp_rewrite::test_support::SlotGuard;
         use crate::plugin::mcp_serve::{credential_var_name, test_support::ServingRewriter};
-        use crate::server::plugin_mcp_socket::{OAUTH_ROUTE_ARG, SESSION_ENV, TOKEN_ENV};
         use crate::session::mcp::daemon_endpoint::test_support::EndpointGuard;
         use crate::session::mcp::daemon_endpoint::SandboxSocket;
+        use crate::session::mcp::plugin_socket::{OAUTH_ROUTE_ARG, SESSION_ENV, TOKEN_ENV};
         use agent_client_protocol::v1::schema::McpServer;
 
         let (_home, tmp) = isolate_home();

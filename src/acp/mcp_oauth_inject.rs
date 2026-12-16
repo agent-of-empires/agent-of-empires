@@ -5,11 +5,11 @@ use tracing::warn;
 
 use crate::acp::mcp_rewrite::McpCredentialVar;
 use crate::server::mcp_oauth_proxy::forwards_server_header;
-use crate::server::plugin_mcp_socket as socket;
 use crate::session::mcp::daemon_endpoint::{NoRoute, PluginRoute};
 use crate::session::mcp::mcp_auth::{McpAuthKey, McpAuthKeyId, McpProjectScope};
 use crate::session::mcp::mcp_auth_store::McpAuthStore;
 use crate::session::mcp::mcp_model::{McpProvenance, ResolvedMcpServer};
+use crate::session::mcp::plugin_socket as socket;
 use crate::session::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
 use crate::session::mcp::session_credential::McpSessionSecret;
 
@@ -480,7 +480,7 @@ mod tests {
 
     #[test]
     fn the_servers_own_x_headers_ride_on_the_proxy_entry() {
-        use crate::server::plugin_mcp_socket::HEADERS_ENV;
+        use crate::session::mcp::plugin_socket::HEADERS_ENV;
 
         let fixture = Fixture::new();
         fixture.log_in(&McpProvenance::Global, None, URL);
@@ -821,7 +821,7 @@ mod tests {
 
     #[test]
     fn sandboxed_session_gets_the_forwarder_entry() {
-        use crate::server::plugin_mcp_socket::{
+        use crate::session::mcp::plugin_socket::{
             container_forwarder, container_socket, OAUTH_ROUTE_ARG, SESSION_ENV, TOKEN_ENV,
         };
 

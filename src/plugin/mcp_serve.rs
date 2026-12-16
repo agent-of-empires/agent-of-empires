@@ -16,8 +16,8 @@ use crate::acp::mcp_rewrite::{
 };
 use crate::plugin::worker_call::WorkerCall;
 use crate::plugin::worker_requests::{WorkerRef, WorkerRequestError};
-use crate::server::plugin_mcp_socket as socket;
 use crate::session::mcp::daemon_endpoint::{plugin_route, PluginRoute};
+use crate::session::mcp::plugin_socket as socket;
 use crate::session::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
 use crate::session::mcp::session_credential::McpSessionSecret;
 
@@ -1286,7 +1286,7 @@ mod tests {
     /// readable by every local user.
     #[test]
     fn socket_entries_run_the_forwarder_with_a_credential_reference() {
-        use crate::server::plugin_mcp_socket::{SESSION_ENV, TOKEN_ENV};
+        use crate::session::mcp::plugin_socket::{SESSION_ENV, TOKEN_ENV};
 
         let dir = tempfile::tempdir().unwrap();
         let secret = McpSessionSecret::load_or_generate(&dir.path().join("secret")).unwrap();
