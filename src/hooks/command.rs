@@ -117,8 +117,7 @@ fn status_command_with_base(
     target: HookInstallTarget,
 ) -> String {
     let bound = publisher == Some("claude");
-    // Codex stops running an approved hook whose text changes, so its commands stay unguarded.
-    let owner = publisher_guard(installable_publisher(publisher).filter(|name| *name != "codex"));
+    let owner = publisher_guard(status_publisher(publisher));
     let read_stdin = if bound || !waiting_tools.is_empty() {
         "IN=$(cat 2>/dev/null); "
     } else {
@@ -243,6 +242,17 @@ fn installable_publisher(publisher: Option<&str>) -> Option<&str> {
             && name
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    })
+}
+
+/// As [`installable_publisher`], plus the path characters a status-only plugin's command may hold,
+/// none of which needs quoting either.
+fn status_publisher(publisher: Option<&str>) -> Option<&str> {
+    publisher.filter(|name| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-/+@%:,".contains(&b))
     })
 }
 
@@ -1195,8 +1205,11 @@ mod tests {
             let path = tmp.path().join(format!("{tool}.json"));
             let events = agent_events(tool, &[]);
             let target = HookInstallTarget::Host;
+            let format = agent.hook_config.as_ref().map(|config| config.format);
             if agent.sidecar_hooks.is_some() {
                 crate::hooks::install_cursor_hooks_with_events(&path, target, &events).unwrap();
+            } else if format == Some(crate::agents::HookFormat::CodexJson) {
+                assert!(crate::hooks::install_codex_json_hooks(&path, &events, target).unwrap());
             } else {
                 crate::hooks::install_hooks(&path, &events, target).unwrap();
             }
@@ -1236,11 +1249,17 @@ mod tests {
     fn sandbox_status_command_writes_only_in_its_publishers_pane() {
         let tmp = TempDir::new().unwrap();
         let base = tight_dir(&tmp.path().join("aoe-hooks"));
+        let path = "/opt/my-agent";
         for (id, publisher, pane_agent, writes) in [
             ("own", Some("claude"), Some("claude"), true),
             ("other", Some("claude"), Some("grok"), false),
             ("pane_without_agent_bin", Some("claude"), None, true),
             ("unnamed_publisher", None, Some("claude"), true),
+            // A status-only plugin may launch a path, which the pane then names in full.
+            ("own_path", Some(path), Some(path), true),
+            ("path_in_another_pane", Some(path), Some("claude"), false),
+            ("path_is_not_its_name", Some(path), Some("my-agent"), false),
+            ("needs_quoting", Some("/opt/$(id)"), Some("claude"), true),
         ] {
             let command = status_command_with_base(
                 "idle",
@@ -1260,7 +1279,7 @@ mod tests {
 
     #[test]
     fn disclosed_publisher_matches_the_installed_command() {
-        for publisher in ["a b", "x'y", "$(id)", ""] {
+        for publisher in ["a b", "x'y", "$(id)", "", "/opt/my-agent"] {
             assert_eq!(identity_publisher_arg(Some(publisher)), "", "{publisher:?}");
         }
         assert_eq!(
