@@ -30,44 +30,49 @@ fn renamed(command: &str) -> Option<String> {
     loop {
         let rest = command[at..].trim_start();
         let start = command.len() - rest.len();
-        let word = &rest[..word_len(rest)?];
+        let word = literal_word(rest)?;
         let end = start + word.len();
         if word == RETIRED {
             return Some(format!("{}{BINARY}{}", &command[..start], &command[end..]));
         }
-        let (name, value) = word.split_once('=')?;
+        let (name, _) = word.split_once('=')?;
         let assigns = !name.starts_with(|c: char| c.is_ascii_digit())
             && !name.is_empty()
             && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-        let literal = value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-./:,@%+= \t'\"".contains(&b));
-        if !assigns || !literal {
+        if !assigns {
             return None;
         }
         at = end;
     }
 }
 
-/// How long the first shell word of `text` is, with any quoted parts. None when there is none or a
-/// quote stays open.
-fn word_len(text: &str) -> Option<usize> {
+/// The first shell word of `text`, with its quotes and escapes. None when there is none, a quote or
+/// escape stays open, or the shell would act on a character in it.
+fn literal_word(text: &str) -> Option<&str> {
     let mut quote = None;
-    let end = text.bytes().position(|b| match quote {
-        Some(open) => {
-            if b == open {
-                quote = None;
+    let mut escaped = false;
+    let mut end = text.len();
+    for (at, ch) in text.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (quote, ch) {
+            (Some(open), _) if ch == open => quote = None,
+            (Some('\''), _) => {}
+            (_, '\\') => escaped = true,
+            (_, '$' | '`') => return None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(ch),
+            (None, _) if ch.is_ascii_whitespace() => {
+                end = at;
+                break;
             }
-            false
+            (None, _) if "|&;<>()#*?[]{}~!".contains(ch) => return None,
+            (None, _) => {}
         }
-        None if b == b'\'' || b == b'"' => {
-            quote = Some(b);
-            false
-        }
-        None => b.is_ascii_whitespace(),
-    });
-    let len = end.unwrap_or(text.len());
-    (quote.is_none() && len > 0).then_some(len)
+    }
+    (quote.is_none() && !escaped && end > 0).then_some(&text[..end])
 }
 
 pub fn run() -> Result<()> {
@@ -168,7 +173,19 @@ mod tests {
             ("KEY='a agent' my-wrapper", None),
             ("KEY='a agent", None),
             ("KEY=\"$HOME\" agent", None),
-            ("KEY=a\\ b agent", None),
+            (
+                "TOKEN=a\\ b agent --model x",
+                Some("TOKEN=a\\ b cursor-agent --model x"),
+            ),
+            (
+                "A=\"a\\\"b c\" B='$x\\' C=\\$é agent",
+                Some("A=\"a\\\"b c\" B='$x\\' C=\\$é cursor-agent"),
+            ),
+            ("KEY=a\\ agent", None),
+            ("KEY=a\\", None),
+            ("KEY=~/x agent", None),
+            ("KEY=a;b agent", None),
+            ("KEY=`id` agent", None),
             ("helper-mode=x agent --model x", None),
             ("1KEY=x agent", None),
             ("=x agent", None),
