@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import { act, cleanup, fireEvent, renderHook, screen, waitFor, within } from "@testing-library/react";
 
 import { SessionWizard, type WizardPrefill } from "../SessionWizard";
+import { passAnswerDelay } from "./answerDelay";
 import { keepFolded, renderUnfolded as render, unfoldOnRender } from "./renderUnfolded";
 import { initialData } from "../wizardReducer";
 import {
@@ -184,6 +185,10 @@ describe("SessionWizard companion extension offer", () => {
     targets: ["/home/user/.claude/extensions/aoe-status.js"],
     is_update: false,
   };
+  const openOffer = async () => {
+    expect(await screen.findByText("Claude companion extension")).toBeTruthy();
+    passAnswerDelay();
+  };
 
   it("installs the offered extension through the Daemon before it creates the session", async () => {
     vi.mocked(fetchAgentExtensionOffer).mockResolvedValueOnce({ ok: true, offer });
@@ -192,7 +197,7 @@ describe("SessionWizard companion extension offer", () => {
 
     await launch();
 
-    expect(await screen.findByText("Claude companion extension")).toBeTruthy();
+    await openOffer();
     expect(screen.getByText("/home/user/.claude/extensions/aoe-status.js")).toBeTruthy();
     expect(createSession).not.toHaveBeenCalled();
     expect(fetchAgentExtensionOffer).toHaveBeenCalledWith({
@@ -221,7 +226,7 @@ describe("SessionWizard companion extension offer", () => {
 
     await launch();
 
-    expect(await screen.findByText("Claude companion extension")).toBeTruthy();
+    await openOffer();
     expect(screen.getByTestId("agent-extension-proceed").textContent).toContain("Update");
     fireEvent.click(screen.getByText("Skip"));
     await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
@@ -237,7 +242,7 @@ describe("SessionWizard companion extension offer", () => {
 
     await launch();
 
-    expect(await screen.findByText("Claude companion extension")).toBeTruthy();
+    await openOffer();
     fireEvent.click(screen.getByTestId("agent-extension-proceed"));
     expect(await screen.findByTestId("agent-extension-notice")).toBeTruthy();
     expect(screen.getByText("Claude companion extension")).toBeTruthy();
@@ -256,7 +261,7 @@ describe("SessionWizard companion extension offer", () => {
 
     await launch();
 
-    expect(await screen.findByText("Claude companion extension")).toBeTruthy();
+    await openOffer();
     fireEvent.keyDown(document, { key: "Escape" });
     await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
     expect(decideAgentExtension).toHaveBeenCalledWith(
@@ -275,7 +280,7 @@ describe("SessionWizard companion extension offer", () => {
 
     await launch();
 
-    expect(await screen.findByText("Claude companion extension")).toBeTruthy();
+    await openOffer();
     fireEvent.click(screen.getByText("Skip"));
     await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
     expect(decideAgentExtension).toHaveBeenCalledTimes(1);
@@ -295,7 +300,7 @@ describe("SessionWizard companion extension offer", () => {
 
     await launch();
 
-    expect(await screen.findByText("Claude companion extension")).toBeTruthy();
+    await openOffer();
     fireEvent.click(screen.getByText("Skip"));
     await waitFor(() => expect(decideAgentExtension).toHaveBeenCalledOnce());
     fireEvent.click(screen.getByText("Skip"));
@@ -312,7 +317,7 @@ describe("SessionWizard companion extension offer", () => {
 
     await launch();
 
-    expect(await screen.findByText("Claude companion extension")).toBeTruthy();
+    await openOffer();
     const prompt = document.createElement("div");
     prompt.dataset.testid = "elevation-prompt";
     document.body.appendChild(prompt);

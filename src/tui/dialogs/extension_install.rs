@@ -1,5 +1,7 @@
 //! First-use offer to install an agent's companion extension.
 
+use std::time::{Duration, Instant};
+
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::prelude::*;
 use ratatui::widgets::*;
@@ -10,10 +12,18 @@ use crate::tui::components::hover::{paint_hover_bg, HoverState};
 use crate::tui::components::text::wrapped_line_count;
 use crate::tui::styles::Theme;
 
+/// How long the dialog ignores answers after it opens. It opens by itself, so
+/// a second Enter meant for the form, or a key still held down, must not decide.
+const ANSWER_DELAY: Duration = Duration::from_millis(600);
+/// Longer than the gap between the repeats of a held key.
+const REPEAT_GAP: Duration = Duration::from_millis(150);
+
 pub struct ExtensionInstallDialog {
     offer: AgentExtensionOffer,
     paths: Vec<String>,
     selected: bool, // true = Install, false = Skip
+    /// Answers count from here on.
+    ready_at: Instant,
     scroll_offset: u16,
     /// Rows the question and file list occupy once wrapped, so scrolling
     /// reaches the last one at any width.
@@ -29,7 +39,8 @@ impl ExtensionInstallDialog {
         Self {
             paths: offer.targets.clone(),
             offer: offer.clone(),
-            selected: true,
+            selected: false,
+            ready_at: Instant::now() + ANSWER_DELAY,
             scroll_offset: 0,
             content_rows: 0,
             install_button_area: Rect::default(),
@@ -48,15 +59,33 @@ impl ExtensionInstallDialog {
         self.offer.is_update
     }
 
-    pub fn handle_click(&self, col: u16, row: u16) -> Option<DialogResult<bool>> {
+    /// A dialog that has been open long enough to take an answer.
+    #[cfg(test)]
+    pub(crate) fn opened_earlier(mut self) -> Self {
+        self.ready_at = Instant::now();
+        self
+    }
+
+    /// Whether an answer given `now` counts. One that comes too early also
+    /// holds off the next, so a held key stays ignored until it is let go.
+    fn takes_answer(&mut self, now: Instant) -> bool {
+        if now >= self.ready_at {
+            return true;
+        }
+        self.ready_at = self.ready_at.max(now + REPEAT_GAP);
+        false
+    }
+
+    pub fn handle_click(&mut self, col: u16, row: u16) -> Option<DialogResult<bool>> {
         let pos = ratatui::layout::Position::from((col, row));
-        if self.install_button_area.contains(pos) {
-            return Some(DialogResult::Submit(true));
-        }
-        if self.skip_button_area.contains(pos) {
-            return Some(DialogResult::Cancel);
-        }
-        None
+        let answer = if self.install_button_area.contains(pos) {
+            DialogResult::Submit(true)
+        } else if self.skip_button_area.contains(pos) {
+            DialogResult::Cancel
+        } else {
+            return None;
+        };
+        self.takes_answer(Instant::now()).then_some(answer)
     }
 
     /// Highlight the button under the cursor without changing the selection.
@@ -67,6 +96,19 @@ impl ExtensionInstallDialog {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult<bool> {
+        self.handle_key_at(key, Instant::now())
+    }
+
+    fn handle_key_at(&mut self, key: KeyEvent, now: Instant) -> DialogResult<bool> {
+        let answer = self.answer_for(key);
+        if matches!(answer, DialogResult::Continue) || self.takes_answer(now) {
+            answer
+        } else {
+            DialogResult::Continue
+        }
+    }
+
+    fn answer_for(&mut self, key: KeyEvent) -> DialogResult<bool> {
         match key.code {
             KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => DialogResult::Cancel,
             KeyCode::Char('y') | KeyCode::Char('Y') => DialogResult::Submit(true),
@@ -134,11 +176,15 @@ impl ExtensionInstallDialog {
              A file it did not install stays exactly as it is.",
         ));
         lines.push(Line::from(""));
-        lines.push(Line::from(
+        lines.push(Line::from(if self.is_update() {
+            "The extension runs inside the agent, so it can read what the agent sees, \
+             including prompts. Skipping it keeps the installed files, and AoE asks \
+             again when a later version changes them."
+        } else {
             "The extension runs inside the agent, so it can read what the agent sees, \
              including prompts. Skipping it changes nothing else, and AoE does not ask \
-             again for this agent.",
-        ));
+             again for this agent."
+        }));
         lines
     }
 
@@ -272,6 +318,7 @@ mod tests {
             targets: vec!["/home/user/.omp/agent/extensions/aoe-status.js".to_string()],
             is_update,
         })
+        .opened_earlier()
     }
 
     fn render_at(dialog: &mut ExtensionInstallDialog, width: u16, height: u16) -> Buffer {
@@ -293,7 +340,11 @@ mod tests {
 
     #[test]
     fn the_accept_and_skip_keys_decide_the_dialog() {
-        assert!(dialog().selected, "Install is focused by default");
+        assert!(!dialog().selected, "Skip is focused by default");
+        assert!(matches!(
+            dialog().handle_key(key(KeyCode::Enter)),
+            DialogResult::Cancel
+        ));
         assert!(matches!(
             dialog().handle_key(key(KeyCode::Char('y'))),
             DialogResult::Submit(true)
@@ -306,10 +357,71 @@ mod tests {
         }
         let mut dialog = dialog();
         dialog.handle_key(key(KeyCode::Tab));
-        assert!(!dialog.selected);
+        assert!(dialog.selected);
         assert!(matches!(
             dialog.handle_key(key(KeyCode::Enter)),
+            DialogResult::Submit(true)
+        ));
+    }
+
+    #[test]
+    fn answers_count_only_after_the_dialog_has_been_open_for_a_moment() {
+        let answers = [
+            KeyCode::Enter,
+            KeyCode::Esc,
+            KeyCode::Char('y'),
+            KeyCode::Char('n'),
+        ];
+        for code in answers {
+            let mut dialog = dialog();
+            let opened = Instant::now();
+            dialog.ready_at = opened + ANSWER_DELAY;
+            let early = opened + ANSWER_DELAY - Duration::from_millis(1);
+            assert!(
+                matches!(
+                    dialog.handle_key_at(key(code), early),
+                    DialogResult::Continue
+                ),
+                "{code:?} right after opening"
+            );
+            assert!(
+                !matches!(
+                    dialog.handle_key_at(key(code), early + REPEAT_GAP),
+                    DialogResult::Continue
+                ),
+                "{code:?} later"
+            );
+        }
+    }
+
+    #[test]
+    fn a_held_enter_is_ignored_until_it_is_let_go() {
+        let mut dialog = dialog();
+        let mut now = Instant::now();
+        dialog.ready_at = now + ANSWER_DELAY;
+        for _ in 0..60 {
+            now += Duration::from_millis(30);
+            assert!(matches!(
+                dialog.handle_key_at(key(KeyCode::Enter), now),
+                DialogResult::Continue
+            ));
+        }
+        assert!(matches!(
+            dialog.handle_key_at(key(KeyCode::Enter), now + REPEAT_GAP),
             DialogResult::Cancel
+        ));
+    }
+
+    #[test]
+    fn a_click_right_after_opening_decides_nothing() {
+        let mut dialog = dialog();
+        dialog.install_button_area = Rect::new(2, 5, 13, 1);
+        dialog.ready_at = Instant::now() + Duration::from_secs(60);
+        assert!(dialog.handle_click(3, 5).is_none());
+        dialog.ready_at = Instant::now();
+        assert!(matches!(
+            dialog.handle_click(3, 5),
+            Some(DialogResult::Submit(true))
         ));
     }
 
@@ -342,6 +454,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(text.contains("new version"), "{text}");
+        assert!(text.contains("asks again when"), "{text}");
         assert!(text.contains("stays exactly as it is"), "{text}");
     }
 
@@ -352,10 +465,10 @@ mod tests {
         dialog.skip_button_area = Rect::new(20, 5, 11, 1);
         assert!(dialog.handle_hover(3, 5));
         assert_eq!(dialog.hover.current(), Some(dialog.install_button_area));
-        assert!(dialog.selected);
+        assert!(!dialog.selected);
         assert!(dialog.handle_hover(21, 5));
         assert_eq!(dialog.hover.current(), Some(dialog.skip_button_area));
-        assert!(dialog.selected, "hover must not flip the selection");
+        assert!(!dialog.selected, "hover must not flip the selection");
     }
 
     #[test]
@@ -368,9 +481,10 @@ mod tests {
         assert!(drawn.contains("[Skip (Esc)]"), "{drawn}");
         assert!(!dialog.install_button_area.is_empty());
         assert!(!dialog.skip_button_area.is_empty());
+        let skip = dialog.skip_button_area;
         assert!(
             matches!(
-                dialog.handle_click(dialog.skip_button_area.x, dialog.skip_button_area.y),
+                dialog.handle_click(skip.x, skip.y),
                 Some(DialogResult::Cancel)
             ),
             "the stacked Skip control answers a click"
