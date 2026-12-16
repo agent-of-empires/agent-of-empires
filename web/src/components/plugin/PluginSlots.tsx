@@ -25,7 +25,7 @@ import { PluginPaneBody } from "./PluginPane";
 // A plugin's tone tints the card, so it keeps CARD's shape and edge without its fill.
 const TONED_CARD = "rounded-xl max-md:rounded-2xl border border-surface-700/50 shadow-md px-4 py-3";
 import { BadgeChip, BadgeItems, Spinner } from "./SlotChrome";
-import { objectList, renderIcon } from "./slotPayload";
+import { objectList, pluginLinkProps, renderIcon, safeHref } from "./slotPayload";
 
 export interface ComposerActionSnapshot {
   text: string;
@@ -61,16 +61,38 @@ export function PluginRowColumn({ sessionId }: { sessionId: string }) {
       {entries.map((e) => {
         const text = entryText(e);
         if (!text) return null;
+        const href = safeHref(payloadStr(e, "href"));
+        const className = `max-w-32 truncate font-mono text-[11px] md:text-meta ${toneTextClass(entryTone(e))}${href ? " hover:underline" : ""}`;
+        if (!href) {
+          return (
+            <span
+              key={entryKey(e)}
+              className={className}
+              title={payloadStr(e, "tooltip") || text}
+              data-plugin-slot="row-column"
+              data-plugin-id={e.plugin_id}
+            >
+              {text}
+            </span>
+          );
+        }
+        const linkProps = pluginLinkProps(href);
         return (
-          <span
+          <a
             key={entryKey(e)}
-            className={`max-w-32 truncate font-mono text-[11px] md:text-meta ${toneTextClass(entryTone(e))}`}
+            className={className}
             title={payloadStr(e, "tooltip") || text}
             data-plugin-slot="row-column"
             data-plugin-id={e.plugin_id}
+            data-testid="plugin-row-column-link"
+            {...linkProps}
+            onClick={(ev) => {
+              ev.stopPropagation();
+              linkProps.onClick(ev);
+            }}
           >
             {text}
-          </span>
+          </a>
         );
       })}
     </span>

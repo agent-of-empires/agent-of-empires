@@ -1675,6 +1675,7 @@ mod workspace_ordering_tests {
             next_wakeup_reason: None,
             monitor_active: false,
             monitor_description: None,
+            suggestion: None,
             urgent: false,
             pinned_at: None,
             archived_at: None,

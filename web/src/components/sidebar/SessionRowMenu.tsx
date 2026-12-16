@@ -7,6 +7,7 @@ import {
   CircleDot,
   CircleStop,
   Container,
+  ExternalLink,
   EyeOff,
   FolderPen,
   FolderPlus,
@@ -28,7 +29,11 @@ import {
 } from "lucide-react";
 import type { SessionResponse } from "../../lib/types";
 import { triageMenuShape, triageStateOf } from "../../lib/sidebarSort";
+import { MENU_ITEM } from "../../lib/surfaces";
 import type { BulkTriageBuckets } from "../../lib/sidebarBulk";
+import { usePluginUiEntries } from "../../lib/pluginUiContext";
+import { sessionRecordLinks } from "../../lib/pluginUi";
+import { pluginLinkProps } from "../plugin/slotPayload";
 import { MenuChoiceRow, MenuHeading, MenuItem, MenuSeparator } from "../ContextMenu";
 import { SNOOZE_PRESETS } from "./format";
 import type { NotifyPreset, RowModel } from "./rowModel";
@@ -184,6 +189,7 @@ export function SingleRowMenuItems({
   unreadEnabled,
   actions: a,
   extraItems,
+  onClose,
 }: {
   model: RowModel;
   readOnly?: boolean;
@@ -191,10 +197,16 @@ export function SingleRowMenuItems({
   actions: SingleRowActions;
   /** Plugin-contributed items, placed above Move to Trash…. */
   extraItems?: React.ReactNode;
+  /** Closes the menu after a link item is picked. */
+  onClose?: () => void;
 }) {
   const [moreOpen, setMoreOpen] = useState(false);
   const moreId = useId();
   const [pickerOpen, setPickerOpen] = useState<SessionAction | null>(null);
+  const pluginEntries = usePluginUiEntries();
+  const recordLinks = sessionRecordLinks(pluginEntries, model.firstSession?.id).filter(
+    (link) => link.url !== model.sourceLink?.url,
+  );
   const { actionTargets: t } = model;
   const write = !readOnly;
   // A targeted item shows only when some sibling is a target and it can `run`, which by default needs write access.
@@ -354,6 +366,47 @@ export function SingleRowMenuItems({
               Rename
             </MenuItem>
           ),
+          model.sourceLink && (
+            <a
+              key="open-source"
+              role="menuitem"
+              href={model.sourceLink.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              data-testid="sidebar-context-menu-open-source"
+              className={MENU_ITEM}
+              onClick={onClose}
+            >
+              <span className="flex shrink-0 [&>*]:size-4 max-md:[&>*]:size-[18px]" aria-hidden="true">
+                {icon(ExternalLink)}
+              </span>
+              <span className="min-w-0 flex-1 truncate">Open in {model.sourceLink.provider} ↗</span>
+            </a>
+          ),
+          recordLinks.map((link) => {
+            const linkProps = pluginLinkProps(link.url);
+            return (
+              <a
+                key={`open-record-${link.key}`}
+                role="menuitem"
+                data-testid="sidebar-context-menu-open-link"
+                className={MENU_ITEM}
+                {...linkProps}
+                onClick={(e) => {
+                  linkProps.onClick(e);
+                  onClose?.();
+                }}
+              >
+                <span className="flex shrink-0 [&>*]:size-4 max-md:[&>*]:size-[18px]" aria-hidden="true">
+                  {icon(ExternalLink)}
+                </span>
+                <span className="min-w-0 flex-1 truncate">
+                  Open in {link.provider}
+                  {link.label ? `: ${link.label}` : ""} ↗
+                </span>
+              </a>
+            );
+          }),
         ],
         [
           item("stop", { label: "Stop", testId: "sidebar-context-menu-stop", glyph: icon(CircleStop) }),

@@ -8,6 +8,7 @@ import { DynamicIcon, iconNames } from "lucide-react/dynamic";
 const AnyIcon = DynamicIcon as ComponentType<LucideProps & { name: string }>;
 
 import type { PluginUiEntry, PluginUiSlot, PluginUiTone } from "./api";
+import { isAllowedHref } from "./pluginHref";
 
 // `DynamicIcon` lazy-loads each icon; unknown names resolve to undefined.
 const VALID = new Set<string>(iconNames);
@@ -166,6 +167,42 @@ export function compareSortValues(
   else if (typeof a === "string" && typeof b === "string") cmp = a.localeCompare(b);
   else cmp = typeof a === "number" ? -1 : 1;
   return direction === "desc" ? -cmp : cmp;
+}
+
+export interface SessionRecordLink {
+  key: string;
+  url: string;
+  provider: string;
+  label: string;
+}
+
+/** Links carried by a Session's `row-badge` and `row-column` entries, in snapshot order and deduplicated by href. */
+export function sessionRecordLinks(entries: PluginUiEntry[], sessionId: string | undefined): SessionRecordLink[] {
+  if (!sessionId) return [];
+  const out: SessionRecordLink[] = [];
+  const seen = new Set<string>();
+  const push = (entry: PluginUiEntry, href: unknown, label: unknown) => {
+    if (typeof href !== "string" || !isAllowedHref(href) || seen.has(href)) return;
+    seen.add(href);
+    const provider = (entry.plugin_name ?? "").trim() || entry.plugin_id;
+    const text = typeof label === "string" ? label.trim() : "";
+    out.push({ key: `${entry.plugin_id}:${entry.slot}:${entry.id}:${href}`, url: href, provider, label: text });
+  };
+  for (const entry of entries) {
+    if (entry.session_id !== sessionId || (entry.slot !== "row-badge" && entry.slot !== "row-column")) continue;
+    const items = Array.isArray(entry.payload.items) ? entry.payload.items : null;
+    let hasItemLink = false;
+    if (items) {
+      for (const raw of items) {
+        if (!raw || typeof raw !== "object") continue;
+        const item = raw as Record<string, unknown>;
+        if (typeof item.href === "string" && isAllowedHref(item.href)) hasItemLink = true;
+        push(entry, item.href, item.tooltip ?? item.text);
+      }
+    }
+    if (!hasItemLink) push(entry, entry.payload.href, entry.payload.tooltip ?? entry.payload.text);
+  }
+  return out;
 }
 
 export interface PluginSortSpec {

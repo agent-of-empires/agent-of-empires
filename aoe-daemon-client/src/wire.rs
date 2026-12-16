@@ -242,6 +242,22 @@ pub struct SuggestionOrigin {
     pub source_url: Option<String>,
 }
 
+/// Suggestion that started a session, with the provider's display name
+/// resolved by the Daemon for a readable link label.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+pub struct SessionSuggestion {
+    pub provider_id: String,
+    /// The provider's manifest name, falling back to `provider_id` when the
+    /// provider is no longer installed.
+    #[serde(default)]
+    pub provider_name: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct CreateSessionBody {
     pub title: Option<String>,
@@ -2198,6 +2214,10 @@ pub struct SessionResponse {
     /// badge tooltip. Only set when `monitor_active` is true.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub monitor_description: Option<String>,
+    /// Published suggestion this Session started from, so clients can link
+    /// to its associated record. Absent for other Sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<SessionSuggestion>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, JsonSchema)]

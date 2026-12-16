@@ -231,6 +231,21 @@ describe("DashboardSuggestions", () => {
     }
   });
 
+  it("links its source reference to the associated record when it is http(s)", async () => {
+    fetchSuggestions.mockResolvedValue(snap([mk(1)]));
+    const { unmount } = renderIt();
+    const link = await screen.findByTestId("suggestion-source-ref");
+    const anchor = link.querySelector("a")!;
+    expect(anchor.getAttribute("href")).toBe("https://example.test/1");
+    expect(anchor.getAttribute("target")).toBe("_blank");
+    expect(anchor.getAttribute("title")).toBe("Open in GitHub");
+    unmount();
+    fetchSuggestions.mockResolvedValue(snap([mk(2, { source_url: "javascript:alert(1)" })]));
+    renderIt();
+    await screen.findByText("Item 2");
+    expect(screen.getByTestId("suggestion-source-ref").querySelector("a")).toBeNull();
+  });
+
   it("Start runs the preset without opening the wizard; Start with changes prepares the prefill", async () => {
     fetchSuggestions.mockResolvedValue(snap([mk(1)]));
     startSuggestion.mockResolvedValue({

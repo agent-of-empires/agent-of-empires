@@ -532,6 +532,7 @@ pub async fn plugin_ui_state(
     };
     body["pages"] = json!(pages);
     mark_lazy_panes(&mut body);
+    annotate_entry_plugin_names(&mut body);
     // The snapshot is ordered, so equal state serializes to equal bytes. `no-cache` makes the browser revalidate
     // and reuse its stored body on a 304.
     let bytes = serde_json::to_vec(&body).unwrap_or_default();
@@ -577,6 +578,23 @@ fn mark_lazy_panes(body: &mut serde_json::Value) {
         if lazy {
             entry["lazy"] = json!(true);
         }
+    }
+}
+
+/// Adds each entry's plugin display name so clients can label associated-record links.
+fn annotate_entry_plugin_names(body: &mut serde_json::Value) {
+    let Some(entries) = body["entries"].as_array_mut() else {
+        return;
+    };
+    let registry = plugin::registry();
+    for entry in entries {
+        let id = entry["plugin_id"].as_str().unwrap_or_default();
+        let name = registry
+            .get(id)
+            .map(|p| p.manifest.name.as_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(id);
+        entry["plugin_name"] = json!(name);
     }
 }
 
@@ -3232,6 +3250,11 @@ id = "voice"
             ]
             .into()
         );
+        assert!(snapshot["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["plugin_name"] == "Lazy"));
 
         for (path, code) in [
             (

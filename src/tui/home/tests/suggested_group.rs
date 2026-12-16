@@ -1295,6 +1295,119 @@ fn open_in_source_is_offered_for_an_http_source_only() {
 
 #[test]
 #[serial]
+fn open_in_source_is_offered_for_a_session_started_from_a_suggestion() {
+    let mut env = create_test_env_with_sessions(1);
+    let id = env.view.instances().next().expect("fixture row").id.clone();
+    env.view.selected_session = Some(id.clone());
+    env.view
+        .suggestions_feed
+        .set_snapshot_for_test(snapshot(1, &[]));
+    env.view.mutate_instance(&id, |inst| {
+        inst.suggestion = Some(crate::session::SuggestionOrigin {
+            provider_id: "gh".into(),
+            id: "i0".into(),
+            profile: None,
+            source_url: Some("https://example.test/record".into()),
+        });
+    });
+    let commands = env.view.selected_session_source_commands();
+    let command = commands.first().expect("an entry");
+    assert_eq!(command.title, "Open in GitHub: session0");
+    assert!(matches!(
+        command.payload,
+        crate::tui::dialogs::PaletteAction::OpenLink(ref url)
+            if url == "https://example.test/record"
+    ));
+    let opened = recorded_opens(|| {
+        env.view.context_menu = Some(
+            crate::tui::dialogs::ContextMenuDialog::for_session(
+                (0, 0),
+                false,
+                None,
+                None,
+                false,
+                None,
+            )
+            .with_source_links([(
+                "Open in GitHub".to_string(),
+                "https://example.test/record".to_string(),
+            )]),
+        );
+        env.view
+            .dispatch_context_menu_action(crate::tui::dialogs::ContextMenuAction::OpenSource(0));
+    });
+    assert_eq!(opened, ["https://example.test/record"]);
+
+    env.view.mutate_instance(&id, |inst| {
+        inst.suggestion.as_mut().expect("origin").source_url = Some("javascript:alert(1)".into());
+    });
+    assert!(env.view.selected_session_source_commands().is_empty());
+}
+
+#[test]
+#[serial]
+fn open_in_source_is_offered_for_plugin_row_status_links() {
+    let mut env = create_test_env_with_sessions(1);
+    let id = env.view.instances().next().expect("fixture row").id.clone();
+    env.view.selected_session = Some(id.clone());
+    env.view
+        .suggestions_feed
+        .set_snapshot_for_test(snapshot(1, &[]));
+    env.view.plugin_ui.snapshot = serde_json::from_value(serde_json::json!({
+        "entries": [
+            {"plugin_id":"gh","slot":"row-badge","id":"pr","session_id": id,
+             "payload":{"items":[{"text":"⇄","href":"https://example.test/pr/42","tooltip":"PR #42"}]}},
+            {"plugin_id":"linear","slot":"row-column","id":"issue","session_id": id,
+             "payload":{"text":"In Progress","href":"https://example.test/issue/7","tooltip":"ENG-7"}}
+        ],
+        "notifications": []
+    }))
+    .unwrap();
+
+    let commands = env.view.selected_session_source_commands();
+    assert_eq!(commands.len(), 2);
+    assert_eq!(commands[0].title, "Open in GitHub: PR #42");
+    assert!(matches!(
+        commands[0].payload,
+        crate::tui::dialogs::PaletteAction::OpenLink(ref url)
+            if url == "https://example.test/pr/42"
+    ));
+    assert_eq!(commands[1].title, "Open in linear: ENG-7");
+    assert!(matches!(
+        commands[1].payload,
+        crate::tui::dialogs::PaletteAction::OpenLink(ref url)
+            if url == "https://example.test/issue/7"
+    ));
+
+    let opened = recorded_opens(|| {
+        env.view.context_menu = Some(
+            crate::tui::dialogs::ContextMenuDialog::for_session(
+                (0, 0),
+                false,
+                None,
+                None,
+                false,
+                None,
+            )
+            .with_source_links([
+                (
+                    "Open in GitHub: PR #42".to_string(),
+                    "https://example.test/pr/42".to_string(),
+                ),
+                (
+                    "Open in linear: ENG-7".to_string(),
+                    "https://example.test/issue/7".to_string(),
+                ),
+            ]),
+        );
+        env.view
+            .dispatch_context_menu_action(crate::tui::dialogs::ContextMenuAction::OpenSource(1));
+    });
+    assert_eq!(opened, ["https://example.test/issue/7"]);
+}
+
+#[test]
+#[serial]
 fn the_full_view_palette_opens_the_selected_source_and_esc_returns_to_the_view() {
     let (mut env, _requests) = expanded_env(2);
     env.view.focus_suggestions();

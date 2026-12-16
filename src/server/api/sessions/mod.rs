@@ -17,9 +17,9 @@ use crate::daemon::{
     CleanupDefaults, ContextResumeAvailability, ContextResumeIndeterminateReason,
     ContextResumeUnavailableReason, CreateSessionBody, DeleteSessionBody, ListSessionsQuery,
     PendingApproval, PlanSummary, PurgeOutcome, ReclaimOwnershipBody, SessionResponse,
-    TrashSessionBody, Tristate, UpdateArchiveBody, UpdateDiffBaseBody, UpdateGroupBody,
-    UpdateIgnoredBody, UpdateMcpAccessBody, UpdateNotificationsBody, UpdatePinBody,
-    UpdateSnoozeBody, UpdateUnreadBody, WorkspaceRepoSummary,
+    SessionSuggestion, TrashSessionBody, Tristate, UpdateArchiveBody, UpdateDiffBaseBody,
+    UpdateGroupBody, UpdateIgnoredBody, UpdateMcpAccessBody, UpdateNotificationsBody,
+    UpdatePinBody, UpdateSnoozeBody, UpdateUnreadBody, WorkspaceRepoSummary,
 };
 use aoe_daemon_client::ResolveAccessRequestBody;
 

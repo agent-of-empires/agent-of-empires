@@ -11,7 +11,7 @@
 //! filtering / tone-mapping is unit-testable without a daemon.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use aoe_plugin_api::UiSlot;
 use ratatui::style::{Color, Modifier, Style};
@@ -217,6 +217,65 @@ pub fn session_row_statuses<'a>(
                 });
             item_statuses.chain(fallback)
         })
+}
+
+/// An http(s) link carried by a Session's row-badge or row-column status entry.
+pub struct SessionRowLink {
+    pub plugin_id: String,
+    pub url: String,
+    /// The item's tooltip or text, empty when it has neither.
+    pub label: String,
+}
+
+/// Openable http(s) links from the Session's row-badge and row-column entries,
+/// in snapshot order and deduplicated by URL. Item links replace a top-level
+/// link, matching the web's badge link resolution.
+pub fn session_row_links(snapshot: &UiSnapshot, session_id: &str) -> Vec<SessionRowLink> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in &snapshot.entries {
+        if entry.session_id.as_deref() != Some(session_id)
+            || !matches!(entry.slot, UiSlot::RowBadge | UiSlot::RowColumn)
+        {
+            continue;
+        }
+        let mut push = |href: Option<&Value>, label: Option<&Value>| {
+            let Some(href) = href.and_then(Value::as_str) else {
+                return;
+            };
+            if !crate::util::is_http_url(href) || !seen.insert(href.to_string()) {
+                return;
+            }
+            let label = label
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|label| !label.is_empty())
+                .unwrap_or_default()
+                .to_string();
+            out.push(SessionRowLink {
+                plugin_id: entry.plugin_id.clone(),
+                url: href.to_string(),
+                label,
+            });
+        };
+        if let Some(items) = entry.payload.get("items").and_then(Value::as_array) {
+            for item in items {
+                push(
+                    item.get("href"),
+                    item.get("tooltip").or_else(|| item.get("text")),
+                );
+            }
+        } else {
+            push(
+                entry.payload.get("href"),
+                entry
+                    .payload
+                    .get("tooltip")
+                    .or_else(|| entry.payload.get("text")),
+            );
+        }
+    }
+    out
 }
 
 fn row_badge_presentation(payload: &Value, uses_text: bool) -> BadgePresentation {
@@ -972,6 +1031,42 @@ mod tests {
                     "In Progress",
                     Some(Tone::Info),
                     BadgePresentation::Text
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn session_row_links_reads_badges_and_columns_for_exact_session() {
+        let snap = snapshot(
+            json!([
+                {"plugin_id":"gh","slot":"row-badge","id":"pr","session_id":"s1","payload":{"items":[
+                    {"text":"\u{21c4}","href":"https://example.test/pr/1","tooltip":"PR #1"},
+                    {"text":"\u{2713}","href":"https://example.test/pr/1"},
+                    {"text":"bad","href":"javascript:alert(1)"}
+                ]}},
+                {"plugin_id":"linear","slot":"row-column","id":"issue","session_id":"s1","payload":{"text":"In Progress","href":"https://example.test/issue/2","tooltip":"ENG-42"}},
+                {"plugin_id":"gh","slot":"row-badge","id":"pr","session_id":"s2","payload":{"text":"other","href":"https://example.test/pr/9"}},
+                {"plugin_id":"gh","slot":"row-badge","id":"global","payload":{"text":"global","href":"https://example.test/global"}}
+            ]),
+            json!([]),
+        );
+        let got: Vec<_> = session_row_links(&snap, "s1")
+            .into_iter()
+            .map(|link| (link.plugin_id, link.url, link.label))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    "gh".to_string(),
+                    "https://example.test/pr/1".to_string(),
+                    "PR #1".to_string()
+                ),
+                (
+                    "linear".to_string(),
+                    "https://example.test/issue/2".to_string(),
+                    "ENG-42".to_string()
                 ),
             ]
         );

@@ -4939,6 +4939,7 @@ impl HomeView {
                 Item::Suggested { .. } => {}
             }
         }
+        entries.extend(self.selected_session_source_commands());
 
         // Tool session entries, sorted by name for stable palette ordering
         // (matches the tool picker dialog's alphabetical order).
@@ -6192,7 +6193,15 @@ impl HomeView {
                 );
                 match &self.flat_items[idx] {
                     super::Item::Session { id, .. } => match self.get_instance(id) {
-                        Some(inst) => menu.with_mcp_access(id, inst.mcp_access),
+                        Some(inst) => {
+                            let links = self
+                                .session_source_links(inst)
+                                .into_iter()
+                                .map(|link| (link.menu_label(), link.url))
+                                .collect::<Vec<_>>();
+                            menu.with_mcp_access(id, inst.mcp_access)
+                                .with_source_links(links)
+                        }
                         None => menu,
                     },
                     _ => menu,
@@ -6259,6 +6268,13 @@ impl HomeView {
             .as_ref()
             .and_then(ContextMenuDialog::reach_target)
             .map(str::to_owned);
+        let source_url = match action {
+            ContextMenuAction::OpenSource(index) => menu
+                .as_ref()
+                .and_then(|menu| menu.source_url(index))
+                .map(str::to_owned),
+            _ => None,
+        };
         if let Some(target) = menu.as_ref().and_then(ContextMenuDialog::session_target) {
             let valid = target
                 .epoch
@@ -6344,6 +6360,11 @@ impl HomeView {
                 }
             }
             ContextMenuAction::Fork => self.open_fork_from_selection(),
+            ContextMenuAction::OpenSource(_) => {
+                if let Some(url) = source_url {
+                    self.open_link(&url);
+                }
+            }
             ContextMenuAction::SwitchView => self.prompt_switch_view_for_selected(),
             ContextMenuAction::OpenSortPicker => self.show_sort_picker(),
             ContextMenuAction::AddProject => self.open_add_project_for_selected(),

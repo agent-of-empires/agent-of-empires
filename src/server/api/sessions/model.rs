@@ -254,6 +254,14 @@ pub(super) fn session_response_from_instance_with_plan(
             .as_ref()
             .map(|w| w.created_at.to_rfc3339()),
         workspace_cleanup_on_delete: inst.workspace_info.as_ref().map(|w| w.cleanup_on_delete),
+        suggestion: inst.suggestion.as_ref().map(|origin| SessionSuggestion {
+            provider_id: origin.provider_id.clone(),
+            provider_name: crate::plugin::suggestions::provider_name(&origin.provider_id)
+                .unwrap_or_else(|| origin.provider_id.clone()),
+            id: origin.id.clone(),
+            profile: origin.profile.clone(),
+            source_url: origin.source_url.clone(),
+        }),
         warnings: Vec::new(),
         plan_summary,
         next_wakeup_at,

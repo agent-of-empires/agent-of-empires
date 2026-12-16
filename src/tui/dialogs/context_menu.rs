@@ -26,6 +26,8 @@ pub enum ContextMenuAction {
     NewFromSelection,
     /// Fork the session into an independent one resuming its conversation.
     Fork,
+    /// Open the Session's associated record at the given index in the browser.
+    OpenSource(usize),
     /// Flip the persisted view between structured (ACP) and tmux terminal.
     /// Confirmed first, since the swap destroys in-flight history.
     SwitchView,
@@ -77,7 +79,7 @@ pub struct SessionMenuTarget {
 }
 
 pub struct ContextMenuDialog {
-    items: Vec<(ContextMenuAction, &'static str)>,
+    items: Vec<(ContextMenuAction, String)>,
     /// The highlighted item. Opens at `Some(0)` so Enter submits the first
     /// item, but hover clears it to `None` once the cursor leaves every row.
     highlight: Option<usize>,
@@ -89,6 +91,8 @@ pub struct ContextMenuDialog {
     session_target: Option<SessionMenuTarget>,
     /// The session whose row opened the menu, which the reach row acts on.
     reach_target: Option<String>,
+    /// The associated records `OpenSource` can open, in menu order.
+    source_urls: Vec<String>,
 }
 
 /// The menu item at `(col, row)`, or `None` on any border, past the last item,
@@ -127,7 +131,7 @@ impl ContextMenuDialog {
         switch_view: Option<bool>,
     ) -> Self {
         let archive_label = if is_archived { "Unarchive" } else { "Archive" };
-        let mut items = vec![
+        let mut items: Vec<(ContextMenuAction, &'static str)> = vec![
             (ContextMenuAction::NewFromSelection, "New Session"),
             (ContextMenuAction::Rename, "Rename"),
             (ContextMenuAction::ToggleArchive, archive_label),
@@ -180,14 +184,16 @@ impl ContextMenuDialog {
             .iter()
             .position(|(action, _)| *action == ContextMenuAction::SwitchView)
             .unwrap_or(self.items.len());
-        self.items
-            .insert(at, (ContextMenuAction::SetMcpAccess(next), label));
+        self.items.insert(
+            at,
+            (ContextMenuAction::SetMcpAccess(next), label.to_string()),
+        );
         if matches!(level, McpAccess::Profile | McpAccess::Full) {
             self.items.insert(
                 at + 1,
                 (
                     ContextMenuAction::SetMcpAccess(McpAccess::Tree),
-                    "AoE tools reach: set to own tree",
+                    "AoE tools reach: set to own tree".to_string(),
                 ),
             );
         }
@@ -201,9 +207,21 @@ impl ContextMenuDialog {
                 at,
                 (
                     ContextMenuAction::SetMcpAccess(McpAccess::Inherit),
-                    "AoE tools reach: inherit",
+                    "AoE tools reach: inherit".to_string(),
                 ),
             );
+        }
+        self
+    }
+
+    /// Adds rows that open the Session's associated records. Each pair is
+    /// `(label, url)`.
+    pub fn with_source_links(mut self, links: impl IntoIterator<Item = (String, String)>) -> Self {
+        for (label, url) in links {
+            let index = self.source_urls.len();
+            self.source_urls.push(url);
+            self.items
+                .push((ContextMenuAction::OpenSource(index), label));
         }
         self
     }
@@ -246,6 +264,10 @@ impl ContextMenuDialog {
         self.reach_target.as_deref()
     }
 
+    pub fn source_url(&self, index: usize) -> Option<&str> {
+        self.source_urls.get(index).map(String::as_str)
+    }
+
     pub fn is_read_only_session_menu(&self) -> bool {
         self.items.iter().all(|(action, _)| {
             matches!(
@@ -254,6 +276,7 @@ impl ContextMenuDialog {
                     | ContextMenuAction::Delete
                     | ContextMenuAction::RetryTrash
                     | ContextMenuAction::NewSession
+                    | ContextMenuAction::OpenSource(_)
                     | ContextMenuAction::OpenSortPicker
                     | ContextMenuAction::OpenGroupPicker
             )
@@ -330,12 +353,16 @@ impl ContextMenuDialog {
 
     fn new(anchor: (u16, u16), items: Vec<(ContextMenuAction, &'static str)>) -> Self {
         Self {
-            items,
+            items: items
+                .into_iter()
+                .map(|(action, label)| (action, label.to_string()))
+                .collect(),
             highlight: Some(0),
             anchor,
             last_area: Rect::default(),
             session_target: None,
             reach_target: None,
+            source_urls: Vec::new(),
         }
     }
 
@@ -357,7 +384,7 @@ impl ContextMenuDialog {
     /// (action, label) pairs, so a test can assert which menu opened without
     /// rendering.
     #[cfg(test)]
-    pub fn items_for_test(&self) -> &[(ContextMenuAction, &'static str)] {
+    pub fn items_for_test(&self) -> &[(ContextMenuAction, String)] {
         &self.items
     }
 
@@ -565,8 +592,36 @@ mod tests {
         menu
     }
 
-    fn labels(menu: &ContextMenuDialog) -> Vec<&'static str> {
-        menu.items_for_test().iter().map(|(_, l)| *l).collect()
+    fn labels(menu: &ContextMenuDialog) -> Vec<String> {
+        menu.items_for_test()
+            .iter()
+            .map(|(_, l)| l.clone())
+            .collect()
+    }
+
+    #[test]
+    fn source_link_rows_append_open_in_provider() {
+        let menu = session().with_source_links([
+            (
+                "Open in GitHub".to_string(),
+                "https://example.test/record".to_string(),
+            ),
+            (
+                "Open in Linear: ENG-1".to_string(),
+                "https://example.test/linear/1".to_string(),
+            ),
+        ]);
+        assert_eq!(menu.source_url(0), Some("https://example.test/record"));
+        assert_eq!(menu.source_url(1), Some("https://example.test/linear/1"));
+        assert_eq!(menu.source_url(2), None);
+        let items = menu.items_for_test();
+        assert_eq!(
+            &items[items.len() - 2..],
+            [
+                (A::OpenSource(0), "Open in GitHub".to_string()),
+                (A::OpenSource(1), "Open in Linear: ENG-1".to_string()),
+            ]
+        );
     }
 
     #[test]
@@ -586,12 +641,11 @@ mod tests {
     fn the_reach_row_names_the_level_it_steps_to() {
         use aoe_daemon_client::McpAccess;
         let reach_rows = |level| {
-            session()
-                .with_mcp_access("sess", level)
-                .items_for_test()
+            let menu = session().with_mcp_access("sess", level);
+            menu.items_for_test()
                 .iter()
                 .filter(|(action, _)| matches!(action, A::SetMcpAccess(_)))
-                .copied()
+                .map(|(action, label)| (*action, label.clone()))
                 .collect::<Vec<_>>()
         };
         for (level, next, label) in [
@@ -617,7 +671,7 @@ mod tests {
             ),
         ] {
             let rows = reach_rows(level);
-            assert_eq!(rows[0], (A::SetMcpAccess(next), label));
+            assert_eq!(rows[0], (A::SetMcpAccess(next), label.to_string()));
             let direct: Vec<_> = rows[1..].iter().map(|(action, _)| *action).collect();
             let expected: Vec<_> = match level {
                 McpAccess::Inherit => vec![],
@@ -644,7 +698,7 @@ mod tests {
                 None,
             ))
         };
-        let cases: &[(&str, Vec<&str>, Vec<&str>)] = &[
+        let cases: &[(&str, Vec<String>, Vec<&str>)] = &[
             (
                 "active session",
                 session_rows(Some(false), None, false),
@@ -739,7 +793,8 @@ mod tests {
             ),
         ];
         for (name, got, want) in cases {
-            assert_eq!(got, want, "{name}");
+            let got: Vec<&str> = got.iter().map(String::as_str).collect();
+            assert_eq!(got.as_slice(), want.as_slice(), "{name}");
         }
 
         // The group menu's actions differ from its labels; the session menu's
@@ -778,8 +833,10 @@ mod tests {
             ))
         };
         assert!(!rows(None).iter().any(|l| l.starts_with("Switch to")));
-        assert!(rows(Some(false)).contains(&"Switch to structured"));
-        assert!(rows(Some(true)).contains(&"Switch to terminal"));
+        assert!(rows(Some(false))
+            .iter()
+            .any(|l| l == "Switch to structured"));
+        assert!(rows(Some(true)).iter().any(|l| l == "Switch to terminal"));
     }
 
     #[test]

@@ -137,6 +137,8 @@ struct RowColumnPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tooltip: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    href: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     sort_value: Option<SortValue>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     filter_values: Vec<String>,
@@ -1020,6 +1022,13 @@ mod tests {
                     {"icon": "git-pull-request-arrow", "tone": "success", "href": "https://x/pr/1", "tooltip": "PR #1"},
                     {"icon": "git-pull-request-draft", "tone": "warn"}
                 ]}),
+                true,
+            ),
+            (
+                "row column accepts an href",
+                UiSlot::RowColumn,
+                Some("s1"),
+                json!({"text": "In Progress", "href": "https://linear.app/issue/1"}),
                 true,
             ),
             (

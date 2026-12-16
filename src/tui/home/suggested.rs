@@ -8,6 +8,24 @@ use crate::tui::dialogs::{PaletteAction, PaletteCommand, PaletteGroup};
 use crate::tui::styles::Theme;
 use crate::tui::suggestions::SuggestionsView;
 
+/// An associated record link shown in a Session's row menu and command palette.
+pub(super) struct SessionSourceLink {
+    pub provider: String,
+    /// The record's own label from a plugin status item, empty for a suggestion source.
+    pub label: String,
+    pub url: String,
+}
+
+impl SessionSourceLink {
+    pub(super) fn menu_label(&self) -> String {
+        if self.label.is_empty() || self.label == self.url {
+            format!("Open in {}", self.provider)
+        } else {
+            format!("Open in {}: {}", self.provider, self.label)
+        }
+    }
+}
+
 impl HomeView {
     /// Appends the Suggested row when the daemon's "Show in the sidebar" pref
     /// is on. Absent with nothing to list, unless a provider failed, so its
@@ -161,6 +179,80 @@ impl HomeView {
             let path = crate::session::archived_project_sub_path(&super::project_group_key(inst));
             self.project_group_collapsed.insert(path, false);
         }
+    }
+
+    /// Associated record links for `inst`: its suggestion source first, then
+    /// links carried by its row-badge and row-column plugin status entries.
+    pub(super) fn session_source_links(&self, inst: &Instance) -> Vec<SessionSourceLink> {
+        let mut links = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        if let Some(origin) = inst.suggestion.as_ref() {
+            if let Some(url) = origin
+                .source_url
+                .as_deref()
+                .filter(|url| crate::util::is_http_url(url))
+            {
+                seen.insert(url.to_owned());
+                links.push(SessionSourceLink {
+                    provider: self.suggestions_feed.provider_label(&origin.provider_id),
+                    label: String::new(),
+                    url: url.to_owned(),
+                });
+            }
+        }
+        for link in crate::tui::plugin_ui::session_row_links(&self.plugin_ui.snapshot, &inst.id) {
+            if !seen.insert(link.url.clone()) {
+                continue;
+            }
+            links.push(SessionSourceLink {
+                provider: self.plugin_source_label(&link.plugin_id),
+                label: crate::tui::suggestions::plain_line(&link.label),
+                url: link.url,
+            });
+        }
+        links
+    }
+
+    /// Display name for a plugin's row status links, sanitized for one line.
+    fn plugin_source_label(&self, plugin_id: &str) -> String {
+        let fallback = crate::tui::suggestions::plain_line(plugin_id);
+        let known = self.suggestions_feed.provider_label(plugin_id);
+        if known != fallback {
+            return known;
+        }
+        crate::plugin::suggestions::provider_name(plugin_id)
+            .map(|name| crate::tui::suggestions::plain_line(&name))
+            .filter(|name| !name.is_empty())
+            .unwrap_or(fallback)
+    }
+
+    /// "Open in <provider>" palette commands for the selected Session's
+    /// associated records.
+    pub(super) fn selected_session_source_commands(&self) -> Vec<PaletteCommand> {
+        let Some(id) = self.selected_session.as_deref() else {
+            return Vec::new();
+        };
+        let Some(inst) = self.get_instance(id) else {
+            return Vec::new();
+        };
+        self.session_source_links(inst)
+            .into_iter()
+            .map(|link| {
+                let detail = if link.label.is_empty() || link.label == link.url {
+                    inst.title.as_str()
+                } else {
+                    link.label.as_str()
+                };
+                PaletteCommand {
+                    id: "open-session-source",
+                    title: format!("Open in {}: {}", link.provider, detail),
+                    group: PaletteGroup::Actions,
+                    keywords: vec!["open", "link", "source", "record", "browser", "session"],
+                    hotkey: String::new(),
+                    payload: PaletteAction::OpenLink(link.url),
+                }
+            })
+            .collect()
     }
 
     /// "Open in <provider>" for a suggestion, when its `source_url` is openable.

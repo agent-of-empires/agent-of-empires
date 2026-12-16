@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { Archive, Hourglass, Moon, Pencil, Sparkles, WrenchOff } from "lucide-react";
+import { Archive, ExternalLink, Hourglass, Moon, Pencil, Sparkles, WrenchOff } from "lucide-react";
 import type { ContextResumeAvailability, SessionResponse, Workspace } from "../../lib/types";
 import { useHasDraftForSessions } from "../../lib/acpDrafts";
 import { useQueuedCounts } from "../../hooks/useAcpQueueCount";
@@ -145,6 +145,21 @@ export function RowTrailingBadges({ workspace, model }: { workspace: Workspace; 
         >
           [{rowTag.content}]
         </span>
+      )}
+      {model.sourceLink && (
+        <a
+          href={model.sourceLink.url}
+          target="_blank"
+          rel="noopener noreferrer"
+          data-testid="sidebar-session-source-link"
+          title={`Open in ${model.sourceLink.provider}`}
+          aria-label={`Open in ${model.sourceLink.provider}`}
+          onClick={(e) => e.stopPropagation()}
+          className={`${CHIP} gap-0.5 border-sky-700/40 bg-sky-950/30 font-medium text-sky-300 hover:bg-sky-900/50`}
+        >
+          <ExternalLink aria-hidden="true" className="h-3 w-3" />
+          <span className="hidden sm:inline">{model.sourceLink.provider}</span>
+        </a>
       )}
       {hasDraft && (
         <span title="Unsent draft" aria-label="Unsent draft" className="inline-flex shrink-0">

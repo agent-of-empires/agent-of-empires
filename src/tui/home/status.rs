@@ -616,6 +616,14 @@ impl HomeView {
                     })?
             };
             instance.title.clone_from(&row.title);
+            if let Some(suggestion) = row.suggestion.as_ref() {
+                instance.suggestion = Some(crate::session::SuggestionOrigin {
+                    provider_id: suggestion.provider_id.clone(),
+                    id: suggestion.id.clone(),
+                    profile: suggestion.profile.clone(),
+                    source_url: suggestion.source_url.clone(),
+                });
+            }
             instance.project_path.clone_from(&row.project_path);
             instance.source_profile.clone_from(&row.profile);
             instance.group_path.clone_from(&row.group_path);

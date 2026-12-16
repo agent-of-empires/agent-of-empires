@@ -8,6 +8,13 @@ import { OPEN_SESSION_EVENT } from "../../lib/sessionRoute";
 import { clearPendingSwitchAccount, getPendingSwitchAccount } from "../../lib/switchAccountTrigger";
 import { OPEN_SWITCH_AGENT_EVENT, consumePendingSwitchAgent } from "../../lib/switchAgentTrigger";
 import { appEscape, firstRequest, makeSession, makeWorkspace, openRowMenu, renderRow, stubFetch } from "./fixtures";
+import type { PluginUiEntry } from "../../lib/api";
+
+const { pluginEntriesRef } = vi.hoisted(() => ({ pluginEntriesRef: { current: [] as PluginUiEntry[] } }));
+vi.mock("../../lib/pluginUiContext", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../lib/pluginUiContext")>();
+  return { ...actual, usePluginUiEntries: () => pluginEntriesRef.current };
+});
 
 const ws = (over: Partial<SessionResponse> = {}) => makeWorkspace("w", [makeSession(over)]);
 const PAST = "2026-01-01T00:00:00Z";
@@ -18,6 +25,7 @@ const click = (id: string) => fireEvent.click(screen.getByTestId(id));
 
 let fetchSpy: ReturnType<typeof stubFetch>;
 beforeEach(() => {
+  pluginEntriesRef.current = [];
   fetchSpy = stubFetch();
 });
 afterEach(() => {
@@ -80,6 +88,79 @@ describe("SessionRow chips", () => {
       ws({ view: "structured", rate_limit: { status: "limited", resets_at: "2099-01-01T00:00:00Z", kind: "usage" } }),
     );
     expect(screen.getByTitle(/Rate-limited/)).not.toBeNull();
+  });
+});
+
+describe("SessionRow source link", () => {
+  const suggestion = {
+    provider_id: "github",
+    provider_name: "GitHub",
+    id: "issue-1",
+    source_url: "https://github.com/acme/repo/issues/1",
+  };
+
+  it("links the provider chip to the associated record without activating the row", () => {
+    const onActivate = vi.fn();
+    renderRow(ws({ suggestion }), { onActivate });
+    const link = testId("sidebar-session-source-link")!;
+    expect(link.getAttribute("href")).toBe(suggestion.source_url);
+    expect(link.getAttribute("target")).toBe("_blank");
+    expect(link.getAttribute("title")).toBe("Open in GitHub");
+    expect(link.getAttribute("aria-label")).toBe("Open in GitHub");
+    fireEvent.click(link);
+    expect(onActivate).not.toHaveBeenCalled();
+  });
+
+  it("offers the record in the row menu and omits links that are not http(s)", () => {
+    openRowMenu(ws({ suggestion }));
+    const item = testId("sidebar-context-menu-open-source")!;
+    expect(item.getAttribute("href")).toBe(suggestion.source_url);
+    expect(item.getAttribute("target")).toBe("_blank");
+    expect(item.textContent).toContain("Open in GitHub");
+    cleanup();
+    openRowMenu(ws({ suggestion: { ...suggestion, source_url: "javascript:alert(1)" } }));
+    expect(testId("sidebar-session-source-link")).toBeNull();
+    expect(testId("sidebar-context-menu-open-source")).toBeNull();
+  });
+
+  it("offers links carried by plugin row status entries in the row menu", () => {
+    pluginEntriesRef.current = [
+      {
+        plugin_id: "acme.linear",
+        plugin_name: "Linear",
+        slot: "row-badge",
+        id: "issue",
+        session_id: "s1",
+        payload: { items: [{ text: "◐", tooltip: "ENG-42", href: "https://linear.app/acme/issue/ENG-42" }] },
+      },
+      {
+        plugin_id: "acme.reminder",
+        plugin_name: "Reminders",
+        slot: "row-column",
+        id: "due",
+        session_id: "s1",
+        payload: { text: "Today", href: "https://reminders.example/1" },
+      },
+    ] as PluginUiEntry[];
+    openRowMenu(ws());
+    const linear = screen.getByRole("menuitem", { name: /Open in Linear: ENG-42/ });
+    expect(linear.getAttribute("href")).toBe("https://linear.app/acme/issue/ENG-42");
+    expect(linear.getAttribute("target")).toBe("_blank");
+    const reminder = screen.getByRole("menuitem", { name: /Open in Reminders: Today/ });
+    expect(reminder.getAttribute("href")).toBe("https://reminders.example/1");
+    cleanup();
+    pluginEntriesRef.current = [
+      {
+        plugin_id: "acme.linear",
+        plugin_name: "Linear",
+        slot: "row-badge",
+        id: "issue",
+        session_id: "s1",
+        payload: { text: "◐", href: "javascript:alert(1)" },
+      },
+    ] as PluginUiEntry[];
+    openRowMenu(ws());
+    expect(screen.queryByRole("menuitem", { name: /Open in Linear/ })).toBeNull();
   });
 });
 
