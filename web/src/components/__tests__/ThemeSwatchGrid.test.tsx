@@ -7,9 +7,13 @@ import { ThemeSwatchGrid } from "../ThemeSwatchGrid";
 const projection = (background: string, accent: string) => ({
   web: { cssVars: { "--color-surface-900": background, "--color-brand-500": accent, "--color-surface-800": "#000" } },
 });
+// A name's length picks its background, which stays a valid colour up to nine characters; longer names get their own.
+const BACKGROUND: Record<string, string> = { "line\nbreak": "#0a7d5c" };
 const fetchResolvedTheme = vi.fn((name: string) =>
   Promise.resolve(
-    name.startsWith("broken") ? null : projection(`#${name.length}0${name.length}0${name.length}0`, "#f59e0b"),
+    name.startsWith("broken")
+      ? null
+      : projection(BACKGROUND[name] ?? `#${name.length}0${name.length}0${name.length}0`, "#f59e0b"),
   ),
 );
 vi.mock("../../lib/api", () => ({ fetchResolvedTheme: (name: string) => fetchResolvedTheme(name) }));
@@ -125,6 +129,19 @@ describe("ThemeSwatchGrid", () => {
     ]);
     expect(box.className).toContain("h-10");
     expect(fetchResolvedTheme).toHaveBeenCalledWith("paint");
+  });
+
+  it("fetches and paints a theme whose name holds a newline by its whole name", async () => {
+    mount(["line\nbreak", "solo"], "solo");
+    const box = Array.from(document.querySelectorAll<HTMLElement>("[data-theme-swatch]")).find(
+      (b) => b.dataset.themeSwatch === "line\nbreak",
+    )!;
+    await waitFor(() => expect(box.dataset.loading).toBeUndefined());
+    expect([box.style.getPropertyValue("--swatch-bg"), box.style.getPropertyValue("--swatch-accent")]).toEqual([
+      "#0a7d5c",
+      "#f59e0b",
+    ]);
+    expect(fetchResolvedTheme.mock.calls.map(([name]) => name).sort()).toEqual(["line\nbreak", "solo"]);
   });
 
   it("fetches a theme's colors once across renders and grids, and retries one that failed", async () => {

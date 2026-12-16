@@ -125,23 +125,30 @@ test("a phone shows the tabs in the title's pill, the rest behind +N", async ({ 
   await expect(page.getByTestId("topbar-menu")).toBeInViewport({ ratio: 1 });
 });
 
-test("focus stays in the tabs when +N goes, and when the bar moves across the phone breakpoint", async ({ page }) => {
-  const { tab } = await openDesks(page, { width: 768, height: 600 }, "header");
+test("a focused item of the +N menu hands its focus to the tab once all fit", async ({ page }) => {
+  const { tab } = await openDesks(page, { width: 768, height: 600 });
+  // Its long title leaves no room for every tab.
+  await tab("Documentation desk").click();
   const more = page.getByRole("button", { name: /more tab/ });
   await more.click();
   await page.getByRole("menuitem", { name: "Manage desks" }).focus();
   await page.setViewportSize({ width: 1600, height: 600 });
   await expect(more).toHaveCount(0);
   await expect(tab("Manage desks")).toBeFocused();
-
-  const row = page.getByTestId("plugin-page-header");
-  await tab("Build desk").click();
-  for (const width of [767, 768, 390, 1280]) {
-    await page.setViewportSize({ width, height: 600 });
-    await expect(row).toHaveCount(width < 768 ? 1 : 0);
-    await expect(tab("Build desk"), `at ${width}px`).toBeFocused();
-  }
 });
+
+for (const placement of ["sidebar", "header"]) {
+  test(`a ${placement} page's focused tab keeps its focus across the phone breakpoint`, async ({ page }) => {
+    const { tab } = await openDesks(page, { width: 1280, height: 600 }, placement);
+    await tab("Build desk").click();
+    for (const width of [767, 768, 390, 1280]) {
+      await page.setViewportSize({ width, height: 600 });
+      // A phone's bar is the only one drawn as a pill.
+      await expect(page.locator("[data-page-tabs] .float-control")).toHaveCount(width < 768 ? 1 : 0);
+      await expect(tab("Build desk"), `at ${width}px`).toBeFocused();
+    }
+  });
+}
 
 test("a header page has its tabs after Back, and in its own title row on a phone", async ({ page }) => {
   const { tablist, picks } = await openDesks(page, { width: 1280, height: 600 }, "header");

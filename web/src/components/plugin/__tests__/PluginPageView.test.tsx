@@ -438,6 +438,7 @@ describe("PluginPageView", () => {
         link: null,
         inputBridge: true,
         headerTabs: true,
+        inlineMedia: true,
         workerRequests: true,
       },
     });
@@ -1192,11 +1193,10 @@ describe("PluginPageView", () => {
         expect(document.activeElement).toBe(selectedTab());
       }
       frame.focus();
-      move(false);
-      expect(document.activeElement).toBe(frame);
-      act(() => frame.blur());
-      move(true);
-      expect(document.activeElement).toBe(document.body);
+      for (const wide of [false, true]) {
+        move(wide);
+        expect(document.activeElement).toBe(frame);
+      }
     });
 
     it("leave focus alone when the page takes them away and asks again", async () => {

@@ -205,6 +205,9 @@ struct PanePayload {
     icon: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     footer: Option<PaneFooter>,
+    /// Where a `home-pane`'s title links to; a `pane` has no title of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    href: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -730,6 +733,9 @@ fn validate_payload(slot: UiSlot, raw: &Value) -> Result<Value, String> {
         UiSlot::Pane | UiSlot::HomePane => {
             let parsed: PanePayload =
                 serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
+            if slot == UiSlot::Pane && parsed.href.is_some() {
+                return Err("href is only supported for home panes".into());
+            }
             check_block_depth(parsed.blocks.as_deref())?;
             check_markdown_blocks(parsed.blocks.as_deref().unwrap_or_default())?;
             serde_json::to_value(parsed).map_err(|e| e.to_string())
@@ -907,6 +913,27 @@ mod tests {
                 None,
                 json!({"title": "memory", "blocks": [{"kind": "sparkline", "values": [1, 2]}]}),
                 true,
+            ),
+            (
+                "home pane title may link",
+                UiSlot::HomePane,
+                None,
+                json!({"title": "memory", "href": "/plugins/acme.kit/memory"}),
+                true,
+            ),
+            (
+                "home pane href must be a string",
+                UiSlot::HomePane,
+                None,
+                json!({"title": "memory", "href": ["/plugins/acme.kit/memory"]}),
+                false,
+            ),
+            (
+                "session pane title does not link",
+                UiSlot::Pane,
+                Some("s1"),
+                json!({"title": "memory", "href": "/plugins/acme.kit/memory"}),
+                false,
             ),
             (
                 "notification is not a stored slot",
