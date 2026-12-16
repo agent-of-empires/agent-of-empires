@@ -23,7 +23,12 @@ export function Spinner() {
 // SHEET on phones, DIALOG from md up. Tailwind only sees literal classes, so DIALOG's are spelled out under md:.
 const PANEL = `${SHEET} relative w-full flex flex-col max-h-[calc(100dvh-env(safe-area-inset-top))] max-md:pb-[env(safe-area-inset-bottom)] md:rounded-2xl md:border md:border-surface-700/60 md:bg-surface-850 md:shadow-2xl animate-slide-up`;
 
-type DivProps = HTMLAttributes<HTMLDivElement> & { ref?: Ref<HTMLDivElement>; "data-testid"?: string };
+type DivProps = HTMLAttributes<HTMLDivElement> & {
+  ref?: Ref<HTMLDivElement>;
+  "data-testid"?: string;
+  "data-no-bare-shortcuts"?: boolean;
+  "data-answers-escape"?: boolean;
+};
 
 /**
  * The dimmed overlay and panel every modal shares: centered on desktop, a bottom sheet with a grab handle on
@@ -148,6 +153,8 @@ export function Dialog({
   layer,
   onDismiss,
   dismissOn,
+  noBareShortcuts,
+  answersEscape,
   footer,
   outside,
   children,
@@ -173,6 +180,10 @@ export function Dialog({
   /** Backdrop dismissal; omitted while the dialog can't be dismissed. */
   onDismiss?: () => void;
   dismissOn?: "click" | "mousedown";
+  /** Keeps bare global shortcuts from acting behind this dialog. Escape is not one of them. */
+  noBareShortcuts?: boolean;
+  /** Escape is an answer here, so the app's Escape shortcut leaves the surface behind this dialog open. */
+  answersEscape?: boolean;
   footer?: ReactNode;
   outside?: ReactNode;
   children: ReactNode;
@@ -188,6 +199,8 @@ export function Dialog({
         "aria-labelledby": ariaLabel ? undefined : `${id}-title`,
         "aria-describedby": describedBy || undefined,
         "data-testid": testId,
+        ...(noBareShortcuts ? { "data-no-bare-shortcuts": true } : {}),
+        ...(answersEscape ? { "data-answers-escape": true } : {}),
       }}
       panelProps={{ "data-testid": panelTestId }}
       panelClassName={panelClassName}

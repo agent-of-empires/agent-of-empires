@@ -165,12 +165,17 @@ pub(crate) fn write_stub_adapter(dir: &Path, name: &str) {
         .expect("make stub adapter executable");
 }
 
-/// Puts a stub `claude-agent-acp` on the configured `environment` PATH, ahead of the
-/// inherited one, so a structured `claude` create passes the adapter check without the
-/// real adapter. Call after isolating the app dir; keep the directory alive.
+/// Puts a stub `claude` CLI on the configured `environment` PATH, ahead of the
+/// inherited one, so a structured `claude` create passes the adapter check on a host
+/// without Claude Code. It stays up, so a terminal launch of it is not an early exit.
+/// Call after isolating the app dir; keep the directory alive.
 pub(crate) fn stub_claude_adapter_on_agent_path() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt as _;
     let bin = tempfile::tempdir().expect("stub adapter dir");
-    write_stub_adapter(bin.path(), "claude-agent-acp");
+    let stub = bin.path().join("claude");
+    std::fs::write(&stub, "#!/bin/sh\nexec sleep 300\n").expect("write stub claude");
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
+        .expect("make stub claude executable");
     let path = std::env::join_paths(
         std::iter::once(bin.path().to_path_buf()).chain(
             std::env::var_os("PATH")
@@ -203,6 +208,20 @@ pub(crate) fn probing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
     )
 }
 
+/// As [`probing_container_runtime`], except inspecting a container or reading its logs is
+/// logged and answered as no such container; any other call is logged and fails.
+#[cfg(unix)]
+pub(crate) fn missing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
+    let calls = root.join("runtime-calls");
+    fake_container_runtime(
+        root,
+        &format!(
+            "case \"$*\" in --version|info|'system status') exit 0;; 'container inspect '*|'logs '*) printf '%s\\n' \"$*\" >> '{}'; echo \"Error: No such container: $*\" >&2; exit 1;; esac\n",
+            calls.display()
+        ),
+    )
+}
+
 /// As [`probing_container_runtime`], except every session container already exists, built for
 /// `agent_tool` and `running` or stopped; any other call is logged and fails.
 #[cfg(unix)]
@@ -231,6 +250,38 @@ pub(crate) fn hanging_pull_container_runtime(root: &Path) -> (EnvGuard, PathBuf)
 #[cfg(unix)]
 pub(crate) fn hanging_listing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
     hanging_container_runtime(root, "ps*")
+}
+
+/// As [`hanging_pull_container_runtime`], for inspecting a container.
+#[cfg(unix)]
+pub(crate) fn hanging_inspect_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
+    hanging_container_runtime(root, "'container inspect '*")
+}
+
+/// As [`missing_container_runtime`], except the first inspection finds the container.
+#[cfg(unix)]
+pub(crate) fn vanishing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
+    let seen = root.join("inspected-once");
+    fake_container_runtime(
+        root,
+        &format!(
+            "case \"$*\" in --version|info|'system status') exit 0;; 'container inspect '*) [ -e '{0}' ] || {{ : > '{0}'; exit 0; }}; echo \"Error: No such container: $*\" >&2; exit 1;; esac\n",
+            seen.display()
+        ),
+    )
+}
+
+/// As [`missing_container_runtime`], except an inspection waits about 250ms for a second one, and
+/// leaves a `met.*` file in `root` when it comes.
+#[cfg(unix)]
+pub(crate) fn meeting_inspect_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
+    fake_container_runtime(
+        root,
+        &format!(
+            "case \"$*\" in --version|info|'system status') exit 0;; 'container inspect '*) : > '{0}'/probe.$$; i=0; while [ $(ls '{0}' | grep -c '^probe\\.') -lt 2 ] && [ $i -lt 12 ]; do i=$((i + 1)); sleep 0.02; done; [ $i -lt 12 ] && : > '{0}'/met.$$; echo \"Error: No such container: $*\" >&2; exit 1;; esac\n",
+            root.display()
+        ),
+    )
 }
 
 /// The calls matching `verb` (a shell pattern over the arguments) are logged and then run
@@ -456,6 +507,32 @@ pub(crate) fn isolate_home(temp: &Path) -> HomeGuard {
     ])
 }
 
+/// A project directory of the test's own under `temp`, for a test whose code reads project files (`.env`, the
+/// project config): a fixed path such as `/tmp/x` reads whatever the host left there (#6628).
+pub(crate) fn project_dir(temp: &Path) -> String {
+    let dir = temp.join("project");
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.display().to_string()
+}
+
+/// Writes `profile`'s config with these custom agents, each running `<name>-cmd`.
+pub(crate) fn declare_profile_agents(profile: &str, agents: &[&str], default_tool: Option<&str>) {
+    let default_tool = default_tool
+        .map(|tool| format!("default_tool = \"{tool}\"\n"))
+        .unwrap_or_default();
+    let entries: String = agents
+        .iter()
+        .map(|agent| format!("{agent} = \"{agent}-cmd\"\n"))
+        .collect();
+    std::fs::write(
+        crate::session::get_profile_dir(profile)
+            .expect("profile dir")
+            .join("config.toml"),
+        format!("[session]\n{default_tool}\n[session.custom_agents]\n{entries}"),
+    )
+    .expect("profile config");
+}
+
 /// Captures every event emitted on the current thread until dropped.
 ///
 /// Scoped on purpose: a process-global capture subscriber serializes every
@@ -598,6 +675,48 @@ pub(crate) fn install_agent_plugin(id: &str, manifest: &str) {
     })
     .unwrap();
     crate::plugin::reload_registry();
+}
+
+/// Installs agents whose names and commands overlap: held `zzgrok-cli` runs `zzgrok`, held
+/// `zzother` runs `zzgrok-cli`, and active `zzone` and `zztwo` and held `zzdev` all run
+/// `zzshared`. "Held" ones are dev plugins, which need remote exposure to be held. Bind an
+/// isolated app directory and `crate::plugin::ReloadRegistryOnDrop` around the caller.
+pub(crate) fn install_overlapping_agent_plugins() {
+    for (id, tool, command) in [
+        ("agent-of-empires.zzgrok", "zzgrok-cli", "zzgrok"),
+        ("agent-of-empires.zzother", "zzother", "zzgrok-cli"),
+        ("agent-of-empires.zzdev", "zzdev", "zzshared"),
+        ("acme.zzone", "zzone", "zzshared"),
+        ("acme.zztwo", "zztwo", "zzshared"),
+    ] {
+        install_agent_plugin(
+            id,
+            &format!(
+                "id = \"{id}\"\nname = \"Z\"\nversion = \"0.1.0\"\napi_version = 19\n\
+                 [[agent_integrations]]\ntool = \"{tool}\"\ncommand = \"{command}\"\n"
+            ),
+        );
+    }
+}
+
+/// Installs the approved plugin `acme.host-only`, declaring tool `hostplug` host-only. Bind an
+/// isolated app directory and `crate::plugin::ReloadRegistryOnDrop` around the caller.
+pub(crate) fn install_host_only_agent_plugin() {
+    install_agent_plugin(
+        "acme.host-only",
+        r#"id = "acme.host-only"
+name = "Host only"
+version = "1.0.0"
+api_version = 21
+
+[[agent_integrations]]
+tool = "hostplug"
+command = "hostplug"
+
+[agent_integrations.launch]
+host_only = true
+"#,
+    );
 }
 
 /// Installs the approved plugin `aoe.zeta`, providing ACP agent `zeta` for tool `zeta`, with

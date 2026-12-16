@@ -2,6 +2,7 @@
 //! stop/start/snooze/unread endpoints.
 
 use super::*;
+use crate::daemon::{ApiErrorCode, StopTerminalBody, StopTerminalOutcome};
 
 pub async fn update_session_pin(
     State(state): State<Arc<AppState>>,
@@ -374,7 +375,7 @@ impl Drop for ArchiveReservationRelease {
             crate::session::SessionStore::defer_lifecycle_release(
                 native,
                 std::mem::take(&mut self.id),
-                LifecycleOperation::Stop,
+                crate::session::LifecycleRelease::Reservation(LifecycleOperation::Stop),
                 generation,
                 None,
             );
@@ -944,6 +945,7 @@ pub async fn trash_session(
             if body.expected_generation.is_some_and(|generation| generation != row.lifecycle_generation) {
                 return Err(crate::session::LifecycleReservationError::Superseded.into());
             }
+            super::delete::release_orphaned_launch(&worker_state, row);
             let retrying = row.is_trashed();
             if retrying {
                 if row.has_fresh_lifecycle_reservation(crate::time::Timestamp::now()) {
@@ -1526,6 +1528,8 @@ pub(super) enum LifecycleTargetError {
     Busy,
     #[error("session is not in structured view")]
     NotStructured,
+    #[error("the selected Terminal session changed")]
+    TerminalStopStale,
     /// A requested account swap that would not keep the conversation.
     #[error("{0}")]
     AccountSwapRefused(String),
@@ -1560,6 +1564,12 @@ pub(crate) fn lifecycle_rejection(
                 StatusCode::CONFLICT,
                 "not_structured",
                 "Switch the session to structured view before stopping an ACP worker",
+            ))
+        }
+        Some(LifecycleTargetError::TerminalStopStale) => {
+            return Some(crate::server::api::api_error_with_code_header(
+                ApiErrorCode::StaleTarget,
+                "The selected Terminal session changed",
             ))
         }
         Some(LifecycleTargetError::AccountSwapRefused(message)) => {
@@ -1705,7 +1715,7 @@ fn structured_lifecycle_error(state: &AppState, error: anyhow::Error) -> axum::r
     StatusCode::SERVICE_UNAVAILABLE.into_response()
 }
 
-fn reserve_structured_user_stop(row: &mut Instance) -> anyhow::Result<u64> {
+pub(crate) fn reserve_structured_user_stop(row: &mut Instance) -> anyhow::Result<u64> {
     if !row.is_structured() {
         return Err(LifecycleTargetError::NotStructured.into());
     }
@@ -1755,6 +1765,11 @@ impl std::fmt::Display for StaleStopTarget {
 
 impl std::error::Error for StaleStopTarget {}
 
+#[cfg(test)]
+thread_local! {
+    static BEFORE_CONDITIONAL_STOP_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// The turn is still live and runs on the worker of epoch `lease_epoch`.
 fn turn_is_owned(turn: &crate::acp::acp_client::TurnProbe, lease_epoch: Option<u64>) -> bool {
     turn.is_live() && lease_epoch == Some(turn.generation())
@@ -1767,6 +1782,7 @@ fn commit_structured_user_stop(
     profile: &str,
     id: &str,
     turn: Option<crate::acp::acp_client::TurnProbe>,
+    highest_seq: Option<u64>,
 ) -> anyhow::Result<StructuredStopCommit> {
     use crate::session::SessionStore;
     let native = crate::server::session_store::NativeSessionStore::open(
@@ -1789,14 +1805,27 @@ fn commit_structured_user_stop(
         return Err(StaleStopTarget.into());
     }
     let mut generation = None;
-    let publication = match (&native as &dyn SessionStore).update(|rows, _| {
+    let mut mutation = |rows: &mut Vec<Instance>, _: &mut Vec<crate::session::Group>| {
+        #[cfg(test)]
+        if highest_seq.is_some() {
+            BEFORE_CONDITIONAL_STOP_WRITE.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().take() {
+                    hook();
+                }
+            });
+        }
         let row = rows
             .iter_mut()
             .find(|row| row.id == id)
             .ok_or(crate::session::SessionGone)?;
         generation = Some(reserve_structured_user_stop(row)?);
         Ok(())
-    }) {
+    };
+    let result = match highest_seq {
+        Some(boundary) => native.commit_stop_if_highest_seq(id, boundary, &mut mutation),
+        None => (&native as &dyn SessionStore).commit(&mut mutation),
+    };
+    let publication = match result {
         Ok(()) => Ok(()),
         Err(error) if error.is::<crate::session::SessionCommitApplied>() => Err(error),
         Err(error) => return Err(error),
@@ -1815,6 +1844,7 @@ async fn finish_structured_user_stop(
     state: &Arc<AppState>,
     id: &str,
     committed: StructuredStopCommit,
+    initiator: Option<String>,
 ) -> Result<(), axum::response::Response> {
     use crate::session::SessionStore;
     let StructuredStopCommit {
@@ -1825,7 +1855,12 @@ async fn finish_structured_user_stop(
     } = committed;
     let retirement = state
         .acp_supervisor
-        .shutdown_captured_and_wait(id, &target, std::time::Duration::from_secs(5))
+        .shutdown_captured_and_wait_with_initiator(
+            id,
+            &target,
+            std::time::Duration::from_secs(5),
+            initiator,
+        )
         .await;
     let released = if retirement.is_ok() {
         let release_id = id.to_owned();
@@ -1847,7 +1882,7 @@ async fn finish_structured_user_stop(
             }
             native.release_lifecycle_reservation(
                 &release_id,
-                LifecycleOperation::Stop,
+                crate::session::LifecycleRelease::Reservation(LifecycleOperation::Stop),
                 generation,
                 Some(lifecycle),
             )
@@ -1890,23 +1925,28 @@ pub(crate) async fn stop_structured_with_commit(
     profile: String,
     id: &str,
     turn: Option<crate::acp::acp_client::TurnProbe>,
+    initiator: Option<String>,
+    highest_seq: Option<u64>,
 ) -> Result<(), axum::response::Response> {
     let worker_state = state.clone();
     let stop_id = id.to_owned();
     let committed = tokio::task::spawn_blocking(move || {
-        commit_structured_user_stop(worker_state, &profile, &stop_id, turn)
+        commit_structured_user_stop(worker_state, &profile, &stop_id, turn, highest_seq)
     })
     .await
     .map_err(anyhow::Error::from)
     .and_then(|result| result);
     let committed = match committed {
         Ok(committed) => committed,
-        Err(error) if error.is::<StaleStopTarget>() => {
+        Err(error)
+            if error.is::<StaleStopTarget>()
+                || error.is::<crate::server::session_store::StopHistoryAdvanced>() =>
+        {
             return Err(crate::server::api::acp::stale_target_response(state, id).await)
         }
         Err(error) => return Err(structured_lifecycle_error(state, error)),
     };
-    finish_structured_user_stop(state, id, committed).await
+    finish_structured_user_stop(state, id, committed, initiator).await
 }
 
 /// A stop the restart reservation consumes, so any refusal before it keeps the stop.
@@ -2043,15 +2083,21 @@ async fn stop_with_commit(
     profile: String,
     id: &str,
     turn: Option<crate::acp::acp_client::TurnProbe>,
-) -> Result<(), axum::response::Response> {
-    if state
-        .instances
-        .read()
-        .await
-        .iter()
-        .any(|row| row.id == id && row.is_structured())
+    expected: Option<StopTerminalBody>,
+    initiator: Option<String>,
+    highest_seq: Option<u64>,
+) -> Result<StopTerminalOutcome, axum::response::Response> {
+    if expected.is_none()
+        && state
+            .instances
+            .read()
+            .await
+            .iter()
+            .any(|row| row.id == id && row.is_structured())
     {
-        return stop_structured_with_commit(state, profile, id, turn).await;
+        return stop_structured_with_commit(state, profile, id, turn, initiator, highest_seq)
+            .await
+            .map(|()| StopTerminalOutcome::Stopped);
     }
     let stop_profile = profile.clone();
     let stop_id = id.to_owned();
@@ -2105,6 +2151,9 @@ async fn stop_with_commit(
             if cityhall && !row.is_structured() {
                 return Err(LifecycleTargetError::CityHall.into());
             }
+            if let Some(expected) = &expected {
+                check_terminal_stop_target(row, storage.profile(), expected)?;
+            }
             // A peer changed the view after the caller selected the terminal stop path.
             if row.is_structured() {
                 return Err(LifecycleTargetError::Busy.into());
@@ -2139,7 +2188,7 @@ async fn stop_with_commit(
     drop(transition);
     drop(reload);
     let Some(generation) = generation else {
-        return Ok(());
+        return Ok(StopTerminalOutcome::AlreadyStopped);
     };
     let instance = state
         .instances
@@ -2150,8 +2199,13 @@ async fn stop_with_commit(
         .cloned()
         .ok_or_else(crate::server::api::session_gone_after_persist)?;
 
+    let storage = Arc::new(storage);
+    let capture_storage = Arc::clone(&storage);
     let (effect, pi_update) = match tokio::task::spawn_blocking(move || {
-        let result = instance.stop_resources_locked();
+        // Pi may publish during sandbox shutdown.
+        let publication_store = (!instance.uses_pi_session_sidecar())
+            .then_some(capture_storage.as_ref() as &dyn crate::session::SessionStore);
+        let result = instance.stop_resources_locked(publication_store);
         let pi = if result.is_ok() {
             instance.read_pi_sidecar_update()
         } else {
@@ -2280,12 +2334,75 @@ async fn stop_with_commit(
             tracing::warn!(target: "http.api.sessions", session = %id, "stop cleanup failed: {error}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         })?;
+    Ok(StopTerminalOutcome::Stopped)
+}
+
+fn check_terminal_stop_target(
+    row: &Instance,
+    profile: &str,
+    expected: &StopTerminalBody,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !row.is_structured() && profile == expected.expected_profile,
+        LifecycleTargetError::TerminalStopStale
+    );
     Ok(())
+}
+
+/// Optional JSON body of `POST /api/sessions/{id}/stop`.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StopSessionBody {
+    if_turn_seq: Option<u64>,
+    if_highest_seq: Option<u64>,
+    initiator: Option<String>,
+}
+
+impl StopSessionBody {
+    fn from_body(body: &[u8]) -> Result<Self, axum::response::Response> {
+        let parsed: Self = if body.iter().all(u8::is_ascii_whitespace) {
+            Self::default()
+        } else {
+            serde_json::from_slice(body).map_err(|e| {
+                crate::server::api::api_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_body",
+                    e.to_string(),
+                )
+            })?
+        };
+        if parsed.if_turn_seq.is_some() && parsed.if_highest_seq.is_some() {
+            return Err(crate::server::api::api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+                "if_turn_seq and if_highest_seq cannot both be set".to_string(),
+            ));
+        }
+        if parsed
+            .initiator
+            .as_deref()
+            .is_some_and(|initiator| initiator.trim().is_empty())
+        {
+            return Err(crate::server::api::api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+                "initiator must not be empty".to_string(),
+            ));
+        }
+        Ok(parsed)
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+struct StopSessionOutcome {
+    stopped_at_seq: u64,
 }
 
 /// Stop resources while retaining the session record for resume. An optional
 /// body `{"if_turn_seq": n}` stops only while the turn that began at event `n`
-/// is still running; otherwise it is a 409 `stale_target` and nothing changes.
+/// is still running; `{"if_highest_seq": n}` stops only while the session's
+/// highest event sequence equals `n` (returning `outcome.stopped_at_seq`).
+/// Otherwise either condition returns 409 `stale_target` and changes nothing.
 pub async fn stop_session(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -2297,10 +2414,39 @@ pub async fn stop_session(
     if state.read_only {
         return crate::server::api::read_only_response();
     }
-    let condition = match crate::server::api::acp::TurnCondition::from_body(&body) {
-        Ok(condition) => condition,
+    let request = match StopSessionBody::from_body(&body) {
+        Ok(request) => request,
         Err(response) => return response,
     };
+    stop_session_request(state, id, request, None).await
+}
+
+pub async fn stop_terminal_session(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(expected): Json<StopTerminalBody>,
+) -> axum::response::Response {
+    if let Some(response) = crate::server::api::read_only_block(&state)
+        .or_else(|| crate::server::api::cityhall_block(&state))
+    {
+        return response;
+    }
+    if !headers.contains_key(crate::daemon::RUNTIME_EPOCH_HEADER) {
+        return crate::server::api::api_error_with_code_header(
+            ApiErrorCode::RuntimeEpochMismatch,
+            "A runtime epoch is required to stop the selected Terminal session",
+        );
+    }
+    stop_session_request(state, id, StopSessionBody::default(), Some(expected)).await
+}
+
+async fn stop_session_request(
+    state: Arc<AppState>,
+    id: String,
+    request: StopSessionBody,
+    expected: Option<StopTerminalBody>,
+) -> axum::response::Response {
     let namespace = state.profile_namespace.read().await;
     if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -2319,6 +2465,11 @@ pub async fn stop_session(
         let Some(row) = rows.iter().find(|row| row.id == id) else {
             return crate::server::api::session_not_found();
         };
+        if let Some(expected) = &expected {
+            if let Err(error) = check_terminal_stop_target(row, &row.source_profile, expected) {
+                return lifecycle_rejection(&state, &error).expect("known Terminal stop refusal");
+            }
+        }
         let view = if row.is_structured() {
             "structured"
         } else {
@@ -2326,26 +2477,80 @@ pub async fn stop_session(
         };
         (row.source_profile.clone(), view)
     };
+    if request.if_highest_seq.is_some() && view != "structured" {
+        return crate::server::api::api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_body",
+            "if_highest_seq requires a structured session",
+        );
+    }
+    let outcome = match request.if_highest_seq {
+        Some(boundary) => match state.acp_event_store.highest_seq_checked(&id) {
+            Ok(highest)
+                if highest == boundary && state.acp_supervisor.latest_seq(&id) <= boundary =>
+            {
+                Some(StopSessionOutcome {
+                    stopped_at_seq: highest,
+                })
+            }
+            Ok(_) => {
+                return crate::server::api::acp::stale_target_response(&state, &id).await;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    target: "http.api.sessions",
+                    session = %id,
+                    %error,
+                    "stop history read failed"
+                );
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+        },
+        None => None,
+    };
     let stop_claim = match crate::server::api::acp::claim_turn_for_stop(
         &state,
         &id,
-        condition.if_turn_seq,
+        request.if_turn_seq,
     )
     .await
     {
         Ok(claim) => claim,
         Err(response) => return response,
     };
-    if let Err(response) = stop_with_commit(&state, profile.clone(), &id, stop_claim.probe()).await
+    let guarded = expected.is_some();
+    let terminal_outcome = match stop_with_commit(
+        &state,
+        profile.clone(),
+        &id,
+        stop_claim.probe(),
+        expected,
+        request.initiator,
+        request.if_highest_seq,
+    )
+    .await
     {
-        return response;
-    }
+        Ok(outcome) => outcome,
+        Err(response) => return response,
+    };
     stop_claim.keep();
     tracing::info!(target: "session.stop", session = %id, %profile, view, "session stopped");
     drop(guard);
     drop(submission);
     drop(namespace);
-    crate::server::runtime::session_mutation_response(&state, &id, None::<()>).await
+    let outcome = if guarded {
+        Some(serde_json::to_value(terminal_outcome).expect("serialize stop outcome"))
+    } else {
+        outcome.map(|outcome| serde_json::json!({"stopped_at_seq": outcome.stopped_at_seq}))
+    };
+    let response = crate::server::runtime::session_mutation_response(&state, &id, outcome).await;
+    if guarded && response.status() == StatusCode::SERVICE_UNAVAILABLE {
+        return crate::server::api::api_error_with_code_header(
+            ApiErrorCode::OutcomeUnconfirmed,
+            "Stop may have taken effect, but the final state is unconfirmed. Check canonical state before retrying.",
+        );
+    }
+    response
 }
 
 /// Resume a stopped session; structured workers restart through reconciliation.
@@ -2383,13 +2588,15 @@ pub async fn restart_session(
     )]) {
         return api_error(StatusCode::BAD_REQUEST, "validation_failed", message);
     }
-    prepare_agent_session(
+    // Boxed so callers do not inline this future: it is large enough to overflow a 2 MiB
+    // thread stack in a debug build.
+    Box::pin(prepare_agent_session(
         state,
         id,
         Ok(None),
         AgentPreparation::Restart,
         Some(Arc::new(body)),
-    )
+    ))
     .await
 }
 
@@ -2471,7 +2678,7 @@ pub(super) fn account_targets(row: &Instance) -> Vec<String> {
     names.dedup();
     names
         .into_iter()
-        .filter(|name| *name != row.tool)
+        .filter(|name| *name != row.tool || changes_account(row, name))
         .filter(|name| {
             let body = crate::daemon::RestartSessionBody {
                 tool: Some((*name).to_owned()),
@@ -2482,6 +2689,12 @@ pub(super) fn account_targets(row: &Instance) -> Vec<String> {
         })
         .map(str::to_owned)
         .collect()
+}
+
+/// Whether switching to `tool` changes the account the row runs as: another tool, or the row's
+/// own tool while its `agent_name` still launches another account.
+fn changes_account(row: &Instance, tool: &str) -> bool {
+    row.tool != tool || crate::session::conversation_carry::launched_account(row).is_some()
 }
 
 /// Why a restart that demands an account swap (`require_account_carry`) is malformed: the
@@ -2496,7 +2709,7 @@ fn account_swap_precondition<'a>(
     let Some(tool) = body.tool.as_deref() else {
         return Err("An account swap needs the tool to switch to".to_owned());
     };
-    if tool == row.tool {
+    if !changes_account(row, tool) {
         return Err(format!("Session already runs as '{tool}'"));
     }
     if body.command_override.is_some() {
@@ -2584,9 +2797,10 @@ pub(super) fn account_swap_refusal(
         // The launch later attests its destination; one whose retained command or arguments
         // name another agent fails there, after the worker stopped, so attest the swapped row now.
         crate::session::conversation_carry::ToolSwap::KeepConversation(_) => {
+            let launched = crate::session::conversation_carry::launched_account(row).is_some();
             let mut swapped = row.clone();
             swapped.source_profile = target_profile.to_owned();
-            swapped.swap_account(tool);
+            swapped.swap_account_from(tool, launched);
             if let Some(extra_args) = &body.extra_args {
                 swapped.extra_args.clone_from(extra_args);
             }
@@ -2601,10 +2815,167 @@ pub(super) fn account_swap_refusal(
     }
 }
 
+/// One argument string a restart replaced, as the value the restart admitted and the one
+/// it superseded.
+struct ReplacedArgument {
+    admitted: String,
+    previous: String,
+}
+
+/// The startup turns a restart's conversation already received, and what to put back if its
+/// launch stops before its pane.
+#[derive(Default)]
+struct ReplacedLaunch {
+    /// The leading positional words of each half the outgoing launch already delivered.
+    /// `None` strips every positional word of the half; `Some` drops only those.
+    delivered_extra_args: Option<Vec<String>>,
+    delivered_command: Option<Vec<String>>,
+    /// The values to put back if the launch never creates a pane, for the supplied halves
+    /// that changed. A command edit can make an unchanged argument positional, and only
+    /// restoring the edit lets a retry owe that turn again.
+    previous_extra_args: Option<String>,
+    previous_command: Option<String>,
+}
+
+/// The leading turns of each half a restart's conversation already received, and what to
+/// restore if that launch stops before its pane.
+///
+/// The two launches are compared whole, so moving the same turn between the command and the
+/// extra arguments is not a replacement, and an option one half leaves pending still owns the
+/// first word of the other. `outgoing.0` is the effective command, so a row that stores none
+/// is read as the agent's default one rather than as unreadable text, and a cleared override
+/// reads as `default_command`, the launch it actually runs. `stored_command` is what a
+/// rollback puts back, so a row that stored no override does not adopt the default one.
+fn replaced_launch_fields(
+    outgoing: (&str, &str),
+    stored_command: &str,
+    default_command: &str,
+    body: &crate::daemon::RestartSessionBody,
+) -> ReplacedLaunch {
+    if body.command_override.is_none() && body.extra_args.is_none() {
+        return ReplacedLaunch::default();
+    }
+    let command = match body.command_override.as_deref() {
+        None => outgoing.0,
+        Some("") => default_command,
+        Some(command) => command,
+    };
+    let candidate = (command, body.extra_args.as_deref().unwrap_or(outgoing.1));
+    if !crate::session::capture::replaces_startup_turn(outgoing, candidate) {
+        return ReplacedLaunch::default();
+    }
+    let (delivered_extra_args, delivered_command) =
+        crate::session::capture::delivered_startup_turns(outgoing, candidate);
+    ReplacedLaunch {
+        delivered_extra_args,
+        delivered_command,
+        previous_extra_args: body.extra_args.is_some().then(|| outgoing.1.to_owned()),
+        previous_command: body
+            .command_override
+            .is_some()
+            .then(|| stored_command.to_owned()),
+    }
+}
+
+/// Record which words of the launch its conversation already received, so
+/// `launch_extra_args` and `launch_base_command` drop only those, and remember the superseded
+/// values for a launch that stops before it creates its pane.
+fn record_replaced_arguments(started: &mut Instance, replaced: &ReplacedLaunch) {
+    started.extra_args_delivered_turns = replaced.delivered_extra_args.clone();
+    started.replaced_extra_args = replaced.previous_extra_args.clone();
+    started.command_delivered_turns = replaced.delivered_command.clone();
+    started.replaced_command = replaced.previous_command.clone();
+}
+
+/// Put back the arguments a restart replaced when that restart's launch fails before it
+/// creates a pane, taking the admitted values from the row as the restart left it.
+fn restore_replaced_arguments(
+    started: &mut Instance,
+    generation: u64,
+    store: &dyn crate::session::SessionStore,
+) {
+    let replaced_extra_args = started
+        .replaced_extra_args
+        .take()
+        .map(|previous| ReplacedArgument {
+            admitted: started.extra_args.clone(),
+            previous,
+        });
+    let replaced_command = started
+        .replaced_command
+        .take()
+        .map(|previous| ReplacedArgument {
+            admitted: started.command.clone(),
+            previous,
+        });
+    restore_undelivered_arguments(
+        started,
+        replaced_extra_args,
+        replaced_command,
+        generation,
+        store,
+    );
+}
+
+/// Put back the arguments a restart replaced when the launch it admitted never created a pane.
+///
+/// Nothing delivered that prompt, so the row keeps describing the launch its conversation
+/// last ran with and a retry of the same restart still owes it. The writes are conditional on
+/// `generation` owning the row and the row still carrying `admitted`, because hooks run
+/// without the lifecycle lock: a superseded launch must not overwrite a newer restart's
+/// arguments.
+fn restore_undelivered_arguments(
+    started: &mut Instance,
+    replaced_extra_args: Option<ReplacedArgument>,
+    replaced_command: Option<ReplacedArgument>,
+    generation: u64,
+    store: &dyn crate::session::SessionStore,
+) {
+    if replaced_extra_args.is_none() && replaced_command.is_none() {
+        return;
+    }
+    if let Some(replaced) = &replaced_extra_args {
+        started.extra_args.clone_from(&replaced.previous);
+    }
+    if let Some(replaced) = &replaced_command {
+        started.command.clone_from(&replaced.previous);
+    }
+    started.extra_args_delivered_turns = None;
+    started.command_delivered_turns = None;
+    let restored_extra_args = started.extra_args.clone();
+    let restored_command = started.command.clone();
+    let id = started.id.clone();
+    if let Err(error) = store.update(|rows, _| {
+        let row = rows
+            .iter_mut()
+            .find(|row| row.id == id)
+            .ok_or_else(|| anyhow::anyhow!("the restarted session is gone"))?;
+        if row.lifecycle_generation != generation {
+            return Ok(());
+        }
+        if replaced_extra_args
+            .as_ref()
+            .is_some_and(|replaced| row.extra_args == replaced.admitted)
+        {
+            row.extra_args.clone_from(&restored_extra_args);
+        }
+        if replaced_command
+            .as_ref()
+            .is_some_and(|replaced| row.command == replaced.admitted)
+        {
+            row.command.clone_from(&restored_command);
+        }
+        Ok(())
+    }) {
+        tracing::warn!(target: "session.restart", session = %id, %error, "could not restore the arguments a failed launch never delivered");
+    }
+}
+
 fn admit_restart(
     row: &mut Instance,
     body: &crate::daemon::RestartSessionBody,
     account_swap: bool,
+    launched: bool,
 ) -> anyhow::Result<()> {
     let now = crate::time::Timestamp::now();
     if let Err(blocked) = row.ensure_startable() {
@@ -2621,12 +2992,10 @@ fn admit_restart(
         now,
     )?;
     if let Some(tool) = &body.tool {
-        if row.tool != *tool {
-            if account_swap {
-                row.swap_account(tool);
-            } else {
-                row.swap_tool(tool);
-            }
+        if account_swap {
+            row.swap_account_from(tool, launched);
+        } else if row.tool != *tool {
+            row.swap_tool(tool);
         }
     }
     if let Some(command) = &body.command_override {
@@ -2640,18 +3009,35 @@ fn admit_restart(
     }
     row.touch_last_accessed();
     row.idle_dormant_since = None;
-    row.idle_entered_at = None;
+    row.set_idle_entry(None);
     row.last_error.clear();
+    row.last_error_evidence = None;
     row.last_error_check = None;
     row.status = Status::Starting;
     Ok(())
+}
+
+fn restore_refused_restart(
+    store: &dyn crate::session::SessionStore,
+    before: &Instance,
+    admitted: &Instance,
+    refused_status: Status,
+) -> anyhow::Result<Option<Instance>> {
+    store.update(|rows, _| {
+        let Some(row) = rows.iter_mut().find(|row| row.id == admitted.id) else {
+            return Ok(None);
+        };
+        Ok(row
+            .restore_refused_restart_fields(before, admitted, refused_status)
+            .then(|| row.clone()))
+    })
 }
 
 /// Whether a restart into `tool` (under `target`, when it moves profile) swaps the account of
 /// the same agent and so keeps the row's conversation and provider, as the restart itself
 /// decides.
 fn keeps_account(row: &Instance, target: Option<&str>, tool: Option<&str>) -> bool {
-    let Some(tool) = tool.filter(|tool| *tool != row.tool) else {
+    let Some(tool) = tool.filter(|tool| changes_account(row, tool)) else {
         return false;
     };
     matches!(
@@ -2674,12 +3060,14 @@ pub(super) fn apply_restart_settings(
     command: Option<&str>,
 ) {
     let account_swap = keeps_account(row, target, tool);
+    let launched = crate::session::conversation_carry::launched_account(row).is_some();
+    let changes = tool.filter(|tool| row.tool != *tool || launched);
     if let Some(target) = target {
         row.source_profile = target.to_owned();
     }
-    if let Some(tool) = tool.filter(|tool| *tool != row.tool) {
+    if let Some(tool) = changes {
         if account_swap {
-            row.swap_account(tool);
+            row.swap_account_from(tool, launched);
         } else {
             row.swap_tool(tool);
         }
@@ -2832,6 +3220,7 @@ fn reserve_structured_restart(
             LifecycleTargetError::HostOnlyRefused(format!("{message} Nothing changed.")).into(),
         );
     }
+    let launched = crate::session::conversation_carry::launched_account(&probe).is_some();
     let account_swap = keeps_account(
         &probe,
         body.profile
@@ -2839,7 +3228,7 @@ fn reserve_structured_restart(
             .filter(|target| *target != instance.source_profile),
         body.tool.as_deref(),
     );
-    admit_restart(&mut probe, body, account_swap)?;
+    admit_restart(&mut probe, body, account_swap, launched)?;
     if probe.is_sandboxed() {
         // Strictly, under the locks, before the caller stops the worker; the target
         // profile's store when the restart moves the session.
@@ -3202,6 +3591,7 @@ fn restart_reason(
 ) -> &'static str {
     match (origin, body) {
         (RestartOrigin::StartupRecovery, _) => "startup_recovery",
+        (RestartOrigin::Failover { .. }, _) => "failover",
         (_, Some(body)) if body.discard_sandbox_container => "recreate_container",
         _ => "user",
     }
@@ -3217,7 +3607,8 @@ pub(super) async fn prepare_agent_session(
     preparation: AgentPreparation,
     restart: Option<Arc<crate::daemon::RestartSessionBody>>,
 ) -> axum::response::Response {
-    prepare_agent_session_inner(
+    // Keep the launch state off the caller's stack during response projection.
+    Box::pin(prepare_agent_session_inner(
         state,
         id,
         body,
@@ -3226,7 +3617,7 @@ pub(super) async fn prepare_agent_session(
         None,
         RestartOrigin::Explicit,
         None,
-    )
+    ))
     .await
 }
 
@@ -3356,6 +3747,7 @@ struct FailoverClaim {
 struct AccountIdentity {
     tool: String,
     detect_as: String,
+    agent_name: Option<String>,
     agent_session_binding: Option<crate::session::ConversationBinding>,
     resume_binding: Option<crate::session::ConversationBinding>,
 }
@@ -3365,6 +3757,7 @@ impl AccountIdentity {
         Self {
             tool: row.tool.clone(),
             detect_as: row.detect_as.clone(),
+            agent_name: row.agent_name.clone(),
             agent_session_binding: row.agent_session_binding.clone(),
             resume_binding: row.resume_binding.clone(),
         }
@@ -3420,9 +3813,11 @@ async fn restore_account(
                 return Ok(());
             }
             row.idle_dormant_since = None;
-            if row.tool == target && before.tool != target {
+            if row.tool == target && (before.tool != target || row.agent_name != before.agent_name)
+            {
                 row.tool = before.tool;
                 row.detect_as = before.detect_as;
+                row.agent_name = before.agent_name;
                 row.agent_session_binding = before.agent_session_binding;
                 row.resume_binding = before.resume_binding;
             }
@@ -3782,6 +4177,11 @@ async fn prepare_agent_session_inner(
                 );
             }
         }
+        let mut revival = if worker_restart.is_some() && !outgoing.is_structured() {
+            outgoing.capture_exclusive_revival_target()?
+        } else {
+            None
+        };
         if let Some(body) = &worker_restart {
             account_swap_precondition(&outgoing, body)
                 .map_err(LifecycleTargetError::AccountSwapRefused)?;
@@ -3798,11 +4198,12 @@ async fn prepare_agent_session_inner(
                 return Err(LifecycleTargetError::AccountSwapRefused(message).into());
             }
         }
+        let launched = crate::session::conversation_carry::launched_account(&outgoing).is_some();
         let (account_swap, mut conversation_carry) = match worker_restart
             .as_ref()
             .and_then(|body| body.tool.as_deref())
         {
-            Some(tool) if tool != outgoing.tool => {
+            Some(tool) if changes_account(&outgoing, tool) => {
                 match crate::session::conversation_carry::classify(
                     &outgoing,
                     target.unwrap_or(&profile),
@@ -3826,6 +4227,7 @@ async fn prepare_agent_session_inner(
                 return Err(LifecycleTargetError::AccountSwapRefused(park_refusal(tool)).into());
             }
         }
+        let mut replaced = ReplacedLaunch::default();
         if let Some(body) = &worker_restart {
             let mut probe = outgoing.clone();
             if let Some(target) = target {
@@ -3847,7 +4249,24 @@ async fn prepare_agent_session_inner(
                     .into());
                 }
             }
-            admit_restart(&mut probe, body, account_swap)?;
+            admit_restart(&mut probe, body, account_swap, launched)?;
+            // A restart that substitutes a startup turn supplies one the conversation has not
+            // received, so this launch must still deliver it. An edit that keeps the same turn
+            // and changes only flags (`--model haiku 'fix it'` to `--model sonnet 'fix it'`)
+            // supplies nothing new: the relaunch still drops the turn it already delivered. The
+            // launches are compared whole, so moving that turn between the two fields is not a
+            // replacement either. Only an OMP launch reads a positional word as a turn, so only
+            // it records one: another agent's option values are not startup turns.
+            if probe.launches_omp_argv() {
+                let outgoing_command = outgoing.get_tool_command();
+                let default_command = outgoing.get_default_tool_command();
+                replaced = replaced_launch_fields(
+                    (outgoing_command.as_ref(), outgoing.extra_args.as_str()),
+                    &outgoing.command,
+                    default_command.as_ref(),
+                    body,
+                );
+            }
             if probe.is_sandboxed() && !instance.is_structured() {
                 // Strictly, on what the session holds under these locks (the hook was resolved
                 // before them), and before anything below stops the agent or discards its
@@ -3873,6 +4292,7 @@ async fn prepare_agent_session_inner(
                 outgoing.capture_before_restart_in(&native)?;
             }
         }
+        let mut restart_before = None;
         let mut started = if let (Some(body), Some(target_native)) =
             (&worker_restart, target_native)
         {
@@ -3891,18 +4311,70 @@ async fn prepare_agent_session_inner(
                     ) {
                         return Err(duplicate_session_error(&candidate.title));
                     }
-                    admit_restart(candidate, body, account_swap)?;
+                    restart_before =
+                        (!candidate.is_structured()).then(|| Box::new(candidate.clone()));
+                    admit_restart(candidate, body, account_swap, launched)?;
                     moved = Some(candidate.clone());
                     Ok(())
                 },
             )?;
-            lifecycle_lock = target_native
+            let destination_lock = target_native
                 .storage()
-                .acquire_instance_lifecycle_lock(&instance.id)?;
+                .acquire_instance_lifecycle_lock(&instance.id);
+            let destination_lock = match destination_lock {
+                Ok(lock) => lock,
+                Err(error) => {
+                    // The move recorded the replacement above and nothing launched yet, so
+                    // put the previous values back: this restart delivered no turn.
+                    if let Some(mut admitted) = moved.take() {
+                        record_replaced_arguments(&mut admitted, &replaced);
+                        let generation = admitted.lifecycle_generation;
+                        let store: &dyn crate::session::SessionStore = &target_native;
+                        restore_replaced_arguments(&mut admitted, generation, store);
+                    }
+                    return Err(error);
+                }
+            };
+            lifecycle_lock = destination_lock;
             native = target_native;
             moved
         } else {
             let store: &dyn crate::session::SessionStore = &native;
+            let observation = if worker_restart.is_none() {
+                let snapshot = store
+                    .load()?
+                    .into_iter()
+                    .find(|row| row.id == instance.id)
+                    .ok_or(LifecycleTargetError::Missing)?;
+                let observed = if !snapshot.is_structured()
+                    && !worker_state.cityhall_mode
+                    && snapshot.ensure_startable().is_ok()
+                    && !matches!(snapshot.status, Status::Creating | Status::Deleting)
+                    && !snapshot.has_fresh_lifecycle_reservation(crate::time::Timestamp::now())
+                    && (preparation == AgentPreparation::Ensure
+                        || snapshot.status == Status::Stopped)
+                {
+                    Some(snapshot.capture_revival_target().and_then(|target| {
+                        if target.as_ref().is_some_and(|target| {
+                            target.state != crate::tmux::utils::PaneProbe::Dead
+                        }) {
+                            if super::ensure::ready_agent_session(&snapshot)?.is_some() {
+                                return Ok((None, true));
+                            }
+                            return Err(
+                                crate::session::LaunchIndeterminateCause::StabilizationExpired
+                                    .into(),
+                            );
+                        }
+                        Ok((target, false))
+                    }))
+                } else {
+                    None
+                };
+                Some((snapshot, observed))
+            } else {
+                None
+            };
             store.update(|rows, _| {
                 let row = rows
                     .iter_mut()
@@ -3912,8 +4384,9 @@ async fn prepare_agent_session_inner(
                     return Err(LifecycleTargetError::CityHall.into());
                 }
                 if let Some(body) = &worker_restart {
+                    restart_before = (!row.is_structured()).then(|| Box::new(row.clone()));
                     row.source_profile.clone_from(&profile);
-                    admit_restart(row, body, account_swap)?;
+                    admit_restart(row, body, account_swap, launched)?;
                     return Ok(Some(row.clone()));
                 }
                 let now = crate::time::Timestamp::now();
@@ -3939,11 +4412,32 @@ async fn prepare_agent_session_inner(
                         !row.is_structured(),
                         "Structured sessions have no agent pane"
                     );
-                    if super::ensure::ready_agent_session(row)?.is_some() {
-                        return Ok(None);
-                    }
                 } else if row.status != Status::Stopped {
                     return Ok(None);
+                }
+                if !row.is_structured() {
+                    let (snapshot, observed) =
+                        observation.ok_or(crate::session::LifecycleReservationError::Superseded)?;
+                    anyhow::ensure!(
+                        row.created_at == snapshot.created_at
+                            && row.lifecycle_generation == snapshot.lifecycle_generation
+                            && row.title == snapshot.title
+                            && row.tool == snapshot.tool
+                            && row.command == snapshot.command
+                            && row.terminal_handoff.is_some()
+                                == snapshot.terminal_handoff.is_some()
+                            && row.unproven_native_birth_generation
+                                == snapshot.unproven_native_birth_generation
+                            && row.active_execution == snapshot.active_execution
+                            && snapshot.conversation_state().matches(row),
+                        crate::session::LifecycleReservationError::Superseded
+                    );
+                    let (target, ready) =
+                        observed.ok_or(crate::session::LifecycleReservationError::Superseded)??;
+                    if ready {
+                        return Ok(None);
+                    }
+                    revival = target;
                 }
                 let generation = row.try_acquire_lifecycle_reservation(
                     LifecycleOperation::Launch,
@@ -3951,8 +4445,9 @@ async fn prepare_agent_session_inner(
                     now,
                 )?;
                 row.idle_dormant_since = None;
-                row.idle_entered_at = None;
+                row.set_idle_entry(None);
                 row.last_error.clear();
+                row.last_error_evidence = None;
                 if row.is_structured() {
                     row.status = Status::Idle;
                     row.release_lifecycle_reservation_if_owned(
@@ -3968,6 +4463,7 @@ async fn prepare_agent_session_inner(
         let Some(mut started) = started.take() else {
             return Ok(None);
         };
+        let restart_admission = restart_before.map(|before| (before, Box::new(started.clone())));
         if let Some(claim) = &worker_claim {
             claim.owned_generation.store(
                 started.lifecycle_generation,
@@ -3982,32 +4478,74 @@ async fn prepare_agent_session_inner(
         }
         started.source_profile = native.storage().profile().to_owned();
         started.file_watch = Some(worker_state.file_watch.clone());
+        // Only a launch that creates its pane settles that it delivered the replacement: one
+        // that fails before that puts the superseded fields back.
         crate::server::reload::merge_runtime_fields(outgoing, &mut started);
+        record_replaced_arguments(&mut started, &replaced);
         let store: &dyn crate::session::SessionStore = &native;
-        if worker_restart.as_ref().is_some_and(|body| {
+        let reservation_generation = started.lifecycle_generation;
+        // Everything from here to the pane runs after the row recorded the replaced arguments,
+        // so a failure must put them back: nothing delivered that prompt and a retry of the
+        // same restart still owes it.
+        let discard_sandbox_container = worker_restart.as_ref().is_some_and(|body| {
             body.discard_sandbox_container
                 || body
                     .tool
                     .as_ref()
                     .is_some_and(|tool| *tool != instance.tool)
-        }) {
-            started.discard_reserved_restart_container(store, started.lifecycle_generation)?;
+        });
+        if discard_sandbox_container && started.is_structured() {
+            if let Err(error) =
+                started.discard_reserved_restart_container(store, reservation_generation)
+            {
+                restore_replaced_arguments(&mut started, reservation_generation, store);
+                return Err(error);
+            }
         }
-        let generation = started.prepare_reserved_launch_hooks(
+        #[cfg(test)]
+        if discard_sandbox_container && started.is_sandboxed() && !started.is_structured() {
+            tokio::runtime::Handle::current().block_on(launch_hook_gate::pause(
+                &started.id,
+                launch_hook_gate::Stage::BeforeSandboxRetirement,
+            ));
+        }
+        let reservation = match started.prepare_reserved_launch_hooks(
             store,
             worker_restart.is_none(),
+            discard_sandbox_container,
             crate::session::LaunchReservation {
-                generation: started.lifecycle_generation,
+                generation: reservation_generation,
+                revival,
                 title_lock,
                 lifecycle_lock,
             },
-        )?;
+        ) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                if error.is::<crate::session::LaunchIndeterminateCause>() {
+                    if let Some((before, admitted)) = &restart_admission {
+                        let _title = crate::session::acquire_session_title_lock(&started.id)?;
+                        let _lifecycle = native
+                            .storage()
+                            .acquire_instance_lifecycle_lock(&started.id)?;
+                        restore_refused_restart(store, before, admitted, Status::Error)?;
+                    }
+                }
+                restore_replaced_arguments(&mut started, reservation_generation, store);
+                return Err(error);
+            }
+        };
         drop(identity);
         Ok(Some((
-            generation,
+            reservation,
             started,
             native,
-            (account_swap, conversation_carry),
+            (
+                account_swap,
+                conversation_carry,
+                discard_sandbox_container,
+                restart_admission,
+            ),
         )))
     })
     .await;
@@ -4018,8 +4556,9 @@ async fn prepare_agent_session_inner(
     launch_hook_gate::pause(&id, launch_hook_gate::Stage::BeforeHooks).await;
     let reason = restart_reason(restart_origin, restart.as_deref());
     let hooked = match result {
-        Ok(Ok(Some((generation, mut started, native, conversation_carry)))) => {
+        Ok(Ok(Some((reservation, mut started, native, conversation_carry)))) => {
             tokio::task::spawn_blocking(move || {
+                let generation = reservation.generation;
                 let _timeout = restart.as_ref().filter(|body| body.bound_hooks).map(|_| {
                     crate::session::recovery::HookTimeoutScope::new(
                         crate::session::recovery::recovery_hook_timeout(),
@@ -4032,7 +4571,7 @@ async fn prepare_agent_session_inner(
                     Some(generation),
                 );
                 Ok(Some((
-                    generation,
+                    reservation,
                     started,
                     native,
                     hooks,
@@ -4046,12 +4585,12 @@ async fn prepare_agent_session_inner(
         Err(error) => Err(error),
     };
     let hooked = match hooked {
-        Ok(Ok(Some((generation, started, native, hooks, carry)))) if started.is_structured() => {
+        Ok(Ok(Some((reservation, started, native, hooks, carry)))) if started.is_structured() => {
             return finish_structured_restart(
                 &state,
                 &id,
                 StructuredRestartLaunch {
-                    generation,
+                    generation: reservation.generation,
                     started,
                     native,
                     hooks,
@@ -4073,26 +4612,75 @@ async fn prepare_agent_session_inner(
     let guard = lock.lock().await;
     let mut restart_identity = None;
     let result = match hooked {
-        Ok(Ok(Some((generation, mut started, native, hooks, conversation_carry)))) => {
+        Ok(Ok(Some((reservation, mut started, native, hooks, conversation_carry)))) => {
             tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                 use crate::session::SessionStore;
+                let generation = reservation.generation;
+                let admitted_extra_args = started.extra_args.clone();
+                let admitted_command = started.command.clone();
                 let outcome = started.finish_reserved_launch(
-                    &native,
-                    size,
-                    crate::session::ResumeLaunchOptions {
-                        resume_policy: if preparation == AgentPreparation::Ensure {
-                            crate::session::ResumeAttemptPolicy::Allow
-                        } else {
-                            crate::session::ResumeAttemptPolicy::HonorAutoResumeSetting
-                        },
-                        restart: true,
-                        conversation_carry: conversation_carry.1,
+                &native,
+                size,
+                crate::session::ResumeLaunchOptions {
+                    resume_policy: if preparation == AgentPreparation::Ensure {
+                        crate::session::ResumeAttemptPolicy::Allow
+                    } else {
+                        crate::session::ResumeAttemptPolicy::HonorAutoResumeSetting
                     },
-                    generation,
-                    hooks,
+                    restart: true,
+                    discard_sandbox_container: conversation_carry.2,
+                    conversation_carry: conversation_carry.1,
+                },
+                reservation,
+                hooks,
+            );
+                let pending = outcome.as_ref().err().and_then(
+                    |error| error.downcast_ref::<crate::session::LaunchFinalizationPending>(),
                 );
+                let refused_before_removal = outcome.as_ref().is_err_and(|error| {
+                    error.is::<crate::session::RevivalStateChangedBeforeRemoval>()
+                }) || pending.is_some_and(|pending| {
+                    pending.cause == crate::session::LaunchIndeterminateCause::NonExclusivePane
+                }) || matches!(&outcome, Ok(crate::session::StartOutcome::Indeterminate {
+                    cause: crate::session::LaunchIndeterminateCause::NonExclusivePane
+                }));
+                let mut restart_admission = conversation_carry.3;
+                if outcome.is_err() && !refused_before_removal && !started.launch_created_pane {
+                    let replaced_extra_args = started
+                        .replaced_extra_args
+                        .take()
+                        .map(|previous| ReplacedArgument {
+                            admitted: admitted_extra_args,
+                            previous,
+                        });
+                    let replaced_command =
+                        started.replaced_command.take().map(|previous| ReplacedArgument {
+                            admitted: admitted_command,
+                            previous,
+                        });
+                    restore_undelivered_arguments(
+                        &mut started,
+                        replaced_extra_args,
+                        replaced_command,
+                        generation,
+                        &native,
+                    );
+                } else {
+                    started.extra_args_delivered_turns = None;
+                    started.command_delivered_turns = None;
+                    started.replaced_extra_args = None;
+                    started.replaced_command = None;
+                }
                 let title = crate::session::acquire_session_title_lock(&started.id)?;
                 let lifecycle = native.storage().acquire_instance_lifecycle_lock(&started.id)?;
+                if refused_before_removal && pending.is_none() {
+                    if let Some((before, admitted)) = restart_admission.take() {
+                        if let Some(mut restored) = restore_refused_restart(&native, &before, &admitted, Status::Starting)? {
+                            crate::server::reload::merge_runtime_fields(started, &mut restored);
+                            started = restored;
+                        }
+                    }
+                }
                 let panes = match crate::tmux::batch_pane_metadata() {
                     Ok(panes) => Some(panes),
                     Err(error) => {
@@ -4100,6 +4688,20 @@ async fn prepare_agent_session_inner(
                         None
                     }
                 };
+                if let Some(pending) = pending {
+                    let mut pending = pending.clone();
+                    if refused_before_removal {
+                        if let Some((before, admitted)) = restart_admission {
+                            pending = pending.with_restart_rollback(*before, *admitted);
+                        }
+                    }
+                    native.defer_lifecycle_release(
+                        started.id.clone(),
+                        crate::session::LifecycleRelease::IndeterminateLaunch(pending),
+                        generation,
+                        None,
+                    );
+                }
                 Ok(Some((generation, started, outcome, (title, lifecycle), panes)))
             })
             .await
@@ -4158,7 +4760,10 @@ async fn prepare_agent_session_inner(
             } else {
                 // Adoption fences runtime replacement, not the migration failure result.
                 match outcome {
-                    Err(error) if error.is::<crate::migrations::SandboxMigrationError>() => {
+                    Err(error)
+                        if error.is::<crate::migrations::SandboxMigrationError>()
+                            || error.is::<crate::session::LaunchFinalizationPending>() =>
+                    {
                         Err(error)
                     }
                     _ => Err(crate::session::LifecycleReservationError::Superseded.into()),
@@ -4175,14 +4780,21 @@ async fn prepare_agent_session_inner(
         .is_some_and(|error| error.is::<crate::migrations::SandboxMigrationError>());
     let outcome = match outcome {
         Err(error) => {
-            let response = if let Some(response) = lifecycle_rejection(&state, &error) {
+            let response = if let Some(&cause) =
+                error.downcast_ref::<crate::session::LaunchIndeterminateCause>()
+            {
+                super::ensure::indeterminate_launch_response(cause)
+            } else if let Some(response) = lifecycle_rejection(&state, &error) {
                 response
-            } else if error.is::<crate::session::NativeStoreUnavailable>() {
+            } else if error.is::<crate::session::NativeStoreUnavailable>()
+                || error.is::<crate::session::LaunchFinalizationPending>()
+            {
                 StatusCode::SERVICE_UNAVAILABLE.into_response()
             } else if error.is::<crate::session::HostHookApprovalRequired>() {
                 crate::server::api::api_error_with_code_header(
                     crate::daemon::ApiErrorCode::AgentHooksNotApproved,
-                    "Agent hook paths have not been approved; run `aoe hooks approve` on the Daemon host",
+                    // Start, restart and send reach this too, where no Allow and launch is offered.
+                    "Agent hooks are not approved; run `aoe hooks approve` on the Daemon host",
                 )
             } else if let Some(refusal) =
                 error.downcast_ref::<crate::session::ManagedResumeRefused>()
@@ -4224,6 +4836,18 @@ async fn prepare_agent_session_inner(
                 };
             }
             return response;
+        }
+        Ok(Some(crate::session::StartOutcome::Indeterminate { cause })) => {
+            let response = super::ensure::indeterminate_launch_response(cause);
+            drop(guard);
+            drop(submission);
+            drop(namespace);
+            return match state.runtime.publish(&state).await {
+                Ok(snapshot) => {
+                    crate::server::runtime::mutation_response(&snapshot.value.cursor, response)
+                }
+                Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            };
         }
         Ok(Some(crate::session::StartOutcome::ResumeFailed { sid })) => {
             let response = (StatusCode::CONFLICT, crate::daemon::ApiErrorCode::ResumeFailed.header(), Json(serde_json::json!({
@@ -4326,6 +4950,37 @@ pub(super) async fn sandbox_migration_response(
     })
 }
 
+#[cfg(test)]
+mod restart_reason_tests {
+    use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn a_profile_move_keeps_the_repair_decided_before_it() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("repair", "/tmp/x");
+        row.tool = "b".into();
+        row.agent_name = Some("a".into());
+        let body = crate::daemon::RestartSessionBody {
+            tool: Some("b".into()),
+            require_account_carry: true,
+            ..Default::default()
+        };
+        admit_restart(&mut row, &body, true, true).unwrap();
+        assert_eq!(row.agent_name, None);
+    }
+
+    #[test]
+    fn a_failover_restart_is_not_reported_as_the_users() {
+        let failover = RestartOrigin::Failover {
+            park_seq: 0,
+            generation: 0,
+        };
+        assert_eq!(restart_reason(failover, None), "failover");
+        assert_eq!(restart_reason(RestartOrigin::Explicit, None), "user");
+    }
+}
+
 /// Holds one session's restart at a named point, so a test can run another operation there.
 #[cfg(test)]
 pub(super) mod launch_hook_gate {
@@ -4335,6 +4990,7 @@ pub(super) mod launch_hook_gate {
         BeforeLocks,
         /// After the locks are released, before the pre-launch hooks run.
         BeforeHooks,
+        BeforeSandboxRetirement,
         /// After a structured restart stopped its worker, before the worker thread rechecks.
         AfterTeardown,
         /// After a resume retired the original worker, before the second transaction.
@@ -5043,7 +5699,7 @@ mod durable_stop_tests {
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
         let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-        stop_structured_with_commit(&state, "default".into(), &row.id, None)
+        stop_structured_with_commit(&state, "default".into(), &row.id, None, None, None)
             .await
             .unwrap_or_else(|response| panic!("stop failed: {}", response.status()));
         let stop = Storage::open_unwatched("default")
@@ -5116,7 +5772,7 @@ mod durable_stop_tests {
             let worker_state = state.clone();
             let id = row.id.clone();
             let mut committed = tokio::task::spawn_blocking(move || {
-                commit_structured_user_stop(worker_state, "default", &id, None)
+                commit_structured_user_stop(worker_state, "default", &id, None, None)
             })
             .await
             .unwrap()
@@ -5124,7 +5780,7 @@ mod durable_stop_tests {
             if superseded {
                 committed.generation += 1;
             }
-            let _ = finish_structured_user_stop(&state, &row.id, committed).await;
+            let _ = finish_structured_user_stop(&state, &row.id, committed, None).await;
             let log = std::fs::read_to_string(&calls).unwrap_or_default();
             assert_eq!(
                 log.trim(),
@@ -5172,9 +5828,10 @@ mod durable_stop_tests {
         let (_runner, mut record) = live_runner(&row).await;
         record.runner_identity = None;
         worker_registry::save(&record).unwrap();
-        let response = stop_structured_with_commit(&state, "default".into(), &row.id, None)
-            .await
-            .expect_err("unproven retirement must not report success");
+        let response =
+            stop_structured_with_commit(&state, "default".into(), &row.id, None, None, None)
+                .await
+                .expect_err("unproven retirement must not report success");
         assert_eq!(response.status(), StatusCode::CONFLICT);
         assert!(
             std::fs::read_to_string(&calls)
@@ -5210,9 +5867,10 @@ mod durable_stop_tests {
         let probe = claim.probe();
         // The claimed turn is replaced between the claim and the capture.
         tracker.begin_for_test();
-        let response = stop_structured_with_commit(&state, "default".into(), &row.id, probe)
-            .await
-            .expect_err("a stale turn must refuse the stop");
+        let response =
+            stop_structured_with_commit(&state, "default".into(), &row.id, probe, None, None)
+                .await
+                .expect_err("a stale turn must refuse the stop");
         assert_eq!(response.status(), StatusCode::CONFLICT);
         assert_eq!(
             response.headers().get("aoe-error-code").unwrap(),
@@ -5229,6 +5887,75 @@ mod durable_stop_tests {
         let live = tracker.begin_for_test();
         let (_, claim) = tracker.claim_stop(live);
         assert_stale(&state, &row.id, claim.probe()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn highest_sequence_stop_is_ordered_with_publication() {
+        let (_guards, state, row) = conditional_stop_fixture().await;
+        // A publication before capture invalidates an earlier boundary.
+        state.acp_supervisor.test_publish_worker_attached(&row.id);
+        let worker_state = state.clone();
+        let id = row.id.clone();
+        let err = tokio::task::spawn_blocking(move || {
+            commit_structured_user_stop(worker_state, "default", &id, None, Some(0))
+        })
+        .await
+        .unwrap()
+        .err()
+        .expect("advanced history must refuse the stop");
+        assert!(err.is::<crate::server::session_store::StopHistoryAdvanced>());
+        let stored = Storage::open_unwatched("default").unwrap().load().unwrap();
+        assert_eq!(stored[0].status, Status::Running);
+        assert!(stored[0].lifecycle_reservation.is_none());
+
+        state.acp_supervisor.hydrate_seqs([(row.id.clone(), 2)]);
+        let worker_state = state.clone();
+        let id = row.id.clone();
+        let err = tokio::task::spawn_blocking(move || {
+            commit_structured_user_stop(worker_state, "default", &id, None, Some(1))
+        })
+        .await
+        .unwrap()
+        .err()
+        .expect("allocated but unpersisted activity must refuse the stop");
+        assert!(err.is::<crate::server::session_store::StopHistoryAdvanced>());
+        state.acp_supervisor.hydrate_seqs([(row.id.clone(), 1)]);
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker_state = state.clone();
+        let id = row.id.clone();
+        let commit = tokio::task::spawn_blocking(move || {
+            BEFORE_CONDITIONAL_STOP_WRITE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                }));
+            });
+            commit_structured_user_stop(worker_state, "default", &id, None, Some(1))
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), entered_rx)
+            .await
+            .expect("stop reached its mutation")
+            .unwrap();
+        assert!(state.acp_supervisor.test_seq_counter_held(&row.id));
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let publisher_state = state.clone();
+        let id = row.id.clone();
+        let publisher = tokio::task::spawn_blocking(move || {
+            started_tx.send(()).unwrap();
+            publisher_state
+                .acp_supervisor
+                .test_publish_worker_attached(&id);
+            Storage::open_unwatched("default").unwrap().load().unwrap()[0].status
+        });
+        started_rx.await.unwrap();
+        assert_eq!(state.acp_supervisor.latest_seq(&row.id), 1);
+        release_tx.send(()).unwrap();
+        commit.await.unwrap().expect("conditional stop commits");
+        assert_eq!(publisher.await.unwrap(), Status::Stopped);
     }
 
     /// A worker respawned since the claim (another epoch) does not own the turn.
@@ -5265,7 +5992,7 @@ mod durable_stop_tests {
         id: &str,
         probe: Option<crate::acp::acp_client::TurnProbe>,
     ) {
-        let response = stop_structured_with_commit(state, "default".into(), id, probe)
+        let response = stop_structured_with_commit(state, "default".into(), id, probe, None, None)
             .await
             .expect_err("a turn this worker does not own must refuse the stop");
         assert_eq!(response.status(), StatusCode::CONFLICT);
@@ -5311,7 +6038,7 @@ mod durable_stop_tests {
                             .clear();
                     });
                 }
-                commit_structured_user_stop(worker_state, "default", &id, None)
+                commit_structured_user_stop(worker_state, "default", &id, None, None)
             })
             .await
             .unwrap();
@@ -5327,7 +6054,7 @@ mod durable_stop_tests {
                     .as_ref()
                     .unwrap_err()
                     .is::<crate::session::SessionCommitApplied>());
-                let response = finish_structured_user_stop(&state, &row.id, committed)
+                let response = finish_structured_user_stop(&state, &row.id, committed, None)
                     .await
                     .expect_err("unconfirmed adoption cannot report success");
                 assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -5646,4 +6373,211 @@ pub async fn update_session_unread(
     drop(_guard);
     drop(namespace);
     crate::server::runtime::session_mutation_response(&state, &id, None::<()>).await
+}
+
+/// Hooks run without the lifecycle lock, so a launch whose reservation a newer restart took
+/// over reaches the restore after that restart wrote its own arguments. The stale launch must
+/// leave the newer owner's row alone; the owner still puts back what its own failed launch
+/// never delivered.
+#[cfg(test)]
+mod restore_replaced_tests {
+    use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn a_superseded_launch_leaves_a_newer_restarts_arguments() -> anyhow::Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let profile = crate::session::config::effective_profile("");
+        let mut row = Instance::new("superseded", "/tmp/restore-superseded");
+        row.id = "restore-superseded".into();
+        row.source_profile = profile.clone();
+        row.tool = "omp".into();
+        row.command = "omp --model haiku".into();
+        row.extra_args = "--model haiku 'first'".into();
+        row.status = Status::Stopped;
+        crate::server::test_support::seed_instances_on_disk_for_test(&profile, vec![row.clone()]);
+        let store = crate::session::Storage::new_unwatched(&profile)?;
+        let stale_generation = row.lifecycle_generation;
+
+        // The newer restart admitted a turn of its own and owns the row now.
+        store.update(|rows, _| {
+            rows[0].lifecycle_generation = stale_generation + 1;
+            rows[0].extra_args = "--model haiku 'first' 'newer turn'".into();
+            Ok(())
+        })?;
+
+        let mut stale = row.clone();
+        stale.extra_args = "--model haiku 'stale turn'".into();
+        stale.replaced_extra_args = Some("--model haiku 'first'".into());
+        stale.extra_args_delivered_turns = Some(vec!["first".into()]);
+        restore_replaced_arguments(&mut stale, stale_generation, &store);
+        let stored = store.load()?;
+        assert_eq!(
+            stored[0].extra_args, "--model haiku 'first' 'newer turn'",
+            "a superseded launch wrote over the newer restart's arguments"
+        );
+
+        // The launch that still owns the row puts its own undelivered turn back.
+        let mut owner = row.clone();
+        owner.lifecycle_generation = stale_generation + 1;
+        owner.extra_args = "--model haiku 'first' 'newer turn'".into();
+        owner.replaced_extra_args = Some("--model haiku 'first'".into());
+        owner.extra_args_delivered_turns = Some(vec!["first".into()]);
+        owner.command_delivered_turns = Some(Vec::new());
+        restore_replaced_arguments(&mut owner, stale_generation + 1, &store);
+        let stored = store.load()?;
+        assert_eq!(stored[0].extra_args, "--model haiku 'first'");
+        assert_eq!(owner.extra_args_delivered_turns, None);
+        assert_eq!(owner.command_delivered_turns, None);
+
+        let retry = replaced_launch_fields(
+            (&owner.command, &stored[0].extra_args),
+            &owner.command,
+            "omp",
+            &crate::daemon::RestartSessionBody {
+                extra_args: Some("--model haiku 'first' 'newer turn'".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(retry.delivered_extra_args, Some(vec!["first".to_string()]));
+        Ok(())
+    }
+}
+
+/// Only a turn the conversation has not received makes a restart a replacement, whatever field
+/// the restart carries it in.
+#[cfg(test)]
+mod replaced_launch_tests {
+    use super::*;
+
+    fn restart(
+        command_override: Option<&str>,
+        extra_args: Option<&str>,
+    ) -> crate::daemon::RestartSessionBody {
+        crate::daemon::RestartSessionBody {
+            command_override: command_override.map(Into::into),
+            extra_args: extra_args.map(Into::into),
+            ..Default::default()
+        }
+    }
+
+    fn delivered(
+        outgoing: (&str, &str),
+        default_command: &str,
+        body: &crate::daemon::RestartSessionBody,
+    ) -> (Option<Vec<String>>, Option<Vec<String>>) {
+        // The delivered words do not depend on what a rollback would restore, so the stored
+        // command here is the effective one.
+        let replaced = replaced_launch_fields(outgoing, outgoing.0, default_command, body);
+        (replaced.delivered_extra_args, replaced.delivered_command)
+    }
+
+    #[test]
+    fn only_a_changed_startup_turn_is_a_replacement() {
+        let outgoing = ("omp --model haiku", "'fix the parser'");
+        for (body, expected, label) in [
+            (
+                restart(Some("omp --model haiku 'fix the parser'"), Some("")),
+                (None, None),
+                "the same turn moved into the command",
+            ),
+            (
+                restart(None, Some("--model sonnet 'fix the parser'")),
+                (None, None),
+                "a flag-only edit",
+            ),
+            (
+                restart(Some("omp --model haiku 'fix the lexer'"), None),
+                (None, Some(Vec::new())),
+                "a new turn in the command",
+            ),
+            (
+                restart(None, Some("--model haiku 'fix the lexer'")),
+                (Some(Vec::new()), None),
+                "a new turn in the arguments",
+            ),
+        ] {
+            assert_eq!(delivered(outgoing, "omp", &body), expected, "{label}");
+        }
+        // A row that stores no command launches the agent's default one, so its turn still
+        // reads as a turn rather than as unreadable text.
+        assert_eq!(
+            delivered(
+                ("omp", "--model haiku 'fix it'"),
+                "omp",
+                &restart(None, Some("--model haiku 'fix it'")),
+            ),
+            (None, None),
+            "a flag-only edit on the default command"
+        );
+        assert_eq!(
+            delivered(
+                ("omp", "--model haiku 'fix it'"),
+                "omp",
+                &restart(Some("omp 'fix it'"), Some("")),
+            ),
+            (None, None),
+            "the default command's turn moved into the command"
+        );
+    }
+
+    /// A cleared TUI Command field stores an empty override and the launch runs the agent's
+    /// default command, so the turn the conversation received is not re-sent.
+    #[test]
+    fn a_cleared_command_override_reads_as_the_default_command() {
+        let outgoing = ("omp --model haiku", "'fix the parser'");
+        let replaced = replaced_launch_fields(
+            outgoing,
+            outgoing.0,
+            "omp",
+            &restart(Some(""), Some("--model haiku 'fix the parser'")),
+        );
+        assert_eq!(
+            (replaced.delivered_extra_args, replaced.delivered_command),
+            (None, None)
+        );
+        assert!(replaced.previous_extra_args.is_none());
+        assert!(replaced.previous_command.is_none());
+    }
+
+    /// A command edit can turn an unchanged argument into a turn. The arguments must keep
+    /// their text, and only the edited command is restored so a retry still owes that turn.
+    #[test]
+    fn a_command_edit_that_makes_an_unchanged_argument_positional_sends_it() {
+        let replaced = replaced_launch_fields(
+            ("omp --model", "haiku"),
+            "omp --model",
+            "omp",
+            &restart(Some("omp --model sonnet"), None),
+        );
+        assert_eq!(replaced.delivered_extra_args, Some(Vec::new()));
+        assert_eq!(replaced.delivered_command, None);
+        assert!(replaced.previous_extra_args.is_none());
+        assert_eq!(replaced.previous_command.as_deref(), Some("omp --model"));
+    }
+
+    /// A rollback puts back the command the row stored, not the default one its empty column
+    /// launches: restoring the effective command would leave an override behind.
+    #[test]
+    fn a_replaced_command_restores_the_stored_command() {
+        let replaced = replaced_launch_fields(
+            ("omp", "--yolo"),
+            "",
+            "omp",
+            &restart(Some("omp 'fix the parser'"), None),
+        );
+        assert_eq!(replaced.delivered_command, Some(Vec::new()));
+        assert_eq!(replaced.previous_command.as_deref(), Some(""));
+
+        let stored = replaced_launch_fields(
+            ("omp --model haiku", "--yolo"),
+            "omp --model haiku",
+            "omp",
+            &restart(Some("omp --model haiku 'fix the parser'"), None),
+        );
+        assert_eq!(
+            stored.previous_command.as_deref(),
+            Some("omp --model haiku")
+        );
+    }
 }

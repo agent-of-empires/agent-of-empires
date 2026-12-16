@@ -1,7 +1,13 @@
 // @vitest-environment jsdom
 
-import { afterEach, describe, expect, it } from "vitest";
-import { installEditingFocus, raisesKeyboard } from "./editingFocus";
+import { describe, expect, it } from "vitest";
+import {
+  isShortcutInput,
+  markIosStandalone,
+  mayHaveSoftKeyboard,
+  raisesKeyboard,
+  setPluginPageTextFocused,
+} from "./editingFocus";
 
 describe("raisesKeyboard", () => {
   it.each([
@@ -21,36 +27,49 @@ describe("raisesKeyboard", () => {
   });
 });
 
-describe("installEditingFocus", () => {
-  let uninstall: () => void = () => {};
-  afterEach(() => {
-    uninstall();
-    document.body.innerHTML = "";
-    document.documentElement.removeAttribute("data-editing");
+describe("isShortcutInput", () => {
+  it.each([
+    ["<input>", true],
+    ["<textarea></textarea>", true],
+    ["<select></select>", true],
+    ['<button type="button"></button>', false],
+    ["<div></div>", false],
+  ])("%s -> %s", (html, expected) => {
+    document.body.innerHTML = html;
+    expect(isShortcutInput(document.body.firstElementChild)).toBe(expected);
   });
 
-  it("leaves every other platform untouched", () => {
-    document.body.innerHTML = "<input>";
-    uninstall = installEditingFocus(document, false);
-    document.querySelector("input")!.focus();
+  it("treats a contenteditable and a no-bare-shortcuts form as typing", () => {
+    document.body.innerHTML =
+      '<div contenteditable="true"></div><form data-no-bare-shortcuts><button>Go</button></form>';
+    const editable = document.body.firstElementChild as HTMLElement;
+    Object.defineProperty(editable, "isContentEditable", { value: true });
+    expect(isShortcutInput(editable)).toBe(true);
+    expect(isShortcutInput(document.querySelector("button"))).toBe(true);
+  });
+});
+
+describe("mayHaveSoftKeyboard", () => {
+  it("trusts a plugin page report and still assumes any other iframe", () => {
+    document.body.innerHTML = '<iframe data-aoe-plugin-page></iframe><iframe id="other"></iframe>';
+    const page = document.body.firstElementChild;
+    const other = document.getElementById("other");
+    setPluginPageTextFocused(null);
+    expect(mayHaveSoftKeyboard(page)).toBe(true);
+    setPluginPageTextFocused(false);
+    expect(mayHaveSoftKeyboard(page)).toBe(false);
+    expect(mayHaveSoftKeyboard(other)).toBe(true);
+    setPluginPageTextFocused(true);
+    expect(mayHaveSoftKeyboard(page)).toBe(true);
+    setPluginPageTextFocused(null);
+  });
+});
+
+describe("markIosStandalone", () => {
+  it.each([true, false])("marks <html> only in an installed iOS app: %s", (standalone) => {
+    const unmark = markIosStandalone(document, standalone);
+    expect(document.documentElement.hasAttribute("data-ios-standalone")).toBe(standalone);
+    unmark();
     expect(document.documentElement.hasAttribute("data-ios-standalone")).toBe(false);
-    expect(document.documentElement.hasAttribute("data-editing")).toBe(false);
-  });
-
-  it("marks <html> while a text field has focus, across a focus move and after blur", async () => {
-    document.body.innerHTML = '<input id="a"><textarea id="b"></textarea><button id="c"></button>';
-    uninstall = installEditingFocus(document, true);
-    const html = document.documentElement;
-    expect(html.hasAttribute("data-ios-standalone")).toBe(true);
-    expect(html.hasAttribute("data-editing")).toBe(false);
-
-    (document.getElementById("a") as HTMLInputElement).focus();
-    expect(html.hasAttribute("data-editing")).toBe(true);
-    (document.getElementById("b") as HTMLTextAreaElement).focus();
-    await Promise.resolve();
-    expect(html.hasAttribute("data-editing")).toBe(true);
-    (document.getElementById("c") as HTMLButtonElement).focus();
-    await Promise.resolve();
-    expect(html.hasAttribute("data-editing")).toBe(false);
   });
 });

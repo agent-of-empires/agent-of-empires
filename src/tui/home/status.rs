@@ -384,6 +384,7 @@ impl HomeView {
                 || instance.project_path != row.project_path
                 || instance.agent_session_id != row.agent_session_id
                 || instance.parent_session_id != row.parent_session_id
+                || instance.mcp_access != row.mcp_access
                 || instance.lifecycle_generation != row.lifecycle_generation
                 || instance.lifecycle_reservation != row.lifecycle_reservation
                 || instance.trash_lifecycle_id != row.trash_lifecycle_id
@@ -630,6 +631,7 @@ impl HomeView {
             instance
                 .parent_session_id
                 .clone_from(&row.parent_session_id);
+            instance.mcp_access = row.mcp_access;
             instance.lifecycle_generation = row.lifecycle_generation;
             instance
                 .lifecycle_reservation
@@ -649,6 +651,7 @@ impl HomeView {
                 Some(error) => instance.last_error.set(error),
                 None => instance.last_error.clear(),
             }
+            instance.last_error_evidence = row.last_error_evidence;
             instance.pane_dead_observed = row.pane_dead_observed;
             if let Some(status) = Status::from_api_str(&row.status) {
                 instance.status = status;
@@ -678,6 +681,12 @@ impl HomeView {
             ] {
                 *current = raw.map(crate::time::Timestamp::parse_rfc3339).transpose()?;
             }
+            let last_idle_at = row
+                .last_idle_at
+                .as_deref()
+                .map(crate::time::Timestamp::parse_rfc3339)
+                .transpose()?;
+            instance.last_idle_at = instance.last_idle_at.max(last_idle_at);
             next.insert(row.id.clone(), instance);
         }
         if let Some(stub) = self
@@ -708,6 +717,13 @@ impl HomeView {
             );
         }
         // No displayed row, approval or selection changes before every read and parse succeeds.
+        self.one_letter_profile_tags = super::render::distinct_profile_initials(
+            snapshot
+                .contents
+                .profiles
+                .iter()
+                .map(|profile| profile.name.as_str()),
+        );
         self.instances = next;
         self.group_trees = trees;
         self.storages.extend(opened_storages);
@@ -1012,12 +1028,14 @@ impl HomeView {
         };
         let mut changed = instance.status != status
             || instance.last_error.as_deref() != row.last_error.as_deref()
+            || instance.last_error_evidence != row.last_error_evidence
             || instance.pane_dead_observed != row.pane_dead_observed;
         instance.status = status;
         match row.last_error.as_deref() {
             Some(error) => instance.last_error.set(error),
             None => instance.last_error.clear(),
         }
+        instance.last_error_evidence = row.last_error_evidence;
         instance.pane_dead_observed = row.pane_dead_observed;
         if row.view != crate::session::View::Structured
             || row.archived_at.is_some()

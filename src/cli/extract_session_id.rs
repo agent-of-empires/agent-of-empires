@@ -65,9 +65,13 @@ pub async fn run(args: ExtractSessionIdArgs) -> Result<()> {
 /// pane's `AOE_*` environment, and the ancestor walk only counts copies of the pane's own binary.
 /// A hook that names its agent is accepted only from that agent's pane; an unnamed hook (an install
 /// predating `--agent`) or a pane without `AOE_AGENT_BIN` keeps the walk as its only guard.
+/// A pane an earlier release launched under a retired binary name is that agent's too.
 fn publisher_is_pane_agent(publisher: Option<&str>, pane_agent: Option<&str>) -> bool {
     match (publisher, pane_agent.filter(|agent| !agent.is_empty())) {
-        (Some(publisher), Some(pane_agent)) => publisher == pane_agent,
+        (Some(publisher), Some(pane_agent)) => {
+            publisher == pane_agent
+                || crate::agents::retired_binaries(publisher).contains(&pane_agent)
+        }
         _ => true,
     }
 }
@@ -85,10 +89,9 @@ fn fired_by_pane_agent() -> bool {
     // A launch under another name (`company-codex` running Codex) is the agent too.
     let program = std::env::var("AOE_AGENT_PROGRAM")
         .ok()
-        .filter(|program| !program.is_empty() && *program != agent_bin);
-    let names: Vec<&str> = std::iter::once(agent_bin.as_str())
-        .chain(program.as_deref())
-        .collect();
+        .filter(|program| !program.is_empty());
+    let mut names = crate::agents::binary_family(&agent_bin);
+    names.extend(program.as_deref());
     walk_reaches_single_agent(
         std::os::unix::process::parent_id(),
         agent_pid,
@@ -388,6 +391,9 @@ mod tests {
             // `codex exec` under a Claude pane, and `claude -p` under a Codex pane.
             (Some("codex"), Some("claude"), false),
             (Some("claude"), Some("codex"), false),
+            // A Cursor pane an earlier release launched as `agent`, and Grok's `agent` never.
+            (Some("cursor-agent"), Some("agent"), true),
+            (Some("grok"), Some("agent"), false),
             // Panes launched before `AOE_AGENT_BIN`, and installs predating `--agent`.
             (Some("codex"), None, true),
             (Some("codex"), Some(""), true),
@@ -481,7 +487,11 @@ mod tests {
     fn a_renamed_outer_agent_still_counts_on_the_walk() {
         type Chain = &'static [(u32, u32, &'static str)];
         let renamed: &[&str] = &["codex", "company-codex"];
-        let cases: [(&str, &[&str], u32, Chain, bool); 4] = [
+        let cursor = crate::agents::binary_family("cursor-agent");
+        assert_eq!(cursor, ["cursor-agent", "agent"]);
+        assert_eq!(crate::agents::binary_family("agent"), cursor);
+        assert_eq!(crate::agents::binary_family("codex"), ["codex"]);
+        let cases: [(&str, &[&str], u32, Chain, bool); 6] = [
             (
                 "the renamed outer agent publishes",
                 renamed,
@@ -507,6 +517,30 @@ mod tests {
                 8,
                 &[(10, 9, "sh"), (9, 8, "codex"), (8, 1, "/bin/sh")],
                 true,
+            ),
+            (
+                "a nested cursor-agent in a pane launched as agent",
+                &cursor,
+                7,
+                &[
+                    (10, 9, "sh"),
+                    (9, 8, "cursor-agent"),
+                    (8, 7, "bash"),
+                    (7, 1, "/usr/local/bin/agent"),
+                ],
+                false,
+            ),
+            (
+                "a nested agent in a pane launched as cursor-agent",
+                &cursor,
+                7,
+                &[
+                    (10, 9, "sh"),
+                    (9, 8, "agent"),
+                    (8, 7, "bash"),
+                    (7, 1, "/usr/local/bin/cursor-agent"),
+                ],
+                false,
             ),
             (
                 // What the walk saw before the launch named its program.

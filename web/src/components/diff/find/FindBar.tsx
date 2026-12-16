@@ -79,7 +79,9 @@ export function FindBar({ lines, onJump, onClose }: Props) {
         aria-label="Find in diff"
         className={`${INPUT} !w-auto flex-1 min-w-0 !py-1 font-mono`}
       />
-      <span className={`font-mono text-[11px] tabular-nums ${error ? "text-status-error" : "text-text-dim"}`}>
+      <span
+        className={`font-mono text-[11px] md:text-meta tabular-nums ${error ? "text-status-error" : "text-text-dim"}`}
+      >
         {error ? error : matches.length === 0 ? (query ? "0/0" : "") : `${activeIdx + 1}/${matches.length}`}
       </span>
       <ToggleButton

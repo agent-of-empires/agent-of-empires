@@ -2615,7 +2615,7 @@ pub(super) fn collect_descendant_pids(
 pub(super) fn processes_matching(
     env_needles: &[String],
     cmdline_needles: &[Option<String>],
-    executable_needles: &[Option<String>],
+    executable_needles: &[Vec<String>],
 ) -> Vec<bool> {
     let n = env_needles.len();
     let mut found = vec![false; n];
@@ -2655,22 +2655,20 @@ pub(super) fn processes_matching(
             let cmd_hit = cmdline_needles[i]
                 .as_deref()
                 .is_some_and(|s| !s.is_empty() && cmdline.contains(s));
-            let executable_hit = executable_needles[i].as_deref().is_some_and(|needle| {
+            let executable_hit = executable_needles[i].iter().any(|needle| {
                 !needle.is_empty()
                     && cmd_tokens.iter().any(|token| {
                         std::path::Path::new(token)
                             .file_name()
                             .and_then(|value| value.to_str())
-                            == Some(needle)
+                            == Some(needle.as_str())
                     })
             });
             let has_env = !env_needles[i].is_empty();
             let has_cmd = cmdline_needles[i]
                 .as_deref()
                 .is_some_and(|value| !value.is_empty());
-            let has_executable = executable_needles[i]
-                .as_deref()
-                .is_some_and(|value| !value.is_empty());
+            let has_executable = executable_needles[i].iter().any(|value| !value.is_empty());
             let matched = (has_env || has_cmd || has_executable)
                 && (!has_env || env_hit)
                 && (!has_cmd || cmd_hit)
@@ -2836,7 +2834,9 @@ impl ProcessHandle {
         let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
         if raw < 0 {
             let error = std::io::Error::last_os_error();
-            if process_disappeared(&error) {
+            // Before Linux 6.16, EINVAL here (valid PID, no flags) means the process was reaped
+            // while its PID still names a group or session with live members.
+            if process_disappeared(&error) || error.raw_os_error() == Some(libc::EINVAL) {
                 return Ok(None);
             }
             return Err(error).context("opening owned process handle");
@@ -3586,6 +3586,49 @@ mod tests {
                 gone
             );
         }
+    }
+
+    #[test]
+    fn a_reaped_tool_root_does_not_block_settling_a_helper_in_its_group() {
+        use std::io::BufRead as _;
+        use std::os::unix::process::CommandExt as _;
+        struct Helper(super::super::CapturedProcess);
+        impl Drop for Helper {
+            fn drop(&mut self) {
+                let _ = self.0.signal(libc::SIGKILL);
+            }
+        }
+
+        let mut root = Command::new("sh")
+            .args(["-c", "sleep 60 & echo $!; read release"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(root.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let pid: u32 = line.trim().parse().unwrap();
+        let birth = super::super::process_birth_identity(pid).unwrap().unwrap();
+        let helper = Helper(
+            super::super::CapturedProcess::capture(pid, &birth)
+                .unwrap()
+                .unwrap(),
+        );
+        let receipt = super::super::CapturedProcessTree::capture(root.id())
+            .unwrap()
+            .receipt()
+            .clone();
+        drop(root.stdin.take());
+        root.wait().unwrap();
+        assert_eq!(process_group_id(pid).unwrap(), Some(root.id()));
+
+        let tree = super::super::CapturedProcessTree::resume(receipt, root.id()).unwrap();
+        assert!(!helper.0.exited().unwrap());
+        tree.settle(std::time::Duration::ZERO).unwrap();
+        assert!(helper.0.exited().unwrap());
     }
 
     #[test]

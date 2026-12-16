@@ -17,10 +17,34 @@ pub fn detect_status_from_content_in(profile: &str, content: &str, tool: &str) -
     // A launch-only declaration hides the fallback from the agent list, but a
     // pane running that fallback still needs its detector: without it a Running
     // pane reads as Idle, and Smart rename would run its one-shot mid-turn.
-    crate::agents::get_agent(tool)
-        .or_else(|| crate::plugin::bundled_agents::definition(tool))
-        .map(|a| (a.detect_status)(&clean))
-        .unwrap_or(Status::Idle)
+    match crate::agents::get_agent(tool).or_else(|| crate::plugin::bundled_agents::definition(tool))
+    {
+        Some(agent) => (agent.detect_status)(&clean),
+        // A plugin-declared agent has no registry row, so its own pane rules
+        // are the only detector it has, and only while no custom command of that
+        // name replaces the program they describe.
+        None if detector_applies(profile, tool) => super::detect::declared_detection(tool, &clean)
+            .and_then(|detection| detection.status)
+            .unwrap_or(Status::Idle),
+        None => Status::Idle,
+    }
+}
+
+/// Whether `detect_status_from_content_in` has a detector for `tool`, rather than
+/// answering Idle for lack of one. Configured status rules are checked separately.
+pub(crate) fn has_pane_detector(profile: &str, tool: &str) -> bool {
+    crate::agents::get_agent(tool).is_some()
+        || crate::plugin::bundled_agents::definition(tool).is_some()
+        || detector_applies(profile, tool)
+}
+
+/// Whether a pane detector reads `agent` under `profile`'s configuration. A built-in
+/// manifest or agent always does; a plugin's declared rules stand aside when the profile
+/// launches its own command under that name, because they describe a different program.
+pub fn detector_applies(profile: &str, agent: &str) -> bool {
+    super::detect::has_manifest(agent)
+        || (super::detect::has_detector(agent)
+            && !crate::plugin::agent_integration::profile_launches_own_command(profile, agent))
 }
 
 /// One policy and detector selection shared by polling and CLI captures.
@@ -35,6 +59,9 @@ pub struct DetectionPlan<'a> {
 impl<'a> DetectionPlan<'a> {
     /// `rules_tool` keys configured rules; `agent` follows the hook identity.
     pub fn for_manifest(profile: &'a str, rules_tool: &'a str, agent: &str) -> Option<Self> {
+        if !detector_applies(profile, agent) {
+            return None;
+        }
         let detector = super::detect::detector(agent)?;
         Some(Self {
             profile,
@@ -77,7 +104,7 @@ impl<'a> DetectionPlan<'a> {
 
     pub fn observation_key(&self, observation: &Observation<'_>) -> Option<ObservationKey> {
         self.detector
-            .and_then(|detector| detector.observation_key(observation))
+            .map(|detector| detector.observation_key(observation))
     }
 
     /// `clean` is the original ANSI-stripped capture, before any surface masking.
@@ -227,7 +254,11 @@ mod tests {
         let manifest = super::super::detect::detector("claude").expect("claude has a manifest");
         let mut expected: Vec<_> = manifest.hook_age_bounds().collect();
         expected.sort();
-        assert_eq!(expected, [secs(30), secs(900)], "fixture invariant");
+        assert_eq!(
+            expected,
+            [secs(30), secs(900), secs(1800)],
+            "fixture invariant"
+        );
 
         let _registry = super::super::status_rules::ProfileRegistryGuard::take(PROFILE);
         let plan = DetectionPlan::for_manifest(PROFILE, "claude", "claude").unwrap();
@@ -1469,6 +1500,177 @@ path: /workspace/secrets.env
         }
     }
 
+    fn claude_parked(status_slot: &str) -> String {
+        let rule = "─".repeat(60);
+        format!(
+            "● Earlier prose.\n\n{status_slot}\n\n{rule}\n❯ \n{rule}\n  \
+             ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents\n"
+        )
+    }
+
+    /// #6910: a finished turn holds Running for a shell that may resume it. #3738: a shell that
+    /// never ends (a dev server) must still settle on Idle.
+    #[test]
+    fn claude_background_shell_holds_running_for_a_bounded_time() {
+        let limit = super::super::detect::rule_max_age("claude", "background_shell")
+            .expect("background_shell declares a bound")
+            .as_secs();
+        for slot in [
+            "✻ Worked for 21m 25s · 1 shell still running",
+            "✻ Brewed for 17s · done 1:08 PM · 1 shell still running",
+            "✻ Worked for 25s · 2 shells still running",
+            "✻ Worked for 25s · 12 shells still running · 3 messages hidden (/focus to show)",
+            "✻ Worked for 25s · 1 shell, 1 monitor still running",
+        ] {
+            let pane = claude_parked(slot);
+            for (age, expected) in [
+                (5, Status::Running),
+                (limit - 1, Status::Running),
+                (limit, Status::Idle),
+                (24 * 3600, Status::Idle),
+            ] {
+                assert_eq!(
+                    detect_via_manifest("claude", &pane, "", hook(Status::Idle, secs(age))),
+                    expected,
+                    "{age}s after the idle write: {slot}"
+                );
+            }
+            assert_eq!(
+                detect_via_manifest("claude", &pane, "", None),
+                Status::Idle,
+                "no write to measure from: {slot}"
+            );
+        }
+        let ended =
+            "✻ Worked for 25s · 1 shell still running\n\n● Build passed.\n\n✻ Worked for 4s";
+        let footer_only = claude_parked("✻ Worked for 25s")
+            .replace("· ← for agents", "· 5 shells · ← for agents");
+        assert!(footer_only.contains("5 shells"), "fixture invariant");
+        for pane in [claude_parked(ended), footer_only] {
+            assert_eq!(
+                detect_via_manifest("claude", &pane, "", hook(Status::Idle, secs(5))),
+                Status::Idle,
+                "{pane}"
+            );
+        }
+    }
+
+    /// #6910: the wait line also names workflows, alone or next to agents.
+    #[test]
+    fn claude_waiting_for_a_background_workflow_is_running() {
+        for slot in [
+            "✻ Waiting for 1 dynamic workflow to finish",
+            "✻ Waiting for 3 dynamic workflows to finish",
+            "✻ Waiting for 1 background dynamic workflow to finish",
+            "✻ Waiting for 1 background agent and 1 dynamic workflow to finish",
+            "✻ Waiting for 2 background agents and 3 dynamic workflows to finish",
+            "✻ Waiting for 1 dynamic workflow to finish · 1 message hidden (/focus to show)",
+            "✻ Waiting for background work to finish",
+        ] {
+            assert_eq!(
+                detect_via_manifest(
+                    "claude",
+                    &claude_parked(slot),
+                    "",
+                    hook(Status::Idle, secs(5))
+                ),
+                Status::Running,
+                "{slot}"
+            );
+        }
+        for prose in [
+            "● Waiting for 2 dynamic workflows to finish before merging",
+            "● Waiting for background work to finish before merging",
+            "Waiting for 1 dynamic workflow to finish",
+        ] {
+            assert!(
+                !claude_rule_matches("background_agent_wait", &claude_parked(prose)),
+                "{prose}"
+            );
+        }
+    }
+
+    /// #6910: long after the last hook write, with the title a host session keeps while it works,
+    /// the spinner line is the only evidence of work.
+    #[test]
+    fn claude_task_labelled_spinner_is_running_without_a_busy_title() {
+        let detect = |slot: &str| {
+            detect_via_manifest(
+                "claude",
+                &claude_parked(slot),
+                "✳ Brief.md task in /aoe/artifacts",
+                hook(Status::Running, secs(60)),
+            )
+        };
+        for label in [
+            "Clauding",
+            "Reviewing the status rules",
+            "fix #6910: hold it",
+        ] {
+            for counter in [
+                "1m 14s · ↓ 7.7k tokens · thinking with high effort",
+                "1m 18s · ↓ 8.6k tokens · still thinking with high effort",
+                "1m 19s · ↓ 8.1k tokens · thought for 4s",
+                "1m 3s · ↓ 2.1k tokens · deep in thought",
+                "1h 2m 3s · ↑ 431 tokens · wording (not seen yet)",
+                "1m 23s · ↓ 8.5k tokens",
+                "1m 3s ·\n↓ 2.1k tokens · still\nthinking",
+            ] {
+                let slot = format!("✽ {label}… ({counter})");
+                assert_eq!(detect(&slot), Status::Running, "{slot}");
+            }
+        }
+        for finished in [
+            "✻ Worked for 21m 25s",
+            "✻ Worked for 21m 25s · done 1:08 PM",
+            "✻ Worked for 21m 25s · ↓ 9.5k tokens · thought for 4s",
+            "✻ Worked for 21m 25s (21m 25s · ↓ 9.5k tokens · thought for 4s)",
+        ] {
+            assert_eq!(detect(finished), Status::Idle, "{finished}");
+        }
+        // Not a spinner line: a quoted one has text before the glyph.
+        assert!(!claude_rule_matches(
+            "labelled_spinner",
+            "912a running | ✽ Reviewing the rules… (1m 3s · ↓ 2.1k tokens · thinking)"
+        ));
+    }
+
+    /// An answer can quote a spinner line on a row of its own. A completion line under it ends the
+    /// turn; rows under a live spinner do not.
+    #[test]
+    fn claude_spinner_quoted_above_a_completion_line_is_idle() {
+        let quote = "✽ Reviewing the status rules… (1m 3s · ↓ 2.1k tokens · thinking)";
+        for quoted in [quote.to_string(), format!("● It shows:\n\n  {quote}")] {
+            for completion in ["✻ Worked for 25s", "✻ Worked for 21m 25s · done 1:08 PM"] {
+                let pane = claude_parked(&format!("{quoted}\n\n{completion}"));
+                for hook in [
+                    None,
+                    hook(Status::Idle, secs(5)),
+                    hook(Status::Running, secs(60)),
+                ] {
+                    assert_eq!(
+                        detect_via_manifest("claude", &pane, "✳ Status rules", hook),
+                        Status::Idle,
+                        "{hook:?}: {pane}"
+                    );
+                }
+            }
+        }
+        for live in [
+            quote.to_string(),
+            quote.replace("Reviewing the status rules", "Wait for 30s timers"),
+            format!("{quote}\n\n  ⎿  ◼ Review the status rules\n     ◻ Write results"),
+            format!("{quote}\n  ⎿  Tip: Use /memory to view and manage Claude memory"),
+        ] {
+            let pane = claude_parked(&format!("✻ Worked for 25s\n\n❯ next\n\n{live}"));
+            assert_eq!(
+                detect_via_manifest("claude", &pane, "", hook(Status::Running, secs(60))),
+                Status::Running,
+                "{pane}"
+            );
+        }
+    }
+
     /// Pane shape against the hook's last word, for Claude Code.
     #[test]
     fn claude_hook_reconciliation_table() {
@@ -2065,6 +2267,76 @@ report the issue.
                         \x20 tab to add notes | enter to submit answer | esc to interrupt\n";
         for status in [Status::Waiting, Status::Idle] {
             assert_hook_all("codex", hook(status, secs(0)), Status::Waiting, &[question]);
+        }
+    }
+
+    /// A parallel MCP tool call's prompt: unnumbered options, `No` first.
+    const CLAUDE_UNNUMBERED_MCP_PROMPT: &str = "\
+ ⏺ Deleting the 132 artifacts in items 1–3 (A1–A24, B1–B86, U1–U22). You'll get a confirmation prompt
+   for each one. Starting with A.
+
+   Calling Claude Artifacts 8 times…
+
+ ─────────────────────────────────────────────────────────────────────────────────────────────────────
+  Tool use
+  Claude Artifacts — Delete this artifact Tool: (MCP)
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+  slug: \"073593ee-0b37-47d9-bad4-5ad1ddc76fff\"
+  artifact_title: \"What our data says about AI\"
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+  About the Claude Artifacts — Delete this artifact Tool:
+  │ Permanently delete an artifact the user owns. Every version and file is removed, and its link
+  │ stops working for everyone it was shared with. This cannot be undone. Call it only when the…
+  (ctrl+o to expand description)
+
+  Do you want to proceed?
+  ❯ No
+    Yes
+
+  tab to amend · ctrl+x r to report unwanted prompt · esc to cancel
+";
+
+    #[test]
+    fn claude_unnumbered_permission_prompt_reads_waiting() {
+        let hooks = [
+            None,
+            stale_wait(),
+            hook(Status::Running, secs(120)),
+            hook(Status::Idle, None),
+        ];
+        for observed in hooks {
+            for title in ["", "\u{2733} artifact cleanup"] {
+                assert_eq!(
+                    detect_via_manifest("claude", CLAUDE_UNNUMBERED_MCP_PROMPT, title, observed),
+                    Status::Waiting,
+                    "title {title:?}, hook {observed:?}"
+                );
+            }
+        }
+        let typed_reply = "\
+⏺ Do you want to merge it?\n\
+──────────────────────────────\n\
+❯ No, wait for CI\n\
+──────────────────────────────\n\
+  ? for shortcuts";
+        let quoted = "● The permission dialog reads:\n  Do you want to proceed?\n  ❯ No\n    Yes\n";
+        let cases = [
+            (typed_reply.to_string(), Status::Idle),
+            (
+                format!("{quoted}✶ Working… (4s · ↓ 88 tokens)\n  esc to interrupt"),
+                Status::Running,
+            ),
+            (
+                format!("{quoted}✻ Worked for 12s\n──────\n❯ \n──────\n  ? for shortcuts"),
+                Status::Idle,
+            ),
+            (
+                format!("{CLAUDE_UNNUMBERED_MCP_PROMPT}\n✶ Herding… (53s · ↓ 7.0k tokens)"),
+                Status::Waiting,
+            ),
+        ];
+        for (pane, expected) in cases {
+            assert_eq!(detect_claude_status(&pane), expected, "{pane}");
         }
     }
 
@@ -4942,7 +5214,7 @@ Final prose line.\n";
 
     #[test]
     fn hook_only_registry_ignores_unrelated_live_spinner() {
-        for agent in ["kiro", "settl", "kimi"] {
+        for agent in ["kiro", "kimi"] {
             let Some(definition) = crate::agents::get_agent(agent) else {
                 continue;
             };

@@ -3,7 +3,7 @@ members = [".", "xtask", "aoe-settings-derive", "aoe-plugin-api", "aoe-daemon-cl
 
 [package]
 name = "agent-of-empires"
-version = "1.27.0"
+version = "1.29.0"
 edition = "2021"
 rust-version = "1.95"
 authors = ["Agent of Empires Contributors"]
@@ -55,7 +55,7 @@ serde = { version = "1.0", features = ["derive", "rc"] }
 serde_ignored = "0.1"
 serde_json = { version = "1.0", features = ["float_roundtrip", "preserve_order"] }
 ts-rs = { version = "12", optional = true }
-serde-saphyr = "1.3"
+serde-saphyr = "2.1"
 granit-parser = { version = "1.3", features = ["std"] }
 toml = "1.1"
 toml_edit = "0.25"
@@ -199,8 +199,9 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["r
 # beneath a Dir so a component swapped after the containment check cannot
 # escape the intended root.
 cap-std = "4.0.2"
-rmcp = { version = "3.5.1", features = ["transport-streamable-http-server"] }
+rmcp = { version = "3.5.1", features = ["auth", "transport-streamable-http-server"] }
 schemars = "1"
+oauth2 = { version = "5.0.0", default-features = false }
 
 # Unix-only: O_NOFOLLOW for capability-safe filesystem operations.
 [target.'cfg(unix)'.dependencies]

@@ -132,6 +132,7 @@ interface RowOptions {
   onActivate?: RowActivate;
   activeSessionId?: string | null;
   bulkApi?: RowBulkApi;
+  canToggleMcp?: boolean;
 }
 
 /** A single unselected SessionRow wired to the real triage hook, as the sidebar wires it. */
@@ -146,6 +147,7 @@ function Row({
   onActivate = () => {},
   activeSessionId = null,
   bulkApi = SINGLE_BULK_API,
+  canToggleMcp = true,
 }: RowOptions & { ws: Workspace }) {
   const triage = useSidebarTriage(useMemo(() => [ws, ...sessionWorkspaces([ws])], [ws]));
   const [canonical, setCanonical] = useState({
@@ -194,6 +196,7 @@ function Row({
         onIgnoreToggle={triage.ignoreToggle}
         onReclaimOwnership={triage.reclaimOwnership}
         bulkApi={bulkApi}
+        canToggleMcp={canToggleMcp}
       />
     </SessionActionProvider>
   );

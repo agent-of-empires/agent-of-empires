@@ -8,6 +8,7 @@ mod persisted_shapes;
 pub mod progress;
 pub(crate) mod recovery;
 mod sessions_file;
+pub(crate) mod setting_notices;
 mod store_fs;
 #[cfg(test)]
 mod test_cases;
@@ -85,6 +86,13 @@ mod v071_mcp_section;
 mod v072_default_instructions_sent;
 mod v073_suggestion_dismissal_trigger;
 mod v074_live_attach_default;
+mod v075_elicitation_mode_tag;
+mod v076_retire_web_tour_seen;
+mod v077_auto_start_in_flight;
+mod v078_auto_start_attribution;
+mod v079_agent_hooks_setting;
+mod v080_projects_more_options;
+mod v081_cursor_agent_command;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -125,7 +133,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 74;
+const CURRENT_VERSION: u32 = 81;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -370,6 +378,17 @@ const MIGRATIONS: &[Migration] = &[
         v073_suggestion_dismissal_trigger::run,
     ),
     (74, "live_attach_default", v074_live_attach_default::run),
+    (75, "elicitation_mode_tag", v075_elicitation_mode_tag::run),
+    (76, "retire_web_tour_seen", v076_retire_web_tour_seen::run),
+    (77, "auto_start_in_flight", v077_auto_start_in_flight::run),
+    (
+        78,
+        "auto_start_attribution",
+        v078_auto_start_attribution::run,
+    ),
+    (79, "agent_hooks_setting", v079_agent_hooks_setting::run),
+    (80, "projects_more_options", v080_projects_more_options::run),
+    (81, "cursor_agent_command", v081_cursor_agent_command::run),
 ];
 
 /// The data-schema version this build targets, i.e. the version every install
@@ -536,10 +555,7 @@ fn run_migrations_inner(
         }
     }
     debug!("Current schema version: {}", current);
-    if current == CURRENT_VERSION {
-        v027_isolate_sandbox_stores::reconcile_pending(announce)?;
-        v033_isolate_sandbox_content::reconcile_pending(announce)?;
-    } else {
+    if current < CURRENT_VERSION {
         let pending: Vec<&Migration> = MIGRATIONS
             .iter()
             .filter(|(version, ..)| *version > current)
@@ -567,6 +583,11 @@ fn run_migrations_inner(
             info!(target: "migrations", version, name, duration_ms = start.elapsed().as_millis() as u64, "migration completed");
         }
     }
+    if current == CURRENT_VERSION || (announce && current >= v033_isolate_sandbox_content::VERSION)
+    {
+        v027_isolate_sandbox_stores::reconcile_pending(announce)?;
+        v033_isolate_sandbox_content::reconcile_pending(announce)?;
+    }
     // A run that just executed v002 already probed Docker.
     if current >= 2 {
         retry_v002_import(announce, transaction, serve)?;
@@ -575,6 +596,19 @@ fn run_migrations_inner(
         run_explicit_recovery(transaction, serve)?;
     }
     Ok(())
+}
+
+/// Before a profile's directory moves: what recovery still owes its files is owed under `new` too.
+pub(crate) fn profile_renaming(app_dir: &std::path::Path, old: &str, new: &str) -> Result<()> {
+    v081_cursor_agent_command::profile_renaming(app_dir, old, new)
+        .context("Cannot carry unfinished migration work to the new profile name")
+}
+
+/// After a profile's directory moved or was deleted: recovery owes nothing under `name` now.
+pub(crate) fn profile_gone(app_dir: &std::path::Path, name: &str) {
+    if let Err(error) = v081_cursor_agent_command::profile_gone(app_dir, name) {
+        tracing::warn!(target: "migrations.v081", %error, name, "Cursor commands stay owed under a profile name that is gone");
+    }
 }
 
 /// Retry v002's deferred import under the exclusion a migration needs:
@@ -628,7 +662,8 @@ fn run_explicit_recovery(
         // Not in the helper: registered v046 calls it, and an upgrade must reach v060 in order.
         v060_terminal_handoff_outcome::run()?;
         v069_shared_custom_order::recover()?;
-        v070_favorite_to_pin::recover()
+        v070_favorite_to_pin::recover()?;
+        v081_cursor_agent_command::recover()
     })?;
     legacy_scope_recovery::run_under_exclusion(transaction, serve)
 }
@@ -989,6 +1024,147 @@ mod tests {
             !home.join(".gemini/sandbox").exists(),
             "a committed move retires the shared store it copied from"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn an_explicit_migrate_moves_cursor_commands_repaired_after_v081() {
+        for renamed in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
+            let app = crate::session::get_app_dir().unwrap();
+            let sessions = |profile: &str| app.join("profiles").join(profile).join("sessions.json");
+            fs::create_dir_all(sessions("work").parent().unwrap()).unwrap();
+            crate::session::purge_owners::initialize(&app).unwrap();
+            crate::tmux::tool_retirement::initialize(&app).unwrap();
+            fs::write(sessions("work"), "[{").unwrap();
+            fs::write(app.join(VERSION_FILE), "80").unwrap();
+            run_migrations_with(None).unwrap();
+            assert_eq!(get_current_version(), CURRENT_VERSION);
+
+            let mut row = crate::session::Instance::new("One", "/tmp/repo");
+            row.tool = "cursor".into();
+            row.command = "agent --model x".into();
+            fs::write(sessions("work"), serde_json::to_vec(&[row]).unwrap()).unwrap();
+            let profile = if renamed {
+                crate::session::rename_profile("work", "moved").unwrap();
+                "moved"
+            } else {
+                "work"
+            };
+            run_migrations_announced(None).unwrap();
+
+            let rows: serde_json::Value =
+                serde_json::from_slice(&fs::read(sessions(profile)).unwrap()).unwrap();
+            assert_eq!(
+                rows[0]["command"], "cursor-agent --model x",
+                "renamed: {renamed}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn an_unused_profile_that_is_not_utf8_waits_for_repair_after_startup() {
+        const CONFIG: &[u8] = b"[session.custom_agents]\ncursor = \"agent\" # caf\xe9\n";
+        const ROWS: &[u8] = b"[{\"title\": \"caf\xe9\"}]";
+        let temp = tempfile::tempdir().unwrap();
+        let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let app = crate::session::get_app_dir().unwrap();
+        let pending = app.join(".v081_cursor_command_pending");
+        let unused = app.join("profiles/unused");
+        let (config, rows) = (unused.join("config.toml"), unused.join("sessions.json"));
+        fs::create_dir_all(&unused).unwrap();
+        crate::session::purge_owners::initialize(&app).unwrap();
+        crate::tmux::tool_retirement::initialize(&app).unwrap();
+        fs::write(&config, CONFIG).unwrap();
+        fs::write(&rows, ROWS).unwrap();
+        fs::write(app.join(VERSION_FILE), "80").unwrap();
+
+        run_migrations_with(None).unwrap();
+        assert_eq!(get_current_version(), CURRENT_VERSION);
+        assert_eq!(fs::read(&config).unwrap(), CONFIG);
+        assert_eq!(fs::read(&rows).unwrap(), ROWS);
+        assert_eq!(
+            fs::read_to_string(&pending).unwrap(),
+            "profiles/unused/config.toml\nprofiles/unused/sessions.json"
+        );
+
+        fs::write(&config, "[session.custom_agents]\ncursor = \"agent\"\n").unwrap();
+        let mut row = crate::session::Instance::new("One", "/tmp/repo");
+        row.tool = "cursor".into();
+        row.command = "agent --model x".into();
+        fs::write(&rows, serde_json::to_vec(&[row]).unwrap()).unwrap();
+        run_migrations_announced(None).unwrap();
+
+        let moved: toml::Table = fs::read_to_string(&config).unwrap().parse().unwrap();
+        assert_eq!(
+            moved["session"]["custom_agents"]["cursor"].as_str(),
+            Some("cursor-agent")
+        );
+        let moved: serde_json::Value = serde_json::from_slice(&fs::read(&rows).unwrap()).unwrap();
+        assert_eq!(moved[0]["command"], "cursor-agent --model x");
+        assert!(!pending.exists());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_profile_rename_or_delete_settles_the_cursor_commands_it_owes() {
+        const PENDING: &str = ".v081_cursor_command_pending";
+        let temp = tempfile::tempdir().unwrap();
+        let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let app = crate::session::get_app_dir().unwrap();
+        let dir = |profile: &str| app.join("profiles").join(profile);
+        let save_row = |profile: &str| {
+            let mut row = crate::session::Instance::new("One", "/tmp/repo");
+            row.tool = "cursor".into();
+            row.command = "agent --model x".into();
+            let rows = serde_json::to_vec(&[row]).unwrap();
+            fs::write(dir(profile).join("sessions.json"), rows).unwrap();
+        };
+        let command = |profile: &str| {
+            let rows = fs::read(dir(profile).join("sessions.json")).unwrap();
+            let rows: serde_json::Value = serde_json::from_slice(&rows).unwrap();
+            rows[0]["command"].clone()
+        };
+        for profile in ["deleted", "kept", "work"] {
+            fs::create_dir_all(dir(profile)).unwrap();
+            fs::write(dir(profile).join("sessions.json"), "[{").unwrap();
+        }
+        crate::session::purge_owners::initialize(&app).unwrap();
+        crate::tmux::tool_retirement::initialize(&app).unwrap();
+        fs::write(app.join(VERSION_FILE), "80").unwrap();
+        run_migrations_with(None).unwrap();
+        for profile in ["deleted", "kept", "work"] {
+            save_row(profile);
+        }
+
+        // A list it can't read refuses the rename while nothing has moved.
+        fs::rename(app.join(PENDING), app.join("aside")).unwrap();
+        fs::create_dir(app.join(PENDING)).unwrap();
+        assert!(crate::session::rename_profile("work", "moved").is_err());
+        assert!(dir("work").exists() && !dir("moved").exists());
+        fs::remove_dir(app.join(PENDING)).unwrap();
+        fs::rename(app.join("aside"), app.join(PENDING)).unwrap();
+
+        crate::session::rename_profile("work", "moved").unwrap();
+        crate::session::delete_profile("deleted").unwrap();
+        // New profiles under both names, with a command chosen after the upgrade.
+        for profile in ["deleted", "work"] {
+            crate::session::create_profile(profile).unwrap();
+            save_row(profile);
+        }
+        run_migrations_announced(None).unwrap();
+
+        for (profile, want) in [
+            ("moved", "cursor-agent --model x"),
+            ("kept", "cursor-agent --model x"),
+            ("work", "agent --model x"),
+            ("deleted", "agent --model x"),
+        ] {
+            assert_eq!(command(profile), want, "{profile}");
+        }
+        assert!(!app.join(PENDING).exists());
     }
 
     /// The generation a v027-committed row carries, as the JSON the registry

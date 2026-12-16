@@ -24,6 +24,10 @@ mod groups;
 pub mod idle_reap;
 pub mod import;
 mod instance;
+
+#[derive(Debug, thiserror::Error)]
+#[error("Terminal view cannot adopt an existing pane without a launch receipt. Inspect the pane and close it when safe before switching again.")]
+pub(crate) struct UnreceiptedTerminalPane;
 pub mod lifecycle;
 pub mod mcp;
 mod move_journal;
@@ -83,26 +87,29 @@ pub(crate) use instance::generate_id;
 #[cfg(test)]
 pub(crate) use instance::install_aliases;
 pub(crate) use instance::resume_profile_config;
+#[cfg(all(test, unix))]
+pub(crate) use instance::test_helpers::frozen_test_helper;
 #[cfg(test)]
 pub(crate) use instance::test_helpers::{
-    install_running_codex_sandbox, publish_host_pi_transcript,
+    install_running_codex_sandbox, publish_host_pi_transcript, seed_claude_transcript,
 };
 #[cfg(test)]
 pub(crate) use instance::ActiveExecution;
 pub(crate) use instance::DestinationContainerDeferred;
+pub(crate) use instance::FirstTurnHandoff;
 pub use instance::LastError;
 pub use instance::ScheduledPrompt;
 pub use instance::{
-    compose_initial_prompt, AuxiliaryObservation, AuxiliaryTarget, ConversationBinding,
-    ConversationProvenance, DetectionState, DirectoryIdentity, EnsureReadyError,
-    EnsureReadyOutcome, ExecutionBinding, ExecutionLocation, Instance, LaunchSidOutcome,
-    LegacyToolAdoption, LegacyToolIdentity, LegacyToolObservation, LifecycleOperation,
-    LifecycleReservation, LifecycleReservationError, ManagedResumeCause, PaneObservation,
-    PanePresence, PendingInitialTurn, PluginCreateIdempotency, PollerStart, SandboxInfo,
-    SandboxLoginRequired, SandboxLoginUnsupported, SessionBucket, SessionGone, StartBlocked,
-    StartOutcome, Status, SuggestionOrigin, TerminalInfo, TmuxServerIdentity, View, WorkspaceInfo,
-    WorkspaceRepo, WorktreeInfo, MAX_INITIAL_PROMPT_BYTES, TMUX_SERVER_UNREACHABLE_ERROR,
-    TMUX_SESSION_GONE_ERROR,
+    compose_initial_prompt, initial_prompt_title_text, sandbox_login_command, AuxiliaryObservation,
+    AuxiliaryTarget, ConversationBinding, ConversationProvenance, DetectionState,
+    DirectoryIdentity, EnsureReadyError, EnsureReadyOutcome, ExecutionBinding, ExecutionLocation,
+    Instance, LaunchIndeterminateCause, LaunchSidOutcome, LegacyToolAdoption, LegacyToolIdentity,
+    LegacyToolObservation, LifecycleOperation, LifecycleReservation, LifecycleReservationError,
+    ManagedResumeCause, PaneObservation, PanePresence, PendingInitialTurn, PluginCreateIdempotency,
+    PollerStart, SandboxInfo, SandboxLoginRequired, SandboxLoginUnsupported, SessionBucket,
+    SessionGone, StartBlocked, StartOutcome, Status, SuggestionOrigin, TerminalInfo,
+    TmuxServerIdentity, View, WorkspaceInfo, WorkspaceRepo, WorktreeInfo, MAX_INITIAL_PROMPT_BYTES,
+    TMUX_SERVER_UNREACHABLE_ERROR, TMUX_SESSION_GONE_ERROR,
 };
 pub(crate) use instance::{
     duplicate_session_error, is_duplicate_session, persist_session_with_storage,
@@ -117,10 +124,15 @@ pub(crate) use instance::{
 };
 pub(crate) use instance::{reports_tmux_session_gone, resolved_agent_for, UNBOUND_STORE_HINT};
 pub(crate) use instance::{
-    ConversationState, LaunchReservation, ManagedResumeRefused, ResumeAttemptPolicy,
-    ResumeLaunchOptions, ResumeProfileConfig, TerminalContextResume,
+    ConversationState, LaunchFinalizationPending, LaunchReservation, ManagedResumeRefused,
+    ResumeAttemptPolicy, ResumeLaunchOptions, ResumeProfileConfig,
+    RevivalStateChangedBeforeRemoval, TerminalContextResume,
 };
-pub(crate) use instance::{Handoff, Held, SandboxPin, Unserved};
+pub use instance::{
+    ErrorBlockingScope, ErrorEvidenceGeneration, ErrorEvidenceSource, ErrorOperation, ErrorOrigin,
+    OperationErrorEvidence, RuntimeEvidence,
+};
+pub(crate) use instance::{Held, SandboxPin, Unserved};
 pub(crate) use instance::{ModeEvidence, CAPTURE_FAILED_RULE};
 pub(crate) use instance::{
     TerminalHandoffContext, TerminalHandoffIntent, TerminalHandoffKey, TerminalHandoffOutcome,
@@ -204,8 +216,9 @@ pub(crate) use storage::{
     acquire_migration_lifecycle_lock, acquire_open_storage_flock, acquire_recovery_identity_lock,
     acquire_recovery_storage_flock, acquire_session_title_lock, acquire_storage_flock,
     acquire_storage_shared_flock, atomic_write, backup_before_migration, read_file_no_follow,
-    replace_file_no_follow, resolve_symlink_chain, try_acquire_storage_flock, CaptureStorage,
-    GroupMovePlan, LaunchConfig, LockedDataFile, NativeStoreUnavailable, ProfileMoveRejected,
+    read_file_no_follow_bytes, remove_file_no_follow_if, replace_file_no_follow,
+    resolve_symlink_chain, try_acquire_storage_flock, CaptureStorage, GroupMovePlan, LaunchConfig,
+    LifecycleRelease, LockedDataFile, NativeStoreUnavailable, ProfileMoveRejected,
     SessionCommitApplied, SessionMutation, SessionStore, StorageFlock, StorageTransition,
     MAX_SYMLINK_HOPS, STORAGE_LOCK_FILENAME,
 };
@@ -230,6 +243,17 @@ impl std::fmt::Display for LoadSource {
         )
     }
 }
+
+/// Unicode bidirectional-format characters (category Cf): `char::is_control()`
+/// only covers Cc, so these pass through unblocked otherwise. Left in a
+/// display label, they let the rendered text reorder relative to what's
+/// stored (Trojan-Source-style spoofing, e.g. CVE-2021-42574) in shared UI
+/// surfaces. This is the same set rustc's own bidi lint blocks in source
+/// literals.
+pub(crate) const BIDI_CONTROL_CHARS: &[char] = &[
+    '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', // LRE RLE PDF LRO RLO
+    '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', // LRI RLI FSI PDI
+];
 
 pub(crate) fn safe_load_label(value: &str) -> String {
     use std::fmt::Write as _;
@@ -898,6 +922,7 @@ impl ProfileCatalogueTransaction {
         let launches =
             crate::cli::serve::LaunchProfileUpdates::prepare(&self.lifecycle, name, &replacement)?;
         fs::remove_dir_all(&profile_dir)?;
+        crate::migrations::profile_gone(&self.root, name);
         update_config(|config| replacement.clone_into(&mut config.default_profile))?;
         launches.commit()?;
         Ok(replacement)
@@ -924,8 +949,10 @@ impl ProfileCatalogueTransaction {
                 old_name,
                 new_name,
             )?;
+            crate::migrations::profile_renaming(&self.root, old_name, new_name)?;
             fs::rename(&old_dir, &new_dir)?;
             directory_moved = true;
+            crate::migrations::profile_gone(&self.root, old_name);
             update_config(|config| {
                 if config.default_profile == old_name {
                     new_name.clone_into(&mut config.default_profile);

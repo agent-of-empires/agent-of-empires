@@ -4,7 +4,7 @@
 use crate::acp::agent_compat::{self, DeclaredCompat, ExpectedAgent};
 use crate::acp::aoe_meta;
 use crate::acp::mcp_config;
-use crate::acp::state::{Event, StartupErrorDetail};
+use crate::acp::state::{Event, StartupErrorDetail, TurnIdentity};
 use crate::acp::transcript::LOAD_FAILED_PREFIX;
 use agent_client_protocol::v1::schema::{
     ForkSessionRequest, ForkSessionResponse, InitializeResponse, LoadSessionRequest,
@@ -35,6 +35,7 @@ use crate::acp::acp_client::control::{establish_session_v3, DaemonControlClient}
 use crate::acp::acp_client::errors::{acp_internal_error, AcpError, IncompatibleAgentError};
 use crate::acp::acp_client::handshake::{build_initialize_request, should_fork};
 use crate::acp::acp_client::lifecycle::LifecycleEnvelope;
+use crate::acp::acp_client::pre_assignment::CarriedPrompts;
 use crate::acp::acp_client::session_identity::ordered_session_request;
 
 /// Fully silent grace after reattaching to an in-flight turn.
@@ -106,6 +107,7 @@ pub(super) struct EstablishCtx {
     pub(super) agent_cwd: PathBuf,
     pub(super) cmd_rx: mpsc::Receiver<ClientCmd>,
     pub(super) lifecycle_rx: mpsc::Receiver<LifecycleEnvelope>,
+    pub(super) carried_prompts: CarriedPrompts,
 }
 
 /// Whether the agent is proxied, or why its hello is unacceptable. A launched
@@ -265,9 +267,11 @@ pub(super) async fn establish(
         .adopted_turn_active
         .store(adopted_turn, Ordering::Relaxed);
     // The adopted turn's real start is gone, so it gets a fresh identity now.
-    if adopted_turn {
-        shared.start_turn().await;
-    }
+    let adopted_identity = if adopted_turn {
+        Some(shared.start_turn().await)
+    } else {
+        None
+    };
     info!(
         target: "acp.protocol",
         session = %label,
@@ -305,6 +309,7 @@ pub(super) async fn establish(
         cmd_rx: ctx.cmd_rx,
         lifecycle_rx: ctx.lifecycle_rx,
         pending_prompts: VecDeque::new(),
+        carried_prompts: ctx.carried_prompts,
     };
     session.acp_session_id = match ctx.mode {
         ConnectMode::Resume { acp_session_id, .. } => {
@@ -333,9 +338,10 @@ pub(super) async fn establish(
     session.apply_default_model().await;
     session.apply_default_effort().await;
     session.apply_default_model_config().await;
-    if adopted_turn && live_recovery.is_none() {
+    if let (Some(owner), None) = (adopted_identity, live_recovery) {
         spawn_resume_idle_watchdog(
             shared,
+            owner,
             session
                 .control
                 .as_ref()
@@ -361,10 +367,12 @@ fn resume_idle_expired(
 /// belongs to the between-prompt watchdog.
 fn spawn_resume_idle_watchdog(
     shared: Arc<Shared>,
+    owner: TurnIdentity,
     disconnected: Option<tokio_util::sync::CancellationToken>,
 ) {
     let grace_ms = resume_idle_grace().as_millis() as i64;
     let interval = resume_idle_check_interval();
+    let adopted_turn = shared.terminal_claim.current_turn();
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -393,19 +401,42 @@ fn spawn_resume_idle_watchdog(
             let now = now_ms();
             let idle_ms = now - shared.last_event_at.load(Ordering::Relaxed);
             if resume_idle_expired(idle_ms, grace_ms, &shared.aoe.leases, now) {
-                if shared.terminal_claim.claim() {
-                    info!(
-                        target: "acp.protocol",
-                        session = %shared.session_label,
-                        idle_ms,
-                        "resume-idle watchdog: synthesizing Stopped for orphaned in-flight turn"
-                    );
-                    shared
-                        .emit(Event::Stopped {
+                let Ok(permit) = shared.event_tx.reserve().await else {
+                    return;
+                };
+                shared.terminal_claim.claim_and_publish(
+                    adopted_turn,
+                    || {
+                        !shared.prompt_sent_since_attach.load(Ordering::Relaxed)
+                            && shared.adopted_turn_active.load(Ordering::Relaxed)
+                            && !shared.first_event_after_attach.load(Ordering::Relaxed)
+                            && !disconnected
+                                .as_ref()
+                                .is_some_and(|token| token.is_cancelled())
+                            && {
+                                let now = now_ms();
+                                let idle = now - shared.last_event_at.load(Ordering::Relaxed);
+                                resume_idle_expired(idle, grace_ms, &shared.aoe.leases, now)
+                            }
+                    },
+                    || {
+                        info!(
+                            target: "acp.protocol",
+                            session = %shared.session_label,
+                            idle_ms,
+                            "resume-idle watchdog: synthesizing Stopped for orphaned in-flight turn"
+                        );
+                        let event = Event::Stopped {
                             reason: "reattach_idle".into(),
-                        })
-                        .await;
-                }
+                            initiator: None,
+                        };
+                        shared.turns.end(Some(owner));
+                        shared.observe_turn_text(&event);
+                        permit.send(event);
+                        shared.prompt_in_flight.store(false, Ordering::Release);
+                        shared.adopted_turn_active.store(false, Ordering::Release);
+                    },
+                );
                 return;
             }
         }
@@ -429,14 +460,21 @@ impl Session {
     {
         let ingress = &self.shared.ingress;
         let generation = {
-            let _guard = ingress.fence.lock().await;
+            let _guard = ingress.fence.write().await;
             ingress.begin()
         };
         match self.control.as_ref() {
             Some(control) => establish_session_v3(control, method, &req).await,
-            None => {
-                ordered_session_request(&self.connection, ingress, generation, req, native_id).await
-            }
+            None => ordered_session_request(
+                &self.connection,
+                ingress,
+                generation,
+                req,
+                native_id,
+                false,
+            )
+            .await
+            .map_err(|error| error.into_acp_error()),
         }
     }
 
@@ -593,7 +631,7 @@ impl Session {
             // before the request rather than on its reply.
             {
                 let ingress = &self.shared.ingress;
-                let _guard = ingress.fence.lock().await;
+                let _guard = ingress.fence.write().await;
                 ingress.finish(Some(SessionId::from(stored.clone())))?;
             }
             let req = LoadSessionRequest::new(stored.clone(), self.agent_cwd.clone())
@@ -613,6 +651,7 @@ impl Session {
                     );
                     self.channels =
                         SessionChannels::new(resp.modes.as_ref(), resp.config_options.as_deref());
+                    self.shared.pre_assignment.mark_assigned();
                     self.shared
                         .emit(Event::AcpSessionAssigned {
                             acp_session_id: stored.clone(),
@@ -643,7 +682,7 @@ impl Session {
                     );
                     {
                         let ingress = &self.shared.ingress;
-                        let _guard = ingress.fence.lock().await;
+                        let _guard = ingress.fence.write().await;
                         ingress.finish(None)?;
                     }
                     self.shared

@@ -22,6 +22,8 @@ vi.mock("../../lib/api", () => ({
   createMcpServer: (name: string, input: McpServerInput) => createMcpServer(name, input),
   updateMcpServer: (name: string, input: McpServerInput) => updateMcpServer(name, input),
   deleteMcpServer: (name: string) => deleteMcpServer(name),
+  fetchMcpToggles: () => Promise.resolve({ rows: [], plugins: [] }),
+  fetchMcpLogins: () => Promise.resolve([]),
 }));
 
 // Imported after the mock is registered.
@@ -32,6 +34,7 @@ function response(overrides: Partial<McpServersResponse> = {}): McpServersRespon
     agent: "claude",
     effective: [],
     keptOnRemoval: [],
+    disabled: [],
     conflicts: [],
     driftPaused: false,
     ...overrides,
@@ -207,6 +210,15 @@ describe("McpServers add / edit / delete", () => {
     expect(screen.queryByLabelText("edit fs")).toBeNull();
   });
 
+  it("lists a switched-off global server as Off and keeps its edit and delete", async () => {
+    fetchMcpServers.mockResolvedValue(response({ effective: [NATIVE], disabled: [OWNED] }));
+    render(<McpServers />);
+    const row = (await screen.findByLabelText("edit fs")).closest("[data-testid='mcp-server-row']") as HTMLElement;
+    expect(within(row).getByText("Off")).toBeTruthy();
+    expect(within(row).getByLabelText("delete fs")).toBeTruthy();
+    expect(screen.queryByText("No servers forwarded.")).toBeNull();
+  });
+
   it("adds a stdio server with its env value and reloads", async () => {
     fetchMcpServers.mockResolvedValue(response());
     createMcpServer.mockResolvedValue({ ok: true, status: 201 });
@@ -298,5 +310,33 @@ describe("McpServers add / edit / delete", () => {
     await waitFor(() => expect(deleteMcpServer).toHaveBeenCalledWith("fs"));
     await waitFor(() => expect(screen.queryByLabelText("delete fs")).toBeNull());
     confirm.mockRestore();
+  });
+
+  it("keeps unrelated server rows mounted when a duplicate server name appears and disappears", async () => {
+    const other = { ...OWNED, name: "other" };
+    const docsGlobal = { ...OWNED, name: "docs" };
+    const docsNative = { ...OWNED, name: "docs", provenance: "agent-native:claude" };
+    const kept = { ...OWNED, name: "stale", provenance: "agent-native:claude" };
+
+    dropMcpServer.mockResolvedValue(true);
+    fetchMcpServers
+      .mockResolvedValueOnce(response({ effective: [other, docsGlobal], keptOnRemoval: [kept] }))
+      .mockResolvedValueOnce(
+        response({ effective: [other, docsNative], disabled: [docsGlobal], keptOnRemoval: [kept] }),
+      )
+      .mockResolvedValueOnce(response({ effective: [other, docsGlobal] }));
+
+    render(<McpServers />);
+    const otherEdit = await screen.findByLabelText("edit other");
+    const otherRowBefore = otherEdit.closest('[data-testid="mcp-server-row"]');
+    expect(otherRowBefore).not.toBeNull();
+
+    fireEvent.click(screen.getByText("Drop"));
+    await waitFor(() => expect(screen.getAllByTestId("mcp-server-row")).toHaveLength(3));
+    expect(screen.getByLabelText("edit other").closest('[data-testid="mcp-server-row"]')).toBe(otherRowBefore);
+
+    fireEvent.click(screen.getByText("Drop"));
+    await waitFor(() => expect(screen.getAllByTestId("mcp-server-row")).toHaveLength(2));
+    expect(screen.getByLabelText("edit other").closest('[data-testid="mcp-server-row"]')).toBe(otherRowBefore);
   });
 });

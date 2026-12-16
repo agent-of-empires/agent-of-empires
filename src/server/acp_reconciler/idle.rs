@@ -118,6 +118,9 @@ pub(super) async fn repair_missing_terminal(state: &Arc<AppState>) {
             "inferred_prompt_complete",
             latest.latest_seq,
         ) {
+            if let Some(owner) = latest.owner {
+                state.acp_supervisor.end_tracked_turn(&id, owner).await;
+            }
             tracing::info!(
                 target: "acp.supervisor",
                 session = %id,
@@ -422,6 +425,7 @@ mod tests {
                     1,
                     &Event::Stopped {
                         reason: "rate_limited".into(),
+                        initiator: None,
                     },
                     stale_ms,
                 )
@@ -680,6 +684,7 @@ mod tests {
                 prompt("continue"),
                 Event::Stopped {
                     reason: "prompt_complete".to_string(),
+                    initiator: None,
                 },
                 Event::ToolCallStarted {
                     tool_call: tool_call("t1"),
@@ -725,6 +730,7 @@ mod tests {
             prompt("go"),
             Event::Stopped {
                 reason: "prompt_complete".to_string(),
+                initiator: None,
             },
             limit_text(),
             usage(true),
@@ -852,6 +858,7 @@ mod tests {
                 .collect();
             let stop = |reason: &str| Event::Stopped {
                 reason: reason.to_string(),
+                initiator: None,
             };
             let want = match expected {
                 None => vec![],
@@ -879,6 +886,65 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn terminal_repair_retires_only_the_owner_of_the_cost_event() {
+        use crate::acp::acp_client::CancelClaim;
+        use crate::acp::state::TurnIdentity;
+
+        let start = |identity: TurnIdentity| Event::TurnStarted {
+            generation: identity.generation,
+            ordinal: identity.ordinal,
+        };
+        for newer_turn in [false, true] {
+            let id = "acp-repair-owner";
+            let (_home, state, _project) = super::super::test_fixtures::test_state(id);
+            state.instances.write().await[0].status = crate::session::Status::Running;
+            let sup = &state.acp_supervisor;
+            sup.test_insert_worker_cmd_recording(id).await;
+            let turns = sup.test_turns(id).await;
+            turns.set_generation(sup.running_lease(id).unwrap().epoch());
+            let owner = turns.begin_for_test();
+            let newer = newer_turn.then(|| turns.begin_for_test());
+            assert_eq!(
+                sup.live_turn_identity(id).await,
+                Some(newer.unwrap_or(owner))
+            );
+
+            let store = &state.acp_event_store;
+            let at_ms = Timestamp::now().as_millis() - 120_000;
+            let events = [
+                Some(start(owner)),
+                Some(Event::UsageUpdated {
+                    usage: SessionUsage {
+                        used: 1,
+                        size: 10,
+                        cost: Some(UsageCost {
+                            amount: 0.1,
+                            currency: "USD".into(),
+                        }),
+                    },
+                }),
+                newer.map(start),
+            ];
+            for (seq, event) in (1..).zip(events.into_iter().flatten()) {
+                store.record_at(id, seq, &event, at_ms).unwrap();
+            }
+            let last_seq = store.highest_seq(id);
+            sup.hydrate_seqs([(id.to_string(), last_seq)]);
+
+            repair_missing_terminal(&state).await;
+
+            assert!(matches!(
+                store.replay_from(id, last_seq).as_slice(),
+                [(seq, Event::Stopped { reason, .. })]
+                    if *seq == last_seq + 1 && reason == "inferred_prompt_complete"
+            ));
+            assert_eq!(sup.live_turn_identity(id).await, newer);
+            assert_eq!(turns.begin_cancel(Some(owner)), CancelClaim::Stale);
+        }
+    }
+
     /// The production shape: a live worker is stopped with a `rate_limited`
     /// terminal, leaving a workerless park for the reaper (#5990). A prompt
     /// admitted but not yet stored keeps the worker, however long it takes.
@@ -899,6 +965,7 @@ mod tests {
             let events = [
                 Event::Stopped {
                     reason: "prompt_complete".to_string(),
+                    initiator: None,
                 },
                 Event::AgentMessageChunk {
                     text: "You've hit your 5-hour limit · resets 10pm (America/New_York)"
@@ -945,6 +1012,7 @@ mod tests {
                     last_seq + 2,
                     &Event::Stopped {
                         reason: "rate_limited".to_string(),
+                        initiator: None,
                     },
                     Timestamp::now().as_millis(),
                 )

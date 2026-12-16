@@ -241,7 +241,7 @@ fn acp_recovers_orphaned_runner_after_failed_first_handshake() {
     h.set_env("AOE_ACP_TEST_FAIL_FIRST_HANDSHAKES", "1");
     let (_, session_id) = h.start_structured_session("orphan-recovery");
 
-    // 404 or 503 `worker_not_ready` are the expected transients; anything
+    // Only the Daemon's `worker_not_ready` code is an expected transient; anything
     // else fails fast rather than timing out.
     wait_until(Duration::from_secs(45), Duration::from_millis(250), || {
         let out = h.run_cli(&["acp", "prompt", &session_id, "please proceed"]);
@@ -250,7 +250,7 @@ fn acp_recovers_orphaned_runner_after_failed_first_handshake() {
         }
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            stderr.contains("not found on the daemon") || stderr.contains("worker_not_ready"),
+            stderr.contains("worker_not_ready"),
             "acp prompt failed with an unexpected error before recovery.\nstderr: {stderr}\nsession log:\n{}",
             String::from_utf8_lossy(&h.run_cli(&["acp", "logs", "--session", &session_id]).stdout)
         );
@@ -677,18 +677,14 @@ fn wizard_created_structured_session_opens_structured_view() {
     h.wait_for_runtime_ready();
     h.send_keys("n");
     h.wait_for(" New Session ");
+    // Path has focus; Shift+Tab wraps to the folded More options, then back to Title.
     h.send_keys("C-u");
     h.type_text(project.to_str().unwrap());
-    h.send_keys("Tab");
+    h.send_keys("BTab");
+    h.send_keys("Space");
+    h.wait_for("▾ More options");
+    h.send_keys("BTab");
     h.type_text("wizstruct");
-    // Arrows mark the focused Tool row when several tools are installed.
-    h.send_keys("Tab");
-    if h.capture_screen()
-        .lines()
-        .any(|line| line.contains("Tool:") && line.contains('←'))
-    {
-        h.send_keys("Tab");
-    }
     h.assert_screen_contains("[x] Structured view");
     h.send_keys("Enter");
 

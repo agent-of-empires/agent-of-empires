@@ -204,6 +204,7 @@ mod tests {
             new,
             at: Timestamp::now(),
             restores_prior: false,
+            boot_seed: false,
         }
     }
 

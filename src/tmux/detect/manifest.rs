@@ -710,6 +710,59 @@ impl Manifest {
         })
     }
 
+    /// A manifest carrying a plugin's declared pane rules: each matches the
+    /// whole capture that configured status rules also read, and declaration
+    /// order decides, so an earlier rule outranks a later one whatever status
+    /// the later one names.
+    ///
+    /// No rule is marked `visible`. That flag means "read off the state's own
+    /// chrome", and a whole-capture match may instead be scrollback an agent
+    /// that has since exited left behind. Claiming it would skip the shell check
+    /// `status_update` applies to an inferred Waiting, so the session would read
+    /// Waiting off that scrollback while a live shell owns the pane. Built-in
+    /// manifests mark only rules reading the recent window visible, for the same
+    /// reason.
+    pub(super) fn declared(
+        id: &str,
+        rules: &[super::declared::DeclaredRule],
+    ) -> anyhow::Result<Self> {
+        let compiled = rules
+            .iter()
+            .enumerate()
+            .map(|(i, rule)| {
+                let raw = RawMatcher {
+                    contains: rule.contains.iter().cloned().collect(),
+                    regex: rule.regex.iter().cloned().collect(),
+                    ..RawMatcher::default()
+                };
+                let rule_id = format!("declared_{i}");
+                Ok(Rule {
+                    matcher: Matcher::compile(&raw, &rule_id, &[])?,
+                    id: rule_id,
+                    positional: false,
+                    wrap: 1,
+                    max_position: None,
+                    state: Some(rule.status),
+                    priority: (rules.len() - i) as i32,
+                    region: Region::WholeCapture,
+                    visible: false,
+                    skip_state_update: false,
+                    max_age: None,
+                    is_hook: false,
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(Self {
+            id: id.to_string(),
+            prompt_marker: Vec::new(),
+            markers: std::collections::HashMap::new(),
+            rules: compiled,
+            input_line: None,
+            input_box: None,
+            mode: None,
+        })
+    }
+
     #[cfg(test)]
     pub(super) fn rule(&self, id: &str) -> Option<&Rule> {
         self.rules.iter().find(|r| r.id == id)

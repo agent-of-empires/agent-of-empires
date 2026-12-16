@@ -225,6 +225,7 @@ mod local_write_guard;
 mod permission_response_dialog;
 mod pickers_groups_sort;
 pub(in crate::tui::home) use pickers_groups_sort::receipt_cursor;
+mod mcp_login_dialog;
 mod post_create_attach_mode;
 mod preview_drag_select;
 mod preview_links;
@@ -236,6 +237,7 @@ mod save_field_merge;
 mod scroll_pane_isolation;
 mod search;
 mod session_feed_tests;
+mod session_filter;
 mod settings_scroll_wiring;
 mod shortcut_bar;
 mod sidebar_position;
@@ -928,6 +930,7 @@ fn creation_data(project_dir: &std::path::Path, title: &str, group: &str) -> New
         sandbox: false,
         sandbox_image: String::new(),
         yolo_mode: false,
+        mcp_access: aoe_daemon_client::McpAccess::Inherit,
         extra_env: Vec::new(),
         hook_env: Vec::new(),
         extra_args: String::new(),

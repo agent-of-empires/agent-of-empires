@@ -138,6 +138,28 @@ describe("ApprovalCard decisions", () => {
     expect(onResolve).toHaveBeenCalledWith(decision, undefined);
   });
 
+  it.each([
+    ["Allow", "Allow"],
+    ["Always", "AllowAlways"],
+    ["Deny", "Deny"],
+  ])("rolls back a rejected %s and permits retry", async (button, decision) => {
+    const onResolve = mount(
+      makeApproval(),
+      vi.fn().mockRejectedValueOnce(new Error("failed request")).mockResolvedValueOnce(undefined),
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: button }));
+    });
+    for (const name of ["Allow", "Always", "Deny"]) {
+      expect((screen.getByRole("button", { name }) as HTMLButtonElement).disabled).toBe(false);
+    }
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: button }));
+    });
+    expect(onResolve).toHaveBeenCalledTimes(2);
+    expect(onResolve).toHaveBeenLastCalledWith(decision, undefined);
+  });
+
   it("returns to a retryable state when onResolve rejects", async () => {
     const onResolve = mount(
       makeApproval(),
@@ -315,12 +337,14 @@ describe("ApprovalCard option lists", () => {
 
   // A bare Deny would be mapped to the first reject-kind option and sent as an answer.
   it("dismisses by cancelling, while an explicitly picked reject option still answers", () => {
-    const rejectList = () => question({ options: options(["Stop here", "Stop and revert"], "reject_once", "no") });
-    const dismissed = mount(rejectList());
+    // Each card is its own request: one nonce's state carries across a remount.
+    const rejectList = (nonce: string) =>
+      question({ nonce, options: options(["Stop here", "Stop and revert"], "reject_once", "no") });
+    const dismissed = mount(rejectList("n-dismissed"));
     fireEvent.click(screen.getByText("Dismiss"));
     expect(dismissed).toHaveBeenCalledExactlyOnceWith("Cancelled", undefined);
     cleanup();
-    const picked = mount(rejectList());
+    const picked = mount(rejectList("n-picked"));
     fireEvent.click(screen.getByText("Stop and revert"));
     expect(picked).toHaveBeenCalledExactlyOnceWith("Allow", "no-1");
   });
@@ -413,6 +437,42 @@ describe("ApprovalCard option lists", () => {
   });
 });
 
+describe("ApprovalCard destructive rollback retry", () => {
+  it.each([false, true])("requires a fresh full hold after rollback (choice=%s)", async (choice) => {
+    vi.useFakeTimers();
+    const onResolve = vi.fn().mockRejectedValueOnce(new Error("failed request")).mockResolvedValueOnce(undefined);
+    mount(
+      makeApproval({
+        destructive: true,
+        ...(choice
+          ? {
+              choice: true,
+              options: [{ option_id: "retry-option", name: "Run destructive action", kind: "allow_once" }],
+            }
+          : {}),
+      }),
+      onResolve,
+    );
+    const button = () => screen.getByRole("button", { name: choice ? "Run destructive action" : "Hold to allow" });
+    await act(async () => {
+      hold(button(), 800);
+    });
+    expect((button() as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(button());
+    hold(button(), 400);
+    fireEvent.mouseUp(button());
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(onResolve).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      hold(button(), 800);
+    });
+    expect(onResolve).toHaveBeenCalledTimes(2);
+    expect(onResolve).toHaveBeenLastCalledWith("Allow", choice ? "retry-option" : undefined);
+  });
+});
+
 describe("ApprovalCard plan viewer", () => {
   const PLAN = "# Plan\n\nProse with no bullets";
   const withPlan = () => makeApproval({ plan: PLAN }, "{ truncated json", "Ready to code?");
@@ -470,7 +530,7 @@ describe("ApprovalCard plan viewer", () => {
       ["Always", "AllowAlways"],
       ["Deny", "Deny"],
     ] as const) {
-      const onResolve = mount(withPlan());
+      const onResolve = mount({ ...withPlan(), nonce: `n-${label}` });
       fireEvent.click(screen.getByText("View plan"));
       fireEvent.click(within(screen.getByRole("dialog")).getByText(label));
       expect(onResolve).toHaveBeenCalledExactlyOnceWith(decision, undefined);
@@ -614,7 +674,9 @@ describe("ApprovalCard plan viewer", () => {
       ["Plan B", "Allow", "b"],
       ["Dismiss", "Cancelled", undefined],
     ] as const) {
-      const onResolve = mount(makeApproval({ plan: PLAN, choice: true, options }, "{}", "Ready to code?"));
+      const onResolve = mount(
+        makeApproval({ plan: PLAN, choice: true, options, nonce: `n-${label}` }, "{}", "Ready to code?"),
+      );
       fireEvent.click(screen.getByText("View plan"));
       const dialog = screen.getByRole("dialog");
       expect(within(dialog).queryByText("Deny")).toBeNull();

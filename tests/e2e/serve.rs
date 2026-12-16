@@ -1,13 +1,14 @@
 //! Real daemon lifecycle and serve-dialog flows.
 
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use serial_test::parallel;
 
 use crate::harness::{
-    app_dir_in, pick_free_port, pid_alive, require_node, require_tmux, wait_for_port, wait_until,
-    TuiTestHarness,
+    app_dir_in, bind_saved_port, pick_free_port, pid_alive, require_node, require_tmux,
+    wait_for_port, wait_until, TuiTestHarness,
 };
 
 /// Resolve the daemon's PID file inside the harness's isolated home.
@@ -1556,11 +1557,48 @@ printf done > "{completed}"
                 &first,
             ]);
             tmux(&["new-session", "-d", "-s", &second, "sleep 120"]);
+            let inventory = || {
+                let output = std::process::Command::new("tmux")
+                    .arg("-S")
+                    .arg(h.home_path().join("tmux.sock"))
+                    .args([
+                        "list-panes",
+                        "-a",
+                        "-F",
+                        "#{session_id}|#{session_name}|#{pane_id}|#{pane_pid}|#{pid}",
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let mut rows = String::from_utf8(output.stdout)
+                    .unwrap()
+                    .lines()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                rows.sort();
+                rows
+            };
+            let before = inventory();
+            assert_eq!(
+                before.len(),
+                2,
+                "fixture must contain both physical candidates"
+            );
+            let ambiguous = sdk
+                .ensure_agent(&id, &StartSessionBody::default(), &epoch)
+                .await;
+            assert_eq!(
+                inventory(),
+                before,
+                "ambiguous admission changed physical sessions; SDK result: {ambiguous:?}"
+            );
             assert!(
-                sdk.ensure_agent(&id, &StartSessionBody::default(), &epoch)
-                    .await
-                    .is_err(),
-                "ambiguous existing agents admitted another launch"
+                ambiguous.is_err(),
+                "ambiguous existing agents admitted another launch: {ambiguous:?}"
             );
             assert_eq!(
                 std::fs::read_to_string(&launched).unwrap(),
@@ -2425,6 +2463,56 @@ fn tui_footer_web_entry_tracks_core_to_web_promotion() {
     h.send_keys("r");
     h.wait_for_absent("Not responding", Duration::from_secs(10));
     h.wait_for(&format!("R \u{25CF} {what}"));
+}
+
+/// A served dashboard puts a `web ↗` link on the sidebar header; a click opens the URL
+/// `aoe serve` wrote, token and all, though the screen never shows the token. A build
+/// without the dashboard bundle serves only the API and shows no link.
+#[test]
+#[parallel]
+fn tui_header_web_link_opens_the_served_dashboard() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new("serve_header_web_link");
+    h.stop_daemon_on_drop();
+    let opened = h.home_path().join("opened-urls.txt");
+    h.set_env("AOE_OPEN_URL_TO", opened.as_os_str());
+    h.start_daemon_with(&["--behind-proxy", "--allowed-host", "127.0.0.1", "--no-open"]);
+    let url = std::fs::read_to_string(app_dir_in(h.home_path()).join("serve.url"))
+        .expect("serve.url")
+        .lines()
+        .next()
+        .expect("primary URL")
+        .to_owned();
+    let token = url.split_once("token=").map(|(_, t)| t.to_owned());
+    h.spawn_tui_sized(200, 30);
+    if !cfg!(feature = "web") {
+        // The probe result that lights the R entry is the one that would carry the URL.
+        h.wait_for("R \u{25CF} API");
+        let screen = h.capture_screen();
+        assert!(!screen.contains("web \u{2197}"), "{screen}");
+        return;
+    }
+    h.wait_for("web \u{2197}");
+    let screen = h.capture_screen();
+    if let Some(token) = &token {
+        assert!(
+            !screen.contains(token.as_str()),
+            "token on screen:\n{screen}"
+        );
+    }
+    let (row, line) = screen
+        .lines()
+        .enumerate()
+        .find(|(_, l)| l.contains("web \u{2197}"))
+        .map(|(i, l)| (i as u16 + 1, l.to_string()))
+        .expect("link row");
+    let col = line[..line.find("web \u{2197}").unwrap()].chars().count() as u16 + 2;
+    h.send_mouse_click(0, col, row);
+    wait_until(Duration::from_secs(10), Duration::from_millis(100), || {
+        let got = std::fs::read_to_string(&opened).unwrap_or_default();
+        (got.trim() == url).then_some(()).ok_or(got)
+    });
+    h.wait_for("opened the web dashboard");
 }
 
 /// `aoe serve` must spawn a child that actually binds the port and
@@ -4541,6 +4629,10 @@ exit 0
         let saved = app.join("serve.saved_passphrase");
         std::fs::write(&saved, original).unwrap();
         std::fs::set_permissions(&saved, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // Unset, the TUI restart binds a random port nothing checked was free (#6362).
+        let successor_port_hold = bind_saved_port(Ipv4Addr::LOCALHOST);
+        let successor_port = successor_port_hold.local_addr().unwrap().port();
+        std::fs::write(app.join("serve.last_port"), successor_port.to_string()).unwrap();
         let predecessor = daemon_pid(&h).unwrap();
         if reconnect_fails {
             h.spawn(&["--profile", "client-only"]);
@@ -4562,6 +4654,7 @@ exit 0
         }
         h.send_keys_unfenced("G");
         h.wait_for("Press Enter for a new passphrase.");
+        drop(successor_port_hold);
         h.send_keys_unfenced("Enter");
         if replacement_succeeds {
             let (successor, running) =
@@ -4575,6 +4668,9 @@ exit 0
                         && running != original
                     {
                         let (port, token) = loopback_serve_endpoint(&h)?;
+                        if port != successor_port {
+                            return Err(format!("serve.url on port {port}, want {successor_port}"));
+                        }
                         if !login_status_required(port, &token)? {
                             return Err("successor passphrase gate is not ready".to_owned());
                         }
@@ -4708,4 +4804,193 @@ exit 0
     assert_original_passphrase_login(&h, original);
     assert_eq!(std::fs::read_to_string(running).unwrap().trim(), original);
     assert_eq!(std::fs::read_to_string(saved).unwrap(), future);
+}
+
+/// A home whose serve state names a Daemon from another home, so the test can hold this home's
+/// `lock` across that Daemon's exit.
+struct HeldLock {
+    target: TuiTestHarness,
+    _source: TuiTestHarness,
+    daemon: u32,
+    lock: std::fs::File,
+}
+
+fn hold_lock_across_daemon_exit(lock: &str) -> HeldLock {
+    use fs2::FileExt as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    let target = TuiTestHarness::new_in_tmp("held_lock");
+    let source = TuiTestHarness::new_in_tmp("held_lock_source");
+    source.run_cli_ok(&["serve", "--core-only"]);
+    let daemon = daemon_pid(&source).expect("the source Daemon publishes its PID");
+    for path in [daemon_pid_path, daemon_launch_path] {
+        std::fs::copy(path(&source), path(&target)).expect("record the source Daemon");
+    }
+
+    let app = app_dir_in(target.home_path());
+    std::fs::create_dir_all(app.join("daemon")).expect("create the target daemon directory");
+    std::fs::set_permissions(app.join("daemon"), std::fs::Permissions::from_mode(0o700))
+        .expect("restrict the target daemon directory");
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(app.join(lock))
+        .expect("open the target lock");
+    lock.try_lock_exclusive().expect("hold the target lock");
+    HeldLock {
+        target,
+        _source: source,
+        daemon,
+        lock,
+    }
+}
+
+/// A held lease refuses both commands. A held `serve.lock` refuses only the restart, whose new
+/// Daemon needs it; a stop has nothing left to protect and clears the state.
+#[test]
+#[parallel]
+fn stop_and_restart_judge_a_lock_held_past_the_deadline() {
+    let lease = "another process holds the serve lifetime lease";
+    for (lock, action, refusal) in [
+        ("daemon/lifetime.lock", "--stop", Some(lease)),
+        ("daemon/lifetime.lock", "--restart", Some(lease)),
+        (
+            "serve.lock",
+            "--restart",
+            Some("another process holds serve.lock"),
+        ),
+        ("serve.lock", "--stop", None),
+    ] {
+        let held = hold_lock_across_daemon_exit(lock);
+        let state = || {
+            [daemon_pid_path, daemon_launch_path].map(|path| std::fs::read(path(&held.target)).ok())
+        };
+        let before = state();
+        assert!(before.iter().all(Option::is_some), "{lock} {action}");
+        let Some(refusal) = refusal else {
+            held.target.run_cli_ok(&["serve", action]);
+            assert!(!pid_alive(held.daemon as i32), "{lock} {action}");
+            assert_eq!(state(), [None, None], "{lock} {action}");
+            continue;
+        };
+        let stderr = held.target.run_cli_err(&["serve", action]);
+        assert!(stderr.contains(refusal), "{lock} {action}: {stderr}");
+        assert_eq!(state(), before, "{lock} {action} must keep the state");
+        assert!(
+            !pid_alive(held.daemon as i32),
+            "{lock} {action}: the authorized Daemon must still have been stopped"
+        );
+        if action == "--restart" {
+            assert!(
+                stderr.contains("AoE is stopped") && stderr.contains("`aoe serve --rollback`"),
+                "{lock}: {stderr}"
+            );
+            drop(held.lock);
+            held.target.run_cli_ok(&["serve", "--rollback"]);
+            let successor = daemon_pid(&held.target).expect("rolled back Daemon PID");
+            assert!(
+                successor != held.daemon && pid_alive(successor as i32),
+                "{lock}"
+            );
+        }
+    }
+}
+
+/// macOS reports a Daemon as gone before it has closed the files that carry its locks.
+#[test]
+#[parallel]
+fn restart_waits_for_locks_released_shortly_after_the_exit() {
+    for lock in ["daemon/lifetime.lock", "serve.lock"] {
+        let held = hold_lock_across_daemon_exit(lock);
+        let debug_log = app_dir_in(held.target.home_path()).join("debug.log");
+        let refused = format!("{lock} is still held after the Daemon exited; waiting");
+        let mut restart = held.target.spawn_cli(&["serve", "--restart"]);
+        let waited = wait_until(Duration::from_secs(20), Duration::from_millis(10), || {
+            let ended = restart.try_wait().expect("restart status").is_some();
+            let log = std::fs::read_to_string(&debug_log).unwrap_or_default();
+            if log.contains(&refused) {
+                Ok(true)
+            } else if ended {
+                Ok(false)
+            } else {
+                Err(format!("the restart has not tried {lock} yet: {log}"))
+            }
+        });
+        drop(held.lock);
+        let output = restart.wait_with_output().expect("restart output");
+        assert!(
+            waited && output.status.success(),
+            "{lock}: waited: {waited}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let successor = daemon_pid(&held.target).expect("successor PID");
+        assert_ne!(successor, held.daemon, "{lock}");
+        assert!(pid_alive(successor as i32), "{lock}");
+    }
+}
+
+/// Nothing may be signalled for a stop or restart that could not finish afterwards, and the
+/// launch that a rollback restores must stay the one retained before it.
+#[test]
+#[parallel]
+fn an_invalid_lock_file_leaves_the_daemon_running() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let h = TuiTestHarness::new_in_tmp("stop_invalid_lock");
+    h.run_cli_ok(&["serve", "--core-only"]);
+    let app = app_dir_in(h.home_path());
+    let daemon = daemon_pid(&h).expect("the Daemon publishes its PID");
+    let mut retained: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(daemon_launch_path(&h)).expect("read the launch record"),
+    )
+    .expect("parse the launch record");
+    retained["pid"] = 1.into();
+    let credential = serde_json::json!({
+        "pid": 1,
+        "instance_id": retained["instance_id"],
+        "passphrase": null,
+    });
+    let pair = [
+        (app.join("serve.rollback.launch"), retained.to_string()),
+        (
+            app.join("serve.rollback.passphrase"),
+            credential.to_string(),
+        ),
+    ];
+    for (path, content) in &pair {
+        std::fs::write(path, content).expect("retain an earlier launch");
+    }
+    for (lock, action) in [
+        ("serve.lock", "--restart"),
+        ("daemon/lifetime.lock", "--restart"),
+        ("daemon/lifetime.lock", "--stop"),
+    ] {
+        let path = app.join(lock);
+        let valid = std::fs::metadata(&path).expect("lock file").permissions();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666))
+            .expect("invalidate the lock file");
+        let stderr = h.run_cli_err(&["serve", action]);
+        std::fs::set_permissions(&path, valid).expect("restore the lock file");
+        assert!(
+            stderr.contains(&format!("the Daemon (PID {daemon}) was left running")),
+            "{lock} {action}: {stderr}"
+        );
+        assert!(
+            pid_alive(daemon as i32),
+            "{lock} {action} stopped the Daemon"
+        );
+        assert_eq!(daemon_pid(&h), Some(daemon), "{lock} {action}");
+        for (path, content) in &pair {
+            assert_eq!(
+                &std::fs::read_to_string(path).expect("read the retained pair"),
+                content,
+                "{lock} {action} replaced {}",
+                path.display()
+            );
+        }
+    }
+    h.run_cli_ok(&["serve", "--stop"]);
 }

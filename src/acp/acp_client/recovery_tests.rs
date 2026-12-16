@@ -215,7 +215,7 @@ async fn stopped(client: &mut AcpClient) -> String {
     timeout(Duration::from_secs(5), async {
         loop {
             match client.next_event().await.unwrap() {
-                Event::Stopped { reason } => return reason,
+                Event::Stopped { reason, .. } => return reason,
                 Event::AgentStartupError { message, .. } => panic!("{message}"),
                 _ => {}
             }
@@ -380,20 +380,13 @@ async fn terminal_publication_survives_eof_while_the_event_channel_is_full() {
         .unwrap();
         assert_eq!(first.inbound.as_ref().unwrap().len(), capacity);
         runner.send.send(None).await.unwrap();
-        timeout(Duration::from_secs(5), async {
-            while !first
-                .connection_task
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .is_finished()
-            {
-                tokio::task::yield_now().await;
-            }
-        })
+        let state = &first.reattach.as_ref().unwrap().state;
+        timeout(
+            Duration::from_secs(5),
+            state.transport_settlement_waiting.notified(),
+        )
         .await
-        .expect("the transport must close while terminal publication is backpressured");
+        .expect("EOF must wait for the backpressured terminal");
         // EOF may still snapshot the turn as active; if recovery then fails,
         // the fallback must not end the claimed turn a second time.
         let loss = control::ControlLoss {
@@ -819,7 +812,7 @@ async fn recovered_completion_orders_updates_and_applies_rate_limit_parking() {
                     limited = true;
                     assert_eq!(info.resets_at.unwrap().as_unix_secs(), resets_at);
                 }
-                Event::Stopped { reason } => {
+                Event::Stopped { reason, .. } => {
                     assert_eq!(
                         reason,
                         if parked {
@@ -921,13 +914,13 @@ async fn rejected_prompt_over_the_runner_keeps_the_connection() {
         let reason = timeout(Duration::from_secs(5), async {
             loop {
                 match client.next_event().await.expect("connection remains open") {
-                    Event::PromptRuntimeError { message } => {
+                    Event::PromptRuntimeError { message, .. } => {
                         surfaced = message.contains("a turn is already running");
                     }
                     Event::PromptRejected {
                         text, attachments, ..
                     } => returned = Some((text, attachments)),
-                    Event::Stopped { reason } => return reason,
+                    Event::Stopped { reason, .. } => return reason,
                     _ => {}
                 }
             }

@@ -1,6 +1,6 @@
 import { test, expect } from "./helpers/mockedTest";
 import { mockTerminalApis } from "./helpers/terminal-mocks";
-import { CLAUDE_AGENT } from "./helpers/wizard";
+import { CLAUDE_AGENT, showMoreOptions } from "./helpers/wizard";
 
 const item = {
   id: "issue-1",
@@ -80,9 +80,11 @@ test("Start with changes opens the wizard with the draft prompt and creates noth
 
   await page.getByRole("button", { name: "Start options" }).click();
   await page.getByRole("menuitem", { name: /^Start with changes/ }).click();
-  const prompt = page.getByLabel("Prompt", { exact: true });
+  const prompt = page.getByLabel("First message", { exact: true });
   await expect(prompt).toHaveValue(item.draft.prompt);
   await expect(prompt).not.toHaveValue(/UNTRUSTED/);
+  // A suggestion's title is no reason to unfold the advanced rows.
+  await showMoreOptions(page);
   await expect(page.getByLabel("Title")).toHaveValue(item.draft.title);
   const from = page.getByTestId("wizard-source");
   await expect(from).toContainText("GitHub");
@@ -204,7 +206,7 @@ test("Start runs the preset in one click: no wizard, a toast with Open", async (
   await expect(page.getByRole("status").filter({ hasText: `Started \u201c${item.title}\u201d` })).toBeVisible();
   expect(startPosts).toEqual([{ provider_id: "github", id: "issue-1" }]);
   expect(sessionPosts).toEqual([]);
-  await expect(page.getByLabel("Prompt", { exact: true })).toHaveCount(0);
+  await expect(page.getByLabel("First message", { exact: true })).toHaveCount(0);
   await page.getByRole("button", { name: "Open", exact: true }).click();
   await expect(page).toHaveURL(/\/session\/started-1$/);
 });
@@ -304,7 +306,7 @@ test("a started suggestion offers Open, and Start another sends no suggestion re
     expect(reachable, `${name} is clipped`).toBe(true);
   }
   await page.getByRole("menuitem", { name: "Start another Session…" }).click();
-  await expect(page.getByLabel("Prompt", { exact: true })).toHaveValue(item.draft.prompt);
+  await expect(page.getByLabel("First message", { exact: true })).toHaveValue(item.draft.prompt);
   const create = page.waitForRequest((r) => r.url().endsWith("/api/sessions") && r.method() === "POST");
   await page.getByRole("button", { name: /Launch/ }).click();
   const body = (await create).postDataJSON();

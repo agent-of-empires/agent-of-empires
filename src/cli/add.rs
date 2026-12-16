@@ -29,7 +29,8 @@ pub struct AddArgs {
     /// using `--scratch`.
     path: Option<PathBuf>,
 
-    /// Session title (defaults to a civilization name, or the worktree branch)
+    /// Session title (defaults to the worktree branch, else the first message of a
+    /// Structured session, else a civilization name)
     #[arg(short = 't', long)]
     title: Option<String>,
 
@@ -142,6 +143,11 @@ pub struct AddArgs {
     /// Custom container image for sandbox (implies --sandbox)
     #[arg(long = "sandbox-image")]
     sandbox_image: Option<String>,
+
+    /// Create a host session even when `sandbox.enabled_by_default` is on. Also wins over the
+    /// project's own sandbox setting. Cannot be combined with --fork-from.
+    #[arg(long = "no-sandbox", conflicts_with_all = ["sandbox", "sandbox_image"])]
+    no_sandbox: bool,
 
     /// Env var for the host `before_start` hook only, never the container
     /// (`KEY=VALUE` or `KEY`; repeatable; requires --sandbox)
@@ -402,6 +408,10 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         info.cli_creation,
         "Daemon does not support CLI creation; run `aoe serve --restart`"
     );
+    anyhow::ensure!(
+        !args.no_sandbox || info.cli_no_sandbox,
+        "Daemon does not support --no-sandbox; upgrade the Daemon"
+    );
     let epoch = info.epoch.clone();
     let rows = client
         .list_sessions(Some(crate::session::SessionScope::All))
@@ -412,8 +422,21 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
     } else {
         host_path(args.path.as_deref(), local)?
     };
+    let mut inherited_tool = None;
+    let mut offer_sandbox = if args.sandbox || args.sandbox_image.is_some() {
+        Some(true)
+    } else if args.no_sandbox {
+        Some(false)
+    } else {
+        None
+    };
     if let Some(source) = args.fork_from.as_deref() {
-        path = select_source(&rows, &profile, source)?.project_path.clone();
+        let row = select_source(&rows, &profile, source)?;
+        path = row.project_path.clone();
+        inherited_tool = Some(row.tool.clone());
+        if offer_sandbox.is_none() {
+            offer_sandbox = Some(row.is_sandboxed);
+        }
     }
     let mut title = args.title.as_deref().map(str::trim).map(str::to_owned);
     let review = client
@@ -464,6 +487,22 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
     } else {
         false
     };
+    if args.interactive {
+        let tool = args
+            .tool
+            .clone()
+            .or_else(|| args.command.clone())
+            .unwrap_or_default();
+        prompt_companion_extension(
+            &client,
+            &profile,
+            &path,
+            &tool,
+            offer_sandbox,
+            inherited_tool.as_deref(),
+        )
+        .await?;
+    }
     let key = uuid::Uuid::new_v4().to_string();
     let body = CreateSessionBody {
         title,
@@ -539,6 +578,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         retry_origin: None,
         // The CLI names its parent by selector in `cli.parent`, resolved on the Daemon host.
         parent_session_id: None,
+        mcp_access: None,
         cli: Some(CliCreationOptions {
             parent: args.parent,
             projects: args.projects,
@@ -551,6 +591,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
                 (_, true) => Some(false),
                 _ => None,
             },
+            no_sandbox: args.no_sandbox,
             worktree_path_id: review.worktree_path_id,
         }),
     };
@@ -726,6 +767,80 @@ fn prompt_trust() -> Result<bool> {
     let mut input = String::new();
     std::io::stdin().read_line(&mut input)?;
     Ok(input.trim().eq_ignore_ascii_case("y"))
+}
+
+/// Offer the agent's companion extension once and send the answer to the Daemon.
+async fn prompt_companion_extension(
+    client: &crate::daemon::DaemonClient,
+    profile: &str,
+    path: &str,
+    tool: &str,
+    sandbox: Option<bool>,
+    inherited_tool: Option<&str>,
+) -> Result<()> {
+    use std::io::Write;
+    let query = crate::daemon::AgentExtensionOfferQuery {
+        tool: tool.to_string(),
+        profile: profile.to_string(),
+        path: path.to_string(),
+        sandbox,
+        inherited_tool: inherited_tool.map(str::to_owned),
+    };
+    let offer = match client.agent_extension_offer(&query).await {
+        Ok(Some(offer)) => offer,
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            eprintln!("warning: could not check the companion extension offer: {error}");
+            return Ok(());
+        }
+    };
+    eprintln!(
+        "The plugin for {} ships {} companion extension. Files AoE writes:",
+        offer.display_name,
+        if offer.is_update {
+            "a new version of its"
+        } else {
+            "a"
+        }
+    );
+    for target in &offer.targets {
+        eprintln!("  {target}");
+    }
+    eprintln!(
+        "The extension runs inside the agent, so it can read what the agent sees, including prompts."
+    );
+    eprintln!(
+        "{}",
+        if offer.is_update {
+            "No keeps the installed files; AoE asks again when a later version changes them."
+        } else {
+            "No is remembered: AoE does not ask again for this agent."
+        }
+    );
+    eprint!(
+        "{} it for this machine? [y/N] ",
+        if offer.is_update { "Update" } else { "Install" }
+    );
+    std::io::stderr().flush()?;
+    let mut input = String::new();
+    std::io::stdin().read_line(&mut input)?;
+    let decision = crate::daemon::AgentExtensionDecision {
+        plugin_id: offer.plugin_id,
+        plugin_version: offer.plugin_version,
+        tool: offer.tool,
+        profile: profile.to_string(),
+        path: path.to_string(),
+        targets: offer.targets,
+        action: if input.trim().eq_ignore_ascii_case("y") {
+            crate::daemon::AgentExtensionAction::Install
+        } else {
+            crate::daemon::AgentExtensionAction::Skip
+        },
+    };
+    if let Err(error) = client.decide_agent_extension(&decision).await {
+        eprintln!("warning: the companion extension was not installed: {error}");
+    }
+    Ok(())
 }
 
 fn explicit_hook_env(entries: &[String]) -> Vec<String> {
@@ -1375,6 +1490,21 @@ mod tests {
         assert!(
             crate::cli::Cli::try_parse_from(["aoe", "add", ".", "-w", "b", "--workspace"]).is_ok()
         );
+    }
+
+    #[test]
+    fn no_sandbox_conflicts_with_every_sandbox_flag() {
+        for flags in [&["-s"][..], &["--sandbox-image", "img"][..]] {
+            let argv = [&["aoe", "add", ".", "--no-sandbox"][..], flags].concat();
+            let Err(error) = parse_add(&argv) else {
+                panic!("{argv:?} parsed");
+            };
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{argv:?}"
+            );
+        }
     }
 
     /// `--terminal-view` states a view, so it conflicts with the flags that ask for the

@@ -153,11 +153,13 @@ impl<'a> DefinitionData<'a> {
             binary,
             launch_subcommand: None,
             aliases: &self.aliases,
+            retired_binaries: &[],
             detection: DetectionMethod::Which(binary),
             yolo,
             spans_agent_generations: false,
             instruction_flag: launch.instruction_flag.as_deref(),
             oneshot_flag: launch.oneshot_flag.as_deref(),
+            oneshot_flag_takes_prompt: launch.oneshot_flag_takes_prompt,
             model_flag: launch.model_flag.as_deref(),
             set_default_command: false,
             detect_status: if status || entry.detection.is_some() {

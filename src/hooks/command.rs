@@ -81,17 +81,20 @@ pub(crate) fn status_command_for_event(
 /// sidecar is trustworthy because `aoe __extract-session-id` refuses daemon workers. A missing or
 /// malformed sidecar keeps the write, and so does a payload that is not compact JSON, which Claude
 /// emits.
-fn session_binding_guard() -> String {
-    // Both writers publish `session_id.<AOE_SESSION_SOURCE>` when the launch has a source.
+fn session_binding_guard(bound: bool) -> String {
     let leaf =
         "L=session_id; [ -z \"${AOE_SESSION_SOURCE:-}\" ] || L=\"session_id.$AOE_SESSION_SOURCE\"; ";
-    // The sidecar must pass the writer's own checks, else it is ignored like a missing one.
-    format!(
+    let mut read = format!(
         "SID=; {leaf}\
-         case \"$L\" in *[!0-9a-z._-]*) ;; *) {{ read SID < \"$D/$L\"; }} 2>/dev/null ;; esac; \
-         case \"$SID\" in \"\"|-*|*[!0-9a-zA-Z._-]*) ;; \
-         *) [ \"${{#SID}}\" -gt 256 ] || case \"$IN\" in *\\\"session_id\\\":\\\"$SID\\\"*) ;; *) exit 0 ;; esac ;; esac; "
-    )
+         case \"$L\" in *[!0-9a-z._-]*) ;; *) {{ read SID < \"$D/$L\"; }} 2>/dev/null ;; esac; "
+    );
+    if bound {
+        read.push_str(
+            "case \"$SID\" in \"\"|-*|*[!0-9a-zA-Z._-]*) ;; \
+             *) [ \"${#SID}\" -gt 256 ] || case \"$IN\" in *\\\"session_id\\\":\\\"$SID\\\"*) ;; *) exit 0 ;; esac ;; esac; ",
+        );
+    }
+    read
 }
 
 /// Matches the compact `"tool_name":"X"` bytes, which an escaped mention inside a JSON string
@@ -108,13 +111,13 @@ fn status_command_with_base(
     } else {
         ""
     };
-    let guard = if bound {
-        session_binding_guard()
+    let guard = if bound || matches!(target, HookInstallTarget::Host) {
+        session_binding_guard(bound)
     } else {
         String::new()
     };
     let write = if waiting_tools.is_empty() {
-        format!("printf {status} > \"$D/status\" 2>/dev/null; ")
+        format!("S={status}; printf {status} > \"$D/status\" 2>/dev/null; ")
     } else {
         let patterns: Vec<String> = waiting_tools
             .iter()
@@ -126,7 +129,20 @@ fn status_command_with_base(
             patterns = patterns.join("|")
         )
     };
-    hook_command_with_write(&format!("{read_stdin}{guard}{write}"), base, target)
+    let qualified_write = if matches!(target, HookInstallTarget::Host) {
+        "case \"${AOE_SESSION_SOURCE:-}\" in \"\"|*[!0-9a-f-]*) ;; \
+         *) case \"$SID\" in \"\"|-*|*[!0-9a-zA-Z._-]*) ;; \
+         *) if [ \"${#SID}\" -le 256 ]; then \
+         printf \"%s|%s\" \"$SID\" \"$S\" > \"$D/status.$AOE_SESSION_SOURCE\" 2>/dev/null; \
+         fi ;; esac ;; esac; "
+    } else {
+        ""
+    };
+    hook_command_with_write(
+        &format!("{read_stdin}{guard}{write}{qualified_write}"),
+        base,
+        target,
+    )
 }
 
 fn hook_command_with_base(status: &str, base: &str, target: HookInstallTarget) -> String {
@@ -228,16 +244,38 @@ fn hook_command_session_id_host(field: HookIdentityField, publisher: Option<&str
     )
 }
 
-/// A second `AOE_AGENT_BIN` ancestor marks a nested agent, whose id must not
-/// replace the pane's; with no launch pid in the container the walk runs to root.
+/// A second ancestor of the pane's agent marks a nested one, whose id must not replace the pane's;
+/// with no launch pid in the container the walk runs to root. An ancestor is that agent by any name
+/// its binary has had, by `AOE_AGENT_PROGRAM` as on the host, or by the file the launch resolved
+/// (`AOE_AGENT_EXE`), which can be named otherwise: Claude's native install runs as its version.
 fn hook_command_session_id_sandbox(
     base: &str,
     field: HookIdentityField,
     publisher: Option<&str>,
 ) -> String {
-    let publisher_guard = publisher.map_or_else(String::new, |name| {
-        format!("[ -z \"${{AOE_AGENT_BIN:-}}\" ] || [ \"$AOE_AGENT_BIN\" = {name} ] || exit 0; ")
+    let family = publisher.map_or_else(Vec::new, |name| {
+        std::iter::once(name)
+            .chain(crate::agents::retired_binaries(name).iter().copied())
+            .collect()
     });
+    let any_of = |value: &str| {
+        family
+            .iter()
+            .map(|name| format!(" || [ \"{value}\" = {name} ]"))
+            .collect::<String>()
+    };
+    let publisher_guard = if family.is_empty() {
+        String::new()
+    } else {
+        let names = any_of("$AOE_AGENT_BIN");
+        format!("[ -z \"${{AOE_AGENT_BIN:-}}\" ]{names} || exit 0; ")
+    };
+    // The guard above leaves only panes of this family, so its names need no look at the pane's.
+    let family_names = if family.len() > 1 {
+        any_of("$A")
+    } else {
+        String::new()
+    };
     let selector = match field {
         HookIdentityField::SessionId => {
             r#"if (.session_id|type)=="string" then .session_id else empty end"#
@@ -257,10 +295,12 @@ fn hook_command_session_id_sandbox(
          LS=$(LC_ALL=C ls -ldn \"$D\" 2>/dev/null) || exit 0; \
          set -- $LS; M=\"$1\"; \
          case \"$M\" in drwx------|drwx------.|drwx------+|drwx------@) ;; *) exit 0 ;; esac; \
-         {publisher_guard}B=\"${{AOE_AGENT_BIN:-}}\"; N=0; P=$PPID; \
-         while [ -n \"$B\" ] && [ \"${{P:-0}}\" -gt 0 ]; do \
+         {publisher_guard}B=\"${{AOE_AGENT_BIN:-}}\"; Q=\"${{AOE_AGENT_PROGRAM:-}}\"; E=\"${{AOE_AGENT_EXE:-}}\"; N=0; P=$PPID; \
+         while {{ [ -n \"$B\" ] || [ -n \"$Q\" ] || [ -n \"$E\" ]; }} && [ \"${{P:-0}}\" -gt 0 ]; do \
          A=$(tr \"\\0\" \"\\n\" < /proc/$P/cmdline 2>/dev/null | head -n 1); \
-         [ \"${{A##*/}}\" = \"$B\" ] && N=$((N + 1)); \
+         A=\"${{A##*/}}\"; \
+         X=; [ -z \"$E\" ] || {{ X=$(readlink /proc/$P/exe 2>/dev/null); X=\"${{X% (deleted)}}\"; }}; \
+         {{ {{ [ -n \"$B\" ] && [ \"$A\" = \"$B\" ]; }}{family_names} || {{ [ -n \"$Q\" ] && [ \"$A\" = \"$Q\" ]; }} || {{ [ -n \"$E\" ] && [ \"$X\" = \"$E\" ]; }}; }} && N=$((N + 1)); \
          P=$(sed -n \"s/^PPid:[[:space:]]*//p\" /proc/$P/status 2>/dev/null); \
          done; \
          [ \"$N\" -le 1 ] || exit 0; \
@@ -413,6 +453,9 @@ mod tests {
                     &common[..],
                     &[
                         "D=\"/tmp/aoe-hooks/$AOE_INSTANCE_ID\"",
+                        "Q=\"${AOE_AGENT_PROGRAM:-}\"",
+                        "E=\"${AOE_AGENT_EXE:-}\"",
+                        "readlink /proc/$P/exe",
                         "command -v jq >/dev/null 2>&1 || exit 0",
                         "jq -r ",
                         ".session_id|type",
@@ -822,6 +865,22 @@ mod tests {
                 want,
                 "{target:?} {env:?} {leaf} {id}"
             );
+            let qualified = inst.join(format!("status.{source}"));
+            if matches!(target, HookInstallTarget::Host)
+                && env == Some(source)
+                && leaf == format!("session_id.{source}")
+                && id == own
+            {
+                assert_eq!(
+                    std::fs::read_to_string(qualified).unwrap(),
+                    format!("{own}|running")
+                );
+            } else {
+                assert!(
+                    !qualified.exists(),
+                    "only the matching current host launch may publish readiness"
+                );
+            }
         }
     }
 
@@ -930,26 +989,187 @@ mod tests {
             return;
         }
         let tmp = TempDir::new().unwrap();
-        let agent = tmp.path().join("aoe-fake-agent");
-        std::os::unix::fs::symlink("/bin/sh", &agent).unwrap();
-        let hook = hook_command_session_id_sandbox(
-            tmp.path().to_str().unwrap(),
-            HookIdentityField::SessionId,
-            None,
-        );
+        let link = |name: &str, to: &Path| {
+            let path = tmp.path().join(name);
+            std::os::unix::fs::symlink(to, &path).unwrap();
+            path
+        };
+        let sh = Path::new("/bin/sh");
+        let agent = link("aoe-fake-agent", sh);
+        let fallback = link("aoe-fake-fallback", sh);
+        let wrapper = link("aoe-fake-wrapper", sh);
+        let cursor = link("cursor-agent", sh);
+        let retired = link("agent", sh);
+        // Claude's native install: `claude` links to a file named for its version.
+        let version = tmp.path().join("2.1.347");
+        std::fs::copy(std::fs::canonicalize(sh).unwrap(), &version).unwrap();
+        let version = std::fs::canonicalize(&version).unwrap();
+        let claude = link("claude", &version);
         let payload = r#"{"session_id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}"#;
-        for (id, script, writes) in [
-            ("pane_agent", r#"eval "$HOOK"; true"#, true),
+        let own = r#"eval "$HOOK"; true"#;
+        let nested = r#""$NESTED" -c 'eval "$HOOK"; true'; true"#;
+        for (id, outer, bin, program, exe, publisher, inner, writes) in [
+            (
+                "pane_agent",
+                &agent,
+                "aoe-fake-agent",
+                None,
+                None,
+                None,
+                None,
+                true,
+            ),
             (
                 "nested_agent",
-                r#""$AGENT" -c 'eval "$HOOK"; true'; true"#,
+                &agent,
+                "aoe-fake-agent",
+                None,
+                None,
+                None,
+                Some(&agent),
+                false,
+            ),
+            (
+                "wrapped_agent",
+                &wrapper,
+                "aoe-fake-agent",
+                None,
+                None,
+                None,
+                Some(&agent),
+                true,
+            ),
+            (
+                "pane_fallback_program",
+                &fallback,
+                "aoe-fake-agent",
+                Some("aoe-fake-fallback"),
+                None,
+                None,
+                None,
+                true,
+            ),
+            (
+                "nested_fallback_program",
+                &fallback,
+                "aoe-fake-agent",
+                Some("aoe-fake-fallback"),
+                None,
+                None,
+                Some(&fallback),
+                false,
+            ),
+            (
+                "mixed_primary_then_fallback",
+                &agent,
+                "aoe-fake-agent",
+                Some("aoe-fake-fallback"),
+                None,
+                None,
+                Some(&fallback),
+                false,
+            ),
+            (
+                "mixed_fallback_then_primary",
+                &fallback,
+                "aoe-fake-agent",
+                Some("aoe-fake-fallback"),
+                None,
+                None,
+                Some(&agent),
+                false,
+            ),
+            (
+                "version_pane",
+                &version,
+                "claude",
+                None,
+                Some(&version),
+                Some("claude"),
+                None,
+                true,
+            ),
+            (
+                "version_nested",
+                &version,
+                "claude",
+                None,
+                Some(&version),
+                Some("claude"),
+                Some(&claude),
+                false,
+            ),
+            (
+                "version_twice",
+                &version,
+                "claude",
+                None,
+                Some(&version),
+                Some("claude"),
+                Some(&version),
+                false,
+            ),
+            (
+                "cursor_pane",
+                &cursor,
+                "cursor-agent",
+                None,
+                None,
+                Some("cursor-agent"),
+                None,
+                true,
+            ),
+            (
+                "retired_in_cursor",
+                &cursor,
+                "cursor-agent",
+                None,
+                None,
+                Some("cursor-agent"),
+                Some(&retired),
+                false,
+            ),
+            (
+                "retired_pane",
+                &retired,
+                "agent",
+                None,
+                None,
+                Some("cursor-agent"),
+                None,
+                true,
+            ),
+            (
+                "cursor_in_retired",
+                &retired,
+                "agent",
+                None,
+                None,
+                Some("cursor-agent"),
+                Some(&cursor),
                 false,
             ),
         ] {
-            run_hook(&agent, script, id, payload, |c| {
-                c.env("AGENT", &agent)
-                    .env("HOOK", &hook)
-                    .env("AOE_AGENT_BIN", "aoe-fake-agent");
+            let hook = hook_command_session_id_sandbox(
+                tmp.path().to_str().unwrap(),
+                HookIdentityField::SessionId,
+                publisher,
+            );
+            let script = if inner.is_some() { nested } else { own };
+            run_hook(outer, script, id, payload, |c| {
+                c.env("HOOK", &hook)
+                    .env("AOE_AGENT_BIN", bin)
+                    .env_remove("AOE_AGENT_PROGRAM")
+                    .env_remove("AOE_AGENT_EXE");
+                if let Some(program) = program {
+                    c.env("AOE_AGENT_PROGRAM", program);
+                }
+                if let Some(inner) = inner {
+                    c.env("NESTED", inner);
+                }
+                if let Some(exe) = exe {
+                    c.env("AOE_AGENT_EXE", exe);
+                }
             });
             assert_eq!(
                 tmp.path().join(id).join("session_id").exists(),
@@ -961,7 +1181,8 @@ mod tests {
 
     /// Claude's Bash tool running `codex exec` (or Codex running `claude -p`) fires the nested
     /// agent's identity hook with the pane's inherited `AOE_*` environment. A publisher that names
-    /// its agent must only write from that agent's pane.
+    /// its agent must only write from that agent's pane, including one an earlier release launched
+    /// under a retired name.
     #[test]
     fn sandbox_session_id_command_skips_a_different_agents_publisher() {
         if !jq_available() {
@@ -972,6 +1193,13 @@ mod tests {
         for (id, publisher, pane_agent, writes) in [
             ("same_agent", Some("codex"), Some("codex"), true),
             ("nested_other_agent", Some("codex"), Some("claude"), false),
+            (
+                "retired_name_pane",
+                Some("cursor-agent"),
+                Some("agent"),
+                true,
+            ),
+            ("grok_agent_pane", Some("grok"), Some("agent"), false),
             ("pane_without_agent_bin", Some("codex"), None, true),
             ("unnamed_publisher", None, Some("claude"), true),
         ] {

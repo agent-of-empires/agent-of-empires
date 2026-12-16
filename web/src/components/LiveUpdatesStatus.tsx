@@ -1,6 +1,7 @@
 import { type Ref, useCallback, useId, useLayoutEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { useIsWideViewport } from "../hooks/useIsWideViewport";
+import { useMediaQuery } from "../hooks/useMediaQuery";
 import { BUTTON_INLINE, MENU, MENU_PHONE } from "../lib/surfaces";
 import { useOutsideDismiss } from "./useOutsideDismiss";
 
@@ -15,12 +16,17 @@ export interface LiveUpdatesStatusProps {
 }
 
 /** The notice goes when dismissed or reconnected; focus inside it moves to the next visible header control, not
- *  the body. */
+ *  the body. Between its wide and compact forms, focus moves to the new one's first button. */
 function useFocusHandOff() {
   // The root mounted last: crossing the breakpoint swaps it, and a cleared ref must not erase it before cleanup.
   const lastRoot = useRef<HTMLDivElement | null>(null);
-  const rootRef = useCallback((el: HTMLDivElement | null) => {
-    if (el) lastRoot.current = el;
+  const hadFocus = useRef(false);
+  const rootRef = useCallback((el: HTMLDivElement) => {
+    lastRoot.current = el;
+    if (hadFocus.current) el.querySelector("button")?.focus();
+    return () => {
+      hadFocus.current = el.contains(document.activeElement);
+    };
   }, []);
   useLayoutEffect(
     () => () => {
@@ -39,9 +45,16 @@ function useFocusHandOff() {
   return rootRef;
 }
 
-/** The header's notice that the status stream is down while the API still answers. */
-export function LiveUpdatesStatus({ onReconnect, onDismiss }: LiveUpdatesStatusProps) {
-  const wide = useIsWideViewport();
+/** The header's notice that the status stream is down while the API still answers. `fullPage` is a header with Back
+ *  and a title, which has room for the whole notice only from 1024px. */
+export function LiveUpdatesStatus({
+  onReconnect,
+  onDismiss,
+  fullPage = false,
+}: LiveUpdatesStatusProps & { fullPage?: boolean }) {
+  const desktop = useIsWideViewport();
+  const roomy = useMediaQuery("(min-width: 1024px)", true);
+  const wide = fullPage ? roomy : desktop;
   const rootRef = useFocusHandOff();
   if (wide) {
     return (
@@ -49,7 +62,7 @@ export function LiveUpdatesStatus({ onReconnect, onDismiss }: LiveUpdatesStatusP
         ref={rootRef}
         role="status"
         data-testid="live-updates-status"
-        className="flex shrink-0 items-center gap-1.5 rounded-md border border-surface-700 bg-surface-800 pl-3 pr-px text-[12px] text-text-primary"
+        className="flex shrink-0 items-center gap-1.5 rounded-md border border-surface-700 bg-surface-800 pl-3 pr-px text-[12px] md:text-meta text-text-primary"
       >
         <span aria-hidden="true" className={DOT} />
         <span className="whitespace-nowrap">{TEXT}</span>
@@ -62,11 +75,11 @@ export function LiveUpdatesStatus({ onReconnect, onDismiss }: LiveUpdatesStatusP
       </div>
     );
   }
-  return <PhoneStatus rootRef={rootRef} onReconnect={onReconnect} onDismiss={onDismiss} />;
+  return <CompactStatus rootRef={rootRef} onReconnect={onReconnect} onDismiss={onDismiss} />;
 }
 
-/** A phone keeps the header's controls in view: a dot that opens the notice. */
-function PhoneStatus({ rootRef, onReconnect, onDismiss }: LiveUpdatesStatusProps & { rootRef: Ref<HTMLDivElement> }) {
+/** Keeps a narrow header's controls in view: a dot that opens the notice. */
+function CompactStatus({ rootRef, onReconnect, onDismiss }: LiveUpdatesStatusProps & { rootRef: Ref<HTMLDivElement> }) {
   const [open, setOpen] = useState(false);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
@@ -104,7 +117,7 @@ function PhoneStatus({ rootRef, onReconnect, onDismiss }: LiveUpdatesStatusProps
           aria-label={TEXT}
           data-owns-escape="open"
           // The floating phone header passes taps through everything but its buttons and menus; this is neither.
-          className={`${MENU} ${MENU_PHONE} pointer-events-auto absolute right-0 top-full mt-1 z-50 flex w-max max-w-[calc(100vw-4rem)] flex-wrap items-center justify-end gap-2 px-3 text-[13px] text-text-primary`}
+          className={`${MENU} ${MENU_PHONE} pointer-events-auto absolute right-0 top-full mt-1 z-50 flex w-max max-w-[calc(100vw-4rem)] flex-wrap items-center justify-end gap-2 px-3 text-[13px] md:text-body text-text-primary`}
         >
           <span className="whitespace-nowrap">{TEXT}</span>
           <button type="button" onClick={act(onReconnect)} className={BUTTON_INLINE}>

@@ -72,6 +72,7 @@ This document contains the help content for the `aoe` command-line program.
 * [`aoe project`↴](#aoe-project)
 * [`aoe project list`↴](#aoe-project-list)
 * [`aoe project add`↴](#aoe-project-add)
+* [`aoe project edit`↴](#aoe-project-edit)
 * [`aoe project remove`↴](#aoe-project-remove)
 * [`aoe sandbox`↴](#aoe-sandbox)
 * [`aoe sandbox reclaim`↴](#aoe-sandbox-reclaim)
@@ -103,6 +104,12 @@ This document contains the help content for the `aoe` command-line program.
 * [`aoe mcp add`↴](#aoe-mcp-add)
 * [`aoe mcp edit`↴](#aoe-mcp-edit)
 * [`aoe mcp remove`↴](#aoe-mcp-remove)
+* [`aoe mcp enable`↴](#aoe-mcp-enable)
+* [`aoe mcp disable`↴](#aoe-mcp-disable)
+* [`aoe mcp reset`↴](#aoe-mcp-reset)
+* [`aoe mcp login`↴](#aoe-mcp-login)
+* [`aoe mcp logout`↴](#aoe-mcp-logout)
+* [`aoe mcp auth`↴](#aoe-mcp-auth)
 * [`aoe mcp config`↴](#aoe-mcp-config)
 * [`aoe skill`↴](#aoe-skill)
 * [`aoe skill list`↴](#aoe-skill-list)
@@ -219,7 +226,7 @@ Add a new session
 
 ###### **Options:**
 
-* `-t`, `--title <TITLE>` — Session title (defaults to a civilization name, or the worktree branch)
+* `-t`, `--title <TITLE>` — Session title (defaults to the worktree branch, else the first message of a Structured session, else a civilization name)
 * `-i`, `--interactive` — Prompt for the session name, mirroring the TUI `n` flow. Shows the generated default; press Enter to accept it. Ignored when --title is given. Requires an interactive terminal
 * `-g`, `--group <GROUP>` — Group path (defaults to parent folder)
 * `-c`, `--cmd <COMMAND>` — Command to run (e.g., 'claude' or any other supported agent)
@@ -239,6 +246,7 @@ Add a new session
 * `--no-workspace` — Create a plain worktree even when `worktree.workspace_by_default` is on. Ignored when `--repo`/`--project` make a multi-repo workspace
 * `-s`, `--sandbox` — Run session in a container sandbox
 * `--sandbox-image <SANDBOX_IMAGE>` — Custom container image for sandbox (implies --sandbox)
+* `--no-sandbox` — Create a host session even when `sandbox.enabled_by_default` is on. Also wins over the project's own sandbox setting. Cannot be combined with --fork-from
 * `--hook-env <KEY[=VALUE]>` — Env var for the host `before_start` hook only, never the container (`KEY=VALUE` or `KEY`; repeatable; requires --sandbox)
 * `-y`, `--yolo` — Enable YOLO mode (skip permission prompts)
 * `--trust-hooks` — Automatically trust this repository's hooks and project-local MCP servers without prompting
@@ -288,7 +296,7 @@ Configure the default Structured view in one run: the bundled aoe-agent adapter,
 
 ###### **Options:**
 
-* `--quick` — Never prompt. The bundled adapter is installed only with `--install-adapter` or an `acp.allow_agent_install` already set; otherwise the command that installs it is printed
+* `--quick` — Never prompt. With `acp.auto_install_adapters` off, the bundled adapter is installed only with `--install-adapter`; otherwise the command that installs it is printed
 * `--install-adapter` — Consent to installing the bundled `aoe-agent` adapter into the data dir (no global npm install, no sudo)
 * `--agent <AGENT>` — Default to this agent, which must already be on the machine, instead of the bundled one. Reuses the CLI you already have and its login. A rerun without this flag keeps the default it finds; passing it changes that default
 
@@ -1030,7 +1038,7 @@ Install an external plugin from a `gh:owner/repo[@ref]` slug or a local director
 ###### **Options:**
 
 * `--yes` — Grant all requested capabilities without prompting
-* `--dev` — Install a local directory as a dev plugin: it may claim a reserved `aoe.*` / `agent-of-empires.*` id, is never featured, and is refused under `aoe serve --remote`
+* `--dev` — Install a local directory as a dev plugin: it may claim a reserved `aoe.*` / `agent-of-empires.*` id, is never featured, keeps `aoe serve --remote` from starting while active, and stays inactive on a Daemon already running it
 
 
 
@@ -1222,6 +1230,7 @@ Manage the project registry used by multi-repo session pickers
 
 * `list` — List registered projects
 * `add` — Add a project to the registry
+* `edit` — Change a registered project's default tool
 * `remove` — Remove a project from the registry
 
 
@@ -1263,6 +1272,28 @@ Add a project to the registry
 
 * `--allow-override` — Allow the same canonical path in the global and selected profile scopes. The profile entry shadows the global entry in merged views
 * `--base-branch <BASE_BRANCH>` — Default base branch for new worktree branches created against this project, whether it is the launch repo or an extra repo in a multi-repo workspace. An explicit session base wins; when omitted, falls back to the global/profile `worktree.default_base_branch`, then the repo's detected default branch
+* `--default-tool <DEFAULT_TOOL>` — Agent that new sessions at this project's exact path start with when `aoe add` gets no `--tool`, `--cmd` or `--fork-from`, in place of the profile's default tool
+
+
+
+## `aoe project edit`
+
+Change a registered project's default tool
+
+**Usage:** `aoe project edit [OPTIONS] <--default-tool <DEFAULT_TOOL>|--clear-default-tool> <NAME_OR_PATH>`
+
+###### **Arguments:**
+
+* `<NAME_OR_PATH>` — Project name or path to edit. A name wins over a relative path; pass `./<dir>` or an absolute path to select by path
+
+###### **Options:**
+
+* `--scope <SCOPE>` — Registry scope the project is in. When omitted: defaults to GLOBAL, unless `-p <profile>` was passed at the top level, in which case it defaults to PROFILE
+
+  Possible values: `global`, `profile`
+
+* `--default-tool <DEFAULT_TOOL>` — Agent that new sessions at this project's exact path start with when `aoe add` gets no `--tool`, `--cmd` or `--fork-from`, in place of the profile's default tool
+* `--clear-default-tool` — Remove the project's default tool, so the profile's default tool applies
 
 
 
@@ -1601,13 +1632,21 @@ Inspect the effective MCP server set (provenance, conflicts, drift)
 * `add` — Add an AoE-owned MCP server to the global mcp.json
 * `edit` — Edit an AoE-owned MCP server. Secrets you do not mention keep their stored value
 * `remove` — Remove an AoE-owned MCP server
+* `enable` — Turn an MCP server on. Sets the global default unless `-p/--profile`, `--project` or `--session` names a narrower layer
+* `disable` — Turn an MCP server off. Sets the global default unless `-p/--profile`, `--project` or `--session` names a narrower layer
+* `reset` — Clear a server's toggle in one layer so it inherits from the wider layers. Clears the global default unless `-p/--profile`, `--project` or `--session` names a narrower layer
+* `login` — Log in to an HTTP MCP server that asks for OAuth. Prints an authorization URL and waits until the browser comes back to the daemon after you sign in. With `--paste`, or when the daemon picks paste mode at startup because the browser cannot reach it, it reads the full address the browser ends up on from the terminal, or a line on stdin when there is none. A callback that fails to arrive does not switch modes: run the same command again with `--paste`
+* `logout` — Delete the stored login of an MCP server and revoke its tokens when the server offers revocation
+* `auth` — List the stored MCP logins without any secret
 * `config` — Print an MCP client config for the running daemon's `/mcp` server, ready to paste into an agent's `mcpServers` (for example a Claude Code `.mcp.json`)
 
 
 
 ## `aoe mcp list`
 
-List the merged effective MCP server set with provenance, plus any conflicts and servers kept after removal from a native config
+List the merged effective MCP server set with provenance, plus any conflicts and servers kept after removal from a native config.
+
+Toggle state and plugin-served servers come from the local daemon. When it cannot answer, or `--daemon-url` names a remote one, the list prints without them and says why.
 
 **Usage:** `aoe mcp list [OPTIONS]`
 
@@ -1676,6 +1715,112 @@ Remove an AoE-owned MCP server
 ###### **Arguments:**
 
 * `<NAME>` — Name of the AoE-owned server to remove
+
+
+
+## `aoe mcp enable`
+
+Turn an MCP server on. Sets the global default unless `-p/--profile`, `--project` or `--session` names a narrower layer.
+
+Only `-p/--profile` on the command line selects the profile layer; `AGENT_OF_EMPIRES_PROFILE` never does. With `--project`, the profile names whose registered project is meant.
+
+**Usage:** `aoe mcp enable [OPTIONS] <KEY>`
+
+###### **Arguments:**
+
+* `<KEY>` — Server name as `aoe mcp list` shows it, or `plugin:<plugin id>/<server name>` for a plugin-served server
+
+###### **Options:**
+
+* `--project <PATH_OR_NAME>` — Write the layer of this registered project, given by path or name
+* `--session <ID>` — Write the layer of this session
+
+
+
+## `aoe mcp disable`
+
+Turn an MCP server off. Sets the global default unless `-p/--profile`, `--project` or `--session` names a narrower layer.
+
+Only `-p/--profile` on the command line selects the profile layer; `AGENT_OF_EMPIRES_PROFILE` never does. With `--project`, the profile names whose registered project is meant.
+
+**Usage:** `aoe mcp disable [OPTIONS] <KEY>`
+
+###### **Arguments:**
+
+* `<KEY>` — Server name as `aoe mcp list` shows it, or `plugin:<plugin id>/<server name>` for a plugin-served server
+
+###### **Options:**
+
+* `--project <PATH_OR_NAME>` — Write the layer of this registered project, given by path or name
+* `--session <ID>` — Write the layer of this session
+
+
+
+## `aoe mcp reset`
+
+Clear a server's toggle in one layer so it inherits from the wider layers. Clears the global default unless `-p/--profile`, `--project` or `--session` names a narrower layer.
+
+Only `-p/--profile` on the command line selects the profile layer; `AGENT_OF_EMPIRES_PROFILE` never does. With `--project`, the profile names whose registered project is meant.
+
+**Usage:** `aoe mcp reset [OPTIONS] <KEY>`
+
+###### **Arguments:**
+
+* `<KEY>` — Server name as `aoe mcp list` shows it, or `plugin:<plugin id>/<server name>` for a plugin-served server
+
+###### **Options:**
+
+* `--project <PATH_OR_NAME>` — Write the layer of this registered project, given by path or name
+* `--session <ID>` — Write the layer of this session
+
+
+
+## `aoe mcp login`
+
+Log in to an HTTP MCP server that asks for OAuth. Prints an authorization URL and waits until the browser comes back to the daemon after you sign in. With `--paste`, or when the daemon picks paste mode at startup because the browser cannot reach it, it reads the full address the browser ends up on from the terminal, or a line on stdin when there is none. A callback that fails to arrive does not switch modes: run the same command again with `--paste`.
+
+When several layers define the name, the definition sessions use is logged in. The Daemon keeps the tokens and refreshes them. Running sessions need a respawn to pick the login up. `-p/--profile` or `AGENT_OF_EMPIRES_PROFILE` picks the profile whose servers are resolved.
+
+**Usage:** `aoe mcp login [OPTIONS] <NAME>`
+
+###### **Arguments:**
+
+* `<NAME>` — Server name as `aoe mcp list` shows it
+
+###### **Options:**
+
+* `--project <PATH_OR_NAME>` — Registered project, by path or name, for a server that comes from that project's `.mcp.json`
+* `--paste` — Paste the address the browser ends up on instead of waiting for the browser to return to the daemon
+
+
+
+## `aoe mcp logout`
+
+Delete the stored login of an MCP server and revoke its tokens when the server offers revocation
+
+**Usage:** `aoe mcp logout [OPTIONS] <NAME>`
+
+###### **Arguments:**
+
+* `<NAME>` — Server name as `aoe mcp auth` shows it
+
+###### **Options:**
+
+* `--project <PATH_OR_NAME>` — Registered project, by path or name, to pick the login of a project's server when several logins share the name
+* `--global` — Pick the login of the global server when a profile's or a project's server shares the name. Not combinable with `-p/--profile`, which picks that profile's login
+* `--id <ID>` — Pick one login by the `id` that `aoe mcp auth --json` shows, for logins that share name and scope
+
+
+
+## `aoe mcp auth`
+
+List the stored MCP logins without any secret
+
+**Usage:** `aoe mcp auth [OPTIONS]`
+
+###### **Options:**
+
+* `--json` — Output machine-readable JSON instead of a table
 
 
 
@@ -1880,7 +2025,7 @@ Start the aoe daemon: REST/WebSocket API, plus the web dashboard in builds that 
 * `--status` — Print the local daemon's PID, mode, URLs, and log path. With `AOE_DAEMON_URL` set, report the remote daemon's reachability and token state instead. Exits non-zero when no daemon is running. Useful for shell scripts that want to know whether a daemon is up without parsing `ps`.
 
    `--status` is read-only and incompatible with every flag that would change daemon state (`--stop`, `--daemon`, `--foreground`, `--remote`, `--tailnet`) or the bind config of a fresh daemon (`--no-auth`, `--auth`, `--behind-proxy`, `--read-only`, `--passphrase`, `--passphrase-stdin`, `--port`, `--tunnel-name`, `--no-tailscale`, `--tunnel-url`, `--funnel-port`, `--no-open`, `--allowed-host`, `--allowed-origin`). Clap reports the misuse instead of silently ignoring the extras.
-* `--passphrase <PASSPHRASE>` — Require a passphrase for login (second-factor auth). Can also be set via AOE_SERVE_PASSPHRASE environment variable
+* `--passphrase <PASSPHRASE>` — Require a passphrase for login (second-factor auth). Can also be set via AOE_SERVE_PASSPHRASE environment variable. --remote needs at least 8 characters. Single-quote a value with shell characters such as $, & or |: --passphrase '$X%G&TEST.demo'
 * `--passphrase-stdin` — Read the passphrase from one line of piped stdin; a terminal is refused. Recommended over --passphrase, which is visible in shell history and process listings
 * `--no-open` — Do not open the dashboard in the default browser at startup. It never opens in a build with no dashboard bundle, under --daemon, --remote or --tailnet, or when no browser the user could see is reachable: over SSH without a forwarded display, or on Linux/BSD with no display server. `BROWSER` overrides that check on platforms whose launcher reads it, which excludes macOS
 * `--restart` — Restart the running managed daemon with its recorded policy. Missing credentials are rejected before stopping it
@@ -1987,7 +2132,7 @@ Verify the structured view can start: Node runtime, configured agents, provider 
 ###### **Options:**
 
 * `--json` — Emit machine-readable JSON instead of a human report
-* `--fix` — Attempt safe remediations: download the bundled Node runtime if none is present, then install the pinned npm ACP adapter into the data dir with that Node's own npm (no global install, no sudo). Installs claude-agent-acp by default; each adapter is a separate several-hundred-MB tree, so pick others with --adapter
+* `--fix` — Install aoe's pinned ACP adapter now rather than at a Session's first start, downloading Node if none fits (no global install, no sudo). Installs claude-agent-acp by default; pick others with --adapter
 * `--adapter <ADAPTER>` — Adapter to install with --fix (repeatable). Defaults to claude-agent-acp
 
   Possible values: `claude-agent-acp`, `codex-acp`, `pi-acp`, `aoe-agent`

@@ -1,7 +1,7 @@
 //! Named agent registry: maps an agent name (e.g. `claude`, `aoe-agent`) to a spawn command.
 
 use super::acp_client::ProxySpec;
-use super::install_hints::{install_hint_for, AOE_AGENT_BINARY};
+use super::install_hints::AOE_AGENT_BINARY;
 use super::resolved_agent::{AcpAgentSource, ResolvedAcpAgent};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -95,12 +95,14 @@ impl AgentRegistry {
     }
 
     fn builtin() -> Self {
-        let claude_install = install_hint_for("claude-agent-acp").unwrap_or("(see project docs)");
-        let claude_description =
-            format!("Anthropic Claude via the official ACP adapter ({claude_install})");
         // (name, command, args, description)
         let defaults: Vec<(&str, &str, &[&str], &str)> = vec![
-            ("claude", "claude-agent-acp", &[], &claude_description),
+            (
+                "claude",
+                "claude-agent-acp",
+                &[],
+                "Anthropic Claude Code via the official ACP adapter, which aoe installs",
+            ),
             // Legacy alias from older session records.
             (
                 "claude-code",
@@ -124,7 +126,7 @@ impl AgentRegistry {
                 "codex",
                 "codex-acp",
                 &[],
-                "OpenAI Codex CLI via ACP adapter (npm i -g @agentclientprotocol/codex-acp@latest)",
+                "OpenAI Codex CLI via the ACP adapter, which aoe installs",
             ),
             (
                 "vibe",
@@ -136,7 +138,7 @@ impl AgentRegistry {
                 "pi",
                 "pi-acp",
                 &[],
-                "Pi coding agent (`pi`) via the pi-acp adapter (npm i -g pi-acp)",
+                "Pi coding agent (`pi`) via the pi-acp adapter",
             ),
             (
                 "omp",
@@ -724,7 +726,13 @@ mod tests {
         declared.adapter = None;
         declared.env = Default::default();
         let plain = acp_plugin("acme.plain", "zzplain", "plain", &[], &dir);
-        let registry = registry_of(vec![takeover, plain]);
+        let mut with_args = acp_plugin("acme.args", "zzargs", "args", &[], &dir);
+        with_args.manifest.agent_integrations[0]
+            .acp
+            .as_mut()
+            .unwrap()
+            .adapter_args = vec!["agent".into(), "stdio".into()];
+        let registry = registry_of(vec![takeover, plain, with_args]);
         assert_eq!(
             registry.resolved("claude").unwrap().spec.command,
             "claude-agent-acp"
@@ -737,6 +745,13 @@ mod tests {
         assert!(env.allowlist.iter().any(|key| key == "ANTHROPIC_API_KEY"));
         assert!(env.defaults.contains_key("CLAUDE_CODE_THINKING_DISPLAY"));
         assert_eq!(registry.resolved("plain").unwrap().spec.command, "zzplain");
+        assert!(registry.resolved("plain").unwrap().spec.args.is_empty());
+        // Declared arguments follow the adapter command verbatim.
+        let spec = &registry.resolved("args").unwrap().spec;
+        assert_eq!(
+            (spec.command.as_str(), spec.args.as_slice()),
+            ("zzargs", &["agent".to_string(), "stdio".to_string()][..])
+        );
     }
 
     #[test]

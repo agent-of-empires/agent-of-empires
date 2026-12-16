@@ -91,6 +91,48 @@ pub(super) struct SupervisorSignals {
     pub(super) xpc_service_name: Option<std::ffi::OsString>,
 }
 
+/// Whether reading stdin's terminal won't stop this process with SIGTTIN: it is in the
+/// terminal's foreground process group. False when stdin is no terminal.
+pub(crate) fn stdin_terminal_is_foreground() -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        unix::stdin_terminal_is_foreground()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        true
+    }
+}
+
+/// Whether stdin has input, or its end, within `timeout`, so one read then won't block.
+pub(crate) fn stdin_readable_within(timeout: std::time::Duration) -> std::io::Result<bool> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        unix::stdin_readable_within(timeout)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = timeout;
+        Ok(true)
+    }
+}
+
+/// One read of whatever stdin holds, without waiting for a full line; empty at end of
+/// input.
+pub(crate) fn read_stdin_chunk() -> std::io::Result<Vec<u8>> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        unix::read_stdin_chunk()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        use std::io::Read;
+        let mut buf = [0u8; 256];
+        let read = std::io::stdin().read(&mut buf)?;
+        Ok(buf[..read].to_vec())
+    }
+}
+
 /// The service manager or container init that owns this process, if any, so a
 /// server must stay in the foreground rather than detach from it.
 pub(crate) fn supervisor() -> Option<&'static str> {
@@ -1325,7 +1367,7 @@ pub fn get_pane_pid(session_name: &str) -> Option<u32> {
 pub fn processes_matching(
     env_needles: &[String],
     cmdline_needles: &[Option<String>],
-    executable_needles: &[Option<String>],
+    executable_needles: &[Vec<String>],
 ) -> Vec<bool> {
     debug_assert_eq!(env_needles.len(), cmdline_needles.len());
     debug_assert_eq!(env_needles.len(), executable_needles.len());
@@ -3688,7 +3730,7 @@ finally:
         // kernel necessarily populates cmdline).
         let mut flags = vec![false, false];
         for _ in 0..100 {
-            flags = processes_matching(&env, &cmd, &[None, None]);
+            flags = processes_matching(&env, &cmd, &[Vec::new(), Vec::new()]);
             if flags[0] {
                 break;
             }
@@ -3762,8 +3804,8 @@ finally:
         let mut found = false;
         let mut prefix_hit = true;
         for _ in 0..100 {
-            found = processes_matching(&env, &cmd, &[None])[0];
-            prefix_hit = processes_matching(&env_prefix, &cmd, &[None])[0];
+            found = processes_matching(&env, &cmd, &[Vec::new()])[0];
+            prefix_hit = processes_matching(&env_prefix, &cmd, &[Vec::new()])[0];
             if found {
                 break;
             }

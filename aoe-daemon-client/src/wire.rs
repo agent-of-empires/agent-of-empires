@@ -222,16 +222,24 @@ pub struct CliCreationOptions {
     /// `None` follows `worktree.workspace_by_default` on the Daemon host.
     #[serde(default)]
     pub workspace: Option<bool>,
+    /// Skip `sandbox.enabled_by_default` on the Daemon host.
+    #[serde(default)]
+    pub no_sandbox: bool,
     pub worktree_path_id: Option<String>,
 }
 
-/// Published suggestion that started a session. The server sets the profile.
+/// Published suggestion that started a session. The server sets the profile,
+/// and stamps `source_url` from the published item rather than taking it from
+/// the request, so a Session remembers what it was started for even after the
+/// item is gone.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SuggestionOrigin {
     pub provider_id: String,
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -331,10 +339,12 @@ pub struct CreateSessionBody {
     /// Persisted replay key, retained until the created row is hard-deleted.
     #[serde(default)]
     pub idempotency_key: Option<String>,
-    /// Make the new session a sub-session of this one, in its group. Sessions nest one
-    /// level deep, so the parent cannot itself be a sub-session.
+    /// Make the new session a sub-session of this one. Its group defaults to the parent's.
     #[serde(default)]
     pub parent_session_id: Option<String>,
+    /// The new session's own `mcp.access` level; absent means `inherit`.
+    #[serde(default)]
+    pub mcp_access: Option<crate::McpAccess>,
     /// Set on a retry: the `create_boot_id` of the daemon the first attempt went to. A
     /// daemon that does not know the key and did not take that attempt cannot tell
     /// whether it ran, so it refuses rather than run it, and its hooks, again.
@@ -378,6 +388,19 @@ pub struct WorktreeEditOutcome {
     pub new_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_branch: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StopTerminalBody {
+    pub expected_profile: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopTerminalOutcome {
+    AlreadyStopped,
+    Stopped,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -457,7 +480,7 @@ pub struct WorkspaceOrderingPatch {
     pub base_groups: Option<std::collections::BTreeMap<String, Vec<String>>>,
 }
 
-/// The row order a move under Name or Newest first shows, which it commits as the shared
+/// The row order a move under any sort but Custom shows, which it commits as the shared
 /// Custom order with the move. The move is refused as stale once `base` or `groups` no
 /// longer matches what is stored.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -674,6 +697,229 @@ pub struct CreateProjectBody {
     pub pinned: bool,
     #[serde(default, skip_serializing_if = "crate::ProjectOverrides::is_empty")]
     pub overrides: crate::ProjectOverrides,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpToggleTarget {
+    Global,
+    Profile,
+    Project,
+    Session,
+}
+
+impl McpToggleTarget {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::Profile => "profile",
+            Self::Project => "project",
+            Self::Session => "session",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpToggleLayer {
+    Session,
+    Project,
+    Profile,
+    Global,
+    Default,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpPluginListStatus {
+    Offered,
+    NoAnswer,
+    NotRunning,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpToggleList {
+    pub rows: Vec<McpToggleRow>,
+    pub plugins: Vec<McpPluginListing>,
+    #[serde(default)]
+    pub layers_unreadable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpPluginListing {
+    pub plugin_id: String,
+    pub status: McpPluginListStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpToggleRow {
+    pub key: String,
+    pub plugin_id: Option<String>,
+    #[serde(default)]
+    pub builtin: bool,
+    pub enabled: bool,
+    pub decided_by: McpToggleLayer,
+    pub shadowed_by: Option<String>,
+    pub unknown: bool,
+    pub plugin_status: Option<McpPluginListStatus>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub loses_collision: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited: Option<McpToggleInherited>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored: Option<McpToggleInherited>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpToggleInherited {
+    pub enabled: bool,
+    pub decided_by: McpToggleLayer,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct McpToggleQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpToggleWrite {
+    pub key: String,
+    /// Required; `null` resets the key to inherit.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct McpLoginStart {
+    pub server: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_mode: Option<McpRedirectRequest>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpRedirectRequest {
+    Paste,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpRedirectMode {
+    Daemon,
+    Paste,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct McpLoginStarted {
+    pub attempt_id: String,
+    pub authorization_url: String,
+    pub redirect_mode: McpRedirectMode,
+}
+
+impl std::fmt::Debug for McpLoginStarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpLoginStarted")
+            .field("redirect_mode", &self.redirect_mode)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct McpLoginComplete {
+    pub attempt_id: String,
+    pub redirect_url: String,
+}
+
+impl std::fmt::Debug for McpLoginComplete {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("McpLoginComplete { <redacted> }")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpLoginCompleted {
+    pub id: String,
+    pub server: String,
+    pub provenance: String,
+    pub verified: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpLoginAttemptState {
+    Pending,
+    LoggedIn,
+    Failed,
+    Expired,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpLoginAttemptStatus {
+    pub status: McpLoginAttemptState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpLoginSummary {
+    pub id: String,
+    pub server: String,
+    pub provenance: String,
+    pub project: Option<String>,
+    pub resource_origin: String,
+    pub needs_login: bool,
+    pub expires_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpLoginList {
+    pub logins: Vec<McpLoginSummary>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpLoginSupport {
+    Required,
+    NotRequired,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpLoginAction {
+    LogIn,
+    LogInAgain,
+    CheckLogin,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpLogoutResult {
+    pub revocation_failed: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1159,6 +1405,45 @@ impl<'de> Deserialize<'de> for UpdateGroupBody {
 }
 
 #[derive(Serialize, Deserialize)]
+pub struct UpdateMcpAccessBody {
+    pub mcp_access: crate::McpAccess,
+}
+
+/// What a session asked its user for through `request_access`, `request_link`, `request_adopt` or `find_session`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AccessRequestKind {
+    /// Raise the session's own `mcp.access` to `level`.
+    Escalate { level: crate::McpAccess },
+    /// Link the session to `peer` so each reaches the other at `tree`.
+    Link { peer: String },
+    /// Make the session the manager of `child`.
+    Adopt { child: String },
+    /// Show the session the live sessions of its profile whose titles hold any of `keywords`.
+    Find { keywords: Vec<String> },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema)]
+pub struct AccessRequestInfo {
+    /// Changes with every request, so an answer applies only to the one the user saw.
+    pub id: u64,
+    #[serde(flatten)]
+    pub request: AccessRequestKind,
+    pub reason: String,
+    pub created_at: String,
+}
+
+/// The user's answer to a pending access request. `level` lowers an accepted escalation.
+#[derive(Serialize, Deserialize)]
+pub struct ResolveAccessRequestBody {
+    /// The `id` of the request being answered.
+    pub request_id: u64,
+    pub accept: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<crate::McpAccess>,
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct MoveSessionGroupOutcome {
     pub previous_group: String,
 }
@@ -1413,6 +1698,16 @@ pub struct QueuedPromptEntry {
     pub origin: PromptOrigin,
 }
 
+/// A row returned by GET /queue, with its delivery state derived by the daemon.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct QueuedPromptView {
+    #[serde(flatten)]
+    pub entry: QueuedPromptEntry,
+    /// Delivery is unconfirmed. Removing this row lets the queue continue.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
+}
+
 /// Ephemeral worker lifecycle; never persisted to the event log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -1576,7 +1871,12 @@ pub struct SessionResponse {
     /// Distinct from `last_accessed_at`: viewing or messaging a session bumps
     /// `last_accessed_at` but leaves `idle_entered_at` alone.
     pub idle_entered_at: Option<String>,
+    /// The latest transition into Idle, kept after the session leaves Idle. Only moves forward.
+    #[serde(default)]
+    pub last_idle_at: Option<String>,
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_evidence: Option<crate::OperationErrorEvidence>,
     /// Why the initial prompt was not typed into a terminal session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_prompt_error: Option<String>,
@@ -1606,6 +1906,15 @@ pub struct SessionResponse {
     pub diff_base_generation: u64,
     #[serde(default)]
     pub is_sandboxed: bool,
+    /// The session's own `mcp.access` layer; `inherit` defers to its project, profile or the global setting.
+    #[serde(default, skip_serializing_if = "crate::McpAccess::is_inherit")]
+    pub mcp_access: crate::McpAccess,
+    /// Sessions the user linked to this one for `tree` reach.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_links: Vec<String>,
+    /// The request this session is waiting on the user to answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_request: Option<Box<AccessRequestInfo>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_container_name: Option<String>,
     /// Negative so older daemon rows decode as repositories.
@@ -1952,6 +2261,64 @@ pub struct SessionsEnvelope {
     /// Trashed rows in the whole snapshot, whatever the scope filtered out.
     #[serde(default)]
     pub trashed_count: usize,
+}
+
+/// The companion extension one active plugin offers a tool, as the Daemon answers it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentExtensionOffer {
+    pub plugin_id: String,
+    pub plugin_version: String,
+    pub tool: String,
+    pub display_name: String,
+    /// Absolute host paths AoE would write, in declaration order.
+    pub targets: Vec<String>,
+    /// True when AoE installed an earlier version and offers to replace it.
+    pub is_update: bool,
+}
+
+/// Body of `GET /api/plugins/agent-extensions/offer`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentExtensionOfferResponse {
+    pub offer: Option<AgentExtensionOffer>,
+}
+
+/// Query params for `GET /api/plugins/agent-extensions/offer`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentExtensionOfferQuery {
+    /// Empty when the Daemon should resolve the agent the Session will launch.
+    pub tool: String,
+    pub profile: String,
+    #[serde(default)]
+    pub path: String,
+    /// Omitted when the Daemon should resolve the Session's sandbox setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<bool>,
+    /// The agent a fork inherits from its source, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_tool: Option<String>,
+}
+
+/// What the user answered for an offered companion extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentExtensionAction {
+    Install,
+    Skip,
+}
+
+/// Body of `POST /api/plugins/agent-extensions/decision`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentExtensionDecision {
+    pub plugin_id: String,
+    pub plugin_version: String,
+    pub tool: String,
+    pub profile: String,
+    #[serde(default)]
+    pub path: String,
+    /// The targets the user saw; a mismatch is refused.
+    #[serde(default)]
+    pub targets: Vec<String>,
+    pub action: AgentExtensionAction,
 }
 
 /// Query params for `GET /api/sessions`. `state` shares its vocabulary with

@@ -53,6 +53,7 @@ beforeEach(() => {
   vi.stubGlobal("WebSocket", FakeWS);
 });
 afterEach(() => {
+  window.localStorage.clear();
   cleanup();
   resize.clear();
   vi.unstubAllGlobals();
@@ -77,7 +78,7 @@ describe("LiveTerminalView compose across a reconnect", () => {
     // What a redial's ws.close() leaves until onclose: the socket is closing, the snapshot still connected and owning.
     old.readyState = FakeWS.CLOSING;
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    const sheet = screen.getByRole("dialog", { name: "Compose" });
+    const sheet = screen.getByRole("dialog", { name: /^Compose a message/ });
     expect(within(sheet).getByRole("alert").textContent, "refused at Send").toBe("Not sent: terminal not connected.");
     expect(old.sent.filter((m) => typeof m === "string" && m.includes('"paste"'))).toEqual([]);
 
@@ -109,7 +110,7 @@ describe("LiveTerminalView compose across a reconnect", () => {
     const text = screen.getByLabelText<HTMLTextAreaElement>("Message");
     fireEvent.input(text, { target: { value: "ship it" } });
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    const sheet = screen.getByRole("dialog", { name: "Compose" });
+    const sheet = screen.getByRole("dialog", { name: /^Compose a message/ });
     expect(within(sheet).getByRole("alert").textContent).toBe("Not sent: still connecting.");
     expect(text.value).toBe("ship it");
   });

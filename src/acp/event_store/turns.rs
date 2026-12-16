@@ -8,11 +8,37 @@ use super::{
     decode_logged, logged, query_strings, EventStore, NON_SUBSTANTIVE_EVENT_DISCRIMINANTS,
 };
 use crate::acp::approvals::{Approval, Nonce};
-use crate::acp::state::{BackgroundTaskLaunch, Event, Plan, SubagentRecord, WorkflowAgents};
+use crate::acp::state::{
+    BackgroundTaskLaunch, Event, Plan, SubagentRecord, TurnIdentity, WorkflowAgents,
+};
 use crate::events;
 
 /// A background agent silent this long without completing no longer holds a turn open.
 const BACKGROUND_AGENT_STALE_AFTER_MS: i64 = 6 * 60 * 1000;
+
+const IN_FLIGHT_BACKGROUND_AGENT_SQL: &str = "SELECT COUNT(*) FROM (
+     SELECT aid, MAX(created_at) AS last_at FROM (
+         SELECT json_extract(event_json, '$.BackgroundAgentLaunched.agent_id') AS aid,
+                created_at
+           FROM acp_events WHERE session_id = ?1
+             AND discriminant = 'BackgroundAgentLaunched'
+             AND created_at >= ?2
+         UNION ALL
+         SELECT json_extract(event_json, '$.BackgroundAgentProgress.agent_id'),
+                created_at
+           FROM acp_events WHERE session_id = ?1
+             AND discriminant = 'BackgroundAgentProgress'
+             AND created_at >= ?2
+     )
+     WHERE aid IS NOT NULL
+     GROUP BY aid
+ ) started
+ WHERE started.last_at >= ?2
+   AND started.aid NOT IN (
+     SELECT json_extract(event_json, '$.BackgroundAgentCompleted.agent_id')
+       FROM acp_events WHERE session_id = ?1
+         AND discriminant = 'BackgroundAgentCompleted'
+ )";
 
 /// What the terminal-repair pass needs to decide, and to publish safely.
 pub struct TerminalRepairProbe {
@@ -22,6 +48,8 @@ pub struct TerminalRepairProbe {
     pub substantive: Event,
     /// `created_at` of `substantive`, in ms since epoch.
     pub substantive_at_ms: i64,
+    /// Identity from the last `TurnStarted` before the substantive event.
+    pub owner: Option<TurnIdentity>,
 }
 
 /// A turn that ended cleanly. See [`EventStore::last_completed_turn`].
@@ -789,27 +817,7 @@ impl EventStore {
             crate::time::Timestamp::now().as_millis() - BACKGROUND_AGENT_STALE_AFTER_MS;
         let bg_in_flight: i64 = logged(
             conn.query_row(
-                "SELECT COUNT(*) FROM (
-                     SELECT aid, MAX(created_at) AS last_at FROM (
-                         SELECT json_extract(event_json, '$.BackgroundAgentLaunched.agent_id') AS aid,
-                                created_at
-                           FROM acp_events WHERE session_id = ?1
-                             AND discriminant = 'BackgroundAgentLaunched'
-                         UNION ALL
-                         SELECT json_extract(event_json, '$.BackgroundAgentProgress.agent_id'),
-                                created_at
-                           FROM acp_events WHERE session_id = ?1
-                             AND discriminant = 'BackgroundAgentProgress'
-                     )
-                     WHERE aid IS NOT NULL
-                     GROUP BY aid
-                 ) started
-                 WHERE started.last_at >= ?2
-                   AND started.aid NOT IN (
-                     SELECT json_extract(event_json, '$.BackgroundAgentCompleted.agent_id')
-                       FROM acp_events WHERE session_id = ?1
-                         AND discriminant = 'BackgroundAgentCompleted'
-                   )",
+                IN_FLIGHT_BACKGROUND_AGENT_SQL,
                 params![session_id, stale_cutoff],
                 |row| row.get(0),
             ),
@@ -862,26 +870,47 @@ impl EventStore {
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
-            "SELECT event_json, created_at FROM acp_events
-                 WHERE session_id = ? AND discriminant NOT IN ({placeholders})
-                 ORDER BY seq DESC
+            "SELECT activity.event_json, activity.created_at, (
+                    SELECT started.event_json FROM acp_events AS started
+                    WHERE started.session_id = activity.session_id
+                      AND started.discriminant = 'TurnStarted'
+                      AND started.seq < activity.seq
+                    ORDER BY started.seq DESC LIMIT 1
+                 )
+                 FROM acp_events AS activity
+                 WHERE activity.session_id = ? AND activity.discriminant NOT IN ({placeholders})
+                 ORDER BY activity.seq DESC
                  LIMIT 1"
         );
         let bind =
             std::iter::once(session_id).chain(NON_SUBSTANTIVE_EVENT_DISCRIMINANTS.iter().copied());
-        let (json, substantive_at_ms): (String, i64) = logged(
+        let (json, substantive_at_ms, start): (String, i64, Option<String>) = logged(
             conn.query_row(&sql, rusqlite::params_from_iter(bind), |row| {
-                Ok((row.get(0)?, row.get(1)?))
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })
             .optional(),
             "terminal_repair_probe substantive event",
             session_id,
         )
         .flatten()?;
+        let owner = match start
+            .as_deref()
+            .and_then(|json| decode_logged(json, session_id, "terminal_repair_probe turn start"))
+        {
+            Some(Event::TurnStarted {
+                generation,
+                ordinal,
+            }) => Some(TurnIdentity {
+                generation,
+                ordinal,
+            }),
+            _ => None,
+        };
         Some(TerminalRepairProbe {
             latest_seq: latest_seq as u64,
             substantive: decode_logged(&json, session_id, "terminal_repair_probe")?,
             substantive_at_ms,
+            owner,
         })
     }
 
@@ -1055,8 +1084,8 @@ mod tests {
     #[test]
     fn has_in_flight_turn_follows_the_latest_prompt_and_background_agents() {
         let (_tmp, store) = open_store(1000);
-        let progress = || Event::BackgroundAgentProgress {
-            agent_id: "bg-1".into(),
+        let progress = |agent_id: &str| Event::BackgroundAgentProgress {
+            agent_id: agent_id.into(),
             status: BackgroundAgentStatus::Running,
             tool_count: 1,
             tools: Vec::new(),
@@ -1088,7 +1117,11 @@ mod tests {
                 true,
             ),
             (
-                vec![user_prompt("go"), stopped("prompt_complete"), progress()],
+                vec![
+                    user_prompt("go"),
+                    stopped("prompt_complete"),
+                    progress("bg-1"),
+                ],
                 true,
             ),
         ];
@@ -1120,10 +1153,107 @@ mod tests {
         );
         let stale_at =
             crate::time::Timestamp::now().as_millis() - (BACKGROUND_AGENT_STALE_AFTER_MS + 60_000);
-        store.record_at("stale", 3, &progress(), stale_at).unwrap();
+        store
+            .record_at("stale", 3, &progress("bg-1"), stale_at)
+            .unwrap();
         assert!(
             !store.has_in_flight_turn("stale"),
             "a silent background agent is gone"
+        );
+
+        let stale_launch_at =
+            crate::time::Timestamp::now().as_millis() - (BACKGROUND_AGENT_STALE_AFTER_MS + 60_000);
+        record_from(
+            &store,
+            "stale-launch",
+            1,
+            [user_prompt("go"), stopped("prompt_complete")],
+        );
+        store
+            .record_at(
+                "stale-launch",
+                3,
+                &bg_launched("bg-stale", "/tmp/bg-stale.jsonl"),
+                stale_launch_at,
+            )
+            .unwrap();
+        assert!(
+            !store.has_in_flight_turn("stale-launch"),
+            "an old launch without recent progress is stale"
+        );
+
+        record_from(
+            &store,
+            "recent-progress",
+            1,
+            [user_prompt("go"), stopped("prompt_complete")],
+        );
+        store
+            .record_at(
+                "recent-progress",
+                3,
+                &bg_launched("bg-recent", "/tmp/bg-recent.jsonl"),
+                stale_launch_at,
+            )
+            .unwrap();
+        store
+            .record_at(
+                "recent-progress",
+                4,
+                &progress("bg-recent"),
+                crate::time::Timestamp::now().as_millis(),
+            )
+            .unwrap();
+        assert!(
+            store.has_in_flight_turn("recent-progress"),
+            "recent progress keeps an old launch in flight"
+        );
+    }
+
+    #[test]
+    fn existing_event_log_uses_composite_index_for_both_probe_branches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("acp.db");
+        let old_conn = rusqlite::Connection::open(&path).unwrap();
+        old_conn
+            .execute_batch(
+                "CREATE TABLE acp_events (
+                    session_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    event_json TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    discriminant TEXT,
+                    PRIMARY KEY (session_id, seq)
+                 );
+                 CREATE INDEX idx_acp_events_session_discriminant_seq
+                    ON acp_events(session_id, discriminant, seq);
+                 CREATE INDEX idx_acp_events_session_created_at
+                    ON acp_events(session_id, created_at);",
+            )
+            .unwrap();
+        drop(old_conn);
+
+        let store = EventStore::open(&path, 1000).unwrap();
+        let conn = store.conn();
+        let mut stmt = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {IN_FLIGHT_BACKGROUND_AGENT_SQL}"
+            ))
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(rusqlite::params!["session", 1], |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        let composite_index_scans = plan
+            .iter()
+            .filter(|detail| detail.contains("idx_acp_events_session_discriminant_created_at"))
+            .count();
+        assert!(
+            composite_index_scans >= 2,
+            "expected both background-agent branches to use the composite index, got: {plan:?}"
         );
     }
 
@@ -1465,7 +1595,9 @@ mod tests {
                 title: None,
                 description: None,
                 tool_call_id: None,
-                questions: Vec::new(),
+                kind: crate::acp::elicitations::ElicitationKind::Form {
+                    questions: Vec::new(),
+                },
                 requested_at: crate::time::Timestamp::now(),
                 resolved: None,
             },
@@ -1664,6 +1796,104 @@ mod tests {
             .map(|t| t.task_id.as_str())
             .collect();
         assert_eq!(running, ["open", "reused"]);
+    }
+
+    #[test]
+    fn the_sweep_keeps_only_the_newest_turn_started_past_the_cutoff() {
+        use crate::acp::state::TurnIdentity;
+
+        let started = |ordinal| Event::TurnStarted {
+            generation: 1,
+            ordinal,
+        };
+        let finished_turns = |count: u64| -> Vec<Event> {
+            (1..=count)
+                .flat_map(|ordinal| {
+                    [user_prompt("go"), started(ordinal)]
+                        .into_iter()
+                        .chain((0..5).map(|_| agent_chunk("x")))
+                        .chain([stopped("end_turn")])
+                })
+                .collect()
+        };
+        let started_ordinals = |store: &EventStore, session: &str| -> Vec<u64> {
+            store
+                .replay_from(session, 0)
+                .into_iter()
+                .filter_map(|(_, event)| match event {
+                    Event::TurnStarted { ordinal, .. } => Some(ordinal),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let cases: [(&str, Vec<Event>, Vec<u64>); 3] = [
+            (
+                "open turn inside the window",
+                vec![started(21), agent_chunk("x"), agent_chunk("x")],
+                vec![21],
+            ),
+            (
+                "superseded start inside the window",
+                vec![started(21), started(22), agent_chunk("x")],
+                vec![21, 22],
+            ),
+            (
+                "newest start below the cutoff",
+                vec![started(21)]
+                    .into_iter()
+                    .chain((0..4).map(|_| agent_chunk("x")))
+                    .collect(),
+                vec![21],
+            ),
+        ];
+
+        for (label, tail, kept) in cases {
+            let live = *kept.last().unwrap();
+            let (_tmp, store) = open_store(3);
+            record_from(&store, "s-2", 1, finished_turns(5));
+
+            let mut events = finished_turns(20);
+            while !((events.len() + tail.len()) as u64)
+                .is_multiple_of(super::super::COMPLETED_WORK_SWEEP_INTERVAL)
+            {
+                events.push(agent_chunk("x"));
+            }
+            events.extend(tail);
+            let seq_of = |wanted: u64| {
+                events
+                    .iter()
+                    .position(|event| {
+                        matches!(event, Event::TurnStarted { ordinal, .. } if *ordinal == wanted)
+                    })
+                    .unwrap() as u64
+                    + 1
+            };
+            let (live_seq, oldest_kept_seq) = (seq_of(live), seq_of(kept[0]));
+            record_from(&store, "s-1", 1, events);
+
+            assert_eq!(started_ordinals(&store, "s-1"), kept, "{label}: s-1 starts");
+            assert_eq!(
+                store.lowest_seq("s-1"),
+                Some(oldest_kept_seq),
+                "{label}: lowest_seq"
+            );
+            assert_eq!(
+                started_ordinals(&store, "s-2"),
+                (1..=5).collect::<Vec<_>>(),
+                "{label}: s-2 starts"
+            );
+            let state = fold_log(&store);
+            assert_eq!(state.turn_seq, Some(live_seq), "{label}: turn_seq");
+            assert_eq!(
+                state.turn_identity,
+                Some(TurnIdentity {
+                    generation: 1,
+                    ordinal: live
+                }),
+                "{label}: turn_identity"
+            );
+        }
     }
 
     /// A finished shell stays replayable until it falls out of the newest
@@ -2667,7 +2897,9 @@ mod tests {
                 title: None,
                 description: None,
                 tool_call_id: None,
-                questions: Vec::new(),
+                kind: crate::acp::elicitations::ElicitationKind::Form {
+                    questions: Vec::new(),
+                },
                 requested_at: crate::time::Timestamp::now(),
                 resolved: None,
             },

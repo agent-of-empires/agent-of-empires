@@ -103,13 +103,18 @@ export function SuggestionMappingWizard({ items, providers, disabled = false, on
           onChange={(e) => update(id, { checked: e.target.checked })}
           className="h-4 w-4 accent-brand-500"
         />
-        <span className="flex min-w-0 flex-1 font-mono text-xs text-text-secondary" title={row.mapping_key}>
+        <span
+          className="flex min-w-0 flex-1 font-mono text-xs md:text-meta text-text-secondary"
+          title={row.mapping_key}
+        >
           <span className="min-w-0 truncate">{row.mapping_key}</span>
-          {multi && <span className="shrink-0 whitespace-pre text-text-dim"> ({providerName(row.provider_id)})</span>}
+          {multi && (
+            <span className="shrink-0 whitespace-pre text-text-secondary"> ({providerName(row.provider_id)})</span>
+          )}
           <span className="shrink-0 whitespace-pre text-text-dim"> · {row.count}</span>
         </span>
         {row.match && (
-          <span className="rounded border border-surface-700 px-1.5 text-[11px] text-text-dim">
+          <span className="rounded border border-surface-700 px-1.5 font-sans text-meta text-text-secondary">
             {row.match === "origin" ? "git origin" : "same name"}
           </span>
         )}
@@ -118,7 +123,7 @@ export function SuggestionMappingWizard({ items, providers, disabled = false, on
           value={row.project ?? ""}
           disabled={busy}
           onChange={(e) => update(id, { project: e.target.value || null, checked: e.target.value !== "" })}
-          className="h-8 max-w-[220px] rounded-md border border-surface-700 bg-surface-800 px-2 text-xs text-text-primary disabled:opacity-50"
+          className="h-8 max-w-[220px] rounded-md border border-surface-700 bg-surface-800 px-2 text-xs md:text-meta text-text-primary disabled:opacity-50"
         >
           <option value="">Choose a Project</option>
           {projects.map((p) => (
@@ -171,22 +176,24 @@ export function SuggestionMappingWizard({ items, providers, disabled = false, on
         </div>
       )}
       {rows === null ? (
-        <p role="status" className="py-6 text-center text-sm text-text-dim">
+        <p role="status" className="py-6 text-center text-sm text-text-secondary">
           Loading…
         </p>
       ) : rows.length === 0 ? (
-        !error && <p className="py-6 text-center text-sm text-text-dim">Every source in the suggestions is mapped.</p>
+        !error && (
+          <p className="py-6 text-center text-sm text-text-secondary">Every source in the suggestions is mapped.</p>
+        )
       ) : (
         <>
           {proposed.length > 0 && (
             <section aria-label="Proposed" className="mt-3">
-              <h3 className="text-xs font-medium text-text-secondary">Proposed</h3>
+              <h3 className="text-xs md:text-meta font-medium text-text-secondary">Proposed</h3>
               <ul className="divide-y divide-surface-700/40">{proposed.map(renderRow)}</ul>
             </section>
           )}
           {unmatched.length > 0 && (
             <section aria-label="No match" className="mt-3">
-              <h3 className="text-xs font-medium text-text-secondary">No match: choose a Project</h3>
+              <h3 className="text-xs md:text-meta font-medium text-text-secondary">No match: choose a Project</h3>
               <ul className="divide-y divide-surface-700/40">{unmatched.map(renderRow)}</ul>
             </section>
           )}

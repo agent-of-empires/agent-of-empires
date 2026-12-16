@@ -15,7 +15,8 @@ export type BridgeErrorCode =
 export type BridgeId = string | number;
 
 export interface BridgeRequest {
-  id: BridgeId;
+  /** Absent only on an input hint, which then gets no reply. */
+  id?: BridgeId;
   method: string;
   params: Record<string, unknown>;
 }
@@ -26,8 +27,32 @@ export type BridgeCall =
   | { method: "plugins.uiState" }
   | { method: "action"; action: string; params: Record<string, unknown>; sessionId?: string }
   | { method: "openSession"; sessionId: string; newTab: boolean }
+  | { method: "openUrl"; url: string }
+  | ({ method: "header.tabs" } & PageTabs)
   | { method: "session.archive" | "session.trash"; sessionId: string }
-  | { method: "session.contextMenu"; sessionId: string; x: number; y: number; items: PageMenuItem[] };
+  | { method: "session.contextMenu"; sessionId: string; x: number; y: number; items: PageMenuItem[] }
+  | {
+      method: "input.touch";
+      phase: "start" | "move" | "end" | "cancel";
+      x: number;
+      y: number;
+      time: number;
+      roomLeft: boolean;
+      roomRight: boolean;
+      selection: boolean;
+    }
+  | {
+      method: "input.key";
+      key: string;
+      code: string;
+      meta: boolean;
+      ctrl: boolean;
+      alt: boolean;
+      shift: boolean;
+      repeat: boolean;
+      typing: boolean;
+    }
+  | { method: "input.focus"; keyboard: boolean };
 
 /** A page-supplied entry appended to the host session menu; picking it resolves the call with its id. */
 export interface PageMenuItem {
@@ -37,15 +62,36 @@ export interface PageMenuItem {
 
 const MAX_MENU_ITEMS = 20;
 
+/** One of the tabs a page draws in the dashboard header. */
+export interface PageTab {
+  id: string;
+  title: string;
+  icon?: string;
+  count?: number;
+  mark?: { icon: string; tone: "muted" | "warning" };
+  label?: string;
+  iconOnly?: boolean;
+}
+
+export interface PageTabs {
+  tabs: PageTab[];
+  selected: string | null;
+}
+
+const MAX_TABS = 50;
+
 export interface BridgeGrants {
   capabilities: readonly string[];
   readOnly: boolean;
   cityhall: boolean;
+  /** The dashboard's own origin, which openUrl refuses: its routes go through openSession. */
+  origin: string;
 }
 
 export type BridgeResolution = { call: BridgeCall } | { error: BridgeErrorCode; message: string };
 
-const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+export const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
 
 const isText = (v: unknown): v is string => typeof v === "string" && v.length > 0;
 
@@ -54,17 +100,28 @@ export function parseRequest(data: unknown): BridgeRequest | null {
   if (!isRecord(data) || data.aoeBridge !== BRIDGE_VERSION) return null;
   const { id, method, params } = data;
   const validId = (isText(id) && id.length <= 128) || (typeof id === "number" && Number.isFinite(id));
-  if (!validId || !isText(method)) return null;
+  if (!isText(method)) return null;
+  if (!validId && !(id === undefined && method.startsWith("input."))) return null;
   if (params !== undefined && !isRecord(params)) return null;
-  return { id, method, params: params ?? {} };
+  return { ...(validId && { id }), method, params: params ?? {} };
 }
 
-type Parse = (params: Record<string, unknown>) => BridgeCall | null;
+type Parse = (params: Record<string, unknown>, grants: BridgeGrants) => BridgeCall | null;
 
 // The target must be a session sessions.list returns, so the page needs to read it too.
 const TARGET_CAPS = ["session.read", "session.write"];
 
 const isCoord = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
+
+const isFiniteNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+
+const isBool = (v: unknown): v is boolean => typeof v === "boolean";
+
+const isBounded = (v: unknown, min: number, max: number): v is string =>
+  typeof v === "string" && v.length >= min && v.length <= max;
+
+const isPhase = (v: unknown): v is "start" | "move" | "end" | "cancel" =>
+  v === "start" || v === "move" || v === "end" || v === "cancel";
 
 const isMenuItem = (v: unknown): v is PageMenuItem =>
   isRecord(v) && isText(v.id) && v.id.length <= 128 && isText(v.label) && v.label.length <= 80;
@@ -75,6 +132,45 @@ const parseContextMenu: Parse = ({ id, x, y, items }) => {
     return null;
   }
   return { method: "session.contextMenu", sessionId: id, x, y, items: items ?? [] };
+};
+
+const optional = (v: unknown, valid: (v: unknown) => boolean) => v === undefined || valid(v);
+
+const isTab = (v: unknown): v is PageTab =>
+  isRecord(v) &&
+  isBounded(v.id, 1, 128) &&
+  isBounded(v.title, 1, 80) &&
+  optional(v.icon, isText) &&
+  optional(v.count, (n) => Number.isSafeInteger(n) && (n as number) >= 0) &&
+  optional(v.mark, (m) => isRecord(m) && isText(m.icon) && (m.tone === "muted" || m.tone === "warning")) &&
+  optional(v.label, (l) => isBounded(l, 0, 200)) &&
+  optional(v.iconOnly, isBool);
+
+const parseHeaderTabs: Parse = ({ tabs, selected }) => {
+  // Spread, as `every` skips the holes of a sparse array.
+  if (!Array.isArray(tabs) || tabs.length > MAX_TABS || ![...tabs].every(isTab)) return null;
+  if (new Set(tabs.map((t) => t.id)).size !== tabs.length) return null;
+  if (selected !== null && typeof selected !== "string") return null;
+  return { method: "header.tabs", tabs, selected };
+};
+
+/** An absolute http(s) URL off `origin`, as its parsed `href`, or null. The parsed form is what gets opened:
+ *  `window.open` resolves its argument against the dashboard, so `https:example.org` would otherwise open a
+ *  dashboard path. */
+const externalWebUrl = (v: unknown, origin: string): string | null => {
+  if (!isText(v)) return null;
+  try {
+    const url = new URL(v);
+    const web = url.protocol === "http:" || url.protocol === "https:";
+    return web && url.origin !== origin ? url.href : null;
+  } catch {
+    return null;
+  }
+};
+
+const parseOpenUrl: Parse = ({ url }, { origin }) => {
+  const href = externalWebUrl(url, origin);
+  return href ? { method: "openUrl", url: href } : null;
 };
 
 const sessionTarget =
@@ -106,17 +202,54 @@ const METHODS = new Map<string, { capabilities?: string[]; mutates?: boolean; pa
           : null,
     },
   ],
+  // Not `mutates`: opening a link changes nothing in aoe.
+  ["openUrl", { capabilities: ["browser_open"], parse: parseOpenUrl }],
+  // Not `mutates`: it changes only the header of the dashboard showing the page.
+  ["header.tabs", { parse: parseHeaderTabs }],
   ["session.archive", { capabilities: TARGET_CAPS, mutates: true, parse: sessionTarget("session.archive") }],
   ["session.trash", { capabilities: TARGET_CAPS, mutates: true, parse: sessionTarget("session.trash") }],
   // Not `mutates`: the user picks every action in the host's own menu, which applies the dashboard's modes itself.
   ["session.contextMenu", { capabilities: ["session.read"], parse: parseContextMenu }],
+  // Hints. The host applies its own tracker and shortcut table; a page cannot name the action.
+  [
+    "input.touch",
+    {
+      parse: ({ phase, x, y, time, roomLeft, roomRight, selection }) =>
+        isPhase(phase) &&
+        isFiniteNum(x) &&
+        isFiniteNum(y) &&
+        isFiniteNum(time) &&
+        isBool(roomLeft) &&
+        isBool(roomRight) &&
+        isBool(selection)
+          ? { method: "input.touch", phase, x, y, time, roomLeft, roomRight, selection }
+          : null,
+    },
+  ],
+  [
+    "input.key",
+    {
+      parse: ({ key, code, meta, ctrl, alt, shift, repeat, typing }) =>
+        isBounded(key, 1, 32) &&
+        isBounded(code, 0, 32) &&
+        isBool(meta) &&
+        isBool(ctrl) &&
+        isBool(alt) &&
+        isBool(shift) &&
+        isBool(repeat) &&
+        isBool(typing)
+          ? { method: "input.key", key, code, meta, ctrl, alt, shift, repeat, typing }
+          : null,
+    },
+  ],
+  ["input.focus", { parse: ({ keyboard }) => (isBool(keyboard) ? { method: "input.focus", keyboard } : null) }],
 ]);
 
 /** Validates params, then gates on the plugin's capabilities and the dashboard mode. */
 export function resolveRequest(req: BridgeRequest, grants: BridgeGrants): BridgeResolution {
   const spec = METHODS.get(req.method);
   if (!spec) return { error: "unknown_method", message: `Unknown method ${req.method}.` };
-  const call = spec.parse(req.params);
+  const call = spec.parse(req.params, grants);
   if (!call) return { error: "invalid_params", message: `Invalid params for ${req.method}.` };
   const missing = spec.capabilities?.find((cap) => !grants.capabilities.includes(cap));
   if (missing) return { error: "capability_denied", message: `${req.method} requires the ${missing} capability.` };
@@ -142,7 +275,7 @@ export const bridgeError = (id: BridgeId, code: BridgeErrorCode, message: string
   error: { code, message },
 });
 
-export const bridgePush = (event: "context" | "theme" | "selection" | "link", data: unknown) => ({
+export const bridgePush = (event: "context" | "theme" | "selection" | "link" | "blur" | "tab", data: unknown) => ({
   aoeBridge: BRIDGE_VERSION,
   event,
   data,

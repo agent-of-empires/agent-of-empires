@@ -28,7 +28,9 @@ function renderPanel(overrides: Partial<WizardData> = {}) {
 describe("WorktreePanel", () => {
   it("emits branch, attach and base branch changes", () => {
     const { onChange } = renderPanel();
-    fireEvent.change(screen.getByPlaceholderText("Uses session title if empty"), { target: { value: "feat/x" } });
+    fireEvent.change(screen.getByPlaceholderText("Uses session title if empty"), {
+      target: { value: "feat/x" },
+    });
     fireEvent.click(screen.getByText("Attach to existing branch"));
     fireEvent.change(screen.getByLabelText("Base branch"), { target: { value: "release" } });
     expect(onChange).toHaveBeenCalledWith("worktreeBranch", "feat/x");

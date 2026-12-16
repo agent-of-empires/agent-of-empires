@@ -6,6 +6,103 @@ use serde::{de, Deserialize, Serialize};
 
 use crate::time::Timestamp;
 
+/// Observed runtime facts, not readiness or authority to retry an operation.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeEvidence {
+    #[default]
+    Unknown,
+    PaneAlive,
+    PaneExited {
+        exit_code: Option<i32>,
+    },
+    AcpTransportClosed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorEvidenceSource {
+    TerminalText,
+    TmuxObservation,
+    LocalPromptResult,
+    RunnerCompletion,
+    TranscriptRecovery,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorOperation {
+    Prompt,
+    ContextReset,
+    TerminalObservation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorOrigin {
+    TmuxObservation,
+    AcpTransport,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorBlockingScope {
+    Operation,
+    Runtime,
+}
+
+/// Worker epochs and terminal lifecycle generations are different namespaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorEvidenceGeneration {
+    TerminalLifecycle(u64),
+    AcpWorker(u64),
+}
+
+/// Metadata for the existing canonical diagnostic. Missing metadata is unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct OperationErrorEvidence {
+    pub source: ErrorEvidenceSource,
+    pub operation: ErrorOperation,
+    #[serde(default)]
+    pub runtime: RuntimeEvidence,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<ErrorOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking_scope: Option<ErrorBlockingScope>,
+    /// `None` never grants retry permission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retryable: Option<bool>,
+    /// A reported code does not establish whether the SDK or agent produced it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_code: Option<i32>,
+    /// Ingestion time, not the age of text retained on a terminal screen.
+    pub observed_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<ErrorEvidenceGeneration>,
+}
+
+impl OperationErrorEvidence {
+    /// Records the time this evidence was ingested.
+    pub fn new(source: ErrorEvidenceSource, operation: ErrorOperation) -> Self {
+        Self {
+            source,
+            operation,
+            runtime: RuntimeEvidence::Unknown,
+            origin: None,
+            blocking_scope: None,
+            retryable: None,
+            reported_code: None,
+            observed_at_ms: crate::time::Timestamp::now().as_millis(),
+            generation: None,
+        }
+    }
+}
+
+pub type McpToggles = BTreeMap<String, bool>;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AuxiliaryTarget {
@@ -160,6 +257,65 @@ impl ProjectScope {
     }
 }
 
+/// How far a session's `/mcp` credential reaches. `Inherit` defers to the next layer up and
+/// is never an effective level.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum McpAccess {
+    #[default]
+    Inherit,
+    Tree,
+    Profile,
+    Full,
+}
+
+impl McpAccess {
+    pub fn is_inherit(&self) -> bool {
+        matches!(self, McpAccess::Inherit)
+    }
+
+    /// `Tree` for `Inherit`: the level a chain of `Inherit` layers ends at.
+    pub fn effective(self) -> McpAccess {
+        match self {
+            McpAccess::Inherit => McpAccess::Tree,
+            other => other,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            McpAccess::Inherit => "inherit",
+            McpAccess::Tree => "tree",
+            McpAccess::Profile => "profile",
+            McpAccess::Full => "full",
+        }
+    }
+
+    fn rank(self) -> u8 {
+        match self {
+            McpAccess::Inherit | McpAccess::Tree => 0,
+            McpAccess::Profile => 1,
+            McpAccess::Full => 2,
+        }
+    }
+
+    /// The lower of the two levels, `Inherit` counting as `Tree`.
+    pub fn min(self, other: McpAccess) -> McpAccess {
+        if self.rank() <= other.rank() {
+            self.effective()
+        } else {
+            other.effective()
+        }
+    }
+
+    /// Whether `self` reaches at least as far as `other`.
+    pub fn covers(self, other: McpAccess) -> bool {
+        self.rank() >= other.rank()
+    }
+}
+
 /// Per-project overrides for otherwise-global settings. Every field is
 /// `None` when the project doesn't override that setting, so resolution
 /// falls through to the global/profile default. Add a field here to make
@@ -186,9 +342,15 @@ pub struct ProjectOverrides {
     /// repo-denied, so this user-owned entry is how a project picks its agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_tool: Option<String>,
+    /// Overrides `mcp.access`: how far the `/mcp` credential of a session started in this
+    /// project reaches. A session can still pin its own level.
+    #[serde(default, skip_serializing_if = "McpAccess::is_inherit")]
+    pub mcp_access: McpAccess,
     /// Plugin settings declared `per_project`, keyed by plugin id then setting key.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub plugin_settings: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mcp_toggles: McpToggles,
 }
 
 impl ProjectOverrides {
@@ -197,7 +359,9 @@ impl ProjectOverrides {
             && self.smart_rename.is_none()
             && self.sandbox_enabled.is_none()
             && self.default_tool.is_none()
+            && self.mcp_access.is_inherit()
             && self.plugin_settings.is_empty()
+            && self.mcp_toggles.is_empty()
     }
 
     /// Set (`Some`) or clear (`None`) one plugin setting, dropping emptied plugin entries.
@@ -237,7 +401,10 @@ pub struct ProjectPatch {
     pub sandbox_enabled: Option<Option<bool>>,
     /// Absent preserves the override; present None restores inheritance.
     pub default_tool: Option<Option<String>>,
+    /// Absent preserves the override; present `Inherit` restores inheritance.
+    pub mcp_access: Option<McpAccess>,
     pub plugin_settings: BTreeMap<String, BTreeMap<String, Option<serde_json::Value>>>,
+    pub mcp_toggles: BTreeMap<String, Option<bool>>,
 }
 
 impl Serialize for ProjectPatch {
@@ -252,8 +419,12 @@ impl Serialize for ProjectPatch {
             sandbox_enabled: Option<&'a Option<bool>>,
             #[serde(skip_serializing_if = "Option::is_none")]
             default_tool: Option<&'a Option<String>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            mcp_access: Option<&'a McpAccess>,
             #[serde(skip_serializing_if = "BTreeMap::is_empty")]
             plugin_settings: &'a BTreeMap<String, BTreeMap<String, Option<serde_json::Value>>>,
+            #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+            mcp_toggles: &'a BTreeMap<String, Option<bool>>,
         }
         #[derive(Serialize)]
         struct Body<'a> {
@@ -268,13 +439,17 @@ impl Serialize for ProjectPatch {
             || self.smart_rename.is_some()
             || self.sandbox_enabled.is_some()
             || self.default_tool.is_some()
-            || !self.plugin_settings.is_empty())
+            || self.mcp_access.is_some()
+            || !self.plugin_settings.is_empty()
+            || !self.mcp_toggles.is_empty())
         .then_some(Overrides {
             worktree_enabled: self.worktree_enabled.as_ref(),
             smart_rename: self.smart_rename.as_ref(),
             sandbox_enabled: self.sandbox_enabled.as_ref(),
             default_tool: self.default_tool.as_ref(),
+            mcp_access: self.mcp_access.as_ref(),
             plugin_settings: &self.plugin_settings,
+            mcp_toggles: &self.mcp_toggles,
         });
         Body {
             default_base_branch: self.base_branch.as_ref(),
@@ -399,7 +574,7 @@ impl HooksConfig {
     }
 }
 
-/// Session list sort order. No order reacts to session state, so rows hold still.
+/// Session list sort order. Only `LastActivity` reacts to session state; the others hold rows still.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
 )]
@@ -410,6 +585,8 @@ pub enum SortOrder {
     Custom,
     /// Creation time, newest on top.
     Newest,
+    /// Waiting sessions first, then running ones, then latest use (accessed, went idle or created), most recent on top.
+    LastActivity,
     Name,
 }
 
@@ -418,6 +595,7 @@ impl SortOrder {
         match self {
             SortOrder::Custom => "Custom",
             SortOrder::Newest => "Newest first",
+            SortOrder::LastActivity => "Last activity",
             SortOrder::Name => "Name",
         }
     }
@@ -427,6 +605,7 @@ impl SortOrder {
         match self {
             SortOrder::Custom => 'c',
             SortOrder::Newest => 'n',
+            SortOrder::LastActivity => 'l',
             SortOrder::Name => 'a',
         }
     }
@@ -514,4 +693,41 @@ where
     }
 
     deserializer.deserialize_any(Visitor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_overrides_mcp_toggles_serde() {
+        let empty = serde_json::to_value(ProjectOverrides::default()).unwrap();
+        assert_eq!(empty, serde_json::json!({}));
+
+        let overrides = ProjectOverrides {
+            mcp_toggles: [("docs".to_string(), false)].into(),
+            ..Default::default()
+        };
+        assert!(!overrides.is_empty());
+        let json = serde_json::to_value(&overrides).unwrap();
+        assert_eq!(json, serde_json::json!({"mcp_toggles": {"docs": false}}));
+        let back: ProjectOverrides = serde_json::from_value(json).unwrap();
+        assert_eq!(back, overrides);
+    }
+
+    #[test]
+    fn project_patch_serializes_mcp_toggle_sets_and_clears() {
+        let patch = ProjectPatch {
+            mcp_toggles: [
+                ("docs".to_string(), Some(false)),
+                ("gone".to_string(), None),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&patch).unwrap(),
+            serde_json::json!({"overrides": {"mcp_toggles": {"docs": false, "gone": null}}})
+        );
+    }
 }

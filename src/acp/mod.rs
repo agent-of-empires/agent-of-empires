@@ -20,6 +20,7 @@ pub mod event_store;
 pub mod fs_handler;
 pub mod install_hints;
 pub mod mcp_config;
+pub mod mcp_oauth_inject;
 pub mod mcp_rewrite;
 pub mod node;
 /// Recall cache of per-agent ACP config options, consumed by the dashboard's
@@ -39,6 +40,7 @@ pub mod supervisor;
 pub mod task_transcript;
 pub mod terminal_handler;
 pub mod transcript;
+pub mod transcript_rung;
 pub mod version_probe;
 pub mod workflow_journal;
 

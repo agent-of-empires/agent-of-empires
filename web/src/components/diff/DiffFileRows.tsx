@@ -24,7 +24,7 @@ export function LineCounts({
   className?: string;
 }) {
   return (
-    <span className={`${className}font-mono text-[11px] flex items-center gap-1`}>
+    <span className={`${className}font-mono text-[11px] md:text-meta flex items-center gap-1`}>
       {additions > 0 && <span className="text-status-running">+{additions}</span>}
       {deletions > 0 && <span className="text-status-error">-{deletions}</span>}
     </span>
@@ -64,12 +64,14 @@ export function FileRow({ file, selected, onClick, withDir, padding, nav }: File
   const parts = file.path.split("/");
   const fileName = parts.pop() || file.path;
   const [letter, color] = STATUS[file.status] ?? ["?", "text-text-muted"];
-  let name: ReactNode = <span className="font-mono text-[12px] truncate flex-1">{fileName}</span>;
+  let name: ReactNode = <span className="font-mono text-[12px] md:text-meta truncate flex-1">{fileName}</span>;
   if (withDir) {
     name = (
       <span className="truncate min-w-0 flex-1">
-        {parts.length > 0 && <span className="font-mono text-[11px] text-text-dim">{parts.join("/") + "/"}</span>}
-        <span className="font-mono text-[12px]">{fileName}</span>
+        {parts.length > 0 && (
+          <span className="font-mono text-[11px] md:text-meta text-text-dim">{parts.join("/") + "/"}</span>
+        )}
+        <span className="font-mono text-[12px] md:text-meta">{fileName}</span>
       </span>
     );
   }
@@ -86,7 +88,7 @@ export function FileRow({ file, selected, onClick, withDir, padding, nav }: File
       } ${nav?.focused ? FOCUS_RING : ""}`}
       style={padding.style}
     >
-      <span className={`shrink-0 font-mono text-[12px] w-3 text-center ${color}`}>{letter}</span>
+      <span className={`shrink-0 font-mono text-[12px] md:text-meta w-3 text-center ${color}`}>{letter}</span>
       {name}
       <LineCounts additions={file.additions} deletions={file.deletions} className="shrink-0 " />
     </button>
@@ -169,8 +171,8 @@ export function TreeView({
         style={style}
       >
         <Chevron collapsed={node.collapsed} />
-        <span className="font-mono text-[12px] truncate flex-1">{node.name}</span>
-        <span className="shrink-0 font-mono text-[10px] text-text-dim">{node.fileCount}</span>
+        <span className="font-mono text-[12px] md:text-meta truncate flex-1">{node.name}</span>
+        <span className="shrink-0 font-mono text-[10px] md:text-meta text-text-dim">{node.fileCount}</span>
         <LineCounts additions={node.additions} deletions={node.deletions} className="shrink-0 " />
       </button>
     );

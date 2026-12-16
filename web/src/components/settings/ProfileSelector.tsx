@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { createProfile, deleteProfile, fetchProfiles, renameProfile } from "../../lib/api";
 import type { ProfileInfo } from "../../lib/types";
 import { validateProfileName } from "../profiles/profileName";
+import { profileNamed } from "../profiles/refusedDrafts";
 import { isImeComposing } from "../../lib/ime";
 import { INPUT, MENU } from "../../lib/surfaces";
 import { BUTTON_DANGER_GHOST_SM, BUTTON_GHOST_SM, BUTTON_PRIMARY_SM } from "../../lib/surfaces";
@@ -56,6 +57,7 @@ export function ProfileSelector({ selectedProfile, onSelect, onRenamed }: Props)
     const err = validateProfileName(trimmed);
     if (err) return setError(err);
     if (mode === "create" ? await createProfile(trimmed) : await renameProfile(selectedProfile, trimmed)) {
+      profileNamed(trimmed);
       if (mode === "rename") {
         const refreshed = onRenamed();
         onSelect(trimmed);
@@ -78,7 +80,7 @@ export function ProfileSelector({ selectedProfile, onSelect, onRenamed }: Props)
 
   return (
     <div className="relative" ref={panelRef}>
-      <div className="flex items-center gap-2 flex-nowrap">
+      <div className="flex flex-wrap items-center gap-2">
         <label htmlFor="settings-profile-select" className="text-[15px] md:text-sm text-text-primary shrink-0">
           Editing profile
         </label>
@@ -145,7 +147,7 @@ export function ProfileSelector({ selectedProfile, onSelect, onRenamed }: Props)
               {mode === "create" ? "Create" : "Rename"}
             </button>
           </div>
-          {error && <div className="text-[13px] text-status-error-text mt-1">{error}</div>}
+          {error && <div className="text-[13px] md:text-body text-status-error-text mt-1">{error}</div>}
         </div>
       )}
     </div>

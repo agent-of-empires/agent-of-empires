@@ -6,11 +6,6 @@ use super::*;
 /// How to bind a Structured view conversation so a switch to Terminal view can carry it.
 pub(crate) const UNBOUND_STORE_HINT: &str = "ACP does not prove a native conversation store; bind its current ID with aoe session set-session-id SESSION ID --store /absolute/claude-store before switching to terminal";
 
-/// A sub-session was named as a new session's parent.
-#[derive(Debug, thiserror::Error)]
-#[error("Cannot create sub-session of a sub-session (single level only)")]
-pub struct NestedSubSession;
-
 pub(crate) fn generate_id() -> String {
     Uuid::new_v4().to_string().replace("-", "")[..16].to_string()
 }
@@ -29,6 +24,8 @@ impl Instance {
             project_path: project_path.to_string(),
             group_path: String::new(),
             parent_session_id: None,
+            mcp_access: aoe_daemon_client::McpAccess::Inherit,
+            mcp_links: Vec::new(),
             command: String::new(),
             extra_args: String::new(),
             tool: "claude".to_string(),
@@ -38,6 +35,7 @@ impl Instance {
             created_at: Timestamp::now(),
             last_accessed_at: None,
             idle_entered_at: None,
+            last_idle_at: None,
             archived_at: None,
             ignored_at: None,
             snoozed_until: None,
@@ -55,10 +53,13 @@ impl Instance {
             plugin_create_idempotency: None,
             suggestion: None,
             plugin_revival_pending: false,
+            first_turn_handoff: None,
+            first_turn_handoff_baseline: None,
             pending_initial_turn: None,
             queued_prompts: Vec::new(),
             scheduled_prompts: Vec::new(),
             queued_prompt_next_seq: 0,
+            prompt_receipts: None,
             acp_mode_id: None,
             prior_tool_session_ids: HashMap::new(),
             scratch: false,
@@ -83,11 +84,17 @@ impl Instance {
             resume_probe_failed_sid: None,
             resume_intent: ResumeIntent::Default,
             force_fresh_next_launch: false,
+            extra_args_delivered_turns: None,
+            replaced_extra_args: None,
+            command_delivered_turns: None,
+            replaced_command: None,
+            launch_created_pane: false,
             recovered_fork_child: None,
             source_profile: String::new(),
             notify_on_waiting: None,
             notify_on_idle: None,
             notify_on_error: None,
+            mcp_toggles: Default::default(),
             callback_url: None,
             idempotency_key: None,
             base_branch_override: None,
@@ -115,10 +122,13 @@ impl Instance {
             before_start_minted_for_launch: false,
             terminal_destination_preflight: false,
             capture_started_at: None,
+            unproven_native_birth_generation: None,
+            native_birth_checkpoint: None,
             launch_executable: None,
             pi_extension_launched: false,
             identity_publisher_launched: false,
             pi_session_path: None,
+            last_error_evidence: None,
             last_error: LastError::default(),
             capture_poller: Default::default(),
             retroactive_capture_excludes: HashSet::new(),
@@ -356,7 +366,7 @@ impl Instance {
     }
 
     /// Cheap config-free check: only a non-builtin tool the plugin registry declares can match.
-    fn may_be_declared(&self) -> bool {
+    pub(crate) fn may_be_declared(&self) -> bool {
         crate::agents::get_agent(&self.tool).is_none()
             && crate::plugin::agent_integration::registry_declares(
                 &crate::plugin::registry(),
@@ -432,13 +442,21 @@ impl Instance {
     /// override is something else, so automatic input cannot expect the agent's
     /// input box behind it.
     pub(crate) fn launches_agent_itself(&self) -> bool {
+        self.launches_agent_itself_with(|| self.declared_agent())
+    }
+
+    /// As [`Self::launches_agent_itself`], with the caller's declaration lookup.
+    pub(crate) fn launches_agent_itself_with(
+        &self,
+        declared: impl FnOnce() -> Option<crate::plugin::agent_integration::DeclaredAgent>,
+    ) -> bool {
         if self.command.is_empty() {
             return true;
         }
         if let Some(agent) = crate::agents::execution_definition(&self.tool, &self.command) {
             return self.command == agent.binary;
         }
-        self.declared_agent().is_some_and(|agent| {
+        declared().is_some_and(|agent| {
             agent.contribution().command.as_deref() == Some(self.command.as_str())
         })
     }
@@ -576,8 +594,8 @@ impl Instance {
     /// A command override names it; otherwise it is the resolved agent's own
     /// binary. Matching on this rather than on `agent.binary` is what lets the
     /// orphan scan see a renamed wrapper, which carries the pane's
-    /// `AOE_INSTANCE_ID` because [`status_hook_env_prefix`] injects the marker
-    /// on hook presence alone.
+    /// `AOE_INSTANCE_ID` because [`super::hooks::host_launch_env_prefix`]
+    /// injects the marker on hook presence alone.
     pub(crate) fn launch_executable_token(&self) -> Option<String> {
         let words = parse_launch_command(&self.get_tool_command())?.words;
         Path::new(words.first()?)
@@ -983,15 +1001,6 @@ impl Instance {
         self.parent_session_id.is_some()
     }
 
-    /// Sessions nest one level deep, so a sub-session cannot parent another.
-    pub fn ensure_can_parent(&self) -> Result<(), NestedSubSession> {
-        if self.is_sub_session() {
-            Err(NestedSubSession)
-        } else {
-            Ok(())
-        }
-    }
-
     pub fn is_sandboxed(&self) -> bool {
         self.sandbox_info.as_ref().is_some_and(|s| s.enabled)
     }
@@ -1120,6 +1129,27 @@ impl Instance {
             pin.exported_default_store = Some(explicit);
         }
         Some(pin)
+    }
+
+    /// Whether Claude's transcript for `sid` is where this session's agent reads it; `None`
+    /// when that can't be told.
+    pub(crate) fn claude_transcript_on_disk(&self, sid: &str) -> Option<bool> {
+        if self.is_sandboxed() {
+            return crate::session::capture::claude_transcript_lookup_in(
+                &self.sandbox_capture_store_dir()?,
+                &self.container_workdir(),
+                sid,
+            );
+        }
+        let pin = self.selected_claude_store_pin();
+        crate::session::capture::claude_host_transcript_lookup(
+            &self.project_path,
+            sid,
+            &self.resolved_host_environment(),
+            pin.as_ref()
+                .map(|pin| pin.store.as_path())
+                .or(self.declared_agent_config_dir_for(&self.tool).as_deref()),
+        )
     }
 
     /// Attest the store route an observed launch applied onto both bindings

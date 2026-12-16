@@ -399,7 +399,6 @@ pub struct SiblingSettings {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidecarFormat {
-    SettlToml,
     HermesYaml,
     KiroJson,
     KimiToml,
@@ -413,6 +412,9 @@ pub struct AgentDef<'a> {
     /// Must not be combined with `ResumeStrategy::Subcommand`, which inserts after the binary.
     pub launch_subcommand: Option<&'a str>,
     pub aliases: &'a [&'a str],
+    /// Executable names an earlier release launched this agent as. They identify only a process
+    /// or pane that release started, never detection or a new launch.
+    pub retired_binaries: &'a [&'a str],
     pub detection: DetectionMethod<'a>,
     pub yolo: Option<YoloMode<'a>>,
     /// Set when this agent's `yolo` and `fork_strategy` each declare a legacy
@@ -422,6 +424,8 @@ pub struct AgentDef<'a> {
     pub instruction_flag: Option<&'a str>,
     /// One argv token placed before the prompt; never contains a `{}` placeholder.
     pub oneshot_flag: Option<&'a str>,
+    /// A plugin's declaration that `oneshot_flag` takes the prompt as its value.
+    pub oneshot_flag_takes_prompt: bool,
     pub model_flag: Option<&'a str>,
     pub set_default_command: bool,
     pub detect_status: fn(&str) -> Status,
@@ -535,12 +539,6 @@ const GEMINI_HOOK_EVENTS: &[HookEvent<'static>] = &[
     matched_hook("Notification", "ToolPermission", HookStatus::Waiting),
 ];
 
-pub(crate) const SETTL_SIDECAR_EVENTS: &[SidecarHookEvent] = &[
-    sidecar("TurnStarted", HookStatus::Running),
-    sidecar("WaitingForHuman", HookStatus::Waiting),
-    sidecar("GameWon", HookStatus::Idle),
-];
-
 pub(crate) const HERMES_SIDECAR_EVENTS: &[SidecarHookEvent] = &[
     // Fires every foreground turn, so the id follows `/new`, `/resume` and compression rotation.
     // Tool events carry no `platform` and cannot tell a subagent apart.
@@ -619,11 +617,13 @@ const fn agent(
         binary,
         launch_subcommand: None,
         aliases: &[],
+        retired_binaries: &[],
         detection: DetectionMethod::Which(binary),
         yolo: None,
         spans_agent_generations: false,
         instruction_flag: None,
         oneshot_flag: None,
+        oneshot_flag_takes_prompt: false,
         model_flag: None,
         set_default_command: false,
         detect_status: status_detection::detect_hook_only_status,
@@ -778,7 +778,9 @@ pub static AGENTS: &[AgentDef<'static>] = &[
             SessionCaptureContext::PaneScoped,
         ),
         display_name: "Cursor",
-        ..agent("cursor", "agent", "see https://docs.cursor.com/cli")
+        // Not `agent`, which Grok Build's installer can take over.
+        retired_binaries: &["agent"],
+        ..agent("cursor", "cursor-agent", "see https://docs.cursor.com/cli")
     },
     AgentDef {
         oneshot_flag: Some("-p"),
@@ -822,29 +824,6 @@ pub static AGENTS: &[AgentDef<'static>] = &[
         detect_status: status_detection::detect_droid_status,
         display_name: "Factory Droid",
         ..agent("droid", "droid", "npm install -g droid")
-    },
-    AgentDef {
-        aliases: &["settlers", "catan"],
-        yolo: Some(YoloMode::AlwaysYolo),
-        sidecar_hooks: Some(SidecarHooks {
-            host_config_subpath: ".settl/config.toml",
-            sandbox_config_subpath: "",
-            install: crate::hooks::install_settl_hooks_with_events,
-            uninstall: crate::hooks::uninstall_settl_hooks,
-            post_install_host: None,
-            selected_agent_hooks: None,
-            format: SidecarFormat::SettlToml,
-            events: SETTL_SIDECAR_EVENTS,
-            sibling_settings: &[],
-            post_install_note: None,
-        }),
-        host_only: true,
-        display_name: "Settl",
-        ..agent(
-            "settl",
-            "settl",
-            "brew install --cask mozilla-ai/tap/settl",
-        )
     },
     AgentDef {
         yolo: Some(YoloMode::CliFlag("--yolo")),
@@ -1063,10 +1042,11 @@ impl AgentDef<'_> {
         }
     }
 
-    /// Value-binding `-p` (copilot, gemini, kimi, vibe) takes the prompt as its value, so model
-    /// args must trail the prompt.
+    /// Value-binding `-p` (copilot, gemini, kimi, vibe, or as a plugin declares) takes the prompt as its
+    /// value, so model args must trail the prompt.
     pub fn oneshot_flag_binds_prompt(&self) -> bool {
-        matches!(self.name, "copilot" | "gemini" | "kimi" | "vibe")
+        self.oneshot_flag_takes_prompt
+            || matches!(self.name, "copilot" | "gemini" | "kimi" | "vibe")
     }
 
     /// Documented flag naming the agent's own session at launch. Gated by
@@ -1379,7 +1359,6 @@ enum HelpAnswer {
 
 #[derive(Default)]
 struct ProgramHelpCache {
-    retry_timeout_escalated: bool,
     contexts: Vec<CachedHelp>,
 }
 
@@ -1417,12 +1396,7 @@ impl ProgramHelpCache {
                 HelpAnswer::Available(_) => {}
             }
         }
-        let timeout = if self.retry_timeout_escalated {
-            HELP_RETRY_TIMEOUT
-        } else {
-            HELP_PROBE_TIMEOUT
-        };
-        let help = probe(timeout).filter(|help| !help.trim().is_empty());
+        let help = probe(HELP_PROBE_TIMEOUT).filter(|help| !help.trim().is_empty());
         if !cache_success {
             if let Some(help) = &help {
                 if let Some(index) = index {
@@ -1434,8 +1408,7 @@ impl ProgramHelpCache {
         let answer = match help {
             Some(help) => HelpAnswer::Available(help),
             None => {
-                self.retry_timeout_escalated = true;
-                tracing::warn!(target: "session.create", timeout_secs = timeout.as_secs(),
+                tracing::warn!(target: "session.create", timeout_secs = HELP_PROBE_TIMEOUT.as_secs(),
                     "agent --help did not answer; this launch context cools down before retrying");
                 HelpAnswer::RetryAt(clock() + HELP_RETRY_COOLDOWN)
             }
@@ -1519,8 +1492,7 @@ pub(crate) fn pi_supports_pinned_fork() -> bool {
     pi_help_advertises("--fork") && pi_supports_session_id_flag()
 }
 
-const HELP_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-const HELP_RETRY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const HELP_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const HELP_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Every native definition, whether or not a plugin has taken it over. Bundled
@@ -1580,6 +1552,28 @@ pub fn get_agent(name: &str) -> Option<&'static AgentDef<'static>> {
 /// stores and recovery do not depend on which plugin currently provides it.
 pub(crate) fn native_definition(name: &str) -> Option<&'static AgentDef<'static>> {
     native_agents().find(|agent| agent.name == name)
+}
+
+/// The names earlier releases launched the native agent whose binary is `binary` as.
+pub(crate) fn retired_binaries(binary: &str) -> &'static [&'static str] {
+    native_agents()
+        .find(|agent| agent.binary == binary)
+        .map_or(&[], |agent| agent.retired_binaries)
+}
+
+/// Every name the native agent launched as `binary` runs as: its binary and its retired names, whichever
+/// of them `binary` is. A name no agent retired stands alone.
+pub(crate) fn binary_family(binary: &str) -> Vec<&str> {
+    native_agents()
+        .find(|agent| agent.binary == binary || agent.retired_binaries.contains(&binary))
+        .map_or_else(
+            || vec![binary],
+            |agent| {
+                std::iter::once(agent.binary)
+                    .chain(agent.retired_binaries.iter().copied())
+                    .collect()
+            },
+        )
 }
 
 /// The native definition a stored command runs, even while a declaration hides it.
@@ -1665,7 +1659,10 @@ pub fn effective_status_map(
     }
 
     if map.is_empty() {
-        anyhow::bail!("agent '{}' does not declare status hooks", agent.name);
+        anyhow::bail!(
+            "agent '{}' does not declare status-reporting agent hooks",
+            agent.name
+        );
     }
     Ok(map)
 }
@@ -1693,8 +1690,8 @@ fn append_configured_status_events(
     }
 }
 
-pub(crate) fn hook_install_required(agent: &AgentDef, status_hooks_enabled: bool) -> bool {
-    (status_hooks_enabled && (agent.hook_config.is_some() || agent.sidecar_hooks.is_some()))
+pub(crate) fn hook_install_required(agent: &AgentDef, agent_hooks_enabled: bool) -> bool {
+    (agent_hooks_enabled && (agent.hook_config.is_some() || agent.sidecar_hooks.is_some()))
         || agent.hook_config.as_ref().is_some_and(|hooks| {
             hooks
                 .events
@@ -1832,6 +1829,13 @@ pub(crate) fn resolve_builtin_tool_name(cmd: &str) -> Option<&'static str> {
     best.map(|(_, name)| name)
 }
 
+pub(crate) fn canonical_agent_name(name: &str) -> Option<&'static str> {
+    let lower = name.to_lowercase();
+    native_agents()
+        .find(|agent| agent.name == lower || agent.aliases.contains(&lower.as_str()))
+        .map(|agent| agent.name)
+}
+
 pub fn resolve_tool_name(cmd: &str) -> Option<&'static str> {
     let lower = cmd.to_lowercase();
     if lower.is_empty() {
@@ -1899,6 +1903,23 @@ mod tests {
         assert!(!matches(
             " \u{276f} No, exit\n   Yes, I trust this folder\n Enter to confirm \u{b7} Esc to cancel"
         ));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn canonical_agent_name_matches_whole_names_and_aliases_ignoring_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        for (input, expected) in [
+            ("claude", Some("claude")),
+            ("open-code", Some("opencode")),
+            ("Claude", Some("claude")),
+            ("claude-code", None),
+            ("", None),
+        ] {
+            assert_eq!(canonical_agent_name(input), expected, "{input:?}");
+        }
     }
 
     /// A structured session on the host OMP adapter can return to its terminal
@@ -2041,7 +2062,7 @@ mod tests {
             let declared = agent.yolo.as_ref().is_some_and(YoloMode::always_on);
             assert_eq!(is_always_yolo(agent.name), declared, "{}", agent.name);
         }
-        for name in ["pi", "settl", "prime-agent"] {
+        for name in ["pi", "prime-agent"] {
             assert!(is_always_yolo(name), "{name}");
         }
         assert!(!is_always_yolo("not-an-agent"));
@@ -2478,12 +2499,13 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
     }
 
     #[test]
-    fn help_cooldown_starts_after_the_answer_and_retries_with_the_longer_timeout() {
+    fn help_cooldown_starts_after_the_answer() {
         let help = "--fork fork session";
         let now = std::cell::Cell::new(std::time::Instant::now());
         let mut cache = ProgramHelpCache::default();
-        let mut timeouts = Vec::new();
         let cwd = std::env::temp_dir();
+        let mut slow = std::process::Command::new("opencode");
+        slow.env_clear().env("MODE", "slow").current_dir(&cwd);
         let mut failed = std::process::Command::new("opencode");
         failed.env_clear().env("MODE", "failed").current_dir(&cwd);
         let mut healthy = std::process::Command::new("opencode");
@@ -2503,9 +2525,15 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
                 )
             };
         }
+        let slow_answer_time = std::time::Duration::from_secs(6);
+        assert_eq!(
+            answer!(&slow, true, |timeout| (timeout >= slow_answer_time)
+                .then(|| help.to_owned())),
+            help,
+            "the first probe gave up before a slow binary answered"
+        );
         assert_eq!(
             answer!(&failed, true, |timeout| {
-                timeouts.push(timeout);
                 now.set(now.get() + timeout);
                 None
             }),
@@ -2513,25 +2541,28 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
         );
         let failed_at = now.get();
         now.set(failed_at + HELP_RETRY_COOLDOWN - std::time::Duration::from_millis(1));
-        assert_eq!(
-            answer!(&healthy, false, |timeout| {
-                timeouts.push(timeout);
-                Some(help.into())
-            }),
-            help
-        );
+        assert_eq!(answer!(&healthy, false, |_| Some(help.into())), help);
         assert_eq!(
             answer!(&failed, true, |_| unreachable!("same-context cooldown")),
             ""
         );
         now.set(failed_at + HELP_RETRY_COOLDOWN);
+        let reprobes = std::cell::Cell::new(0);
         assert_eq!(
-            answer!(&failed, true, |timeout| {
-                timeouts.push(timeout);
-                Some(help.into())
+            answer!(&failed, true, |_| {
+                reprobes.set(reprobes.get() + 1);
+                None
             }),
-            help
+            ""
         );
+        assert_eq!(reprobes.get(), 1, "the cooldown ended without a new probe");
+        now.set(failed_at + HELP_RETRY_COOLDOWN * 2 - std::time::Duration::from_millis(1));
+        assert_eq!(
+            answer!(&failed, true, |_| unreachable!("renewed cooldown")),
+            ""
+        );
+        now.set(failed_at + HELP_RETRY_COOLDOWN * 2);
+        assert_eq!(answer!(&failed, true, |_| Some(help.into())), help);
         assert_eq!(
             answer!(&failed, true, |_| unreachable!("positive flag cache")),
             help
@@ -2545,10 +2576,6 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
         assert_eq!(
             answer!(&failed, false, |_| Some("--auto approvals".into())),
             "--auto approvals"
-        );
-        assert_eq!(
-            timeouts,
-            [HELP_PROBE_TIMEOUT, HELP_RETRY_TIMEOUT, HELP_RETRY_TIMEOUT]
         );
     }
 
@@ -2697,7 +2724,7 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
         );
 
         // Identity hooks are mandatory for a resume-capable agent, so turning
-        // status hooks off must not stop the install.
+        // agent hooks off must not stop the install.
         assert!(hook_install_required(codex, false));
     }
 
@@ -2709,7 +2736,6 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
             ("mistral-vibe", Some("vibe")),
             ("github-copilot", Some("copilot")),
             ("factory-droid", Some("droid")),
-            ("catan", Some("settl")),
             ("kiro-cli", Some("kiro")),
             ("agy", Some("antigravity")),
             ("kimi-code", Some("kimi")),

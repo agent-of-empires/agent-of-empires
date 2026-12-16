@@ -1,38 +1,229 @@
-import { useLocation } from "react-router-dom";
-import { usePluginPages } from "../../lib/pluginUiContext";
-import { pluginPagePath } from "../../lib/pluginPages";
+import { useLayoutEffect, useRef } from "react";
+import type { PluginPage } from "../../lib/api";
+import { countText } from "../../lib/countText";
+import { usePluginPages, usePluginUiEntries } from "../../lib/pluginUiContext";
+import { inSidebar, pageCount, pageName, pluginPagePath } from "../../lib/pluginPages";
+import { sessionRowChromeClass } from "../../lib/sessionRowChrome";
 import { requestNavigate } from "../../lib/sessionRoute";
+import { CornerCount } from "../CornerCount";
 import { PluginIdentityIcon } from "../settings/PluginIdentityIcon";
 
-/** One TopBar button per plugin page, beside the palette pill; absent until a plugin declares one. */
-export function PluginPageButtons() {
-  const pages = usePluginPages();
-  const { pathname } = useLocation();
+/** Idle color for a sidebar action row. The open page replaces it with the session row's active fill. */
+export const sidebarRowIdleClass = "text-text-secondary hover:bg-surface-800 hover:text-text-primary";
+
+/** The page's icon with its count on the corner, where a control shows no title. */
+function PageIconCount({ page }: { page: PluginPage }) {
+  const count = pageCount(usePluginUiEntries(), page);
+  return (
+    <span className="relative">
+      <PluginIdentityIcon icon={page.icon} />
+      {/* Within a 32px button's edge, where TopBarPluginStrip clips. */}
+      <CornerCount count={count?.count ?? 0} testId="plugin-page-count" right="-right-2" />
+    </span>
+  );
+}
+
+/** The page's count at the end of a row. Decorative: the row's name carries it. */
+export function PageRowCount({ page }: { page: PluginPage }) {
+  const count = pageCount(usePluginUiEntries(), page);
+  if (!count) return null;
+  return (
+    <span
+      aria-hidden="true"
+      data-testid="plugin-page-count"
+      className="ml-auto shrink-0 font-mono max-md:text-[14px] md:text-meta tabular-nums text-text-dim"
+    >
+      {countText(count.count)}
+    </span>
+  );
+}
+
+type HandoffTarget = "header" | "sidebar";
+
+// The sidebar row and its header button exchange focus when the sidebar hides or shows. Opening the page leaves
+// the row mounted, so that click does not move focus.
+let focusHandoff: { path: string; to: HandoffTarget } | null = null;
+
+function armHandoff(path: string, to: HandoffTarget) {
+  const handoff = { path, to };
+  focusHandoff = handoff;
+  // Unclaimed by the end of this commit means the other control did not mount.
+  queueMicrotask(() => {
+    if (focusHandoff === handoff) focusHandoff = null;
+  });
+}
+
+/** True when it moved focus to `el`, or tried to: a hidden `el` cannot take it. */
+function takeHandoff(path: string, to: HandoffTarget, el: HTMLButtonElement | null) {
+  if (!el || focusHandoff?.path !== path || focusHandoff.to !== to) return false;
+  focusHandoff = null;
+  // Only fills focus the unmounted control lost; never takes it from where the user has since put it.
+  if (document.activeElement !== document.body && document.activeElement !== null) return false;
+  el.focus();
+  return true;
+}
+
+/** A plugin page's TopBar button, marked while its page is open. `onFocusMissed` runs when the sidebar handed it
+ *  focus it could not take. */
+export function PluginPageButton({
+  page,
+  current,
+  onFocusMissed,
+}: {
+  page: PluginPage;
+  current: boolean;
+  onFocusMissed?: (el: HTMLButtonElement) => void;
+}) {
+  const path = pluginPagePath(page);
+  const name = pageName(usePluginUiEntries(), page);
+  const sidebarPage = inSidebar(page);
+  const ref = useRef<HTMLButtonElement | null>(null);
+  // Showing the sidebar removes this button in the same commit the row is there to take focus.
+  useLayoutEffect(() => {
+    const el = ref.current;
+    return () => {
+      if (!sidebarPage || !el || document.activeElement !== el) return;
+      armHandoff(path, "sidebar");
+    };
+  }, [path, sidebarPage]);
+  // After the row arms a handoff in this commit. A ref would run too early, before the row's.
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!current || !el) return;
+    if (takeHandoff(path, "header", el) && document.activeElement !== el) onFocusMissed?.(el);
+  }, [current, path]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  return (
+    <button
+      ref={ref}
+      type="button"
+      onClick={() => requestNavigate(path)}
+      className={`w-8 h-8 shrink-0 flex items-center justify-center rounded-md max-md:rounded-full cursor-pointer transition-colors ${
+        current
+          ? "text-text-primary bg-surface-700/60"
+          : "text-text-muted hover:text-text-secondary hover:bg-surface-700/50"
+      }`}
+      aria-label={name}
+      aria-current={current ? "page" : undefined}
+      title={name}
+    >
+      <PageIconCount page={page} />
+    </button>
+  );
+}
+
+function SidebarPageRow({
+  page,
+  compact,
+  rowClass,
+  current,
+  visible,
+}: {
+  page: PluginPage;
+  compact: boolean;
+  rowClass: string;
+  current: boolean;
+  visible: boolean;
+}) {
+  const path = pluginPagePath(page);
+  const name = pageName(usePluginUiEntries(), page);
+  const ref = useRef<HTMLButtonElement | null>(null);
+  // Hiding the sidebar remounts this row. Blur before arming: the row would still hold focus, and takeHandoff
+  // leaves a control that holds it. The header button takes the handoff in its layout effect, after this cleanup.
+  useLayoutEffect(() => {
+    const el = ref.current;
+    return () => {
+      if (!el || document.activeElement !== el) return;
+      el.blur();
+      armHandoff(path, "header");
+    };
+  }, [path]);
+  // Runs after the header button's unmount cleanup has armed this row.
+  useLayoutEffect(() => {
+    if (!visible) return;
+    takeHandoff(path, "sidebar", ref.current);
+  }, [visible, path]);
+
+  return (
+    <button
+      ref={ref}
+      type="button"
+      onClick={() => requestNavigate(path)}
+      className={`${rowClass} ${current ? sessionRowChromeClass(true, false) : sidebarRowIdleClass} ${compact ? "justify-center" : ""}`}
+      aria-label={compact || name !== page.title ? name : undefined}
+      aria-current={current ? "page" : undefined}
+      title={compact || name !== page.title ? name : undefined}
+    >
+      {compact ? <PageIconCount page={page} /> : <PluginIdentityIcon icon={page.icon} />}
+      {!compact && <span className="truncate">{page.title}</span>}
+      {!compact && <PageRowCount page={page} />}
+    </button>
+  );
+}
+
+/** A wide screen's sidebar rows for pages placed there, in the sidebar's actions; icon only on the compact rail. */
+export function PluginPageSidebarRows({
+  compact,
+  rowClass,
+  visible = true,
+}: {
+  compact: boolean;
+  rowClass: string;
+  /** False while the sidebar column is collapsed. The key changes, so a focused row remounts and hands focus to its header button. */
+  visible?: boolean;
+}) {
+  const pages = usePluginPages()?.filter(inSidebar);
+  const pathname = window.location.pathname;
 
   if (!pages?.length) return null;
-  // Bounded and scrollable, so many pages never push the palette pill out of the header.
+  return pages.map((page) => {
+    const path = pluginPagePath(page);
+    return (
+      <SidebarPageRow
+        // Visibility is in the key so hiding remounts the row and its cleanup can hand focus to the header button.
+        key={`${path}:${visible ? "open" : "closed"}`}
+        page={page}
+        compact={compact}
+        rowClass={rowClass}
+        current={pathname === path}
+        visible={visible}
+      />
+    );
+  });
+}
+
+function DrawerPageRow({ page }: { page: PluginPage }) {
+  const path = pluginPagePath(page);
+  const current = window.location.pathname === path;
+  const name = pageName(usePluginUiEntries(), page);
   return (
-    <div className="flex shrink-0 max-w-[40%] items-center gap-1 overflow-x-auto">
-      {pages.map((page) => {
-        const path = pluginPagePath(page);
-        const current = pathname === path;
-        return (
-          <button
-            key={path}
-            onClick={() => requestNavigate(path)}
-            className={`w-8 h-8 shrink-0 flex items-center justify-center rounded-md cursor-pointer transition-colors ${
-              current
-                ? "text-text-primary bg-surface-700/60"
-                : "text-text-muted hover:text-text-secondary hover:bg-surface-700/50"
-            }`}
-            aria-label={page.title}
-            aria-current={current ? "page" : undefined}
-            title={page.title}
-          >
-            <PluginIdentityIcon icon={page.icon} />
-          </button>
-        );
-      })}
-    </div>
+    <button
+      type="button"
+      // Navigating closes the drawer (App's navigate listener).
+      onClick={() => requestNavigate(path)}
+      className={`w-full h-11 px-2 flex items-center gap-3 rounded-xl text-[15px] cursor-pointer active:bg-surface-800 transition-colors ${
+        current ? sessionRowChromeClass(true, false) : "text-text-secondary"
+      }`}
+      aria-label={name !== page.title ? name : undefined}
+      aria-current={current ? "page" : undefined}
+    >
+      <PluginIdentityIcon icon={page.icon} className="size-[18px]" />
+      <span className="truncate">{page.title}</span>
+      <PageRowCount page={page} />
+    </button>
+  );
+}
+
+/** A phone's drawer lists every plugin page above its footer controls. */
+export function PluginPageDrawerRows() {
+  const pages = usePluginPages();
+
+  if (!pages?.length) return null;
+  return (
+    <nav aria-label="Plugin pages" className="flex w-full flex-col">
+      {pages.map((page) => (
+        <DrawerPageRow key={pluginPagePath(page)} page={page} />
+      ))}
+    </nav>
   );
 }
