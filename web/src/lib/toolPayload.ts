@@ -14,21 +14,33 @@ export type ValueNode =
   | { t: "json"; s: string }
   | { t: "more"; n: number };
 
-export interface InputField {
+/** A long text, rendered by what it holds. */
+export interface PayloadSection {
+  /** The value's name. */
   key: string;
-  value: ValueNode;
-}
-
-export interface InputSection {
-  key: string;
+  /** Heading shown above it. */
+  label: string;
   kind: SectionKind;
   text: string;
   language?: string;
 }
 
-export interface InputView {
-  fields: InputField[];
-  sections: InputSection[];
+/** Any other value, laid out as a tree. */
+export interface PayloadValue {
+  key: string;
+  label: string;
+  kind: "value";
+  value: ValueNode;
+}
+
+export type PayloadItem = PayloadSection | PayloadValue;
+
+/** Input and output alike: one item per top-level key, in the payload's order.
+ *  `list` holds a top-level JSON array, which has no keys to make items of; `json` marks text that parsed as JSON. */
+export interface PayloadView {
+  items: PayloadItem[];
+  list?: ValueNode;
+  json?: true;
 }
 
 const PROSE_KEYS = new Set([
@@ -143,13 +155,17 @@ function build(value: unknown, depth: number, budget: { left: number }): ValueNo
   return { t: "list", items: [...items, ...more], inline: more.length === 0 && scalars && total <= INLINE_LIST_MAX };
 }
 
-function stringSection(key: string, value: string): InputSection {
+/** Markdown parsing eats `<tags>`, `[label]: x` lines and indentation, so only text known to be prose gets it,
+ *  and only while it is small and free of terminal colours. */
+const asMarkdown = (text: string, prose: boolean) => prose && !hasAnsi(text) && text.length <= MARKDOWN_MAX;
+
+function stringSection(key: string, value: string, prose: boolean): PayloadSection {
   const lower = key.toLowerCase();
-  if (DIFF_KEYS.has(lower) || looksLikeDiff(value)) return { key, kind: "diff", text: value };
+  if (DIFF_KEYS.has(lower) || looksLikeDiff(value)) return { key, label: key, kind: "diff", text: value };
   const language = CODE_KEYS.get(lower);
-  if (language) return { key, kind: "code", text: value, language };
-  if (PROSE_KEYS.has(lower)) return { key, kind: "markdown", text: value };
-  return { key, kind: "text", text: value };
+  if (language) return { key, label: key, kind: "code", text: value, language };
+  if (PROSE_KEYS.has(lower) && asMarkdown(value, prose)) return { key, label: key, kind: "markdown", text: value };
+  return { key, label: key, kind: "text", text: value };
 }
 
 const isArgv = (key: string, value: unknown): value is string[] =>
@@ -159,7 +175,7 @@ const isArgv = (key: string, value: unknown): value is string[] =>
   value.every((v) => typeof v === "string");
 
 /** `[bash, -c, script]` shows the script itself; quoted into one line it would read as one string. */
-function argvSection(key: string, argv: string[]): InputSection {
+function argvSection(key: string, argv: string[]): PayloadSection {
   const [shell, flag, script] = argv;
   if (
     argv.length === 3 &&
@@ -167,43 +183,56 @@ function argvSection(key: string, argv: string[]): InputSection {
     /^-[a-zA-Z]*c$/.test(flag!) &&
     script!.trim() !== ""
   ) {
-    return { key: `${key} · ${shell} ${flag}`, kind: "code", text: script!, language: "bash" };
+    return { key, label: `${key} · ${shell} ${flag}`, kind: "code", text: script!, language: "bash" };
   }
-  return { key, kind: "code", text: shellJoin(argv), language: "bash" };
+  return { key, label: key, kind: "code", text: shellJoin(argv), language: "bash" };
 }
 
-/** Splits the visible arguments into tree rows and sections; nothing is dropped. */
-export function inputView(args: Record<string, unknown>, hide: (key: string) => boolean): InputView {
-  const fields: InputField[] = [];
-  const sections: InputSection[] = [];
+/** One item per visible key, in order: a long text as a section, anything else as a value tree.
+ *  Items share one node budget and the top level keeps `LEVEL_MAX` of them; the rest becomes a "more" item.
+ *  A prose-named key renders as markdown only where the payload's author writes prose (`prose`). */
+export function objectView(args: Record<string, unknown>, hide: (key: string) => boolean, prose = true): PayloadView {
+  const items: PayloadItem[] = [];
   const budget = { left: TREE_MAX };
   let omitted = 0;
   for (const [key, value] of Object.entries(args)) {
     if (hide(key)) continue;
-    if (typeof value === "string" && !isShort(value)) sections.push(stringSection(key, value));
-    else if (isArgv(key, value)) sections.push(argvSection(key, value));
-    else if (fields.length < LEVEL_MAX && budget.left > 0) fields.push({ key, value: valueNode(value, budget) });
-    else omitted++;
+    if (items.length >= LEVEL_MAX || budget.left <= 0) {
+      omitted++;
+    } else if (typeof value === "string" && !isShort(value)) {
+      budget.left--;
+      items.push(stringSection(key, value, prose));
+    } else if (isArgv(key, value)) {
+      budget.left--;
+      items.push(argvSection(key, value));
+    } else {
+      items.push({ key, label: key, kind: "value", value: valueNode(value, budget) });
+    }
   }
-  if (omitted > 0) fields.push({ key: "…", value: { t: "more", n: omitted } });
-  return { fields, sections };
+  if (omitted > 0) items.push({ key: "…", label: "…", kind: "value", value: { t: "more", n: omitted } });
+  return { items };
 }
 
-export type OutputView = { kind: "tree"; node: ValueNode } | { kind: SectionKind; text: string };
+const single = (kind: SectionKind, text: string): PayloadView => ({
+  items: [{ key: kind, label: kind, kind, text }],
+});
 
-/** JSON becomes a tree and a diff is coloured. Other text stays plain unless the tool is known to write
- *  markdown (`prose`), since markdown parsing eats `<tags>`, `[label]: x` lines and indentation. */
-export function outputView(raw: string, prose = false): OutputView {
+/** A JSON object is laid out like an input; any other text is one section. A diff is coloured; other text,
+ *  a JSON field's included, stays plain unless the tool is known to write markdown (`prose`). */
+export function outputView(raw: string, prose = false): PayloadView {
   const trimmed = raw.trim();
   if (/^[[{]/.test(trimmed)) {
     try {
       const parsed = parseExact(trimmed);
-      if (parsed !== null && typeof parsed === "object") return { kind: "tree", node: valueNode(parsed) };
+      if (Array.isArray(parsed)) return { items: [], list: valueNode(parsed), json: true };
+      if (parsed !== null && typeof parsed === "object") {
+        const view = objectView(parsed as Record<string, unknown>, () => false, prose);
+        if (view.items.length > 0) return { ...view, json: true };
+      }
     } catch {
       // Not JSON after all; fall through.
     }
   }
-  if (looksLikeDiff(trimmed)) return { kind: "diff", text: raw };
-  if (!prose || hasAnsi(trimmed) || trimmed.length > MARKDOWN_MAX) return { kind: "text", text: raw };
-  return { kind: "markdown", text: trimmed };
+  if (looksLikeDiff(trimmed)) return single("diff", raw);
+  return asMarkdown(trimmed, prose) ? single("markdown", trimmed) : single("text", raw);
 }

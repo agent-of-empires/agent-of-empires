@@ -266,6 +266,65 @@ describe("SessionWizard companion extension offer", () => {
       expect.objectContaining({ action: "skip", targets: offer.targets }),
     );
   });
+
+  it("creates without recording the answer when Skip is refused for elevation", async () => {
+    vi.mocked(fetchAgentExtensionOffer).mockResolvedValueOnce({ ok: true, offer });
+    vi.mocked(decideAgentExtension).mockResolvedValueOnce({
+      ok: false,
+      code: "elevation_required",
+      message: "Confirm your passphrase",
+    });
+    renderWizard();
+
+    await launch();
+
+    expect(await screen.findByText("Claude companion extension")).toBeTruthy();
+    fireEvent.click(screen.getByText("Skip"));
+    await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+    expect(decideAgentExtension).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId("agent-extension-notice")).toBeNull();
+  });
+
+  it("ignores a second answer while the first is in flight", async () => {
+    vi.mocked(fetchAgentExtensionOffer).mockResolvedValueOnce({ ok: true, offer });
+    let finish!: (value: { ok: boolean }) => void;
+    vi.mocked(decideAgentExtension).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    renderWizard();
+
+    await launch();
+
+    expect(await screen.findByText("Claude companion extension")).toBeTruthy();
+    fireEvent.click(screen.getByText("Skip"));
+    await waitFor(() => expect(decideAgentExtension).toHaveBeenCalledOnce());
+    fireEvent.click(screen.getByText("Skip"));
+    fireEvent.keyDown(document, { key: "Escape" });
+    finish({ ok: true });
+    await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+    expect(decideAgentExtension).toHaveBeenCalledTimes(1);
+    expect(createSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps Escape for an open passphrase prompt", async () => {
+    vi.mocked(fetchAgentExtensionOffer).mockResolvedValueOnce({ ok: true, offer });
+    renderWizard();
+
+    await launch();
+
+    expect(await screen.findByText("Claude companion extension")).toBeTruthy();
+    const prompt = document.createElement("div");
+    prompt.dataset.testid = "elevation-prompt";
+    document.body.appendChild(prompt);
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(decideAgentExtension).not.toHaveBeenCalled();
+    prompt.remove();
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(decideAgentExtension).toHaveBeenCalledOnce());
+  });
 });
 
 describe("SessionWizard dialog semantics", () => {

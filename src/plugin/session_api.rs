@@ -1496,7 +1496,7 @@ async fn deliver_structured(
                     },
                 )
                 .await
-                .map_err(|_| DispatchError::internal("the message could not be saved; retry"))?
+                .map_err(|_| message_not_saved())?
                 .ok_or_else(session_not_found)?;
             return Ok(MessageSendResponse {
                 disposition: MessageDisposition::Queued,
@@ -1595,7 +1595,7 @@ async fn keep_for_login(
     // not the login-required answer: that one says the message is queued.
     queue_room(service, id, &prompt_id, text).await?;
     service
-        .enqueue_prompt(
+        .enqueue_prompt_durably(
             id,
             prompt_id,
             text.to_string(),
@@ -1606,10 +1606,16 @@ async fn keep_for_login(
                 session: None,
                 origin: crate::daemon::PromptOrigin::Plugin,
             },
+            false,
         )
         .await
+        .map_err(|_| message_not_saved())?
         .map(|entry| entry.id)
         .ok_or_else(session_not_found)
+}
+
+fn message_not_saved() -> DispatchError {
+    DispatchError::internal("the message could not be saved; retry")
 }
 
 /// The refusal for a turn [`keep_for_login`] kept: retrying would queue it twice.
@@ -3658,6 +3664,40 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// A kept message whose queue write fails is not reported as queued: the row is removed
+    /// again and the plugin is told to retry.
+    #[tokio::test]
+    async fn a_kept_message_that_cannot_be_saved_is_not_queued() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("login", "/tmp/aoe-login-unsaved");
+        row.id = "sess-unsaved".to_string();
+        row.view = crate::session::View::Structured;
+        let (deps, state, _dir) = test_deps(vec![row]);
+        let profile = state.instances.read().await[0].source_profile.clone();
+        crate::server::test_support::seed_instances_on_disk_for_test(
+            &profile,
+            vec![state.instances.read().await[0].clone()],
+        );
+        let failing = crate::server::test_support::fail_session_writes_for_test(&profile);
+
+        let kept = keep_for_login(
+            &deps.session_service,
+            "sess-unsaved",
+            "PR #7 was merged",
+            Some("cron"),
+        )
+        .await;
+
+        drop(failing);
+        let err = kept.expect_err("the failed write is reported");
+        assert_eq!(err.message, "the message could not be saved; retry");
+        assert!(deps
+            .session_service
+            .queued_prompts_snapshot("sess-unsaved")
+            .await
+            .is_empty());
     }
 
     /// Fills `id`'s queue to the depth cap.
