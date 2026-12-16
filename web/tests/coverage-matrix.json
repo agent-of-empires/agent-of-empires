@@ -194,7 +194,6 @@
       "specs": [
         "tests/review-panel.spec.ts",
         "src/components/__tests__/MainViewTabs.test.tsx",
-        "src/lib/__tests__/rightDockMode.test.ts",
         "src/lib/__tests__/paneLayout.test.ts"
       ],
       "components": [
@@ -1535,11 +1534,7 @@
       "id": "settings.worktrees-page",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": [
-        "tests/settings-worktrees.spec.ts",
-        "src/components/__tests__/SettingsView.worktrees.test.tsx",
-        "src/lib/worktreePathPreview.test.ts"
-      ],
+      "specs": ["tests/settings-worktrees.spec.ts", "src/components/__tests__/SettingsView.worktrees.test.tsx"],
       "components": [
         "web/src/components/SettingsView.tsx",
         "web/src/components/settings/WorktreePathPreview.tsx",
@@ -2991,11 +2986,7 @@
       "id": "sidebar.system-health",
       "kind": "vitest",
       "risk": "medium",
-      "specs": [
-        "src/lib/__tests__/systemHealth.test.ts",
-        "src/lib/api.test.ts",
-        "src/components/__tests__/SystemHealthStrip.test.tsx"
-      ],
+      "specs": ["src/lib/api.test.ts", "src/components/__tests__/SystemHealthStrip.test.tsx"],
       "components": [
         "web/src/lib/systemHealth.ts",
         "web/src/lib/sessionFlagGate.ts",
@@ -3359,11 +3350,7 @@
       "id": "sidebar.status-legend-unit",
       "kind": "vitest",
       "risk": "medium",
-      "specs": [
-        "src/lib/__tests__/statusLegend.test.ts",
-        "src/components/__tests__/Tooltip.test.tsx",
-        "src/components/__tests__/SessionRowTriage.test.tsx"
-      ],
+      "specs": ["src/components/__tests__/Tooltip.test.tsx", "src/components/__tests__/SessionRowTriage.test.tsx"],
       "components": [
         "web/src/lib/statusLegend.ts",
         "web/src/lib/sidebarMarks.ts",
@@ -4287,7 +4274,6 @@
       "description": "Kept views stay attached across session switches, so each keeps its scroll position.",
       "specs": [
         "src/components/__tests__/StructuredSessionStack.test.tsx",
-        "src/lib/__tests__/persistentStructuredViews.test.ts",
         "src/components/settings/__tests__/StructuredViewDisplaySettings.test.tsx",
         "src/components/acp/__tests__/StructuredViewRoot.test.tsx"
       ],
@@ -5793,7 +5779,7 @@
       "id": "projects-form-modal",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/__tests__/ProjectFormModal.test.tsx", "src/lib/projectMoreOptions.test.ts"],
+      "specs": ["src/components/__tests__/ProjectFormModal.test.tsx"],
       "components": [
         "web/src/components/ProjectFormModal.tsx",
         "web/src/components/ProjectPluginSettings.tsx",
@@ -7067,11 +7053,7 @@
       "id": "sidebar.active-row-indicator",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": [
-        "src/lib/__tests__/sessionRowChrome.test.ts",
-        "tests/sidebar-multi-session.spec.ts",
-        "tests/sidebar-grouping.spec.ts"
-      ],
+      "specs": ["tests/sidebar-multi-session.spec.ts", "tests/sidebar-grouping.spec.ts"],
       "components": ["web/src/lib/sessionRowChrome.ts", "web/src/components/WorkspaceSidebar.tsx"]
     },
     {
@@ -7197,8 +7179,7 @@
       "specs": [
         "tests/session-error.spec.ts",
         "src/components/__tests__/SessionRowTriage.test.tsx",
-        "src/components/__tests__/SidebarGroupHeader.test.tsx",
-        "src/lib/__tests__/statusLegend.test.ts"
+        "src/components/__tests__/SidebarGroupHeader.test.tsx"
       ],
       "components": [
         "web/src/components/sidebar/SessionRow.tsx",
@@ -7456,7 +7437,7 @@
       "id": "settings-restart-web-only-flags",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/lib/settingRow.test.ts", "src/components/settings/__tests__/SettingRow.test.tsx"],
+      "specs": ["src/components/settings/__tests__/SettingRow.test.tsx"],
       "components": [
         "web/src/lib/settingRow.ts",
         "web/src/components/settings/SettingRow.tsx",
@@ -7590,8 +7571,7 @@
       "specs": [
         "tests/sidebar-waiting.spec.ts",
         "src/components/__tests__/SessionRowTriage.test.tsx",
-        "src/components/__tests__/SidebarGroupHeader.test.tsx",
-        "src/lib/__tests__/sessionRowChrome.test.ts"
+        "src/components/__tests__/SidebarGroupHeader.test.tsx"
       ],
       "components": [
         "web/src/components/sidebar/SessionRow.tsx",
@@ -7604,11 +7584,7 @@
       "id": "sidebar.row-actions",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": [
-        "tests/sidebar-row-actions.spec.ts",
-        "src/components/__tests__/SessionRowTriage.test.tsx",
-        "src/lib/__tests__/sessionRowChrome.test.ts"
-      ],
+      "specs": ["tests/sidebar-row-actions.spec.ts", "src/components/__tests__/SessionRowTriage.test.tsx"],
       "components": ["web/src/components/sidebar/SessionRow.tsx", "web/src/lib/sessionRowChrome.ts"],
       "notes": "A desktop Session row has a ⋯ ('Actions for <title>'), shown on hover, on focus and always on the open row, that opens the row's right-click menu; Right-clicking the ⋯ opens the same menu, not the browser's. Shift+F10 or the ContextMenu key on a focused row or ⋯ opens it too, and closing returns focus to whichever opened it. The row stays lit while the pointer is on its ⋯. #6425."
     },

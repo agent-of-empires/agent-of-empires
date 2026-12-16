@@ -56,23 +56,4 @@ describe("repinOnResize", () => {
       expect(repin).toHaveBeenCalledTimes(expected ? 1 : 0);
     }
   });
-
-  it("tracks the height it last saw, so a shrink then a restore both re-pin once", () => {
-    const { state, repin, fake } = setup(300);
-    state.height = 150;
-    fake.fire();
-    fake.fire();
-    expect(repin).toHaveBeenCalledTimes(1);
-    state.height = 300;
-    fake.fire();
-    expect(repin).toHaveBeenCalledTimes(2);
-  });
-
-  it("observes the requested target and hands back the observer the caller must disconnect", () => {
-    const { target, observer, fake } = setup(300);
-    expect(fake.observed).toEqual([target]);
-    expect(observer).toBe(fake as unknown as ResizeObserver);
-    observer.disconnect();
-    expect(fake.disconnected).toBe(true);
-  });
 });

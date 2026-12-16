@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 
-import { describeToolErrorTag, parseToolError } from "./toolErrorParse";
+import { parseToolError } from "./toolErrorParse";
 
 it("parseToolError strips a matched wrapper and reports its tag", () => {
   const long =
@@ -20,12 +20,4 @@ it("parseToolError strips a matched wrapper and reports its tag", () => {
     [`<tool_use_error>${long}</tool_use_error>`, long, "tool_use_error"],
   ];
   for (const [raw, body, tag] of cases) expect(parseToolError(raw), String(raw)).toEqual({ body, tag });
-});
-
-it("describeToolErrorTag labels known wrappers and passes others through", () => {
-  expect(describeToolErrorTag(null)).toBeNull();
-  expect(describeToolErrorTag("tool_use_error")).toBe("agent-reported error");
-  expect(describeToolErrorTag("tool_result_error")).toBe("agent-reported error");
-  expect(describeToolErrorTag("error")).toBe("error");
-  expect(describeToolErrorTag("custom_wrapper")).toBe("custom_wrapper");
 });

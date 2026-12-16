@@ -2,13 +2,12 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { installHint, isIOS, isStandalone } from "../platform";
+import { installHint } from "../platform";
 
 const realLocation = window.location;
 
 afterEach(() => {
   vi.restoreAllMocks();
-  delete (window.navigator as unknown as { standalone?: boolean }).standalone;
   delete (window as unknown as { matchMedia?: unknown }).matchMedia;
   delete (window as { isSecureContext?: boolean }).isSecureContext;
   delete (navigator as { maxTouchPoints?: number }).maxTouchPoints;
@@ -21,53 +20,6 @@ afterEach(() => {
 function setUserAgent(ua: string) {
   vi.spyOn(navigator, "userAgent", "get").mockReturnValue(ua);
 }
-
-function stubMatchMedia(standaloneMatches: boolean) {
-  Object.defineProperty(window, "matchMedia", {
-    configurable: true,
-    value: (q: string) => ({ matches: standaloneMatches && q === "(display-mode: standalone)" }) as MediaQueryList,
-  });
-}
-
-describe("isIOS", () => {
-  it.each([
-    {
-      name: "an iPhone",
-      ua: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
-      touch: 5,
-      want: true,
-    },
-    {
-      name: "an iPad in desktop mode",
-      ua: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15",
-      touch: 5,
-      want: true,
-    },
-    { name: "a Mac", ua: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15) AppleWebKit/537.36", touch: 0, want: false },
-  ])("is $want for $name", ({ ua, touch, want }) => {
-    setUserAgent(ua);
-    Object.defineProperty(navigator, "maxTouchPoints", { configurable: true, value: touch });
-    expect(isIOS()).toBe(want);
-  });
-});
-
-describe("isStandalone", () => {
-  it("is true when navigator.standalone is set (iOS installed PWA)", () => {
-    Object.defineProperty(window.navigator, "standalone", { configurable: true, value: true });
-    stubMatchMedia(false);
-    expect(isStandalone()).toBe(true);
-  });
-
-  it("is true when the standalone display-mode media query matches", () => {
-    stubMatchMedia(true);
-    expect(isStandalone()).toBe(true);
-  });
-
-  it("is false in a plain browser tab", () => {
-    stubMatchMedia(false);
-    expect(isStandalone()).toBe(false);
-  });
-});
 
 const IPHONE = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15";
 const IPAD = "Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15";

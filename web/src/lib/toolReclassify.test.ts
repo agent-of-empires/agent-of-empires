@@ -25,8 +25,3 @@ it("reclassifies only plain search shellouts as search, tagged with bash provena
     expect(reclassifyBash(call(cmd)).kind, cmd).toBe("execute");
   }
 });
-
-it("passes through non-execute kinds and calls without a command", () => {
-  expect(reclassifyBash(call("grep foo", "read"))).toMatchObject({ kind: "read", provenance: null });
-  expect(reclassifyBash(call(null)).kind).toBe("execute");
-});

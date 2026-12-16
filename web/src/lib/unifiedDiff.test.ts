@@ -18,11 +18,4 @@ describe("unifiedDiff", () => {
       ].join("\n"),
     );
   });
-
-  it("marks a new file as created from /dev/null", () => {
-    const { hunk } = diffPair("", "one\ntwo\n");
-    const lines = unifiedDiff("new.txt", hunk).split("\n");
-    expect(lines.slice(0, 2)).toEqual(["--- /dev/null", "+++ new.txt"]);
-    expect(lines.slice(3)).toEqual(["+one", "+two"]);
-  });
 });

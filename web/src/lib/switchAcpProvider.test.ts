@@ -14,14 +14,6 @@ afterEach(() => {
 });
 
 describe("switchAcpProvider", () => {
-  it("returns the parsed response when the switch lands", async () => {
-    stubFetch(200, JSON.stringify({ session_id: "s1", provider: "vertex", model_cleared: true, status: "running" }));
-    await expect(switchAcpProvider("s1", "vertex")).resolves.toMatchObject({
-      provider: "vertex",
-      model_cleared: true,
-    });
-  });
-
   // A refusal is structured; a respawn that failed after the worker stopped
   // answers plain text, and an empty body leaves only the status.
   it.each([

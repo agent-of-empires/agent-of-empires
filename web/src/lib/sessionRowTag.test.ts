@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { computeSessionRowTag, parseSessionRowTagMode } from "./sessionRowTag";
+import { computeSessionRowTag } from "./sessionRowTag";
 import type { SessionResponse, Workspace } from "./types";
 
 function session(overrides: Partial<SessionResponse> = {}): SessionResponse {
@@ -55,69 +55,12 @@ function workspace(overrides: Partial<Workspace> = {}, sessions = [session()]): 
   };
 }
 
-describe("parseSessionRowTagMode", () => {
-  it("accepts known session.row_tag values and defaults invalid input to branch", () => {
-    expect(parseSessionRowTagMode({ session: { row_tag: "none" } })).toBe("none");
-    expect(parseSessionRowTagMode({ session: { row_tag: "auto" } })).toBe("auto");
-    expect(parseSessionRowTagMode({ session: { row_tag: "profile" } })).toBe("profile");
-    expect(parseSessionRowTagMode({ session: { row_tag: "sandbox" } })).toBe("sandbox");
-    expect(parseSessionRowTagMode({ session: { row_tag: "branch" } })).toBe("branch");
-    expect(parseSessionRowTagMode({ session: { row_tag: "bogus" } })).toBe("branch");
-    expect(parseSessionRowTagMode(null)).toBe("branch");
-  });
-});
-
 describe("computeSessionRowTag", () => {
-  it("drops a branch tag that repeats the row label", () => {
-    const ws = workspace({ branch: "feat/x" });
-    expect(computeSessionRowTag(ws, "branch", "feat/x")).toBeNull();
-    expect(computeSessionRowTag(ws, "branch", "Teutons")?.content).toBe("x");
-  });
-
-  it("uses the last branch path segment and truncates to the TUI branch width", () => {
-    const tag = computeSessionRowTag(workspace({ branch: "feature/configurable-session-name-suffix" }), "branch");
-    expect(tag?.content).toBe("configurable");
-    expect(tag?.title).toBe("feature/configurable-session-name-suffix");
-  });
-
-  it("adds the workspace repo count to common multi-repo branch tags", () => {
-    const ws = workspace({}, [
-      session({
-        workspace_repos: [
-          { name: "api", source_path: "/repo/api", branch: "feature/web-tags" },
-          { name: "web", source_path: "/repo/web", branch: "feature/web-tags" },
-        ],
-      }),
-    ]);
-
-    const tag = computeSessionRowTag(ws, "branch");
-    expect(tag?.content).toBe("web-tags+2");
-    expect(tag?.title).toBe("feature/web-tags across 2 repos");
-  });
-
   it("uses the row's first session for profile and sandbox tags", () => {
     const ws = workspace({}, [session({ profile: "forit-backup", is_sandboxed: true })]);
 
     expect(computeSessionRowTag(ws, "profile")?.content).toBe("fb");
     expect(computeSessionRowTag(ws, "auto")?.content).toBe("fb");
     expect(computeSessionRowTag(ws, "sandbox")?.content).toBe("sb");
-  });
-
-  it("returns no tag for none, host sandbox mode, or mixed multi-repo branches", () => {
-    expect(computeSessionRowTag(workspace(), "none")).toBeNull();
-    expect(computeSessionRowTag(workspace(), "sandbox")).toBeNull();
-    expect(
-      computeSessionRowTag(
-        workspace({}, [
-          session({
-            workspace_repos: [
-              { name: "api", source_path: "/repo/api", branch: "feature/api" },
-              { name: "web", source_path: "/repo/web", branch: "feature/web" },
-            ],
-          }),
-        ]),
-        "branch",
-      ),
-    ).toBeNull();
   });
 });

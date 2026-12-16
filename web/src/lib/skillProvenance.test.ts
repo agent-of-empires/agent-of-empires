@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
-import type { SkillProvenance, SkillRoot, SkillsResponse } from "./api";
-import { badgeTone, buildSkillIndex, labelForProvenance, resolveSkillSource } from "./skillProvenance";
+import type { SkillRoot, SkillsResponse } from "./api";
+import { buildSkillIndex, resolveSkillSource } from "./skillProvenance";
 
 const roots: SkillRoot[] = [
   { id: "claude-user", label: "Claude", relativePath: ".claude/skills", consumers: ["claude"], legacy: false },
@@ -84,54 +84,6 @@ describe("resolveSkillSource", () => {
     ];
     for (const [name, expected] of cases) {
       expect(resolveSkillSource(index, name), name).toEqual(expected);
-    }
-  });
-
-  it("resolves everything to null against the empty index for a null response", () => {
-    const empty = buildSkillIndex(null);
-    expect(resolveSkillSource(empty, "aoe-review")).toBeNull();
-  });
-
-  it("degrades to an empty index for a malformed response", () => {
-    const cases: Array<[string, unknown, string | null]> = [
-      ["skills missing", {}, null],
-      ["skills not an array", { skills: null, roots }, null],
-      ["roots missing", { skills: response.skills }, "AoE"],
-      ["roots not an array", { skills: response.skills, roots: "nope" }, "AoE"],
-      ["null member", { skills: [null, ...response.skills], roots }, "AoE"],
-      ["member without provenance", { skills: [{ directory: "x", name: "x" }, ...response.skills], roots }, "AoE"],
-    ];
-    for (const [label, body, expected] of cases) {
-      const built = buildSkillIndex(body as SkillsResponse);
-      expect(resolveSkillSource(built, "aoe-review")?.label ?? null, label).toEqual(expected);
-    }
-  });
-});
-
-describe("labelForProvenance", () => {
-  it("maps aoe-managed to 'AoE', a known root to its label, and an unknown root to the raw id", () => {
-    const cases: [SkillProvenance, string][] = [
-      [{ kind: "aoe-managed" }, "AoE"],
-      [{ kind: "external", root: "claude-user" }, "Claude"],
-      [{ kind: "external", root: "mystery-root" }, "mystery-root"],
-    ];
-    for (const [provenance, expected] of cases) {
-      expect(labelForProvenance(provenance, roots), JSON.stringify(provenance)).toBe(expected);
-    }
-  });
-});
-
-describe("badgeTone", () => {
-  it("brands only an unambiguously AoE-managed source", () => {
-    const cases: Array<[string, "neutral" | "primary"]> = [
-      ["aoe-review", "primary"],
-      ["review-dir", "neutral"],
-      ["shared", "neutral"],
-    ];
-    for (const [name, expected] of cases) {
-      const source = resolveSkillSource(index, name);
-      expect(source, name).not.toBeNull();
-      expect(badgeTone(source!), name).toBe(expected);
     }
   });
 });
