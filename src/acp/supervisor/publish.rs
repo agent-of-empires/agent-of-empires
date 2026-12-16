@@ -57,31 +57,31 @@ impl<S: BroadcastSink> Supervisor<S> {
         session_id: &str,
         message: String,
         cause: Option<StartupCause>,
-        claim: crate::server::acp_events::StartupErrorClaim<'_>,
+        claim: crate::acp::startup_claim::StartupErrorClaim<'_>,
     ) -> Option<Persisted> {
         let event = Event::AgentStartupError { message, cause };
         #[cfg(test)]
         super::sink::blocking_io(|| {
-            crate::server::acp_events::retry_test_gate::BlockingGate::wait(&format!(
+            crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
                 "{session_id}#fetch"
             ))
         });
         let counter = super::session_seq(&self.next_seqs, session_id);
         super::sink::blocking_io(|| {
             #[cfg(test)]
-            crate::server::acp_events::retry_test_gate::BlockingGate::wait(&format!(
+            crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
                 "{session_id}#counter"
             ));
             let mut last = super::lock_recover(&counter.next);
             let owned = claim.owned()?;
             #[cfg(test)]
-            crate::server::acp_events::retry_test_gate::BlockingGate::wait(&format!(
+            crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
                 "{session_id}#allocate"
             ));
             let seq = counter.allocate(&mut last);
             drop(owned);
             #[cfg(test)]
-            crate::server::acp_events::retry_test_gate::BlockingGate::wait(&format!(
+            crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
                 "{session_id}#queue"
             ));
             Some(

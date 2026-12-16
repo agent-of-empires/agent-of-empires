@@ -511,7 +511,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 
         if req.acp_mode_id.is_some() || req.yolo_mode {
             #[cfg(test)]
-            crate::server::acp_events::retry_test_gate::RevertGate::wait(&format!(
+            crate::acp::startup_claim::retry_test_gate::RevertGate::wait(&format!(
                 "{session_id}#mode"
             ))
             .await;
@@ -841,7 +841,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             (Vec::new(), Vec::new())
         };
         #[cfg(test)]
-        crate::server::acp_events::retry_test_gate::RevertGate::wait(&format!(
+        crate::acp::startup_claim::retry_test_gate::RevertGate::wait(&format!(
             "{session_id}#retire"
         ))
         .await;

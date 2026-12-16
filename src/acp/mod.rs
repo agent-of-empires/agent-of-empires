@@ -36,6 +36,7 @@ pub mod sandbox;
 pub mod session_listing;
 pub mod session_paths;
 pub mod session_tee;
+pub(crate) mod startup_claim;
 pub mod state;
 pub mod supervisor;
 pub mod task_transcript;
