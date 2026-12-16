@@ -63,6 +63,8 @@ pub trait BroadcastSink: Send + Sync + 'static {
     }
     /// Drop all stored events for a session (import retry).
     fn clear_session_events(&self, _session_id: &str) {}
+    /// A launch of the session begins, so whatever it records replaces its last start error.
+    fn launch_started(&self, _session_id: &str) {}
     /// Delete a removed session's events after every earlier write; with `retired_life`, refuse
     /// later publications from that counter life. `checked` reports a failed delete.
     fn delete_session_events(
@@ -507,6 +509,14 @@ impl BroadcastSink for ChannelSink {
         self.persister.control_cache.forget(session_id);
     }
 
+    /// Flushes first, so a queued error from the previous launch cannot land after this.
+    fn launch_started(&self, session_id: &str) {
+        self.flush();
+        self.persister
+            .control_cache
+            .supersede_start_error(session_id);
+    }
+
     fn delete_session_events(
         &self,
         session_id: &str,
@@ -828,6 +838,7 @@ impl Persister {
             _ => None,
         };
         let event = inherited.as_ref().map_or(event, |(event, _)| event);
+        let diagnosed = event;
         let failure;
         let (event, persisted) = match blocking_io(|| match (&inherited, &provenance) {
             (Some((_, source_window)), Some(provenance)) => {
@@ -859,9 +870,16 @@ impl Persister {
         let sidebar_status = if persisted {
             self.control_cache.apply_if_cached(session_id, seq, event)
         } else {
-            self.control_cache.forget(session_id);
+            self.control_cache.invalidate_fold(session_id);
             None
         };
+        // A lost write must not replace the diagnosis plugins read with a bare write error.
+        let start_error = match diagnosed {
+            Event::IncompatibleAgent { .. } | Event::AgentStartupError { .. } => diagnosed,
+            _ => event,
+        };
+        self.control_cache
+            .record_start_error(session_id, start_error);
         let _ = self.tx.send(crate::server::AcpBroadcastFrame {
             session_id: session_id.to_string(),
             seq,
@@ -957,6 +975,44 @@ mod tests {
         assert!(sink.publish_persisted("s-1", 3, &stopped("end_turn")));
         sink.flush();
         assert_eq!(store.load_checkpoint("s-1").map(|c| c.last_seq), Some(3));
+    }
+
+    #[test]
+    fn a_bare_startup_error_keeps_the_richer_report_until_the_next_launch_records_one() {
+        use crate::acp::state::StartupErrorDetail;
+        let (sink, _store, _rx, _tmp) = channel_sink();
+        let detail = StartupErrorDetail::IncompatibleAgentVersion {
+            package_name: "adapter".into(),
+            installed: "1.0.0".into(),
+            required: "2.0.0".into(),
+            install_command: "npm i -g adapter".into(),
+            auto_install: false,
+        };
+        let rich = crate::acp::control_cache::StartError {
+            kind: "incompatible_agent_version".into(),
+            message: detail.user_message(),
+            hint: Some("npm i -g adapter".into()),
+        };
+        sink.publish_persisted("s-1", 1, &Event::IncompatibleAgent { detail });
+        sink.publish_persisted("s-1", 2, &Event::startup_error("launch failed"));
+        let start_error = || sink.persister.control_cache.start_error("s-1");
+        assert_eq!(start_error(), Some(rich.clone()));
+
+        // A Retry that rolls back before recording anything still reports the diagnosis.
+        sink.launch_started("s-1");
+        assert_eq!(start_error(), Some(rich));
+        sink.publish_persisted("s-1", 3, &Event::startup_error("node missing"));
+        assert_eq!(
+            start_error().map(|e| (e.kind, e.message)),
+            Some(("startup_failed".into(), "node missing".into()))
+        );
+
+        // A launch that starts retires it, so a later failure doesn't report it.
+        let assigned = Event::AcpSessionAssigned {
+            acp_session_id: "a".into(),
+        };
+        sink.publish_persisted("s-1", 4, &assigned);
+        assert_eq!(start_error(), None);
     }
 
     /// With no writer thread, a purge that runs while a publication from the purged life is between
