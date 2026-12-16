@@ -2049,15 +2049,17 @@
       "risk": "medium",
       "specs": [
         "src/components/profiles/__tests__/ProfilesSection.test.tsx",
-        "src/components/settings/__tests__/ProfileSelector.test.tsx"
+        "src/components/settings/__tests__/ProfileSelector.test.tsx",
+        "src/components/profiles/lateFailure.test.ts"
       ],
       "components": [
         "web/src/components/profiles/ProfilesSection.tsx",
         "web/src/components/profiles/ProfileDescriptionField.tsx",
         "web/src/components/profiles/refusedDrafts.ts",
+        "web/src/components/profiles/lateFailure.ts",
         "web/src/components/settings/ProfileSelector.tsx"
       ],
-      "notes": "Saves and Profile actions that finish late: a click right after the Description field shows still saves or waits for its text; a refusal landing after the page came back shows on the field it reaches, unless the user typed since; a deleted Profile's field sends nothing when it goes; the banner a refused description raised clears once Try again saves it; a delete confirmation closes when Back or Forward shows another Profile; an action's navigation is dropped if Back or Forward moved off its entry or the page unmounted meanwhile, though its change still lands, while the page's own navigation, which lands a commit after the state it goes with, doesn't cancel a click made in between; a refusal landing between a field's render and its watch is shown, and a newer one replaces what a field opened with until the user types there, as a newer commit does, so the older text is never resent over it; a repeat of an action on the same Profile while it is out is ignored, though another action or Profile still goes; a newer action on the page cancels an older one's navigation, so a double tap on a phone opens one history entry, a create doesn't open its Profile over one picked meanwhile and a delete doesn't step back off one picked meanwhile; a hidden field kept with older refused text resends nothing once a newer save commits; a save's result counts only while no newer save for that Profile has started, from any mount, and a field mounted later waits on a save still out before a rename or delete goes on; Try again is off while an action has the field locked; a create or rename from the Settings picker lets the page keep refusals for that name again; and Profile names are matched as own keys, so one named constructor is like any other."
+      "notes": "Saves and Profile actions that finish late: a click right after the Description field shows still saves or waits for its text; a refusal landing after the page came back shows on the field it reaches, unless the user typed since; a deleted Profile's field sends nothing when it goes; the banner a refused description raised clears once Try again saves it; a delete confirmation closes when Back or Forward shows another Profile; an action's navigation is dropped if Back or Forward moved off its entry or the page unmounted meanwhile, though its change still lands, while the page's own navigation, which lands a commit after the state it goes with, doesn't cancel a click made in between; a refusal landing between a field's render and its watch is shown, and a newer one replaces what a field opened with until the user types there, as a newer commit does, so the older text is never resent over it; a repeat of an action on the same Profile while it is out is ignored, though another Profile's action still goes, and a Create sent twice still closes its form when it succeeds; a list read answered after a newer one was asked for is dropped, so it can't bring back a Profile the newer action deleted, and the action that asked for it selects from the newer list, so a delete overtaken by a rename selects a Profile shown; a Create that succeeds or fails after a newer one leaves the form and its error to that one, though an older Create's or rename's failure still shows once the newer one has closed its form without an error of its own, waiting while that form is up; a newer action on the page cancels an older one's navigation, so a double tap on a phone opens one history entry, a create doesn't open its Profile over one picked meanwhile and a delete doesn't step back off one picked meanwhile; a hidden field kept with older refused text resends nothing once a newer save commits; a save's result counts only while no newer save for that Profile has started, from any mount, and a field mounted later waits on a save still out before a rename or delete goes on; Try again is off while an action has the field locked; a create or rename from the Settings picker lets the page keep refusals for that name again; and Profile names are matched as own keys, so one named constructor is like any other."
     },
     {
       "id": "profiles.override",
@@ -7600,6 +7602,36 @@
         "web/src/lib/sidebarView.ts"
       ],
       "notes": "The list options button is a plain sliders icon with no dot, neutral rather than amber while its menu is open. Its accessible name and tooltip say the view, such as \"List options: grouped, sorted by name\", naming a plugin sort by its label; on a 320px phone a long label wraps inside the viewport. Each current choice in the menu carries a ✓, a plugin sort included. The heading above the list reads Sessions under either grouping. #6448."
+    },
+    {
+      "id": "settings.theme-swatch-grid",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": [
+        "tests/settings-theme-page.spec.ts",
+        "src/components/__tests__/ThemeSwatchGrid.test.tsx",
+        "src/components/settings/__tests__/customWidgets.test.tsx",
+        "src/components/__tests__/SettingsView.themeSave.test.tsx"
+      ],
+      "components": [
+        "web/src/components/ThemeSwatchGrid.tsx",
+        "web/src/lib/themeSwatches.ts",
+        "web/src/components/settings/customWidgets.tsx",
+        "web/src/components/settings/SchemaSection.tsx"
+      ],
+      "notes": "Settings › Theme picks the theme from a radio group of swatches, one per theme the Daemon lists, each split between that theme's surface-900 and brand-500 from its /api/themes/{name} projection (fetched once per theme per visit to Theme, so a palette a plugin update changed under the same name shows on the next visit; a failed fetch retries on the next mount), with the theme's label under it. A label breaks only after a hyphen, in at most two lines for the built-in names at phone (375px and 390px, three columns) and desktop widths, a part breaks inside only when it alone is wider than its cell, and each radio's accessible name is the whole theme name. A swatch keeps its size while its colors load. Tab reaches only the checked swatch (the first when none matches) and shows a focus ring, and the next Tab leaves the group; the arrow keys and Home/End move and pick, wrapping at the ends, and with Alt, Ctrl or Meta held are left to the browser (Back is Alt+Left or Cmd+Left); a click on the checked swatch does nothing. Until a theme is picked, the painted theme shows as checked. A pick writes /api/theme and repaints the page only after the save succeeds. The grid takes no Settings props, so onboarding can reuse it."
+    },
+    {
+      "id": "settings.every-profile-chip",
+      "kind": "vitest",
+      "risk": "low",
+      "specs": [
+        "src/components/__tests__/SettingsView.themeSave.test.tsx",
+        "src/components/settings/__tests__/settingsRoutes.test.ts",
+        "tests/settings-theme-page.spec.ts"
+      ],
+      "components": ["web/src/components/SettingsView.tsx", "web/src/components/settings/settingsRoutes.ts"],
+      "notes": "A Settings page that opts in (everyProfile on its route; only Theme so far) shows a dashed Every Profile chip with '<Page> can't be customized per Profile.' in place of the Profile picker while every field it shows is global-only, and the picker otherwise; a page that hasn't opted in never shows the chip; CityHall shows neither (table in settingsRoutes.test.ts). Theme also shows its intro line. Layout renders the Layout fields of any section, so theme.idle_decay_minutes (web_tab layout, Terminal app only) shows and saves to the selected Profile there, and Theme no longer shows it or the picker."
     }
   ]
 }

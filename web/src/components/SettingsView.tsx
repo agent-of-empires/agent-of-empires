@@ -1,6 +1,7 @@
 /* eslint-disable react-refresh/only-export-components */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { NavigationType } from "react-router-dom";
+import { Users } from "lucide-react";
 import { CARD, CAPTION, PHONE_BANNER_CARD } from "../lib/surfaces";
 
 import { useServerDown } from "../lib/connectionState";
@@ -69,8 +70,10 @@ import {
   fieldsOnTab,
   pageForTabId,
   sectionShownOn,
+  sectionsOnTab,
   settingsPage,
   profileScopedPages,
+  showsEveryProfile,
   tabOf,
   type TabId,
 } from "./settings/settingsRoutes";
@@ -506,6 +509,8 @@ export function SettingsView({
   );
 
   const session = settings?.session ?? {};
+  const sectionValues = (section: string) =>
+    ((settings as Record<string, unknown> | null)?.[section] ?? {}) as Record<string, unknown>;
   const sandbox = settings?.sandbox ?? {};
   const worktree = settings?.worktree ?? {};
   const web = settings?.web ?? {};
@@ -745,6 +750,7 @@ export function SettingsView({
               focusRequest={focusRequest}
               values={settings?.theme ?? {}}
               onSaveField={saveThemeField}
+              onlyFields={fieldsOnTab(schema, "theme", "theme")}
               hideFields={cityhall ? CITYHALL_THEME_HIDDEN : undefined}
             />
             <FontSettings />
@@ -756,16 +762,18 @@ export function SettingsView({
           <div className="space-y-6">
             <div className="space-y-4">
               {schemaGuard() ??
-                (settings && (
-                  <SchemaSection
-                    section="web"
-                    schema={schema}
-                    focusRequest={focusRequest}
-                    values={web}
-                    onSaveField={sendSave}
-                    onlyFields={fieldsOnTab(schema, "web", "layout")}
-                  />
-                ))}
+                (settings &&
+                  sectionsOnTab(schema, "layout").map((section) => (
+                    <SchemaSection
+                      key={section}
+                      section={section}
+                      schema={schema}
+                      focusRequest={focusRequest}
+                      values={sectionValues(section)}
+                      onSaveField={sendSave}
+                      onlyFields={fieldsOnTab(schema, section, "layout")}
+                    />
+                  )))}
               <PanelsSettings />
             </div>
             <div className="space-y-4">
@@ -1044,6 +1052,8 @@ export function SettingsView({
   const introId = introsKnown && isSettingsIntroId(introCandidate) ? introCandidate : null;
   const introFolded = introId !== null && foldedIntros.has(introId);
   const showProfilePicker = !cityhall && profileScopedTabs.includes(activeTab);
+  const showEveryProfile = !cityhall && showsEveryProfile(schema, activeTab);
+  const pageIntro = settingsPage(activeTab).intro;
 
   return (
     // On a wide screen the nav sits on the canvas and the section in a card, as a Session's views do.
@@ -1172,7 +1182,20 @@ export function SettingsView({
                   />
                 </div>
               )}
+              {showEveryProfile && (
+                <div
+                  data-testid="settings-every-profile"
+                  className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[13px]"
+                >
+                  <span className="inline-flex h-8 items-center gap-1.5 rounded-md border border-dashed border-surface-600 px-2.5 text-text-primary">
+                    <Users className="h-3.5 w-3.5 text-text-secondary" aria-hidden />
+                    Every Profile
+                  </span>
+                  <span className="text-text-secondary">{currentTabLabel} can't be customized per Profile.</span>
+                </div>
+              )}
             </div>
+            {pageIntro && <p className="-mt-3 text-[13.5px] leading-normal text-text-secondary">{pageIntro}</p>}
 
             {introId && !introFolded && <SettingsIntro key={introId} id={introId} onFold={() => foldIntro(introId)} />}
             {/* Keying on tab + profileEpoch remounts the content subtree on a
