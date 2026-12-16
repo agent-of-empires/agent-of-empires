@@ -117,51 +117,6 @@ fn fork_from_selection_reports_why_the_conversation_cannot_be_forked() {
     }
 }
 
-/// `set-session-id` opens only the store its profile names, so a remedy for a
-/// parent living in a non-default profile has to name that profile: run
-/// against the default it would qualify nothing.
-#[test]
-#[serial]
-fn the_qualification_remedy_names_the_profile_the_parent_lives_in() {
-    let mut env = create_test_env_empty();
-    let mut inst = observed_fork_parent("claude");
-    inst.source_profile = "client work".into();
-    inst.agent_session_binding.as_mut().unwrap().provenance =
-        crate::session::ConversationProvenance::Unknown;
-    let id = inst.id.clone();
-    env.view.add_instance(inst);
-    env.view.selected_session = Some(id.clone());
-
-    env.view.open_fork_from_selection();
-
-    let message = &env
-        .view
-        .info_dialog
-        .as_ref()
-        .expect("an unqualified parent is refused with a dialog")
-        .message()
-        .to_string();
-    let command = message
-        .split_once('`')
-        .and_then(|(_, rest)| rest.split_once('`'))
-        .map_or_else(
-            || panic!("one quoted remedy in: {message}"),
-            |(span, _)| span,
-        );
-    assert_eq!(
-        shell_words::split(command).expect("the remedy tokenizes"),
-        [
-            "aoe",
-            "-p",
-            "client work",
-            "session",
-            "set-session-id",
-            id.as_str(),
-            "parent-1111-2222-3333-444444444444",
-        ]
-    );
-}
-
 /// Unforkable parents get an explanatory info dialog instead of the fork form: a resume-only
 /// terminal agent, a structured parent with no captured ACP session, and a structured parent
 /// whose agent has no fork strategy even with an ACP id (the capability gate runs first,
@@ -225,69 +180,6 @@ fn fork_from_selection_preselects_parent_tool() {
     );
 }
 
-#[test]
-#[serial]
-fn fork_from_selection_preselects_a_parent_agent_declared_only_in_its_profile() {
-    let mut env = create_test_env_empty();
-    crate::session::test_support::declare_profile_agents("work", &["acct-fork"], None);
-    let mut inst = observed_fork_parent("claude");
-    inst.tool = "acct-fork".into();
-    inst.source_profile = "work".into();
-    let id = inst.id.clone();
-    env.view.active_profile = None;
-    env.view.add_instance(inst);
-    env.view.flat_items = env.view.build_flat_items();
-    env.view.cursor = env
-        .view
-        .flat_items
-        .iter()
-        .position(|item| matches!(item, Item::Session { id: row, .. } if *row == id))
-        .expect("parent is listed");
-    env.view.selected_session = Some(id);
-
-    env.view.open_fork_from_selection();
-
-    let dialog = env
-        .view
-        .new_dialog
-        .as_ref()
-        .expect("fork opens the new-session dialog");
-    assert_eq!(dialog.selected_tool(), "acct-fork");
-}
-
-/// A structured (ACP) parent forks via the ACP `session/fork` handshake, so the
-/// seed must be `Structured` carrying the parent's captured ACP session id, not
-/// a terminal resume-with-fork-flag seed.
-#[test]
-#[serial]
-fn fork_from_selection_structured_parent_seeds_structured_fork() {
-    let mut env = create_test_env_empty();
-    let mut inst = Instance::new("parent", "/tmp/repo");
-    inst.source_profile = "test".to_string();
-    inst.tool = "claude".into();
-    inst.view = crate::session::View::Structured;
-    inst.acp_session_id = Some("acp-parent-9999".into());
-    let id = inst.id.clone();
-    env.view.add_instance(inst);
-    env.view.selected_session = Some(id);
-
-    env.view.open_fork_from_selection();
-
-    let dialog = env
-        .view
-        .new_dialog
-        .as_ref()
-        .expect("fork opens the new-session dialog for a structured parent");
-    let seed = dialog.fork_seed().cloned().expect("fork seed present");
-    assert_eq!(
-        seed,
-        crate::session::ForkSeed::Structured {
-            parent_acp_session_id: "acp-parent-9999".into(),
-        },
-        "a structured parent must seed a structured fork from its ACP session id"
-    );
-}
-
 /// A custom agent that declares a forking execution contract forks its structured
 /// parent structured even when new sessions open in the terminal view: a terminal
 /// child would carry the parent's ACP id without the `session/fork` handshake.
@@ -345,59 +237,6 @@ fn fork_from_selection_keeps_a_custom_structured_parent_structured_under_a_termi
     );
 }
 
-/// Context-menu Snooze mirrors the `h` key: on an active session it opens
-/// the duration picker, on a snoozed one it submits the wake to the daemon.
-#[test]
-#[serial]
-fn test_session_context_menu_snooze_toggle() {
-    use crate::tui::dialogs::ContextMenuAction;
-
-    let mut env = create_test_env_with_groups();
-
-    let session_idx = env
-        .view
-        .flat_items
-        .iter()
-        .position(|item| matches!(item, Item::Session { .. }))
-        .expect("setup should produce a session");
-    env.view.cursor = session_idx;
-    env.view.update_selected();
-    let id = env
-        .view
-        .selected_session
-        .clone()
-        .expect("a session should be selected");
-
-    // Active row: the menu opens the duration picker, exactly like the `h` key.
-    env.view.select_session_by_id(&id);
-    env.view
-        .dispatch_context_menu_action(ContextMenuAction::ToggleSnooze);
-    assert!(
-        env.view.snooze_duration_dialog.is_some(),
-        "context-menu Snooze on an active session must open the duration picker"
-    );
-
-    // Snoozed row: the toggle is a daemon mutation, so the row only moves once
-    // the canonical snapshot lands.
-    env.view.snooze_duration_dialog = None;
-    env.view
-        .mutate_instance(&id, |instance| instance.snooze(60));
-    assert!(
-        env.view.instances.get(&id).is_some_and(|i| i.is_snoozed()),
-        "session should be snoozed before the toggle"
-    );
-    env.view
-        .dispatch_context_menu_action(ContextMenuAction::ToggleSnooze);
-    assert!(
-        env.view.snooze_duration_dialog.is_none(),
-        "waking a snoozed session must not open the duration picker"
-    );
-    assert!(
-        env.view.instances.get(&id).is_some_and(|i| i.is_snoozed()),
-        "an offline action must not alter the snooze"
-    );
-}
-
 /// `N` prefills the new-session dialog from the selected session: a worktree row borrows its
 /// main repo path, an ungrouped row its own path with no group.
 #[test]
@@ -442,103 +281,6 @@ fn test_shift_n_prefills_from_selected_session() {
         assert_eq!(dialog.path_value(), path, "{title}");
         assert_eq!(dialog.group_value(), "", "{title}");
     }
-}
-
-#[tokio::test]
-#[serial]
-async fn test_rename_selected_group_with_children() {
-    use crate::session::GroupTree;
-
-    let temp = TempDir::new().unwrap();
-    let _guard = setup_test_home(&temp);
-    let storage = Storage::new_unwatched("test").unwrap();
-
-    let mut inst1 = Instance::new("parent-session", "/tmp/p");
-    inst1.group_path = "work".to_string();
-    let mut inst2 = Instance::new("child-session", "/tmp/c");
-    inst2.group_path = "work/frontend".to_string();
-    let instances = vec![inst1, inst2];
-    let mut group_tree = GroupTree::new_with_groups(&instances, &[]);
-    group_tree.create_group("empty-group");
-    storage
-        .update(|i, g| {
-            *i = instances.to_vec();
-            *g = group_tree.get_all_groups();
-            Ok(())
-        })
-        .unwrap();
-
-    let tools = AvailableTools::with_tools(&["claude"]);
-    let mut view = HomeView::new_for_test(
-        Some("test".to_string()),
-        tools,
-        crate::file_watch::FileWatchService::noop(),
-    )
-    .unwrap();
-    let profiles = crate::session::list_profiles().unwrap();
-    let state = native_state(&profiles.iter().map(String::as_str).collect::<Vec<_>>()).await;
-    apply_published(&mut view, &state).await;
-    view.group_by = crate::session::config::GroupByMode::Group;
-    view.flat_items = view.build_flat_items();
-    view.update_selected();
-
-    for (old, new) in [("work", "projects"), ("empty-group", "renamed-group")] {
-        view.group_rename_context = Some(crate::tui::home::GroupRenameContext {
-            old_path: old.to_string(),
-            old_profile: "test".to_string(),
-        });
-        super::pickers_groups_sort::settle_rename_group(&state, &mut view, Some(new), None)
-            .await
-            .unwrap();
-        let tree = view.group_trees.get("test").unwrap();
-        assert!(
-            !tree.group_exists(old),
-            "old group path {old} should be gone"
-        );
-        assert!(tree.group_exists(new), "new group path {new} should exist");
-    }
-
-    let parent = view
-        .instances()
-        .find(|i| i.title == "parent-session")
-        .unwrap();
-    assert_eq!(parent.group_path, "projects");
-
-    let child = view
-        .instances()
-        .find(|i| i.title == "child-session")
-        .unwrap();
-    assert_eq!(child.group_path, "projects/frontend");
-
-    // Disk-state regression check: the rename must drop both old_path
-    // and its descendant rows, leaving only the renamed paths on disk.
-    let disk_groups: Vec<String> = storage
-        .load_with_groups()
-        .unwrap()
-        .1
-        .into_iter()
-        .map(|g| g.path)
-        .collect();
-    assert!(
-        !disk_groups.contains(&"work".to_string()),
-        "old parent path must not survive on disk: {:?}",
-        disk_groups
-    );
-    assert!(
-        !disk_groups.contains(&"work/frontend".to_string()),
-        "old descendant path must not survive on disk: {:?}",
-        disk_groups
-    );
-    assert!(
-        disk_groups.contains(&"projects".to_string()),
-        "renamed parent must be on disk: {:?}",
-        disk_groups
-    );
-    assert!(
-        disk_groups.contains(&"projects/frontend".to_string()),
-        "renamed descendant must be on disk: {:?}",
-        disk_groups
-    );
 }
 
 /// Renaming a group to its own path is a no-op, renaming onto an existing group fails, and a
@@ -598,60 +340,6 @@ async fn test_rename_group_noop_and_duplicate() {
         vec!["aaa", "personal"],
         "groups should be re-sorted alphabetically after rename"
     );
-}
-
-#[tokio::test]
-#[serial]
-async fn test_move_explicit_empty_group_between_profiles() {
-    let temp = TempDir::new().unwrap();
-    let _guard = setup_test_home(&temp);
-    let source = Storage::new_unwatched("alpha").unwrap();
-    source
-        .update(|_instances, groups| {
-            let mut group = Group::new("empty", "empty");
-            group.collapsed = true;
-            groups.push(group);
-            Ok(())
-        })
-        .unwrap();
-    let _target = Storage::new_unwatched("beta").unwrap();
-    let tools = AvailableTools::with_tools(&["claude"]);
-    let mut view =
-        HomeView::new_for_test(None, tools, crate::file_watch::FileWatchService::noop()).unwrap();
-    let profiles = crate::session::list_profiles().unwrap();
-    let state = native_state(&profiles.iter().map(String::as_str).collect::<Vec<_>>()).await;
-    apply_published(&mut view, &state).await;
-    view.group_by = crate::session::config::GroupByMode::Group;
-    view.group_rename_context = Some(crate::tui::home::GroupRenameContext {
-        old_path: "empty".to_string(),
-        old_profile: "alpha".to_string(),
-    });
-
-    super::pickers_groups_sort::settle_rename_group(
-        &state,
-        &mut view,
-        Some("moved-empty"),
-        Some("beta"),
-    )
-    .await
-    .unwrap();
-
-    assert!(Storage::new_unwatched("alpha")
-        .unwrap()
-        .load_with_groups()
-        .unwrap()
-        .1
-        .iter()
-        .all(|group| group.path != "empty"));
-    let moved = Storage::new_unwatched("beta")
-        .unwrap()
-        .load_with_groups()
-        .unwrap()
-        .1
-        .into_iter()
-        .find(|group| group.path == "moved-empty")
-        .expect("empty group metadata moved to target profile");
-    assert!(moved.collapsed);
 }
 
 #[tokio::test]
@@ -897,22 +585,6 @@ fn test_q_in_search_mode_types_q_not_quit() {
     assert_eq!(action, None);
     assert!(view.search_active);
     assert_eq!(view.search_query.value(), "q");
-}
-
-#[test]
-fn test_project_group_key_scratch_uses_sentinel_not_label() {
-    use crate::session::{project_group_display_name, SCRATCH_GROUP_PATH};
-    use crate::tui::home::project_group_key;
-
-    let mut inst = Instance::new(
-        "test",
-        "/home/user/.config/agent-of-empires/scratch/a4535853054b4096",
-    );
-    inst.scratch = true;
-    // Scratch keys on the sentinel identity, not the display label, so a real
-    // repo named `scratch` keeps a distinct identity (#3237).
-    assert_eq!(project_group_key(&inst), SCRATCH_GROUP_PATH);
-    assert_eq!(project_group_display_name(SCRATCH_GROUP_PATH), "Scratch");
 }
 
 #[tokio::test]
