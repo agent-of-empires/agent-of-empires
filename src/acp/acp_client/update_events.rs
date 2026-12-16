@@ -5,8 +5,8 @@ use crate::acp::agent_profiles;
 use crate::acp::aoe_meta;
 use crate::acp::approvals::is_destructive;
 use crate::acp::state::{
-    AvailableCommand, ConfigOptionDescriptor, Event, MemoryRecall, Plan, PlanStep, SessionMode,
-    SessionUsage, ToolCall, UsageCost, WorkflowProgress,
+    AvailableCommand, BackgroundTaskStatus, ConfigOptionDescriptor, Event, MemoryRecall, Plan,
+    PlanStep, SessionMode, SessionUsage, ToolCall, UsageCost, WorkflowProgress,
 };
 use agent_client_protocol::schema::MaybeUndefined;
 use agent_client_protocol::v1::schema::{
@@ -53,7 +53,11 @@ pub(super) fn lifecycle_events(lifecycle: &Lifecycle) -> Vec<Event> {
             }),
             RunState::Ended => events.push(Event::BackgroundTaskFinished {
                 task_id: task.id.clone(),
-                status: task.status.map(Into::into),
+                // This end was seen; no status would read as a task that may still run.
+                status: Some(
+                    task.status
+                        .map_or(BackgroundTaskStatus::Completed, Into::into),
+                ),
                 exit_code: task.exit_code,
                 ended_at: None,
             }),
@@ -2181,6 +2185,16 @@ mod tests {
                 if task_id == "b"
         ));
         assert!(matches!(&ended[1], Event::WorkflowRunFinished { run_id } if run_id == "w"));
+        let ended = lifecycle_events(&envelope(json!({
+            "v": 3, "key": "k", "background_task": {"id": "b", "state": "ended"},
+        })));
+        assert!(matches!(
+            &ended[0],
+            Event::BackgroundTaskFinished {
+                status: Some(BackgroundTaskStatus::Completed),
+                ..
+            }
+        ));
         assert!(lifecycle_events(&envelope(json!({"v": 3, "key": "k"}))).is_empty());
     }
 }

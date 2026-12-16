@@ -666,8 +666,14 @@ impl Shared {
             } = &event
             {
                 if !matches!(self.bg_transcript_source, TranscriptSource::Host) {
-                    // Nothing here sees the task end.
-                    if !suppressing && self.event_tx.send(Event::untracked_wait()).await.is_err() {
+                    // Nothing here sees the task end, so it gets no status.
+                    let unseen = Event::BackgroundTaskFinished {
+                        task_id: task_id.clone(),
+                        status: None,
+                        exit_code: None,
+                        ended_at: None,
+                    };
+                    if !suppressing && self.event_tx.send(unseen).await.is_err() {
                         break;
                     }
                     continue;
@@ -693,10 +699,11 @@ impl Shared {
                 }
                 continue;
             }
-            // Only `TaskStop` ends a task here; the tailer publishes the end.
+            // Only `TaskStop` ends a task here; a tailer, if any, publishes the end.
             if let Event::BackgroundTaskFinished { task_id, .. } = &event {
-                self.bg_tasks.stop(task_id);
-                continue;
+                if self.bg_tasks.stop(task_id) || suppressing {
+                    continue;
+                }
             }
             update_tool_context_cache(
                 &self.tool_context_cache,
@@ -829,50 +836,78 @@ mod tests {
         user_chunk_events(shared, event_rx, local_prompt_signals).await
     }
 
+    /// Nothing sees the task end, so only its own stop may end it, and no monitor is shown.
     #[tokio::test]
-    async fn a_background_task_in_a_sandbox_is_a_wait_with_no_known_end() {
+    async fn a_background_task_in_a_sandbox_has_no_seen_end_until_it_is_stopped() {
+        use crate::acp::state::{AcpState, BackgroundTaskStatus};
         let (mut shared, mut event_rx) = echo_shared(false);
         shared.bg_transcript_source = TranscriptSource::Container {
             runtime: "docker",
             container: "box".into(),
         };
-        let mut launch = agent_client_protocol::v1::schema::ToolCallUpdate::new(
-            "tc-1",
-            agent_client_protocol::v1::schema::ToolCallUpdateFields::new(),
-        );
-        launch.meta = serde_json::json!({"claudeCode": {
-            "toolName": "Workflow",
-            "toolResponse": {"status": "async_launched", "taskId": "w1", "runId": "r1"},
-        }})
-        .as_object()
-        .cloned();
-        shared
-            .handle_notification(
-                Admitted {
-                    notification: SessionNotification::new(
-                        "native",
-                        SessionUpdate::ToolCallUpdate(launch),
-                    ),
-                    from_child: false,
-                    announced: false,
-                    delegation: None,
-                },
-                true,
-            )
-            .await;
-        drop(shared);
-        let mut waits = 0;
-        while let Some(event) = event_rx.recv().await {
-            assert!(!matches!(event, Event::BackgroundTaskStarted { .. }));
-            waits += usize::from(matches!(
-                event,
-                Event::MonitorArmed {
-                    timeout_ms: None,
-                    ..
-                }
-            ));
+        for meta in [
+            serde_json::json!({
+                "toolName": "Workflow",
+                "toolResponse": {"status": "async_launched", "taskId": "w1", "runId": "r1"},
+            }),
+            serde_json::json!({
+                "toolName": "TaskStop",
+                "toolResponse": {"message": "Successfully stopped task: w1", "task_id": "w1"},
+            }),
+        ] {
+            let mut update = agent_client_protocol::v1::schema::ToolCallUpdate::new(
+                "tc-1",
+                agent_client_protocol::v1::schema::ToolCallUpdateFields::new(),
+            );
+            update.meta = serde_json::json!({ "claudeCode": meta })
+                .as_object()
+                .cloned();
+            shared
+                .handle_notification(
+                    Admitted {
+                        notification: SessionNotification::new(
+                            "native",
+                            SessionUpdate::ToolCallUpdate(update),
+                        ),
+                        from_child: false,
+                        announced: false,
+                        delegation: None,
+                    },
+                    true,
+                )
+                .await;
         }
-        assert_eq!(waits, 1);
+        drop(shared);
+        let mut state = AcpState::default();
+        let armed = Event::MonitorArmed {
+            description: Some("ci".into()),
+            timeout_ms: None,
+        };
+        state.apply_event(1, armed).unwrap();
+        let mut ends = Vec::new();
+        let mut seq = 1;
+        while let Some(event) = event_rx.recv().await {
+            if let Event::BackgroundTaskFinished {
+                task_id, status, ..
+            } = &event
+            {
+                ends.push((task_id.clone(), *status));
+            }
+            seq += 1;
+            state.apply_event(seq, event).unwrap();
+        }
+        assert_eq!(
+            ends,
+            [
+                ("w1".to_string(), None),
+                ("w1".to_string(), Some(BackgroundTaskStatus::Stopped)),
+            ]
+        );
+        assert!(state.background_tasks.is_empty());
+        assert_eq!(
+            state.armed_monitor.and_then(|m| m.description).as_deref(),
+            Some("ci")
+        );
     }
 
     #[tokio::test]

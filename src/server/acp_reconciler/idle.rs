@@ -611,7 +611,11 @@ mod tests {
         })
         .await
         .expect("the reaper decides to stop the worker");
-        assert!(sup.publish_if_seq(id, &Event::untracked_wait(), 1));
+        let armed = Event::MonitorArmed {
+            description: None,
+            timeout_ms: None,
+        };
+        assert!(sup.publish_if_seq(id, &armed, 1));
         drop(rows);
         reaper.await.unwrap();
 
@@ -736,12 +740,17 @@ mod tests {
             workflow: None,
             started_at: None,
         };
-        let finished = Event::BackgroundTaskFinished {
+        let unlimited = Event::MonitorArmed {
+            description: None,
+            timeout_ms: None,
+        };
+        let finished = |status| Event::BackgroundTaskFinished {
             task_id: "t".into(),
-            status: None,
+            status,
             exit_code: None,
             ended_at: None,
         };
+        let completed = Some(crate::acp::state::BackgroundTaskStatus::Completed);
         let end = || stopped("end_turn");
         let reply = Event::AgentMessageChunk {
             text: "done".into(),
@@ -755,7 +764,7 @@ mod tests {
             (UNREADABLE, vec![monitor(1), end()], 60, false),
             (
                 "a monitor with no known end",
-                vec![Event::untracked_wait(), end()],
+                vec![unlimited, end()],
                 60,
                 false,
             ),
@@ -780,9 +789,22 @@ mod tests {
             ),
             (
                 "background command answered with text",
-                vec![arm, start, end(), finished, reply, stopped("agent_idle")],
+                vec![
+                    arm.clone(),
+                    start.clone(),
+                    end(),
+                    finished(completed),
+                    reply,
+                    stopped("agent_idle"),
+                ],
                 60,
                 true,
+            ),
+            (
+                "background command nothing saw end",
+                vec![arm, start, finished(None), end()],
+                60,
+                false,
             ),
         ];
         for (name, events, process_age, reaped) in cases {

@@ -193,17 +193,21 @@ impl ActiveTasks {
         self.lock().is_empty()
     }
 
-    /// Ends `task_id` because `TaskStop` killed it. A following tailer
-    /// publishes the end itself; with none, the stop is kept for the resumed
-    /// tailer that registers next.
-    pub(crate) fn stop(&self, task_id: &str) {
+    /// Ends `task_id` because `TaskStop` killed it. Returns whether a tailer
+    /// follows it and publishes the end; with none, the stop is kept for the
+    /// resumed tailer that registers next.
+    pub(crate) fn stop(&self, task_id: &str) -> bool {
         match self.lock().get(task_id) {
-            Some(owner) => owner.stop.cancel(),
+            Some(owner) => {
+                owner.stop.cancel();
+                true
+            }
             None => {
                 self.stopped_early
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .insert(task_id.to_string());
+                false
             }
         }
     }
@@ -338,9 +342,6 @@ impl TaskTailer {
                         ended_at: end.map(|e| e.ended_at),
                     })
                     .await;
-                if end.is_none() {
-                    let _ = tx.send(Event::untracked_wait()).await;
-                }
             }
         }))
     }
@@ -1244,7 +1245,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_task_that_cannot_be_followed_leaves_a_wait_with_no_known_end() {
+    async fn a_task_that_cannot_be_followed_ends_without_a_status_or_a_monitor() {
         let mut f = fixture("{}\n");
         std::fs::remove_file(&f.transcript).unwrap();
         f.spawn(TailerStart::Live).await;
@@ -1252,13 +1253,8 @@ mod tests {
             f.next().await,
             Event::BackgroundTaskFinished { status: None, .. }
         ));
-        assert!(matches!(
-            f.next().await,
-            Event::MonitorArmed {
-                timeout_ms: None,
-                ..
-            }
-        ));
+        f.drop_sender();
+        assert!(f.rx.recv().await.is_none(), "nothing else is published");
     }
 
     /// Tracking gives up (no transcript) while the run's journal is still

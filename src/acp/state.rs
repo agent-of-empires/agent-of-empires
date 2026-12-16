@@ -447,14 +447,6 @@ impl Event {
             cause: None,
         }
     }
-
-    /// The agent waits for something whose end nothing reports.
-    pub(crate) fn untracked_wait() -> Self {
-        Self::MonitorArmed {
-            description: None,
-            timeout_ms: None,
-        }
-    }
 }
 
 /// Why aoe refused a session whose adapter failed the compatibility check
@@ -1238,7 +1230,8 @@ pub enum Event {
     /// A background task reached a terminal state.
     BackgroundTaskFinished {
         task_id: String,
-        /// Absent in older logs, read as `Completed`.
+        /// `None` when nothing saw the end, so the task may still run, and in older logs.
+        /// Clients show it as `Completed`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         status: Option<BackgroundTaskStatus>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

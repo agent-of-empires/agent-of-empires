@@ -218,7 +218,8 @@ impl EventStore {
 }
 
 /// What the agent process may still be woken by. Beside the log, so replay retention cannot
-/// drop a live wait. `due_at` is NULL while the end is unknown.
+/// drop a live wait. `due_at` is NULL while the end is unknown; `owner` is the background
+/// task a wait stands for.
 pub(super) const WAITS_TABLE: &str = "acp_waits";
 
 /// How long a session must be quiet before a wait with an unknown end is given up.
@@ -232,6 +233,7 @@ pub(super) fn ensure_waits(conn: &Connection) -> rusqlite::Result<()> {
             armed_at   INTEGER NOT NULL,
             timeout_ms INTEGER,
             due_at     INTEGER,
+            owner      TEXT,
             PRIMARY KEY (session_id, seq)
         ) WITHOUT ROWID"
     ))
@@ -246,6 +248,7 @@ pub(super) fn track_waits(
     event: &Event,
     now_ms: i64,
 ) -> rusqlite::Result<()> {
+    let mut owner = None;
     let (timeout_ms, due_at) = match event {
         Event::MonitorArmed {
             timeout_ms: Some(0),
@@ -256,6 +259,23 @@ pub(super) fn track_waits(
             None,
         ),
         Event::WakeupScheduled { at, .. } => (None, Some(at.as_millis())),
+        // Nothing saw this task end, so it may still run.
+        Event::BackgroundTaskFinished {
+            task_id,
+            status: None,
+            ..
+        } => {
+            owner = Some(task_id);
+            (None, None)
+        }
+        Event::BackgroundTaskFinished { task_id, .. } => {
+            return conn
+                .execute(
+                    &format!("DELETE FROM {WAITS_TABLE} WHERE session_id = ?1 AND owner = ?2"),
+                    params![session_id, task_id],
+                )
+                .map(drop);
+        }
         Event::Stopped { .. } => {
             return conn
                 .execute(
@@ -277,27 +297,28 @@ pub(super) fn track_waits(
         }
         _ => return Ok(()),
     };
-    // Only the newest wait with no known end matters.
+    // Only an owner's newest wait with no known end matters.
     conn.execute(
         &format!(
             "DELETE FROM {WAITS_TABLE}
              WHERE session_id = ?1
                AND (due_at + ?2 <= ?3
-                    OR (?4 AND due_at IS NULL AND timeout_ms IS NULL))"
+                    OR (?4 AND due_at IS NULL AND timeout_ms IS NULL AND owner IS ?5))"
         ),
         params![
             session_id,
             BACKGROUND_AGENT_STALE_AFTER_MS,
             now_ms,
-            timeout_ms.is_none() && due_at.is_none()
+            timeout_ms.is_none() && due_at.is_none(),
+            owner
         ],
     )?;
     conn.execute(
         &format!(
-            "INSERT INTO {WAITS_TABLE} (session_id, seq, armed_at, timeout_ms, due_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)"
+            "INSERT INTO {WAITS_TABLE} (session_id, seq, armed_at, timeout_ms, due_at, owner)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
         ),
-        params![session_id, seq as i64, now_ms, timeout_ms, due_at],
+        params![session_id, seq as i64, now_ms, timeout_ms, due_at, owner],
     )
     .map(drop)
 }
@@ -311,6 +332,15 @@ mod tests {
         Event::WakeupScheduled {
             at: Timestamp::now() + crate::time::Duration::seconds(secs_from_now),
             reason: reason.map(Into::into),
+        }
+    }
+
+    fn ended(task_id: &str, status: Option<crate::acp::state::BackgroundTaskStatus>) -> Event {
+        Event::BackgroundTaskFinished {
+            task_id: task_id.into(),
+            status,
+            exit_code: None,
+            ended_at: None,
         }
     }
 
@@ -412,6 +442,11 @@ mod tests {
             description: Some("watch".into()),
             timeout_ms: Some((timeout_min * MIN) as u64),
         };
+        let unlimited = || Event::MonitorArmed {
+            description: None,
+            timeout_ms: None,
+        };
+        let stop = Some(crate::acp::state::BackgroundTaskStatus::Stopped);
         let background_bash = || Event::MonitorArmed {
             description: None,
             timeout_ms: Some(0),
@@ -517,15 +552,47 @@ mod tests {
             ),
             (
                 "an unknown end, a working day later",
-                vec![(600, Event::untracked_wait()), (600, end())],
+                vec![(600, unlimited()), (600, end())],
                 6000,
                 true,
             ),
             (
                 "an unknown end, after a quiet day",
-                vec![(1500, Event::untracked_wait()), (1441, end())],
+                vec![(1500, unlimited()), (1441, end())],
                 6000,
                 false,
+            ),
+            (
+                "a task nothing saw end",
+                vec![(600, ended("a", None)), (600, end())],
+                6000,
+                true,
+            ),
+            (
+                "a task stopped after that",
+                vec![(600, ended("a", None)), (9, ended("a", stop)), (9, end())],
+                6000,
+                false,
+            ),
+            (
+                "a stop of another task",
+                vec![
+                    (600, ended("a", None)),
+                    (600, ended("b", None)),
+                    (9, ended("b", stop)),
+                ],
+                6000,
+                true,
+            ),
+            (
+                "a stopped task beside a monitor",
+                vec![
+                    (600, unlimited()),
+                    (600, ended("a", None)),
+                    (9, ended("a", stop)),
+                ],
+                6000,
+                true,
             ),
             (
                 "switched",
