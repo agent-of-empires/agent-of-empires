@@ -1926,7 +1926,7 @@ pub(super) fn collect_descendant_pids(
 pub(super) fn processes_matching(
     env_needles: &[String],
     cmdline_needles: &[Option<String>],
-    executable_needles: &[Option<String>],
+    executable_needles: &[Vec<String>],
 ) -> Vec<bool> {
     let n = env_needles.len();
     let mut found = vec![false; n];
@@ -1954,22 +1954,20 @@ pub(super) fn processes_matching(
                 .as_deref()
                 .is_some_and(|s| !s.is_empty() && line.contains(s));
             let command_end = env_position.unwrap_or(tokens.len());
-            let executable_hit = executable_needles[i].as_deref().is_some_and(|needle| {
+            let executable_hit = executable_needles[i].iter().any(|needle| {
                 !needle.is_empty()
                     && tokens[..command_end].iter().any(|token| {
                         std::path::Path::new(token)
                             .file_name()
                             .and_then(|value| value.to_str())
-                            == Some(needle)
+                            == Some(needle.as_str())
                     })
             });
             let has_env = !env_needles[i].is_empty();
             let has_cmd = cmdline_needles[i]
                 .as_deref()
                 .is_some_and(|value| !value.is_empty());
-            let has_executable = executable_needles[i]
-                .as_deref()
-                .is_some_and(|value| !value.is_empty());
+            let has_executable = executable_needles[i].iter().any(|value| !value.is_empty());
             let matched = (has_env || has_cmd || has_executable)
                 && (!has_env || env_hit)
                 && (!has_cmd || cmd_hit)
