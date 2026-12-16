@@ -774,6 +774,8 @@ pub(super) struct PendingExtensionDecision {
     pub(super) is_update: bool,
     /// False when the user skipped, so only an install reports an outcome.
     pub(super) installed: bool,
+    /// Creation waits for the answer so the first session sees the files.
+    pub(super) data: NewSessionData,
 }
 
 /// A one-click start to repeat once the runtime accepts its blocked Session's Trash.

@@ -140,6 +140,7 @@ impl HomeView {
                         }
                     }
                 }
+                self.continue_creation_after_extension(pending.data);
             }
         }
         changed

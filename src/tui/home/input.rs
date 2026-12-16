@@ -1849,22 +1849,14 @@ impl HomeView {
                     // Skipping is an answer, not a cancelled session.
                     DialogResult::Cancel => {
                         self.extension_install_dialog = None;
-                        if let Some(data) = &data {
-                            self.record_extension_skip(&offer, data);
-                        }
                         if let Some(data) = data {
-                            self.pending_dialog_click_action =
-                                self.maybe_confirm_volume_ignores_globs(data);
+                            self.record_extension_skip(&offer, data);
                         }
                     }
                     DialogResult::Submit(_) => {
                         self.extension_install_dialog = None;
-                        if let Some(data) = &data {
-                            self.install_companion_extension(&offer, data);
-                        }
                         if let Some(data) = data {
-                            self.pending_dialog_click_action =
-                                self.maybe_confirm_volume_ignores_globs(data);
+                            self.install_companion_extension(&offer, data);
                         }
                     }
                 }
@@ -2866,15 +2858,13 @@ impl HomeView {
                 DialogResult::Cancel => {
                     self.extension_install_dialog = None;
                     if let Some(data) = self.pending_extension_install_data.take() {
-                        self.record_extension_skip(&offer, &data);
-                        return self.maybe_confirm_volume_ignores_globs(data);
+                        self.record_extension_skip(&offer, data);
                     }
                 }
                 DialogResult::Submit(_) => {
                     self.extension_install_dialog = None;
                     if let Some(data) = self.pending_extension_install_data.take() {
-                        self.install_companion_extension(&offer, &data);
-                        return self.maybe_confirm_volume_ignores_globs(data);
+                        self.install_companion_extension(&offer, data);
                     }
                 }
             }
@@ -8468,17 +8458,18 @@ impl HomeView {
     pub(super) fn install_companion_extension(
         &mut self,
         offer: &crate::daemon::AgentExtensionOffer,
-        data: &NewSessionData,
+        data: NewSessionData,
     ) {
         self.pending_extension_decision = Some(PendingExtensionDecision {
             result: crate::tui::companion_extension::submit_decision(extension_decision(
                 offer,
-                data,
+                &data,
                 crate::daemon::AgentExtensionAction::Install,
             )),
             display_name: offer.display_name.clone(),
             is_update: offer.is_update,
             installed: true,
+            data,
         });
     }
 
@@ -8486,17 +8477,18 @@ impl HomeView {
     pub(super) fn record_extension_skip(
         &mut self,
         offer: &crate::daemon::AgentExtensionOffer,
-        data: &NewSessionData,
+        data: NewSessionData,
     ) {
         self.pending_extension_decision = Some(PendingExtensionDecision {
             result: crate::tui::companion_extension::submit_decision(extension_decision(
                 offer,
-                data,
+                &data,
                 crate::daemon::AgentExtensionAction::Skip,
             )),
             display_name: offer.display_name.clone(),
             is_update: false,
             installed: false,
+            data,
         });
     }
 

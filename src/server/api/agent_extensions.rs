@@ -76,8 +76,14 @@ pub async fn agent_extension_offer(
             query.inherited_tool.as_deref(),
             &config,
         );
+        let sandboxed = match query.sandbox {
+            Some(sandboxed) => sandboxed,
+            None => {
+                super::sessions::default_sandbox(&profile, Path::new(&query.path)).unwrap_or(false)
+            }
+        };
         let Some(extension) =
-            companion_extension::pending_offer(&tool, &config, &profile, query.sandbox)
+            companion_extension::pending_offer(&tool, &config, &profile, sandboxed)
         else {
             return Ok(None);
         };
@@ -132,10 +138,9 @@ pub async fn decide_agent_extension(
             crate::daemon::ApiErrorCode::AgentExtensionBusy,
             "another plugin operation is running; inspect its outcome before retrying",
         ),
-        Ok(Err(DecisionError::Refused(message))) => super::text_error_with_code_header(
-            crate::daemon::ApiErrorCode::AgentExtensionRefused,
-            message,
-        ),
+        Ok(Err(DecisionError::Refused(message))) => {
+            api_error_with_code_header(crate::daemon::ApiErrorCode::AgentExtensionRefused, message)
+        }
         Ok(Err(DecisionError::Other(error))) => api_error(
             StatusCode::BAD_REQUEST,
             "companion_extension_error",

@@ -2288,8 +2288,9 @@ pub struct AgentExtensionOfferQuery {
     pub profile: String,
     #[serde(default)]
     pub path: String,
-    #[serde(default)]
-    pub sandbox: bool,
+    /// Omitted when the Daemon should resolve the Session's sandbox setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<bool>,
     /// The agent a fork inherits from its source, when there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inherited_tool: Option<String>,
