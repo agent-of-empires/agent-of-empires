@@ -251,7 +251,11 @@ async fn sensitive_routes_are_blocked() {
         (Method::GET, "/api/sessions/x/artifacts/shot.png", ""),
         (Method::GET, "/api/sessions/x/queue", ""),
         (Method::POST, "/api/sessions/x/queue", r#"{"text":"hi"}"#),
-        (Method::DELETE, "/api/sessions/x/queue", ""),
+        (
+            Method::PATCH,
+            "/api/sessions/x/queue",
+            r#"{"remove_ids":["a"]}"#,
+        ),
         (
             Method::PATCH,
             "/api/sessions/x/queue/p1",

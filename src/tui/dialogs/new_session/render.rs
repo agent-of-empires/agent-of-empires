@@ -571,6 +571,13 @@ impl NewSessionDialog {
             }
             let line = Line::from(vec![prompt, yes, Span::raw(" "), no]);
             frame.render_widget(Paragraph::new(line), row);
+        } else if let Some(waiting) = &self.waiting_message {
+            frame.render_widget(
+                Paragraph::new(waiting.as_str())
+                    .style(Style::default().fg(theme.waiting))
+                    .wrap(Wrap { trim: true }),
+                chunks[hint_chunk],
+            );
         } else if let Some(error) = &self.error_message {
             let error_text = format!("✗ Error: {}", error);
             let error_paragraph = Paragraph::new(error_text)

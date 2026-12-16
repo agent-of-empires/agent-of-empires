@@ -2144,6 +2144,7 @@ mod tests {
             ("POST", "/api/sessions/missing/acp/config-option"),
             ("POST", "/api/sessions/missing/acp/disable"),
             ("POST", "/api/sessions/missing/queue"),
+            ("PATCH", "/api/sessions/missing/queue"),
             ("PATCH", "/api/sessions/missing/queue/p1"),
             ("POST", "/api/sessions/missing/acp/approvals/n1"),
             ("POST", "/api/sessions/missing/acp/elicitations/n1"),
@@ -2154,7 +2155,6 @@ mod tests {
             ("DELETE", "/api/projects/work"),
             ("DELETE", "/api/suggestions/presets"),
             ("DELETE", "/api/suggestions/mappings"),
-            ("DELETE", "/api/sessions/missing/queue"),
             ("DELETE", "/api/sessions/missing/queue/p1"),
         ];
         const READS: &[&str] = &[

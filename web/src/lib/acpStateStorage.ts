@@ -6,6 +6,8 @@ import type { AcpState } from "./acpTypes";
 export const STORAGE_KEY_PREFIX = "aoe:acp-state:v1:";
 export const PENDING_KEY_PREFIX = "aoe:acp-pending:v1:";
 export const PENDING_DONE_KEY_PREFIX = "aoe:acp-pending-done:v1:";
+// A Clear's replay pause has its own key so another tab's draft edit cannot release it.
+export const QUEUE_CLEAR_PAUSE_KEY_PREFIX = "aoe:acp-queue-clear:v1:";
 export const STATE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 export interface PersistedEntry {

@@ -207,7 +207,13 @@ describe("SessionWizard companion extension offer", () => {
     fireEvent.click(screen.getByTestId("agent-extension-proceed"));
     await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
     expect(decideAgentExtension).toHaveBeenCalledWith(
-      expect.objectContaining({ plugin_id: "acme.omp", tool: "claude", path: "/tmp/proj", action: "install" }),
+      expect.objectContaining({
+        plugin_id: "acme.omp",
+        tool: "claude",
+        path: "/tmp/proj",
+        targets: offer.targets,
+        action: "install",
+      }),
     );
   });
 
@@ -223,6 +229,42 @@ describe("SessionWizard companion extension offer", () => {
     fireEvent.click(screen.getByText("Skip"));
     await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
     expect(decideAgentExtension).toHaveBeenCalledWith(expect.objectContaining({ action: "skip" }));
+  });
+
+  it("keeps the offer open after an elevation refusal and installs on retry", async () => {
+    vi.mocked(fetchAgentExtensionOffer).mockResolvedValueOnce({ ok: true, offer });
+    vi.mocked(decideAgentExtension)
+      .mockResolvedValueOnce({ ok: false, code: "elevation_required", message: "Confirm your passphrase" })
+      .mockResolvedValueOnce({ ok: true });
+    renderWizard();
+
+    await launch();
+
+    expect(await screen.findByText("Claude companion extension")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("agent-extension-proceed"));
+    expect(await screen.findByTestId("agent-extension-notice")).toBeTruthy();
+    expect(screen.getByText("Claude companion extension")).toBeTruthy();
+    expect(createSession).not.toHaveBeenCalled();
+    expect((screen.getByTestId("agent-extension-proceed") as HTMLButtonElement).disabled).toBe(false);
+
+    fireEvent.click(screen.getByTestId("agent-extension-proceed"));
+    await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+    expect(decideAgentExtension).toHaveBeenCalledTimes(2);
+  });
+
+  it("treats Escape as Skip and still creates the session", async () => {
+    vi.mocked(fetchAgentExtensionOffer).mockResolvedValueOnce({ ok: true, offer });
+    vi.mocked(decideAgentExtension).mockResolvedValueOnce({ ok: true });
+    renderWizard();
+
+    await launch();
+
+    expect(await screen.findByText("Claude companion extension")).toBeTruthy();
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+    expect(decideAgentExtension).toHaveBeenCalledWith(
+      expect.objectContaining({ action: "skip", targets: offer.targets }),
+    );
   });
 });
 
