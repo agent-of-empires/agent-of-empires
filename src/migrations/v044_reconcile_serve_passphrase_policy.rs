@@ -76,7 +76,7 @@ pub(super) fn validate_record_schema(
     object: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<()> {
     let schema = object.get("schema").and_then(serde_json::Value::as_u64);
-    let supported = u64::from(crate::cli::serve::SERVE_LAUNCH_SCHEMA);
+    let supported = u64::from(crate::daemon::serve_launch::SERVE_LAUNCH_SCHEMA);
     anyhow::ensure!(
         schema.is_some_and(|schema| (1..=supported).contains(&schema)),
         UnsupportedLaunchSchema(schema)
@@ -117,7 +117,7 @@ fn is_migrated(object: &serde_json::Map<String, serde_json::Value>) -> bool {
         .get("has_passphrase")
         .is_some_and(serde_json::Value::is_boolean)
         && object.get("schema").and_then(serde_json::Value::as_u64)
-            == Some(u64::from(crate::cli::serve::SERVE_LAUNCH_SCHEMA))
+            == Some(u64::from(crate::daemon::serve_launch::SERVE_LAUNCH_SCHEMA))
 }
 
 fn migrate_records(root: &crate::session::AnchoredDir) -> Result<()> {
@@ -167,7 +167,7 @@ fn migrate_records(root: &crate::session::AnchoredDir) -> Result<()> {
         object.insert("has_passphrase".into(), has_passphrase.into());
         object.insert(
             "schema".into(),
-            u64::from(crate::cli::serve::SERVE_LAUNCH_SCHEMA).into(),
+            u64::from(crate::daemon::serve_launch::SERVE_LAUNCH_SCHEMA).into(),
         );
         if name == "serve.rollback.launch" && (!has_passphrase || current_identity) {
             let credential = serde_json::json!({
@@ -249,7 +249,7 @@ mod tests {
             let temp = tempfile::tempdir()?;
             let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
             let app = crate::session::get_app_dir()?;
-            let valid = serde_json::json!({"schema":crate::cli::serve::SERVE_LAUNCH_SCHEMA,"pid":42,"instance_id":"retained","auth_mode":"token","has_passphrase":true});
+            let valid = serde_json::json!({"schema":crate::daemon::serve_launch::SERVE_LAUNCH_SCHEMA,"pid":42,"instance_id":"retained","auth_mode":"token","has_passphrase":true});
             let peer = if torn == "serve.launch" {
                 "serve.rollback.launch"
             } else {
@@ -372,7 +372,7 @@ mod tests {
             let launch = if version <= 37 {
                 json!({"schema":2,"pid":42,"instance_id":"retained-instance","auth_mode":"token","remote":false})
             } else {
-                json!({"schema":crate::cli::serve::SERVE_LAUNCH_SCHEMA,"pid":42,"instance_id":"retained-instance","auth_mode":"token","remote":false,"has_passphrase":true})
+                json!({"schema":crate::daemon::serve_launch::SERVE_LAUNCH_SCHEMA,"pid":42,"instance_id":"retained-instance","auth_mode":"token","remote":false,"has_passphrase":true})
             };
             for name in ["serve.launch", "serve.rollback.launch"] {
                 fs::write(app.join(name), serde_json::to_vec(&launch)?)?;
@@ -482,7 +482,7 @@ mod tests {
                 fs::write(app.join(".schema_version"), "43")?;
                 let old = json!({"schema":2,"pid":42,"instance_id":"retained-instance","auth_mode":auth,"remote":false});
                 let mut current = old.clone();
-                current["schema"] = json!(crate::cli::serve::SERVE_LAUNCH_SCHEMA);
+                current["schema"] = json!(crate::daemon::serve_launch::SERVE_LAUNCH_SCHEMA);
                 current["has_passphrase"] = json!(protected);
                 fs::write(
                     app.join("serve.launch"),
@@ -536,7 +536,7 @@ mod tests {
             let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
             let app = crate::session::get_app_dir()?;
             fs::write(app.join(".schema_version"), version.to_string())?;
-            let committed = json!({"schema":crate::cli::serve::SERVE_LAUNCH_SCHEMA,"pid":42,"instance_id":"committed","auth_mode":"token","has_passphrase":true}).to_string();
+            let committed = json!({"schema":crate::daemon::serve_launch::SERVE_LAUNCH_SCHEMA,"pid":42,"instance_id":"committed","auth_mode":"token","has_passphrase":true}).to_string();
             fs::write(app.join("serve.launch"), &committed)?;
             fs::write(app.join("serve.rollback.launch"), "not JSON")?;
             fs::write(
@@ -601,7 +601,7 @@ mod tests {
         let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
         let app = crate::session::get_app_dir()?;
         fs::write(app.join(".schema_version"), "43")?;
-        let current = json!({"schema":crate::cli::serve::SERVE_LAUNCH_SCHEMA,"pid":42,"instance_id":"current","auth_mode":"none","has_passphrase":false});
+        let current = json!({"schema":crate::daemon::serve_launch::SERVE_LAUNCH_SCHEMA,"pid":42,"instance_id":"current","auth_mode":"none","has_passphrase":false});
         let rollback = json!({"schema":2,"pid":99,"instance_id":"unrelated","auth_mode":"token","remote":false});
         fs::write(app.join("serve.launch"), current.to_string())?;
         fs::write(app.join("serve.rollback.launch"), rollback.to_string())?;

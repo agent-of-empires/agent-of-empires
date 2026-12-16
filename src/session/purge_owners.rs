@@ -1304,7 +1304,8 @@ mod tests {
                     "read_only": false, "remote": false, "tunnel_name": null, "tunnel_url": null,
                     "no_tailscale": true,
                 });
-                let _: crate::cli::serve::ServeLaunch = serde_json::from_value(launch.clone())?;
+                let _: crate::daemon::serve_launch::ServeLaunch =
+                    serde_json::from_value(launch.clone())?;
                 let launch_bytes = serde_json::to_vec_pretty(&launch)?;
                 for name in ["serve.launch", "serve.rollback.launch"] {
                     std::fs::write(root.join(name), &launch_bytes)?;

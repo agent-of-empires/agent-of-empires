@@ -7,6 +7,7 @@ pub(crate) mod lifecycle;
 pub mod live;
 mod runtime;
 mod runtime_connection;
+pub(crate) mod serve_launch;
 pub(crate) mod websocket;
 
 pub use host_transport::{local_unix_client, local_unix_endpoint};
