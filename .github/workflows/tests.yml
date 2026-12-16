@@ -113,13 +113,19 @@ jobs:
       - uses: taiki-e/install-action@v2.90.11
         with:
           tool: cargo-nextest
+      # Both runner images ship these. Installing only what is missing keeps the
+      # job independent of the package servers.
       - name: Install runtime test prerequisites
-        run: sudo apt-get update && sudo apt-get install -y tmux jq python3
+        run: |
+          dpkg -s tmux jq python3 >/dev/null 2>&1 ||
+            { sudo apt-get update && sudo apt-get install -y tmux jq python3; }
       - name: Check tmux
         run: tmux -V
       - name: Install isolated namespace test prerequisites
         if: matrix.leg == 'core-rest' || matrix.leg == 'web-e2e'
-        run: sudo apt-get install -y bubblewrap iproute2 apparmor
+        run: |
+          dpkg -s bubblewrap iproute2 apparmor >/dev/null 2>&1 ||
+            { sudo apt-get update && sudo apt-get install -y bubblewrap iproute2 apparmor; }
       # RunsOn appends `. /etc/environment` to /etc/profile, so every login shell
       # resets PATH and aoe's login-shell launches lose the e2e stub dirs.
       - name: Keep inherited PATH in login shells
@@ -166,6 +172,7 @@ jobs:
       - name: Install tmux 3.8 for VT revocation
         if: matrix.leg == 'web-e2e' && steps.tmux-vt-cache.outputs.cache-hit != 'true'
         run: |
+          sudo apt-get update
           sudo apt-get install -y build-essential bison libevent-dev libncurses-dev pkg-config
           cd "$RUNNER_TEMP"
           curl -fsSLO --retry 5 --retry-all-errors --retry-delay 3 https://github.com/tmux/tmux/releases/download/3.8/tmux-3.8.tar.gz
@@ -787,7 +794,7 @@ jobs:
         with:
           manifest-key: playwright-live
       - name: Install tmux
-        run: sudo apt-get update && sudo apt-get install -y tmux
+        run: dpkg -s tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }
       # Debug build instead of --release: --release with LTO and
       # codegen-units=1 cost ~6 min on the GitHub runner; debug builds
       # the same binary in ~2 min with no relevant runtime difference
