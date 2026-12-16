@@ -1178,8 +1178,9 @@ pub(super) fn install_pane_rules(registry: &super::PluginRegistry) {
     for plugin in registry.active() {
         for entry in &plugin.manifest.agent_integrations {
             if entry.command.is_none()
-                || reserved_builtin(&entry.tool).is_some()
                 || !launch_declaration_applies(plugin, entry)
+                || (reserved_builtin(&entry.tool).is_some()
+                    && !builtin_accepts_declared_pane_rules(&entry.tool))
             {
                 continue;
             }
@@ -1202,6 +1203,15 @@ pub(super) fn install_pane_rules(registry: &super::PluginRegistry) {
             .map(|(tool, rules)| (tool.to_string(), rules))
             .collect(),
     );
+}
+
+/// A built-in whose own pane read was retired can still take a plugin's declared
+/// rules; built-ins with a core manifest or pane parser keep precedence.
+fn builtin_accepts_declared_pane_rules(tool: &str) -> bool {
+    crate::agents::native_definition(tool).is_some_and(|agent| {
+        !crate::tmux::status_detection::has_builtin_pane_detector(agent)
+            && !crate::tmux::detect::has_manifest(tool)
+    })
 }
 
 fn pane_rule(
@@ -2338,7 +2348,10 @@ sandbox = "{sandbox}"
         declared_agent(registry, "example-helper", std::iter::empty()).unwrap()
     }
 
-    fn pane_rule_plugins(declarations: &[(&str, &str)]) -> Vec<super::super::LoadedPlugin> {
+    fn pane_rule_plugins_for(
+        tool: &str,
+        declarations: &[(&str, &str)],
+    ) -> Vec<super::super::LoadedPlugin> {
         declarations
             .iter()
             .map(|(id, detection)| super::super::LoadedPlugin {
@@ -2350,8 +2363,8 @@ version = "1.0.0"
 api_version = 39
 capabilities = ["session.integration"]
 [[agent_integrations]]
-tool = "helper"
-command = "helper"
+tool = "{tool}"
+command = "{tool}"
 provider_versions = [">=1.0.0"]
 {detection}
 "#
@@ -2366,6 +2379,37 @@ provider_versions = [">=1.0.0"]
                 granted: true,
             })
             .collect()
+    }
+
+    fn pane_rule_plugins(declarations: &[(&str, &str)]) -> Vec<super::super::LoadedPlugin> {
+        pane_rule_plugins_for("helper", declarations)
+    }
+
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn opencode_declared_pane_rules_are_installed_for_the_builtin_tool() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let _registry = super::super::install_test_registry(pane_rule_plugins_for(
+            "opencode",
+            &[(
+                "agent-of-empires.opencode-test",
+                "[agent_integrations.detection]\nmode = \"native_or_pane\"\n\
+                 [[agent_integrations.detection.pane]]\nstatus = \"running\"\ncontains = \"esc to interrupt\"\n",
+            )],
+        ));
+        let plan =
+            crate::tmux::DetectionPlan::for_manifest("pane-rules-test", "opencode", "opencode")
+                .expect("open code pane rules must be reachable after the core detector retires");
+        let detection = plan.detect("esc to interrupt", &crate::tmux::Observation::new("", None));
+        assert_eq!(detection.status, Some(crate::session::Status::Running));
+        assert_eq!(
+            crate::tmux::status_detection::detect_status_from_content_in(
+                "pane-rules-test",
+                "esc to interrupt",
+                "opencode",
+            ),
+            crate::session::Status::Running
+        );
     }
 
     #[test]

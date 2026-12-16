@@ -7,12 +7,15 @@ use super::detect::{
 };
 use super::utils::strip_ansi;
 
-/// Whether a native definition actually reads the pane. A bundled launch fallback
-/// whose detector is the hook-only default reads no pane-derived status.
-fn has_builtin_pane_detector(agent: &crate::agents::AgentDef) -> bool {
+/// Whether a native definition actually reads the pane. Hook-only and native-only
+/// defaults report no pane-derived status.
+pub(crate) fn has_builtin_pane_detector(agent: &crate::agents::AgentDef) -> bool {
     !std::ptr::fn_addr_eq(
         agent.detect_status,
         detect_hook_only_status as fn(&str) -> Status,
+    ) && !std::ptr::fn_addr_eq(
+        agent.detect_status,
+        detect_native_only_status as fn(&str) -> Status,
     )
 }
 
@@ -34,13 +37,16 @@ pub fn detect_status_from_content_in(profile: &str, content: &str, tool: &str) -
     if let Some(agent) = native.filter(|agent| has_builtin_pane_detector(agent)) {
         return (agent.detect_status)(&clean);
     }
-    // A plugin-declared agent, or a launch-only fallback without a pane adapter,
-    // reads through its declared rules while no custom command of that name
-    // replaces the program they describe.
+    // A plugin-declared agent, or a native-only tool whose rules a plugin supplies,
+    // reads through its declared rules while no custom command of that name replaces
+    // the program they describe.
     if detector_applies(profile, tool) {
         return super::detect::declared_detection(tool, &clean)
             .and_then(|detection| detection.status)
             .unwrap_or(Status::Idle);
+    }
+    if let Some(agent) = native {
+        return (agent.detect_status)(&clean);
     }
     Status::Idle
 }
@@ -3222,6 +3228,38 @@ Final prose line.\n";
         assert!(has_pane_detector("pane-rules-test", "omp"));
         assert_eq!(
             detect_status_from_content_in("pane-rules-test", "Working (5s)", "omp"),
+            Status::Running
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn declared_rules_reach_opencode_without_a_native_report() {
+        use crate::tmux::detect::DeclaredRule;
+        let _app = crate::session::test_support::isolate_app_dir();
+        struct RestoreDeclared(Option<Vec<(String, Vec<DeclaredRule>)>>);
+        impl Drop for RestoreDeclared {
+            fn drop(&mut self) {
+                if let Some(previous) = self.0.take() {
+                    crate::tmux::detect::install_declared_pane_rules(previous);
+                }
+            }
+        }
+        let _restore = RestoreDeclared(Some(crate::tmux::detect::declared_pane_rules()));
+        assert_eq!(
+            detect_status_from_content_in("pane-rules-test", "esc to interrupt", "opencode"),
+            Status::Unknown
+        );
+        crate::tmux::detect::install_declared_pane_rules(vec![(
+            "opencode".to_string(),
+            vec![DeclaredRule {
+                status: Status::Running,
+                contains: Some("esc to interrupt".to_string()),
+                regex: None,
+            }],
+        )]);
+        assert_eq!(
+            detect_status_from_content_in("pane-rules-test", "esc to interrupt", "opencode"),
             Status::Running
         );
     }

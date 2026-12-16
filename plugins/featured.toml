@@ -114,11 +114,12 @@ versions = {"0.5.0" = "sha256:a2d718a00808b815ae6f3dcd7b05f6a81fdb6fedf642cb8883
 # 0.1.1 declares `api_version = 21` with `session.integration` for the built-in
 # `opencode` tool and an `aoe_version` floor of `>=1.24.0`, so an older host
 # rejects the manifest in `PluginManifest::from_toml_str` and records a load
-# error while `opencode` keeps its bundled launch and pane detection. The
-# provider extension lives in the same repository but is installed inside
-# OpenCode, so install it first: once approved, this declaration owns status and
-# a session with no report reads as Unknown. Disabling or uninstalling the
-# plugin returns the session to pane detection.
+# error while `opencode` keeps its bundled launch and reads no pane-derived
+# status. The provider extension lives in the same repository but is installed
+# inside OpenCode, so install it first: once approved, this declaration owns
+# status and a session with no report reads as Unknown until an API 39 release
+# supplies `detection.pane` rules. Disabling or uninstalling the plugin returns
+# the session to the fallback's default status.
 #
 # plugin-opencode v0.1.1 @ 84a4049
 [plugins."agent-of-empires.opencode"]
