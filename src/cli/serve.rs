@@ -1050,9 +1050,8 @@ fn complete_rollback_after(result: Result<()>) -> Result<()> {
     Ok(())
 }
 
-async fn rollback_daemon() -> Result<()> {
-    let transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
-    let transaction = migrate_managed_launch(transaction, false).await?;
+/// The retained launch and its passphrase, refused when either half is missing or they differ.
+fn retained_launch() -> Result<(ServeLaunch, Option<String>)> {
     let launch: ServeLaunch = serde_json::from_str(
         &launch_file("serve.rollback.launch")?
             .read()?
@@ -1075,7 +1074,14 @@ async fn rollback_daemon() -> Result<()> {
             && credential.passphrase.is_some() == launch.has_passphrase,
         "Retained credentials do not match the retained launch",
     );
-    let args = rollback_args(&launch, credential.passphrase)?;
+    Ok((launch, credential.passphrase))
+}
+
+async fn rollback_daemon() -> Result<()> {
+    let transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
+    let transaction = migrate_managed_launch(transaction, false).await?;
+    let (launch, passphrase) = retained_launch()?;
+    let args = rollback_args(&launch, passphrase)?;
     validate_launch_args(&launch.profile, &args).await?;
     match daemon_status() {
         DaemonStatus::Verified(pid) => {
@@ -2865,20 +2871,28 @@ async fn replay_managed_launch(
     .await;
     let successor = match replaced {
         Ok(successor) => successor,
-        Err(error) => return Err(report_if_stopped(error).await),
+        Err(error) => {
+            return Err(tokio::task::spawn_blocking(move || report_if_stopped(error)).await?)
+        }
     };
     tracing::info!(target: "serve.lifecycle", old_pid = pid, new_pid = successor.pid, "daemon restarted");
     Ok(successor)
 }
 
 /// Says how to start AoE again when a failed restart left no Daemon behind.
-async fn report_if_stopped(error: anyhow::Error) -> anyhow::Error {
-    match tokio::task::spawn_blocking(daemon_status).await {
-        Ok(DaemonStatus::Absent) => error.context(
-            "The restart failed and AoE is stopped. Start it again with `aoe serve --rollback`",
-        ),
-        _ => error,
+fn report_if_stopped(error: anyhow::Error) -> anyhow::Error {
+    if daemon_status() != DaemonStatus::Absent {
+        return error;
     }
+    // A successor that became ready before it died has already consumed the retained launch.
+    let command = if retained_launch().is_ok() {
+        "aoe serve --rollback"
+    } else {
+        "aoe serve"
+    };
+    error.context(format!(
+        "The restart failed and AoE is stopped. Start it again with `{command}`"
+    ))
 }
 
 fn stale_cleanup_notice(pid: i32, announce: bool) -> Option<&'static str> {
@@ -5032,6 +5046,30 @@ mod tests {
         assert!(launch.read()?.is_none());
         assert!(secret.read()?.is_none());
         assert!(complete_rollback_after(Ok(())).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_stopped_restart_names_rollback_only_while_the_retained_pair_is_usable() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let _app = crate::session::test_support::isolate_app_dir_at(root.path());
+        let transaction = crate::daemon::lifecycle::Transaction::try_acquire()?;
+        let report = || format!("{:#}", report_if_stopped(anyhow::anyhow!("not ready")));
+        let expected = |command: &str| {
+            format!(
+                "The restart failed and AoE is stopped. Start it again with `{command}`: not ready"
+            )
+        };
+
+        retain_rollback_launch(&transaction, &sample_launch(), Some("secret"))?;
+        assert_eq!(report(), expected("aoe serve --rollback"));
+
+        launch_file("serve.rollback.passphrase")?.remove()?;
+        assert_eq!(report(), expected("aoe serve"), "credentials are gone");
+
+        retain_rollback_launch(&transaction, &sample_launch(), Some("secret"))?;
+        complete_rollback_after(Ok(()))?;
+        assert_eq!(report(), expected("aoe serve"), "the pair was consumed");
         Ok(())
     }
 
