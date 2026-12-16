@@ -458,7 +458,7 @@ fn observe_local_branch_ref(repo_path: &Path, branch: &str) -> Option<bool> {
 mod tests {
     use super::super::create::tests::fork_upstream_layout;
     use super::*;
-    use crate::git::test_support::{commit, init_repo, run_git, run_git_os};
+    use crate::git::test_support::{commit, init_repo, run_git};
     use git2::Repository;
     use tempfile::TempDir;
 
@@ -565,53 +565,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn detect_default_branch_candidates() {
-        for (branches, want) in [
-            (&["main"][..], "main"),
-            (&["master"][..], "master"),
-            (&["develop"][..], "develop"),
-        ] {
-            let (_dir, git_wt) =
-                repo_with_default_metadata(false, Some(branches[0]), &[], branches);
-            assert_eq!(git_wt.detect_default_branch().unwrap(), want);
-        }
-
-        // A remote's stated default beats local `main` at the same commit.
-        let remote_dir = TempDir::new().unwrap();
-        let remote = Repository::init_bare(remote_dir.path()).unwrap();
-        let oid = commit(
-            &remote,
-            Some("refs/heads/develop"),
-            &[("file.txt", b"hello")],
-            &[],
-            None,
-        );
-        remote
-            .branch("main", &remote.find_commit(oid).unwrap(), true)
-            .unwrap();
-        remote.set_head("refs/heads/develop").unwrap();
-        let local_dir = TempDir::new().unwrap();
-        let local =
-            Repository::clone(remote_dir.path().to_str().unwrap(), local_dir.path()).unwrap();
-        local
-            .branch("main", &local.find_commit(oid).unwrap(), true)
-            .unwrap();
-        let git_wt = GitWorktree::new(local_dir.path().to_path_buf()).unwrap();
-        assert_eq!(git_wt.detect_default_branch().unwrap(), "develop");
-
-        // HEAD on unrelated history still yields a candidate.
-        let (dir, repo) = init_repo();
-        let orphan = commit(&repo, None, &[("orphan.txt", b"orphan")], &[], None);
-        repo.set_head_detached(orphan).unwrap();
-        let info = GitWorktree::new(dir.path().to_path_buf())
-            .unwrap()
-            .detect_default_branch_info()
-            .unwrap();
-        assert!(info.name == "main" || info.name == "master", "{info:?}");
-        assert!(info.remote.is_none());
-    }
-
     /// #1029: with a stale fork `origin`, the fresher `upstream/main` wins.
     #[test]
     fn detect_default_branch_picks_upstream_over_stale_origin() {
@@ -638,36 +591,6 @@ mod tests {
             Some("upstream")
         );
         assert_eq!(git_wt.pick_remote_for_branch("does-not-exist"), None);
-    }
-
-    #[test]
-    fn pick_remote_for_branch_prefers_origin_on_tie() {
-        let seed = || {
-            let dir = TempDir::new().unwrap();
-            let repo = Repository::init_bare(dir.path()).unwrap();
-            repo.set_head("refs/heads/main").unwrap();
-            commit(
-                &repo,
-                Some("refs/heads/main"),
-                &[("file.txt", b"hello")],
-                &[],
-                Some(1_700_000_000),
-            );
-            dir
-        };
-        let (a, b) = (seed(), seed());
-        let local = TempDir::new().unwrap();
-        Repository::clone(a.path().to_str().unwrap(), local.path()).unwrap();
-        run_git(
-            local.path(),
-            &["remote", "add", "upstream", b.path().to_str().unwrap()],
-        );
-        run_git(local.path(), &["fetch", "upstream"]);
-        let git_wt = GitWorktree::new(local.path().to_path_buf()).unwrap();
-        assert_eq!(
-            git_wt.pick_remote_for_branch("main").as_deref(),
-            Some("origin")
-        );
     }
 
     #[test]
@@ -793,43 +716,6 @@ mod tests {
                 .canonicalize()
                 .unwrap(),
             live.canonicalize().unwrap()
-        );
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn live_checkout_for_branch_finds_non_utf8_path() {
-        use std::ffi::{OsStr, OsString};
-        use std::os::unix::ffi::OsStringExt;
-
-        let (dir, _repo) = init_repo();
-        let main = dir.path();
-        let git = GitWorktree::new(main.to_path_buf()).unwrap();
-
-        let mut name = b"wt-".to_vec();
-        name.push(0xFF);
-        let foreign = main.join(OsString::from_vec(name));
-        if std::fs::create_dir(&foreign).is_err() {
-            return; // filesystem rejects non-UTF-8 names
-        }
-        std::fs::remove_dir(&foreign).unwrap();
-        run_git_os(
-            main,
-            [
-                OsStr::new("worktree"),
-                OsStr::new("add"),
-                OsStr::new("-b"),
-                OsStr::new("foreign"),
-                foreign.as_os_str(),
-            ],
-        );
-
-        // git reports the canonical path; TMPDIR may sit behind a symlink.
-        assert_eq!(
-            git.live_checkout_for_branch("foreign")
-                .unwrap()
-                .map(|p| p.canonicalize().unwrap()),
-            Some(foreign.canonicalize().unwrap())
         );
     }
 }

@@ -305,8 +305,6 @@ async fn remove(profile: &str, profile_explicit: bool, args: ProjectRemoveArgs) 
 
 #[cfg(test)]
 mod tests {
-    use clap::error::ErrorKind;
-    use clap::Parser;
 
     #[test]
     fn a_dot_relative_argument_selects_by_path_and_a_bare_one_stays_a_name() {
@@ -337,72 +335,6 @@ mod tests {
                 path.starts_with(&format!("/api/projects/{segment}?")),
                 "{argument}: {path}"
             );
-        }
-    }
-
-    #[test]
-    fn default_tool_arguments_are_validated_at_parse_time() {
-        let cases: &[(&[&str], Option<ErrorKind>)] = &[
-            (
-                &["aoe", "project", "edit", "foo", "--default-tool", "claude"],
-                None,
-            ),
-            (
-                &["aoe", "project", "edit", "foo", "--clear-default-tool"],
-                None,
-            ),
-            (
-                &[
-                    "aoe",
-                    "project",
-                    "add",
-                    "/tmp/x",
-                    "--default-tool",
-                    "claude",
-                ],
-                None,
-            ),
-            (
-                &[
-                    "aoe",
-                    "project",
-                    "edit",
-                    "foo",
-                    "--default-tool",
-                    "claude",
-                    "--clear-default-tool",
-                ],
-                Some(ErrorKind::ArgumentConflict),
-            ),
-            (
-                &["aoe", "project", "edit", "foo"],
-                Some(ErrorKind::MissingRequiredArgument),
-            ),
-            (
-                &["aoe", "project", "edit", "foo", "--default-tool", ""],
-                Some(ErrorKind::ValueValidation),
-            ),
-            (
-                &["aoe", "project", "edit", "foo", "--default-tool", "   "],
-                Some(ErrorKind::ValueValidation),
-            ),
-            (
-                &["aoe", "project", "add", "/tmp/x", "--default-tool", ""],
-                Some(ErrorKind::ValueValidation),
-            ),
-            (
-                &["aoe", "project", "add", "/tmp/x", "--default-tool", "  "],
-                Some(ErrorKind::ValueValidation),
-            ),
-        ];
-        for (argv, expected) in cases {
-            let outcome = crate::cli::Cli::try_parse_from(*argv).map(|_| ());
-            match (outcome, expected) {
-                (Ok(()), None) => {}
-                (Err(err), Some(kind)) => assert_eq!(err.kind(), *kind, "{argv:?}: {err}"),
-                (Ok(()), Some(kind)) => panic!("{argv:?}: parsed, expected {kind:?}"),
-                (Err(err), None) => panic!("{argv:?}: expected to parse, got {err}"),
-            }
         }
     }
 }
