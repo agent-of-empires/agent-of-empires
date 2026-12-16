@@ -4932,7 +4932,8 @@ fn restart_waits_for_locks_released_shortly_after_the_exit() {
     }
 }
 
-/// Nothing may be signalled for a stop or restart that could not finish afterwards.
+/// Nothing may be signalled for a stop or restart that could not finish afterwards, and the
+/// launch that a rollback restores must stay the one retained before it.
 #[test]
 #[parallel]
 fn an_invalid_lock_file_leaves_the_daemon_running() {
@@ -4942,10 +4943,30 @@ fn an_invalid_lock_file_leaves_the_daemon_running() {
     h.run_cli_ok(&["serve", "--core-only"]);
     let app = app_dir_in(h.home_path());
     let daemon = daemon_pid(&h).expect("the Daemon publishes its PID");
+    let mut retained: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(daemon_launch_path(&h)).expect("read the launch record"),
+    )
+    .expect("parse the launch record");
+    retained["pid"] = 1.into();
+    let credential = serde_json::json!({
+        "pid": 1,
+        "instance_id": retained["instance_id"],
+        "passphrase": null,
+    });
+    let pair = [
+        (app.join("serve.rollback.launch"), retained.to_string()),
+        (
+            app.join("serve.rollback.passphrase"),
+            credential.to_string(),
+        ),
+    ];
+    for (path, content) in &pair {
+        std::fs::write(path, content).expect("retain an earlier launch");
+    }
     for (lock, action) in [
-        ("daemon/lifetime.lock", "--stop"),
-        ("daemon/lifetime.lock", "--restart"),
         ("serve.lock", "--restart"),
+        ("daemon/lifetime.lock", "--restart"),
+        ("daemon/lifetime.lock", "--stop"),
     ] {
         let path = app.join(lock);
         let valid = std::fs::metadata(&path).expect("lock file").permissions();
@@ -4962,6 +4983,14 @@ fn an_invalid_lock_file_leaves_the_daemon_running() {
             "{lock} {action} stopped the Daemon"
         );
         assert_eq!(daemon_pid(&h), Some(daemon), "{lock} {action}");
+        for (path, content) in &pair {
+            assert_eq!(
+                &std::fs::read_to_string(path).expect("read the retained pair"),
+                content,
+                "{lock} {action} replaced {}",
+                path.display()
+            );
+        }
     }
     h.run_cli_ok(&["serve", "--stop"]);
 }

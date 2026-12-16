@@ -1007,7 +1007,7 @@ struct RollbackPassphrase<S> {
 }
 
 fn retain_rollback_launch(
-    _transaction: &crate::daemon::lifecycle::Transaction,
+    transaction: &crate::daemon::lifecycle::Transaction,
     launch: &ServeLaunch,
     passphrase: Option<&str>,
 ) -> Result<()> {
@@ -1015,6 +1015,14 @@ fn retain_rollback_launch(
         launch.has_passphrase == passphrase.is_some(),
         "Incomplete rollback credentials"
     );
+    // An invalid lock refuses the replacement, so the pair retained before it must survive.
+    check_lifetime_lock(transaction, launch.pid)?;
+    try_lock_serve().with_context(|| {
+        format!(
+            "Cannot use serve.lock; the Daemon (PID {}) was left running",
+            launch.pid
+        )
+    })?;
     let record = launch_file("serve.rollback.launch")?;
     let secret = launch_file("serve.rollback.passphrase")?;
     let credential = RollbackPassphrase {
@@ -2843,10 +2851,6 @@ async fn replay_managed_launch(
     }
     retain_rollback_launch(&transaction, &launch, predecessor_passphrase.as_deref())?;
 
-    // The migrations between the two Daemons take this lock, so refuse a bad one before the stop.
-    try_lock_serve().with_context(|| {
-        format!("Cannot use serve.lock; the Daemon (PID {pid}) was left running")
-    })?;
     if announce {
         println!("Restarting aoe serve daemon (PID {pid})…");
     }
@@ -3232,6 +3236,17 @@ async fn lifetime_after_exit(
     }
 }
 
+/// A lease that cannot be taken after the exit must be refused while the Daemon still runs.
+fn check_lifetime_lock(
+    transaction: &crate::daemon::lifecycle::Transaction,
+    pid: u32,
+) -> Result<()> {
+    transaction.try_lifetime().with_context(|| {
+        format!("Cannot use the lifetime lock; the Daemon (PID {pid}) was left running")
+    })?;
+    Ok(())
+}
+
 async fn stop_daemon_locked(
     transaction: &crate::daemon::lifecycle::Transaction,
     next: AfterStop,
@@ -3302,10 +3317,7 @@ async fn stop_daemon_locked(
             );
         }
     }
-    // A lease that cannot be taken after the exit must be refused while the Daemon still runs.
-    transaction.try_lifetime().with_context(|| {
-        format!("Cannot use the lifetime lock; the Daemon (PID {pid}) was left running")
-    })?;
+    check_lifetime_lock(transaction, pid as u32)?;
     anyhow::ensure!(
         crate::process::process_birth_identity(pid as u32)?.as_ref() == Some(&birth)
             && !process.exited()?,
