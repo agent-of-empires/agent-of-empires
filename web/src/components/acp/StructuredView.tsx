@@ -279,8 +279,8 @@ function AcpChrome({
     !state.rateLimitParked;
   const workerStarting = state.workerRestarting || acpWorkerState === "resuming";
   // Held here, not in the Stopped card: Start unmounts that card, and a refusal can come after. A new Agent session
-  // clears it.
-  const start = useRespawnSession(sessionId, `${sessionId}:${state.startupRecoveries}`);
+  // clears it, and so does a startup error arriving or clearing, as its card or banner reports that failure.
+  const start = useRespawnSession(sessionId, `${sessionId}:${state.startupRecoveries}:${state.startupError !== null}`);
   const session = sessionState({
     agent: agentName(state.agent ?? acpAgent),
     incompatible: state.incompatibleAgent ? `${adapterFix(state.incompatibleAgent)} to send.` : null,
@@ -654,6 +654,7 @@ function ComposerDock({
         onRemove={ctx.removeQueuedPrompt}
         onEdit={ctx.editQueuedPrompt}
         onClear={ctx.clearQueue}
+        clearing={ctx.queueClearState !== null}
         onSendNow={ctx.sendQueuedNow}
         canSendNow={ctx.canSendQueuedNow}
         reason={queuedReason({

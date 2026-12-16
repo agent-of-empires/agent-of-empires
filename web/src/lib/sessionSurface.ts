@@ -100,17 +100,18 @@ export function structuredCandidates(
 
 /**
  * The same set as ids, for the device state that remembers which panes drew cards. Only a
- * document that answered counts: a preference drawn while the read is in flight is a guess.
- * A document that resolves the pane back to its terminal drops the id, so the stack, the tap
- * prediction and the keyboard decision stop treating that pane as cards.
+ * settled read counts: a preference drawn while the read is in flight is a guess, while a
+ * failed read resolves to the runtime's own surface. A document or a failed read that
+ * resolves the pane back to its terminal drops the id, so the stack, the tap prediction and
+ * the keyboard decision stop treating that pane as cards.
  */
 export function cardSessionIds(
   previous: ReadonlySet<string>,
   session: SessionResponse | null,
   surface: Surface,
-  ready: boolean,
+  settled: boolean,
 ): ReadonlySet<string> {
-  if (!ready || !session || session.view === "structured") return previous;
+  if (!settled || !session || session.view === "structured") return previous;
   const had = previous.has(session.id);
   if (surface === "structured") return had ? previous : new Set(previous).add(session.id);
   if (!had) return previous;

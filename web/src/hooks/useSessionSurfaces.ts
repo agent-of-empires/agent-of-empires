@@ -177,7 +177,7 @@ export function useDeviceSurface(session: SessionResponse | null): DeviceSurface
   );
   // Adjusting state from a resolved surface, not from an effect: React re-renders at once and
   // the remembered set never lags the panel this device is actually showing.
-  const remembered = cardSessionIds(cardSessions, session, resolved, read === "ready");
+  const remembered = cardSessionIds(cardSessions, session, resolved, read !== "pending");
   if (remembered !== cardSessions) setCardSessions(remembered);
   // What the rest of the dashboard may predict from. Remembered pane ids belong only to an
   // explicit cards preference: an auto preference follows each Session's runtime, so a worker

@@ -507,6 +507,8 @@ export interface AgentExtensionDecision {
   tool: string;
   profile: string;
   path: string;
+  /** The targets the user saw; a mismatch is refused. */
+  targets: string[];
   action: AgentExtensionAction;
 }
 
