@@ -58,7 +58,6 @@ const ROWS: Row[] = [
   ["acp", "replay_events", "History cap (events)", { kind: "number", min: 0 }, false],
   ["acp", "max_concurrent_workers", "Max concurrent workers", { kind: "number", min: 1 }, true],
   ["acp", "silent_orphan_grace_secs", "Silent-orphan grace (s)", { kind: "number", min: 0 }, true],
-  ["acp", "auto_stop_idle_secs", "Auto-stop idle workers (s)", { kind: "number", min: 0 }, true],
 ];
 
 const MOCK_SCHEMA = ROWS.map(([section, field, label, widget, advanced, elevated, rule]) => ({
@@ -231,7 +230,6 @@ describe("Settings Advanced fold", () => {
     expandAdvanced(container);
     commit(fieldInputByLabel(container, "Max concurrent workers", "number"), "50");
     commit(fieldInputByLabel(container, "Silent-orphan grace (s)", "number"), "240");
-    commit(fieldInputByLabel(container, "Auto-stop idle workers (s)", "number"), "28800");
 
     await waitFor(() =>
       expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith(
@@ -244,12 +242,6 @@ describe("Settings Advanced fold", () => {
     expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith(
       {
         acp: { silent_orphan_grace_secs: 240 },
-      },
-      "main",
-    );
-    expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith(
-      {
-        acp: { auto_stop_idle_secs: 28800 },
       },
       "main",
     );

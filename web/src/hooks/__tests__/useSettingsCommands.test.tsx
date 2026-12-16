@@ -118,16 +118,30 @@ describe("useSettingsCommands", () => {
   });
 
   it.each([
-    ["linux", ["setting:systemd.enabled", "setting:systemd.slice", "setting:tmux.mouse"]],
-    ["macos", ["setting:tmux.mouse"]],
-    [undefined, ["setting:tmux.mouse"]],
-  ])("for a Daemon on %s, leaves out fields on a Linux-only page", async (daemonPlatform, ids) => {
+    [
+      "linux",
+      [
+        "setting:systemd.enabled",
+        "setting:systemd.slice",
+        "setting:session.prevent_sleep_when_active",
+        "setting:tmux.mouse",
+      ],
+    ],
+    ["macos", ["setting:session.prevent_sleep_when_active", "setting:tmux.mouse"]],
+    [undefined, ["setting:session.prevent_sleep_when_active", "setting:tmux.mouse"]],
+  ])("for a Daemon on %s, leaves out only the fields of a Linux-only section", async (daemonPlatform, ids) => {
     vi.mocked(getSettingsSchema).mockResolvedValue([
       field("systemd", "enabled", { kind: "toggle" }, { policy: "allow" }, false),
       field("systemd", "slice", { kind: "text" }, { policy: "allow" }),
+      // On the same page as the systemd section, outside it.
+      field("session", "prevent_sleep_when_active", { kind: "toggle" }, { policy: "allow" }, false, "idle-and-sleep"),
       field("tmux", "mouse", { kind: "toggle" }, { policy: "allow" }, false),
     ]);
-    vi.mocked(fetchSettings).mockResolvedValue({ systemd: { enabled: true }, tmux: { mouse: false } } as never);
+    vi.mocked(fetchSettings).mockResolvedValue({
+      systemd: { enabled: true },
+      session: { prevent_sleep_when_active: false },
+      tmux: { mouse: false },
+    } as never);
     const { result } = renderHook(() =>
       useSettingsCommands({ open: true, readOnly: false, daemonPlatform, onOpenSettingsTab: vi.fn() }),
     );

@@ -1400,7 +1400,7 @@
         "web/src/components/settings/SettingsRedirect.tsx",
         "web/src/components/SettingsView.tsx"
       ],
-      "notes": "One route table drives the sidebar, the phone list, CityHall's nav, search locations and the redirects from earlier tab ids and ?field=. #5303. A page that appears late doesn't swap the page in use, and an empty /api/suggestions answer moves focus from Suggestions to the fallback page's button. #6997."
+      "notes": "One route table drives the sidebar, the phone list, CityHall's nav, search locations and the redirects from earlier tab ids and ?field=. #5303. The fallback page in use stays when the remembered page changes (another window's pick), through a Profile switch, until a navigation. An empty /api/suggestions answer moves focus from Suggestions to the fallback page's button. #6997."
     },
     {
       "id": "suggestions.review-and-start",
@@ -3449,6 +3449,19 @@
       "specs": ["tests/plugin-lazy-pane.spec.ts"],
       "components": ["web/src/components/plugin/PluginPane.tsx", "web/src/hooks/useLazyPane.ts", "web/src/lib/api.ts"],
       "notes": "The fetch on open, the rendered content and the failed state are covered here; the refetch on a session UI revision change and an eager pane never fetching are covered by Vitest in src/components/plugin/__tests__/PluginSlots.test.tsx."
+    },
+    {
+      "id": "plugins.page-back-focus",
+      "kind": "mocked-playwright",
+      "risk": "low",
+      "specs": ["tests/plugin-pages.spec.ts"],
+      "components": [
+        "web/src/lib/pageBackFocus.ts",
+        "web/src/App.tsx",
+        "web/src/components/TopBar.tsx",
+        "web/src/components/plugin/PluginPageView.tsx"
+      ],
+      "notes": "Focus on a plugin page's Back moves to the Back of the other layout when the window crosses 768px, in both directions; focus on the page frame, or on nothing, is left alone."
     },
     {
       "id": "plugins.pages",
@@ -7456,17 +7469,26 @@
       "notes": "The installed iOS app fills its window, whatever 100lvh or 100dvh report there, so the key row stays on screen with no band under it, also while iOS keeps the input focused after dropping the keyboard, and sits on the keyboard when it is up. A window short of the screen by the status bar, as iOS gives an iPhone app added while the page asked for a translucent bar, keeps the key row inside it, and the app tells the user to re-add it from Safari, since iOS reads the status bar style only when an app is added. Chromium's viewport units equal the window, so the spec reports an installed iOS app, lets the app mark itself, and rewrites its 100lvh/100dvh to iOS's readings; a device is the real check."
     },
     {
-      "id": "settings.linux-only-pages",
+      "id": "settings.linux-only-sections",
       "kind": "mocked-playwright",
       "risk": "low",
       "specs": [
         "tests/settings-linux-only.spec.ts",
         "src/components/__tests__/SettingsView.test.tsx",
+        "src/components/__tests__/SettingsView.navigation.test.tsx",
         "src/components/settings/__tests__/settingsRoutes.test.ts",
         "src/hooks/__tests__/useSettingsCommands.test.tsx"
       ],
       "components": ["web/src/components/SettingsView.tsx"],
-      "notes": "Idle & sleep (Keep Sessions running, the systemd section) shows only when /api/about reports platform linux, with no Linux only tag. The spec drives Linux and macOS Daemons through the sidebar, Settings search, the command palette (App's platform wiring) and a direct link, and a slow /api/about with the Settings code already loaded, which draws no other page first, and at desktop and phone widths a Retry that brings Idle & sleep after a failed /api/about, which keeps the page in use and its focus. An unknown platform hiding the page, its fields and its palette entries is pinned by the Vitest files listed. #6415, #6997."
+      "notes": "Idle & sleep shows its idle and sleep rows on every platform, and its Keep Sessions running section (systemd) only when /api/about reports platform linux, with no Linux only tag. On any other or unknown platform that section, its search hits and its command palette entries are left out, and its URL still opens the page. The spec drives the sidebar, Settings search, the command palette (App's platform wiring) and a direct link, and a slow /api/about with the Settings code already loaded, which draws no other page first and adds the section only once Linux is reported. At desktop and phone widths, a Retry that brings Keep Sessions running after a failed /api/about keeps the page in use and its focus. settingsRoutes.test.ts and useSettingsCommands.test.tsx pin the section, field and palette gate per platform. #6415, #6422, #6997."
+    },
+    {
+      "id": "settings.idle-and-sleep-page",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": ["src/components/__tests__/SettingsView.idleSleep.test.tsx"],
+      "components": ["web/src/components/SettingsView.tsx", "web/src/components/settings/settingsRoutes.ts"],
+      "notes": "Idle & sleep draws Idle (Stop Idle Terminal view and Structured view Sessions after), Sleep (Keep the computer awake, with Let the computer sleep after under Advanced) and, for a Linux Daemon, Keep Sessions running (systemd scopes, keep running across Daemon restarts, then the slice and limits under Advanced). The page shows the Profile picker. Each row saves to its own section: the idle pair, the awake toggle and the sleep grace, and for Linux the systemd toggle, the slice and both limits. The Structured view row refreshes what the composer reads. Defaults no longer shows the four moved rows. #6422."
     },
     {
       "id": "settings.search-empty-state",
