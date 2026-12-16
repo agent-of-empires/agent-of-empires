@@ -402,6 +402,32 @@ describe("SuggestionsSettings", () => {
     );
   });
 
+  it("keeps saved values when the refresh after a save fails", async () => {
+    const snap = snapshot();
+    snap.providers[0]!.sources[0]!.auto_start = { cap: 3, in_flight: 3, retained: false };
+    api.putSuggestionAutoStart.mockResolvedValue(ok);
+    api.fetchSuggestions.mockResolvedValueOnce(JSON.parse(JSON.stringify(snap))).mockResolvedValue(null);
+    api.fetchSuggestionPresets.mockResolvedValue(PRESETS);
+    api.fetchAgents.mockResolvedValue([]);
+    render(<Harness readOnly={false} onOpenSuggestions={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Edit Review requests" }));
+    const retained = (await screen.findByLabelText(
+      "Count finished Sessions until archived or trashed",
+    )) as HTMLInputElement;
+    fireEvent.click(retained);
+    await waitFor(() =>
+      expect(api.putSuggestionAutoStart).toHaveBeenCalledWith("gh", "review-requested", true, 3, 3, true),
+    );
+    await waitFor(() => expect(api.fetchSuggestions).toHaveBeenCalledTimes(2));
+    const inFlight = screen.getByLabelText("Auto start in-flight limit per Project") as HTMLSelectElement;
+    await waitFor(() => expect(inFlight.disabled).toBe(false));
+    expect(retained.checked).toBe(true);
+    fireEvent.change(inFlight, { target: { value: "2" } });
+    await waitFor(() =>
+      expect(api.putSuggestionAutoStart).toHaveBeenLastCalledWith("gh", "review-requested", true, 3, 2, true),
+    );
+  });
+
   it("a preset with no prompt uses the plugin's, and typing one replaces it", async () => {
     open({ presets: [{ ...PRESETS[0]!, preset: { ...PRESET, prompt: null } }, PRESETS[1]!] });
     fireEvent.click(await screen.findByRole("button", { name: "Edit Review requests" }));

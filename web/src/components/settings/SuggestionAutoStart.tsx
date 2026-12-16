@@ -23,15 +23,30 @@ interface Props {
 }
 
 /** The auto start switch of one kind. Turning it on asks first: nobody reads what it starts. */
+interface Acknowledged {
+  enabled: boolean;
+  cap: number;
+  inFlight: number;
+  retained: boolean;
+}
+
 export function SuggestionAutoStart({ provider, source, yolo, disabled, onChanged }: Props) {
-  const current = source.auto_start;
+  const server = source.auto_start;
+  const [ack, setAck] = useState<(Acknowledged & { server: typeof server }) | null>(null);
   const [confirming, setConfirming] = useState(false);
-  const [cap, setCap] = useState(current?.cap ?? DEFAULT_CAP);
-  const [inFlight, setInFlight] = useState(current?.in_flight ?? DEFAULT_IN_FLIGHT);
-  const [retained, setRetained] = useState(current?.retained ?? false);
+  const [cap, setCap] = useState(server?.cap ?? DEFAULT_CAP);
+  const [inFlight, setInFlight] = useState(server?.in_flight ?? DEFAULT_IN_FLIGHT);
+  const [retained, setRetained] = useState(server?.retained ?? false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const off = disabled || busy;
+  // A failed reload leaves the snapshot stale; keep the saved values until a reload succeeds.
+  const kept = ack && ack.server === server ? ack : null;
+  const current = kept
+    ? kept.enabled
+      ? { cap: kept.cap, in_flight: kept.inFlight, retained: kept.retained }
+      : null
+    : server;
 
   const save = async (enabled: boolean, nextCap: number, nextInFlight: number, nextRetained: boolean) => {
     setBusy(true);
@@ -46,6 +61,7 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
     );
     if (!result.ok) setError(result.error);
     else {
+      setAck({ server, enabled, cap: nextCap, inFlight: nextInFlight, retained: nextRetained });
       setConfirming(false);
       await onChanged();
     }
