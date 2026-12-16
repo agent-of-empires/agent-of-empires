@@ -67,7 +67,7 @@ impl TurnOutcome {
                     {
                         return;
                     }
-                    Event::Stopped { reason } => {
+                    Event::Stopped { reason, .. } => {
                         panic!("turn stopped before qualifying activity: {reason}")
                     }
                     _ => {}
@@ -85,7 +85,7 @@ impl TurnOutcome {
                     self.usage_cost =
                         Some(self.usage_cost.unwrap_or(false) || usage.cost.is_some());
                 }
-                Ok(Some(Event::Stopped { reason })) => {
+                Ok(Some(Event::Stopped { reason, .. })) => {
                     self.stopped = Some(reason);
                     return;
                 }

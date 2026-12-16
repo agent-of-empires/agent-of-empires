@@ -7,13 +7,26 @@ interface Props {
   id: string;
   title: string;
   confirmLabel: string;
+  /** Shown on the confirm button while the request runs; defaults to the create's wording. */
+  busyLabel?: string;
+  /** Defaults to Cancel. */
+  cancelLabel?: string;
   onConfirm: () => Promise<void> | void;
   onCancel: () => void;
   children: ReactNode;
 }
 
 /** Shared modal shell for confirmations that pause a session create. */
-export function ConfirmCreateDialog({ id, title, confirmLabel, onConfirm, onCancel, children }: Props) {
+export function ConfirmCreateDialog({
+  id,
+  title,
+  confirmLabel,
+  busyLabel = "Creating...",
+  cancelLabel,
+  onConfirm,
+  onCancel,
+  children,
+}: Props) {
   const [confirming, setConfirming] = useState(false);
   const confirmButtonRef = useRef<HTMLButtonElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
@@ -66,14 +79,14 @@ export function ConfirmCreateDialog({ id, title, confirmLabel, onConfirm, onCanc
       onDismiss={onCancel}
       footer={
         <>
-          <CancelButton onClick={onCancel} disabled={confirming} />
+          <CancelButton onClick={onCancel} disabled={confirming} label={cancelLabel} />
           <ConfirmButton
             buttonRef={confirmButtonRef}
             onClick={handleConfirm}
             busy={confirming}
             testId={`${id}-proceed`}
           >
-            {confirming ? "Creating..." : confirmLabel}
+            {confirming ? busyLabel : confirmLabel}
           </ConfirmButton>
         </>
       }

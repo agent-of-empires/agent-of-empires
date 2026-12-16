@@ -4,6 +4,7 @@ pub(super) use super::AppState;
 
 use axum::{http::StatusCode, response::Response};
 mod acp;
+mod agent_extensions;
 pub(crate) use acp::{submit_prompt, PromptSubmission, PromptSubmitError, PromptSubmitted};
 mod client_log;
 mod file_provenance;
@@ -31,6 +32,7 @@ pub(crate) mod system;
 mod telemetry;
 
 pub(crate) use acp::structured_spawn_error_message;
+pub(crate) use acp::PaneApprovals;
 pub use acp::{
     acp_attachment, acp_cancel, acp_cancel_subagent, acp_cancel_turn, acp_context_primer,
     acp_disable, acp_enable, acp_files, acp_force_end_turn, acp_prompt, acp_prompt_diff_comments,
@@ -40,6 +42,8 @@ pub use acp::{
     resolve_elicitation, restart_acp, shutdown_acp, spawn_acp, switch_acp_agent,
     switch_acp_provider,
 };
+#[cfg(test)]
+pub(crate) use acp::{pane_answer, pane_published_approval, PaneAnswer};
 pub(crate) use acp::{
     publish_startup_error_if_current, publish_startup_error_with_cause_if_current,
     recover_pending_terminal_handoffs, HandoffRecovery,
@@ -47,6 +51,7 @@ pub(crate) use acp::{
 
 pub use queue::{queue_clear, queue_edit, queue_enqueue, queue_list, queue_remove};
 
+pub use agent_extensions::{agent_extension_offer, decide_agent_extension};
 pub use client_log::post_client_log;
 pub use git::{is_git_repo, list_branches, list_worktrees};
 pub use groups::{collapse_group, create_group, delete_group, move_group, reorder};
@@ -88,13 +93,14 @@ pub use sessions::{
     create_session_progress, creation_outcome, delete_session, delete_workspace, empty_trash,
     ensure_container_terminal, ensure_session, ensure_terminal, ensure_tool, force_smart_rename,
     get_recent_projects, kill_terminal, list_sessions, paste_image, preview_volume_ignores_globs,
-    read_output, reclaim_session_ownership, recreate_container, rename_session, restart_session,
-    restore_session, review_creation_trust, save_session_file, search_sessions,
-    select_session_diff_base, send_message, serve_session_artifact, session_account_targets,
-    session_diff_file, session_diff_file_raw, session_diff_files, session_file, session_file_raw,
+    read_output, reclaim_session_ownership, recreate_container, remove_session_link,
+    rename_session, resolve_access_request, restart_session, restore_session,
+    review_creation_trust, save_session_file, search_sessions, select_session_diff_base,
+    send_message, serve_session_artifact, session_account_targets, session_diff_file,
+    session_diff_file_raw, session_diff_files, session_file, session_file_raw, session_surfaces,
     set_session_diff_base, set_worktree_name, start_session, stop_auxiliary, stop_session,
-    summarize_session, touch_session_access, trash_session, update_session_archive,
-    update_session_diff_base, update_session_group, update_session_ignored,
+    stop_terminal_session, summarize_session, touch_session_access, trash_session,
+    update_session_archive, update_session_diff_base, update_session_group, update_session_ignored,
     update_session_mcp_access, update_session_notifications, update_session_pin,
     update_session_snooze, update_session_unread, update_sidebar_view, update_workspace_ordering,
     OutputQuery, SendMessageRequest,
@@ -586,6 +592,8 @@ mod tests {
                 "update_session_diff_base",
                 "update_session_group",
                 "update_session_mcp_access",
+                "resolve_access_request",
+                "remove_session_link",
                 "update_session_notifications",
             ],
         ),
@@ -599,6 +607,7 @@ mod tests {
                 "restore_session",
                 "start_session",
                 "stop_session",
+                "stop_terminal_session",
                 "summarize_session",
                 "touch_session_access",
                 "trash_session",
@@ -1517,7 +1526,21 @@ mod tests {
             if !value.attrs.is_empty() {
                 return None;
             }
-            state_call(&value.base, delegate?, state)
+            let base = match ungroup(&value.base) {
+                syn::Expr::Call(call)
+                    if call.attrs.is_empty()
+                        && call.args.len() == 1
+                        && matches!(ungroup(&call.func), syn::Expr::Path(path)
+                            if path.qself.is_none()
+                                && path.path.segments.len() == 2
+                                && path.path.segments[0].ident == "Box"
+                                && path.path.segments[1].ident == "pin") =>
+                {
+                    &call.args[0]
+                }
+                base => base,
+            };
+            state_call(base, delegate?, state)
         }
 
         fn rejection_branch(block: &syn::Block, condition: &syn::Expr) -> bool {
@@ -1826,6 +1849,9 @@ mod tests {
             (shared, "{ if let Some(resp) = read_only_block(state).or_else(|| cityhall_block(state)) { return Err(resp); } Ok(()) }", None, true),
             (signature, "{ prepare_agent_session(state, id, body, mode, None).await }", Some("prepare_agent_session"), true),
             (signature, "{ return super::lifecycle::prepare_agent_session(state, id, body, mode, None).await; }", Some("prepare_agent_session"), true),
+            (signature, "{ Box::pin(prepare_agent_session(state, id, body, mode, None)).await }", Some("prepare_agent_session"), true),
+            (signature, "{ Box::pin(prepare_agent_session(other, id, body, mode, None)).await }", Some("prepare_agent_session"), false),
+            (signature, "{ Wrapper::pin(prepare_agent_session(state, id, body, mode, None)).await }", Some("prepare_agent_session"), false),
             (signature, "{ if let Err(resp) = install_gate(&state) { return resp; } work(); }", Some("install_gate"), true),
             (signature, "{ if state.read_only { return Err(read_only_response()); } work(); }", None, true),
             (signature, "{ if state.read_only { return Err(StatusCode::FORBIDDEN.into_response()); } work(); }", None, true),
@@ -2068,6 +2094,7 @@ mod tests {
             ("PATCH", "/api/sessions/missing/snooze"),
             ("PATCH", "/api/sessions/missing/unread"),
             ("POST", "/api/sessions/missing/start"),
+            ("POST", "/api/sessions/missing/stop-terminal"),
             ("POST", "/api/sessions/missing/terminal"),
             ("POST", "/api/sessions/missing/container-terminal"),
             ("POST", "/api/profiles"),
@@ -2364,6 +2391,10 @@ mod tests {
             (Method::POST, "/api/sandbox/image-pull"),
             (Method::POST, "/api/sandbox/image-pull/cancel"),
             (Method::POST, "/api/sandbox/image-dismiss"),
+            (Method::POST, "/api/sandbox/login"),
+            (Method::DELETE, "/api/sandbox/login"),
+            (Method::DELETE, "/api/sandbox/login/missing"),
+            (Method::POST, "/api/sandbox/login/missing/code"),
             (Method::PUT, "/api/sessions/missing/file"),
         ] {
             let mut request = Request::builder()

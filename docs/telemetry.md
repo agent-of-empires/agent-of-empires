@@ -26,7 +26,7 @@ The install id exists only to count distinct installs: a random UUID generated l
 
 - **CLI**: `aoe telemetry status | enable | disable | reset-id`
 - **TUI**: Settings, System, Telemetry
-- **Web**: Settings, Telemetry, or the usage-counts banner shown until answered
+- **Web**: Settings, Usage data, or the usage-counts banner shown until answered
 
 New users answer it in the dashboard's banner, or on a one-line prompt at the bottom of the TUI's Home from the launch after first run: `+` shares, `-` declines (or click either), and every other key keeps working. Live mode hides it until you leave. It stays until answered there or in Settings, and it is off until they opt in. Under `DO_NOT_TRACK` neither shows.
 

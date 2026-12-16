@@ -28,6 +28,8 @@ fn pending(nonce: &str) -> Vec<PendingApproval> {
         target: "echo hi".to_string(),
         destructive: false,
         choice: false,
+        accepted_decision: None,
+        retry: false,
     }]
 }
 

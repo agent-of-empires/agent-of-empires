@@ -10,6 +10,24 @@ export function displayAgentText(value: string): string {
   return out;
 }
 
+/**
+ * A declared environment value as the consent prompt shows it: escaped like `displayAgentText`,
+ * then quoted, with the quote and backslash escaped too. Unquoted, one entry whose value holds
+ * `, KEY=` renders exactly as two entries would, and this prompt is the only place the user sees
+ * what they are approving.
+ */
+function displayEnvValue(value: string): string {
+  let out = '"';
+  for (const character of value) {
+    out += character === '"' || character === "\\" ? `\\${character}` : displayAgentText(character);
+  }
+  return `${out}"`;
+}
+
+/** Single-quotes an argv element unless it is plain ASCII, so `["a b"]` and `["a", "b"]` differ. */
+const displayArg = (arg: string): string =>
+  /^[A-Za-z0-9\-_./:=@+,%]+$/.test(arg) ? arg : `'${arg.replace(/'/g, "'\\''")}'`;
+
 const PROFILE_FLAGS: [keyof PluginAgentProfile, string][] = [
   ["supports_exit_plan_mode", "exit plan mode"],
   ["supports_wakeup_tools", "wakeup tools"],
@@ -76,6 +94,11 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
     }
     const env = Object.entries(launch.container_env ?? {});
     if (env.length > 0) details.push(`sandbox environment: ${env.map(([key, value]) => `${key}=${value}`).join(", ")}`);
+    const launchEnv = Object.entries(launch.env ?? {});
+    if (launchEnv.length > 0)
+      details.push(
+        `launch environment: ${launchEnv.map(([key, value]) => `${key}=${displayEnvValue(value)}`).join(", ")}`,
+      );
     if (launch.aliases?.length) details.push(`aliases: ${launch.aliases.join(", ")}`);
     if (launch.resume) {
       const resume =
@@ -97,7 +120,10 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
   if (agent.detection) details.push(`detection: ${agent.detection.mode}`);
   // A rule can pin a status, so approval lists every rule and not a count.
   for (const rule of agent.detection?.pane ?? []) {
-    const matcher = rule.contains !== undefined ? `contains ${JSON.stringify(rule.contains)}` : `regex ${rule.regex}`;
+    const matcher =
+      rule.contains !== undefined
+        ? `contains ${JSON.stringify(displayAgentText(rule.contains))}`
+        : `regex ${displayAgentText(rule.regex ?? "")}`;
     details.push(`pane rule: ${rule.status} when it matches ${matcher}`);
   }
   // A host-only declaration has no sandbox to report from.
@@ -121,6 +147,7 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
   if (acp) {
     details.push(`Provides ACP agent ${acp.id} (${acp.display_name}) through proxy ${acp.proxy.command}`);
     if (acp.aliases?.length) details.push(`ACP aliases: ${acp.aliases.join(", ")}`);
+    if (acp.adapter_args?.length) details.push(`ACP adapter arguments: ${acp.adapter_args.map(displayArg).join(" ")}`);
     if (acp.adapter) {
       details.push(`ACP adapter: ${acp.adapter.upstream_package}@${acp.adapter.upstream_pin}`);
       details.push(`ACP adapter directory: ${acp.adapter.package_dir}`);

@@ -6,6 +6,7 @@ Runtime conversation changes such as `/clear`, `/new`, fork, continue, or a fres
 
 Physical launch and pane adoption decisions probe the exact tmux name live.
 A cached tmux session snapshot cannot suppress recreation of a missing pane.
+If more than one agent pane could belong to the session, AoE refuses to launch another. Inspect the existing panes before retrying.
 
 ## Automatic capture matrix
 
@@ -20,7 +21,7 @@ A cached tmux session snapshot cannot suppress recreation of a missing pane.
 | Hermes | Yes | Yes | `pre_llm_call` hook of the CLI or TUI foreground agent (host; subagents and background tasks are never adopted), isolated managed store (sandbox) |
 | Gemini CLI, Kimi CLI | No | Yes | Isolated managed store |
 | Prime Agent | No | Yes | Native daemon root observation and isolated managed store |
-| Vibe, Droid, Copilot CLI, Settl, Qwen Code, Kiro CLI, Antigravity | No | No | None verified |
+| Vibe, Droid, Copilot CLI, Qwen Code, Kiro CLI, Antigravity | No | No | None verified |
 
 `Plugin` means the agent's own plugin supplies the identity: core captures nothing for OMP, so an absent, disabled, or unapproved integration leaves no automatic conversation id. `No` means automatic discovery is unsupported there, not that resume is: a user-provided exact id stays authoritative for any agent with a verified resume contract, and agents with no such contract reject automatic resume entirely. OpenCode host capture also needs `session.opencode_preassign_session_id = true`. AoE never scans a shared store or infers an identity from recency. [Importing](#importing-an-existing-conversation) is different: you pick the conversation, and its recency only drives a warning.
 
@@ -44,7 +45,7 @@ Literal leading `NAME=value` assignments and a shell-quoted executable are suppo
 - **Claude:** on a host launch, the store its conversation recorded, a declared `agent_config_dir`, the resolved `CLAUDE_CONFIG_DIR`, or the default Claude store; a sandboxed session takes a per-session child of the entry instead. A recorded conversation store outranks a conflicting configuration-directory setting; see [Swapping the engine on a restart](#swapping-the-engine-on-a-restart). Managed arguments allow namespace-neutral `--mcp-config` with one or more files or JSON strings, and zero-arity `--strict-mcp-config`, per the [Claude CLI reference](https://code.claude.com/docs/en/cli-reference). Extra native session selectors and unsupported configuration-routing options remain refused.
 - **Codex:** a local host-readable `CODEX_HOME`, file-backed API-key authentication, and local SQLite/thread storage. Cloud, keyring, profile, project-routing, managed-policy, and host macOS contexts are not currently proven. On a host whose only gap is macOS managed preferences or its credentials (ChatGPT login, keyring, no `auth.json`), a Default restart still runs `codex resume <uuid>` when every rollout of that exact ID found under the store's `sessions/YYYY/MM/DD` directories is a root thread (not a subagent) that records the session's working directory. A sandbox with those credentials gets the same check against its private store and container workdir; legacy shared stores and wrappers refuse. A store with more than 1,048,576 entries under `sessions/` cannot be checked and refuses. A `config_toml_base64` or `requirements_toml_base64` value in the `com.openai.codex` preference domain, forced or not, can route the store, so it refuses, as do a profile, project routing, a remote thread store, and, on a host, `session.agent_config_dir`.
 - **OpenCode:** an explicit `OPENCODE_DB`, or the common database when `OPENCODE_DISABLE_CHANNEL_DB` is already enabled. Sandboxed explicit resume requires a host-readable database mount; the target working directory is still validated inside the container. Target routing is read only from the session table selected by the prepared executable's verified release/build identity. An inactive table cannot supply a missing target or override its working directory or workspace. A workspace-routed target or different stored working directory is refused. Managed current-generation launches and resumes use `--standalone` so an existing background service cannot redirect them to another database.
-- **Pi and OMP:** the verified transcript and exact store. Recovery uses `--store` with the transcript file. A Pi row that has an id but no recorded transcript path looks for `<timestamp>_<id>.jsonl` in the store, then resumes it with `--session <path>`. OMP also verifies its stored working directory and pins the resolved profile. A positional OMP word is a startup turn, not a store selector, so `--extra-args '"start on the parser bug"'` still attests the launch. A relaunch of the conversation that already received that turn drops it rather than sending it again; an id supplied with `aoe session set-session-id` and a `--fork-from` child have not received it, so their first launch keeps the turn. A restart sends a turn only when its edit supplies a new one: adding or rewording a positional word in the session's arguments or stored command does, and so does an edit that leaves a word unchanged but makes it positional (here `omp --model` with arguments `haiku` becomes `omp --model sonnet` with the same arguments). Clearing the Command field runs the agent's default command and changes no turn. An edit that leaves the turn alone and changes only flags (`--model haiku 'fix it'` to `--model sonnet 'fix it'`) still drops it.
+- **Pi and OMP:** the verified transcript and exact store. Recovery uses `--store` with the transcript file. A Pi row that has an id but no recorded transcript path looks for `<timestamp>_<id>.jsonl` in the store, then resumes it with `--session <path>`. OMP also verifies its stored working directory and pins the resolved profile. A positional OMP word is a startup turn, not a store selector, so `--extra-args '"start on the parser bug"'` still attests the launch. A relaunch of the conversation that already received that turn drops it rather than sending it again; an id supplied with `aoe session set-session-id` and a `--fork-from` child have not received it, so their first launch keeps the turn. A restart sends a turn only when its edit supplies a new one: adding or rewording a positional word in the session's arguments or stored command does, and so does an edit that leaves a word unchanged but makes it positional (here `omp --model` with arguments `haiku` becomes `omp --model sonnet` with the same arguments). Turns are read in launch order (command, then arguments): the leading turns both launches share are dropped, and every turn after them is sent (`omp 'a'` restarted as `omp 'a' 'b'` sends only `'b'`, and `'a'` restarted as `'b' 'a'` sends both). Removing the last turn sends none, but removing an earlier one sends the turns after it again (`'a' 'b'` restarted as `'b'` sends `'b'`). A field the edit leaves with the same turns still drops them, and the other field is then compared with its own previous turns alone (`omp` with arguments `'continue'` restarted as `omp 'continue'` sends `'continue'` once). Clearing the Command field compares the agent's default command the same way, so `omp --model` with arguments `haiku`, cleared to `omp`, sends `haiku`. An edit that leaves the turn alone and changes only flags (`--model haiku 'fix it'` to `--model sonnet 'fix it'`) still drops it. A command that wraps the agent (`env FOO=1 omp 'a'`) is run as written, so a relaunch sends the turns written in it again.
 - **Gemini, Cursor, Kimi, and Copilot:** their native config/share/home store inputs. AoE does not combine unrelated environment roots.
 - **Prime:** the resolved agent root and session directory, including a verified `--cwd`. A declared wrapper can resume an explicitly bound conversation but does not gain capture or fork capability.
 - **Hermes:** an explicitly declared configuration root and local `state.db`. Stored lineage and working directory must match the launch context.
@@ -61,7 +62,6 @@ The transport preserves non-UTF-8 keys and values, arbitrary environment names a
 The helper executes the pinned program directly and receives literal argv values. Only valid initial `KEY=value` assignments override the environment; `=` in an executable path or a later argument is preserved. A missing or empty program is refused before execution.
 Successful host generation and first-launch naming answers are reprobed without retaining their launch environments.
 A failed help probe cools down only the identical program, working directory and complete environment for 30 seconds; a different context, including a new launch-source ID, probes immediately.
-After a failure, later probes of that executable use the longer retry timeout.
 On Linux, if a running AoE's executable was replaced in place, the managed launch resolves the installed replacement.
 AoE and its installed helper must implement the same payload contract; restart AoE if an upgrade changes that contract.
 
@@ -89,6 +89,14 @@ conversation association on a subsequent launch without deleting the original tr
 
 Local diagnostics include the native refusal chain and any scope-retirement error; public recovery messages exclude both. If scope retirement remains unproven, inspect its diagnostic before retrying. A refused launch does not prove that every process in the outgoing scope has stopped.
 
+If AoE stops after dispatching a native launch but before saving its pane
+receipt, startup leaves that launch unverified. It cannot adopt a pane by
+name or prove that the original execution stopped from an empty socket.
+Inspect the existing pane before retrying. If you intend to replace its
+execution, use an explicit Restart, or Stop and then Start. If AoE refuses
+because ownership is unproven, verify the original execution independently
+before taking further action.
+
 | Context | `set-session-id` | Fork | Remedy |
 |---------|------------------|------|--------|
 | Unsandboxed Codex on a macOS host | Refused | Refused | Default restarts resume a [verified rollout](#supported-managed-contexts); otherwise clear the ID, restart, and run `/resume <id>` in Codex. A managed container with a local OpenAI API key supports all three |
@@ -115,6 +123,17 @@ This records an assertion about the intended native target, separately from any 
 
 When a launch requests resume, AoE preserves an unknown stored ID and attempts it only when native execution resolves. A qualified capture can establish its binding. If the native resume probe fails, AoE preserves the ID, records a durable failure marker, and returns `resume_failed` without starting fresh in that call. The probe watches a host resume for about 2 seconds. A sandboxed resume of an agent whose detection can read idle from the screen, by a manifest rule other than its hook or title, is watched for up to 10 seconds, until the screen reads idle, because the agent starts inside the container after `docker exec` does. Other sandboxed agents get the host's probe.
 
+`launch_indeterminate` means AoE could not confirm that the agent is ready. This can happen when tmux cannot confirm which pane belongs to the launch or the pane still shows a shell at the readiness deadline. AoE preserves the existing runtime and conversation and does not send input or start fresh. Inspect the pane and restore tmux access before retrying. An explicit Stop remains available for an owned session.
+
+When local Restart needs to retry finalization, it prints `Restart finalization is pending. Retrying…`
+once on stderr and can spend about a minute waiting between attempts. It still reports
+an indeterminate launch and does not send input. If verification keeps failing,
+inspect the existing pane.
+To replace its execution, use an explicit Restart, or Stop and then Start.
+If ownership remains unproven, verify the original execution independently before taking further action.
+
+A sandboxed resume that still has no idle-screen evidence at its deadline remains indeterminate even if the pane is alive. If the agent window is split or linked to another session, revival cannot safely replace it. Use Stop, then Start if you intend to stop the session and its panes.
+
 Same-ID observations, including binding qualification and OMP launch confirmation, preserve the durable failure marker. Capturing a different ID clears it; an explicit `set-session-id` assertion or a successful launch can also clear it.
 
 On the next orchestrated restart or send-driven revival under `Default`, a resume-capable conversation with that marker starts fresh instead of repeating the probe. This applies to both restart policies, including when `auto_resume_on_restart = false`. The fresh launch abandons the AoE association with the old conversation, not its native transcript. CLI restart reports the fresh result; sends may then reach the new conversation.
@@ -124,6 +143,28 @@ AoE reports this fresh result only after the new association, or the cleared ass
 To retry the original conversation through the restart cascade, first restore its original configuration and store, then run `aoe session set-session-id <session> <native-id>`, using `--store` with the exact store or transcript where required. That assertion clears the failure marker. An intentional configured-fresh restart remains available; use the empty-ID command below for a one-shot fresh conversation.
 
 Direct `aoe session start` keeps its separate policy: it may retry a previously failed ID when native execution and target validation succeed. It performs that shared preflight before replacing an ordinary dead pane, but does not run the cascade's final resume probe. A successful start therefore does not prove that the native conversation loaded.
+
+If AoE cannot prove that a switch to Terminal launched its own pane, it leaves the switch pending and preserves the existing pane and conversation.
+
+To recover an unproven terminal handoff, close its exact pane explicitly in tmux
+first. Then use
+`aoe session set-session-id <session> <native-id> --store /absolute/native/store`,
+or `aoe session set-session-id <session> ""` to select fresh. The command refuses a
+live pane, an unproven corpse, an incomplete tmux inventory or an original
+structured worker whose retirement is unproven. After confirmed absence, it
+records a new target generation without attesting the old birth. Retry the
+terminal-view switch to launch that target once and finish projection cleanup.
+Selecting a target neither recovers nor deletes the original native history.
+
+Renaming or moving a pane does not close it. If the original agent or detached work might still be running, settle that exact execution before selecting a new target. AoE refuses when it cannot verify that retrying is safe.
+
+Older pending switches may have neither a pane receipt nor a pre-launch
+inventory. AoE cannot retry those switches in place, even if the configured
+tmux socket is now empty. Keep the original session and its history. Identify
+and stop the original execution, including detached work, using independent
+evidence. Only then open a separate session and select the original native
+conversation from its verified store. If you cannot verify shutdown, leave the
+switch pending and do not resume the conversation elsewhere.
 
 An explicit pin or fork that migration left unqualified resumes against the store current configuration resolves. Agents that resolve their store or transcript before that check still refuse, for the reasons listed in [Supported managed contexts](#supported-managed-contexts). An armed pin is the exception to the rule above: no capture qualifies the binding it names.
 
@@ -168,7 +209,7 @@ A fork starts a new, independent session from an existing session's conversation
 - **Web**: **Fork session** on the sidebar context menu of a structured session that can fork.
 - **CLI**: `aoe add --fork-from <session-id-or-title>`.
 
-The fork inherits the parent tool, group, working directory, and conversation binding. A qualified binding has already established the native agent and store through a qualified publication, import, or explicit recovery assertion. A raw or preallocated ID is insufficient; status detection and matching tool labels grant no authority. A raw ID that migration left unqualified is not a reason to refuse: a fork of it launches against the store current configuration resolves, under the same agent the parent row resolves to, because nothing recorded the store or the tool its parent used. A child asked for under another agent is refused before dispatch, whatever it is asked for by name. A Claude child whose tool resolves to a different store than the parent's (for example a custom agent with its own `agent_config_dir`) gets the parent's transcript copied into that store, and its binding records that store; the fork is refused if the transcript cannot be copied. A conflicting native command or user-supplied resume/fork selector is refused before dispatch whatever the binding, and for a qualified binding so is a different tool, without clearing the pending fork. `--fork-from` cannot be combined with `--worktree` / `--new-branch` or `--sandbox` / `--sandbox-image`.
+TUI and CLI forks inherit the parent tool, working directory, and conversation binding; the TUI fork dialog also inherits the parent's group, whereas CLI forks require `--group` to place the child in a group (and Web **Fork session** creates an unsandboxed structured session with an empty group); CLI forks (`aoe add --fork-from`) also inherit the parent's sandbox setting, image, `extra_env`, and `before_start_hook_env` (`--hook-env`) instead of `[sandbox] enabled_by_default`, whereas the TUI fork dialog seeds sandboxing from configuration and project defaults. A fork that opens in its parent's multi-repo workspace also takes the workspace's repos: its diff lists each repo. Deleting one of the two sessions leaves the workspace's worktrees, branches and folder in place; deleting the other then cleans them up under the usual [cleanup options](worktrees.md#cleanup). A qualified binding has already established the native agent and store through a qualified publication, import, or explicit recovery assertion. A raw or preallocated ID is insufficient; status detection and matching tool labels grant no authority. A raw ID that migration left unqualified is not a reason to refuse: a fork of it launches against the store current configuration resolves, under the same agent the parent row resolves to, because nothing recorded the store or the tool its parent used. A child asked for under another agent is refused before dispatch, whatever it is asked for by name. A Claude child whose tool resolves to a different store than the parent's (for example a custom agent with its own `agent_config_dir`) gets the parent's transcript copied into that store, and its binding records that store; the fork is refused if the transcript cannot be copied. A conflicting native command or user-supplied resume/fork selector is refused before dispatch whatever the binding, and for a qualified binding so is a different tool, without clearing the pending fork. `--fork-from` cannot be combined with `--worktree` / `--new-branch`, `--sandbox` / `--sandbox-image`, or `--no-sandbox`.
 
 The child gets its own AoE ID and native conversation. The parent row and transcript remain unchanged.
 
@@ -179,7 +220,7 @@ Launch success requires confirmation that the adopted child is durably published
 A returned parent, missing child, or unsupported route preserves the pending fork.
 Automatic recovery still depends on the agent's capture capability and supported execution context; dispatching a native fork adds no new child-ID discovery path.
 
-Forking needs an agent that can branch a conversation: claude, codex, opencode, pi, prime-agent, and omp in the supported managed contexts, and the Claude adapter for structured sessions. Resume-only agents (gemini, vibe, copilot, cursor, hermes, kimi) and agents without resume in AoE (droid, kiro, qwen, antigravity, settl) hide or refuse the action.
+Forking needs an agent that can branch a conversation: claude, codex, opencode, pi, prime-agent, and omp in the supported managed contexts, and the Claude adapter for structured sessions. Resume-only agents (gemini, vibe, copilot, cursor, hermes, kimi) and agents without resume in AoE (droid, kiro, qwen, antigravity) hide or refuse the action.
 
 Pi terminal forks require the same working directory and an attested host `pi` on `PATH` that supports both `--fork` and `--session-id`. AoE assigns the child id before launch. A sandboxed Pi, an unattestable wrapper, or a Pi without either flag refuses the fork rather than creating an untracked conversation. The child copies the parent's saved transcript, starting from the last persisted message. Stopping the child saves its launch-scoped transcript before clearing publication evidence; later starts resume that exact child rather than forking the parent again. Forking into a new worktree is not supported for Pi.
 

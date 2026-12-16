@@ -7,8 +7,10 @@ mod checkpoint;
 mod corpus;
 pub(crate) mod identity;
 mod rate_limit;
+pub(crate) mod read_stats;
 mod replay;
 mod search;
+mod transcript_checkpoint;
 mod turns;
 mod wakeups;
 
@@ -27,8 +29,10 @@ pub use account_limits::{AccountState, WindowLimit};
 pub use attachments::AttachmentBlob;
 pub use checkpoint::{CheckpointHead, CheckpointWrite, StoredCheckpoint};
 pub use rate_limit::{RateLimitPark, ResetProvenance};
+pub(crate) use replay::last_replay_gap_end;
 pub use replay::{cursor_evicted, cursor_outside_retained, ReplayPage, ReplaySnapshot};
 pub use search::ContentHit;
+pub use transcript_checkpoint::TRANSCRIPT_RUNGS_KEPT;
 pub use turns::{CompletedTurn, TerminalRepairProbe, UnresolvedBackgroundAgentLaunch};
 
 /// Lifecycle and metadata events that do not count as session activity. All
@@ -85,6 +89,10 @@ const RETENTION_PINNED_EVENT_DISCRIMINANTS: &[&str] = &[
     "SubagentUpdated",
 ];
 
+/// Turn ids a provider pushed, kept beside the log: a re-push has to be refused even when
+/// the turn carried no agent text or retention has since dropped its rows.
+const PROVIDER_TURN_TABLE: &str = "acp_provider_turns";
+
 /// Idle read connections kept open; concurrent reads beyond this open more.
 const MAX_IDLE_READERS: usize = 4;
 
@@ -102,6 +110,9 @@ pub struct EventStore {
     /// Event rows the replay pages have read.
     #[cfg(test)]
     rows_read: AtomicU64,
+    /// Most event rows one replay read returned.
+    #[cfg(test)]
+    largest_read: AtomicU64,
     #[cfg(test)]
     retained_read_gate: Mutex<Option<test_support::RetainedReadGate>>,
     #[cfg(test)]
@@ -110,6 +121,41 @@ pub struct EventStore {
     through_fails: std::sync::atomic::AtomicBool,
     #[cfg(any(test, debug_assertions))]
     _temp_directory: Option<tempfile::TempDir>,
+}
+
+/// What recording a provider-pushed turn did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnAppend {
+    /// The seqs the turn occupies, so a live subscriber can be sent the same block.
+    Appended { first_seq: u64, last_seq: u64 },
+    /// The turn was already in the log, so nothing was written.
+    Duplicate,
+}
+
+/// Create the provider turn table if this database predates it.
+fn ensure_provider_turns(conn: &Connection) -> Result<()> {
+    conn.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS {PROVIDER_TURN_TABLE} (
+            session_id TEXT NOT NULL,
+            turn_id TEXT NOT NULL,
+            PRIMARY KEY (session_id, turn_id)
+        ) WITHOUT ROWID"
+    ))
+    .context("create provider turn table")
+}
+
+/// Whether `turn_id` already names a turn in this session, by the turn's own record rather
+/// than by the text it carried: a tool-only turn and a turn whose rows retention dropped are
+/// both still present here.
+fn provider_turn_present(conn: &Connection, session_id: &str, turn_id: &str) -> Result<bool> {
+    let found: Option<i64> = conn
+        .query_row(
+            &format!("SELECT 1 FROM {PROVIDER_TURN_TABLE} WHERE session_id = ?1 AND turn_id = ?2"),
+            rusqlite::params![session_id, turn_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
 }
 
 fn open_reader(db_path: &Path) -> Result<Connection> {
@@ -159,9 +205,17 @@ impl EventStore {
         // Prefix "acp" maps to the existing acp_events / acp_attachments tables.
         let schema = events::Schema::new("acp")?;
         let mut conn = events::open(db_path, &schema)?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_acp_events_session_discriminant_created_at
+             ON acp_events(session_id, discriminant, created_at)",
+        )
+        .context("create background-agent probe index")?;
         identity::install(&mut conn)?;
         account_limits::ensure_schema(&conn).context("create account limits table")?;
         checkpoint::ensure_schema(&conn).context("create control checkpoint table")?;
+        transcript_checkpoint::ensure_schema(&conn)
+            .context("create transcript checkpoint table")?;
+        ensure_provider_turns(&conn)?;
         let private_database: bool = conn.query_row(
             "SELECT file = '' FROM pragma_database_list WHERE name = 'main'",
             [],
@@ -188,6 +242,8 @@ impl EventStore {
             revision: AtomicU64::new(0),
             #[cfg(test)]
             rows_read: AtomicU64::new(0),
+            #[cfg(test)]
+            largest_read: AtomicU64::new(0),
             #[cfg(test)]
             retained_read_gate: Mutex::new(None),
             #[cfg(test)]
@@ -220,29 +276,68 @@ impl EventStore {
         self.rows_read.load(Ordering::SeqCst)
     }
 
+    /// Whether the rows read pass `above` within `within`.
+    #[cfg(test)]
+    pub(crate) fn wait_rows_read_above(&self, above: u64, within: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + within;
+        while self.rows_read() <= above {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn largest_read(&self) -> u64 {
+        self.largest_read.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    fn count_read(&self, rows: usize) {
+        self.rows_read.fetch_add(rows as u64, Ordering::SeqCst);
+        self.largest_read.fetch_max(rows as u64, Ordering::SeqCst);
+    }
+
     pub(super) fn bump_revision(&self) {
         self.revision.fetch_add(1, Ordering::SeqCst);
     }
 
+    #[track_caller]
     fn conn(&self) -> MutexGuard<'_, Connection> {
-        self.conn.lock().unwrap_or_else(|p| p.into_inner())
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        read_stats::record("writer_conn");
+        conn
     }
 
+    #[track_caller]
     fn read_conn(&self) -> MutexGuard<'_, Connection> {
-        self.read_conn
-            .as_ref()
-            .unwrap_or(&self.conn)
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+        match self.read_conn.as_ref() {
+            Some(conn) => {
+                let conn = conn.lock().unwrap_or_else(|p| p.into_inner());
+                read_stats::record("shared_read_conn");
+                conn
+            }
+            None => {
+                let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+                read_stats::record("writer_conn");
+                conn
+            }
+        }
     }
     /// A connection for read-only queries that does not wait on writes.
+    #[track_caller]
     fn reader(&self) -> ReadConn<'_> {
         if self.read_conn.is_none() {
             return ReadConn::Writer(self.conn());
         }
         let idle = self.readers.lock().unwrap_or_else(|p| p.into_inner()).pop();
         match idle.map_or_else(|| open_reader(&self.db_path), Ok) {
-            Ok(conn) => ReadConn::Pooled(self, Some(conn)),
+            Ok(conn) => {
+                read_stats::record("pooled_read");
+                ReadConn::Pooled(self, Some(conn))
+            }
             Err(e) => {
                 warn!(target: "acp.event_store", "read handle unavailable; reading on the writer: {e:#}");
                 ReadConn::Writer(self.conn())
@@ -296,6 +391,22 @@ impl EventStore {
         self.record_json(session_id, seq, event, json)
     }
 
+    /// Append `events` as seqs `1..` in one transaction, for seeding long logs.
+    #[cfg(test)]
+    pub(crate) fn test_record_all(&self, session_id: &str, events: &[Event]) {
+        let now_ms = crate::time::Timestamp::now().as_millis();
+        let mut conn = self.conn();
+        let tx = conn.transaction().unwrap();
+        for (i, event) in events.iter().enumerate() {
+            let json = serde_json::to_string(event).unwrap();
+            events::insert_event(&tx, &self.schema, session_id, i as u64 + 1, &json, now_ms)
+                .unwrap();
+        }
+        tx.commit().unwrap();
+        drop(conn);
+        self.bump_revision();
+    }
+
     /// Append a `RateLimit` whose reset was copied from an earlier event, stamped with when that
     /// reset was originally reported and the window it was reported for. Only an inherited reset
     /// carries the stamp; any other `RateLimit` is observed when it is recorded.
@@ -334,6 +445,60 @@ impl EventStore {
         Ok(())
     }
 
+    /// Record a provider-pushed block at `allocated_first`, the seq the supervisor's allocator
+    /// reserved for it. A stored seq beyond that reservation wins, so a counter that is behind
+    /// the log never overwrites a row.
+    pub fn append_provider_turn(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        allocated_first: u64,
+        events: &[Event],
+    ) -> Result<TurnAppend> {
+        if events.is_empty() {
+            anyhow::bail!("a transcript append needs at least one event");
+        }
+        let now_ms = crate::time::Timestamp::now().as_millis();
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if provider_turn_present(&tx, session_id, turn_id)? {
+            return Ok(TurnAppend::Duplicate);
+        }
+        let highest: i64 = tx.query_row(
+            &format!(
+                "SELECT COALESCE(MAX(seq), 0) FROM {} WHERE session_id = ?1",
+                self.schema.events_table()
+            ),
+            rusqlite::params![session_id],
+            |row| row.get(0),
+        )?;
+        let mut last_seq = u64::try_from(highest)?.max(allocated_first.saturating_sub(1));
+        let first_seq = last_seq + 1;
+        for event in events {
+            last_seq += 1;
+            let json = serde_json::to_string(event)?;
+            events::insert_event(&tx, &self.schema, session_id, last_seq, &json, now_ms)?;
+        }
+        // With the turn's rows, so the identity cannot be recorded for a block that rolled back.
+        tx.execute(
+            &format!("INSERT INTO {PROVIDER_TURN_TABLE} (session_id, turn_id) VALUES (?1, ?2)"),
+            rusqlite::params![session_id, turn_id],
+        )?;
+        tx.commit()?;
+        self.bump_revision();
+        events::prune_retention(
+            &conn,
+            &self.schema,
+            session_id,
+            self.max_events_per_session,
+            RETENTION_PINNED_EVENT_DISCRIMINANTS,
+        );
+        Ok(TurnAppend::Appended {
+            first_seq,
+            last_seq,
+        })
+    }
+
     fn record_json(&self, session_id: &str, seq: u64, event: &Event, json: String) -> Result<()> {
         let now_ms = crate::time::Timestamp::now().as_millis();
         let mut conn = self.conn();
@@ -356,13 +521,19 @@ impl EventStore {
             duplicate = inserted == 0,
             "recorded event"
         );
-        events::prune_retention(
+        let pruned = events::prune_retention(
             &conn,
             &self.schema,
             session_id,
             self.max_events_per_session,
             RETENTION_PINNED_EVENT_DISCRIMINANTS,
         );
+        // A rung summarizes events a prune may have removed.
+        if pruned > 0 {
+            if let Err(e) = transcript_checkpoint::delete(&conn, session_id) {
+                warn!(target: "acp.event_store", session = %session_id, "delete transcript checkpoints: {e}");
+            }
+        }
         if self.max_events_per_session != 0 && seq.is_multiple_of(COMPLETED_WORK_SWEEP_INTERVAL) {
             if let Some(cutoff) = events::retention_cutoff(
                 &conn,
@@ -477,6 +648,8 @@ impl EventStore {
             self.schema.pending_attachments_table(),
             self.schema.rate_limit_budgets_table(),
             checkpoint::CHECKPOINT_TABLE,
+            transcript_checkpoint::TABLE,
+            PROVIDER_TURN_TABLE,
         ] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE session_id = ?1"),
@@ -500,7 +673,7 @@ impl EventStore {
         )?;
         for json in rows {
             match serde_json::from_str::<Event>(&json?)? {
-                Event::Stopped { reason } if reason == "user_stopped" => return Ok(true),
+                Event::Stopped { reason, .. } if reason == "user_stopped" => return Ok(true),
                 Event::Stopped { .. } => {}
                 _ => anyhow::bail!("persisted Stopped discriminant has a different event payload"),
             }
@@ -510,9 +683,22 @@ impl EventStore {
     /// Drop every event for a session, cascading to its attachment blobs.
     pub fn delete_session(&self, session_id: &str) {
         let deleted = {
-            let conn = self.conn();
-            checkpoint::delete(&conn, session_id);
-            events::delete_topic(&conn, &self.schema, session_id)
+            let mut conn = self.conn();
+            // One transaction, so no reader sees rungs of a deleted log.
+            let deleted = conn.transaction().and_then(|tx| {
+                checkpoint::delete(&tx, session_id);
+                transcript_checkpoint::delete(&tx, session_id)?;
+                tx.execute(
+                    &format!("DELETE FROM {PROVIDER_TURN_TABLE} WHERE session_id = ?1"),
+                    rusqlite::params![session_id],
+                )?;
+                let deleted = events::delete_topic(&tx, &self.schema, session_id);
+                tx.commit().map(|()| deleted)
+            });
+            deleted.unwrap_or_else(|e| {
+                warn!(target: "acp.event_store", session = %session_id, "delete session: {e}");
+                0
+            })
         };
         self.bump_revision();
         debug!(
@@ -1284,6 +1470,139 @@ mod tests {
         assert!(
             !kept.contains(&3),
             "non-pinned NULL rows survived: {kept:?}"
+        );
+    }
+
+    #[test]
+    fn a_provider_turn_lands_as_one_contiguous_block() {
+        let store = EventStore::temporary_for_test(0).unwrap();
+        store
+            .record(
+                "s",
+                1,
+                &Event::Stopped {
+                    reason: "prompt_complete".into(),
+                    initiator: None,
+                },
+            )
+            .unwrap();
+        let turn = |id: &str, text: &str| {
+            vec![
+                Event::AgentMessageChunk {
+                    text: text.into(),
+                    message_id: Some(id.into()),
+                },
+                Event::Stopped {
+                    reason: "prompt_complete".into(),
+                    initiator: None,
+                },
+            ]
+        };
+        assert_eq!(
+            store
+                .append_provider_turn("s", "t1", store.highest_seq("s") + 1, &turn("t1", "a"))
+                .unwrap(),
+            TurnAppend::Appended {
+                first_seq: 2,
+                last_seq: 3
+            }
+        );
+        assert_eq!(store.highest_seq("s"), 3);
+        // A re-pushed turn writes nothing, so its seqs never move.
+        assert_eq!(
+            store
+                .append_provider_turn("s", "t1", store.highest_seq("s") + 1, &turn("t1", "a"))
+                .unwrap(),
+            TurnAppend::Duplicate
+        );
+        assert_eq!(store.highest_seq("s"), 3);
+        // A later turn continues after the one before it.
+        assert_eq!(
+            store
+                .append_provider_turn("s", "t2", store.highest_seq("s") + 1, &turn("t2", "b"))
+                .unwrap(),
+            TurnAppend::Appended {
+                first_seq: 4,
+                last_seq: 5
+            }
+        );
+        assert_eq!(seqs(&store.replay_from("s", 0)), vec![1, 2, 3, 4, 5]);
+        assert!(
+            store
+                .append_provider_turn("s", "t3", store.highest_seq("s") + 1, &[])
+                .is_err(),
+            "an empty turn is not a turn"
+        );
+    }
+
+    #[test]
+    fn a_tool_only_turn_is_identified_without_agent_text() {
+        let store = EventStore::temporary_for_test(0).unwrap();
+        let tool = |id: &str| {
+            vec![
+                Event::ToolCallStarted {
+                    tool_call: serde_json::from_value(serde_json::json!({
+                        "id": id, "name": "Bash", "kind": "other",
+                        "args_preview": "ls", "started_at": "2026-01-01T00:00:00Z"
+                    }))
+                    .unwrap(),
+                },
+                Event::ToolCallCompleted {
+                    tool_call_id: id.into(),
+                    is_error: false,
+                    content: "ok".into(),
+                    output: Vec::new(),
+                    completed_at: crate::time::Timestamp::now(),
+                    async_subagent: false,
+                },
+            ]
+        };
+        let first = store
+            .append_provider_turn("s", "t1", store.highest_seq("s") + 1, &tool("c1"))
+            .unwrap();
+        assert!(matches!(first, TurnAppend::Appended { .. }));
+        assert_eq!(
+            store
+                .append_provider_turn("s", "t1", store.highest_seq("s") + 1, &tool("c1"))
+                .unwrap(),
+            TurnAppend::Duplicate,
+            "a turn with no agent text is still one turn"
+        );
+    }
+
+    #[test]
+    fn a_re_pushed_turn_is_refused_after_retention_drops_its_rows() {
+        // One kept row: recording the second turn prunes the first turn's block.
+        let store = EventStore::temporary_for_test(1).unwrap();
+        let turn = |id: &str| {
+            vec![
+                Event::AgentMessageChunk {
+                    text: "carried".into(),
+                    message_id: Some(id.into()),
+                },
+                Event::Stopped {
+                    reason: "prompt_complete".into(),
+                    initiator: None,
+                },
+            ]
+        };
+        store
+            .append_provider_turn("s", "t1", store.highest_seq("s") + 1, &turn("t1"))
+            .unwrap();
+        store
+            .append_provider_turn("s", "t2", store.highest_seq("s") + 1, &turn("t2"))
+            .unwrap();
+        assert_eq!(
+            seqs(&store.replay_from("s", 0)),
+            vec![4],
+            "retention dropped the first turn's rows"
+        );
+        assert_eq!(
+            store
+                .append_provider_turn("s", "t1", store.highest_seq("s") + 1, &turn("t1"))
+                .unwrap(),
+            TurnAppend::Duplicate,
+            "the identity outlives the rows it was recorded with"
         );
     }
 }

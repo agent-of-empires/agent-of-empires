@@ -19,11 +19,12 @@ use aoe_plugin_api::acp::{
 };
 use aoe_plugin_api::session::{
     LastTurnRequest, LastTurnResponse, MessageDisposition, MessageSendRequest, MessageSendResponse,
-    SessionsCreateRequest, SessionsCreateResponse, TurnSendRequest,
+    SessionsCreateRequest, SessionsCreateResponse, TranscriptAppendRequest,
+    TranscriptAppendResponse, TranscriptEntry, TurnSendRequest,
 };
 
 use crate::acp::option_catalog::{AgentOptionEntry, OptionCatalog};
-use crate::acp::state::ConfigOptionCategory;
+use crate::acp::state::{ConfigOptionCategory, Event, ToolCall};
 use crate::plugin::automation_policy::{
     classify_mode, AutomationPolicy, ModeDecision, MAX_ACTIVE_PLUGIN_SESSIONS,
 };
@@ -47,6 +48,16 @@ const CAP_SESSION_PROMPT: &str = "session.prompt";
 const CAP_SESSION_UNATTENDED: &str = "session.unattended";
 const CAP_SESSION_MESSAGE: &str = "session.message";
 const CAP_SESSION_TRANSCRIPT_READ: &str = "session.transcript.read";
+pub(crate) const CAP_SESSION_TRANSCRIPT_PROVIDE: &str = "session.transcript.provide";
+
+/// Bounds on one appended turn, so a plugin cannot fill the log in a single call. A tool
+/// entry emits two events and every call ends the turn with one more, so the entry cap keeps
+/// one call's frames under the channel every streaming Client drains.
+const MAX_TRANSCRIPT_ENTRIES: usize = (crate::server::state::ACP_CHANNEL_CAPACITY - 1) / 2;
+const MAX_TRANSCRIPT_TEXT_BYTES: usize = 64 * 1024;
+const MAX_TRANSCRIPT_ARGS_BYTES: usize = 16 * 1024;
+/// Total entry bytes one call may carry, so the per-entry caps cannot add up to a huge write.
+const MAX_TRANSCRIPT_CALL_BYTES: usize = 1024 * 1024;
 
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 /// Most agent text `sessions.last_turn.get` returns; the end of the turn is kept.
@@ -61,10 +72,14 @@ const MESSAGE_DEADLINE: std::time::Duration =
 pub struct SessionRpcDeps {
     pub session_service: Arc<SessionService>,
     pub policy: Arc<AutomationPolicy>,
+    pub message_keys: Arc<crate::plugin::message_keys::MessageKeys>,
     /// The serving profile new sessions are created under.
     pub profile: String,
     /// Terminal keystroke injection is closed in CityHall mode, so plugins may not reach it either.
     pub cityhall_mode: bool,
+    /// Live ACP frame channel, so a turn this module commits reaches a Client that is already
+    /// streaming the session rather than only one that reconnects.
+    pub acp_events_tx: tokio::sync::broadcast::Sender<crate::acp::protocol::AcpBroadcastFrame>,
 }
 
 async fn clear_revival_pending(session_service: &SessionService, id: &str) {
@@ -84,6 +99,7 @@ pub(crate) fn handles(method: &str) -> bool {
             | "sessions.create"
             | "sessions.turn.send"
             | "sessions.last_turn.get"
+            | "sessions.transcript.append"
     )
 }
 
@@ -98,6 +114,7 @@ pub(crate) fn required_capability(method: &str) -> Option<&'static str> {
         "sessions.turn.send" => Some(CAP_SESSION_PROMPT),
         "sessions.message.send" => Some(CAP_SESSION_MESSAGE),
         "sessions.last_turn.get" => Some(CAP_SESSION_TRANSCRIPT_READ),
+        "sessions.transcript.append" => Some(CAP_SESSION_TRANSCRIPT_PROVIDE),
         _ => None,
     }
 }
@@ -132,6 +149,10 @@ pub(crate) async fn dispatch(
         "sessions.last_turn.get" => {
             ctx.require(CAP_SESSION_TRANSCRIPT_READ)?;
             sessions_last_turn_get(deps, ctx, params).await
+        }
+        "sessions.transcript.append" => {
+            ctx.require(CAP_SESSION_TRANSCRIPT_PROVIDE)?;
+            sessions_transcript_append(deps, ctx, params).await
         }
         other => Err(DispatchError::internal(format!(
             "session_api routed unknown method {other:?}"
@@ -568,12 +589,12 @@ async fn admit_and_create(
         created_by_plugin: None,
         plugin_create_idempotency: None,
         suggestion: None,
-        // Set here (not just inside the service) so the idempotency probe below
-        // hashes the same payload the create will.
-        pending_initial_turn: req
-            .initial_turn
-            .as_ref()
-            .map(|t| (t.text.clone(), crate::daemon::PromptOrigin::Plugin)),
+        pending_initial_turn: req.initial_turn.as_ref().map(|t| {
+            crate::server::session_spawn::InitialTurn::new(
+                t.text.clone(),
+                crate::daemon::PromptOrigin::Plugin,
+            )
+        }),
         parent_session_id: None,
         mcp_access: None,
         acp_mode_id: req.mode_id.clone(),
@@ -585,6 +606,7 @@ async fn admit_and_create(
         import_binding: None,
         fork_seed: None,
         mcp_toggles: Default::default(),
+        fork_workspace: None,
         session_id: None,
         progress: None,
         cli: None,
@@ -629,18 +651,9 @@ async fn admit_and_create(
     // cannot overshoot the cap.
     let _reservation = deps.policy.admit_create(plugin_id, active_sessions)?;
 
-    let initial_turn = req
-        .initial_turn
-        .as_ref()
-        .map(|t| (t.text.as_str(), crate::daemon::PromptOrigin::Plugin));
     let (outcome, created) = deps
         .session_service
-        .create_structured_session(
-            spec,
-            Some(plugin_id),
-            req.idempotency_key.as_deref(),
-            initial_turn,
-        )
+        .create_structured_session(spec, Some(plugin_id), req.idempotency_key.as_deref())
         .await
         .map_err(map_create_error)?;
 
@@ -912,17 +925,16 @@ async fn sessions_message_send(
             format!("message exceeds {} KiB", MAX_MESSAGE_BYTES / 1024),
         ));
     }
+    if let Some(key) = req.idempotency_key.as_deref() {
+        crate::plugin::message_keys::validate_key(key)?;
+    }
     let plugin_id = ctx.plugin_id.clone();
 
-    let result = async {
-        deps.policy.admit_message(&plugin_id)?;
-        let (task_deps, task_req, task_plugin) = (Arc::clone(deps), req.clone(), plugin_id.clone());
-        within_deadline(MESSAGE_DEADLINE, async move {
-            deliver_message(&task_deps, &task_plugin, &task_req).await
-        })
-        .await
-    }
-    .await;
+    let result = send_message_once(deps, &plugin_id, &req).await;
+    let replayed = match &result {
+        Ok(response) => response.replayed,
+        Err(e) => e.data.as_ref().is_some_and(|d| d.get("replayed").is_some()),
+    };
 
     deps.policy.audit(
         &plugin_id,
@@ -933,14 +945,56 @@ async fn sessions_message_send(
             "kind": result.as_ref().err().and_then(|e| {
                 e.data.as_ref().and_then(|d| d.get("kind")).cloned()
             }),
+            "replayed": replayed,
         }),
     );
     serde_json::to_value(result?)
         .map_err(|e| DispatchError::internal(format!("message response encode failed: {e}")))
 }
 
-/// The text of a structured session's last cleanly completed agent turn. Terminal sessions
-/// have no turns to read, so they are refused rather than guessed from the pane.
+/// Delivers `req`, or under an `idempotency_key` answers a repeat from the first delivery. A
+/// repeat is not charged against the message rate.
+async fn send_message_once(
+    deps: &Arc<SessionRpcDeps>,
+    plugin_id: &str,
+    req: &MessageSendRequest,
+) -> Result<MessageSendResponse, DispatchError> {
+    use crate::plugin::message_keys::{wait_replay, Claim};
+
+    let pending = match req.idempotency_key.as_deref() {
+        None => None,
+        Some(key) => {
+            match deps
+                .message_keys
+                .claim(plugin_id, key, &req.session_id, &req.message)?
+            {
+                Claim::Replay(stored) => return stored.replay(),
+                Claim::Wait(done) => return wait_replay(done, MESSAGE_DEADLINE).await,
+                Claim::New(pending) => Some(pending),
+            }
+        }
+    };
+    if let Err(refused) = deps.policy.admit_message(plugin_id) {
+        if let Some(pending) = pending {
+            pending.finish(&Err(refused.clone()), false);
+        }
+        return Err(refused);
+    }
+    let (task_deps, task_req, task_plugin) = (Arc::clone(deps), req.clone(), plugin_id.to_string());
+    within_deadline(MESSAGE_DEADLINE, async move {
+        let mut taken = false;
+        let outcome = deliver_message(&task_deps, &task_plugin, &task_req, &mut taken).await;
+        if let Some(pending) = pending {
+            pending.finish(&outcome, taken || outcome.is_ok());
+        }
+        outcome
+    })
+    .await
+}
+
+/// The text of a session's last cleanly completed agent turn. A terminal session has none
+/// until its plugin records one through `sessions.transcript.append`, so it is refused
+/// rather than guessed from the pane.
 async fn sessions_last_turn_get(
     deps: &Arc<SessionRpcDeps>,
     ctx: &PluginRpcContext,
@@ -965,6 +1019,278 @@ async fn sessions_last_turn_get(
         .map_err(|e| DispatchError::internal(format!("last turn response encode failed: {e}")))
 }
 
+/// Record one provider-observed turn on a pane Session's log, so the structured surface of a
+/// terminal Session folds the cards a worker's own events produce.
+async fn sessions_transcript_append(
+    deps: &Arc<SessionRpcDeps>,
+    ctx: &PluginRpcContext,
+    params: &Value,
+) -> Result<Value, DispatchError> {
+    let req: TranscriptAppendRequest = serde_json::from_value(params.clone()).map_err(|e| {
+        DispatchError::invalid_params(format!("sessions.transcript.append params: {e}"))
+    })?;
+    let result = append_transcript(deps, &ctx.plugin_id, &req).await;
+    deps.policy.audit(
+        &ctx.plugin_id,
+        serde_json::json!({
+            "op": "sessions.transcript.append",
+            "session": req.session_id,
+            "decision": if result.is_ok() { "ok" } else { "denied" },
+            "kind": result.as_ref().err().and_then(|e| {
+                e.data.as_ref().and_then(|d| d.get("kind")).cloned()
+            }),
+        }),
+    );
+    serde_json::to_value(result?)
+        .map_err(|e| DispatchError::internal(format!("transcript response encode failed: {e}")))
+}
+
+async fn append_transcript(
+    deps: &Arc<SessionRpcDeps>,
+    plugin_id: &str,
+    req: &TranscriptAppendRequest,
+) -> Result<TranscriptAppendResponse, DispatchError> {
+    validate_transcript(&req.turn_id, &req.entries)?;
+    // A permanent purge holds this lock across its row removal and the event cleanup, so an
+    // append either lands before that cleanup deletes the Session's events, or runs after it
+    // and finds the Session gone. Without the fence an append admitted just before the purge
+    // could write rows the purge had already swept.
+    let fence = deps.session_service.instance_lock(&req.session_id).await;
+    let _fence = fence.lock().await;
+    // The switch that retires a pane takes this same instance lock before it writes the new
+    // runtime, so a row read under it is not changing runtime under this append.
+    let (pane, owner) = {
+        let instances = deps.session_service.instances.read().await;
+        let inst = instances
+            .iter()
+            .find(|i| i.id == req.session_id)
+            .ok_or_else(session_not_found)?;
+        (
+            !inst.is_structured(),
+            super::agent_integration::transcript_provider(inst)
+                .map(|agent| agent.plugin_id().to_string()),
+        )
+    };
+    if !pane {
+        return Err(DispatchError::with_kind(
+            codes::FAILED_PRECONDITION,
+            "worker_runtime",
+            "the Daemon records a worker runtime's transcript from the worker's own events",
+        ));
+    }
+    // Only the plugin that declares this row's tool may write its transcript: a turn recorded
+    // by another holder of the grant could take the turn id the integrating plugin's own turn
+    // then finds already used.
+    if owner.as_deref() != Some(plugin_id) {
+        return Err(DispatchError::with_kind(
+            codes::FORBIDDEN,
+            "plugin_not_declaring",
+            "only the plugin whose agent integration provides this session's agent may record its transcript",
+        ));
+    }
+    let events = transcript_events(req);
+    let store = Arc::clone(&deps.session_service.acp_event_store);
+    let supervisor = Arc::clone(&deps.session_service.acp_supervisor);
+    let (id, turn) = (req.session_id.clone(), req.turn_id.clone());
+    let block = events.clone();
+    let appended = tokio::task::spawn_blocking(move || {
+        // Under the shared seq allocator, so a worker publish cannot take a seq inside this
+        // block and then have its own event dropped as a duplicate.
+        supervisor.append_block(&id, block.len(), |first_seq| {
+            let appended = store.append_provider_turn(&id, &turn, first_seq, &block);
+            let wrote = matches!(
+                appended,
+                Ok(crate::acp::event_store::TurnAppend::Appended { .. })
+            );
+            (appended, wrote)
+        })
+    })
+    .await
+    .map_err(|e| DispatchError::internal(format!("transcript append failed: {e}")))?
+    .map_err(|e| DispatchError::internal(format!("transcript append failed: {e:#}")))?;
+    let crate::acp::event_store::TurnAppend::Appended {
+        first_seq,
+        last_seq,
+    } = appended
+    else {
+        return Ok(TranscriptAppendResponse {
+            appended: false,
+            last_seq: 0,
+        });
+    };
+    // The store bump alone only reaches a Client that reconnects; a subscriber already
+    // streaming folds these frames, and a refused duplicate publishes nothing.
+    deps.session_service
+        .acp_supervisor
+        .observe_stored_seq(&req.session_id, last_seq);
+    for (offset, event) in events.into_iter().enumerate() {
+        let _ = deps
+            .acp_events_tx
+            .send(crate::acp::protocol::AcpBroadcastFrame {
+                session_id: req.session_id.clone(),
+                seq: first_seq + u64::try_from(offset).unwrap_or(0),
+                event: std::sync::Arc::new(event),
+                worker_generation: None,
+                sidebar_status: None,
+            });
+    }
+    Ok(TranscriptAppendResponse {
+        appended: true,
+        last_seq,
+    })
+}
+
+/// Reject a turn the log should not hold, before anything is written.
+fn validate_transcript(turn_id: &str, entries: &[TranscriptEntry]) -> Result<(), DispatchError> {
+    let invalid = |kind: &str, message: String| {
+        DispatchError::with_kind(codes::INVALID_PARAMS, kind, message)
+    };
+    if turn_id.trim().is_empty() || turn_id.len() > 256 {
+        return Err(invalid(
+            "invalid_turn_id",
+            "turn_id must be 1 to 256 bytes".to_string(),
+        ));
+    }
+    if entries.is_empty() || entries.len() > MAX_TRANSCRIPT_ENTRIES {
+        return Err(invalid(
+            "invalid_entries",
+            format!("entries must be 1 to {MAX_TRANSCRIPT_ENTRIES}"),
+        ));
+    }
+    let mut bytes = 0usize;
+    for (index, entry) in entries.iter().enumerate() {
+        match entry {
+            // The prompt opens the turn, so a later prompt would fold as an answer with no
+            // question before it.
+            TranscriptEntry::User { text } => {
+                if index != 0 {
+                    return Err(invalid(
+                        "invalid_user_entry",
+                        "a user entry opens the turn, so it must be the first entry".to_string(),
+                    ));
+                }
+                if text.trim().is_empty() || text.len() > MAX_TRANSCRIPT_TEXT_BYTES {
+                    return Err(invalid(
+                        "invalid_text",
+                        format!("user text must be 1 to {MAX_TRANSCRIPT_TEXT_BYTES} bytes"),
+                    ));
+                }
+                bytes += text.len();
+            }
+            TranscriptEntry::Agent { text } => {
+                if text.trim().is_empty() || text.len() > MAX_TRANSCRIPT_TEXT_BYTES {
+                    return Err(invalid(
+                        "invalid_text",
+                        format!("agent text must be 1 to {MAX_TRANSCRIPT_TEXT_BYTES} bytes"),
+                    ));
+                }
+                bytes += text.len();
+            }
+            TranscriptEntry::Tool {
+                id,
+                name,
+                args_preview,
+                content,
+                ..
+            } => {
+                if id.trim().is_empty()
+                    || id.len() > 256
+                    || name.trim().is_empty()
+                    || name.len() > 256
+                {
+                    return Err(invalid(
+                        "invalid_tool",
+                        "a tool needs an id and a name of 1 to 256 bytes".to_string(),
+                    ));
+                }
+                if args_preview.len() > MAX_TRANSCRIPT_ARGS_BYTES
+                    || content.len() > MAX_TRANSCRIPT_TEXT_BYTES
+                {
+                    return Err(invalid(
+                        "invalid_tool",
+                        "tool arguments or result exceed the size cap".to_string(),
+                    ));
+                }
+                bytes += args_preview.len() + content.len();
+            }
+        }
+    }
+    if bytes > MAX_TRANSCRIPT_CALL_BYTES {
+        return Err(invalid(
+            "invalid_size",
+            format!("entries must hold at most {MAX_TRANSCRIPT_CALL_BYTES} bytes"),
+        ));
+    }
+    Ok(())
+}
+
+/// The events one pane turn records: its agent text and cards, then the turn end the transcript
+/// and `sessions.last_turn.get` both read.
+fn transcript_events(req: &TranscriptAppendRequest) -> Vec<Event> {
+    let now = crate::time::Timestamp::now();
+    let mut events = Vec::with_capacity(req.entries.len() + 1);
+    for (index, entry) in req.entries.iter().enumerate() {
+        match entry {
+            // The prompt that opened the turn, so the surface pairs the answer with its question.
+            TranscriptEntry::User { text } => events.push(Event::UserPromptSent {
+                text: text.clone(),
+                attachments: Vec::new(),
+                prompt_id: None,
+                merged_prompt_ids: Vec::new(),
+                synthesized: false,
+                origin_plugin: None,
+                origin_session: None,
+                origin: crate::daemon::PromptOrigin::Plugin,
+            }),
+            // One assistant message per entry, so a reader keeps the boundary the provider drew
+            // instead of folding two entries into one run of text.
+            TranscriptEntry::Agent { text } => events.push(Event::AgentMessageChunk {
+                text: text.clone(),
+                message_id: Some(format!("{}#{index}", req.turn_id)),
+            }),
+            TranscriptEntry::Tool {
+                name,
+                args_preview,
+                content,
+                failed,
+                ..
+            } => {
+                // Providers reuse a tool id per turn, so the recorded id names the turn and the
+                // entry: two turns with tool `1` must not patch one card.
+                let recorded = format!("{}#{index}", req.turn_id);
+                events.push(Event::ToolCallStarted {
+                    tool_call: ToolCall {
+                        id: recorded.clone(),
+                        name: name.clone(),
+                        // The provider names its own tools; a card claiming no ACP kind is
+                        // still drawn as one.
+                        kind: "other".to_string(),
+                        args_preview: args_preview.clone(),
+                        prompt: None,
+                        started_at: now,
+                        parent_tool_call_id: None,
+                        memory_recall: None,
+                        diffs: Vec::new(),
+                    },
+                });
+                events.push(Event::ToolCallCompleted {
+                    tool_call_id: recorded,
+                    is_error: *failed,
+                    content: content.clone(),
+                    output: Vec::new(),
+                    completed_at: now,
+                    async_subagent: false,
+                });
+            }
+        }
+    }
+    events.push(Event::Stopped {
+        reason: "prompt_complete".to_string(),
+        initiator: None,
+    });
+    events
+}
+
 async fn last_turn(
     deps: &Arc<SessionRpcDeps>,
     session_id: &str,
@@ -977,13 +1303,6 @@ async fn last_turn(
             .ok_or_else(session_not_found)?
             .is_structured()
     };
-    if !is_structured {
-        return Err(DispatchError::with_kind(
-            codes::FAILED_PRECONDITION,
-            "not_structured",
-            "only structured sessions have readable turns",
-        ));
-    }
     let store = Arc::clone(&deps.session_service.acp_event_store);
     let id = session_id.to_string();
     let (turn, open) = tokio::task::spawn_blocking(move || {
@@ -993,15 +1312,26 @@ async fn last_turn(
     })
     .await
     .map_err(|e| DispatchError::internal(format!("last turn read failed: {e}")))?;
-    let turn = turn
-        .ok_or_else(|| DispatchError::internal("the transcript could not be read"))?
-        .ok_or_else(|| {
-            DispatchError::with_kind(
+    let turn = turn.ok_or_else(|| DispatchError::internal("the transcript could not be read"))?;
+    // A pane runtime's turns exist only once its plugin provides them, so an empty transcript
+    // there is the unreadable pane rather than a turn that has not finished.
+    let turn = match turn {
+        Some(turn) => turn,
+        None if is_structured => {
+            return Err(DispatchError::with_kind(
                 codes::FAILED_PRECONDITION,
                 "no_completed_turn",
                 "the session has no cleanly completed agent turn",
-            )
-        })?;
+            ))
+        }
+        None => {
+            return Err(DispatchError::with_kind(
+                codes::FAILED_PRECONDITION,
+                "not_structured",
+                "only structured sessions have readable turns",
+            ))
+        }
+    };
     let (text, cut) = keep_tail(turn.text, MAX_LAST_TURN_BYTES);
     let at = crate::time::Timestamp::from_millis(turn.end_at_ms)
         .ok_or_else(|| DispatchError::internal("turn timestamp out of range"))?;
@@ -1038,12 +1368,16 @@ async fn within_deadline<T: Send + 'static>(
         Ok(Err(e)) => Err(DispatchError::internal(format!(
             "delivery task failed: {e}"
         ))),
-        Err(_) => Err(DispatchError::with_kind(
-            codes::SERVICE_UNAVAILABLE,
-            "delivery_timeout",
-            "delivery did not finish in time; the message may still have been delivered",
-        )),
+        Err(_) => Err(delivery_timeout()),
     }
+}
+
+pub(crate) fn delivery_timeout() -> DispatchError {
+    DispatchError::with_kind(
+        codes::SERVICE_UNAVAILABLE,
+        "delivery_timeout",
+        "delivery did not finish in time; the message may still have been delivered",
+    )
 }
 
 fn blocked_error(blocked: crate::session::StartBlocked) -> DispatchError {
@@ -1058,10 +1392,13 @@ fn session_not_found() -> DispatchError {
     map_send_error(SendTurnError::SessionNotFound)
 }
 
+/// Sets `taken` once the session has the message, so an error after that point is not a
+/// refusal: the prompt is in the transcript, typed, or queued.
 async fn deliver_message(
     deps: &Arc<SessionRpcDeps>,
     plugin_id: &str,
     req: &MessageSendRequest,
+    taken: &mut bool,
 ) -> Result<MessageSendResponse, DispatchError> {
     let is_structured = {
         let instances = deps.session_service.instances.read().await;
@@ -1073,7 +1410,7 @@ async fn deliver_message(
         inst.is_structured()
     };
     if is_structured {
-        return deliver_structured(&deps.session_service, plugin_id, req).await;
+        return deliver_structured(&deps.session_service, plugin_id, req, taken).await;
     }
     if deps.cityhall_mode {
         return Err(DispatchError::with_kind(
@@ -1091,10 +1428,14 @@ async fn deliver_message(
         SendPane::LIVE,
     )
     .await
-    .map_err(|error| map_terminal_error(error.error))?;
+    .map_err(|error| {
+        *taken = error.typed;
+        map_terminal_error(error.error)
+    })?;
     Ok(MessageSendResponse {
         disposition: MessageDisposition::Sent,
         revived,
+        replayed: false,
     })
 }
 
@@ -1103,6 +1444,7 @@ async fn deliver_structured(
     service: &Arc<SessionService>,
     plugin_id: &str,
     req: &MessageSendRequest,
+    taken: &mut bool,
 ) -> Result<MessageSendResponse, DispatchError> {
     use crate::acp::dispatch::{PromptDispatch, QueueReason};
 
@@ -1159,6 +1501,7 @@ async fn deliver_structured(
             return Ok(MessageSendResponse {
                 disposition: MessageDisposition::Queued,
                 revived: woke_idle_dormant,
+                replayed: false,
             });
         }
     }
@@ -1183,14 +1526,17 @@ async fn deliver_structured(
         // A pending turn (a rate-limit continuation) stays as for a `no_revive` refusal:
         // after the login it and the kept message are both delivered.
         let queued_id = keep_for_login(service, id, &req.message, Some(plugin_id)).await?;
+        *taken = true;
         return Err(login_required_queued(blocked, &queued_id));
     }
     if let Err(SendTurnError::HookFailed(message)) = &sent {
         // As for the login: the message is kept and the pending turn stays.
         let queued_id = keep_for_login(service, id, &req.message, Some(plugin_id)).await?;
+        *taken = true;
         return Err(hook_failed_queued(message, &queued_id));
     }
     if sent.as_ref().err().is_none_or(SendTurnError::published) {
+        *taken = true;
         service.clear_pending_initial_turn(id).await;
     }
     sent.map_err(map_send_error)?;
@@ -1201,6 +1547,7 @@ async fn deliver_structured(
             MessageDisposition::Sent
         },
         revived: woke_idle_dormant || !was_running,
+        replayed: false,
     })
 }
 
@@ -1324,17 +1671,23 @@ fn map_terminal_error(e: SendKeysError) -> DispatchError {
                 .get("error")
                 .and_then(Value::as_str)
                 .unwrap_or("start_failed");
-            // The login refusal names the tool and what to do; a terminal session has no
-            // queue, so the message is not kept.
+            let launch_indeterminate =
+                kind == crate::daemon::ApiErrorCode::LaunchIndeterminate.as_str();
             let message = match detail.get("message").and_then(Value::as_str) {
                 Some(login) if kind == crate::session::SandboxLoginRequired::CODE => {
                     format!("{login}; terminal sessions have no queue, retry after the login")
                 }
+                Some(message) if launch_indeterminate => message.to_owned(),
                 _ => "Terminal preparation failed".to_string(),
             };
             let mut error = DispatchError::with_kind(code, kind, message);
             if let Some(sid) = detail.get("resume_session_id").and_then(Value::as_str) {
                 error.data.as_mut().expect("typed error data")["resume_session_id"] = sid.into();
+            }
+            if launch_indeterminate {
+                if let Some(cause) = detail.get("cause").and_then(Value::as_str) {
+                    error.data.as_mut().expect("typed error data")["cause"] = cause.into();
+                }
             }
             error
         }
@@ -1398,11 +1751,15 @@ fn map_send_error(e: SendTurnError) -> DispatchError {
             "worker_not_ready",
             "worker not ready; retry",
         ),
-        // Unreachable: this plugin surface never sets `no_revive`.
         SendTurnError::RevivalRefused => DispatchError::with_kind(
             codes::FAILED_PRECONDITION,
             "no_revive",
             "reviving a stopped worker is required",
+        ),
+        SendTurnError::ContainerMissing => DispatchError::with_kind(
+            codes::FAILED_PRECONDITION,
+            "container_missing",
+            "the session waits for its sandbox container; the message was not kept",
         ),
         // Both callers keep the message and add its id (`login_required_queued`).
         SendTurnError::LoginRequired(blocked) => login_required_error(
@@ -1415,6 +1772,7 @@ fn map_send_error(e: SendTurnError) -> DispatchError {
             message,
         ),
         SendTurnError::Send(e) => DispatchError::internal(format!("prompt forward failed: {e}")),
+        e @ SendTurnError::PromptReceipt { .. } => DispatchError::internal(e.to_string()),
     }
 }
 
@@ -1447,8 +1805,12 @@ mod tests {
     }
 
     fn ctx_with(caps: &[&str]) -> PluginRpcContext {
+        ctx_as("cron", caps)
+    }
+
+    fn ctx_as(plugin_id: &str, caps: &[&str]) -> PluginRpcContext {
         PluginRpcContext {
-            plugin_id: "cron".to_string(),
+            plugin_id: plugin_id.to_string(),
             granted_capabilities: caps.iter().map(|c| c.to_string()).collect(),
             ui_contributions: std::collections::HashSet::new(),
             deep_link_pages: Default::default(),
@@ -1482,14 +1844,17 @@ mod tests {
     ) {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = crate::server::test_support::build_test_app_state(prior);
-        let policy =
-            Arc::new(AutomationPolicy::open(&dir.path().join("plugin_events.db")).expect("policy"));
+        let db = dir.path().join("plugin_events.db");
+        let policy = Arc::new(AutomationPolicy::open(&db).expect("policy"));
         (
             Arc::new(SessionRpcDeps {
                 session_service: state.session_service.clone(),
                 policy,
+                message_keys: crate::plugin::message_keys::MessageKeys::open(&db)
+                    .expect("message keys"),
                 profile: "test".to_string(),
                 cityhall_mode: false,
+                acp_events_tx: state.acp_events_tx.clone(),
             }),
             state,
             dir,
@@ -2031,6 +2396,170 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn message_send_with_a_key_delivers_once_and_replays_uncharged() {
+        use crate::plugin::automation_policy::MAX_PLUGIN_MESSAGES_PER_HOUR;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (deps, _state, _dir, cmds) = foreign_live_session("sess-msg-key").await;
+        let ctx = ctx_with(&["session.message"]);
+        let keyed = |message: &str, key: &str| serde_json::json!({ "session_id": "sess-msg-key", "message": message, "idempotency_key": key });
+        let err = dispatch(&deps, &ctx, "sessions.message.send", &keyed("hi", ""))
+            .await
+            .expect_err("an empty key is refused");
+        assert_eq!(kind(&err), "idempotency_key_invalid");
+        let out = dispatch(
+            &deps,
+            &ctx,
+            "sessions.message.send",
+            &keyed("job done", "j@1"),
+        )
+        .await
+        .expect("first send");
+        assert_eq!(
+            out,
+            serde_json::json!({ "disposition": "sent", "revived": false })
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while *cmds.lock().unwrap() != ["prompt"] {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the prompt must reach the worker, saw {:?}",
+                cmds.lock().unwrap()
+            );
+            tokio::task::yield_now().await;
+        }
+        for _ in 1..MAX_PLUGIN_MESSAGES_PER_HOUR {
+            deps.policy.admit_message("cron").expect("under the rate");
+        }
+        deps.policy
+            .admit_message("cron")
+            .expect_err("the rate is spent");
+        let out = dispatch(
+            &deps,
+            &ctx,
+            "sessions.message.send",
+            &keyed("job done", "j@1"),
+        )
+        .await
+        .expect("a repeat replays even with the rate spent");
+        assert_eq!(
+            out,
+            serde_json::json!({ "disposition": "sent", "revived": false, "replayed": true })
+        );
+        let err = dispatch(&deps, &ctx, "sessions.message.send", &keyed("other", "j@1"))
+            .await
+            .expect_err("another message under the key");
+        assert_eq!(err.code, codes::CONFLICT);
+        assert_eq!(kind(&err), "idempotency_conflict");
+        assert_eq!(*cmds.lock().unwrap(), ["prompt"], "delivered once");
+    }
+
+    /// Starts a keyed send whose prompt publish parks on `gate` until its second wait.
+    fn gated_keyed_send(
+        deps: &Arc<SessionRpcDeps>,
+        session: &str,
+        gate: &Arc<tokio::sync::Barrier>,
+    ) -> (Value, tokio::task::JoinHandle<Result<Value, DispatchError>>) {
+        let params = serde_json::json!({
+            "session_id": session, "message": "job done", "idempotency_key": "j@1",
+        });
+        deps.session_service
+            .acp_supervisor
+            .test_gate_prompt_publish(Arc::clone(gate));
+        let first = tokio::spawn({
+            let (deps, params) = (Arc::clone(deps), params.clone());
+            async move {
+                dispatch(
+                    &deps,
+                    &ctx_with(&["session.message"]),
+                    "sessions.message.send",
+                    &params,
+                )
+                .await
+            }
+        });
+        (params, first)
+    }
+
+    #[tokio::test]
+    async fn message_send_repeat_waits_on_the_keyed_delivery_in_flight() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (deps, _state, _dir, cmds) = foreign_live_session("sess-msg-inflight").await;
+        let ctx = ctx_with(&["session.message"]);
+        let limit = std::time::Duration::from_secs(10);
+        let gate = Arc::new(tokio::sync::Barrier::new(2));
+        let (params, first) = gated_keyed_send(&deps, "sess-msg-inflight", &gate);
+        tokio::time::timeout(limit, gate.wait()).await.unwrap();
+        let repeat = dispatch(&deps, &ctx, "sessions.message.send", &params);
+        tokio::pin!(repeat);
+        assert!(
+            futures_util::poll!(&mut repeat).is_pending(),
+            "the repeat waits while the first delivery is held"
+        );
+        tokio::time::timeout(limit, gate.wait()).await.unwrap();
+        let first = first.await.unwrap().expect("first send");
+        assert_eq!(
+            first,
+            serde_json::json!({ "disposition": "sent", "revived": false })
+        );
+        let repeat = tokio::time::timeout(limit, repeat)
+            .await
+            .unwrap()
+            .expect("the repeat answers with the first result");
+        assert_eq!(
+            repeat,
+            serde_json::json!({ "disposition": "sent", "revived": false, "replayed": true })
+        );
+        deps.session_service
+            .acp_supervisor
+            .test_flush_worker_commands("sess-msg-inflight")
+            .await;
+        assert_eq!(*cmds.lock().unwrap(), ["prompt"], "delivered once");
+    }
+
+    #[tokio::test]
+    async fn message_send_keeps_its_key_once_the_prompt_is_published() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let id = "sess-msg-lost";
+        let (deps, _state, _dir, _cmds) = foreign_live_session(id).await;
+        let limit = std::time::Duration::from_secs(10);
+        let gate = Arc::new(tokio::sync::Barrier::new(2));
+        let (params, first) = gated_keyed_send(&deps, id, &gate);
+        tokio::time::timeout(limit, gate.wait()).await.unwrap();
+        deps.session_service
+            .acp_supervisor
+            .test_remove_worker(id)
+            .await;
+        tokio::time::timeout(limit, gate.wait()).await.unwrap();
+        let first = first
+            .await
+            .unwrap()
+            .expect_err("the worker is gone after the publish");
+        let prompts = deps
+            .session_service
+            .acp_supervisor
+            .test_insert_worker_prompt_recording(id)
+            .await;
+        let repeat = dispatch(
+            &deps,
+            &ctx_with(&["session.message"]),
+            "sessions.message.send",
+            &params,
+        )
+        .await
+        .expect_err("the repeat replays the first error");
+        assert_eq!((repeat.code, &repeat.message), (first.code, &first.message));
+        assert_eq!(repeat.data.unwrap()["replayed"], true);
+        deps.session_service
+            .acp_supervisor
+            .test_flush_worker_commands(id)
+            .await;
+        assert!(
+            prompts.lock().unwrap().is_empty(),
+            "the transcript already holds the message"
+        );
+    }
+
+    #[tokio::test]
     async fn message_send_queues_behind_a_busy_agent_instead_of_refusing() {
         use crate::acp::state::Event;
         use crate::acp::supervisor::BroadcastSink;
@@ -2147,9 +2676,10 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn message_send_refused_before_publish_keeps_the_pending_turn() {
-        let _home = crate::session::test_support::isolate_app_dir();
+        let home = crate::session::test_support::isolate_app_dir();
         let mut parked = Instance::new("parked", "/tmp/aoe-msg-project");
         parked.id = "sess-msg-pending".to_string();
         parked.view = crate::session::View::Structured;
@@ -2162,23 +2692,43 @@ mod tests {
             error_code: None,
             id: String::new(),
             origin: crate::daemon::PromptOrigin::Unknown,
+            origin_session: None,
         };
         parked.pending_initial_turn = Some(seeded.clone());
         let (deps, state, _dir) = test_deps(vec![parked]);
         seed_native_rows(&state).await;
-        let result = dispatch(
-            &deps,
-            &ctx_with(&["session.message"]),
-            "sessions.message.send",
-            &message_params("sess-msg-pending", "wake up"),
-        )
-        .await;
-        assert!(result.is_err(), "the fake agent cannot start");
-        assert_eq!(
-            state.instances.read().await[0].pending_initial_turn,
-            Some(seeded),
-            "a message refused before publication must keep the pending turn"
-        );
+        for held in [false, true] {
+            let mut _runtime = None;
+            if held {
+                _runtime = Some(
+                    crate::server::test_support::sandbox_without_its_container(
+                        &state,
+                        home.path(),
+                        "sess-msg-pending",
+                    )
+                    .await,
+                );
+                state.acp_supervisor.publish_startup_error_with_cause(
+                    "sess-msg-pending",
+                    "the container is gone".into(),
+                    Some(crate::acp::state::StartupCause::ContainerMissing),
+                );
+            }
+            let result = dispatch(
+                &deps,
+                &ctx_with(&["session.message"]),
+                "sessions.message.send",
+                &message_params("sess-msg-pending", "wake up"),
+            )
+            .await;
+            let refused = result.expect_err("neither a fake agent nor a missing container starts");
+            assert_eq!(kind(&refused) == "container_missing", held, "{refused:?}");
+            assert_eq!(
+                state.instances.read().await[0].pending_initial_turn,
+                Some(seeded.clone()),
+                "a message refused before publication must keep the pending turn"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2190,8 +2740,10 @@ mod tests {
         let cityhall = Arc::new(SessionRpcDeps {
             session_service: deps.session_service.clone(),
             policy: deps.policy.clone(),
+            message_keys: deps.message_keys.clone(),
             profile: deps.profile.clone(),
             cityhall_mode: true,
+            acp_events_tx: deps.acp_events_tx.clone(),
         });
         let err = dispatch(
             &cityhall,
@@ -2291,6 +2843,20 @@ mod tests {
                 crate::session::test_support::login_required("claude")
             )
         );
+        let guidance =
+            "Inspect the existing pane and restore tmux access before retrying; no input was sent.";
+        let indeterminate = map_terminal_error(SendKeysError::Preparation {
+            response: Box::new(axum::http::StatusCode::CONFLICT.into_response()),
+            detail: serde_json::json!({
+                "error": "launch_indeterminate",
+                "cause": "observation_failed",
+                "message": guidance,
+            }),
+        });
+        assert_eq!(indeterminate.code, codes::FAILED_PRECONDITION);
+        assert_eq!(kind(&indeterminate), "launch_indeterminate");
+        assert_eq!(indeterminate.data.unwrap()["cause"], "observation_failed");
+        assert_eq!(indeterminate.message, guidance);
         let secret = map_terminal_error(SendKeysError::Tmux(anyhow::anyhow!(
             "credential=private-value"
         )));
@@ -2465,6 +3031,7 @@ mod tests {
                 vec![
                     Event::Stopped {
                         reason: "cancelled".into(),
+                        initiator: None,
                     },
                     prompt(),
                     Event::ConversationCompactionStarted,
@@ -3268,6 +3835,7 @@ mod tests {
                 error_code: None,
                 id: String::new(),
                 origin: crate::daemon::PromptOrigin::Unknown,
+                origin_session: None,
             });
             crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
             let (deps, state, _dir) = test_deps_native(vec![row]).await;
@@ -3468,6 +4036,7 @@ mod tests {
         };
         let stopped = |reason: &str| Event::Stopped {
             reason: reason.into(),
+            initiator: None,
         };
         record_events(
             &deps,
@@ -3514,5 +4083,397 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    fn pane(id: &str) -> Instance {
+        // An existing directory, because resolving a declared agent reads the row's config.
+        static PROJECT: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        let project = PROJECT.get_or_init(|| tempfile::tempdir().expect("project dir"));
+        let mut inst = Instance::new("pane", &project.path().to_string_lossy());
+        inst.id = id.to_string();
+        inst
+    }
+
+    /// A pane row whose tool the declaring plugin provides, so that plugin owns its transcript.
+    fn declared_pane(id: &str) -> Instance {
+        let mut inst = pane(id);
+        inst.tool = "pane".to_string();
+        inst
+    }
+
+    /// The plugin these tests act as, declaring the tool a `declared_pane()` row uses, so it
+    /// owns the row's transcript.
+    fn declaring_registry() -> crate::plugin::TestRegistryGuard {
+        let manifest = aoe_plugin_api::PluginManifest::from_toml_str(
+            r#"
+id = "cron"
+name = "Cron"
+version = "1.0.0"
+api_version = 44
+capabilities = ["session.transcript.provide"]
+[[agent_integrations]]
+tool = "pane"
+command = "pane-cli"
+"#,
+        )
+        .unwrap();
+        crate::plugin::install_test_registry(vec![crate::plugin::registry::LoadedPlugin {
+            manifest,
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        }])
+    }
+
+    fn append_params(session: &str, turn: &str, entries: serde_json::Value) -> Value {
+        serde_json::json!({ "session_id": session, "turn_id": turn, "entries": entries })
+    }
+
+    #[tokio::test]
+    async fn transcript_append_needs_its_own_capability() {
+        let (deps, _state, _dir) = test_deps(Vec::new());
+        let params = append_params(
+            "s",
+            "turn-1",
+            serde_json::json!([{"kind": "agent", "text": "hi"}]),
+        );
+        for caps in [
+            &["session.read", "session.message", "session.transcript.read"][..],
+            &[][..],
+        ] {
+            let err = dispatch(
+                &deps,
+                &ctx_with(caps),
+                "sessions.transcript.append",
+                &params,
+            )
+            .await
+            .expect_err("only session.transcript.provide grants an append");
+            assert_eq!(err.code, codes::FORBIDDEN);
+            assert_eq!(kind(&err), "capability_missing");
+        }
+    }
+
+    /// A turn belongs to the plugin that provides the row's agent. Another holder of the grant
+    /// must not take the turn id the integrating plugin's own turn would use.
+    #[tokio::test]
+    async fn transcript_append_refuses_a_plugin_that_does_not_provide_the_agent() {
+        let _registry = declaring_registry();
+        let (deps, _state, _dir) = test_deps(vec![declared_pane("pane")]);
+        let ctx = ctx_as("other", &["session.transcript.provide"]);
+        let err = dispatch(
+            &deps,
+            &ctx,
+            "sessions.transcript.append",
+            &append_params(
+                "pane",
+                "turn-1",
+                serde_json::json!([{"kind": "agent", "text": "hi"}]),
+            ),
+        )
+        .await
+        .expect_err("only the declaring plugin may append");
+        assert_eq!(kind(&err), "plugin_not_declaring");
+        assert_eq!(deps.session_service.acp_event_store.highest_seq("pane"), 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn transcript_append_accepts_a_wrapped_agent_override() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config
+                .session
+                .agent_command_override
+                .insert("pane".into(), "nono run -- pane-cli".into());
+        })
+        .unwrap();
+        let _registry = declaring_registry();
+        let pane = declared_pane("pane");
+        assert!(
+            crate::plugin::agent_integration::transcript_provided(&pane),
+            "a wrapped pane is advertised as plugin-fed"
+        );
+        let (deps, _state, _dir) = test_deps(vec![pane]);
+        let ctx = ctx_with(&["session.transcript.provide"]);
+        let appended = dispatch(
+            &deps,
+            &ctx,
+            "sessions.transcript.append",
+            &append_params(
+                "pane",
+                "turn-1",
+                serde_json::json!([{"kind": "agent", "text": "hi"}]),
+            ),
+        )
+        .await
+        .expect("the wrapping override keeps plugin ownership");
+        assert_eq!(appended["appended"], true, "{appended}");
+    }
+
+    /// The prompt opens the turn, so a card pairs the question with its answer.
+    #[tokio::test]
+    async fn a_user_entry_opens_the_recorded_turn() {
+        let _registry = declaring_registry();
+        let (deps, _state, _dir) = test_deps(vec![declared_pane("pane")]);
+        let ctx = ctx_with(&["session.transcript.provide"]);
+        let appended = dispatch(
+            &deps,
+            &ctx,
+            "sessions.transcript.append",
+            &append_params(
+                "pane",
+                "turn-1",
+                serde_json::json!([
+                    {"kind": "user", "text": "what changed?"},
+                    {"kind": "agent", "text": "two files"},
+                ]),
+            ),
+        )
+        .await
+        .expect("append");
+        assert_eq!(appended["appended"], true, "{appended}");
+        let events: Vec<Event> = deps
+            .session_service
+            .acp_event_store
+            .replay_from("pane", 0)
+            .into_iter()
+            .map(|(_, event)| event)
+            .collect();
+        assert!(
+            matches!(&events[0], Event::UserPromptSent { text, .. } if text == "what changed?"),
+            "the prompt opens the turn: {events:?}"
+        );
+
+        // A prompt after the turn opened has no question before it.
+        let err = dispatch(
+            &deps,
+            &ctx,
+            "sessions.transcript.append",
+            &append_params(
+                "pane",
+                "turn-2",
+                serde_json::json!([
+                    {"kind": "agent", "text": "two files"},
+                    {"kind": "user", "text": "and now?"},
+                ]),
+            ),
+        )
+        .await
+        .expect_err("a user entry must open the turn");
+        assert_eq!(kind(&err), "invalid_user_entry");
+    }
+
+    #[tokio::test]
+    async fn transcript_append_rejects_a_turn_it_cannot_record() {
+        let _registry = declaring_registry();
+        let (deps, _state, _dir) = test_deps(vec![declared_pane("pane")]);
+        let ctx = ctx_with(&["session.transcript.provide"]);
+        let cases = [
+            (
+                "empty entries",
+                append_params("pane", "turn-1", serde_json::json!([])),
+                "invalid_entries",
+            ),
+            (
+                "blank turn id",
+                append_params(
+                    "pane",
+                    "  ",
+                    serde_json::json!([{"kind": "agent", "text": "x"}]),
+                ),
+                "invalid_turn_id",
+            ),
+            (
+                "blank agent text",
+                append_params(
+                    "pane",
+                    "turn-2",
+                    serde_json::json!([{"kind": "agent", "text": " "}]),
+                ),
+                "invalid_text",
+            ),
+            (
+                "tool without a name",
+                append_params(
+                    "pane",
+                    "turn-3",
+                    serde_json::json!([{"kind": "tool", "id": "t1", "name": ""}]),
+                ),
+                "invalid_tool",
+            ),
+            (
+                // One tool entry publishes two frames and the turn end one more, so the cap
+                // has to leave the frame channel room for a whole call.
+                "more entries than one call can publish",
+                append_params(
+                    "pane",
+                    "turn-4",
+                    Value::Array(
+                        std::iter::repeat_n(
+                            serde_json::json!({"kind": "agent", "text": "x"}),
+                            MAX_TRANSCRIPT_ENTRIES + 1,
+                        )
+                        .collect(),
+                    ),
+                ),
+                "invalid_entries",
+            ),
+            (
+                "more bytes than one call may hold",
+                append_params(
+                    "pane",
+                    "turn-5",
+                    Value::Array(
+                        (0..MAX_TRANSCRIPT_CALL_BYTES / MAX_TRANSCRIPT_TEXT_BYTES + 1)
+                            .map(|_| {
+                                serde_json::json!({
+                                    "kind": "agent",
+                                    "text": "x".repeat(MAX_TRANSCRIPT_TEXT_BYTES),
+                                })
+                            })
+                            .collect(),
+                    ),
+                ),
+                "invalid_size",
+            ),
+        ];
+        for (what, params, want) in cases {
+            let err = dispatch(&deps, &ctx, "sessions.transcript.append", &params)
+                .await
+                .expect_err(what);
+            assert_eq!(err.code, codes::INVALID_PARAMS, "{what}");
+            assert_eq!(kind(&err), want, "{what}");
+        }
+    }
+
+    #[tokio::test]
+    async fn transcript_append_records_a_pane_turn_once() {
+        let _registry = declaring_registry();
+        let (deps, state, _dir) = test_deps(vec![declared_pane("pane"), structured("worker")]);
+        let ctx = ctx_with(&["session.transcript.provide"]);
+        // Subscribed before the append, as a Client streaming the session is.
+        let mut frames = state.acp_events_tx.subscribe();
+        let params = append_params(
+            "pane",
+            "turn-1",
+            serde_json::json!([
+                {"kind": "agent", "text": "reading the file"},
+                {"kind": "tool", "id": "t1", "name": "Read", "content": "ok"},
+                {"kind": "tool", "id": "t2", "name": "Bash", "content": "done"},
+                {"kind": "agent", "text": "done"},
+            ]),
+        );
+        let first = dispatch(&deps, &ctx, "sessions.transcript.append", &params)
+            .await
+            .expect("first append");
+        assert_eq!(first["appended"], true, "{first}");
+        let last_seq = first["last_seq"].as_u64().unwrap();
+        assert!(last_seq > 0, "{first}");
+
+        let mut published = Vec::new();
+        while let Ok(frame) = frames.try_recv() {
+            if frame.session_id == "pane" {
+                published.push((frame.seq, frame.event.clone()));
+            }
+        }
+        assert_eq!(
+            published.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+            (1..=last_seq).collect::<Vec<_>>(),
+            "the whole committed block reaches a live subscriber"
+        );
+        assert!(
+            matches!(&*published[0].1, Event::AgentMessageChunk { .. }),
+            "the block starts with the turn's first entry"
+        );
+        assert!(
+            matches!(&*published.last().unwrap().1, Event::Stopped { .. }),
+            "the block ends with the turn boundary"
+        );
+
+        // The same turn again adds nothing, and re-publishes nothing.
+        let again = dispatch(&deps, &ctx, "sessions.transcript.append", &params)
+            .await
+            .expect("repeat append");
+        assert_eq!(again["appended"], false, "{again}");
+        assert_eq!(again["last_seq"], 0, "{again}");
+        assert!(
+            frames.try_recv().is_err(),
+            "a refused duplicate must not reach subscribers"
+        );
+
+        // A worker runtime records its own transcript, so the feed refuses it.
+        let err = dispatch(
+            &deps,
+            &ctx,
+            "sessions.transcript.append",
+            &append_params(
+                "worker",
+                "turn-1",
+                serde_json::json!([{"kind": "agent", "text": "x"}]),
+            ),
+        )
+        .await
+        .expect_err("a worker owns its own log");
+        assert_eq!(kind(&err), "worker_runtime");
+
+        // The appended turn reads back as a completed turn.
+        let read = dispatch(
+            &deps,
+            &ctx_with(&["session.transcript.read"]),
+            "sessions.last_turn.get",
+            &last_turn_params("pane"),
+        )
+        .await
+        .expect("last turn");
+        let text = read["text"].as_str().unwrap_or_default();
+        assert!(
+            text.contains("reading the file\n\ndone"),
+            "each agent entry keeps its own message boundary: {read}"
+        );
+    }
+
+    /// A provider reuses its tool ids per turn, so the recorded card has to name the turn:
+    /// two turns reporting tool `1` must stay two cards.
+    #[tokio::test]
+    async fn a_tool_id_a_later_turn_reuses_does_not_patch_an_earlier_card() {
+        let _registry = declaring_registry();
+        let (deps, state, _dir) = test_deps(vec![declared_pane("pane")]);
+        let ctx = ctx_with(&["session.transcript.provide"]);
+        let mut frames = state.acp_events_tx.subscribe();
+        for turn in ["turn-1", "turn-2"] {
+            let appended = dispatch(
+                &deps,
+                &ctx,
+                "sessions.transcript.append",
+                &append_params(
+                    "pane",
+                    turn,
+                    serde_json::json!([{"kind": "tool", "id": "1", "name": "Read"}]),
+                ),
+            )
+            .await
+            .expect("append");
+            assert_eq!(appended["appended"], true, "{appended}");
+        }
+
+        let mut ids = Vec::new();
+        while let Ok(frame) = frames.try_recv() {
+            match &*frame.event {
+                Event::ToolCallStarted { tool_call } => ids.push(tool_call.id.clone()),
+                Event::ToolCallCompleted { tool_call_id, .. } => ids.push(tool_call_id.clone()),
+                _ => {}
+            }
+        }
+        assert_eq!(ids.len(), 4, "two turns of one tool each: {ids:?}");
+        assert_eq!(
+            ids,
+            vec!["turn-1#0", "turn-1#0", "turn-2#0", "turn-2#0"],
+            "each turn records its own card"
+        );
     }
 }

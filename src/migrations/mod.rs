@@ -8,6 +8,7 @@ mod persisted_shapes;
 pub mod progress;
 pub(crate) mod recovery;
 mod sessions_file;
+pub(crate) mod setting_notices;
 mod store_fs;
 #[cfg(test)]
 mod test_cases;
@@ -90,6 +91,7 @@ mod v076_retire_web_tour_seen;
 mod v077_auto_start_in_flight;
 mod v078_auto_start_attribution;
 mod v079_agent_hooks_setting;
+mod v080_projects_more_options;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -130,7 +132,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 79;
+const CURRENT_VERSION: u32 = 80;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -384,6 +386,7 @@ const MIGRATIONS: &[Migration] = &[
         v078_auto_start_attribution::run,
     ),
     (79, "agent_hooks_setting", v079_agent_hooks_setting::run),
+    (80, "projects_more_options", v080_projects_more_options::run),
 ];
 
 /// The data-schema version this build targets, i.e. the version every install

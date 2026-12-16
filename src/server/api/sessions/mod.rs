@@ -21,6 +21,7 @@ use crate::daemon::{
     UpdateIgnoredBody, UpdateMcpAccessBody, UpdateNotificationsBody, UpdatePinBody,
     UpdateSnoozeBody, UpdateUnreadBody, WorkspaceRepoSummary,
 };
+use aoe_daemon_client::ResolveAccessRequestBody;
 
 use crate::git::error::GitError;
 use crate::session::config::SessionConfig;
@@ -46,10 +47,11 @@ mod model;
 mod rename;
 mod search;
 mod send;
+mod surfaces;
 mod update;
 
 pub use artifacts::*;
-pub(crate) use cli_create::resolve_cli_parent;
+pub(crate) use cli_create::{resolve_cli_parent, unknown_agent_message};
 pub use create::*;
 pub use delete::*;
 pub use diff::*;
@@ -64,6 +66,7 @@ use model::*;
 pub use rename::*;
 pub use search::*;
 pub use send::*;
+pub use surfaces::*;
 pub use update::*;
 
 /// Shell-metacharacter gate for the free-form spawn fields a client can set

@@ -114,7 +114,7 @@ export function MobileRightPanelPicker({
           open ? "translate-y-0" : "translate-y-full invisible"
         }`}
         role="dialog"
-        aria-modal="true"
+        aria-modal={open}
         aria-label="More"
         data-testid="mobile-right-panel-picker"
       >

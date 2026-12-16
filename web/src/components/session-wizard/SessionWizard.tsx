@@ -25,12 +25,16 @@ import {
   fetchCreateProgress,
   CREATE_OUTCOME_UNKNOWN,
   fetchVolumeIgnoresPreview,
+  fetchAgentExtensionOffer,
+  decideAgentExtension,
   fetchIsGitRepo,
   markVolumeIgnoresGlobsAcknowledged,
   type VolumeIgnoresGlobPreview,
   type HooksNeedTrust,
   installAgentAdapter,
 } from "../../lib/api";
+import type { AgentExtensionOffer } from "../../lib/types";
+import { AgentExtensionDialog } from "./AgentExtensionDialog";
 import { VolumeIgnoresGlobDialog } from "./VolumeIgnoresGlobDialog";
 import { HooksTrustDialog } from "./HooksTrustDialog";
 import { StructuredViewReason } from "./StructuredViewReason";
@@ -560,6 +564,12 @@ export function SessionWizard({
     globs: VolumeIgnoresGlobPreview[];
     body: CreateSessionRequest;
     sent: WizardData;
+  } | null>(null);
+  // A create paused on the Daemon's companion extension offer, replayed once the user answers.
+  const [extensionOffer, setExtensionOffer] = useState<{
+    offer: AgentExtensionOffer;
+    body: CreateSessionRequest;
+    sent?: WizardData;
   } | null>(null);
   const [hooksTrust, setHooksTrust] = useState<{
     info: HooksNeedTrust;
@@ -1231,7 +1241,25 @@ export function SessionWizard({
         return;
       }
     }
-    await runCreate(body, d.tool, undefined, d);
+    if (await promptExtensionOffer(body, d)) {
+      await runCreate(body, d.tool, undefined, d);
+    }
+  };
+
+  /** Asks the Daemon for the agent's companion extension offer and pauses on the dialog when
+   *  there is one. A failed or empty answer sends the create as it is. */
+  const promptExtensionOffer = async (body: CreateSessionRequest, sent?: WizardData): Promise<boolean> => {
+    const answer = await fetchAgentExtensionOffer({
+      tool: body.tool,
+      profile: body.profile ?? "",
+      path: body.path,
+      sandbox: !!body.sandbox,
+    });
+    if (answer.ok && answer.offer) {
+      setExtensionOffer({ offer: answer.offer, body, sent });
+      return false;
+    }
+    return true;
   };
 
   // Own the adopted create while open; on close, hand an unresolved create back to the
@@ -1300,6 +1328,7 @@ export function SessionWizard({
 
   const cancelPending = () => {
     setGlobConfirm(null);
+    setExtensionOffer(null);
     setHooksTrust(null);
     dispatch({ type: "SUBMIT_CANCEL" });
   };
@@ -1309,6 +1338,29 @@ export function SessionWizard({
     if (!pending) return;
     if (dontShowAgain) await markVolumeIgnoresGlobsAcknowledged();
     setGlobConfirm(null);
+    if (await promptExtensionOffer(pending.body, pending.sent)) {
+      await runCreate(pending.body, pending.body.tool, undefined, pending.sent);
+    }
+  };
+
+  /** Sends the offer answer to the Daemon, then creates the session whatever the answer. */
+  const handleExtensionOfferDecision = async (install: boolean) => {
+    const pending = extensionOffer;
+    if (!pending) return;
+    setExtensionOffer(null);
+    const result = await decideAgentExtension({
+      plugin_id: pending.offer.plugin_id,
+      plugin_version: pending.offer.plugin_version,
+      tool: pending.offer.tool,
+      profile: pending.body.profile ?? "",
+      path: pending.body.path,
+      action: install ? "install" : "skip",
+    });
+    if (!result.ok) {
+      toastBus.handler?.error(
+        `Companion extension not ${install ? "installed" : "saved"}: ${result.message ?? "Unknown error"}`,
+      );
+    }
     await runCreate(pending.body, pending.body.tool, undefined, pending.sent);
   };
 
@@ -1510,7 +1562,7 @@ export function SessionWizard({
   });
   const pullOfferRef = useLatestRef(pullOffer);
   // The folded rows unfold when one of them must be seen to launch: a failure that blames the
-  // sandbox, a switch left on that can't launch, or a deleted Profile to pick again.
+  // sandbox, or a switch left on that can't launch.
   const needsHiddenRow =
     !nameOnly &&
     ((!!state.failure && failureFields(state.failure).some((f) => f !== "path")) ||
@@ -1521,8 +1573,7 @@ export function SessionWizard({
         d.structuredViewOffered &&
         structuredBlocked === "adapter_missing" &&
         canFixStructuredView &&
-        selectedAgent?.acp_installable === true) ||
-      agentsStatus === "missing");
+        selectedAgent?.acp_installable === true));
   if (needsHiddenRow !== hiddenRowNeeded) {
     setHiddenRowNeeded(needsHiddenRow);
     if (needsHiddenRow) setMoreOpen(true);
@@ -1559,10 +1610,10 @@ export function SessionWizard({
   const openPanel = (next: Panel) => () => setPanel(next);
   // A deleted Profile needs a way out even when only one other is left.
   const profileRowShown = state.profiles.length > 1 || agentsStatus === "missing";
+  const serverDefault = servedProfile ? `Server default (${servedProfile})` : "Server default";
   const foldedSummary = [
-    profileRowShown && d.profile && `profile ${d.profile}`,
     d.extraRepoPaths.length > 0 && "extra repos",
-    d.structuredViewOffered && !viewPending && !structuredOn && "terminal view",
+    d.structuredViewOffered && !viewPending && agentsStatus !== "missing" && !structuredOn && "terminal view",
     (alwaysYolo || d.yoloMode) && "yolo",
     d.mcpAccess !== "inherit" && `aoe tools ${MCP_ACCESS_LABEL[d.mcpAccess].toLowerCase()}`,
     d.useWorktree && "worktree",
@@ -1663,6 +1714,14 @@ export function SessionWizard({
           highlight={failed?.row === "project" ? "error" : !d.scratch && !d.path}
           onOpen={openPanel("project")}
         />
+        {profileRowShown && (
+          <NavRow
+            label="Profile"
+            value={`${d.profile || serverDefault}${d.profile && d.profileDirty ? " (custom)" : ""}`}
+            wrapValue
+            onOpen={openPanel("profile")}
+          />
+        )}
         <NavRow
           label="Agent"
           testId="wizard-agent-row"
@@ -1717,13 +1776,6 @@ export function SessionWizard({
 
       <MoreOptions open={moreOpen} onToggle={toggleMore} summary={foldedSummary}>
         <RowGroup>
-          {profileRowShown && (
-            <NavRow
-              label="Profile"
-              value={`${d.profile || "Server default"}${d.profile && d.profileDirty ? " (custom)" : ""}`}
-              onOpen={openPanel("profile")}
-            />
-          )}
           {d.path && !d.scratch && (
             <NavRow
               label="Extra repos"
@@ -1775,7 +1827,7 @@ export function SessionWizard({
                     canFix={canFixStructuredView}
                     onOpenSettings={() => {
                       onClose();
-                      onOpenSettingsTab("structured-view", "acp.allowed_agents");
+                      onOpenSettingsTab("defaults", "acp.allowed_agents");
                     }}
                     installing={adapterInstalls[d.tool]?.pending === true}
                     installError={adapterInstalls[d.tool]?.error ?? null}
@@ -1840,7 +1892,7 @@ export function SessionWizard({
               <WorktreeInfo
                 onOpenSettings={() => {
                   onClose();
-                  onOpenSettingsTab("worktree");
+                  onOpenSettingsTab("worktrees");
                 }}
               />
             }
@@ -1938,6 +1990,13 @@ export function SessionWizard({
         <>
           {globConfirm && (
             <VolumeIgnoresGlobDialog globs={globConfirm.globs} onConfirm={handleGlobConfirm} onCancel={cancelPending} />
+          )}
+          {extensionOffer && (
+            <AgentExtensionDialog
+              offer={extensionOffer.offer}
+              onInstall={() => handleExtensionOfferDecision(true)}
+              onSkip={() => handleExtensionOfferDecision(false)}
+            />
           )}
           {hooksTrust && (
             <HooksTrustDialog

@@ -2,11 +2,12 @@ import { StructuredSessionStack } from "./StructuredSessionStack";
 import { TerminalSessionStack } from "./TerminalSessionStack";
 import { PairedShellPane, ShellModeToggle, type ShellMode } from "./PairedTerminal";
 import { shellLabel } from "../lib/pairedShells";
+import { linkPeerAccess, linkPeerTitle } from "../lib/aoeTools";
 import type { FileRevision } from "../lib/diffSelection";
 import type { AgentFocus } from "./acp/BackgroundAgentsPanel";
 import { hasStartedBefore } from "./acp/startupWait";
 import { recreateContainer } from "./sidebar/sessionActionTargets";
-import type { NewSessionLike } from "./acp/ContainerGoneBanner";
+import type { NewSessionLike } from "./acp/ContainerGoneCard";
 import { FilesPane } from "./FilesPane";
 import { DiffFileList } from "./diff/DiffFileList";
 import { FileContentViewer } from "./diff/FileContentViewer";
@@ -15,10 +16,12 @@ import { PluginPaneBody } from "./plugin/PluginPane";
 import type { RightPanelView } from "../lib/rightPanelView";
 import { isPluginPaneId, type PluginPane } from "../lib/pluginPanes";
 import type { RepoBase, RichDiffFile, SessionResponse } from "../lib/types";
+import { structuredCandidates } from "../lib/sessionSurface";
 import type { useDiffComments } from "../hooks/useDiffComments";
 import type { WebSettings } from "../hooks/useWebSettings";
 import type { FileRef } from "../lib/fileRef";
-import type { ServerAbout } from "../lib/api";
+import type { ServerAbout, SessionMutation } from "../lib/api";
+import type { Surface } from "../lib/sessionSurface";
 import { autoResumeSettingsHref } from "../lib/autoResumeSettingsHref";
 import { agentDefaultsHref } from "../lib/agentModelDefault";
 import { lazyView } from "../lib/lazyView";
@@ -41,6 +44,8 @@ interface Props {
   /** Opens the delete confirmation, for a Session whose create's outcome is unknown. */
   onDeleteSession?: (sessionIds: string[]) => void;
   onRestoreTrashed?: (sessionId: string) => Promise<boolean> | void;
+  /** Applies a session the Daemon returned for an answer given in the view. */
+  onSessionMutation?: (mutation: SessionMutation) => void;
   readOnly: boolean;
   view: RightPanelView;
   pluginPanes: PluginPane[];
@@ -60,6 +65,10 @@ interface Props {
   shellMode: ShellMode;
   onShellModeChange: (mode: ShellMode) => void;
   pairedMounted: boolean;
+  /** The surface this device draws for `activeSession`, which is not always its runtime's own. */
+  surface: Surface;
+  /** The pane Sessions this device has drawn as cards, so the stack keeps their feeds mounted. */
+  cardSessions: ReadonlySet<string>;
   activeSession: SessionResponse | null;
   activeSessionId: string | null;
   sessions: SessionResponse[];
@@ -106,6 +115,7 @@ export function MobileMainPane({
   onStartSession,
   onDeleteSession,
   onRestoreTrashed,
+  onSessionMutation,
   readOnly,
   view,
   pluginPanes,
@@ -120,6 +130,8 @@ export function MobileMainPane({
   shellMode,
   onShellModeChange,
   pairedMounted,
+  surface,
+  cardSessions,
   activeSession,
   activeSessionId,
   sessions,
@@ -175,22 +187,28 @@ export function MobileMainPane({
       )}
       <div className="relative flex-1 flex flex-col min-h-0 overflow-hidden">
         <div className={layerClass(view === "agent")} inert={view !== "agent"}>
-          {activeSession?.view === "structured" ? (
+          {surface === "structured" ? (
             <StructuredSessionStack
               onDeleteCreating={onDeleteSession}
               active={view === "agent"}
               activeSessionId={activeSessionId!}
-              sessions={sessions.filter((session) => session.view === "structured")}
+              sessions={structuredCandidates(sessions, cardSessions)}
               persistent={webSettings.persistentStructuredViews}
               maxPersistentViews={webSettings.maxPersistentStructuredViews}
               renderSession={(session, active, selected) => (
                 <StructuredView
                   active={active}
                   selected={selected}
+                  feedOnly={session.view !== "structured"}
+                  paneApprovals={session.pending_approvals}
                   sessionId={session.id}
                   acpWorkerState={session.acp_worker_state ?? "absent"}
                   rateLimitAutoResume={session.rate_limit_auto_resume}
                   rateLimitFailoverTo={session.rate_limit_failover_to}
+                  accessRequest={session.access_request}
+                  accessPeerTitle={linkPeerTitle(sessions, session.access_request)}
+                  accessPeerLevel={linkPeerAccess(sessions, session.access_request)}
+                  onSessionMutation={onSessionMutation}
                   settingsHref={autoResumeSettingsHref(session.profile, serverAbout)}
                   agentDefaultsHref={agentDefaultsHref(session.profile, serverAbout)}
                   onOpenSettings={onOpenSettings}

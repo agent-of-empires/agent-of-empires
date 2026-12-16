@@ -58,6 +58,8 @@ const updateTheme = vi.fn((_patch: Record<string, unknown>) =>
 const updateSettings = vi.fn(() => Promise.resolve("committed" as const));
 
 vi.mock("../../lib/api", () => ({
+  fetchDevices: vi.fn(() => Promise.resolve(null)),
+  fetchThemes: vi.fn(() => Promise.resolve([])),
   fetchSuggestions: vi.fn(() => Promise.resolve(null)),
   fetchProfiles: vi.fn(() => Promise.resolve(PROFILES)),
   fetchPlugins: vi.fn(() => Promise.resolve(null)),
@@ -170,7 +172,6 @@ describe("SettingsView theme tab save routing", () => {
     renderThemeTab();
     await screen.findByText("Idle Decay (minutes)");
     const idle = inputByLabel("Idle Decay (minutes)");
-    // NumberField re-syncs from its prop unless focused, so focus before typing.
     fireEvent.focus(idle);
     fireEvent.change(idle, { target: { value: "5" } });
     fireEvent.blur(idle);

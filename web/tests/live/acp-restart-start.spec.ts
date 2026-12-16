@@ -72,7 +72,7 @@ test("Restart on the startup line replaces a start stuck in session/new, again i
   // The replacement is stuck as well.
   await expect.poll(stalls, { timeout: 30_000 }).toBe(2);
   await expect(line).toBeVisible();
-  await expect(page.getByText("Structured view worker stopped")).toHaveCount(0);
+  await expect(page.locator('[data-testid="state-card"][data-state="stopped"]')).toHaveCount(0);
   await expect(restart).toHaveCount(0);
   // The count restarts when the browser handles the restart answer and when the replacement's line
   // mounts, either of which can land after a fast-forward. Advance until the line that is mounted crosses

@@ -86,6 +86,18 @@ describe("useSessions / pushed status", () => {
     expect(result.current.sessions[0]!.status).toBe("Running");
   });
 
+  it("stamps the idle time of a push into Idle and keeps it over an older read", async () => {
+    const { result, resolvers, row, envelope } = mountWithReads();
+    await act(async () => resolvers[0]!(envelope([row("a", "Running")], 1n)));
+    const before = Date.now();
+    act(() => result.current.applyPushedStatus("a", "Idle", cursor(3n)));
+    const stamped = result.current.sessions[0]!.last_idle_at;
+    expect(Date.parse(stamped ?? "")).toBeGreaterThanOrEqual(before);
+    act(() => result.current.refresh());
+    await act(async () => resolvers[1]!(envelope([row("a", "Running")], 2n)));
+    expect(result.current.sessions[0]).toMatchObject({ status: "Idle", last_idle_at: stamped });
+  });
+
   it("ignores a push that a newer observation of the row already covers", async () => {
     const { result, resolvers, row, envelope } = mountWithReads();
     await act(async () => resolvers[0]!(envelope([row("a", "Running")], 5n)));

@@ -651,33 +651,13 @@ pub(crate) fn compute_row_tag(
     inst: &crate::session::Instance,
     mode: RowTagMode,
     in_all_profiles_view: bool,
+    one_letter_profile_tags: bool,
 ) -> Option<RowTag> {
     match mode {
         RowTagMode::None => None,
-        RowTagMode::Auto => {
-            if !in_all_profiles_view {
-                return None;
-            }
-            let code = profile_short_code(&inst.source_profile);
-            if code.is_empty() {
-                None
-            } else {
-                Some(RowTag {
-                    content: code,
-                    max_width: 4,
-                })
-            }
-        }
-        RowTagMode::Profile => {
-            let code = profile_short_code(&inst.source_profile);
-            if code.is_empty() {
-                None
-            } else {
-                Some(RowTag {
-                    content: code,
-                    max_width: 4,
-                })
-            }
+        RowTagMode::Auto if !in_all_profiles_view => None,
+        RowTagMode::Auto | RowTagMode::Profile => {
+            profile_row_tag(&inst.source_profile, one_letter_profile_tags)
         }
         RowTagMode::Sandbox => {
             if inst.is_sandboxed() {
@@ -691,6 +671,30 @@ pub(crate) fn compute_row_tag(
         }
         RowTagMode::Branch => branch_row_tag(inst),
     }
+}
+
+fn profile_row_tag(profile: &str, one_letter: bool) -> Option<RowTag> {
+    let code = profile_short_code(profile);
+    if code.is_empty() {
+        return None;
+    }
+    Some(RowTag {
+        content: code,
+        max_width: if one_letter { 1 } else { 4 },
+    })
+}
+
+/// Whether the first letter of each Profile's code is enough to tell them apart.
+pub(crate) fn distinct_profile_initials<'a>(names: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    names
+        .into_iter()
+        .map(profile_short_code)
+        .filter(|code| !code.is_empty())
+        .all(|code| {
+            let initial = prefix_within_width(&code, 1);
+            !initial.is_empty() && seen.insert(initial.to_string())
+        })
 }
 
 /// A single-repo branch tag that only repeats the session title is dropped.
@@ -837,6 +841,18 @@ fn format_snooze_remaining(delta: crate::time::Duration) -> String {
 /// Width reserved for the right-aligned column: 5 for the label (`"<1m"`, `"30mo"`) plus
 /// one of left padding.
 const LAST_ACTIVITY_SLOT: usize = 6;
+
+/// Which of Live send's optional hints, `(scroll indicator, leader hint)`, fit beside the pieces
+/// it always draws (`kept`: chip, exit chord, pull badge). The title takes what is left; where
+/// even an empty title can't fit, the leader hint goes first, then the scroll indicator.
+pub(super) fn live_hints_fit(
+    width: usize,
+    kept: usize,
+    scroll: usize,
+    leader: usize,
+) -> (bool, bool) {
+    (kept + scroll <= width, kept + scroll + leader <= width)
+}
 
 /// Trailing gap between the activity slot (or terminal-mode badge) and the pane's right
 /// border, one cell, matching the breathing room other widgets leave around the border.
@@ -1063,6 +1079,7 @@ impl HomeView {
         self.tips_badge_rect = None;
         self.web_link_rect = None;
         self.telemetry_ask_targets.clear();
+        self.setting_notice_dismiss = None;
         self.update_bar_drawn = false;
         if !self.show_shortcut_bar {
             self.footer_hover = None;
@@ -1183,16 +1200,26 @@ impl HomeView {
         // Keep temporary feedback and the leader menu available with the bar hidden.
         let has_status_bar = self.show_shortcut_bar
             || self.status_flash_text().is_some()
-            || (self.live_send.is_some() && self.live_send_pending_leader);
+            || (self.live_send.is_some() && self.live_send_pending_leader)
+            || self.hidden_pull.is_some();
         let has_update_bar = update_bar.is_some();
         // Live send relays `+` and `-` to the agent, so the question waits until it ends.
         let show_telemetry_ask = self.telemetry_ask && !self.is_live_send_capturing();
+        let setting_notice = if self.is_live_send_capturing() {
+            None
+        } else {
+            self.current_setting_notice_text()
+                .map(|text| self.setting_notice_rows(&text, area.width))
+        };
         let mut constraints = vec![Constraint::Min(0)];
         if last_prompt.is_some() {
             constraints.push(Constraint::Length(1)); // last-prompt footer
         }
         if show_telemetry_ask {
             constraints.push(Constraint::Length(1));
+        }
+        if let Some(rows) = &setting_notice {
+            constraints.push(Constraint::Length(rows.len() as u16));
         }
         if has_status_bar {
             constraints.push(Constraint::Length(1));
@@ -1212,6 +1239,11 @@ impl HomeView {
             i
         });
         let telemetry_ask_idx = show_telemetry_ask.then(|| {
+            let i = next_row;
+            next_row += 1;
+            i
+        });
+        let setting_notice_idx = setting_notice.as_ref().map(|_| {
             let i = next_row;
             next_row += 1;
             i
@@ -1324,6 +1356,9 @@ impl HomeView {
         if let Some(idx) = telemetry_ask_idx {
             self.render_telemetry_ask(frame, main_chunks[idx], theme);
         }
+        if let (Some(idx), Some(rows)) = (setting_notice_idx, setting_notice.as_deref()) {
+            self.render_setting_notice(frame, main_chunks[idx], theme, rows);
+        }
         if let Some(idx) = status_idx {
             self.render_status_bar(frame, main_chunks[idx], theme);
         } else if !self.live_send_pending_leader && self.hovered_link().is_some() {
@@ -1387,6 +1422,7 @@ impl HomeView {
             mcp_login_dialog,
             new_group_dialog,
             restart_dialog,
+            extension_install_dialog,
             hooks_install_dialog,
             volume_ignores_glob_dialog,
             repo_trust_dialog,
@@ -1968,6 +2004,7 @@ impl HomeView {
             || self.new_group_dialog.is_some()
             || self.repo_trust_dialog.is_some()
             || self.create_hook_failed.is_some()
+            || self.extension_install_dialog.is_some()
             || self.hooks_install_dialog.is_some()
             || self.volume_ignores_glob_dialog.is_some()
             || self.welcome_dialog.is_some()
@@ -2274,30 +2311,29 @@ impl HomeView {
             text_style = text_style.add_modifier(ratatui::style::Modifier::BOLD);
         }
         line_spans.push(Span::styled(format!("{} ", icon), icon_style));
-        let prefix_width: usize = line_spans.iter().map(|s| s.width()).sum();
-        let room = (list_width as usize).saturating_sub(prefix_width);
-        let text_width = rendered_width(&text);
-
         let inst = match item {
             Item::Session { id, .. } => self.get_instance(id).map(|inst| (id, inst)),
             _ => None,
         };
-        let Some((id, inst)) = inst else {
-            line_spans.push(Span::styled(truncate_to_width(&text, room), text_style));
-            return Line::from(line_spans);
-        };
-
-        // Config-driven suffix next to the title; it owns the branch/profile/sandbox
-        // slot, so `None` means no suffix.
-        let tag_span =
-            compute_row_tag(inst, self.row_tag_mode, self.active_profile.is_none()).map(|tag| {
+        let leads_title = matches!(self.row_tag_mode, RowTagMode::Auto | RowTagMode::Profile);
+        let mut tag_span = inst
+            .and_then(|(_, inst)| {
+                compute_row_tag(
+                    inst,
+                    self.row_tag_mode,
+                    self.active_profile.is_none(),
+                    self.one_letter_profile_tags,
+                )
+            })
+            .map(|tag| {
                 let tag_style = Style::default().fg(if self.row_tag_mode == RowTagMode::Branch {
                     theme.branch
                 } else {
                     theme.dimmed
                 });
+                let (before, after) = if leads_title { ("", " ") } else { ("  ", "") };
                 Span::styled(
-                    format!("  {}", tag.rendered()),
+                    format!("{before}{}{after}", tag.rendered()),
                     if is_selected {
                         selected_row_style(tag_style, theme)
                     } else {
@@ -2305,6 +2341,17 @@ impl HomeView {
                     },
                 )
             });
+        if leads_title {
+            line_spans.extend(tag_span.take());
+        }
+        let prefix_width: usize = line_spans.iter().map(|s| rendered_width(&s.content)).sum();
+        let room = (list_width as usize).saturating_sub(prefix_width);
+        let text_width = rendered_width(&text);
+
+        let Some((id, inst)) = inst else {
+            line_spans.push(Span::styled(truncate_to_width(&text, room), text_style));
+            return Line::from(line_spans);
+        };
 
         let show_structured = inst.is_structured() && self.show_structured_badge;
         let badge_text: Option<&'static str> =
@@ -2341,7 +2388,9 @@ impl HomeView {
             0
         };
 
-        let tag_width = tag_span.as_ref().map_or(0, |span| span.width());
+        let tag_width = tag_span
+            .as_ref()
+            .map_or(0, |span| rendered_width(&span.content));
         let mut fixed_trailing = slot_width + badge_width + LAST_ACTIVITY_RIGHT_MARGIN;
         let status_budget = room
             .saturating_sub(tag_width + fixed_trailing + text_width.min(MIN_TITLE_CELLS))
@@ -2372,7 +2421,7 @@ impl HomeView {
         ));
         line_spans.extend(tag_span.filter(|_| keep_tag));
 
-        let used_width: usize = line_spans.iter().map(|s| s.width()).sum();
+        let used_width: usize = line_spans.iter().map(|s| rendered_width(&s.content)).sum();
         let column_pad = activity_column_padding(
             used_width + plugin_status_width,
             list_width,
@@ -4436,6 +4485,18 @@ impl HomeView {
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
+    /// A hidden running pull's progress, for the end of the key line.
+    fn hidden_pull_badge(&self, theme: &Theme) -> Option<Span<'static>> {
+        let snapshot = self.hidden_pull.as_ref()?;
+        let spinner = spinners::dots()
+            .set_interval(Duration::from_millis(220))
+            .current_frame();
+        Some(Span::styled(
+            super::update_bar::hidden_pull_badge(snapshot, spinner),
+            Style::default().fg(theme.accent).bold(),
+        ))
+    }
+
     fn render_status_bar(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
         // The bar is on screen from here, so a queued flash can start counting.
         self.arm_status_flash();
@@ -4480,6 +4541,13 @@ impl HomeView {
             return;
         }
         if !self.show_shortcut_bar && !(self.live_send.is_some() && self.live_send_pending_leader) {
+            // With the bar hidden, the row is kept only for a hidden pull's progress.
+            if let Some(badge) = self.hidden_pull_badge(theme) {
+                frame.render_widget(
+                    Paragraph::new(Line::from(vec![Span::raw(" "), badge])),
+                    area,
+                );
+            }
             return;
         }
         // The leader menu can temporarily restore the hidden shortcut row.
@@ -4544,7 +4612,7 @@ impl HomeView {
             let suffix = " to exit ";
             // Compact reminder that the leader opens the command menu, so the palette
             // and sidebar toggle are discoverable. Empty when the leader is disabled.
-            let leader_hint = if flash_ctrl_c {
+            let mut leader_hint = if flash_ctrl_c {
                 String::new()
             } else {
                 state
@@ -4560,7 +4628,7 @@ impl HomeView {
             // Pull `captured_lines` from whichever cache is on screen: the Agent cache
             // would show a stale `[offset/max]` in Terminal/Tool live mode. Hidden while
             // the Ctrl+C flash needs the room.
-            let scroll = if flash_ctrl_c {
+            let mut scroll = if flash_ctrl_c {
                 String::new()
             } else {
                 format_scroll_indicator(
@@ -4577,14 +4645,27 @@ impl HomeView {
             } else {
                 ""
             };
-            // Spaces between chip, title and chord. The title gets what is left after
-            // the fixed pieces, reserved last so the exit chord never falls off.
-            let fixed_width = unicode_width::UnicodeWidthStr::width(chip)
+            let badge = self.hidden_pull_badge(theme);
+            let kept_width = badge.as_ref().map_or(0, |badge| 2 + badge.width())
+                + unicode_width::UnicodeWidthStr::width(chip)
                 + 1 // single space after the chip
                 + 2 // double space before the chord
                 + unicode_width::UnicodeWidthStr::width(flash)
                 + unicode_width::UnicodeWidthStr::width(chord.as_str())
-                + unicode_width::UnicodeWidthStr::width(suffix)
+                + unicode_width::UnicodeWidthStr::width(suffix);
+            let (keep_scroll, keep_leader) = live_hints_fit(
+                area.width as usize,
+                kept_width,
+                unicode_width::UnicodeWidthStr::width(scroll.as_str()),
+                unicode_width::UnicodeWidthStr::width(leader_hint.as_str()),
+            );
+            if !keep_leader {
+                leader_hint.clear();
+            }
+            if !keep_scroll {
+                scroll.clear();
+            }
+            let fixed_width = kept_width
                 + unicode_width::UnicodeWidthStr::width(leader_hint.as_str())
                 + unicode_width::UnicodeWidthStr::width(scroll.as_str());
             let title_budget = (area.width as usize).saturating_sub(fixed_width);
@@ -4617,6 +4698,10 @@ impl HomeView {
                     leader_hint,
                     Style::default().fg(theme.dimmed).italic(),
                 ));
+            }
+            if let Some(badge) = badge {
+                spans.push(Span::raw("  "));
+                spans.push(badge);
             }
             frame.render_widget(Paragraph::new(Line::from(spans)), area);
             return;
@@ -4931,6 +5016,11 @@ impl HomeView {
             index
         });
 
+        let pull_badge = self.hidden_pull_badge(theme).map(|badge| {
+            groups.push((0, None, vec![badge]));
+            groups.len() - 1
+        });
+
         // Pack shortcuts and optional Tips by priority within the runtime status boundary.
         // Widths and separators use display cells, matching the painted click rectangles.
         let mut widths: Vec<usize> = groups
@@ -4941,8 +5031,15 @@ impl HomeView {
         let avail = (area.width as usize).saturating_sub(1);
 
         let mut order: Vec<usize> = (0..groups.len()).collect();
-        // The running server status packs before other priority-0 groups, so it is the last to drop.
-        order.sort_by_key(|&i| (groups[i].0, Some(i) != serving_status));
+        // A hidden pull's badge, its only progress, then the running server status pack before
+        // other priority-0 groups, so they are the last to drop.
+        order.sort_by_key(|&i| {
+            (
+                groups[i].0,
+                Some(i) != pull_badge,
+                Some(i) != serving_status,
+            )
+        });
 
         let mut keep = vec![false; groups.len()];
         let mut used = 0usize;
@@ -5050,7 +5147,31 @@ impl HomeView {
         let dismiss_key =
             super::bindings::label(ActionId::DismissUpdateBanner, self.strict_hotkeys);
         let text = match bar {
+            UpdateBar::CancelPrompt => format!(
+                " Press y within {} s to cancel the download. To keep going, press any other key.",
+                crate::tui::image_pull::CANCEL_CONFIRM_TTL.as_secs()
+            ),
             UpdateBar::Status(s) => format!(" {s}  [{dismiss_key}] dismiss"),
+            UpdateBar::Pull(line) => {
+                use super::update_bar::PullTone;
+                let color = match line.tone() {
+                    PullTone::Brand => theme.accent,
+                    PullTone::Success => theme.running,
+                    PullTone::Error => theme.error,
+                    PullTone::Plain => theme.text,
+                };
+                let spinner = spinners::dots()
+                    .set_interval(Duration::from_millis(220))
+                    .current_frame();
+                let text = line.text(area.width, self.strict_hotkeys, spinner);
+                let bar = Paragraph::new(Line::from(Span::styled(
+                    text,
+                    Style::default().fg(color).bold(),
+                )))
+                .style(Style::default().bg(theme.selection));
+                frame.render_widget(bar, area);
+                return;
+            }
             UpdateBar::Live(s) => format!(" {s}"),
             // Reassure users (#2220) that updating never tears down running sessions.
             // Kept after the keys so the action hints stay visible on narrow terminals.
@@ -5066,6 +5187,74 @@ impl HomeView {
         let bar = Paragraph::new(Line::from(Span::styled(text, update_style)))
             .style(Style::default().bg(theme.selection));
         frame.render_widget(bar, area);
+    }
+
+    fn setting_notice_dismiss_spans(&self, theme: &Theme) -> Vec<Span<'static>> {
+        let key = Style::default().fg(theme.accent).bold();
+        if self.home_takes_char('.') {
+            vec![Span::styled("dismiss", key)]
+        } else {
+            vec![
+                Span::styled(".", key),
+                Span::styled(" dismiss", Style::default().fg(theme.hint)),
+            ]
+        }
+    }
+
+    fn setting_notice_rows(&self, text: &str, width: u16) -> Vec<String> {
+        let dismiss_width = if self.home_takes_char('.') {
+            "dismiss"
+        } else {
+            ". dismiss"
+        }
+        .len();
+        let beside_dismiss = (width as usize).saturating_sub(dismiss_width + 3);
+        if beside_dismiss == 0 || rendered_width(text) <= beside_dismiss {
+            return vec![text.to_string()];
+        }
+        let head = prefix_within_width(text, (width as usize).saturating_sub(2));
+        match head.rfind(' ') {
+            Some(split) => vec![text[..split].to_string(), text[split + 1..].to_string()],
+            None => vec![text.to_string()],
+        }
+    }
+
+    fn render_setting_notice(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        theme: &Theme,
+        rows: &[String],
+    ) {
+        let row_style = Style::default().bg(theme.selection);
+        let text_style = Style::default().fg(theme.text);
+        let (last, above) = rows.split_last().expect("a notice has a row");
+        for (i, row) in above.iter().enumerate() {
+            let row_area = Rect::new(area.x, area.y + i as u16, area.width, 1).intersection(area);
+            let line = Line::from(Span::styled(format!(" {row}"), text_style));
+            frame.render_widget(Paragraph::new(line).style(row_style), row_area);
+        }
+        let area =
+            Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1).intersection(area);
+        let text = last.as_str();
+        let dismiss = self.setting_notice_dismiss_spans(theme);
+        let dismiss_width = (dismiss.iter().map(Span::width).sum::<usize>() as u16).min(area.width);
+        let dismiss_x = area.right().saturating_sub(dismiss_width + 1).max(area.x);
+        let dismiss_rect = Rect::new(dismiss_x, area.y, dismiss_width, 1).intersection(area);
+        if !dismiss_rect.is_empty() {
+            self.setting_notice_dismiss = Some(dismiss_rect);
+        }
+
+        let lead = (dismiss_x - area.x) as usize;
+        let text = if lead == 0 {
+            String::new()
+        } else {
+            format!(" {}", truncate_to_width(text, lead.saturating_sub(2)))
+        };
+        let gap = lead.saturating_sub(Span::raw(text.as_str()).width());
+        let mut spans = vec![Span::styled(text, text_style), Span::raw(" ".repeat(gap))];
+        spans.extend(dismiss);
+        frame.render_widget(Paragraph::new(Line::from(spans)).style(row_style), area);
     }
 
     fn render_telemetry_ask(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {

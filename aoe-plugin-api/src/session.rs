@@ -57,6 +57,11 @@ pub struct TurnSendRequest {
 pub struct MessageSendRequest {
     pub session_id: String,
     pub message: String,
+    /// Plugin-scoped: a repeat with the same key, session and message replays the first result
+    /// for 24 hours after a delivery the session took. A refusal, or a daemon stop during the
+    /// delivery, keeps no key. See `docs/plugin-api.md`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 /// How the host handled a message.
@@ -77,6 +82,9 @@ pub struct MessageSendResponse {
     pub disposition: MessageDisposition,
     /// A stopped or dormant session was woken to take the message.
     pub revived: bool,
+    /// The result of an earlier call with the same `idempotency_key`; nothing was delivered now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replayed: bool,
 }
 
 /// Request of `sessions.last_turn.get`.
@@ -101,6 +109,54 @@ pub struct LastTurnResponse {
     /// The session has open work after this turn (a running turn, a working subagent or pending
     /// background follow-up), so a newer turn is likely to follow.
     pub mid_turn: bool,
+}
+
+/// Request of `sessions.transcript.append`: one provider-normalized turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TranscriptAppendRequest {
+    pub session_id: String,
+    /// The provider's identity for the turn. It is recorded with the turn itself, so appending
+    /// the same id twice adds nothing even for a turn of tools alone, and still adds nothing
+    /// after retention drops the turn's own rows.
+    pub turn_id: String,
+    /// What the agent produced, in the order it happened.
+    pub entries: Vec<TranscriptEntry>,
+}
+
+/// One thing a provider observed during a turn. A turn is appended once it finished, so every
+/// entry describes something that is already over.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TranscriptEntry {
+    /// The user's prompt that opened the turn. Recorded as the turn's `UserPromptSent`, so the
+    /// structured surface pairs the answer with the question that asked for it.
+    User { text: String },
+    /// Assistant prose. One entry becomes one assistant message of the turn.
+    Agent { text: String },
+    /// A tool the agent called and finished.
+    Tool {
+        id: String,
+        name: String,
+        /// The call's arguments, as the agent sent them.
+        #[serde(default)]
+        args_preview: String,
+        /// The call's result text, at most 64 KiB; a longer one rejects the whole turn.
+        #[serde(default)]
+        content: String,
+        /// The call failed.
+        #[serde(default)]
+        failed: bool,
+    },
+}
+
+/// Response of `sessions.transcript.append`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptAppendResponse {
+    /// False when the turn was already in the log, in which case nothing was written.
+    pub appended: bool,
+    /// The seq the turn ends on, or 0 when nothing was written.
+    pub last_seq: u64,
 }
 
 #[cfg(test)]
@@ -153,14 +209,27 @@ mod tests {
 
     #[test]
     fn message_send_wire_shapes_are_stable() {
-        let response = MessageSendResponse {
+        let mut response = MessageSendResponse {
             disposition: MessageDisposition::Steered,
             revived: true,
+            replayed: false,
         };
         assert_eq!(
             serde_json::to_value(&response).expect("serialize"),
             serde_json::json!({"disposition": "steered", "revived": true})
         );
+        response.replayed = true;
+        assert_eq!(
+            serde_json::to_value(&response).expect("serialize"),
+            serde_json::json!({"disposition": "steered", "revived": true, "replayed": true})
+        );
+        let request: MessageSendRequest = serde_json::from_value(serde_json::json!({
+            "session_id": "s",
+            "message": "hi",
+            "idempotency_key": "job@1"
+        }))
+        .expect("the key is optional");
+        assert_eq!(request.idempotency_key.as_deref(), Some("job@1"));
         let err = serde_json::from_value::<MessageSendRequest>(serde_json::json!({
             "session_id": "s",
             "message": "hi",

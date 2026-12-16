@@ -22,6 +22,8 @@ pub enum ApiErrorCode {
     PluginTreeHashMismatch,
     PluginJobActive,
     PluginAlreadyInstalled,
+    /// A companion extension decision named a changed plugin, or a target AoE did not install.
+    AgentExtensionRefused,
     LifecycleLocked,
     TrashIncomplete,
     LifecycleSuperseded,
@@ -30,11 +32,19 @@ pub enum ApiErrorCode {
     /// The caller selected its target under a profile the Daemon does not serve.
     ProfileMismatch,
     PendingTargetGone,
+    /// An approval the Daemon still holds could not take that answer.
+    ApprovalRefused,
+    /// The Daemon could not read the plugin's report, so nothing was written.
+    ApprovalUnverifiable,
+    /// The decision is recorded and written to the plugin, but the pane was not woken, so
+    /// the agent may still be waiting. Repeating the same decision retries the wake.
+    ApprovalWakeFailed,
     TlsRequired,
     /// A native client did not name the Daemon's runtime protocol version.
     ProtocolMismatch,
     RuntimeEpochMismatch,
     ResumeFailed,
+    LaunchIndeterminate,
     ManagedResumeRefused(ManagedResumeCause),
     StartFailed,
     SandboxMigrationDeferred,
@@ -53,6 +63,8 @@ pub enum ApiErrorCode {
     WorkingDirMissing,
     /// A worktree checkout named a branch that exists neither locally nor on a remote.
     BranchNotFound,
+    /// A sandbox image request named an image no profile configures.
+    UnknownImage,
     AgentHooksNotApproved,
     SmartRenameSkipped,
     SmartRenameFailed,
@@ -84,6 +96,10 @@ pub enum ApiErrorCode {
     HostOnlyAgentWorkerStopped,
     ModelPinned,
     UnknownAgent,
+    /// A sandbox image cancel named a pull that has ended; another pull of the image runs.
+    PullReplaced,
+    /// `sandbox.allow_image_pull` is off, so the Daemon won't pull a sandbox image for a client.
+    PullDisabled,
     ProviderPluginInactive,
     ProviderCallUndeclared,
     ProviderRequestTooLarge,
@@ -130,12 +146,16 @@ impl ApiErrorCode {
             Self::PluginTreeHashMismatch => "plugin_tree_hash_mismatch",
             Self::PluginJobActive => "plugin_job_active",
             Self::PluginAlreadyInstalled => "plugin_already_installed",
+            Self::AgentExtensionRefused => "agent_extension_refused",
             Self::LifecycleLocked => "lifecycle_locked",
             Self::TrashIncomplete => "trash_incomplete",
             Self::LifecycleSuperseded => "lifecycle_superseded",
             Self::StaleTarget => "stale_target",
             Self::ProfileMismatch => "profile_mismatch",
             Self::PendingTargetGone => "pending_target_gone",
+            Self::ApprovalRefused => "approval_refused",
+            Self::ApprovalUnverifiable => "approval_unverifiable",
+            Self::ApprovalWakeFailed => "approval_wake_failed",
             Self::StartFailed => "start_failed",
             Self::SandboxMigrationDeferred => "sandbox_migration_deferred",
             Self::SandboxMigrationFailed => "sandbox_migration_failed",
@@ -144,6 +164,7 @@ impl ApiErrorCode {
             Self::ProtocolMismatch => "protocol_mismatch",
             Self::RuntimeEpochMismatch => "runtime_epoch_mismatch",
             Self::ResumeFailed => "resume_failed",
+            Self::LaunchIndeterminate => "launch_indeterminate",
             Self::ManagedResumeRefused(_) => "managed_resume_refused",
             Self::NoRevive => "no_revive",
             Self::CreationTrustChanged => "creation_trust_changed",
@@ -156,6 +177,7 @@ impl ApiErrorCode {
             Self::OutcomeUnconfirmed => "outcome_unconfirmed",
             Self::WorkingDirMissing => "working_dir_missing",
             Self::BranchNotFound => "branch_not_found",
+            Self::UnknownImage => "unknown_image",
             Self::AgentHooksNotApproved => "agent_hooks_not_approved",
             Self::SmartRenameSkipped => "smart_rename_skipped",
             Self::SmartRenameFailed => "smart_rename_failed",
@@ -181,6 +203,8 @@ impl ApiErrorCode {
             Self::HostOnlyAgentWorkerStopped => "host_only_agent_worker_stopped",
             Self::ModelPinned => "model_pinned",
             Self::UnknownAgent => "unknown_agent",
+            Self::PullReplaced => "pull_replaced",
+            Self::PullDisabled => "pull_disabled",
             Self::ProviderPluginInactive => "provider_plugin_inactive",
             Self::ProviderCallUndeclared => "provider_call_undeclared",
             Self::ProviderRequestTooLarge => "provider_request_too_large",
@@ -218,7 +242,8 @@ impl ApiErrorCode {
             | Self::ElevationRequired
             | Self::AccessPolicyDenied
             | Self::LocalPluginSourceRequired
-            | Self::CityhallMode => StatusCode::FORBIDDEN,
+            | Self::CityhallMode
+            | Self::PullDisabled => StatusCode::FORBIDDEN,
             Self::LifecycleLocked
             | Self::TrashIncomplete
             | Self::LifecycleSuperseded
@@ -227,6 +252,7 @@ impl ApiErrorCode {
             | Self::RuntimeEpochMismatch
             | Self::PinNamespaceBusy
             | Self::ResumeFailed
+            | Self::LaunchIndeterminate
             | Self::ManagedResumeRefused(_)
             | Self::SandboxMigrationDeferred
             | Self::PurgeFailed
@@ -238,6 +264,7 @@ impl ApiErrorCode {
             | Self::AgentHooksNotApproved
             | Self::PluginJobActive
             | Self::PluginAlreadyInstalled
+            | Self::AgentExtensionRefused
             | Self::GroupNotEmpty
             | Self::SessionNotRunning
             | Self::SessionRunning
@@ -253,8 +280,13 @@ impl ApiErrorCode {
             | Self::HostOnlyAgentInSandbox
             | Self::HostOnlyAgentWorkerStopped
             | Self::ModelPinned
+            | Self::PullReplaced
             | Self::WorktreeRestoreFailed => StatusCode::CONFLICT,
             Self::PendingTargetGone => StatusCode::NOT_FOUND,
+            Self::ApprovalRefused => StatusCode::CONFLICT,
+            Self::ApprovalUnverifiable | Self::ApprovalWakeFailed => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             Self::ProviderPluginInactive | Self::ProviderCallUndeclared => StatusCode::NOT_FOUND,
             Self::ProviderRequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::ProviderResponseTooLarge
@@ -268,6 +300,7 @@ impl ApiErrorCode {
             Self::CreateHookFailed
             | Self::WorkingDirMissing
             | Self::BranchNotFound
+            | Self::UnknownImage
             | Self::WorktreeNotManaged
             | Self::WorktreeNameUnchanged
             | Self::SetBaseRepoRefused
@@ -345,12 +378,16 @@ impl ApiErrorCode {
             b"plugin_tree_hash_mismatch" => Self::PluginTreeHashMismatch,
             b"plugin_job_active" => Self::PluginJobActive,
             b"plugin_already_installed" => Self::PluginAlreadyInstalled,
+            b"agent_extension_refused" => Self::AgentExtensionRefused,
             b"lifecycle_locked" => Self::LifecycleLocked,
             b"trash_incomplete" => Self::TrashIncomplete,
             b"lifecycle_superseded" => Self::LifecycleSuperseded,
             b"stale_target" => Self::StaleTarget,
             b"profile_mismatch" => Self::ProfileMismatch,
             b"pending_target_gone" if resolving_pending_target => Self::PendingTargetGone,
+            b"approval_refused" => Self::ApprovalRefused,
+            b"approval_unverifiable" => Self::ApprovalUnverifiable,
+            b"approval_wake_failed" => Self::ApprovalWakeFailed,
             b"tls_required" => Self::TlsRequired,
             b"protocol_mismatch" => Self::ProtocolMismatch,
             b"runtime_epoch_mismatch" => Self::RuntimeEpochMismatch,
@@ -360,6 +397,7 @@ impl ApiErrorCode {
             b"outcome_unconfirmed" => Self::OutcomeUnconfirmed,
             b"agent_hooks_not_approved" => Self::AgentHooksNotApproved,
             b"resume_failed" => Self::ResumeFailed,
+            b"launch_indeterminate" => Self::LaunchIndeterminate,
             b"managed_resume_refused" => Self::ManagedResumeRefused(managed_resume_cause(headers)),
             b"no_revive" => Self::NoRevive,
             b"creation_trust_changed" => Self::CreationTrustChanged,
@@ -372,6 +410,7 @@ impl ApiErrorCode {
             b"create_hook_failed" => Self::CreateHookFailed,
             b"working_dir_missing" => Self::WorkingDirMissing,
             b"branch_not_found" => Self::BranchNotFound,
+            b"unknown_image" => Self::UnknownImage,
             b"smart_rename_skipped" => Self::SmartRenameSkipped,
             b"smart_rename_failed" => Self::SmartRenameFailed,
             b"smart_rename_timeout" => Self::SmartRenameTimeout,
@@ -396,6 +435,8 @@ impl ApiErrorCode {
             b"host_only_agent_worker_stopped" => Self::HostOnlyAgentWorkerStopped,
             b"model_pinned" => Self::ModelPinned,
             b"unknown_agent" => Self::UnknownAgent,
+            b"pull_replaced" => Self::PullReplaced,
+            b"pull_disabled" => Self::PullDisabled,
             b"provider_plugin_inactive" => Self::ProviderPluginInactive,
             b"provider_call_undeclared" => Self::ProviderCallUndeclared,
             b"provider_request_too_large" => Self::ProviderRequestTooLarge,
@@ -740,6 +781,18 @@ mod tests {
             (StatusCode::FORBIDDEN, "session_archived", false, None),
             (
                 StatusCode::CONFLICT,
+                "launch_indeterminate",
+                false,
+                Some(ApiErrorCode::LaunchIndeterminate),
+            ),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "launch_indeterminate",
+                false,
+                None,
+            ),
+            (
+                StatusCode::CONFLICT,
                 "managed_resume_refused",
                 false,
                 Some(ApiErrorCode::ManagedResumeRefused(
@@ -771,6 +824,13 @@ mod tests {
                 Some(ApiErrorCode::BranchNotFound),
             ),
             (StatusCode::CONFLICT, "branch_not_found", false, None),
+            (
+                StatusCode::BAD_REQUEST,
+                "unknown_image",
+                false,
+                Some(ApiErrorCode::UnknownImage),
+            ),
+            (StatusCode::NOT_FOUND, "unknown_image", false, None),
             (
                 StatusCode::CONFLICT,
                 "group_not_empty",
@@ -842,6 +902,20 @@ mod tests {
                 Some(ApiErrorCode::ModelPinned),
             ),
             (StatusCode::BAD_REQUEST, "model_pinned", false, None),
+            (
+                StatusCode::CONFLICT,
+                "pull_replaced",
+                false,
+                Some(ApiErrorCode::PullReplaced),
+            ),
+            (StatusCode::BAD_REQUEST, "pull_replaced", false, None),
+            (
+                StatusCode::FORBIDDEN,
+                "pull_disabled",
+                false,
+                Some(ApiErrorCode::PullDisabled),
+            ),
+            (StatusCode::CONFLICT, "pull_disabled", false, None),
             (
                 StatusCode::BAD_REQUEST,
                 "unknown_agent",
@@ -1104,12 +1178,16 @@ mod tests {
             PluginTreeHashMismatch,
             PluginJobActive,
             PluginAlreadyInstalled,
+            AgentExtensionRefused,
             LifecycleLocked,
             TrashIncomplete,
             LifecycleSuperseded,
             StaleTarget,
             ProfileMismatch,
             PendingTargetGone,
+            ApprovalRefused,
+            ApprovalUnverifiable,
+            ApprovalWakeFailed,
             StartFailed,
             SandboxMigrationDeferred,
             SandboxMigrationFailed,
@@ -1119,6 +1197,7 @@ mod tests {
             RuntimeEpochMismatch,
             ResumeFailed,
             ManagedResumeRefused(ManagedResumeCause::ExecutionContextUnattested),
+            LaunchIndeterminate,
             NoRevive,
             CreationTrustChanged,
             CreationCancelled,
@@ -1130,6 +1209,7 @@ mod tests {
             OutcomeUnconfirmed,
             WorkingDirMissing,
             BranchNotFound,
+            UnknownImage,
             AgentHooksNotApproved,
             SmartRenameSkipped,
             SmartRenameFailed,
@@ -1167,6 +1247,8 @@ mod tests {
             WorktreeEditConflict,
             HostOnlyAgentInSandbox,
             HostOnlyAgentWorkerStopped,
+            PullReplaced,
+            PullDisabled,
             InvalidSnoozeDuration,
             SessionNotFound,
             ProjectNotFound,

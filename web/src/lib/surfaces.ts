@@ -61,7 +61,7 @@ export const BUTTON =
   "inline-flex items-center justify-center gap-1.5 h-9 max-md:h-11 px-4 rounded-lg md:text-body max-md:text-[15px] font-medium cursor-pointer transition-colors disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500";
 
 /** The one action a surface is for. */
-export const BUTTON_PRIMARY = `${BUTTON} bg-brand-600 text-surface-950 font-semibold hover:bg-brand-500`;
+export const BUTTON_PRIMARY = `${BUTTON} bg-brand-600 text-text-on-brand font-semibold hover:bg-brand-hover`;
 
 /** Any other action beside it. */
 export const BUTTON_SECONDARY = `${BUTTON} border border-surface-600/70 bg-surface-800 text-text-primary hover:bg-surface-700/60`;

@@ -35,8 +35,8 @@ afterEach(() => {
 describe("requestSessionInputFocus", () => {
   it("does nothing on a coarse pointer", () => {
     const done = captureDispatch();
-    requestSessionInputFocus({ view: "structured" }, true);
-    requestSessionInputFocus({ view: "terminal" }, true);
+    requestSessionInputFocus({ id: "s", view: "structured" }, true);
+    requestSessionInputFocus({ id: "s", view: "terminal" }, true);
     const events = done();
     expect(events).toHaveLength(0);
     expect(consumePendingTerminalFocus("composer")).toBe(false);
@@ -52,18 +52,19 @@ describe("requestSessionInputFocus", () => {
 
   it("targets the composer for structured view sessions on a fine pointer", () => {
     const done = captureDispatch();
-    requestSessionInputFocus({ view: "structured" }, false);
+    requestSessionInputFocus({ id: "s", view: "structured" }, false);
     const events = done();
     expect(events).toEqual([{ target: "composer" }]);
     expect(consumePendingTerminalFocus("composer")).toBe(true);
     expect(consumePendingTerminalFocus("composer")).toBe(false);
   });
 
-  it("targets the agent terminal for non-structured view sessions on a fine pointer", () => {
+  it("targets the selected session's agent terminal for non-structured view sessions on a fine pointer", () => {
     const done = captureDispatch();
-    requestSessionInputFocus({ view: "terminal" }, false);
+    requestSessionInputFocus({ id: "picked", view: "terminal" }, false);
     const events = done();
-    expect(events).toEqual([{ target: "agent" }]);
-    expect(consumePendingTerminalFocus("agent")).toBe(true);
+    expect(events).toEqual([{ target: "agent", sessionId: "picked" }]);
+    expect(consumePendingTerminalFocus("agent", undefined, "outgoing")).toBe(false);
+    expect(consumePendingTerminalFocus("agent", undefined, "picked")).toBe(true);
   });
 });

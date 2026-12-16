@@ -3139,6 +3139,8 @@ id = "voice"
                 "url": "/api/plugins/acme.board/pages/board",
                 "capabilities": [],
                 "deep_link": false,
+                "placement": "header",
+                "split_view": false,
             }])
         );
     }

@@ -20,6 +20,8 @@ import {
   fetchSandboxImageStatus,
   fetchSettings,
   fetchVolumeIgnoresPreview,
+  fetchAgentExtensionOffer,
+  decideAgentExtension,
   type SettingsResponse,
 } from "../../../lib/api";
 import { agent } from "./fixtures";
@@ -61,6 +63,8 @@ vi.mock("../../../lib/api", () => ({
   fetchSandboxImageStatus: vi.fn().mockResolvedValue(null),
   fetchProfiles: vi.fn().mockResolvedValue([]),
   fetchVolumeIgnoresPreview: vi.fn().mockResolvedValue([]),
+  fetchAgentExtensionOffer: vi.fn().mockResolvedValue({ ok: true, offer: null }),
+  decideAgentExtension: vi.fn().mockResolvedValue({ ok: true }),
   markVolumeIgnoresGlobsAcknowledged: vi.fn().mockResolvedValue(undefined),
   fetchSessions: vi.fn().mockResolvedValue({ sessions: [] }),
   // One recent keeps ProjectStep on the Recent tab instead of the directory browser.
@@ -173,6 +177,54 @@ const sessionOpens = async () => {
     timeout: 3000,
   });
 };
+
+describe("SessionWizard companion extension offer", () => {
+  const offer = {
+    plugin_id: "acme.omp",
+    plugin_version: "1.0.0",
+    tool: "claude",
+    display_name: "Claude",
+    targets: ["/home/user/.claude/extensions/aoe-status.js"],
+    is_update: false,
+  };
+
+  it("installs the offered extension through the Daemon before it creates the session", async () => {
+    vi.mocked(fetchAgentExtensionOffer).mockResolvedValueOnce({ ok: true, offer });
+    vi.mocked(decideAgentExtension).mockResolvedValueOnce({ ok: true });
+    renderWizard();
+
+    await launch();
+
+    expect(await screen.findByText("Claude companion extension")).toBeTruthy();
+    expect(screen.getByText("/home/user/.claude/extensions/aoe-status.js")).toBeTruthy();
+    expect(createSession).not.toHaveBeenCalled();
+    expect(fetchAgentExtensionOffer).toHaveBeenCalledWith({
+      tool: "claude",
+      profile: expect.any(String),
+      path: "/tmp/proj",
+      sandbox: false,
+    });
+    fireEvent.click(screen.getByTestId("agent-extension-proceed"));
+    await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+    expect(decideAgentExtension).toHaveBeenCalledWith(
+      expect.objectContaining({ plugin_id: "acme.omp", tool: "claude", path: "/tmp/proj", action: "install" }),
+    );
+  });
+
+  it("sends a skip answer and still creates the session", async () => {
+    vi.mocked(fetchAgentExtensionOffer).mockResolvedValueOnce({ ok: true, offer: { ...offer, is_update: true } });
+    vi.mocked(decideAgentExtension).mockResolvedValueOnce({ ok: true });
+    renderWizard();
+
+    await launch();
+
+    expect(await screen.findByText("Claude companion extension")).toBeTruthy();
+    expect(screen.getByTestId("agent-extension-proceed").textContent).toContain("Update");
+    fireEvent.click(screen.getByText("Skip"));
+    await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+    expect(decideAgentExtension).toHaveBeenCalledWith(expect.objectContaining({ action: "skip" }));
+  });
+});
 
 describe("SessionWizard dialog semantics", () => {
   it("is a modal dialog named by its heading", async () => {
@@ -497,10 +549,10 @@ describe("SessionWizard rows", () => {
   });
 
   it.each([
-    ["sandbox_enabled", "Sandbox unavailable: settl runs on the host only"],
-    ["worktree_enabled", "Worktree unavailable: settl runs on the host only"],
+    ["sandbox_enabled", "Sandbox unavailable: hostx runs on the host only"],
+    ["worktree_enabled", "Worktree unavailable: hostx runs on the host only"],
   ])("refuses a host-only agent with a seeded %s project override", async (field, message) => {
-    vi.mocked(fetchProfileAgents).mockResolvedValueOnce([agent("settl", { host_only: true })]);
+    vi.mocked(fetchProfileAgents).mockResolvedValueOnce([agent("hostx", { host_only: true })]);
     vi.mocked(fetchProjects).mockResolvedValueOnce([
       {
         name: "proj",
@@ -510,7 +562,7 @@ describe("SessionWizard rows", () => {
         overrides: { [field]: true },
       },
     ]);
-    renderWizard({ path: "/tmp/proj", tool: "settl" });
+    renderWizard({ path: "/tmp/proj", tool: "hostx" });
     await launch();
     await screen.findByText(message + ". Turn it off to launch.");
     expect(createSession).not.toHaveBeenCalled();
@@ -852,7 +904,7 @@ describe("SessionWizard rows", () => {
     const { onClose } = renderWizard(undefined, "default", true);
     fireEvent.click(await screen.findByRole("button", { name: "Change in Settings" }));
     expect(onClose).toHaveBeenCalled();
-    expect(onOpenSettingsTab).toHaveBeenCalledWith("structured-view", "acp.allowed_agents");
+    expect(onOpenSettingsTab).toHaveBeenCalledWith("defaults", "acp.allowed_agents");
   });
 
   it("shows the install command with Copy, without its trailing note", async () => {
@@ -1004,7 +1056,7 @@ describe("SessionWizard rows", () => {
     ["off", { path: "/tmp/proj", tool: "claude", worktreeEnabled: false }, null, "run in the repo folder"],
     ["not a git repository", { path: "/tmp/plain" }, null, "not a git repository"],
     ["scratch", { scratch: true }, null, "not for scratch sessions"],
-    ["host-only", { path: "/tmp/proj", tool: "settl" }, [agent("settl", { host_only: true })], "runs on the host only"],
+    ["host-only", { path: "/tmp/proj", tool: "hostx" }, [agent("hostx", { host_only: true })], "runs on the host only"],
   ] as const)("explains worktrees from the row when it is %s", async (_state, prefill, agents, summary) => {
     if (agents) vi.mocked(fetchProfileAgents).mockResolvedValueOnce([...agents]);
     const { onClose } = renderWizard({ ...prefill });
@@ -1013,23 +1065,23 @@ describe("SessionWizard rows", () => {
     fireEvent.click(within(row).getByRole("button", { name: "What's a worktree?" }));
     const dialog = await screen.findByRole("dialog", { name: "What's a worktree?" });
     const link = within(dialog).getByRole("link", { name: "Worktree settings ›" });
-    expect(link.getAttribute("href")).toBe("/settings/worktree");
+    expect(link.getAttribute("href")).toBe("/settings/worktrees");
     // A Ctrl-click is left to the browser, which opens a new tab.
     fireEvent.click(link, { ctrlKey: true });
     expect(onOpenSettingsTab).not.toHaveBeenCalled();
     fireEvent.click(link);
     expect(onClose).toHaveBeenCalledOnce();
-    expect(onOpenSettingsTab).toHaveBeenCalledExactlyOnceWith("worktree");
+    expect(onOpenSettingsTab).toHaveBeenCalledExactlyOnceWith("worktrees");
   });
 
   // A blocked switch left on shows on, matching the create payload, and can be turned off.
   it.each([
-    [[agent("settl", { host_only: true })], "Run in a safe container", "settl runs on the host only"],
+    [[agent("hostx", { host_only: true })], "Run in a safe container", "hostx runs on the host only"],
     [undefined, "Run in a safe container", "Docker is not running"],
-    [[agent("settl", { host_only: true })], "Create a worktree", "settl runs on the host only"],
+    [[agent("hostx", { host_only: true })], "Create a worktree", "hostx runs on the host only"],
   ])("a blocked switch left on shows on and turns off: %#", async (agents, name, reason) => {
     if (agents) vi.mocked(fetchProfileAgents).mockResolvedValueOnce(agents);
-    const tool = agents ? "settl" : "claude";
+    const tool = agents ? "hostx" : "claude";
     renderWizard({ path: "/tmp/proj", tool, sandboxEnabled: true, worktreeEnabled: true });
     const toggle = () => screen.getByRole("switch", { name }) as HTMLButtonElement;
     await waitFor(() => expect(toggle().closest("div")!.textContent).toContain(reason));
@@ -1192,6 +1244,7 @@ describe("SessionWizard create progress", () => {
     createSession.mockReturnValueOnce(pending.promise);
     const { onCreated, onCreatedInBackground } = renderWizard();
     await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalled());
     const key = payload().idempotency_key;
     await waitFor(() => expect(fetchCreateProgress).toHaveBeenCalledWith(key, true));
     expect(onOpenCreating).not.toHaveBeenCalled();
@@ -1674,6 +1727,7 @@ describe("SessionWizard served-profile authority", () => {
     await act(async () => seed.resolve(settings("Alpha")));
     expect(screen.getByRole("switch", { name: "Yolo mode" }).getAttribute("aria-checked")).toBe("true");
     await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalled());
     expect(payload()).toMatchObject({ profile: "Beta", yolo_mode: true });
     cleanup();
     createSession.mockClear();
@@ -1688,6 +1742,7 @@ describe("SessionWizard served-profile authority", () => {
       "Alpha",
     );
     await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalled());
     expect(payload()).toMatchObject({ profile: "Beta", yolo_mode: false, worktree_enabled: false });
   });
 
@@ -2156,10 +2211,16 @@ describe("SessionWizard Yolo mode", () => {
     vi.mocked(fetchProfileAgents).mockImplementation((profile) =>
       Promise.resolve(profile === "gone" ? "profile_not_found" : AGENTS),
     );
+    keepFolded();
     renderWizard({ path: "/tmp/proj", tool: "pi" }, "gone");
     await screen.findByText(/The profile "gone" no longer exists/);
-    fireEvent.click(await screen.findByText("Profile"));
+    const profileRow = await screen.findByRole("button", { name: /^Profile:/ });
+    const toggle = screen.getByTestId("wizard-more-options");
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle.textContent).toBe("More options");
+    fireEvent.click(profileRow);
     fireEvent.click(await screen.findByRole("radio", { name: /^default/ }));
+    fireEvent.click(await screen.findByTestId("wizard-more-options"));
     await waitFor(() => expect(yoloRow()).toContain("always on for pi"));
     expect(screen.queryByText(/no longer exists/)).toBeNull();
     await waitFor(() => expect(launchButton().disabled).toBe(false));
@@ -3847,21 +3908,38 @@ describe("SessionWizard More options", () => {
     expect(payload()).toMatchObject({ tool: "aoe-agent", view: "structured", initial_prompt: "hello" });
   });
 
+  it("names a picked Profile, and edits to its defaults, on its row and not in the folded summary", async () => {
+    vi.mocked(fetchProfiles).mockResolvedValueOnce([
+      { name: "default", is_default: true },
+      { name: "work", is_default: false },
+    ]);
+    renderWizard({ path: "/tmp/proj", tool: "claude", profile: "work" });
+    await screen.findByRole("button", { name: "Profile: work" });
+    expect(unfolded()).toBe(false);
+    expect(toggle().textContent).not.toContain("profile");
+    fireEvent.click(toggle());
+    fireEvent.click(screen.getByRole("switch", { name: "Yolo mode" }));
+    expect(screen.getByRole("button", { name: "Profile: work (custom)" })).toBeTruthy();
+  });
+
   it.each([
-    [[], false],
-    [
+    [1, "work", ["Project: proj", "Agent: claude"]],
+    [2, "work", ["Project: proj", "Profile: Server default (work)", "Agent: claude"]],
+    [2, "", ["Project: proj", "Profile: Server default", "Agent: claude"]],
+  ])("with %i Profile(s) and served Profile %j, the folded form lists %j", async (count, served, rows) => {
+    vi.mocked(fetchProfiles).mockResolvedValueOnce(
       [
         { name: "default", is_default: true },
         { name: "work", is_default: false },
-      ],
-      true,
-    ],
-  ])("names a prefilled Profile beside the toggle only when there is a Profile row (%#)", async (profiles, named) => {
-    vi.mocked(fetchProfiles).mockResolvedValueOnce(profiles);
-    renderWizard({ path: "/tmp/proj", tool: "claude", profile: "default" });
+      ].slice(0, count),
+    );
+    renderWizard({ path: "/tmp/proj", tool: "claude" }, served);
     await waitFor(() => expect(fetchProfiles).toHaveBeenCalled());
     await act(async () => {});
-    expect(toggle().textContent?.includes("profile default")).toBe(named);
+    expect(unfolded()).toBe(false);
+    expect(screen.getAllByRole("button", { name: /^(Project|Profile|Agent):/ })).toEqual(
+      rows.map((name) => screen.getByRole("button", { name })),
+    );
   });
 
   it.each<[string, WizardPrefill, boolean]>([

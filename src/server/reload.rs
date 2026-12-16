@@ -2,7 +2,6 @@
 //! already holds in memory.
 
 use crate::file_watch::FileWatchService;
-use crate::session::Handoff;
 use crate::session::Instance;
 use crate::session::Status;
 use crate::session::Storage;
@@ -757,6 +756,9 @@ pub(crate) async fn adopt_committed_profiles<const N: usize>(
     state.runtime.request_publish();
     for (id, old) in prior_statuses {
         if let Some(row) = current.iter().find(|row| row.id == id) {
+            // A commit that takes the row out of `Starting`, such as a user Stop, ends its Retry's
+            // claim under the rows lock, so the attempt can no longer publish a startup error.
+            crate::server::acp_events::settle_retry_starting(&state.retry_starting, row, old);
             publish_status_change(&state.status_tx, row, old);
         }
     }
@@ -765,36 +767,30 @@ pub(crate) async fn adopt_committed_profiles<const N: usize>(
 
 /// Keep process state without replacing the committed lifecycle or identity.
 ///
-/// The poller guards live in [`Handoff`], shared with the status-poll
-/// branch of [`merge_loaded_rows`]: both hand a prior row's launch-owned process
-/// state to the fresh row, so both must decide the same way whether that row
-/// still runs what the prior one ran.
+/// CapturePollerSlot applies the same execution and live-watcher rules as the
+/// status-poll branch. A transient snapshot must not clear a canonical watcher
+/// or its own compatible repair pacing after that adoption has settled it.
 pub(super) fn merge_runtime_fields(prior: Instance, fresh: &mut Instance) {
-    let handoff = Handoff::decide(&prior.capture_poller, prior.held(), fresh.held());
     // `plugin_revival_pending` is `#[serde(skip)]`, so every fresh disk load
     // defaults it; dropping it here would stop counting a plugin revival that is
     // still waking toward its per-plugin cap.
     let plugin_revival_pending = prior.plugin_revival_pending;
     fresh.last_error_check = prior.last_error_check;
     fresh.inherit_runtime(prior, fresh.status == Status::Error);
-    handoff.settle(&mut fresh.capture_poller);
     fresh.plugin_revival_pending = plugin_revival_pending;
 }
 
 /// Adopt the prior row's launch-owned process state onto a fresh row whose
 /// status, panes and detection this tick's tmux scrape already decided, and so
 /// must keep them: [`merge_runtime_fields`] would carry the prior row's
-/// observations back over the fresh ones. The poller guards are the same
-/// [`Handoff`] the full merge applies, because the poller and its repair
-/// window are launch-owned whatever decided the status, and `plugin_revival_pending`
-/// is `#[serde(skip)]` like the poller, so a fresh disk load defaults it.
+/// observations back over the fresh ones. Both paths share CapturePollerSlot's
+/// adoption guards. `plugin_revival_pending` is runtime-only like the poller,
+/// so a fresh disk load defaults it.
 fn merge_process_runtime_fields(prior: Instance, fresh: &mut Instance) {
-    let handoff = Handoff::decide(&prior.capture_poller, prior.held(), fresh.held());
     // `#[serde(skip)]` like the poller, so a fresh disk load defaults it and a
     // revival slower than one tick would stop counting toward its plugin cap.
     let plugin_revival_pending = prior.plugin_revival_pending;
-    fresh.inherit_process_runtime(prior);
-    handoff.settle(&mut fresh.capture_poller);
+    fresh.inherit_process_runtime_from_reload(prior);
     fresh.plugin_revival_pending = plugin_revival_pending;
 }
 
@@ -974,7 +970,7 @@ fn apply_tick_status_decision(
     {
         inst.status = Status::Error;
         inst.last_error.set("Container is not running");
-        inst.idle_entered_at = None;
+        inst.set_idle_entry(None);
         inst.pane_dead_observed = false;
         inst.live_status_baseline = Some(Status::Error);
         inst.settle_mode(None, crate::session::ModeEvidence::Unread);
@@ -1692,6 +1688,10 @@ pub(super) fn merge_loaded_rows(
 /// event handlers are responsible for any post-restart re-emission that
 /// updates these fields for structured sessions; the passive-status
 /// writer at `status_poll_loop` deliberately does not.
+///
+/// `last_idle_at` is the exception: the ACP event listener writes it to disk
+/// on each idle entry (`persist_last_idle_at`), so it survives a restart. The
+/// overlay keeps the larger value until that write lands.
 pub(super) fn apply_acp_overlay_inplace(prior_by_id: &PriorById, merged: &mut [Instance]) {
     for inst in merged.iter_mut() {
         if !inst.is_structured() || inst.status == crate::session::Status::Creating {
@@ -1703,6 +1703,7 @@ pub(super) fn apply_acp_overlay_inplace(prior_by_id: &PriorById, merged: &mut [I
         inst.status = prior.status;
         inst.last_accessed_at = prior.last_accessed_at;
         inst.idle_entered_at = prior.idle_entered_at;
+        inst.last_idle_at = inst.last_idle_at.max(prior.last_idle_at);
     }
 }
 

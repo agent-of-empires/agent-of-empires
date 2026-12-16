@@ -1,3 +1,4 @@
+use std::os::fd::AsFd;
 use std::time::Duration;
 
 use super::*;
@@ -46,6 +47,310 @@ fn prompt_req(text: &str) -> Result<Json<PromptRequest>, axum::extract::rejectio
         no_revive: false,
         queued_prompt_id: None,
     }))
+}
+
+#[tokio::test]
+async fn shutdown_finishes_a_send_now_after_its_http_client_disconnects() {
+    use tower::ServiceExt;
+
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "send-now-disconnect";
+    let state = structured_state(id, true).await;
+    let service = &state.session_service;
+    let prompts = state
+        .acp_supervisor
+        .test_insert_worker_prompt_recording(id)
+        .await;
+    service
+        .enqueue_prompt(
+            id,
+            "stable".into(),
+            "once".into(),
+            vec![],
+            None,
+            QueueSender::default(),
+        )
+        .await
+        .unwrap();
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri(format!("/api/sessions/{id}/acp/prompt"))
+        .header("host", "127.0.0.1")
+        .header("content-type", "application/json")
+        .extension(axum::extract::ConnectInfo(
+            crate::server::peer::ConnectionPeer::UnixOwner {
+                uid: nix::unistd::geteuid().as_raw(),
+            },
+        ))
+        .body(axum::body::Body::from(
+            serde_json::json!({
+                "prompt_id": "stable", "queued_prompt_id": "stable", "text": "once"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+
+    let gate = Arc::new(tokio::sync::Barrier::new(2));
+    state.acp_supervisor.test_gate_prompt_publish(gate.clone());
+    let router = crate::server::test_support::build_router_for_test(state.clone());
+    let publishing = tokio::spawn(router.oneshot(request));
+    tokio::time::timeout(Duration::from_secs(5), gate.wait())
+        .await
+        .unwrap();
+    publishing.abort();
+    assert!(publishing.await.unwrap_err().is_cancelled());
+    assert!(service.queued_prompt_views(id).await.is_empty());
+
+    state.shutdown.cancel();
+    let mut shutdown = Box::pin(state.runtime.work.drain());
+    assert!(futures_util::poll!(shutdown.as_mut()).is_pending());
+    tokio::time::timeout(Duration::from_secs(5), gate.wait())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), shutdown)
+        .await
+        .unwrap();
+
+    state.acp_supervisor.test_flush_worker_commands(id).await;
+    assert_eq!(*prompts.lock().unwrap(), ["once"]);
+    assert!(matches!(
+        service.prompt_admission(id, "stable").await,
+        Some(PromptAdmission::Recorded(
+            crate::acp::dispatch::PromptReceipt::Delivered
+        ))
+    ));
+    let rows = crate::session::Storage::new_unwatched("default")
+        .unwrap()
+        .load()
+        .unwrap();
+    assert!(rows[0].queued_prompts.is_empty());
+}
+
+#[tokio::test]
+async fn a_receipt_write_failure_preserves_the_prompt_publication_boundary() {
+    use crate::server::api::queue::{queue_enqueue, EnqueueRequest};
+
+    for (after_publish, delivered) in [(false, false), (true, false), (true, true)] {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let id = "receipt-write-failure";
+        let state = structured_state(id, true).await;
+        let seeded = crate::session::PendingInitialTurn {
+            text: "older continuation".into(),
+            attachments: Vec::new(),
+            synthesized: true,
+            error: None,
+            error_code: None,
+            id: "older".into(),
+            origin: crate::daemon::PromptOrigin::Unknown,
+            origin_session: None,
+        };
+        state.instances.write().await[0].pending_initial_turn = Some(seeded);
+        seed_native_row(&state).await;
+        let prompts = state
+            .acp_supervisor
+            .test_insert_worker_prompt_recording(id)
+            .await;
+        let gate = Arc::new(tokio::sync::Barrier::new(2));
+        let after_read = Arc::new(tokio::sync::Barrier::new(2));
+        if after_publish {
+            state.acp_supervisor.test_gate_prompt_publish(gate.clone());
+        } else {
+            state.acp_supervisor.test_gate_agent_key(
+                crate::acp::supervisor::test_support::AgentKeyGate {
+                    before_read: gate.clone(),
+                    after_read: after_read.clone(),
+                },
+            );
+        }
+        let submit = |state: Arc<AppState>, prompt_id: &'static str| async move {
+            let Ok(Json(mut req)) = prompt_req("new prompt") else {
+                unreachable!()
+            };
+            req.prompt_id = Some(prompt_id.into());
+            acp_prompt(
+                State(state),
+                Path(id.into()),
+                dashboard_headers(),
+                Ok(Json(req)),
+            )
+            .await
+            .into_response()
+        };
+        let handler = tokio::spawn(submit(state.clone(), "new"));
+        tokio::time::timeout(Duration::from_secs(5), gate.wait())
+            .await
+            .unwrap();
+        if after_publish && !delivered {
+            state.acp_supervisor.test_remove_worker(id).await;
+        }
+        let failure = crate::server::test_support::fail_session_writes_for_test("default");
+        tokio::time::timeout(Duration::from_secs(5), gate.wait())
+            .await
+            .unwrap();
+        if !after_publish {
+            for _ in 0..2 {
+                tokio::time::timeout(Duration::from_secs(5), after_read.wait())
+                    .await
+                    .unwrap();
+            }
+        }
+        let response = handler.await.unwrap();
+        if delivered {
+            state.acp_supervisor.test_flush_worker_commands(id).await;
+            assert_eq!(*prompts.lock().unwrap(), ["new prompt"]);
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            let body: serde_json::Value = serde_json::from_str(&body_text(response).await).unwrap();
+            assert_eq!(body["disposition"], "sent");
+
+            let replay = submit(state.clone(), "new").await;
+            assert_eq!(replay.status(), StatusCode::ACCEPTED);
+            let body: serde_json::Value = serde_json::from_str(&body_text(replay).await).unwrap();
+            assert_eq!(
+                body,
+                serde_json::json!({"disposition": "replayed", "outcome": "delivered"})
+            );
+
+            let enqueue = queue_enqueue(
+                State(state.clone()),
+                Path(id.into()),
+                dashboard_headers(),
+                Ok(Json(EnqueueRequest {
+                    id: "new".into(),
+                    text: "new prompt".into(),
+                    origin_device: None,
+                    attachments: vec![],
+                })),
+            )
+            .await
+            .into_response();
+            assert_eq!(enqueue.status(), StatusCode::OK);
+            let body: serde_json::Value = serde_json::from_str(&body_text(enqueue).await).unwrap();
+            assert_eq!(body, serde_json::json!({"id": "new", "delivered": true}));
+            assert!(state
+                .session_service
+                .queued_prompts_snapshot(id)
+                .await
+                .is_empty());
+
+            assert_eq!(
+                submit(state.clone(), "other").await.status(),
+                StatusCode::INTERNAL_SERVER_ERROR
+            );
+            drop(failure);
+            state.session_service.retry_prompt_outcomes().await;
+            assert!(matches!(
+                state.session_service.prompt_admission(id, "new").await,
+                Some(PromptAdmission::Recorded(
+                    crate::acp::dispatch::PromptReceipt::Delivered
+                ))
+            ));
+            state.acp_supervisor.test_flush_worker_commands(id).await;
+            assert_eq!(*prompts.lock().unwrap(), ["new prompt"]);
+        } else {
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(prompts.lock().unwrap().is_empty());
+        }
+        assert_eq!(
+            state.instances.read().await[0]
+                .pending_initial_turn
+                .is_none(),
+            after_publish
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_accepted_id_survives_pruning_and_reopening_the_session_store() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-pruned-prompt-id";
+    let state = structured_state(id, true).await;
+    let prompts = state
+        .acp_supervisor
+        .test_insert_worker_prompt_recording(id)
+        .await;
+    let submit = |state: Arc<AppState>, attachments| async move {
+        acp_prompt(
+            State(state),
+            Path(id.to_string()),
+            dashboard_headers(),
+            Ok(Json(PromptRequest {
+                text: "one handoff".into(),
+                attachments,
+                prompt_id: Some("stable-id".into()),
+                no_revive: false,
+                queued_prompt_id: None,
+            })),
+        )
+        .await
+        .into_response()
+    };
+    let invalid_attachment = crate::acp::protocol::PromptAttachmentUpload {
+        kind: crate::daemon::PromptAttachmentKind::Image,
+        mime_type: "image/png".into(),
+        data: "invalid base64".into(),
+        name: None,
+    };
+    assert!(!submit(state.clone(), vec![invalid_attachment])
+        .await
+        .status()
+        .is_success());
+    let accepted = submit(state.clone(), vec![]).await;
+    assert_eq!(accepted.status(), StatusCode::ACCEPTED);
+    let accepted: serde_json::Value = serde_json::from_str(&body_text(accepted).await).unwrap();
+    assert_eq!(accepted["disposition"], "sent");
+    let seq = accepted["seq"].as_u64().unwrap();
+    state.acp_supervisor.test_flush_worker_commands(id).await;
+    assert_eq!(*prompts.lock().unwrap(), ["one handoff"]);
+
+    let events = state.acp_event_store.clone();
+    for offset in 1..=150 {
+        events
+            .record(
+                id,
+                seq + offset,
+                &Event::AgentMessageChunk {
+                    text: "later activity".into(),
+                    message_id: None,
+                },
+            )
+            .unwrap();
+    }
+    assert!(!published(&state, id, |e| matches!(
+        e,
+        Event::UserPromptSent { .. }
+    )));
+    drop(state);
+    let disk_rows = crate::session::Storage::new_unwatched("default")
+        .unwrap()
+        .load()
+        .unwrap();
+    let reopened = crate::server::test_support::build_test_app_state_impl_with_event_store(
+        disk_rows,
+        vec![],
+        vec![],
+        None,
+        Some(events),
+        |_| {},
+        std::convert::identity,
+    );
+    let worker = reopened
+        .acp_supervisor
+        .test_insert_worker_prompt_recording(id)
+        .await;
+    let replay = submit(reopened.clone(), vec![]).await;
+    assert_eq!(replay.status(), StatusCode::ACCEPTED);
+    let replay: serde_json::Value = serde_json::from_str(&body_text(replay).await).unwrap();
+    assert_eq!(
+        replay,
+        serde_json::json!({"disposition": "replayed", "outcome": "delivered"})
+    );
+    reopened.acp_supervisor.test_flush_worker_commands(id).await;
+    assert!(worker.lock().unwrap().is_empty());
+    assert!(reopened
+        .session_service
+        .queued_prompts_snapshot(id)
+        .await
+        .is_empty());
 }
 
 fn send_now_req(
@@ -125,6 +430,7 @@ fn park_on_armed_rate_limit(state: &AppState, id: &str) {
             2,
             &Event::Stopped {
                 reason: "rate_limited".into(),
+                initiator: None,
             },
         )
         .expect("seed the park");
@@ -189,6 +495,7 @@ async fn wake_prompt_frees_instance_lock_and_publishes_nothing_without_a_worker(
         synthesized: true,
         id: String::new(),
         origin: crate::daemon::PromptOrigin::Unknown,
+        origin_session: None,
     };
     state.instances.write().await[0].pending_initial_turn = Some(seeded.clone());
     seed_native_row(&state).await;
@@ -275,6 +582,7 @@ async fn a_rejected_enqueue_keeps_the_pending_turn_and_an_accepted_one_clears_it
         synthesized: true,
         id: String::new(),
         origin: crate::daemon::PromptOrigin::Unknown,
+        origin_session: None,
     };
     state.instances.write().await[0].pending_initial_turn = Some(seeded.clone());
     seed_native_row(&state).await;
@@ -686,6 +994,7 @@ async fn conditional_cancel_after_the_turn_ended_is_stale_with_no_turn_seq() {
             3,
             &Event::Stopped {
                 reason: "end_turn".into(),
+                initiator: None,
             },
             crate::time::Timestamp::now().as_millis(),
         )
@@ -1378,6 +1687,7 @@ async fn no_revive_refuses_a_stopped_or_dormant_worker_without_side_effects() {
                 error_code: None,
                 id: String::new(),
                 origin: crate::daemon::PromptOrigin::Unknown,
+                origin_session: None,
             });
         }
         seed_native_row(&state).await;
@@ -1528,6 +1838,7 @@ async fn no_revive_refuses_a_prompt_on_a_rate_limit_park() {
                 error_code: None,
                 id: String::new(),
                 origin: crate::daemon::PromptOrigin::Unknown,
+                origin_session: None,
             });
         seed_native_row(&state).await;
 
@@ -1592,6 +1903,7 @@ async fn no_revive_refuses_a_workerless_rate_limit_park_with_a_stale_turn() {
             error_code: None,
             id: String::new(),
             origin: crate::daemon::PromptOrigin::Unknown,
+            origin_session: None,
         });
     seed_native_row(&state).await;
 
@@ -2123,6 +2435,7 @@ fn seed_elapsed_rate_limit_park(state: &AppState, id: &str, busy: bool) {
         },
         Event::Stopped {
             reason: "rate_limited".into(),
+            initiator: None,
         },
     ];
     if busy {
@@ -2741,57 +3054,39 @@ fn shot_ref() -> crate::daemon::PromptAttachmentRef {
     }
 }
 
-/// #5253: a repost of a queued row that cannot be persisted leaves the row and the bytes it
-/// pointed at as they were, whether the repost carried new attachments or none.
-#[cfg(unix)]
+/// A queue retry reads the original row and its attachments even when writes fail.
 #[tokio::test]
-async fn a_failed_repost_keeps_the_rows_attachment_bytes() {
-    use crate::acp::event_store::AttachmentBlob;
-    use std::os::unix::fs::PermissionsExt;
+async fn a_repost_keeps_the_rows_attachment_bytes() {
+    use crate::server::api::queue::{queue_enqueue, EnqueueRequest};
     let _app_dir = crate::session::test_support::isolate_app_dir();
     let id = "sess-5253-bytes";
     let state = state_with_attachment_row(id, true).await;
-    let profile = state.instances.read().await[0].source_profile.clone();
-    crate::server::test_support::seed_instances_on_disk_for_test(
-        &profile,
-        vec![state.instances.read().await[0].clone()],
-    );
-    let dir = crate::session::Storage::new_unwatched(&profile)
-        .expect("storage")
-        .sessions_path()
-        .parent()
-        .expect("sessions dir")
-        .to_path_buf();
-    let original = std::fs::metadata(&dir).unwrap().permissions();
-    let replacement = AttachmentBlob {
-        id: "att-2".into(),
+    let _fail = crate::server::test_support::fail_session_writes_for_test("default");
+    let replacement = crate::acp::protocol::PromptAttachmentUpload {
         kind: crate::daemon::PromptAttachmentKind::Image,
         mime_type: "image/png".into(),
         name: None,
-        data: b"newer".to_vec(),
+        data: "iVBORw0KGgo=".into(),
     };
-    for blobs in [vec![replacement], Vec::new()] {
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let result = super::super::super::queue::buffer_and_enqueue(
-            &state,
-            id,
-            super::super::super::queue::QueuedPrompt {
-                prompt_id: "q1",
-                text: "caption".to_string(),
-                blobs: &blobs,
+    for attachments in [vec![replacement], Vec::new()] {
+        let response = queue_enqueue(
+            State(state.clone()),
+            Path(id.to_string()),
+            dashboard_headers(),
+            Ok(Json(EnqueueRequest {
+                id: "q1".into(),
+                text: "different text".into(),
                 origin_device: None,
-                origin_plugin: None,
-                origin_session: None,
-                supersede_pending_turn: true,
-                origin: crate::daemon::PromptOrigin::Unknown,
-            },
+                attachments,
+            })),
         )
-        .await;
-        std::fs::set_permissions(&dir, original.clone()).unwrap();
-        assert!(result.is_err(), "the failed write must be reported");
-        let rows = state.session_service.queued_prompts_snapshot(id).await;
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].attachments, vec![shot_ref()]);
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let row: crate::daemon::QueuedPromptEntry =
+            serde_json::from_str(&body_text(response).await).unwrap();
+        assert_eq!(row.text, "caption");
+        assert_eq!(row.attachments, vec![shot_ref()]);
         let stored = state
             .acp_event_store
             .load_pending_attachments_for_ref(id, "q1");
@@ -3160,6 +3455,7 @@ async fn sandbox_login_queue_keeps_http_prompt() {
         error_code: None,
         id: String::new(),
         origin: crate::daemon::PromptOrigin::Unknown,
+        origin_session: None,
     });
     crate::session::test_support::sandbox_needing_login(app_dir.path(), &mut inst);
     let state = crate::server::test_support::build_native_test_app_state(vec![inst]).await;
@@ -3309,8 +3605,7 @@ async fn sandbox_login_queue_keeps_http_prompt() {
 /// A session held for the login keeps no more prompts than the queue caps allow, on both
 /// ways a prompt reaches the queue: the login refusal of a dormant session and the dispatch
 /// to the queue once it is awake. A full queue and an oversize text are refused with the
-/// queue's own statuses, never with the login-required answer that says the prompt is
-/// queued; an id already in a full queue is replaced in place.
+/// queue's own statuses. An ID already in a full queue is acknowledged without replacing it.
 #[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial]
@@ -3370,7 +3665,7 @@ async fn sandbox_login_queue_respects_the_queue_caps() {
     for (n, (text, prompt_id, status)) in [
         ("one too many", "p-new", StatusCode::TOO_MANY_REQUESTS),
         (oversize.as_str(), "p-new", StatusCode::PAYLOAD_TOO_LARGE),
-        ("replaced text", "fill-0", StatusCode::CONFLICT),
+        ("replayed text", "fill-0", StatusCode::ACCEPTED),
     ]
     .into_iter()
     .enumerate()
@@ -3382,16 +3677,16 @@ async fn sandbox_login_queue_respects_the_queue_caps() {
         assert_eq!(got, status, "{prompt_id} {body}");
         let queue = state.session_service.queued_prompts_snapshot(&id).await;
         assert_eq!(queue.len(), MAX_QUEUED_PROMPTS_PER_SESSION);
-        if status == StatusCode::CONFLICT {
+        if status == StatusCode::ACCEPTED {
             let body: serde_json::Value = serde_json::from_str(&body).unwrap();
-            assert_eq!(body["error"], "sandbox_login_required");
+            assert_eq!(body["outcome"], "queued");
             assert_eq!(body["queued_id"], "fill-0");
             assert_eq!(
                 queue
                     .iter()
                     .find(|q| q.id == "fill-0")
                     .map(|q| q.text.as_str()),
-                Some("replaced text")
+                Some("row 0")
             );
         } else {
             assert!(!body.contains("sandbox_login_required"), "{body}");
@@ -3414,12 +3709,13 @@ async fn sandbox_login_queue_respects_the_queue_caps() {
     state
         .session_service
         .remove_queued_prompt(&id, "p-first".to_string())
-        .await;
+        .await
+        .unwrap();
     fill(Arc::clone(&state), id.clone()).await;
     for (text, prompt_id, status) in [
         ("one too many", "p-new", StatusCode::TOO_MANY_REQUESTS),
         (oversize.as_str(), "p-new", StatusCode::PAYLOAD_TOO_LARGE),
-        ("replaced text", "fill-0", StatusCode::ACCEPTED),
+        ("replayed text", "fill-0", StatusCode::ACCEPTED),
     ] {
         let (got, body) = post(Arc::clone(&state), id.clone(), text.to_string(), prompt_id).await;
         assert_eq!(got, status, "dispatch {prompt_id} {body}");
@@ -3503,9 +3799,6 @@ async fn buffer_and_enqueue_applies_every_cap_before_buffering() {
         .acp_event_store
         .load_pending_attachments_for_ref(id, "p-new")
         .is_empty());
-    assert!(enqueue("fill-3", "same id, new text".into(), Vec::new())
-        .await
-        .is_ok());
     assert_eq!(
         service.queued_prompts_snapshot(id).await.len(),
         MAX_QUEUED_PROMPTS_PER_SESSION
@@ -3936,4 +4229,622 @@ async fn sandbox_login_send_keeps_the_turn_when_the_before_start_hook_fails() {
         Some("continuation"),
         "the pending turn stays"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_prompt_to_a_session_waiting_on_a_missing_container_is_queued() {
+    // (name, stop file, parked on a rate limit, the log can't be read)
+    let rows = [
+        ("held", false, false, false),
+        ("held, stop file", true, false, false),
+        ("held, rate-limit parked", false, true, false),
+        ("held, rate-limit parked, stop file", true, true, false),
+        ("held, stop file, unreadable log", true, false, true),
+    ];
+    let mut failures = Vec::new();
+    for (name, stop_file, parked, unreadable) in rows {
+        let home = crate::session::test_support::isolate_app_dir();
+        let id = "sess-gone-queued";
+        let (state, launches) = failing_start_state(id, false).await;
+        let _runtime =
+            crate::server::test_support::sandbox_without_its_container(&state, home.path(), id)
+                .await;
+        if parked {
+            park_on_armed_rate_limit(&state, id);
+        }
+        state.acp_supervisor.publish_startup_error_with_cause(
+            id,
+            "the container is gone".into(),
+            Some(crate::acp::state::StartupCause::ContainerMissing),
+        );
+        state.acp_supervisor.flush_events();
+        if stop_file {
+            settle_stop_fence(id);
+        }
+
+        state.instances.write().await[0].pending_initial_turn =
+            Some(crate::session::PendingInitialTurn {
+                text: "queued before the prompt".to_string(),
+                attachments: Vec::new(),
+                synthesized: true,
+                error: None,
+                error_code: None,
+                id: String::new(),
+                origin: crate::daemon::PromptOrigin::Unknown,
+                origin_session: None,
+            });
+        seed_native_row(&state).await;
+        if unreadable {
+            state.acp_event_store.test_set_unavailable(true);
+        }
+        let submitted = submit_prompt(
+            &state,
+            &SessionCaller::User,
+            id,
+            PromptSubmission {
+                text: "hello",
+                uploads: &[],
+                prompt_id: None,
+                queued_prompt_id: None,
+                no_revive: false,
+                refuse_if_ignored: false,
+                origin: crate::daemon::PromptOrigin::Cli,
+            },
+        )
+        .await;
+        if unreadable {
+            state.acp_event_store.test_set_unavailable(false);
+        }
+
+        let queued = matches!(
+            submitted,
+            Ok(PromptSubmitted::Accepted {
+                dispatch: PromptDispatch::Queued { .. },
+                queued_id: Some(_),
+                ..
+            })
+        );
+        let refused = matches!(
+            submitted,
+            Err(PromptSubmitError::Turn(SendTurnError::ContainerMissing))
+        );
+        let rows_queued = state
+            .session_service
+            .queued_prompts_snapshot(id)
+            .await
+            .len();
+        let launched = launches.load(std::sync::atomic::Ordering::SeqCst);
+        let worker = state.acp_supervisor.worker_state(id).await;
+        let superseded = state.instances.read().await[0]
+            .pending_initial_turn
+            .is_none();
+        if (queued, rows_queued, launched, worker, superseded)
+            != (true, 1, 0, crate::daemon::AcpWorkerState::Absent, true)
+        {
+            failures.push(format!(
+                "{name}: (queued, rows in the queue, launches, worker, pending turn superseded) = ({queued}, {rows_queued}, {launched}, {worker:?}, {superseded}), refused as a revival: {refused}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_prompt_whose_container_vanishes_before_the_send_is_queued() {
+    let home = crate::session::test_support::isolate_app_dir();
+    let (_runtime, _) = crate::session::test_support::vanishing_container_runtime(home.path());
+    let id = "sess-vanishing";
+    let (state, launches) = failing_start_state(id, true).await;
+    crate::session::test_support::sandbox_needing_login(
+        home.path(),
+        &mut state.instances.write().await[0],
+    );
+    state.instances.write().await[0].pending_initial_turn =
+        Some(crate::session::PendingInitialTurn {
+            text: "queued before the prompt".to_string(),
+            attachments: Vec::new(),
+            synthesized: true,
+            error: None,
+            error_code: None,
+            id: String::new(),
+            origin: crate::daemon::PromptOrigin::Unknown,
+            origin_session: None,
+        });
+    seed_native_row(&state).await;
+    park_on_armed_rate_limit(&state, id);
+    state.acp_supervisor.publish_startup_error_with_cause(
+        id,
+        "the container is gone".into(),
+        Some(crate::acp::state::StartupCause::ContainerMissing),
+    );
+
+    let submitted = submit_prompt(
+        &state,
+        &SessionCaller::User,
+        id,
+        PromptSubmission {
+            text: "hello",
+            uploads: &[],
+            prompt_id: None,
+            queued_prompt_id: None,
+            no_revive: false,
+            refuse_if_ignored: false,
+            origin: crate::daemon::PromptOrigin::Cli,
+        },
+    )
+    .await;
+
+    assert!(matches!(
+        submitted,
+        Ok(PromptSubmitted::Accepted {
+            dispatch: PromptDispatch::Queued { .. },
+            queued_id: Some(_),
+            ..
+        })
+    ));
+    let queued = state.session_service.queued_prompts_snapshot(id).await;
+    assert_eq!(queued.len(), 1);
+    assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(state.instances.read().await[0]
+        .pending_initial_turn
+        .is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn diff_comments_do_not_start_a_session_waiting_on_a_missing_container() {
+    let home = crate::session::test_support::isolate_app_dir();
+    let id = "sess-gone-diff";
+    let (state, launches) = failing_start_state(id, false).await;
+    let _runtime =
+        crate::server::test_support::sandbox_without_its_container(&state, home.path(), id).await;
+    park_on_armed_rate_limit(&state, id);
+    state.acp_supervisor.publish_startup_error_with_cause(
+        id,
+        "the container is gone".into(),
+        Some(crate::acp::state::StartupCause::ContainerMissing),
+    );
+    // The detached start holds a `SessionService` clone until it ends.
+    let refs_at_rest = Arc::strong_count(&state.session_service);
+
+    let response = acp_prompt_diff_comments(
+        State(Arc::clone(&state)),
+        Path(id.to_string()),
+        diff_req("review this"),
+    )
+    .await
+    .into_response();
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(Arc::strong_count(&state.session_service), refs_at_rest);
+    assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn resolve_approval_pane_unverifiable_returns_503_with_code() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "pane-unverifiable-http".to_string();
+    let mut inst = crate::session::Instance::new(&id, "/tmp");
+    inst.id = id.clone();
+    inst.view = crate::session::View::Terminal;
+    inst.tool = "claude".to_string();
+    inst.status = crate::session::Status::Running;
+    let state = crate::server::test_support::build_test_app_state(vec![inst]);
+    let response = resolve_approval(
+        State(state),
+        Path((
+            id.clone(),
+            "pane-0123456789abcdef0123456789abcdef".to_string(),
+        )),
+        Ok(Json(crate::acp::protocol::ResolveApprovalRequest {
+            decision: crate::acp::protocol::ApprovalDecisionWire::Allow,
+            option_id: None,
+        })),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response
+            .headers()
+            .get("aoe-error-code")
+            .and_then(|v| v.to_str().ok()),
+        Some("approval_unverifiable")
+    );
+}
+
+/// The plugin a pane approval fixture answers through.
+const PANE_APPROVAL_PLUGIN: &str = "acme.pane-approval";
+/// The tool that plugin's integration claims.
+const PANE_APPROVAL_TOOL: &str = "pane-approval-agent";
+/// A pane nonce that matches no prompt: `prompt_nonce` derives it from the report.
+const STALE_PANE_NONCE: &str = "pane-0123456789abcdef0123456789abcdef";
+
+/// Kills a fixture's tmux session on drop.
+struct KillPane(crate::tmux::Session);
+
+impl Drop for KillPane {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+    }
+}
+
+/// A pane Session whose plugin owns its replies and has published an approval, so the
+/// approval endpoint answers through the pane broker rather than the worker fallback.
+///
+/// The report goes to the host's own hook base rather than a test override: the handler
+/// answers on a blocking thread, which cannot see a test's thread-local base override.
+struct PaneApprovalFixture {
+    state: Arc<AppState>,
+    id: String,
+    title: String,
+    /// The nonce the report's approval is published under.
+    nonce: String,
+    /// Where the broker writes its reply.
+    reply_path: std::path::PathBuf,
+    /// The pane the broker wakes, started by [`Self::start_pane`].
+    pane: Option<KillPane>,
+    // Drop order: what reads this guard's HOME goes first.
+    _app_dir: crate::session::test_support::AppDirGuard,
+    _registry: crate::plugin::TestRegistryGuard,
+}
+
+impl Drop for PaneApprovalFixture {
+    fn drop(&mut self) {
+        let _ = crate::hooks::dir_guard::remove_instance_dir(&self.id);
+    }
+}
+
+impl PaneApprovalFixture {
+    fn new() -> Self {
+        let app_dir = crate::session::test_support::isolate_app_dir();
+        let registry = crate::plugin::install_test_registry(vec![crate::plugin::LoadedPlugin {
+            manifest: toml::from_str(&format!(
+                r#"
+id = "{PANE_APPROVAL_PLUGIN}"
+name = "Pane approval test"
+version = "1.0.0"
+api_version = 19
+capabilities = ["session.integration"]
+
+[[agent_integrations]]
+tool = "{PANE_APPROVAL_TOOL}"
+command = "{PANE_APPROVAL_TOOL}"
+provider_versions = ["^18"]
+replies = true
+"#
+            ))
+            .unwrap(),
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        }]);
+
+        // The generated id keeps concurrent fixtures apart in the shared hook base.
+        let mut inst = crate::session::Instance::new("pane-approval-http", "/tmp");
+        let id = inst.id.clone();
+        let title = inst.title.clone();
+        inst.view = crate::session::View::Terminal;
+        inst.tool = PANE_APPROVAL_TOOL.to_string();
+        inst.status = crate::session::Status::Running;
+
+        let report = aoe_plugin_api::agent_integration::AgentIntegrationSnapshot {
+            schema_version: 1,
+            instance_id: id.clone(),
+            provider_version: "18.11.1".into(),
+            provider_session_id: "provider-session".into(),
+            writer_pid: std::process::id(),
+            launch_id: None,
+            revision: 1,
+            status: aoe_plugin_api::agent_integration::AgentIntegrationStatus::Waiting,
+            reply_keys: vec!["F12".into()],
+            prompt: Some(
+                aoe_plugin_api::agent_integration::AgentIntegrationPrompt::Approval {
+                    id: "approval".into(),
+                    title: "Run command?".into(),
+                    allow_always: false,
+                },
+            ),
+        };
+        let dir = crate::hooks::dir_guard::open_instance_dir(&id).unwrap();
+        crate::hooks::dir_guard::write_atomic(
+            dir.as_fd(),
+            &format!("integration-{PANE_APPROVAL_PLUGIN}.json"),
+            &serde_json::to_vec(&report).unwrap(),
+        )
+        .unwrap();
+
+        let nonce = crate::plugin::agent_integration::prompt_nonce(
+            &report,
+            report.prompt.as_ref().unwrap(),
+        );
+        let reply_path = crate::hooks::dir_guard::hook_base_path()
+            .join(&id)
+            .join(format!("integration-{PANE_APPROVAL_PLUGIN}.reply.json"));
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+        Self {
+            state,
+            id,
+            title,
+            nonce,
+            reply_path,
+            pane: None,
+            _app_dir: app_dir,
+            _registry: registry,
+        }
+    }
+
+    /// Start the pane the broker writes its reply for and then wakes.
+    fn start_pane(&mut self) {
+        let tmux = crate::tmux::Session::new(&self.id, &self.title).unwrap();
+        tmux.create("/tmp", Some("od -An -tx1"), "default").unwrap();
+        self.pane = Some(KillPane(crate::tmux::Session::from_name(tmux.name())));
+    }
+
+    async fn answer(&self, decision: crate::acp::protocol::ApprovalDecisionWire) -> Response {
+        resolve_approval(
+            State(Arc::clone(&self.state)),
+            Path((self.id.clone(), self.nonce.clone())),
+            Ok(Json(crate::acp::protocol::ResolveApprovalRequest {
+                decision,
+                option_id: None,
+            })),
+        )
+        .await
+        .into_response()
+    }
+
+    fn reply(&self) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(&self.reply_path).unwrap()).unwrap()
+    }
+
+    async fn instance(&self) -> crate::session::Instance {
+        self.state
+            .instances
+            .read()
+            .await
+            .iter()
+            .find(|instance| instance.id == self.id)
+            .expect("the fixture's instance")
+            .clone()
+    }
+
+    /// The row the Daemon publishes for this Session.
+    async fn row(&self) -> crate::daemon::SessionResponse {
+        let snapshot = self.state.runtime.publish(&self.state).await.unwrap();
+        snapshot
+            .value
+            .contents
+            .sessions
+            .iter()
+            .find(|row| row.id == self.id)
+            .expect("the fixture's row")
+            .clone()
+    }
+}
+
+/// A pane nonce that no longer matches the report it was read from is gone, not answered.
+#[tokio::test]
+#[serial_test::serial]
+async fn resolve_approval_pane_stale_nonce_returns_404_with_code() {
+    let fixture = PaneApprovalFixture::new();
+    let response = resolve_approval(
+        State(Arc::clone(&fixture.state)),
+        Path((fixture.id.clone(), STALE_PANE_NONCE.to_string())),
+        Ok(Json(crate::acp::protocol::ResolveApprovalRequest {
+            decision: crate::acp::protocol::ApprovalDecisionWire::Allow,
+            option_id: None,
+        })),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        response
+            .headers()
+            .get("aoe-error-code")
+            .and_then(|v| v.to_str().ok()),
+        Some("pending_target_gone")
+    );
+    assert!(
+        !fixture.reply_path.exists(),
+        "an answer the report does not name writes no reply"
+    );
+}
+
+/// Two Clients answering one nonce cannot both be told they answered: one decision is
+/// published, the other is refused under it, and the row drops the prompt.
+#[tokio::test]
+#[serial_test::serial]
+async fn resolve_approval_pane_answers_once_and_refuses_the_competing_answer() {
+    if !crate::tmux::test_helpers::tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return;
+    }
+    let mut fixture = PaneApprovalFixture::new();
+    fixture.start_pane();
+    assert_eq!(
+        fixture.row().await.pending_approvals.len(),
+        1,
+        "the row publishes the plugin's approval under a nonce"
+    );
+
+    let allow = fixture.answer(crate::acp::protocol::ApprovalDecisionWire::Allow);
+    let deny = fixture.answer(crate::acp::protocol::ApprovalDecisionWire::Deny);
+    let (allow, deny) = tokio::join!(allow, deny);
+    let (winner, refused) = match (allow.status(), deny.status()) {
+        (StatusCode::NO_CONTENT, StatusCode::CONFLICT) => ("allow", deny),
+        (StatusCode::CONFLICT, StatusCode::NO_CONTENT) => ("deny", allow),
+        (allow, deny) => {
+            panic!("one answer takes the prompt and the other is refused: {allow}, {deny}")
+        }
+    };
+    assert_eq!(
+        refused
+            .headers()
+            .get("aoe-error-code")
+            .and_then(|v| v.to_str().ok()),
+        Some("approval_refused")
+    );
+    let body = body_text(refused).await;
+    assert!(
+        body.contains(&format!("already answered {winner}")),
+        "{body}"
+    );
+    assert_eq!(
+        fixture.reply()["response"]["choice"],
+        winner,
+        "the provider reads the one decision that was published"
+    );
+    assert!(
+        fixture.row().await.pending_approvals.is_empty(),
+        "an answered approval leaves the row"
+    );
+}
+
+/// A wake that fails after the reply is written is a typed 503, not a settled answer.
+#[tokio::test]
+#[serial_test::serial]
+async fn resolve_approval_pane_wake_failure_returns_503_with_code() {
+    if !crate::tmux::test_helpers::tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return;
+    }
+    let mut fixture = PaneApprovalFixture::new();
+    fixture.start_pane();
+    let first = fixture
+        .answer(crate::acp::protocol::ApprovalDecisionWire::Allow)
+        .await;
+    assert_eq!(first.status(), StatusCode::NO_CONTENT);
+    fixture.pane.as_ref().unwrap().0.kill().unwrap();
+
+    let retry = fixture
+        .answer(crate::acp::protocol::ApprovalDecisionWire::Allow)
+        .await;
+    assert_eq!(retry.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        retry
+            .headers()
+            .get("aoe-error-code")
+            .and_then(|value| value.to_str().ok()),
+        Some("approval_wake_failed")
+    );
+}
+
+/// A prompt whose answer could not wake the pane stays on the row with the accepted
+/// choice, refuses another choice, and leaves once a same-choice retry wakes it.
+#[tokio::test]
+#[serial_test::serial]
+async fn resolve_approval_pane_keeps_accepted_choice_published_until_woken() {
+    if !crate::tmux::test_helpers::tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return;
+    }
+    let mut fixture = PaneApprovalFixture::new();
+    fixture.start_pane();
+    let instance = fixture.instance().await;
+    fixture.state.pane_approvals.record(
+        &instance.id,
+        &fixture.nonce,
+        aoe_plugin_api::agent_integration::IntegrationApprovalChoice::Deny,
+    );
+
+    let row = fixture.row().await;
+    assert_eq!(row.pending_approvals.len(), 1);
+    assert_eq!(
+        row.pending_approvals[0].accepted_decision.as_deref(),
+        Some("Deny")
+    );
+    assert!(
+        row.pending_approvals[0].retry,
+        "the row offers only a retry of the accepted choice"
+    );
+
+    let allow = fixture
+        .answer(crate::acp::protocol::ApprovalDecisionWire::Allow)
+        .await;
+    assert_eq!(allow.status(), StatusCode::CONFLICT);
+    let retry = fixture
+        .answer(crate::acp::protocol::ApprovalDecisionWire::Deny)
+        .await;
+    assert_eq!(retry.status(), StatusCode::NO_CONTENT);
+    assert!(
+        fixture.row().await.pending_approvals.is_empty(),
+        "the row drops the prompt once its wake succeeds"
+    );
+}
+
+/// A record that failed to persist cannot admit another answer after a restart: the
+/// broker recovers the accepted choice from the durable reply file instead.
+#[tokio::test]
+#[serial_test::serial]
+async fn resolve_approval_pane_recovers_the_durable_reply_after_a_save_failure() {
+    if !crate::tmux::test_helpers::tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return;
+    }
+    let mut fixture = PaneApprovalFixture::new();
+    fixture.start_pane();
+    let instance = fixture.instance().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("pane_approvals.json");
+    // A directory at the record path makes the atomic rename fail after the reply
+    // file is already durable.
+    std::fs::create_dir(&store).unwrap();
+    let first = super::super::PaneApprovals::with_store(store.clone());
+    assert!(matches!(
+        super::super::pane_answer(
+            &instance,
+            &first,
+            &fixture.nonce,
+            crate::acp::protocol::ApprovalDecisionWire::Deny,
+            None,
+        ),
+        super::super::PaneAnswer::Answered
+    ));
+    assert!(fixture.reply_path.exists());
+    std::fs::File::options()
+        .write(true)
+        .open(&fixture.reply_path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+        .unwrap();
+
+    let revived = super::super::PaneApprovals::with_store(store);
+    let published = super::super::pane_published_approval(&instance, &revived)
+        .expect("the accepted choice is recovered from the durable reply");
+    assert_eq!(published.accepted_decision.as_deref(), Some("Deny"));
+    assert!(published.retry);
+    match super::super::pane_answer(
+        &instance,
+        &revived,
+        &fixture.nonce,
+        crate::acp::protocol::ApprovalDecisionWire::Allow,
+        None,
+    ) {
+        super::super::PaneAnswer::Refused(message) => {
+            assert!(message.contains("already answered deny"), "{message}");
+        }
+        _ => panic!("a competing answer was not refused after the restart"),
+    }
+    assert!(matches!(
+        super::super::pane_answer(
+            &instance,
+            &revived,
+            &fixture.nonce,
+            crate::acp::protocol::ApprovalDecisionWire::Deny,
+            None,
+        ),
+        super::super::PaneAnswer::Answered
+    ));
+    assert!(super::super::pane_published_approval(&instance, &revived).is_none());
 }

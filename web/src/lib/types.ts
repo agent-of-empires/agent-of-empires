@@ -18,6 +18,21 @@ export type AgentLifecycleInfo =
       replacement: string | null;
     };
 
+/** Mirrors `PendingApproval` in aoe-daemon-client: what a Session row says is pending. */
+export interface PendingApprovalSummary {
+  nonce: string;
+  tool_name: string;
+  /** The tool call or action, as the Daemon summarized it. */
+  target: string;
+  destructive: boolean;
+  /** The options are answers rather than allow and deny, so a card must not answer them. */
+  choice: boolean;
+  /** The accepted decision when the pane could not be woken; absent otherwise. */
+  accepted_decision?: "Allow" | "AllowAlways" | "Deny";
+  /** True when only the accepted decision may be retried to wake the pane. */
+  retry?: boolean;
+}
+
 export interface SessionResponse {
   id: string;
   idempotency_key?: string | null;
@@ -45,6 +60,8 @@ export interface SessionResponse {
   last_accessed_at: string | null;
   /** Last transition into Idle; unlike `last_accessed_at`, viewing does not bump it. */
   idle_entered_at: string | null;
+  /** Latest transition into Idle, kept after leaving Idle; only moves forward. */
+  last_idle_at?: string | null;
   last_error: string | null;
   /** Why the initial prompt was not typed into this terminal session. */
   initial_prompt_error?: string | null;
@@ -61,6 +78,10 @@ export interface SessionResponse {
   is_sandboxed: boolean;
   /** The Session's own aoe tools reach; absent means it inherits from its project, profile or the global setting. */
   mcp_access?: Exclude<McpAccessChoice, "inherit">;
+  /** Sessions the user linked to this one, so its `tree` reach covers them without a shared parent. */
+  mcp_links?: string[];
+  /** What this Session asked its user for and still waits on. */
+  access_request?: AccessRequest;
   /** The Working directory is not a Repository, so Diff does not auto-open. */
   outside_repository?: boolean;
   /** Created with its `on_create` hooks skipped, so their setup never ran. */
@@ -104,6 +125,12 @@ export interface SessionResponse {
   notify_on_idle: boolean | null;
   notify_on_error: boolean | null;
   view?: "structured" | "terminal";
+  /**
+   * Approvals the Daemon published for this Session: a running worker's, or a pane
+   * Session's plugin approval, which `POST /api/sessions/{id}/acp/approvals/{nonce}`
+   * answers through the plugin.
+   */
+  pending_approvals?: PendingApprovalSummary[];
   /** Absent on older daemons. */
   context_resume?: ContextResumeAvailability;
   acp_worker_state?: AcpWorkerState;
@@ -413,6 +440,14 @@ export interface GroupInfo {
 /** How far a Session's `aoe` tools reach; `inherit` defers to the next layer up. */
 export type McpAccessChoice = "inherit" | "tree" | "profile" | "full";
 
+/** A Session's open ask: a wider aoe tools reach, a link to a Session outside its reach, adopting one as a child, or searching for one by title. */
+export type AccessRequest = { id: number; reason: string; created_at: string } & (
+  | { kind: "escalate"; level: Exclude<McpAccessChoice, "inherit"> }
+  | { kind: "link"; peer: string }
+  | { kind: "adopt"; child: string }
+  | { kind: "find"; keywords: string[] }
+);
+
 export interface ProjectOverrides {
   worktree_enabled?: boolean;
   smart_rename?: boolean;
@@ -449,6 +484,30 @@ export interface CreationTrustFingerprint {
   base_hooks_hash: string;
   hooks_hash: string | null;
   mcp_hash: string | null;
+}
+
+/** A companion extension one active plugin offers for the agent it claims. */
+export interface AgentExtensionOffer {
+  plugin_id: string;
+  plugin_version: string;
+  tool: string;
+  display_name: string;
+  /** Absolute paths AoE writes on the Daemon host, in declaration order. */
+  targets: string[];
+  /** AoE installed an earlier version and offers to replace it. */
+  is_update: boolean;
+}
+
+export type AgentExtensionAction = "install" | "skip";
+
+/** The user's answer for one offered companion extension. */
+export interface AgentExtensionDecision {
+  plugin_id: string;
+  plugin_version: string;
+  tool: string;
+  profile: string;
+  path: string;
+  action: AgentExtensionAction;
 }
 
 export interface CreateSessionRequest {

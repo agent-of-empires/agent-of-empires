@@ -714,6 +714,14 @@ impl Manifest {
     /// whole capture that configured status rules also read, and declaration
     /// order decides, so an earlier rule outranks a later one whatever status
     /// the later one names.
+    ///
+    /// No rule is marked `visible`. That flag means "read off the state's own
+    /// chrome", and a whole-capture match may instead be scrollback an agent
+    /// that has since exited left behind. Claiming it would skip the shell check
+    /// `status_update` applies to an inferred Waiting, so the session would read
+    /// Waiting off that scrollback while a live shell owns the pane. Built-in
+    /// manifests mark only rules reading the recent window visible, for the same
+    /// reason.
     pub(super) fn declared(
         id: &str,
         rules: &[super::declared::DeclaredRule],
@@ -737,7 +745,7 @@ impl Manifest {
                     state: Some(rule.status),
                     priority: (rules.len() - i) as i32,
                     region: Region::WholeCapture,
-                    visible: true,
+                    visible: false,
                     skip_state_update: false,
                     max_age: None,
                     is_hook: false,

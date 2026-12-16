@@ -74,9 +74,9 @@ pub(super) struct CreateSessionParams {
     #[serde(default)]
     create_new_branch: bool,
     base_branch: Option<String>,
-    /// Run the agent in a sandbox container.
-    #[serde(default)]
-    sandbox: bool,
+    /// Run the agent in a sandbox container. Omit to follow the project's own setting, then the
+    /// configured default.
+    sandbox: Option<bool>,
     sandbox_image: Option<String>,
     /// Let the agent act without asking for approval.
     #[serde(default)]
@@ -211,6 +211,9 @@ pub(super) struct SendOutcome {
     /// whose event was not recorded, in which case nothing marks where its turn began.
     #[serde(skip_serializing_if = "Option::is_none")]
     seq: Option<u64>,
+    /// `send_to_parent` only: the session the prompt went to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -292,10 +295,15 @@ impl McpServer {
         let body = create_body(&params).map_err(|e| tool_error("invalid_request", e))?;
         // Only a view the caller named keeps its prompt with the session it creates.
         let stored_with_create = params.view == Some(View::Structured);
-        let initial_turn = prompt
-            .clone()
-            .filter(|_| stored_with_create)
-            .map(|text| (text, crate::daemon::PromptOrigin::Mcp));
+        let initial_turn = prompt.clone().filter(|_| stored_with_create).map(|text| {
+            crate::server::session_spawn::InitialTurn {
+                origin_session: caller_session_id(&context),
+                ..crate::server::session_spawn::InitialTurn::new(
+                    text,
+                    crate::daemon::PromptOrigin::Mcp,
+                )
+            }
+        });
         // The delivery below runs once the pane or worker is up, which an omitted view may need.
         let wait_ready = prompt.is_some() && params.view != Some(View::Structured);
         // Names this create in failure logs and responses, as an HTTP request's id does.
@@ -310,6 +318,7 @@ impl McpServer {
                 initial_turn,
                 level_elevated,
                 level_check,
+                sandbox_omitted: params.sandbox.is_none(),
                 ..CreateOrigin::wizard(crate::daemon::PromptOrigin::Mcp)
             },
         )
@@ -498,9 +507,14 @@ impl McpServer {
                 "The calling session has no live parent session to send to",
             ));
         };
-        self.send_to(parent, params.message, &sender_of(&context))
+        self.send_to(parent.clone(), params.message, &sender_of(&context))
             .await
-            .map(Json)
+            .map(|outcome| {
+                Json(SendOutcome {
+                    parent_session_id: Some(parent),
+                    ..outcome
+                })
+            })
             .map_err(|e| *e)
     }
 
@@ -731,6 +745,7 @@ impl McpServer {
             reason: None,
             queued_id: None,
             seq: None,
+            parent_session_id: None,
         })
     }
 
@@ -810,7 +825,7 @@ impl McpServer {
             origin: crate::daemon::PromptOrigin::Mcp,
         };
         match submit_prompt(&self.state, &sender_of(context), id, submission).await {
-            Ok(submitted) => match submitted.dispatch {
+            Ok(PromptSubmitted::Accepted { dispatch, .. }) => match dispatch {
                 PromptDispatch::Queued { .. } => {
                     (true, PromptDelivery::PendingInitialTurn, None, None)
                 }
@@ -818,6 +833,7 @@ impl McpServer {
                     (true, PromptDelivery::Sent, None, None)
                 }
             },
+            Ok(PromptSubmitted::Replayed(_)) => unreachable!("MCP sends have no submission id"),
             // The create stands; the caller can `send` the prompt to the session it made.
             Err(error) => {
                 let refused = prompt_refusal(id, error);
@@ -1004,7 +1020,7 @@ fn create_body(params: &CreateSessionParams) -> Result<CreateSessionBody, String
         "worktree_branch": params.worktree_branch,
         "create_new_branch": params.create_new_branch,
         "base_branch": params.base_branch,
-        "sandbox": params.sandbox,
+        "sandbox": params.sandbox.unwrap_or_default(),
         "sandbox_image": params.sandbox_image,
         "yolo_mode": params.yolo_mode,
         "profile": params.profile,
@@ -1285,7 +1301,15 @@ fn refusal(status: StatusCode, body: &[u8]) -> CallToolResult {
 }
 
 fn send_outcome(submitted: PromptSubmitted) -> SendOutcome {
-    let (disposition, reason) = match submitted.dispatch {
+    let PromptSubmitted::Accepted {
+        dispatch,
+        queued_id,
+        seq,
+    } = submitted
+    else {
+        unreachable!("MCP sends have no submission id");
+    };
+    let (disposition, reason) = match dispatch {
         PromptDispatch::Sent => (Disposition::Sent, None),
         PromptDispatch::Steered => (Disposition::Steered, None),
         PromptDispatch::Queued { reason } => (
@@ -1298,8 +1322,9 @@ fn send_outcome(submitted: PromptSubmitted) -> SendOutcome {
     SendOutcome {
         disposition,
         reason,
-        queued_id: submitted.queued_id,
-        seq: submitted.seq,
+        queued_id,
+        seq,
+        parent_session_id: None,
     }
 }
 
@@ -1347,16 +1372,22 @@ fn prompt_refusal(id: &str, error: PromptSubmitError) -> CallToolResult {
         | PromptSubmitError::Turn(SendTurnError::ModeApplication(e)) => {
             tool_error("send_failed", e.to_string())
         }
+        PromptSubmitError::InvalidPromptId(message) => tool_error("invalid_request", message),
+        PromptSubmitError::Turn(e @ SendTurnError::PromptReceipt { .. }) => {
+            tool_error("send_failed", e.to_string())
+        }
         // Unreachable for a user caller that names no queue row and allows revival, and
         // `StopFenced` only follows a foreground-origin prompt.
         PromptSubmitError::StopFenced
         | PromptSubmitError::RevivalRefused
         | PromptSubmitError::Turn(SendTurnError::RevivalRefused)
+        | PromptSubmitError::Turn(SendTurnError::ContainerMissing)
         | PromptSubmitError::Turn(SendTurnError::NotOwner)
         | PromptSubmitError::Turn(SendTurnError::LoginRequired(_))
         | PromptSubmitError::Turn(SendTurnError::HookFailed(_))
         | PromptSubmitError::QueuedPromptGone
         | PromptSubmitError::QueuedPromptChanged
+        | PromptSubmitError::QueueDeliveryUnknown
         | PromptSubmitError::QueuedAttachmentsMissing => {
             tool_error("send_failed", "The prompt was refused")
         }

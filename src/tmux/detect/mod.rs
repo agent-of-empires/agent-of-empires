@@ -16,6 +16,8 @@ use std::sync::LazyLock;
 use crate::session::Status;
 use adapter::Adapter;
 pub use adapter::CapturePolicy;
+#[cfg(test)]
+use adapter::CaptureScope;
 pub use input_line::{InputLine, InputLineWait};
 pub use manifest::HookObservation;
 use manifest::Manifest;
@@ -333,7 +335,6 @@ pub(crate) fn rule_max_age(agent: &str, rule_id: &str) -> Option<std::time::Dura
 
 #[cfg(test)]
 mod tests {
-    use super::adapter::CaptureScope;
     use super::*;
 
     #[test]

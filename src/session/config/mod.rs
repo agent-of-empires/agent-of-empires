@@ -904,11 +904,6 @@ pub struct AppStateConfig {
     #[serde(default)]
     pub has_seen_non_git_project_warning: bool,
 
-    /// The TUI Projects add form's More options was left open. Missing means folded, so older
-    /// state files need no rewrite.
-    #[serde(default)]
-    pub projects_more_options_open: bool,
-
     #[serde(default)]
     pub has_acknowledged_agent_hooks: bool,
 
@@ -951,6 +946,10 @@ pub struct AppStateConfig {
     /// Whether the TUI New Session dialog opens with More options unfolded. Absent means folded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_session_more_options: Option<bool>,
+
+    /// Whether the TUI Projects add form opens with More options unfolded. Absent means folded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects_more_options: Option<bool>,
 
     /// The agent last launched from the TUI New Session dialog, which it preselects next time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1037,6 +1036,17 @@ pub struct AppStateConfig {
     /// shape. See `GET`/`PATCH /api/app-state/web-ui-state`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub web_ui_state: std::collections::BTreeMap<String, String>,
+
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setting_notices: Vec<SettingNotice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingNotice {
+    pub key: String,
+    pub from: String,
+    pub to: String,
+    pub version: String,
 }
 
 /// Whether a scratch session (no repo, so never repo-config-overridden) follows the global
@@ -1124,6 +1134,7 @@ pub struct SessionConfig {
         widget = "toggle",
         category = "Agents",
         web = "elevation:lets a repo's own hooks run unprompted on the host",
+        web_tab = "worktrees",
         summary = "Pre-trusts each host Session's folder when it starts, worktree or not. This also turns on the repository's own Agent settings file."
     )]
     pub pre_trust_agent_folders: bool,
@@ -1723,7 +1734,7 @@ pub struct SessionConfig {
     /// (sb on sandboxed rows).
     #[serde(default)]
     #[setting(
-        label = "Label after the title",
+        label = "Label next to the title",
         widget = "select",
         options = "none:None,auto:Auto,profile:Profile,sandbox:Sandbox,branch:Branch",
         summary = "A short tag next to each Session title in the sidebar. Branch shows the worktree's branch; Profile and Sandbox show a short code."
@@ -1947,6 +1958,7 @@ pub struct SessionConfig {
         label = "Name the worktree folder after the Session title",
         widget = "toggle",
         category = "Worktree",
+        web_tab = "worktrees",
         summary = "Renaming a Session renames its worktree folder too. Stop the Session first."
     )]
     pub tie_workdir_to_name: bool,
@@ -2262,17 +2274,18 @@ pub enum NarrowLayout {
 /// What to render in the per-row tag slot next to the session title.
 ///
 /// Defaults to `Branch` to preserve worktree branch visibility. Users can pick
-/// `None` to hide the suffix, `Auto` for profile tags in all-profiles view,
+/// `None` to hide the tag, `Auto` for profile tags in all-profiles view,
 /// `Profile`, or `Sandbox`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RowTagMode {
-    /// Never render suffix metadata next to the session title.
+    /// Never render a tag next to the session title.
     None,
-    /// Show the profile short code in all-profiles view, nothing in
+    /// Show the profile tag in all-profiles view, nothing in
     /// filtered views.
     Auto,
-    /// Always render the profile short code (`fb` for `forit-backup`).
+    /// Always render the profile tag: one letter when every profile starts with a
+    /// different one, otherwise a short code (`fb` for `forit-backup`).
     Profile,
     /// Render `sb` on sandboxed sessions, nothing on host sessions.
     Sandbox,
@@ -2456,7 +2469,7 @@ impl SessionConfig {
             return resolved;
         }
         crate::agents::get_agent(tool)
-            .map(|agent| agent.binary.to_string())
+            .map(|agent| agent.resolved_binary().to_string())
             .unwrap_or_default()
     }
 
@@ -3340,6 +3353,7 @@ pub struct WorktreeConfig {
         label = "Workspace by Default",
         widget = "toggle",
         web = "elevation:worktree config affects host filesystem",
+        advanced,
         repo = "deny"
     )]
     pub workspace_by_default: bool,
@@ -3483,16 +3497,17 @@ pub struct SandboxConfig {
     )]
     pub auto_cleanup: bool,
 
-    /// Let the web dashboard pull a newer sandbox image. Off, it shows the Container runtime's
-    /// pull command to run instead. Read globally by the Daemon, so it can't be set per profile.
+    /// Let the web dashboard and the TUI pull a newer sandbox image through the Daemon. Off, they
+    /// show the Container runtime's pull command to run instead. Read globally by the Daemon, so
+    /// it can't be set per profile.
     #[serde(default = "default_true")]
     #[setting(
-        label = "Allow image pull from the Web dashboard",
+        label = "Allow image pull from the dashboard and TUI",
         widget = "toggle",
         web = "local_only:pulls images on the host as the daemon user",
         global_only,
         advanced,
-        summary = "Lets the Web dashboard download a newer image. Applies to every Profile. Off shows the command to run instead."
+        summary = "Lets the Web dashboard and the TUI download a newer image through the Daemon. Applies to every Profile. Off shows the command to run instead."
     )]
     pub allow_image_pull: bool,
 
@@ -6054,7 +6069,6 @@ mod tests {
             ("oldest", "manual"),
             ("oldest", "org"),
             ("attention", "status"),
-            ("last_activity", "manual"),
             ("a_z", "org"),
             ("z_a", "status"),
         ] {
@@ -6075,6 +6089,8 @@ mod tests {
         assert_eq!(state.group_by, Some(GroupByMode::Group));
         let state: AppStateConfig = toml::from_str("sort_order = \"newest\"\n").unwrap();
         assert_eq!(state.sort_order, Some(SortOrder::Newest));
+        let state: AppStateConfig = toml::from_str("sort_order = \"last_activity\"\n").unwrap();
+        assert_eq!(state.sort_order, Some(SortOrder::LastActivity));
     }
 
     /// A blank or absent `default_image` is the automatic image; a request
