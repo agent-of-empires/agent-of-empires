@@ -207,6 +207,8 @@ test.describe("TopBar plugin strip", () => {
         for (const { payload } of start) {
           const chip = header.locator('[data-plugin-slot="header-start"]', { hasText: payload.text as string });
           expect((await box(chip)).width, `badge at ${width}px`).toBeGreaterThan(30);
+          // Its box alone would count a part the group clips.
+          await expect(chip, `badge at ${width}px`).toBeInViewport({ ratio: 1 });
         }
         await (split ? panels[1] : plusN).focus();
         await p.keyboard.press("Tab");

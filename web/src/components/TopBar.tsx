@@ -376,7 +376,7 @@ export function TopBar({
             DEV
           </span>
         )}
-        {liveUpdatesDelayed && <LiveUpdatesStatus {...liveUpdatesDelayed} />}
+        {liveUpdatesDelayed && <LiveUpdatesStatus {...liveUpdatesDelayed} fullPage={!!page} />}
 
         {activeWorkspace && activeSession && (
           <>
