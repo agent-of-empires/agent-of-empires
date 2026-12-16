@@ -208,7 +208,12 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
             "Session is busy with another operation; nothing changed, retry when it finishes".into()
         }
         // The body is the refusal's own explanation, written for the person reading it.
-        Some(ApiErrorCode::AgentExtensionRefused) if !body.is_empty() => body.into(),
+        Some(ApiErrorCode::AgentExtensionRefused) if !body.is_empty() => {
+            serde_json::from_str::<serde_json::Value>(body)
+                .ok()
+                .and_then(|value| value.get("message")?.as_str().map(str::to_owned))
+                .unwrap_or_else(|| body.into())
+        }
         Some(ApiErrorCode::AgentExtensionRefused) => {
             "The companion extension was refused; nothing changed".into()
         }
@@ -1240,7 +1245,11 @@ impl DaemonClient {
             && (!self.is_unix()
                 || matches!(
                     code,
-                    Some(ApiErrorCode::CreateHookFailed | ApiErrorCode::WorktreeRestoreFailed)
+                    Some(
+                        ApiErrorCode::CreateHookFailed
+                            | ApiErrorCode::WorktreeRestoreFailed
+                            | ApiErrorCode::AgentExtensionRefused
+                    )
                 ))
     }
 

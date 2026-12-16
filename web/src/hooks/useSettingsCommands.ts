@@ -8,7 +8,7 @@ import type { SettingsFieldDescriptor } from "../lib/types";
 interface Args {
   open: boolean;
   readOnly: boolean;
-  /** The Daemon's OS from `/api/about`: fields on a page that doesn't apply to it are left out. */
+  /** The Daemon's OS from `/api/about`: fields in a section it doesn't apply to are left out. */
   daemonPlatform?: string;
   onOpenSettingsTab: (tab: string) => void;
 }
