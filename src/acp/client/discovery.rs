@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
-use crate::cli::serve::daemon_pid;
+use crate::daemon::status::daemon_pid;
 use crate::daemon::{DaemonEndpoint, Source};
 
 /// Resolve the local dashboard origin without coupling the transport value to disk.
