@@ -964,14 +964,19 @@ async fn agent_terminal_plan(
             TerminalPlan::StartsFresh(NoConversationYet)
         });
     };
-    match state
+    let latest = state
         .acp_event_store
-        .handoff_context_event(id, 0, source_event_seq)?
-    {
+        .handoff_context_event(id, 0, source_event_seq)?;
+    // A view switch records the Terminal conversation before any worker has loaded it, so
+    // Terminal can still resume it.
+    let unloaded = resumes_earlier
+        && matches!(instance.conversation_target(), Some((target, _, false)) if target == sid)
+        && (instance.import_pending == Some(true) || latest.is_none());
+    match latest {
         Some((_, crate::acp::Event::AcpSessionAssigned { acp_session_id }))
             if acp_session_id == sid => {}
-        Some(_) => return Ok(TerminalPlan::Blocked(ContextUnconfirmed)),
-        None => {}
+        Some(_) if !unloaded => return Ok(TerminalPlan::Blocked(ContextUnconfirmed)),
+        _ => {}
     }
     let worker = state.acp_supervisor.native_handoff_store(id, sid).await;
     let native_store = match instance.terminal_keep_context_state(worker.as_ref()) {
@@ -983,6 +988,7 @@ async fn agent_terminal_plan(
     };
     Ok(match native_store {
         Some(native_store) => TerminalPlan::Continues { native_store },
+        None if unloaded => TerminalPlan::ResumesEarlier,
         None if instance.is_sandboxed() => TerminalPlan::StartsFresh(Sandboxed),
         None => TerminalPlan::StartsFresh(ConversationNotBound),
     })
@@ -6281,6 +6287,83 @@ mod tests {
         let (status, body) = response_json(response).await?;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(std::fs::read_to_string(&calls).unwrap_or_default(), "");
+        Ok(())
+    }
+
+    /// A view switch records the Terminal conversation before a worker loads it. If none does,
+    /// the switch back must still find it, although the sandbox's store proves nothing here.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_sandboxed_conversation_no_worker_loaded_switches_back() -> anyhow::Result<()> {
+        let home = crate::session::test_support::isolate_app_dir();
+        let (_runtime, _calls) =
+            crate::session::test_support::failing_container_runtime(home.path());
+        let project = tempfile::tempdir()?;
+        // (case, import marker, last assigned id, switches back)
+        let cases = [
+            ("seen", Some(true), None, true),
+            ("unseen", None, None, true),
+            ("earlier visit", Some(true), Some(SWITCHED_SID), true),
+            ("earlier conversation", Some(true), Some("sid-other"), true),
+            ("loaded", None, Some(SWITCHED_SID), false),
+        ];
+        let rows: Vec<Instance> = cases
+            .iter()
+            .map(|(case, import, _, _)| {
+                let mut row = structured_claude_row(
+                    case,
+                    project.path().to_str().unwrap(),
+                    Some(SWITCHED_SID),
+                );
+                crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
+                row.agent_session_id = Some(SWITCHED_SID.into());
+                row.import_pending = *import;
+                // Owes no launch, so the switch needs no container.
+                row.archived_at = Some(crate::time::Timestamp::now());
+                row
+            })
+            .collect();
+        crate::server::test_support::seed_instances_on_disk_for_test("default", rows.clone());
+        let state = crate::server::test_support::build_native_test_app_state(rows.clone()).await;
+
+        for (row, (case, _, assigned, switches)) in rows.iter().zip(cases) {
+            if let Some(sid) = assigned {
+                state.acp_event_store.record(
+                    &row.id,
+                    1,
+                    &crate::acp::Event::AcpSessionAssigned {
+                        acp_session_id: sid.into(),
+                    },
+                )?;
+            }
+            let checked = acp_terminal_check(State(state.clone()), Path(row.id.clone())).await;
+            let (_, checked) = response_json(checked).await?;
+            let response = acp_disable(
+                State(state.clone()),
+                Path(row.id.clone()),
+                axum::body::Bytes::new(),
+            )
+            .await
+            .into_response();
+            let (status, body) = response_json(response).await?;
+            let stored = crate::session::Storage::open_unwatched("default")?
+                .load()?
+                .into_iter()
+                .find(|r| r.id == row.id)
+                .unwrap();
+            assert_eq!(stored.agent_session_id.as_deref(), Some(SWITCHED_SID));
+            if switches {
+                assert_eq!(checked["reason"], "earlier_conversation", "{case}");
+                assert_eq!(status, StatusCode::OK, "{case}: {body}");
+                assert_eq!(stored.view, View::Terminal, "{case}");
+                assert_eq!(stored.acp_session_id, None, "{case}");
+            } else {
+                assert_eq!(checked["reason"], "sandboxed", "{case}");
+                assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
+                assert_eq!(stored.view, View::Structured, "{case}");
+            }
+        }
         Ok(())
     }
 
