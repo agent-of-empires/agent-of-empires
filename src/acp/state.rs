@@ -1277,6 +1277,10 @@ pub enum Event {
     /// The agent armed the Claude SDK's `Monitor` tool.
     MonitorArmed {
         description: Option<String>,
+        /// How long the monitor can last. `None` when the arm names no limit, as
+        /// for a background command, which is tracked as a task.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
     },
     /// The conversation was cleared (`/clear` or a driven reset).
     SessionCleared,
@@ -1811,7 +1815,7 @@ impl AcpState {
             Event::WakeupScheduled { at, reason } => {
                 self.pending_wakeup = Some(PendingWakeup { at, reason });
             }
-            Event::MonitorArmed { description } => {
+            Event::MonitorArmed { description, .. } => {
                 self.armed_monitor = Some(ArmedMonitor {
                     description,
                     worked: false,
@@ -2246,7 +2250,13 @@ mod tests {
                 },
                 true,
             ),
-            (Event::MonitorArmed { description: None }, true),
+            (
+                Event::MonitorArmed {
+                    description: None,
+                    timeout_ms: None,
+                },
+                true,
+            ),
             (Event::ThinkingStarted, true),
             (
                 Event::WorkflowRunProgress {
@@ -3665,6 +3675,7 @@ mod tests {
         let at = Timestamp::now();
         let armed = || Event::MonitorArmed {
             description: Some("watch ci".into()),
+            timeout_ms: None,
         };
         let s = applied([
             Event::WakeupScheduled {
@@ -3703,7 +3714,10 @@ mod tests {
                     at: Timestamp::now(),
                     reason: None,
                 },
-                Event::MonitorArmed { description: None },
+                Event::MonitorArmed {
+                    description: None,
+                    timeout_ms: None,
+                },
             ]
         };
         for end in [
@@ -4193,6 +4207,7 @@ mod tests {
         };
         let monitor = || Event::MonitorArmed {
             description: Some("watch".into()),
+            timeout_ms: None,
         };
         let events = vec![
             // Steering is only ever reported in the handshake.

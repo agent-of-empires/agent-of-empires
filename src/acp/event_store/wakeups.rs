@@ -6,106 +6,25 @@ use tracing::{debug, trace};
 
 use super::{decode_logged, logged, EventStore};
 use crate::acp::state::Event;
+use crate::events;
 
 impl EventStore {
     /// The latest `WakeupScheduled`, while its `at` is still in the future.
     pub fn latest_pending_wakeup(&self, session_id: &str) -> Option<(Timestamp, Option<String>)> {
-        logged(
-            self.try_pending_wakeup(session_id),
-            "latest_pending_wakeup",
+        let (_, json) = events::latest_by_discriminant(
+            &self.conn(),
+            &self.schema,
             session_id,
-        )
-        .flatten()
-    }
-
-    /// The description of an armed `Monitor`, until the user takes over, the
-    /// work it fired ends its turn, or the agent process is replaced.
-    pub fn latest_active_monitor(&self, session_id: &str) -> Option<Option<String>> {
-        logged(
-            self.try_active_monitor(session_id),
-            "latest_active_monitor",
-            session_id,
-        )
-        .flatten()
-    }
-
-    /// Whether an armed monitor or pending wakeup still lives in the agent
-    /// process. `None` when the store could not tell (query or decode error).
-    pub fn awaits_background_wake(&self, session_id: &str) -> Option<bool> {
-        let monitor = logged(
-            self.try_active_monitor(session_id),
-            "awaits_background_wake",
-            session_id,
+            "WakeupScheduled",
         )?;
-        if monitor.is_some() {
-            return Some(true);
-        }
-        let wakeup = logged(
-            self.try_pending_wakeup(session_id),
-            "awaits_background_wake",
-            session_id,
-        )?;
-        Some(wakeup.is_some())
-    }
-
-    fn latest_of(
-        conn: &rusqlite::Connection,
-        session_id: &str,
-        discriminant: &str,
-    ) -> rusqlite::Result<Option<(i64, Event)>> {
-        let row = conn
-            .query_row(
-                "SELECT seq, event_json FROM acp_events
-                 WHERE session_id = ?1 AND discriminant = ?2
-                 ORDER BY seq DESC LIMIT 1",
-                params![session_id, discriminant],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-            )
-            .optional()?;
-        row.map(|(seq, json)| {
-            serde_json::from_str(&json)
-                .map(|event| (seq, event))
-                .map_err(|e| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        0,
-                        rusqlite::types::Type::Text,
-                        Box::new(e),
-                    )
-                })
-        })
-        .transpose()
-    }
-
-    /// A worker restart or reset after `seq` drops whatever the old process armed.
-    fn process_replaced_after(
-        conn: &rusqlite::Connection,
-        session_id: &str,
-        seq: i64,
-    ) -> rusqlite::Result<bool> {
-        conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM acp_events
-             WHERE session_id = ?1
-               AND seq > ?2
-               AND discriminant IN ('AgentSwitched', 'SessionCleared', 'SessionContextReset'))",
-            params![session_id, seq],
-            |row| row.get(0),
-        )
-    }
-
-    fn try_pending_wakeup(
-        &self,
-        session_id: &str,
-    ) -> rusqlite::Result<Option<(Timestamp, Option<String>)>> {
-        let conn = self.conn();
-        let Some((seq, event)) = Self::latest_of(&conn, session_id, "WakeupScheduled")? else {
-            return Ok(None);
-        };
-        let Event::WakeupScheduled { at, reason } = event else {
-            return Ok(None);
+        let Event::WakeupScheduled { at, reason } =
+            decode_logged(&json, session_id, "latest_pending_wakeup")?
+        else {
+            return None;
         };
         let now = Timestamp::now();
-        if at <= now || Self::process_replaced_after(&conn, session_id, seq)? {
-            return Ok(None);
+        if at <= now {
+            return None;
         }
         trace!(
             target: "acp.event_store",
@@ -114,50 +33,118 @@ impl EventStore {
             in_secs = (at - now).whole_seconds(),
             "latest_pending_wakeup: still pending"
         );
-        Ok(Some((at, reason)))
+        Some((at, reason))
     }
 
-    fn try_active_monitor(&self, session_id: &str) -> rusqlite::Result<Option<Option<String>>> {
+    /// The description of an armed `Monitor`, until the user takes over or
+    /// the work it fired ends its turn.
+    pub fn latest_active_monitor(&self, session_id: &str) -> Option<Option<String>> {
         let conn = self.conn();
-        let Some((armed_seq, event)) = Self::latest_of(&conn, session_id, "MonitorArmed")? else {
-            return Ok(None);
+        let (armed_seq, json) =
+            events::latest_by_discriminant(&conn, &self.schema, session_id, "MonitorArmed")?;
+        let exists_after = |sql: &str, seq: i64| -> Option<i64> {
+            conn.query_row(sql, params![session_id, seq], |row| row.get(0))
+                .optional()
+                .ok()
+                .flatten()
         };
-        let Event::MonitorArmed { description } = event else {
-            return Ok(None);
-        };
-        let released: bool = conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM acp_events
+        let armed_seq = armed_seq as i64;
+        let user_took_over = exists_after(
+            "SELECT 1 FROM acp_events
              WHERE session_id = ?1
                AND seq > ?2
-               AND discriminant IN ('UserPromptSent', 'AgentSwitched', 'SessionCleared', 'SessionContextReset'))",
-            params![session_id, armed_seq],
-            |row| row.get(0),
-        )?;
-        if released {
-            return Ok(None);
+               AND discriminant = 'UserPromptSent'
+             LIMIT 1",
+            armed_seq,
+        );
+        if user_took_over.is_some() {
+            return None;
         }
-        let first_work_seq: Option<i64> = conn.query_row(
+        let first_work_seq = exists_after(
             "SELECT MIN(seq) FROM acp_events
              WHERE session_id = ?1
                AND seq > ?2
                AND discriminant = 'ToolCallStarted'",
-            params![session_id, armed_seq],
-            |row| row.get(0),
-        )?;
-        if let Some(work_seq) = first_work_seq {
-            let turn_ended: bool = conn.query_row(
-                "SELECT EXISTS (SELECT 1 FROM acp_events
+            armed_seq,
+        );
+        let turn_ended = first_work_seq.and_then(|work_seq| {
+            exists_after(
+                "SELECT 1 FROM acp_events
                  WHERE session_id = ?1
                    AND seq > ?2
-                   AND discriminant = 'Stopped')",
-                params![session_id, work_seq],
-                |row| row.get(0),
-            )?;
-            if turn_ended {
-                return Ok(None);
+                   AND discriminant = 'Stopped'
+                 LIMIT 1",
+                work_seq,
+            )
+        });
+        if turn_ended.is_some() {
+            return None;
+        }
+        match decode_logged(&json, session_id, "latest_active_monitor")? {
+            Event::MonitorArmed { description, .. } => Some(description),
+            _ => None,
+        }
+    }
+
+    /// Whether a monitor or wakeup can still wake the agent process that started at
+    /// `process_start_ms`. No event reports every way a monitor ends, but it never
+    /// outlives its own timeout, counted from the end of the turn that armed it: the
+    /// arm is logged before an approval the tool may wait for. `None` when the store
+    /// could not tell.
+    pub fn awaits_background_wake(&self, session_id: &str, process_start_ms: i64) -> Option<bool> {
+        logged(
+            self.try_awaits_background_wake(session_id, process_start_ms),
+            "awaits_background_wake",
+            session_id,
+        )
+    }
+
+    fn try_awaits_background_wake(
+        &self,
+        session_id: &str,
+        process_start_ms: i64,
+    ) -> rusqlite::Result<bool> {
+        let conn = self.conn();
+        let mut statement = conn.prepare_cached(
+            "SELECT armed.event_json,
+                    COALESCE((SELECT created_at FROM acp_events
+                              WHERE session_id = ?1
+                                AND discriminant = 'Stopped'
+                                AND seq > armed.seq
+                              ORDER BY seq LIMIT 1), armed.created_at)
+             FROM acp_events AS armed
+             WHERE armed.session_id = ?1
+               AND armed.discriminant IN ('MonitorArmed', 'WakeupScheduled')
+               AND armed.created_at >= ?2
+               AND armed.seq > COALESCE((SELECT MAX(seq) FROM acp_events
+                                         WHERE session_id = ?1
+                                           AND discriminant IN ('AgentSwitched', 'SessionCleared',
+                                                                'SessionContextReset')), 0)
+             ORDER BY armed.seq DESC",
+        )?;
+        let mut rows = statement.query(params![session_id, process_start_ms])?;
+        let now_ms = Timestamp::now().as_millis();
+        let mut rescheduled = false;
+        while let Some(row) = rows.next()? {
+            let due_ms = match serde_json::from_str(&row.get::<_, String>(0)?) {
+                Ok(Event::MonitorArmed { timeout_ms, .. }) => {
+                    let limit = i64::try_from(timeout_ms.unwrap_or(0)).unwrap_or(i64::MAX);
+                    row.get::<_, i64>(1)?.saturating_add(limit)
+                }
+                // Only the latest schedule counts.
+                Ok(Event::WakeupScheduled { .. }) if rescheduled => continue,
+                Ok(Event::WakeupScheduled { at, .. }) => {
+                    rescheduled = true;
+                    at.as_millis()
+                }
+                Ok(_) => return Err(bad_row("not a monitor or wakeup")),
+                Err(error) => return Err(bad_row(error)),
+            };
+            if due_ms > now_ms {
+                return Ok(true);
             }
         }
-        Ok(Some(description))
+        Ok(false)
     }
 
     /// The `WakeupScheduled` whose timer fired the just-published prompt at
@@ -263,6 +250,10 @@ impl EventStore {
     }
 }
 
+fn bad_row(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, error.into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::test_support::*;
@@ -336,6 +327,7 @@ mod tests {
         let (_tmp, store) = open_store(1000);
         let armed = Event::MonitorArmed {
             description: Some("watch".into()),
+            timeout_ms: None,
         };
         let work = Event::ToolCallStarted {
             tool_call: tool_call("tc-1"),
@@ -349,8 +341,6 @@ mod tests {
             (vec![user_prompt("stop watching")], false),
             (vec![work.clone(), stopped("prompt_complete")], false),
             (vec![work, stopped("agent_idle")], false),
-            (vec![switched()], false),
-            (vec![Event::SessionCleared], false),
         ];
         for (i, (events, active)) in cases.into_iter().enumerate() {
             let id = format!("s-{i}");
@@ -366,36 +356,141 @@ mod tests {
         assert!(store.latest_active_monitor("none").is_none());
     }
 
-    fn switched() -> Event {
-        Event::AgentSwitched {
+    #[test]
+    fn a_wait_ends_at_its_own_deadline_or_with_its_process() {
+        const MIN: i64 = 60_000;
+        let now = Timestamp::now().as_millis();
+        let monitor = |timeout_min: i64| Event::MonitorArmed {
+            description: Some("watch".into()),
+            timeout_ms: Some((timeout_min * MIN) as u64),
+        };
+        let background_bash = || Event::MonitorArmed {
+            description: None,
+            timeout_ms: None,
+        };
+        let work = || Event::ToolCallStarted {
+            tool_call: tool_call("tc-1"),
+        };
+        let end = || stopped("prompt_complete");
+        let switched = Event::AgentSwitched {
             from: "claude".into(),
             to: "vibe".into(),
             reason: "manual".into(),
-        }
-    }
-
-    #[test]
-    fn background_wake_is_unknown_on_a_bad_row_and_ends_with_the_process() {
+        };
+        let reset = Event::SessionContextReset {
+            reason: "reset".into(),
+        };
+        // (case, events with their age in minutes, process age in minutes, still waits)
+        let cases = [
+            ("no wait", vec![(10, end())], 60, false),
+            ("armed", vec![(10, monitor(30)), (10, end())], 60, true),
+            (
+                "a tool follows the arm in its turn",
+                vec![(10, monitor(30)), (10, work()), (10, end())],
+                60,
+                true,
+            ),
+            (
+                "a wake turn runs a tool",
+                vec![
+                    (10, monitor(30)),
+                    (10, end()),
+                    (9, work()),
+                    (9, stopped("agent_idle")),
+                ],
+                60,
+                true,
+            ),
+            (
+                "a prompt does not end the monitor",
+                vec![
+                    (10, monitor(30)),
+                    (10, end()),
+                    (9, user_prompt("hi")),
+                    (9, end()),
+                ],
+                60,
+                true,
+            ),
+            ("timed out", vec![(40, monitor(30)), (40, end())], 60, false),
+            (
+                "approved long after the arm",
+                vec![(40, monitor(30)), (10, end())],
+                60,
+                true,
+            ),
+            (
+                "a short monitor after a long one",
+                vec![(10, monitor(30)), (9, monitor(1)), (9, end())],
+                60,
+                true,
+            ),
+            (
+                "a background command is tracked as a task",
+                vec![(10, background_bash()), (10, end())],
+                60,
+                false,
+            ),
+            (
+                "armed before the process started",
+                vec![(10, monitor(30)), (10, end())],
+                5,
+                false,
+            ),
+            (
+                "wakeup",
+                vec![(10, wakeup(600, None)), (10, end())],
+                60,
+                true,
+            ),
+            (
+                "wakeup scheduled before the process started",
+                vec![(10, wakeup(600, None)), (10, end())],
+                5,
+                false,
+            ),
+            (
+                "wakeup brought forward",
+                vec![(10, wakeup(600, None)), (9, wakeup(-60, None)), (9, end())],
+                60,
+                false,
+            ),
+            (
+                "switched",
+                vec![(10, monitor(30)), (9, switched)],
+                60,
+                false,
+            ),
+            (
+                "cleared",
+                vec![(10, monitor(30)), (9, Event::SessionCleared)],
+                60,
+                false,
+            ),
+            (
+                "reset",
+                vec![(10, wakeup(600, None)), (9, reset)],
+                60,
+                false,
+            ),
+        ];
         let (_tmp, store) = open_store(1000);
-        store.record("idle", 1, &user_prompt("hi")).unwrap();
-        assert_eq!(store.awaits_background_wake("idle"), Some(false));
+        for (name, events, process_age, waits) in cases {
+            for (seq, (age, event)) in (1..).zip(&events) {
+                store.record_at(name, seq, event, now - age * MIN).unwrap();
+            }
+            assert_eq!(
+                store.awaits_background_wake(name, now - process_age * MIN),
+                Some(waits),
+                "{name}"
+            );
+        }
 
-        store.record("wake", 1, &wakeup(600, None)).unwrap();
-        assert_eq!(store.awaits_background_wake("wake"), Some(true));
-        store.record("wake", 2, &switched()).unwrap();
-        assert_eq!(store.awaits_background_wake("wake"), Some(false));
-
-        store
-            .conn()
-            .execute(
-                "UPDATE acp_events SET event_json = '{not json' WHERE session_id = 'wake' AND seq = 1",
-                [],
-            )
-            .unwrap();
-        assert_eq!(
-            store.awaits_background_wake("wake"),
-            None,
-            "a decode failure is not absence"
-        );
+        for json in ["{not json", "\"ThinkingStarted\""] {
+            store.test_set_event_json("armed", 1, json);
+            assert_eq!(store.awaits_background_wake("armed", 0), None, "{json}");
+        }
+        store.test_set_unavailable(true);
+        assert_eq!(store.awaits_background_wake("no wait", 0), None);
     }
 }

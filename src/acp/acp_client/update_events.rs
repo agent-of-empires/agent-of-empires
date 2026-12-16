@@ -94,6 +94,7 @@ pub(super) fn lifecycle_events(lifecycle: &Lifecycle) -> Vec<Event> {
     if let Some(monitor) = &envelope.monitor {
         events.push(Event::MonitorArmed {
             description: monitor.description.clone(),
+            timeout_ms: None,
         });
     }
     events
@@ -1613,7 +1614,10 @@ mod tests {
     #[test]
     fn load_replay_drops_monitor_and_wakeup_arms() {
         for armed in [
-            Event::MonitorArmed { description: None },
+            Event::MonitorArmed {
+                description: None,
+                timeout_ms: None,
+            },
             Event::WakeupScheduled {
                 at: crate::time::Timestamp::now(),
                 reason: None,
@@ -1970,11 +1974,13 @@ mod tests {
             Some(serde_json::json!({
                 "command": "until cargo clippy; do sleep 5; done",
                 "description": "clippy passes",
+                "timeout_ms": 600_000,
             })),
         );
         assert!(events.iter().any(|e| matches!(
             e,
-            Event::MonitorArmed { description } if description.as_deref() == Some("clippy passes")
+            Event::MonitorArmed { description, timeout_ms: Some(600_000) }
+                if description.as_deref() == Some("clippy passes")
         )));
         assert!(!update("Monitor", Some(serde_json::json!({})))
             .iter()
@@ -1990,7 +1996,7 @@ mod tests {
         );
         assert!(matches!(
             restored_wake_tool_event(&agent_profiles::CLAUDE, &update, "Monitor"),
-            Some(Event::MonitorArmed { description }) if description.as_deref() == Some("wait")
+            Some(Event::MonitorArmed { description, .. }) if description.as_deref() == Some("wait")
         ));
         assert!(restored_wake_tool_event(&agent_profiles::CODEX, &update, "Monitor").is_none());
         assert!(claude(update)
@@ -2014,9 +2020,15 @@ mod tests {
             SessionUpdate::ToolCallUpdate(update)
         };
         let armed = |events: &[Event]| {
-            events
-                .iter()
-                .any(|e| matches!(e, Event::MonitorArmed { description: None }))
+            events.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::MonitorArmed {
+                        description: None,
+                        timeout_ms: None
+                    }
+                )
+            })
         };
         let started = |events: &[Event]| {
             events.iter().any(|e| {
@@ -2153,7 +2165,7 @@ mod tests {
         ));
         assert!(matches!(
             &events[4],
-            Event::MonitorArmed { description } if description.as_deref() == Some("ci")
+            Event::MonitorArmed { description, .. } if description.as_deref() == Some("ci")
         ));
         assert_eq!(events.len(), 5);
 

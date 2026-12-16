@@ -653,12 +653,12 @@ pub struct AcpConfig {
     )]
     pub silent_orphan_grace_secs: u32,
     /// Auto-stop idle acp workers: seconds of inactivity (no acp events,
-    /// no in-flight turn, and no armed Monitor or pending wakeup) after
-    /// which the daemon shuts a worker down and marks its session dormant
-    /// so the reconciler does not respawn it. The next user prompt wakes the session and the
-    /// reconciler spawns a fresh worker. Default 3600 (1 hour); `0`
-    /// disables the feature entirely, so no worker is ever stopped for
-    /// inactivity.
+    /// no in-flight turn, and no pending wakeup or Monitor still within its
+    /// timeout) after which the daemon shuts a worker down and marks its
+    /// session dormant so the reconciler does not respawn it. The next user
+    /// prompt wakes the session and the reconciler spawns a fresh worker.
+    /// Default 3600 (1 hour); `0` disables the feature entirely, so no
+    /// worker is ever stopped for inactivity.
     #[serde(default = "default_acp_auto_stop_idle_secs")]
     #[setting(
         label = "Stop Idle Structured view Sessions after",

@@ -318,6 +318,17 @@ impl EventStore {
             .unwrap();
     }
 
+    /// Overwrite the stored JSON of one event, keeping its type column.
+    #[cfg(test)]
+    pub(crate) fn test_set_event_json(&self, session_id: &str, seq: i64, json: &str) {
+        self.conn()
+            .execute(
+                "UPDATE acp_events SET event_json = ?3 WHERE session_id = ?1 AND seq = ?2",
+                rusqlite::params![session_id, seq, json],
+            )
+            .unwrap();
+    }
+
     /// Make the replay floor read fail while the bounds and row scans keep working.
     #[cfg(test)]
     pub(crate) fn test_fail_floor_reads(&self) {

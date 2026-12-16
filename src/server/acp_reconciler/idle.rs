@@ -230,14 +230,14 @@ async fn persist_dormant(state: &AppState, profile: &str, id: &str, dormant: boo
     .is_ok_and(|r| r.is_ok())
 }
 
-/// An armed `Monitor` or pending wakeup lives in the agent process, so stopping
-/// the worker drops it. A failed lookup counts as waiting.
-async fn awaits_background_wake(state: &AppState, id: &str) -> bool {
-    let store = Arc::clone(&state.acp_event_store);
-    let id = id.to_string();
-    tokio::task::spawn_blocking(move || store.awaits_background_wake(&id).unwrap_or(true))
-        .await
-        .unwrap_or(true)
+/// When the session's runner started, as a wait armed before it died with the previous
+/// process. 0, which keeps every wait, when no record tells.
+fn process_start_ms(id: &str) -> i64 {
+    crate::process::worker_registry::load(id)
+        .ok()
+        .flatten()
+        .and_then(|record| i64::try_from(record.started_at).ok())
+        .map_or(0, |secs| secs.saturating_mul(1000))
 }
 
 /// Shuts down idle workers and marks them dormant so the resume pass skips
@@ -296,18 +296,19 @@ pub(super) async fn reap_idle_workers(state: &Arc<AppState>) {
         }
         // Re-check mid-turn: work may have started since the snapshot. A failed probe counts
         // as busy so live work is never stopped.
-        let holds_live_work = super::query_flushed(
+        let holds_worker = super::query_flushed(
             &state.acp_supervisor,
             &state.acp_event_store,
             &id,
             "idle-reap live work",
-            |s, id| s.holds_live_work(id),
+            |s, id| {
+                Some(s.holds_live_work(id)? || s.awaits_background_wake(id, process_start_ms(id))?)
+            },
         )
         .await
         .flatten()
         .unwrap_or(true);
-        if !should_auto_stop(now_ms, last_ms, idle_secs, holds_live_work)
-            || awaits_background_wake(state, &id).await
+        if !should_auto_stop(now_ms, last_ms, idle_secs, holds_worker)
             || !set_dormant_in_memory(state, &id, true).await
         {
             continue;
@@ -647,47 +648,71 @@ mod tests {
         );
     }
 
-    /// The agent's own wait holds the worker; a user prompt after it releases it.
+    /// Ten minutes into a wait the worker is past its idle limit, and only the wait holds it.
     #[tokio::test]
     #[serial_test::serial]
     async fn an_armed_monitor_or_pending_wakeup_holds_the_worker() {
         use crate::acp::state::test_support::{prompt, stopped};
-        let monitor = || Event::MonitorArmed {
+        use crate::process::worker_registry;
+        const MIN: i64 = 60_000;
+        const UNREADABLE: &str = "an unreadable row counts as waiting";
+        let monitor = |timeout_min: i64| Event::MonitorArmed {
             description: Some("watch the job".into()),
+            timeout_ms: Some((timeout_min * MIN) as u64),
         };
         let wakeup = || Event::WakeupScheduled {
             at: Timestamp::now() + crate::time::Duration::seconds(3600),
             reason: None,
         };
-        // (case, events after the first prompt, reaped)
-        let cases: [(&str, Vec<Event>, bool); 4] = [
-            ("monitor armed", vec![monitor(), stopped("end_turn")], false),
+        let arm = Event::MonitorArmed {
+            description: None,
+            timeout_ms: None,
+        };
+        let start = Event::BackgroundTaskStarted {
+            task_id: "t".into(),
+            tool_call_id: None,
+            description: None,
+            workflow: None,
+            started_at: None,
+        };
+        let finished = Event::BackgroundTaskFinished {
+            task_id: "t".into(),
+            status: None,
+            exit_code: None,
+            ended_at: None,
+        };
+        let end = || stopped("end_turn");
+        let reply = Event::AgentMessageChunk {
+            text: "done".into(),
+            message_id: None,
+        };
+        // (case, events after the first prompt, process age in minutes, reaped)
+        let cases = [
+            ("no wait", vec![end()], 60, true),
+            ("monitor armed", vec![monitor(30), end()], 60, false),
+            ("monitor timed out", vec![monitor(5), end()], 60, true),
+            (UNREADABLE, vec![monitor(5), end()], 60, false),
             (
-                "monitor fired an agent turn",
-                vec![
-                    monitor(),
-                    stopped("end_turn"),
-                    Event::AgentMessageChunk {
-                        text: "still running".into(),
-                        message_id: None,
-                    },
-                    stopped("agent_idle"),
-                ],
+                "the same agent restarted after the arm",
+                vec![monitor(30), end()],
+                5,
+                true,
+            ),
+            ("wakeup pending", vec![wakeup(), end()], 60, false),
+            (
+                "background command still running",
+                vec![arm.clone(), start.clone(), end()],
+                60,
                 false,
             ),
-            ("wakeup pending", vec![wakeup(), stopped("end_turn")], false),
             (
-                "user took over",
-                vec![
-                    monitor(),
-                    stopped("end_turn"),
-                    prompt("never mind"),
-                    stopped("end_turn"),
-                ],
+                "background command answered with text",
+                vec![arm, start, end(), finished, reply, stopped("agent_idle")],
+                60,
                 true,
             ),
         ];
-        for (name, events, reaped) in cases {
+        for (name, events, process_age, reaped) in cases {
             let id = "watching-session";
             let (_home, state, _project) = super::super::test_fixtures::test_state(id);
             let app_dir = crate::session::get_app_dir().unwrap();
@@ -697,15 +722,37 @@ mod tests {
             )
             .unwrap();
             let store = &state.acp_event_store;
-            let stale_ms = Timestamp::now().as_millis() - 3_600_000;
+            let now_ms = Timestamp::now().as_millis();
+            let stale_ms = now_ms - 10 * MIN;
             for (seq, event) in (1..).zip(std::iter::once(prompt("watch it")).chain(events)) {
                 store.record_at(id, seq, &event, stale_ms).unwrap();
+            }
+            if name == UNREADABLE {
+                store.test_set_event_json(id, 2, "{not json");
             }
             let sup = &state.acp_supervisor;
             sup.test_insert_worker(id).await;
             sup.running_lease(id)
                 .unwrap()
                 .test_backdate_idle_baseline(stale_ms);
+            // The record of a runner that is gone, so the stop signals no process.
+            let mut gone = std::process::Command::new("true").spawn().unwrap();
+            gone.wait().unwrap();
+            let mut record = worker_registry::WorkerRecord::new(
+                id.into(),
+                gone.id(),
+                app_dir.join("none.sock"),
+                "claude".into(),
+                "claude".into(),
+                app_dir.clone(),
+                None,
+                Vec::new(),
+                Vec::new(),
+                None,
+                None,
+            );
+            record.started_at = ((now_ms - process_age * MIN) / 1000) as u64;
+            worker_registry::save(&record).unwrap();
 
             reap_idle_workers(&state).await;
             let running = sup.worker_state(id).await == crate::daemon::AcpWorkerState::Running;

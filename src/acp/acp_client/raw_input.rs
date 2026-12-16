@@ -59,6 +59,11 @@ pub(super) fn wakeup_event_from_raw(raw_input: &serde_json::Value) -> Option<Eve
     Some(Event::WakeupScheduled { at, reason })
 }
 
+/// What Claude gives a `Monitor` that names no `timeout_ms`.
+const MONITOR_DEFAULT_TIMEOUT_MS: u64 = 5 * 60 * 1000;
+/// The longest `timeout_ms` the tool accepts.
+const MONITOR_MAX_TIMEOUT_MS: u64 = 60 * 60 * 1000;
+
 /// `None` for a frame carrying neither `description` nor `command`:
 /// claude-agent-acp sends the initial `tool_call` with empty args, and that
 /// must not arm the badge.
@@ -76,7 +81,15 @@ pub(super) fn monitor_event_from_raw(raw_input: &serde_json::Value) -> Option<Ev
         description = ?description,
         "emitting MonitorArmed from Monitor tool args"
     );
-    Some(Event::MonitorArmed { description })
+    let timeout_ms = raw_input
+        .get("timeout_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(MONITOR_DEFAULT_TIMEOUT_MS)
+        .min(MONITOR_MAX_TIMEOUT_MS);
+    Some(Event::MonitorArmed {
+        description,
+        timeout_ms: Some(timeout_ms),
+    })
 }
 
 /// A `Bash` launched with `run_in_background`: the adapter's metadata-only
@@ -88,7 +101,10 @@ pub(super) fn background_command_launched_from_value(v: &serde_json::Value) -> O
         return None;
     }
     cc.get("toolResponse")?.get("backgroundTaskId")?.as_str()?;
-    Some(Event::MonitorArmed { description: None })
+    Some(Event::MonitorArmed {
+        description: None,
+        timeout_ms: None,
+    })
 }
 
 /// The background task such a `Bash` launch, or a `Workflow` run, started, so
@@ -198,12 +214,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_monitor_always_has_a_limit() {
+        for (timeout, want) in [
+            (serde_json::json!(1_800_000), 1_800_000),
+            (serde_json::json!(null), MONITOR_DEFAULT_TIMEOUT_MS),
+            (serde_json::json!(86_400_000), MONITOR_MAX_TIMEOUT_MS),
+        ] {
+            let raw = serde_json::json!({"command": "tail -f x", "timeout_ms": timeout});
+            assert!(
+                matches!(
+                    monitor_event_from_raw(&raw),
+                    Some(Event::MonitorArmed { timeout_ms: Some(got), .. }) if got == want
+                ),
+                "{timeout}"
+            );
+        }
+    }
+
+    #[test]
     fn background_command_launch_arms_badge() {
         let launched = |tool: &str, response: serde_json::Value| serde_json::json!({"_meta": {"claudeCode": {"toolName": tool, "toolResponse": response}}});
         let bg = serde_json::json!({"stdout": "", "backgroundTaskId": "byiee4aex"});
         assert!(matches!(
             background_command_launched_from_value(&launched("Bash", bg.clone())),
-            Some(Event::MonitorArmed { description: None })
+            Some(Event::MonitorArmed {
+                description: None,
+                timeout_ms: None
+            })
         ));
         assert!(background_command_launched_from_value(&launched("Read", bg)).is_none());
         assert!(background_command_launched_from_value(&launched(

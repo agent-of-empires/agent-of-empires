@@ -940,6 +940,7 @@ mod tests {
             },
             Event::MonitorArmed {
                 description: Some("tail logs".into()),
+                timeout_ms: None,
             },
         ]);
         let mut t = AcpTranscript::new("s-1");
