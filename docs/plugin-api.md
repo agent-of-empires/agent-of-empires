@@ -1032,7 +1032,7 @@ With `api_version >= 20`, `ui.notify` takes an optional `link: { "page", "value"
 
 ### Opening a URL
 
-A worker with `browser_open` can call `ui.open_url` with `{ "url", "title"?, "session_id"? }`. The web dashboard shows a click-to-open toast titled `title` (default "Open link"), because a browser blocks a tab opened from an async push; clicking the toast opens `url`. `url` is an `http`/`https` URL or a path on the dashboard's own origin; anything else is `invalid_params`. The reply is `{ "seq" }`. A page opens a link on the first click with the bridge method [`openUrl`](#page-bridge) instead.
+A worker with `browser_open` can call `ui.open_url` with `{ "url", "title"?, "session_id"? }`. The web dashboard shows a click-to-open toast titled `title` (default "Open link"), because a browser blocks a tab opened from an async push; clicking the toast opens `url`. The TUI's structured view opens it in the system browser at once, with no click. `url` is an `http`/`https` URL or a path on the dashboard's own origin; anything else is `invalid_params`. The reply is `{ "seq" }`. A page opens a link on the first click with the bridge method [`openUrl`](#page-bridge) instead.
 
 ### Badge payload
 
