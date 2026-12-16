@@ -5,7 +5,7 @@ import { ComposerPrimitive } from "@assistant-ui/react";
 import { BUTTON_INLINE, MENU } from "../../lib/surfaces";
 import { unstable_defaultDirectiveFormatter as defaultDirectiveFormatter } from "@assistant-ui/core";
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useSyncExternalStore } from "react";
-import { AtSign, Paperclip, Pencil, Slash } from "lucide-react";
+import { AtSign, Mic, Paperclip, Pencil, Slash } from "lucide-react";
 
 import { useFocusTerminalTarget } from "../../hooks/useFocusTerminalTarget";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
@@ -18,6 +18,7 @@ import { isImeComposing } from "../../lib/ime";
 import { isIOS, isStandalone } from "../../lib/platform";
 import { sessionEntries } from "../../lib/pluginUi";
 import { usePluginUiEntries } from "../../lib/pluginUiContext";
+import { speechRecognitionSupported } from "../../lib/voiceSupport";
 import {
   clearPendingSwitchAgent,
   getPendingSwitchAgent,
@@ -118,6 +119,8 @@ interface Props {
   /** Oldest first; source for ArrowUp/ArrowDown recall. */
   queuedPrompts: QueuedPrompt[];
   editQueuedPrompt: (id: string, text: string) => Promise<boolean>;
+  /** Opens the hands-free voice loop over this session. */
+  onOpenVoice?: () => void;
 }
 
 const POPOVER_CLASS = `absolute bottom-full left-0 right-0 mb-2 z-30 overflow-hidden ${MENU} !py-0`;
@@ -487,6 +490,13 @@ export function Composer(props: Props) {
                     e.target.value = "";
                   }}
                 />
+                {props.onOpenVoice && speechRecognitionSupported() && (
+                  <ToolbarButton
+                    icon={<Mic className="h-3.5 w-3.5" />}
+                    label="Voice mode"
+                    onClick={props.onOpenVoice}
+                  />
+                )}
                 <span className="mx-1 h-4 w-px bg-surface-700" aria-hidden />
                 <ModePicker
                   sessionId={sessionId}

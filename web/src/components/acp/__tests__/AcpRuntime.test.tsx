@@ -16,7 +16,7 @@ const sendPrompt = vi.hoisted(() =>
   vi.fn(
     (): Promise<unknown> =>
       new Promise<unknown>((resolve) => {
-        session.releaseSend = () => resolve({ kind: "kept" });
+        session.releaseSend = () => resolve({ kind: "accepted", promptId: "p-1", queued: false });
       }),
   ),
 );
@@ -284,6 +284,7 @@ describe("AcpRuntime", () => {
       text: "go",
       attachments,
       rowId,
+      message: null,
     });
     const answer = (outcome: unknown) => {
       let release: () => void = () => {};
@@ -406,8 +407,9 @@ describe("AcpRuntime", () => {
     });
 
     it.each([
-      ["a kept send", { kind: "kept" }],
-      ["a send that may have reached the Daemon", { kind: "uncertain", rowId: "row-1" }],
+      ["an accepted send", { kind: "accepted", promptId: "row-1", queued: false }],
+      ["a refused send whose text the queue keeps", { kind: "refused", message: "Couldn't queue your message" }],
+      ["a send that may have reached the Daemon", { kind: "uncertain", rowId: "row-1", message: null }],
     ])("leaves %s alone", async (_label, outcome) => {
       session.activity = [];
       const field = typed("");
