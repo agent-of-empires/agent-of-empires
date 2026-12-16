@@ -130,6 +130,35 @@ test.describe("Live terminal mobile controls", () => {
     await expect(input).not.toBeFocused();
   });
 
+  test("Tab and Shift+Tab from the terminal input go to the pane, keep focus there and leave a latched Ctrl for the next key", async ({
+    page,
+  }) => {
+    const handle = await openLiveTerminal(page, { mobile: true });
+    const input = page.getByLabel("Live terminal input");
+    const ctrl = page.getByRole("button", { name: "Ctrl", exact: true });
+    await page.getByRole("button", { name: /^Type in terminal/ }).tap();
+    await ctrl.tap();
+    await expect(ctrl).toHaveAttribute("aria-pressed", "true");
+    await expect(input).toBeFocused();
+
+    const before = handle.liveInput.length;
+    const sent = () => handle.liveInput.slice(before).map((b) => b.toString());
+    const expected: string[] = [];
+    for (const [key, bytes] of [
+      ["Tab", "\t"],
+      ["Shift+Tab", "\x1b[Z"],
+    ] as const) {
+      await page.keyboard.press(key);
+      await expect(input, key).toBeFocused();
+      expected.push(bytes);
+      await expect.poll(sent, key).toEqual(expected);
+      await expect(ctrl, key).toHaveAttribute("aria-pressed", "true");
+    }
+    await page.keyboard.press("c");
+    await expect.poll(sent).toEqual([...expected, "\x03"]);
+    await expect(ctrl).toHaveAttribute("aria-pressed", "false");
+  });
+
   test("the default key row fits one line, and an eight-key row still does not scroll", async ({ page }) => {
     const handle = await openLiveTerminal(page, { mobile: true });
     const row = ["Escape", "Tab", "Paste from clipboard"];

@@ -2,7 +2,7 @@
 
 import type { ComponentProps, RefObject } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, renderHook, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { LiveTerminalView } from "../LiveTerminalView";
 import { makeSession } from "./fixtures";
 import type { SessionResponse } from "../../lib/types";
@@ -13,7 +13,6 @@ import { JOYSTICK_FIRST_REPEAT_MS } from "../../lib/arrowJoystick";
 import { bindHiddenInput } from "../../lib/mobileKeyboardProxy";
 import { MobileKeyBarContext, type MobileKeyBar } from "../../lib/mobileKeyBar";
 import { stubMatchMedia } from "../../hooks/__tests__/fixtures";
-import { useTerminalInput } from "../live-terminal/useTerminalInput";
 
 const live = vi.hoisted(() => ({ connected: true, isOwner: true, frame: null as unknown, sent: [] as string[] }));
 vi.mock("../../hooks/useLiveTerminal", () => ({
@@ -866,51 +865,6 @@ describe("LiveTerminalView Ctrl while typing", () => {
       expect(still.getAttribute("aria-pressed"), "saved Ctrl in Always mode").toBe("true");
     } finally {
       localStorage.removeItem("aoe-web-settings");
-    }
-  });
-
-  it("sends Tab and Shift+Tab from the terminal input and leaves focus there", async () => {
-    render(<LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />);
-    fireEvent.click(await screen.findByRole("button", { name: TYPE }));
-    const input = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Live terminal input" });
-    expect(document.activeElement).toBe(input);
-    const ctrl = screen.getByRole("button", { name: "Ctrl" });
-    // Same handler MobileLiveTerminal attaches. Both chords are sent, so focus stays on the input.
-    const sent: string[] = [];
-    const { result, unmount } = renderHook(() =>
-      useTerminalInput({
-        active: true,
-        inputRef: { current: input },
-        ctrlActiveRef: { current: false },
-        clearCtrl: () => {},
-        sendData: (data) => {
-          sent.push(data);
-          return true;
-        },
-        sendPaste: () => true,
-        uploadPastedImage: async () => null,
-        captureWriteAdmission: () => () => true,
-        onTabEscape: () => false,
-      }),
-    );
-    const onKeyDown = (event: Event) => result.current.onKeyDown(event as KeyboardEvent);
-    input.addEventListener("keydown", onKeyDown);
-    try {
-      for (const [shiftKey, data] of [
-        [false, "\t"],
-        [true, "\x1b[Z"],
-      ] as const) {
-        const event = new KeyboardEvent("keydown", { key: "Tab", shiftKey, bubbles: true, cancelable: true });
-        input.dispatchEvent(event);
-        expect(event.defaultPrevented, shiftKey ? "Shift+Tab" : "Tab").toBe(true);
-        expect(document.activeElement, shiftKey ? "Shift+Tab" : "Tab").toBe(input);
-        expect(sent.at(-1), shiftKey ? "Shift+Tab" : "Tab").toBe(data);
-        expect(ctrl.isConnected, shiftKey ? "Shift+Tab" : "Tab").toBe(true);
-      }
-      expect(document.activeElement).not.toBe(ctrl);
-    } finally {
-      input.removeEventListener("keydown", onKeyDown);
-      unmount();
     }
   });
 
