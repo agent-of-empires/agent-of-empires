@@ -1485,6 +1485,70 @@ describe("ProfilesSection", () => {
     expect((api.getByLabelText("New Profile name") as HTMLInputElement).value).toBe("main");
   });
 
+  it("keeps a newer Create's error when an older Create fails after it", async () => {
+    let failed: () => void = () => {};
+    const others = fetchSpy.getMockImplementation()!;
+    fetchSpy.mockImplementation((input, init) => {
+      if (String(input) !== "/api/profiles" || init?.method !== "POST") return others(input, init);
+      const { name } = JSON.parse(init.body as string) as { name: string };
+      if (name === "main") return Promise.resolve(jsonResponse({ error: "exists" }, 409));
+      return new Promise((resolve) => (failed = () => resolve(jsonResponse({ error: "boom" }, 500))));
+    });
+    const api = await mountAndSelectWork();
+    fireEvent.click(api.getByRole("button", { name: "New Profile" }));
+    const field = api.getByLabelText("New Profile name");
+    fireEvent.change(field, { target: { value: "clients" } });
+    fireEvent.click(api.getByRole("button", { name: "Create" }));
+    await expectBody("/api/profiles", "POST", { name: "clients" });
+    // Typing clears the error, so the row records every error the page shows from here on rather than reading it
+    // after the gate below. Main's own error is recorded too, which shows the recording works.
+    const shown = new Set<string>();
+    const record = () => {
+      for (const text of ["Couldn't create main.", "Couldn't create clients."]) {
+        if (api.queryByText(text)) shown.add(text);
+      }
+    };
+    const watch = new MutationObserver(record);
+    watch.observe(document.body, { subtree: true, childList: true, characterData: true });
+    fireEvent.change(field, { target: { value: "main" } });
+    fireEvent.click(api.getByRole("button", { name: "Create" }));
+    await waitFor(() => api.getByText("Couldn't create main."));
+    await act(async () => failed());
+    // Create clients is accepted again only once its first request has finished, failure handling included; until
+    // then, and while the new one is out, a click is ignored.
+    fireEvent.change(field, { target: { value: "clients" } });
+    await waitFor(() => {
+      fireEvent.click(api.getByRole("button", { name: "Create" }));
+      expect(calls("/api/profiles", "POST")).toHaveLength(3);
+    });
+    await act(async () => {});
+    if (watch.takeRecords().length) record();
+    watch.disconnect();
+    expect(calls("/api/profiles", "POST")).toHaveLength(3);
+    expect(shown.has("Couldn't create main.")).toBe(true);
+    expect(shown.has("Couldn't create clients.")).toBe(false);
+  });
+
+  it("closes the form when a Create sent twice while it is out succeeds", async () => {
+    let created: () => void = () => {};
+    const others = fetchSpy.getMockImplementation()!;
+    fetchSpy.mockImplementation((input, init) => {
+      if (String(input) !== "/api/profiles" || init?.method !== "POST") return others(input, init);
+      return new Promise((resolve) => (created = () => resolve(jsonResponse({ ok: true }))));
+    });
+    const api = await mountAndSelectWork();
+    fireEvent.click(api.getByRole("button", { name: "New Profile" }));
+    fireEvent.change(api.getByLabelText("New Profile name"), { target: { value: "clients" } });
+    fireEvent.click(api.getByRole("button", { name: "Create" }));
+    await expectBody("/api/profiles", "POST", { name: "clients" });
+    fireEvent.click(api.getByRole("button", { name: "Create" }));
+    expect(calls("/api/profiles", "POST")).toHaveLength(1);
+    profileList = [...TWO_PROFILES, { name: "clients", is_default: false, description: "" }];
+    await act(async () => created());
+    await waitFor(() => within(profilesGroup(api)).getByRole("button", { name: "clients" }));
+    await waitFor(() => expect(api.queryByLabelText("New Profile name")).toBeNull());
+  });
+
   it("opens a Profile once on a phone when it is tapped twice while a save holds the pick", async () => {
     profileList = [...TWO_PROFILES, { name: "qa", is_default: false, description: "" }];
     let release: () => void = () => {};

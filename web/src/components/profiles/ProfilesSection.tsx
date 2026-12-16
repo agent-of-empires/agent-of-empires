@@ -293,12 +293,15 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs, editTabsError =
     if (trimmed === from) return closeInput();
     const invalid = validateProfileName(trimmed);
     if (invalid) return setError(invalid);
-    // A submission that finishes after a newer one leaves the form, and its error, to that one.
-    const mine = ++submission.current;
-    await once(from !== null ? `rename:${from}` : `create:${trimmed}`, () =>
-      leave(from !== null ? `${refusedSave(from)}wasn't renamed.` : stillOpen(), async (here) => {
+    await once(from !== null ? `rename:${from}` : `create:${trimmed}`, () => {
+      // A submission that finishes after a newer one leaves the form, and its error, to that one. Only an accepted
+      // submission counts, so an ignored repeat doesn't take the form from the one still out.
+      const mine = ++submission.current;
+      return leave(from !== null ? `${refusedSave(from)}wasn't renamed.` : stillOpen(), async (here) => {
         if (!(await (from !== null ? renameProfile(from, trimmed) : createProfile(trimmed)))) {
-          return setError(from !== null ? `Couldn't rename ${from}.` : `Couldn't create ${trimmed}.`);
+          if (submission.current === mine)
+            setError(from !== null ? `Couldn't rename ${from}.` : `Couldn't create ${trimmed}.`);
+          return;
         }
         profileNamed(trimmed);
         if (from !== null) await onRenamed();
@@ -308,8 +311,8 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs, editTabsError =
         if (!here()) return;
         if (from === null) openDetail(trimmed);
         else if (named) openDetail(trimmed, true);
-      }),
-    );
+      });
+    });
   };
 
   // The description belongs to the Profile going away, so its outcome doesn't stop the delete.
