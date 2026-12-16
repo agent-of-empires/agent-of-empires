@@ -228,15 +228,24 @@ pub struct SessionRowLink {
 }
 
 /// Openable http(s) links from the Session's row-badge and row-column entries,
-/// in snapshot order and deduplicated by URL. Item links replace a top-level
-/// link, matching the web's badge link resolution.
-pub fn session_row_links(snapshot: &UiSnapshot, session_id: &str) -> Vec<SessionRowLink> {
+/// in snapshot order and deduplicated by URL. `eligible` filters publishers
+/// before deduplication so an ineligible entry cannot hide another plugin's
+/// link. Item links replace a top-level link, matching the web's badge link
+/// resolution.
+pub fn session_row_links(
+    snapshot: &UiSnapshot,
+    session_id: &str,
+    eligible: impl Fn(&str) -> bool,
+) -> Vec<SessionRowLink> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for entry in &snapshot.entries {
         if entry.session_id.as_deref() != Some(session_id)
             || !matches!(entry.slot, UiSlot::RowBadge | UiSlot::RowColumn)
         {
+            continue;
+        }
+        if !eligible(&entry.plugin_id) {
             continue;
         }
         let mut push = |href: Option<&Value>, label: Option<&Value>| {
@@ -1040,9 +1049,10 @@ mod tests {
     fn session_row_links_reads_badges_and_columns_for_exact_session() {
         let snap = snapshot(
             json!([
+                {"plugin_id":"no-open","slot":"row-badge","id":"denied","session_id":"s1","payload":{"text":"hidden","href":"https://example.test/pr/1"}},
                 {"plugin_id":"gh","slot":"row-badge","id":"pr","session_id":"s1","payload":{"items":[
                     {"text":"\u{21c4}","href":"https://example.test/pr/1","tooltip":"PR #1"},
-                    {"text":"\u{2713}","href":"https://example.test/pr/1"},
+                    {"text":"\u{2713}","href":"https://example.test/pr/2"},
                     {"text":"bad","href":"javascript:alert(1)"}
                 ]}},
                 {"plugin_id":"linear","slot":"row-column","id":"issue","session_id":"s1","payload":{"text":"In Progress","href":"https://example.test/issue/2","tooltip":"ENG-42"}},
@@ -1051,7 +1061,7 @@ mod tests {
             ]),
             json!([]),
         );
-        let got: Vec<_> = session_row_links(&snap, "s1")
+        let got: Vec<_> = session_row_links(&snap, "s1", |plugin_id| plugin_id != "no-open")
             .into_iter()
             .map(|link| (link.plugin_id, link.url, link.label))
             .collect();
@@ -1062,6 +1072,11 @@ mod tests {
                     "gh".to_string(),
                     "https://example.test/pr/1".to_string(),
                     "PR #1".to_string()
+                ),
+                (
+                    "gh".to_string(),
+                    "https://example.test/pr/2".to_string(),
+                    "\u{2713}".to_string()
                 ),
                 (
                     "linear".to_string(),

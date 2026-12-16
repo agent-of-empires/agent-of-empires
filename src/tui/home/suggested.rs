@@ -13,6 +13,8 @@ pub(super) struct SessionSourceLink {
     pub provider: String,
     /// The record's own label from a plugin status item, empty for a suggestion source.
     pub label: String,
+    /// The plugin that published a row status link, `None` for a suggestion source.
+    pub plugin_id: Option<String>,
     pub url: String,
 }
 
@@ -196,30 +198,50 @@ impl HomeView {
                 links.push(SessionSourceLink {
                     provider: self.suggestions_feed.provider_label(&origin.provider_id),
                     label: String::new(),
+                    plugin_id: None,
                     url: url.to_owned(),
                 });
             }
         }
         let registry = crate::plugin::registry();
-        for link in crate::tui::plugin_ui::session_row_links(&self.plugin_ui.snapshot, &inst.id) {
-            let can_open = registry.get(&link.plugin_id).is_some_and(|plugin| {
+        let can_open = |plugin_id: &str| {
+            registry.get(plugin_id).is_some_and(|plugin| {
                 plugin.active()
                     && plugin
                         .manifest
                         .capabilities
                         .iter()
                         .any(|capability| capability.as_str() == "browser_open")
-            });
-            if !can_open || !seen.insert(link.url.clone()) {
+            })
+        };
+        for link in
+            crate::tui::plugin_ui::session_row_links(&self.plugin_ui.snapshot, &inst.id, can_open)
+        {
+            if !seen.insert(link.url.clone()) {
                 continue;
             }
             links.push(SessionSourceLink {
                 provider: self.plugin_source_label(&link.plugin_id),
                 label: crate::tui::suggestions::plain_line(&link.label),
+                plugin_id: Some(link.plugin_id),
                 url: link.url,
             });
         }
         links
+    }
+
+    /// Whether `url` is still an associated-record link of the selected
+    /// Session, published by `plugin_id` when that names a plugin.
+    pub(super) fn source_link_is_current(&self, url: &str, plugin_id: Option<&str>) -> bool {
+        let Some(id) = self.selected_session.as_deref() else {
+            return false;
+        };
+        let Some(inst) = self.get_instance(id) else {
+            return false;
+        };
+        self.session_source_links(inst)
+            .iter()
+            .any(|link| link.url == url && link.plugin_id.as_deref() == plugin_id)
     }
 
     /// Display name for a plugin's row status links, sanitized for one line.
@@ -252,13 +274,20 @@ impl HomeView {
                 } else {
                     link.label.as_str()
                 };
+                let payload = match link.plugin_id {
+                    Some(plugin_id) => PaletteAction::OpenPluginLink {
+                        plugin_id,
+                        url: link.url,
+                    },
+                    None => PaletteAction::OpenLink(link.url),
+                };
                 PaletteCommand {
                     id: "open-session-source",
                     title: format!("Open in {}: {}", link.provider, detail),
                     group: PaletteGroup::Actions,
                     keywords: vec!["open", "link", "source", "record", "browser", "session"],
                     hotkey: String::new(),
-                    payload: PaletteAction::OpenLink(link.url),
+                    payload,
                 }
             })
             .collect()

@@ -1331,6 +1331,7 @@ fn open_in_source_is_offered_for_a_session_started_from_a_suggestion() {
             .with_source_links([(
                 "Open in GitHub".to_string(),
                 "https://example.test/record".to_string(),
+                None,
             )]),
         );
         env.view
@@ -1378,11 +1379,13 @@ fn open_in_source_is_offered_for_plugin_row_status_links() {
         .set_snapshot_for_test(snapshot(1, &[]));
     env.view.plugin_ui.snapshot = serde_json::from_value(serde_json::json!({
         "entries": [
+            {"plugin_id":"no-open","slot":"row-badge","id":"secret","session_id": id,
+             "payload":{"text":"x","href":"https://example.test/pr/42"}},
             {"plugin_id":"gh","slot":"row-badge","id":"pr","session_id": id,
              "payload":{"items":[{"text":"⇄","href":"https://example.test/pr/42","tooltip":"PR #42"}]}},
             {"plugin_id":"linear","slot":"row-column","id":"issue","session_id": id,
              "payload":{"text":"In Progress","href":"https://example.test/issue/7","tooltip":"ENG-7"}},
-            {"plugin_id":"no-open","slot":"row-badge","id":"secret","session_id": id,
+            {"plugin_id":"no-open","slot":"row-badge","id":"secret-2","session_id": id,
              "payload":{"text":"x","href":"https://example.test/no-open"}}
         ],
         "notifications": []
@@ -1394,14 +1397,14 @@ fn open_in_source_is_offered_for_plugin_row_status_links() {
     assert_eq!(commands[0].title, "Open in GitHub: PR #42");
     assert!(matches!(
         commands[0].payload,
-        crate::tui::dialogs::PaletteAction::OpenLink(ref url)
-            if url == "https://example.test/pr/42"
+        crate::tui::dialogs::PaletteAction::OpenPluginLink { ref plugin_id, ref url }
+            if plugin_id == "gh" && url == "https://example.test/pr/42"
     ));
     assert_eq!(commands[1].title, "Open in Linear: ENG-7");
     assert!(matches!(
         commands[1].payload,
-        crate::tui::dialogs::PaletteAction::OpenLink(ref url)
-            if url == "https://example.test/issue/7"
+        crate::tui::dialogs::PaletteAction::OpenPluginLink { ref plugin_id, ref url }
+            if plugin_id == "linear" && url == "https://example.test/issue/7"
     ));
 
     let opened = recorded_opens(|| {
@@ -1418,10 +1421,12 @@ fn open_in_source_is_offered_for_plugin_row_status_links() {
                 (
                     "Open in GitHub: PR #42".to_string(),
                     "https://example.test/pr/42".to_string(),
+                    Some("gh".to_string()),
                 ),
                 (
                     "Open in linear: ENG-7".to_string(),
                     "https://example.test/issue/7".to_string(),
+                    Some("linear".to_string()),
                 ),
             ]),
         );
@@ -1429,6 +1434,35 @@ fn open_in_source_is_offered_for_plugin_row_status_links() {
             .dispatch_context_menu_action(crate::tui::dialogs::ContextMenuAction::OpenSource(1));
     });
     assert_eq!(opened, ["https://example.test/issue/7"]);
+
+    env.view.plugin_ui.snapshot = serde_json::from_value(serde_json::json!({
+        "entries": [],
+        "notifications": []
+    }))
+    .unwrap();
+    let opened = recorded_opens(|| {
+        env.view.context_menu = Some(
+            crate::tui::dialogs::ContextMenuDialog::for_session(
+                (0, 0),
+                false,
+                None,
+                None,
+                false,
+                None,
+            )
+            .with_source_links([(
+                "Open in linear: ENG-7".to_string(),
+                "https://example.test/issue/7".to_string(),
+                Some("linear".to_string()),
+            )]),
+        );
+        env.view
+            .dispatch_context_menu_action(crate::tui::dialogs::ContextMenuAction::OpenSource(0));
+    });
+    assert!(
+        opened.is_empty(),
+        "a removed plugin publication must not open"
+    );
 }
 
 #[test]

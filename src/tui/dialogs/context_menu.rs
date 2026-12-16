@@ -71,6 +71,11 @@ impl ContextMenuAction {
     }
 }
 
+struct ContextSourceLink {
+    url: String,
+    plugin_id: Option<String>,
+}
+
 pub struct SessionMenuTarget {
     pub id: String,
     pub profile: String,
@@ -92,7 +97,7 @@ pub struct ContextMenuDialog {
     /// The session whose row opened the menu, which the reach row acts on.
     reach_target: Option<String>,
     /// The associated records `OpenSource` can open, in menu order.
-    source_urls: Vec<String>,
+    source_links: Vec<ContextSourceLink>,
     /// First visible item, adjusted on render to keep the highlight visible.
     scroll: usize,
 }
@@ -223,12 +228,15 @@ impl ContextMenuDialog {
         self
     }
 
-    /// Adds rows that open the Session's associated records. Each pair is
-    /// `(label, url)`.
-    pub fn with_source_links(mut self, links: impl IntoIterator<Item = (String, String)>) -> Self {
-        for (label, url) in links {
-            let index = self.source_urls.len();
-            self.source_urls.push(url);
+    /// Adds rows that open the Session's associated records. Each entry is
+    /// `(label, url, publisher plugin id)`.
+    pub fn with_source_links(
+        mut self,
+        links: impl IntoIterator<Item = (String, String, Option<String>)>,
+    ) -> Self {
+        for (label, url, plugin_id) in links {
+            let index = self.source_links.len();
+            self.source_links.push(ContextSourceLink { url, plugin_id });
             self.items
                 .push((ContextMenuAction::OpenSource(index), label));
         }
@@ -274,7 +282,14 @@ impl ContextMenuDialog {
     }
 
     pub fn source_url(&self, index: usize) -> Option<&str> {
-        self.source_urls.get(index).map(String::as_str)
+        self.source_links.get(index).map(|link| link.url.as_str())
+    }
+
+    /// The record at `index` and the plugin that published it, if any.
+    pub fn source_link(&self, index: usize) -> Option<(&str, Option<&str>)> {
+        self.source_links
+            .get(index)
+            .map(|link| (link.url.as_str(), link.plugin_id.as_deref()))
     }
 
     pub fn is_read_only_session_menu(&self) -> bool {
@@ -371,7 +386,7 @@ impl ContextMenuDialog {
             last_area: Rect::default(),
             session_target: None,
             reach_target: None,
-            source_urls: Vec::new(),
+            source_links: Vec::new(),
             scroll: 0,
         }
     }
@@ -632,6 +647,7 @@ mod tests {
                 (
                     format!("Open in Plugin: item {i}"),
                     format!("https://example.test/{i}"),
+                    None,
                 )
             })
             .collect();
@@ -671,14 +687,24 @@ mod tests {
             (
                 "Open in GitHub".to_string(),
                 "https://example.test/record".to_string(),
+                None,
             ),
             (
                 "Open in Linear: ENG-1".to_string(),
                 "https://example.test/linear/1".to_string(),
+                Some("linear".to_string()),
             ),
         ]);
         assert_eq!(menu.source_url(0), Some("https://example.test/record"));
+        assert_eq!(
+            menu.source_link(0),
+            Some(("https://example.test/record", None))
+        );
         assert_eq!(menu.source_url(1), Some("https://example.test/linear/1"));
+        assert_eq!(
+            menu.source_link(1),
+            Some(("https://example.test/linear/1", Some("linear")))
+        );
         assert_eq!(menu.source_url(2), None);
         let items = menu.items_for_test();
         assert_eq!(

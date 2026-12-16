@@ -344,6 +344,16 @@ impl HomeView {
     /// host terminal can't; over SSH nothing opens, so the URL is copied via
     /// OSC 52 instead.
     pub(in crate::tui) fn open_link(&mut self, url: &str) {
+        self.open_link_with_fallback(url, true);
+    }
+
+    /// Open a Session's associated record without copying plugin-provided text
+    /// to the clipboard when no browser opens it.
+    pub(in crate::tui) fn open_record_link(&mut self, url: &str) {
+        self.open_link_with_fallback(url, false);
+    }
+
+    fn open_link_with_fallback(&mut self, url: &str, copy_on_failure: bool) {
         let opened = if crate::util::is_http_url(url) {
             crate::util::open_url::open_url(url)
         } else if crate::util::is_openable_link(url, &self.preview_link_prefixes) {
@@ -360,10 +370,11 @@ impl HomeView {
         };
         let status = match opened {
             Ok(()) => format!("opened {url}"),
-            Err(e) => {
+            Err(e) if copy_on_failure => {
                 crate::tui::clipboard::copy_to_clipboard(url);
                 format!("{e}; copied {url}")
             }
+            Err(e) => format!("{e}"),
         };
         self.flash_status(status);
     }
