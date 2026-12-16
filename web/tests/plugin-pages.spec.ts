@@ -755,9 +755,7 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(failed).toHaveCount(0, { timeout: 10_000 });
   });
 
-  test("on a page without split_view, openSession opens even an unloaded session's route", async ({
-    page,
-  }) => {
+  test("on a page without split_view, openSession opens even an unloaded session's route", async ({ page }) => {
     await mockApis(page, [{ ...PAGE, split_view: false }]);
     const headers = { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": "1" };
     await page.route(/\/api\/sessions\?state=untrashed$/, (r) =>

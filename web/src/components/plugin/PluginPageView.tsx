@@ -239,7 +239,8 @@ export function PluginPageView({
   const splitView = wide && !!page?.split_view && framed;
   const shown = splitView ? selectedSessionId : null;
   const [wantsMaximized, setMaximized] = useState(false);
-  const maximized = shown !== null && wantsMaximized;
+  const splitOpen = shown !== null;
+  const maximized = splitOpen && wantsMaximized;
   const selectionRef = useRef({ sessionId: shown, splitView });
   const openSessionRef = useRef<(id: string) => void>(navigateToSession);
   useEffect(() => {
@@ -267,8 +268,11 @@ export function PluginPageView({
   }, [shown, splitView]);
   // A split that closes with the focus inside leaves it on the body, so it goes back to the page.
   useEffect(() => {
-    if (shown === null && document.activeElement === document.body) frameRef.current?.focus();
-  }, [shown]);
+    if (!splitOpen) return;
+    return () => {
+      if (document.activeElement === document.body) frameRef.current?.focus();
+    };
+  }, [splitOpen]);
   // A page opened while the modes were unsettled, such as before /api/about answered, learns the new ones.
   useEffect(
     () => pushChangedModes(port, pushedModes, { readOnly, cityhall, pluginId, pageId, link: linkRef.current }),
@@ -520,10 +524,7 @@ function PageHeader({
   if (placement === "sidebar") {
     if (!slot) return null;
     return createPortal(
-      <span
-        className="min-w-0 max-w-80 truncate text-[13px] md:text-body font-medium text-text-primary"
-        title={title}
-      >
+      <span className="min-w-0 max-w-80 truncate text-[13px] md:text-body font-medium text-text-primary" title={title}>
         {title}
       </span>,
       slot,

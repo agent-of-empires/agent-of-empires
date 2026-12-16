@@ -186,14 +186,7 @@ test.describe("TopBar plugin strip", () => {
 
       for (const width of [1280, 1024, 800, 768]) {
         await p.setViewportSize({ width, height: 800 });
-        const row = [
-          back,
-          heading,
-          header.getByTestId("topbar-header-start"),
-          plusN,
-          ...(split ? panels : []),
-          more,
-        ];
+        const row = [back, heading, header.getByTestId("topbar-header-start"), plusN, ...(split ? panels : []), more];
         await expect(async () => {
           for (const part of row) await expect(part, `at ${width}px`).toBeInViewport({ ratio: 1, timeout: 500 });
           await expectSideBySide(...row);
