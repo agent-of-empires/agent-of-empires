@@ -127,6 +127,15 @@ describe("ThemeSwatchGrid", () => {
     expect(fetchResolvedTheme).toHaveBeenCalledWith("paint");
   });
 
+  it("fetches and paints a theme whose name holds a newline by its whole name", async () => {
+    mount(["line\nbreak", "solo"], "solo");
+    const box = Array.from(document.querySelectorAll<HTMLElement>("[data-theme-swatch]")).find(
+      (b) => b.dataset.themeSwatch === "line\nbreak",
+    )!;
+    await waitFor(() => expect(box.dataset.loading).toBeUndefined());
+    expect(fetchResolvedTheme.mock.calls.map(([name]) => name).sort()).toEqual(["line\nbreak", "solo"]);
+  });
+
   it("fetches a theme's colors once across renders and grids, and retries one that failed", async () => {
     const first = mount(["cache-a", "broken-cache"], "cache-a");
     await waitFor(() => expect(swatch("cache-a").dataset.loading).toBeUndefined());
