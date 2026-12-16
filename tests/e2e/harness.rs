@@ -681,7 +681,7 @@ last_seen_version = "{}"
     }
 
     /// Install the shared Node fake-ACP agent as the `fake-agent`, `claude`,
-    /// `claude-agent-acp`, and `aoe-agent` commands on PATH. The structured view
+    /// `claude-agent-acp`, and `aoe-agent` commands on PATH, and as the prebuilt adapters. The structured view
     /// supervisor resolves a tool key to its ACP command via `AgentRegistry`
     /// (`fake-agent` falls back to `claude-agent-acp`), so every name must
     /// point at the fake. `FAKE_ACP_SCRIPT` / `FAKE_ACP_DEBUG_LOG` are baked into the
@@ -749,6 +749,8 @@ last_seen_version = "{}"
                     .expect("chmod acp shim");
             }
         }
+        // aoe runs pinned adapters only from its own install or a prebuilt dir.
+        self.set_env("AOE_ACP_ADAPTERS_DIR", bin.as_os_str());
         self.extra_path_dirs.push(bin);
         self.set_env("FAKE_ACP_DEBUG_LOG", debug_log.as_os_str());
         self.set_env("AOE_ACP_RUNNER_SOCKET_TIMEOUT_MS", "60000");
@@ -768,6 +770,9 @@ last_seen_version = "{}"
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
                 .expect("chmod path command");
+        }
+        if agent_of_empires::acp::adapters::is_bundled(name) {
+            self.set_env("AOE_ACP_ADAPTERS_DIR", bin.as_os_str());
         }
         self.extra_path_dirs.push(bin.clone());
         bin

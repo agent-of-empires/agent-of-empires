@@ -182,9 +182,7 @@ pub(crate) fn inherited_host_env(profile: &str) -> Vec<(String, String)> {
     let config = super::config::profile_config::resolve_config_or_warn(
         &super::config::effective_profile(profile),
     );
-    let vars = std::env::vars_os()
-        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
-    let mut env = inherited_host_env_from(vars, config.session.inherit_host_environment);
+    let mut env = inherited_host_env_for(&config);
     // The agent starts before a client attaches, so tmux has no outer background to report
     // via OSC 11; agents such as OMP then fall back to `COLORFGBG`.
     if !env.iter().any(|(key, _)| key == "COLORFGBG") {
@@ -196,6 +194,13 @@ pub(crate) fn inherited_host_env(profile: &str) -> Vec<(String, String)> {
         ));
     }
     env
+}
+
+/// The Daemon's variables a launch under `config` inherits, before aoe adds its own.
+pub(crate) fn inherited_host_env_for(config: &super::Config) -> Vec<(String, String)> {
+    let vars = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
+    inherited_host_env_from(vars, config.session.inherit_host_environment)
 }
 
 fn colorfgbg_for(appearance: crate::tui::styles::ThemeAppearance) -> &'static str {

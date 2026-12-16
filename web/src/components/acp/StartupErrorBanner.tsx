@@ -4,7 +4,7 @@ import { useRespawnSession } from "../../hooks/useRespawnSession";
 import { fetchAgentInstallInfo, type AgentInstallInfo } from "../../lib/api";
 import { writeClipboard } from "../../lib/clipboard";
 import type { AcpWorkerState } from "../../lib/types";
-import type { StartupCause } from "../../lib/acpTypes";
+import type { AdapterUnavailableReason, StartupCause } from "../../lib/acpTypes";
 import { SandboxLoginDialog } from "../SandboxLoginDialog";
 import { splitInstallHint, startupErrorCause, useAdapterInstall } from "./adapterRecovery";
 import { BUTTON_INLINE, BUTTON_SECONDARY_SM } from "../../lib/surfaces";
@@ -24,6 +24,43 @@ const RETRY = (
 const STOP_FENCE = /\(aoe acp stop\)/;
 
 /** Copy for the failures a reinstall won't fix, keyed off the message text. */
+/** The fix for each `adapter_unavailable` reason; none of them is an npm install. */
+function unavailableRemediation(adapter: string, reason: AdapterUnavailableReason) {
+  const doctor = <Code>aoe acp doctor --fix --adapter {adapter}</Code>;
+  switch (reason) {
+    case "auto_install_off":
+      return (
+        <>
+          AoE's copy of <Code>{adapter}</Code> isn't installed, and <Code>acp.auto_install_adapters</Code> is off. Run{" "}
+          {doctor} where the Daemon runs, or turn the setting on, then Retry.
+        </>
+      );
+    case "not_in_adapters_dir":
+      return (
+        <>
+          <Code>{adapter}</Code> isn't in <Code>AOE_ACP_ADAPTERS_DIR</Code>, which replaces AoE's own installs. Add it
+          there, or unset the variable, then Retry.
+        </>
+      );
+    case "node_too_old":
+      return (
+        <>
+          <Code>{adapter}</Code> needs a newer Node than the Daemon found. Run {doctor} where the Daemon runs, which
+          downloads one, then Retry.
+        </>
+      );
+    case "node_override_too_old":
+      return (
+        <>
+          <Code>{adapter}</Code> needs a newer Node than <Code>AOE_ACP_NODE</Code> points at. Point it at a newer Node
+          or unset it, then Retry.
+        </>
+      );
+    default:
+      return null;
+  }
+}
+
 function specificRemediation(
   message: string,
   agent: string | undefined,
@@ -65,27 +102,6 @@ function specificRemediation(
         <Code>config.toml</Code> and restart <Code>aoe serve</Code>, or free a slot by deleting an existing structured
         view session or switching one to the tmux view. Reinstalling the adapter won't help; the adapter is fine, the
         cap is the limit.
-      </>
-    );
-  }
-  // The Daemon refuses a stale bundled copy or one its Node can't run; npm can't fix either.
-  // Both match the Display of `unresolved_adapter_spawn_error` (src/acp/acp_client/errors.rs).
-  const stale = /bundled ACP adapter `([^`]+)` predates this aoe build/.exec(message);
-  if (stale) {
-    return (
-      <>
-        aoe's bundled copy of the ACP adapter is older than this aoe build, so the Daemon won't run it. Run{" "}
-        <Code>aoe acp doctor --fix --adapter {stale[1]}</Code> where the Daemon runs, then click <strong>Retry</strong>.
-      </>
-    );
-  }
-  const oldNode = /needs Node (\S+) or newer to run its sources; found (.+?)\. Upgrade/.exec(message);
-  if (oldNode) {
-    return (
-      <>
-        The ACP adapter needs Node {oldNode[1]} or newer, and the Daemon found <Code>{oldNode[2]}</Code>. Upgrade Node,
-        or point <Code>AOE_ACP_NODE</Code> at a newer one, then click <strong>Retry</strong>. Reinstalling the adapter
-        won't help.
       </>
     );
   }
@@ -218,14 +234,30 @@ export function StartupErrorBanner({
   }, [sessionId, infoRequest]);
 
   const name = info?.display_name ?? AGENT_IN_MESSAGE.exec(message)?.[1] ?? "The agent";
+  // aoe installs a pinned adapter itself, so these causes name the fix instead of an npm install.
+  const pinned =
+    cause?.kind === "agent_cli_missing" ? (
+      <>
+        {cause.agent} isn't installed where the Daemon runs. Its ACP adapter drives the {cause.agent} CLI, so install it
+        there, then Retry.
+      </>
+    ) : cause?.kind === "adapter_setup_failed" ? (
+      <>
+        AoE couldn't install its copy of <Code>{cause.adapter}</Code>. Retry; if it fails again, run{" "}
+        <Code>aoe acp doctor --fix --adapter {cause.adapter}</Code> where the Daemon runs.
+      </>
+    ) : cause?.kind === "adapter_unavailable" ? (
+      unavailableRemediation(cause.adapter, cause.reason)
+    ) : null;
   const specific = loginCase
     ? null
-    : specificRemediation(
+    : (pinned ??
+      specificRemediation(
         message,
         info?.agent ?? AGENT_IN_MESSAGE.exec(message)?.[1],
         name,
         info ? info.sandboxed === true : undefined,
-      );
+      ));
   const canInstall = !loginCase && !specific && info?.install_allowed === true && info.npm_installable;
   const busy = retryState === "retrying" || install.state === "installing";
 

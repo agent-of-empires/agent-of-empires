@@ -126,6 +126,18 @@ describe("service worker push handler (#2491)", () => {
     expect(showNotification.mock.calls[0][1].tag).toBe(APPROVAL_TAG);
   });
 
+  // Tags are per request. A clear for a resolved request carries a higher seq, but
+  // must not suppress a still-pending request's delayed notify under its own tag.
+  it("keeps a pending request's notify after another request's clear", async () => {
+    const { handlers, showNotification } = loadSw();
+    const pendingTag = "acp-approval-s1:a";
+    const answeredTag = "acp-approval-s1:b";
+    await dispatchPush(handlers, { kind: "clear", tag: answeredTag, seq: 10 });
+    await dispatchPush(handlers, { kind: "notify", title: "still pending", tag: pendingTag, seq: 1 });
+    expect(showNotification).toHaveBeenCalledTimes(1);
+    expect(showNotification.mock.calls[0][1].tag).toBe(pendingTag);
+  });
+
   it("on Apple shows a stale notify under its own tag and closes it, so the push is not silent", async () => {
     const { handlers, showNotification, getNotifications, getSubscription } = loadSw();
     getSubscription.mockResolvedValue({ endpoint: "https://web.push.apple.com/QGuQ" });

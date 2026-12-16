@@ -8,7 +8,7 @@ A manifest carries two independent version axes.
 
 | Key | Meaning |
 |---|---|
-| `api_version` | The manifest *schema* version. The current schema is `45`. The host rejects a manifest whose `api_version` is newer than it supports. |
+| `api_version` | The manifest *schema* version. The current schema is `46`. The host rejects a manifest whose `api_version` is newer than it supports. |
 | `aoe_version` | A semver requirement on the *host app* version, e.g. `">=1.11.0, <2.0.0"`. The host refuses to install, and skips loading, a plugin whose requirement excludes the running version. Optional; requires `api_version >= 4`. |
 
 Each key below notes the `api_version` it needs. Target the newest schema your plugin uses, and set `aoe_version` to the host range you have tested.
@@ -21,7 +21,7 @@ Schema 44 adds the page input hints `input.touch`, `input.key`, and `input.focus
 id = "dev.example.my-plugin"
 name = "My Plugin"
 version = "0.1.0"
-api_version = 45
+api_version = 46
 aoe_version = ">=1.11.0, <2.0.0"
 description = "What the plugin does."
 capabilities = ["runtime.worker"]
@@ -32,7 +32,7 @@ capabilities = ["runtime.worker"]
 | `id` | string | yes | Plugin id (see [Plugin id](#plugin-id)). Namespaces config, events, and action names. |
 | `name` | string | yes | Human-readable display name. |
 | `version` | string | yes | Semantic version of the plugin. |
-| `api_version` | integer | yes | Manifest schema version, `1` to `45`. |
+| `api_version` | integer | yes | Manifest schema version, `1` to `46`. |
 | `description` | string | no | Shown in plugin listings. Defaults to empty. |
 | `aoe_version` | string | no | Host-app semver requirement. Requires `api_version >= 4`. |
 | `capabilities` | array of string | no | Runtime grants the worker needs (see [Capabilities](#capabilities)). A manifest with `[runtime]` must declare `runtime.worker`. Static contributions need none; provider-native agent status and replies require `session.integration`. |
@@ -40,14 +40,14 @@ capabilities = ["runtime.worker"]
 | `screenshots` | array | no | Up to 8. Requires `api_version >= 5`. See [Screenshots](#screenshots). |
 | `suggestions` | table | no | Suggested-session sources the worker publishes. Requires `api_version >= 23` and `runtime.worker`. See [Suggested sessions](#suggested-sessions). |
 | `setting_defaults` | table | no | Overrides for core host settings, keyed by canonical path (e.g. `"theme.idle_decay_minutes"`). Resolution is user value, then plugin override, then core default. |
-| `agent_integrations` | array of tables | no | Agent tools may declare provider-native communication or optional launch metadata. Requires `api_version >= 19`; the launch, detection, and reply-fallback extensions require API 21, the session-id capture extension requires API 22, and the `hooks` and `trust` tables require API 28, the ready-markers extension requires API 31, `display_name` and `icon` require API 33, the extension-sidecar capture backend requires API 34, `profile` requires API 35, the blocked-markers extension requires API 36, the `acp` table requires API 37 and `acp.agent.provide`, `profile`'s `free_text_options` requires API 38, `detection.pane` requires API 39, `launch.env` requires API 40, and `acp.adapter_args` requires API 42, each with a host implementing them. Provider-native status and replies require `session.integration`. |
+| `agent_integrations` | array of tables | no | Agent tools may declare provider-native communication or optional launch metadata. Requires `api_version >= 19`; the launch, detection, and reply-fallback extensions require API 21, the session-id capture extension requires API 22, and the `hooks` and `trust` tables require API 28, the ready-markers extension requires API 31, `display_name` and `icon` require API 33, the extension-sidecar capture backend requires API 34, `profile` requires API 35, the blocked-markers extension requires API 36, the `acp` table requires API 37 and `acp.agent.provide`, `profile`'s `free_text_options` requires API 38, `detection.pane` requires API 39, `launch.env` requires API 40, and `acp.adapter_args` requires API 42, and `extension` requires API 46, each with a host implementing them. Provider-native status and replies require `session.integration`. |
 | `provider_calls` | array of tables | no | Worker methods the host can call on request. Requires `api_version >= 30`, a `[runtime]` and `runtime.worker`. See [Provider calls](#provider-calls-api_version--30). |
 
 ## Agent integrations
 
 Provider-native integrations connect a plugin to status and prompt replies for a terminal agent, separately from ACP and worker RPCs. The host owns session creation, approvals, and lifecycle. The user chooses each response; declaring an integration does not approve tools automatically.
 
-An agent integration declares an optional launch command for an agent tool. Active plugins with a command contribute that tool to AoE's agent picker and CLI when its name is unique across plugin declarations and does not match a configured custom agent. Built-in names and aliases retain precedence under AoE's case-insensitive substring resolver, so a plugin tool containing any such token is omitted from the catalog and a warning names the plugin ID and tool.
+An agent integration declares an optional launch command for an agent tool. Active plugins with a command contribute that tool to AoE's agent picker and CLI when its name is unique across plugin declarations and does not match a configured custom agent. Built-in names and aliases retain precedence under AoE's case-insensitive substring resolver, so a plugin tool containing any such token is omitted from the catalog and a warning names the plugin ID and tool. `aoe add` and a project's default tool also accept a plugin tool's executable or launch alias when only one tool has it; a tool's own name wins over another tool's executable or alias.
 
 Available plugin agents can be selected with `session.default_tool`. Discovery checks the executable after leading `NAME=value` assignments, using the process PATH and then the user's login shell without running the agent command or its arguments.
 
@@ -149,6 +149,7 @@ The example's `detection` requires `session.integration` in the manifest's capab
 - `detection.mode = "native_only"` requires `session.integration`; the integration owns status rather than falling back to pane parsing when a report is missing or invalid. A sandboxed session is the exception: its reports arrive through the bind-mounted hook directory, which a container built before that mount existed, or a provider that has not written yet, leaves empty, so a missing or invalid report keeps pane detection rather than an owned `Unknown`. A pane that has ended is the other exception, and it holds in both modes and inside a sandbox too: the session reads `Error` rather than an owned `Unknown` or a `detection.pane` verdict. Pane rules are rejected with this mode, because it says the report alone decides.
 - `detection.mode = "native_or_pane"` (`api_version >= 39`) keeps a report's status when one describes the session and otherwise decides from the pane through `detection.pane`. It is what keeps an active integration's session readable while its report is missing, stale, or invalid, including before the first report arrives. The rules are installed with the plugin and withdrawn with it, so a session whose plugin is disabled or removed falls back to the host's own detector for that tool name, when it has one. A built-in agent the host still ships keeps its own detector, and a configured custom command of that name is a different program: neither reads through a declaration. Two active plugins claiming one command-bearing tool are an ambiguous claim, so neither one's rules are installed, whether or not the other declares any. A status the plugin writes through `hooks` decides ahead of these rules while the session holds a status integration, so the rules are the fallback for a session with no hook status. That precedence lapses for a `running` hook that has gone 900 seconds without another write, because a `running` write outlives an agent that exited mid-turn: the host reads the pane again then, even though the hook file is still there.
 - `detection.pane` holds at most 32 rules, applied in declaration order with the first match winning and no match reading `idle`, against the same ANSI-stripped capture configured status rules read. Each rule names `status` and exactly one of `contains` (a case-insensitive substring, 1 to 256 characters) or `regex` (Rust syntax, 1 to 256 bytes); anything else is rejected at install. It requires `mode = "native_or_pane"`, which in turn needs at least one rule and a `command`, the program those rules read.
+- `extension` declares agent-side extension files AoE installs, on the user's request, into the agent's own config directory. It requires `api_version >= 46` and holds `config_dir`, a relative directory under the home directory, an optional `config_dir_env_var` that relocates it, and 1 to 16 `files` of a plugin-relative `source` and a `target` under that directory. Both paths are relative, hold no `.` or `..` segment, and targets appear once each, do not contain another target, and do not differ only by case. It requires the entry's `command` and, like the other declarations, an approved and active plugin. Installation is opt-in and never a side effect of selecting an agent: the Daemon offers the extension once, when a Client first creates a Session for that tool, and the TUI, the web dashboard and `aoe add --interactive` ask it; the answer is recorded per plugin, tool and resolved config directory, and skip writes nothing. Every file AoE writes is recorded with its content hash and the directory it was written in, and an update, a later declaration or an uninstall touches only a file that still matches that hash in that directory; a target another tool wrote, or one AoE cannot read or verify, is left untouched and refuses the install before any file is written. AoE writes under the resolved directory, with symlinks already followed, so the record names the directory it really wrote into; writes and removals below it do not follow links. Uninstalling or removing the plugin removes the extension and keeps a file the user changed. A sandboxed Session is offered the files only when its sandbox mounts the agent's config directory, since that seed is how a host file reaches the container; an agent without that mount is not offered the install.
 - `session_id` declares that the plugin worker owns session-id capture for the tool, so the provider's store layout and wire formats stay in the plugin. It requires `api_version >= 22` and a manifest that declares a `[runtime]` worker. The declared worker reports what it captured with the `session.capture.set` RPC, taking `session_id` (the session to attribute) and `agent_session_id` (the provider's id) and requiring `session.write`. Only the plugin that owns the session's tool may report; any other caller gets `not_capture_owner`. The host applies the id through `persist_session_with_storage`, the guarded observation path the pollers use, and answers `applied = false` with one of three reasons: `pinned` (the row pins a different conversation for its next launch), `owned_elsewhere` (another session durably owns the id), or `stale` (the row changed since the host read it, or the id is capture-excluded).
 
 A report is not tied to a launch. The host mints no launch token and the call carries none, so it cannot tell which launch produced the id, and a report that arrives late for an earlier launch is applied to whatever the row holds at that moment, subject to the reasons above. A worker must report only the id its current launch produced and stop reporting once that launch is gone. The id is also stored without an execution binding, because the report names no execution to scope it to: peer ownership and capture excludes are then judged over the whole id namespace rather than a single conversation's store. Polling, with its launch-scoped generations, is what will close both gaps. `method` and `timeout_ms` are reserved for host-driven polling and are validated but not yet called by this host version: hosts do not poll the worker or enforce `timeout_ms`, so a plugin must not rely on them yet. When they are implemented, `method` will be the per-poll worker RPC that returns `session_id` with the generation it was captured for, and `timeout_ms` a per-call bound defaulting to 5000 and valid from 250 to 30000. Method names are dotted identifiers like `omp.session_id`. `launch_method` is accepted and validated but is not going to be called: launch detail is `launch.env` above, because a wrapper RPC would need a worker call inside a synchronous launch that a TUI launch cannot make. See [ADR 0008](https://github.com/agent-of-empires/agent-of-empires/blob/main/docs/adr/0008-agent-integrations-are-plugins.md).
@@ -278,6 +279,33 @@ sandbox = "yolo_only"
 - `trust.sandbox` is `always` or `yolo_only`; `yolo_only` writes the record only for a sandbox launched in Yolo mode. In a sandbox the host stages a per-session copy of the declared hooks file and trust file, so a declared agent needs no config mount of its own. A directory named by a `launch.container_env` entry for `config_dir_env_var` is where the container sees them, else the home directory. The staged files hold the AoE hooks and the trust record only; the host files are not copied. A sandbox write never follows a symlink. The staged directory lives as long as the session, so the agent's own files in it persist across relaunches. The staged trust file is reset when the declaration changes, so an entry written by an earlier declaration does not outlive it. The trust file is bind-mounted as one file, so an agent that replaces it by rename inside the container fails with `EBUSY`. On the host the trust record is written only when `session.pre_trust_agent_folders` is on, as for built-in agents.
 - Uninstalling AoE removes the hooks from the declared settings file, including one relocated by `session.agent_config_dir`, while the plugin is active. Hooks left behind by a plugin that was removed or disabled before the uninstall stay in place. Trust entries stay, as built-in ones do. Host trust entries written by an earlier declaration are not retired when the declaration changes.
 
+### Companion extension (API 46)
+
+`[agent_integrations.extension]` declares files an agent-side extension ships. The Daemon offers them the first time a Session uses that agent: accepting copies them into the Agent's config directory and records the answer, and a later plugin `version` offers an update when its files or config directory change. It requires `api_version >= 46`, a host that implements the key, and a nonblank `command`.
+
+The Daemon answers the offer at `GET /api/plugins/agent-extensions/offer` (`tool`, `profile`, optional `path`, `sandbox` and `inherited_tool`) and records the answer at `POST /api/plugins/agent-extensions/decision`. An empty `tool` lets the Daemon resolve the agent the Session will launch, as it does for creation. The TUI new-session flow, the web dashboard and `aoe add --interactive` all call these two endpoints, per [ADR 0003](adr/0003-local-transport-uds-service-and-disk-fallback.md) and [ADR 0004](adr/0004-cli-writes-through-the-daemon.md). The offer reads only. The decision re-checks the installed plugin and the offered `targets` it echoes, and refuses a changed offer or a target AoE did not install with `AoE-Error-Code: agent_extension_refused`. Another plugin operation holding the lock answers `AoE-Error-Code: agent_extension_busy`.
+
+```toml
+[agent_integrations.extension]
+config_dir = ".example/agent"
+config_dir_env_var = "EXAMPLE_CONFIG_DIR"
+
+[[agent_integrations.extension.files]]
+source = "extension/session-id.js"
+target = "extensions/session-id.js"
+```
+
+- `config_dir` is the Agent's config directory, relative to the home directory, which is the directory the Session already mounts. It holds only plain components and at most 256 bytes.
+- `config_dir_env_var` names the variable that relocates `config_dir` on the host. The name follows the shared variable-name rules; unlike `hooks.config_dir_env_var`, it needs no `launch.container_env` entry, and extension installation adds no sandbox mount.
+- `files` holds 1 to 16 entries. `source` is a path in the plugin tree and `target` is a path under the config directory. Both are relative, without `.` or `..` segments, and at most 256 bytes. A `target` may appear only once.
+- AoE records every file it writes with its SHA-256 and the directory it wrote into. It replaces or removes a file only while that record still owns the file's contents in that directory. A file the user changed, or one AoE never wrote, stays where it is.
+- `config_dir` is resolved with its symlinks followed, and the record keeps the resolved path. Writes and removals below that directory never follow a link.
+- An install refuses before it writes anything when a target exists that AoE did not install, or when a target exists that AoE cannot read or verify, such as a symlink or a directory. When such a target exists the offer is not made at all, and neither is an update offer, because the user manages that file.
+- Two active plugins declaring an extension for one `tool` make the offer ambiguous, so neither is offered and a warning names both.
+- A sandboxed session offers the extension only when its sandbox seeds every offered target, because that seed is how a host file reaches the container. An Agent whose directory the sandbox does not mount, or a target outside the mount's seeded paths, is not offered, per [ADR 0008](adr/0008-agent-integrations-are-plugins.md).
+- Each resolved config directory has its own record, because a profile can resolve `config_dir` differently. Declining the first offer is remembered for that directory, so the same install is not offered again there. Declining an update keeps the files AoE installed in that directory and remembers the declined version. A plugin version bump that ships the same files in the same directory needs no new answer.
+- Removing the plugin removes the files AoE recorded. The extension runs inside the Agent process and inherits that process's user and sandbox, as [ADR 0008](adr/0008-agent-integrations-are-plugins.md) describes.
+
 ### Report and reply files
 
 The provider writes `integration-<plugin id>.json` in the session's private hook directory, `/tmp/aoe-hooks-<effective uid>/<instance id>/`. A sandboxed session has only that one directory bind-mounted, at `/tmp/aoe-hooks/<instance id>`, and the launch sets `AOE_INTEGRATION_DIR` to that path so a provider inside the container writes where the host reads. AoE reads that report and writes `integration-<plugin id>.reply.json` in the same directory after the user responds.
@@ -327,7 +355,7 @@ Capabilities gate plugin resource access and host interactions. They are prompte
 | `clipboard.read` | Reading the clipboard. |
 | `clipboard.write` | Writing the clipboard. |
 | `notifications` | Posting desktop / TUI notifications. |
-| `browser_open` | Opening a URL in the user's browser from a command `action`. |
+| `browser_open` | Opening a URL in the user's browser from a command `action`, the worker method [`ui.open_url`](#opening-a-url), or a page's [`openUrl`](#page-bridge) (`api_version >= 45`). |
 | `composer.read` | Reading a click-scoped snapshot of the active ACP composer draft from a `composer-action`. |
 | `composer.write` | Publishing a host-validated draft edit from a `composer-action` UI-state payload. |
 | `acp.capabilities.read` | Discovering available agents and their advertised models/modes via `acp.capabilities.get` (`api_version >= 9`). |
@@ -339,7 +367,8 @@ Capabilities gate plugin resource access and host interactions. They are prompte
 | `session.integration` | Provider-native status and user-requested replies for an agent (`api_version >= 19`). Launch-only agent metadata does not require this capability. |
 | `mcp.rewrite` | Serving the `mcp.rewrite` hook. The worker receives each session's resolved MCP server definitions **including secret env and header values**, and returns the set AoE forwards to the agent (`api_version >= 24`). A distinct, high-severity grant, never implied by another. See [Hooks](#hooks). |
 | `mcp.serve` | Serving MCP servers from the plugin's worker (`api_version >= 26`, requires a `[runtime]` worker). Gives the plugin an authenticated per-session MCP endpoint, so it can answer tool calls an agent makes in that session; the worker never sees the credentials. A distinct, high-severity grant, never implied by another. |
-| `session.transcript.read` | Reading agent text from **any** structured session via `sessions.last_turn.get`. Transcript content is sensitive, so this is a separate grant, never implied by `session.read` or `session.message` (`api_version >= 32`). |
+| `session.transcript.read` | Reading agent text from **any** session via `sessions.last_turn.get`: a structured session's own turns, and the turns a pane session's plugin provides. Transcript content is sensitive, so this is a separate grant, never implied by `session.read` or `session.message` (`api_version >= 32`). |
+| `session.transcript.provide` | Recording the turns of a **pane** session's agent through `sessions.transcript.append`, so a Client can read them as cards. A write grant, distinct from `session.transcript.read`, and never implied by it (`api_version >= 47`). See [Providing a pane transcript](#providing-a-pane-transcript). |
 | `acp.agent.provide` | Supplying an agent's ACP adapter and proxy through an `[[agent_integrations]]` `acp` table (`api_version >= 37`). The proxy runs as the user and receives the declared environment variables. See [ACP agent contribution](#acp-agent-contribution-api-37). |
 
 A capability this host version does not recognize is rejected, not granted.
@@ -533,9 +562,10 @@ Writing a per-project value sends `plugin.settings.changed` with the usual `{ re
 | `unread` | bool | The session carries the unread marker; always `false` while `session.unread_indicator` is off. |
 | `workspace_repos` | array | One `{ source_path, branch, worktree_path }` per repo checkout of a multi-repo workspace; empty otherwise. `branch` is the branch recorded at workspace creation and can be stale; read `worktree_path` for the live checkout. |
 | `worktree` | object | `{ branch, main_repo_path, managed_by_aoe }`; present only for worktree sessions. |
+| `error` | object | `{ kind, message, hint }`, why the session's agent failed to start; present only when `status` is `Error` and the daemon recorded the failure since it started. `kind` is a stable identifier such as `incompatible_agent_version`, `sandbox_login_required` or `startup_failed` (no diagnosed cause); `hint`, when present, says how to fix it, usually a command to run. |
 | `suggestion` | object | `{ provider_id, id, source_url? }` for a session started from a published suggestion, absent otherwise. `source_url` is the item's own source, stamped by the host when it claimed the link, so a provider can bind the thing the session is about (a pull request, an issue) instead of inferring it from the checkout's branch. |
 
-`trashed`, `unread`, `workspace_repos` (and its `worktree_path` entries), `worktree` and `suggestion` were added after the first release; they are additive RPC fields and do not change the manifest `api_version`. Treat a missing key as absent on an older host.
+`trashed`, `unread`, `workspace_repos` (and its `worktree_path` entries), `worktree`, `suggestion` and `error` were added after the first release; they are additive RPC fields and do not change the manifest `api_version`. Treat a missing key as absent on an older host.
 
 ## Session-driving RPCs
 
@@ -548,7 +578,8 @@ With `api_version >= 9` a worker can discover ACP capabilities and create host-o
 | `sessions.create` | `session.create` (+ `session.prompt` for an initial turn, + `session.unattended` for an unattended mode) | Create a structured session, optionally with an initial turn and a plugin-scoped idempotency key. |
 | `sessions.turn.send` | `session.prompt` | Deliver a turn to a session **this plugin created**. |
 | `sessions.message.send` | `session.message` | Deliver a short text message to **any** session, like `aoe send`. See [Messaging any session](#messaging-any-session). `api_version >= 15`. |
-| `sessions.last_turn.get` | `session.transcript.read` | Read the text of a structured session's last completed agent turn. See [Reading the last turn](#reading-the-last-turn). `api_version >= 32`. |
+| `sessions.last_turn.get` | `session.transcript.read` | Read the text of a session's last completed agent turn. See [Reading the last turn](#reading-the-last-turn). `api_version >= 32`. |
+| `sessions.transcript.append` | `session.transcript.provide` | Record one finished turn of a pane session's agent, so the structured surface of a terminal session shows the same cards a worker's events produce. See [Providing a pane transcript](#providing-a-pane-transcript). `api_version >= 47`. |
 | `plugin.storage.get` / `set` / `cas` / `remove` | `runtime.worker` | Plugin-private durable key/value storage (see [Plugin storage](#plugin-storage)). |
 | `suggestions.set` / `error` / `sources` / `checks.set` | `runtime.worker` | Publish suggested sessions (see [Suggested sessions](#suggested-sessions)). `api_version >= 23`. |
 | `projects.list` | `session.read` | Registered projects of the host profile, `{ projects: [{ name, path }] }`. `api_version >= 23`. |
@@ -573,7 +604,7 @@ transition settles it. Metadata reloads and prompt recency writes do not release
 
 **Settings-change events.** After a settings write the host notifies the worker with `plugin.settings.changed` carrying `{ revision, changed_keys }`; the worker re-reads those values with `config.get`, whose response carries the current `revision`. Polling that method is the fallback for a worker that was down.
 
-**Session status events.** With `api_version >= 14` and the `session.read` capability, the host notifies the worker with `session.status.changed` on every status transition of a session in the host's profile (the same sessions `sessions.list` returns), for structured and terminal sessions alike. The params are `{ session_id, title, from, to, at }`: `from` and `to` use the same PascalCase spelling as `sessions.list` (`Running`, `Idle`, `Waiting`, `Stopped`, `Error`, and so on), and `at` is an RFC 3339 timestamp. The host sends the transitions it processes, so filter on `to` (for example `Idle` for "the agent stopped working"). Do not treat the notifications as a complete transition log: a status change made by another process, such as the CLI or TUI, is reported when the daemon next reloads it, changes within one poll tick can merge into one event, and delivery is best-effort as described below. It is a best-effort, fire-and-forget notification: do not reply, and an event is never replayed. It is lost if the worker was down when it fired, if the daemon's status stream lagged and skipped it, or if the worker had stopped reading stdin (at most 64 unread status events are queued per worker; later ones are dropped until it catches up). Resynchronize from `sessions.list` on startup and whenever you may have missed events, but it reads the stored sessions: the `status` of a structured (ACP) session moves on the live row without being persisted each time, so the listed value can be older than the live one. There is no live-status snapshot call yet.
+**Session status events.** With `api_version >= 14` and the `session.read` capability, the host notifies the worker with `session.status.changed` on every status transition of a session in the host's profile (the same sessions `sessions.list` returns), for structured and terminal sessions alike. The params are `{ session_id, title, from, to, at }`: `from` and `to` use the same PascalCase spelling as `sessions.list` (`Running`, `Idle`, `Waiting`, `Stopped`, `Error`, and so on), and `at` is an RFC 3339 timestamp. A transition to `Error` also carries the `error` object of `sessions.list` when a start failure caused it. The host sends the transitions it processes, so filter on `to` (for example `Idle` for "the agent stopped working"). Do not treat the notifications as a complete transition log: a status change made by another process, such as the CLI or TUI, is reported when the daemon next reloads it, changes within one poll tick can merge into one event, and delivery is best-effort as described below. It is a best-effort, fire-and-forget notification: do not reply, and an event is never replayed. It is lost if the worker was down when it fired, if the daemon's status stream lagged and skipped it, or if the worker had stopped reading stdin (at most 64 unread status events are queued per worker; later ones are dropped until it catches up). Resynchronize from `sessions.list` on startup and whenever you may have missed events, but it reads the stored sessions: the `status` of a structured (ACP) session moves on the live row without being persisted each time, so the listed value can be older than the live one. There is no live-status snapshot call yet.
 
 Status notifications follow canonical row adoption. Rejected or stale operations emit no status transition, and status polling does not resend a transition already published by that commit.
 
@@ -744,7 +775,7 @@ Failures keep their cause and map to distinct statuses and `AoE-Error-Code` valu
 
 ## Reading the last turn
 
-`sessions.last_turn.get` takes `{ session_id }` and returns the agent's last cleanly completed turn, so a plugin that sees `session.status.changed` to `Idle` can read what the agent said. It needs `session.transcript.read` (`api_version >= 32`). Any structured session can be read, with no ownership check and no profile limit, like `sessions.message.send`: the grant is the gate. Calls are audited by plugin and session, never by content.
+`sessions.last_turn.get` takes `{ session_id }` and returns the agent's last cleanly completed turn, so a plugin that sees `session.status.changed` to `Idle` can read what the agent said. It needs `session.transcript.read` (`api_version >= 32`). Any session can be read, with no ownership check and no profile limit, like `sessions.message.send`: the grant is the gate. A pane session's turns exist only once its plugin provides them, and are read exactly like a worker's. Calls are audited by plugin and session, never by content.
 
 **Result.** `{ turn_id, text, truncated, at, mid_turn }`.
 
@@ -758,7 +789,7 @@ Failures keep their cause and map to distinct statuses and `AoE-Error-Code` valu
 
 Only a turn that ended cleanly counts. A turn that was cancelled, stopped or parked by a rate limit is skipped, so the result can be older than the latest activity; compare `turn_id` and `mid_turn` rather than assuming it is the newest turn. The text comes from the retained event log. A turn whose start was pruned returns the surviving end with `truncated: true`, and one whose closing event was pruned is not found.
 
-**Terminal sessions** have no turns to read and are refused with `not_structured`. The host does not guess from the pane.
+**Terminal sessions** are refused with `not_structured` until their plugin provides a turn through `sessions.transcript.append`, after which the provided turns are read like a worker's. The host does not guess from the pane.
 
 **Errors.** All carry a stable `data.kind`:
 
@@ -770,6 +801,49 @@ Only a turn that ended cleanly counts. A turn that was cancelled, stopped or par
 | `capability_missing` | The manifest lacks, or the user has not approved, `session.transcript.read`. |
 
 A failed read of the event log is an internal error with no `data.kind`, not `no_completed_turn`. Retry it.
+
+## Providing a pane transcript
+
+A pane session's agent writes to its terminal, so the Daemon sees no ACP events for it. `sessions.transcript.append` lets the plugin that observes that terminal record a finished turn in the Session's event log, which assigns `seq` in the same store and folds the same row projections a worker's turn does, so Clients that read cards need no pane-specific path. It needs `session.transcript.provide` (`api_version >= 47`).
+
+Only a **pane** session accepts an append. A worker's runtime records its own transcript from the agent's own events, and a call against one is refused with `worker_runtime` rather than mixed into that log.
+
+Only the plugin that provides the session's agent may append: the one whose `[[agent_integrations]]` entry supplies the row's tool. A `custom_agents` entry launches another program and owns nothing; an `agent_command_override` wraps the plugin's program and keeps ownership. Another holder of `session.transcript.provide` is refused with `plugin_not_declaring`, so no plugin can take the turn id the integrating plugin's own turn would use.
+
+**Request.** `{ session_id, turn_id, entries }`.
+
+| Field | Meaning |
+|---|---|
+| `turn_id` | The provider's identity for the turn, 1 to 256 bytes. The host records the id beside the turn, so appending the same id twice writes nothing: also for a turn of tools alone, and still after retention has dropped that turn's own rows. |
+| `entries` | 1 to 127 entries, in the order they happened, holding at most 1 MiB of `text`, `args_preview` and `content` together. A tool entry records two events and every call records one more for the turn end, so the entry cap keeps one call under the stream a Client already drains. |
+
+Append a turn once it has finished: every entry describes something already over, so the call has no way to say a tool is still running.
+
+An entry is one of:
+
+| Entry | Fields |
+|---|---|
+| `{ "kind": "user" }` | `text`, 1 to 64 KiB. The prompt that opened the turn, recorded as its `UserPromptSent` so a card shows the question before its answer. It must be the first entry; one later in the list is refused with `invalid_user_entry`. |
+| `{ "kind": "agent" }` | `text`, 1 to 64 KiB, recorded as its own assistant message of the turn. Two agent entries therefore read back as two messages, not one run of text. |
+| `{ "kind": "tool" }` | `id` and `name` (1 to 256 bytes each), plus optional `args_preview` (at most 16 KiB), `content` (at most 64 KiB) and `failed`. The call is recorded as finished, with `failed` choosing an error result. |
+
+**Result.** `{ appended, last_seq }`. `appended` is false when the turn was already in the log, and `last_seq` is then 0; the call is safe to retry.
+
+A turn is recorded whole or not at all: one call appends its entries and the turn end in a single transaction, so a Client folding the log never sees half a turn. Retention can later prune part of that turn; `sessions.last_turn.get` reports that with `truncated: true`. The recorded turn is what `sessions.last_turn.get` returns afterwards, and its committed events are published to every Client already streaming the session, so cards appear without a reconnect. A refused duplicate publishes nothing.
+
+**Errors.** All carry a stable `data.kind`:
+
+| `data.kind` | Meaning |
+|---|---|
+| `session_not_found` | No such session. |
+| `worker_runtime` | The session runs a worker, which records its own transcript. |
+| `plugin_not_declaring` | This plugin does not provide the session's agent, so it may not record its transcript. |
+| `invalid_turn_id`, `invalid_entries`, `invalid_user_entry`, `invalid_text`, `invalid_tool`, `invalid_size` | A field is empty, too large or malformed, the entries hold more than 1 MiB together, or a user entry is not the first one; nothing was written. |
+| `capability_missing` | The manifest lacks, or the user has not approved, `session.transcript.provide`. |
+
+Every error above carries a `kind`. Two other failures do not: params that do not deserialize into a request, including an unknown entry kind or a field the request does not declare, are refused as `invalid_params` before validation runs, and a store or task failure is an internal error. Dispatch on `kind` only after checking `code`, or treat a missing `kind` as a failure worth retrying.
+
+A prompt recorded as a `user` entry is the turn's question only. Sending input to a pane still needs the pane's own path (`sessions.message.send`).
 
 ## Plugin storage
 
@@ -917,7 +991,7 @@ id = "my_pane"
 | `entry` | string | page only | Plugin-relative path to the page's `.html` file. Required on a `page`. See [Pages](#pages). |
 | `deep_link` | bool | no | Page only; requires `api_version >= 20`. Opts the page in to receive the `?link=` value of its dashboard URL. See [Deep links](#deep-links). |
 | `placement` | string | no | Page only. `"header"` (default) or `"sidebar"`, which requires `api_version >= 41`. Where the page is listed, and how the open page is framed. See [Pages](#pages). |
-| `split_view` | bool | no | Page only; requires `api_version >= 43`. Gives the page a Split view toggle on a wide screen; with it on, `openSession` shows the session below the page. See [Page bridge](#page-bridge). |
+| `split_view` | bool | no | Page only; requires `api_version >= 43`. On a wide screen, `openSession` shows the session in a pane below the page or beside it, as the viewer chooses, until the viewer closes it. See [Page bridge](#page-bridge). |
 | `lazy` | bool | no | Pane only; requires `api_version >= 29`. The pane's content is rendered by the worker when the pane is opened instead of being pushed. See [Lazy panes](#lazy-panes). |
 
 | Slot | Scope | Renders |
@@ -952,7 +1026,7 @@ A page `id` uses only letters, digits, `-` and `_`, and is unique among the plug
 
 The entry must be one self-contained file: inline every script and style, and embed images as `data:` or `blob:` URLs. The host serves only that file, at `GET /api/plugins/{id}/pages/{page_id}` for an active plugin, uncached. Its policy sandboxes the document (`sandbox allow-scripts allow-downloads`), so it gets an opaque origin even when the URL is opened directly, runs the inline script and style and `data:`/`blob:` images, and blocks every other resource load, connection and form submission. A script tag whose src is `/plugin-page-bridge.js`, quoted or not, is replaced with the script when the page is served, so the opaque document does not fetch the host. Load it to forward touches, host shortcuts, and focus. Schema 44 adds those hints. Do not raise `api_version` only to load the script. Set it to 44 when the plugin requires a host that accepts them. As a second layer, the URL refuses any query string and any request whose `Sec-Fetch-Dest` is present and not `iframe`, and only the dashboard may frame it. Browsers send `Sec-Fetch-Dest` only over HTTPS or to localhost, so a dashboard reached over plain HTTP by LAN IP relies on the sandbox alone.
 
-The dashboard opens a page at `/plugins/{id}/{page_id}`, from its TopBar button (with the `status-bar` badges, collapsed into a "+N" popover when the header is too narrow), its row under Search in the sidebar when `placement = "sidebar"` (in the TopBar instead while the sidebar is hidden), its row in the session drawer on a phone, or the command palette, in an iframe with `sandbox="allow-scripts allow-downloads"` and nothing else. A sidebar page opens inside the session layout with the sidebar and no Back button, and a header page takes the full width with Back. The page cannot read dashboard storage or cookies, call the API, submit forms, open windows or navigate the dashboard; the bridge is its only sanctioned data path. A page navigating its own frame with data in the URL is not blocked in every browser, an accepted residual channel ([ADR 0005](adr/0005-plugin-pages-for-the-session-board.md)). It can save a file by clicking an `<a download>` on a `blob:` URL. `allow-downloads` does not require a user gesture, so a page can also start a download from script; the browser's own download protections apply and vary by browser, and Safari can block a download started after an `await`. Start downloads from a click handler. A manifest with `api_version >= 18` can rely on downloads being allowed. A page that reloads itself more than 60 seconds after opening loses its authentication when device binding is on; reopen it from the dashboard instead.
+The dashboard opens a page at `/plugins/{id}/{page_id}`, from its TopBar button (with the `status-bar` badges, collapsed into a "+N" popover when the header is too narrow), its row under Search in the sidebar when `placement = "sidebar"` (in the TopBar instead while the sidebar is hidden), its row in the session drawer on a phone, or the command palette, in an iframe with `sandbox="allow-scripts allow-downloads"` and nothing else. A sidebar page opens inside the session layout with the sidebar and no Back button, and a header page takes the full width with Back. The page cannot read dashboard storage or cookies, call the API, submit forms, open windows or navigate the dashboard; the bridge is its only sanctioned data path. A page navigating its own frame with data in the URL is not blocked in every browser, an accepted residual channel ([ADR 0005](adr/0005-plugin-pages-for-the-session-board.md)). A page opens an external link through the bridge method [`openUrl`](#page-bridge) and cannot open windows itself. It can save a file by clicking an `<a download>` on a `blob:` URL. `allow-downloads` does not require a user gesture, so a page can also start a download from script; the browser's own download protections apply and vary by browser, and Safari can block a download started after an `await`. Start downloads from a click handler. A manifest with `api_version >= 18` can rely on downloads being allowed. A page that reloads itself more than 60 seconds after opening loses its authentication when device binding is on; reopen it from the dashboard instead.
 
 A worker may push state for a page with `ui.state.set` (`slot = "page"`, `id` = the page id, no `session_id`). The payload is any JSON object up to 64 KiB, stored unvalidated; `ui.state.remove` clears it. It appears in `GET /api/plugins/ui-state` as a global entry, `{ "plugin_id", "slot": "page", "id", "payload" }`, which the page reads through `plugins.uiState`.
 
@@ -968,7 +1042,8 @@ A request is `{ "aoeBridge": 1, "id", "method", "params"? }`, where `id` is a nu
 | `sessions.list` | none | `session.read` | The sessions, in the rows a worker's [`sessions.list`](#session-listing) returns |
 | `plugins.uiState` | none | `session.read` | The `GET /api/plugins/ui-state` body, including other plugins' entries |
 | `action` | `{ "method", "params"?, "sessionId"? }` | not read-only or CityHall | `{ "baselineRevision" }`; the call goes to this plugin's own worker, as a [pane action](#pane-actions) does |
-| `openSession` | `{ "id", "newTab"? }` | none | `null`; the dashboard navigates to the session, or, on a page that declares `split_view` with the user's Split view toggle on, shows it below the page with its side panels. With `newTab: true` (a boolean; anything else is `invalid_params`) it opens the session's normal page, `/session/<id>`, in a new browser tab instead, split view or not, and leaves the page where it is. The browser may block the new tab unless the call follows a user click in the page, so send it from the click handler; a plugin can't tell if it was blocked. An older host ignores `newTab` |
+| `openSession` | `{ "id", "newTab"? }` | none | `null`; the dashboard navigates to the session, or, on a page that declares `split_view` and in a wide enough window, shows it in the split pane with its side panels, opening the pane or replacing its session. With `newTab: true` (a boolean; anything else is `invalid_params`) it opens the session's normal page, `/session/<id>`, in a new browser tab instead, split view or not, and leaves the page where it is. The browser may block the new tab unless the call follows a user click in the page, so send it from the click handler; a plugin can't tell if it was blocked. An older host ignores `newTab` |
+| `openUrl` | `{ "url" }` | `browser_open` | `{ "opened" }`. Opens an absolute `http`/`https` `url` in a new browser tab, as the URL parser reads it (`https:example.org` opens `https://example.org/`); anything else, a relative path or a URL on the dashboard's own origin included (use `openSession` for dashboard routes), is `invalid_params`. The dashboard opens the tab itself, so the page never gets a window handle. Allowed read-only and in CityHall mode. Send it from the page's click handler: when the browser blocks the tab, the dashboard shows a click-to-open toast for the same URL instead and the result is `{ "opened": false }`. Requires `api_version >= 45`; an older host answers `unknown_method`, which a page can feature-detect |
 | `session.archive` | `{ "id" }` | `session.read` and `session.write`, not read-only or CityHall | `null`; archives the session and stops its pane |
 | `session.trash` | `{ "id" }` | `session.read` and `session.write`, not read-only or CityHall | `null`; moves the session to the trash and stops its pane |
 | `session.contextMenu` | `{ "id", "x", "y", "items"? }` | `session.read` | The picked item's `id`, or `null`. Opens the sidebar's session menu at frame coordinates `x`, `y`, clamped to the frame; every action in it is the user's own and follows the dashboard's modes, and it ignores clicks for 300 ms after opening so a page cannot time one onto an item. `items`, at most 20 `{ "id", "label" }`, are appended to the menu under the page's title. Resolves when the menu closes |
@@ -982,7 +1057,7 @@ The dashboard pushes `{ "aoeBridge": 1, "event", "data" }` messages, with no `id
 
 - `context`, after `ready`, and again whenever `readOnly` or `cityhall` changes while the page is open (for example once the dashboard learns the server is writable): `{ "readOnly", "cityhall", "pluginId", "pageId", "bridgeVersion", "link", "inputBridge" }`. `link` is the page's [deep link](#deep-links) value, or `null`; hosts without deep links omit it. `inputBridge` is `true` when the host accepts the input hints above; older hosts omit it.
 - `theme`, after `ready` and on every theme change: `{ "appearance": "dark" | "light", "cssVars": { "--name": "value" } }`, the dashboard's resolved CSS variables.
-- `selection`, after `ready` and whenever it changes: `{ "sessionId" }`, the session split view shows below the page, or `null`; always `null` on a page that does not declare `split_view`.
+- `selection`, after `ready` and whenever either field changes: `{ "sessionId", "splitView" }`. `sessionId` is the session in the split pane, or `null`. `splitView` is `true` while `openSession` would show the session in the pane, and `false` when it navigates instead: the window is too narrow, or the page does not declare `split_view`. With a `null` `sessionId` the page has its full size, which is how it starts and what the viewer gets back by closing the pane, so open a session when the viewer asks for one, not on hearing `true`. It does not say whether the pane is below or beside. An older host omits `splitView`; there the pane also stays open without a session, and `openSession` fills it only while the viewer has the header's Split view toggle on.
 - `link`, whenever the deep link changes while the page is open: `{ "link" }`, the new value or `null`.
 - `blur`, when a drawer gesture should drop the page keyboard: `{}`. The bridge script blurs the active element.
 
@@ -1029,6 +1104,10 @@ A page with `deep_link = true` can be opened on one item: `/plugins/{id}/{page_i
 The value is opaque to the host and chosen by the plugin, for example an item id. Treat it as untrusted input: look the item up yourself, and show the plain page for an unknown value. It never grants anything, and the dashboard's login is unchanged: a user who is not signed in sees the sign-in screen at the same URL, then the page.
 
 With `api_version >= 20`, `ui.notify` takes an optional `link: { "page", "value" }` naming one of the plugin's own pages with `deep_link = true`; the host builds the URL above, so clicking the toast in the web dashboard opens the page on that item. The toast keeps its `tone`, and the TUI shows it without a link. A page that is undeclared or lacks `deep_link`, or a malformed value, is rejected with `invalid_params`. For a message sent outside aoe, use the absolute URL on the dashboard's own origin.
+
+### Opening a URL
+
+A worker with `browser_open` can call `ui.open_url` with `{ "url", "title"?, "session_id"? }`. The web dashboard shows a click-to-open toast titled `title` (default "Open link"), because a browser blocks a tab opened from an async push; clicking the toast opens `url`. The TUI's structured view opens it in the system browser at once, with no click. `url` is an `http`/`https` URL or a path on the dashboard's own origin; anything else is `invalid_params`. The reply is `{ "seq" }`. A page opens a link on the first click with the bridge method [`openUrl`](#page-bridge) instead.
 
 ### Badge payload
 

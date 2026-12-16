@@ -667,7 +667,7 @@ pub struct UiContribution {
     /// `page` only: where the dashboard lists the page, and how the open page is framed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<PagePlacement>,
-    /// `page` only: the page can show the session it opens in a pane below itself.
+    /// `page` only: the page can show the session it opens in a split pane.
     #[serde(default, skip_serializing_if = "is_false")]
     pub split_view: bool,
     /// `pane` only: the worker pushes a stub and renders the content on `ui.pane.render`.
@@ -1557,6 +1557,62 @@ fn validate_acp_declaration(
     }
 }
 
+/// A companion extension names readable files under its own config directory,
+/// and nothing outside it.
+fn validate_agent_extension(
+    i: usize,
+    extension: &crate::agent_integration::AgentExtensionDeclaration,
+    check: &mut impl FnMut(bool, String),
+) {
+    use crate::agent_integration::{AGENT_EXTENSION_FILES_MAX, AGENT_EXTENSION_PATH_MAX};
+    check(
+        declaration_rel_path_ok(&extension.config_dir)
+            && extension.config_dir.len() <= AGENT_EXTENSION_PATH_MAX,
+        format!(
+            "agent_integrations[{i}].extension.config_dir must be a relative directory inside the home directory"
+        ),
+    );
+    if let Some(var) = &extension.config_dir_env_var {
+        check(
+            declaration_config_dir_var_ok(var),
+            format!(
+                "agent_integrations[{i}].extension.config_dir_env_var must be an environment variable name that relocates a directory"
+            ),
+        );
+    }
+    check(
+        (1..=AGENT_EXTENSION_FILES_MAX).contains(&extension.files.len()),
+        format!(
+            "agent_integrations[{i}].extension.files must declare 1 to {AGENT_EXTENSION_FILES_MAX} files"
+        ),
+    );
+    for (j, file) in extension.files.iter().enumerate() {
+        for (field, path) in [("source", &file.source), ("target", &file.target)] {
+            check(
+                declaration_rel_path_ok(path) && path.len() <= AGENT_EXTENSION_PATH_MAX,
+                format!(
+                    "agent_integrations[{i}].extension.files[{j}].{field} must be a relative path with no `.` or `..` segment"
+                ),
+            );
+        }
+        let nested = |outer: &str, inner: &str| {
+            inner
+                .strip_prefix(outer)
+                .is_some_and(|rest| rest.starts_with('/'))
+        };
+        check(
+            !extension.files[..j].iter().any(|earlier| {
+                earlier.target.eq_ignore_ascii_case(&file.target)
+                    || nested(&earlier.target, &file.target)
+                    || nested(&file.target, &earlier.target)
+            }),
+            format!(
+                "agent_integrations[{i}].extension.files[{j}].target must be unique and must not contain or alias another target"
+            ),
+        );
+    }
+}
+
 fn validate_agent_declaration(
     i: usize,
     integration: &crate::agent_integration::AgentIntegrationContribution,
@@ -1602,6 +1658,7 @@ fn validate_agent_declaration(
         && integration.session_id.is_none()
         && integration.hooks.is_none()
         && integration.trust.is_none()
+        && integration.extension.is_none()
     {
         return;
     }
@@ -1617,6 +1674,9 @@ fn validate_agent_declaration(
     }
     if let Some(trust) = &integration.trust {
         validate_agent_trust(i, trust, integration, check);
+    }
+    if let Some(extension) = &integration.extension {
+        validate_agent_extension(i, extension, check);
     }
     if integration.hooks.is_some() && integration.trust.is_some() {
         check(
@@ -2268,7 +2328,8 @@ impl PluginManifest {
                         && integration.reply_fallback.is_none()
                         && integration.session_id.is_none()
                         && integration.hooks.is_none()
-                        && integration.trust.is_none()),
+                        && integration.trust.is_none()
+                        && integration.extension.is_none()),
                 format!("agent_integrations[{i}] declarations require api_version >= 21"),
             );
             check(
@@ -2323,6 +2384,10 @@ impl PluginManifest {
             check(
                 self.api_version >= 39 || !pane_rules,
                 format!("agent_integrations[{i}].detection.pane requires api_version >= 39"),
+            );
+            check(
+                self.api_version >= 46 || integration.extension.is_none(),
+                format!("agent_integrations[{i}].extension requires api_version >= 46"),
             );
             if let Some(profile) = &integration.profile {
                 check(
@@ -2656,6 +2721,15 @@ impl PluginManifest {
                     .iter()
                     .any(|c| c.as_str() == "session.transcript.read"),
                 "the session.transcript.read capability requires api_version >= 32".into(),
+            );
+        }
+        if self.api_version < 47 {
+            check(
+                !self
+                    .capabilities
+                    .iter()
+                    .any(|c| c.as_str() == "session.transcript.provide"),
+                "the session.transcript.provide capability requires api_version >= 47".into(),
             );
         }
         if self.api_version < 20 {
