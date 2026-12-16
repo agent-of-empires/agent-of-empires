@@ -4806,54 +4806,191 @@ exit 0
     assert_eq!(std::fs::read_to_string(saved).unwrap(), future);
 }
 
-/// The lease a Daemon holds dies with it. When a different process holds the lease, the stop
-/// must say so and keep the state; the Daemon released what it no longer holds.
-#[test]
-#[parallel]
-fn stop_refuses_state_while_another_process_holds_the_lifetime_lease() {
+/// A home whose serve state names a Daemon from another home, so the test can hold this home's
+/// `lock` across that Daemon's exit.
+struct HeldLock {
+    target: TuiTestHarness,
+    _source: TuiTestHarness,
+    daemon: u32,
+    lock: std::fs::File,
+}
+
+fn hold_lock_across_daemon_exit(lock: &str) -> HeldLock {
     use fs2::FileExt as _;
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
-    let target = TuiTestHarness::new_in_tmp("stop_foreign_lease");
-    let source = TuiTestHarness::new_in_tmp("stop_foreign_lease_source");
+    let target = TuiTestHarness::new_in_tmp("held_lock");
+    let source = TuiTestHarness::new_in_tmp("held_lock_source");
     source.run_cli_ok(&["serve", "--core-only"]);
-    let source_app = app_dir_in(source.home_path());
-    let daemon = std::fs::read_to_string(source_app.join("serve.pid"))
-        .expect("the source Daemon publishes its PID")
-        .trim()
-        .to_owned();
+    let daemon = daemon_pid(&source).expect("the source Daemon publishes its PID");
+    for path in [daemon_pid_path, daemon_launch_path] {
+        std::fs::copy(path(&source), path(&target)).expect("record the source Daemon");
+    }
 
-    let lease_dir = app_dir_in(target.home_path()).join("daemon");
-    std::fs::create_dir_all(&lease_dir).expect("create the target daemon directory");
-    std::fs::set_permissions(&lease_dir, std::fs::Permissions::from_mode(0o700))
+    let app = app_dir_in(target.home_path());
+    std::fs::create_dir_all(app.join("daemon")).expect("create the target daemon directory");
+    std::fs::set_permissions(app.join("daemon"), std::fs::Permissions::from_mode(0o700))
         .expect("restrict the target daemon directory");
-    let lease_path = lease_dir.join("lifetime.lock");
-    let lease = std::fs::OpenOptions::new()
+    let lock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(&lease_path)
-        .expect("open the target lifetime lease");
-    std::fs::set_permissions(&lease_path, std::fs::Permissions::from_mode(0o600))
-        .expect("restrict the target lifetime lease");
-    lease.try_lock_exclusive().expect("hold the target lease");
-
-    std::fs::write(app_dir_in(target.home_path()).join("serve.pid"), &daemon)
-        .expect("record the source Daemon as the target's Daemon");
-    let stderr = target.run_cli_err(&["serve", "--stop"]);
-    assert!(
-        stderr.contains("another process holds the serve lifetime lease"),
-        "the refusal must name the real holder, not the exited Daemon: {stderr}"
-    );
-    assert_eq!(
-        std::fs::read_to_string(app_dir_in(target.home_path()).join("serve.pid"))
-            .expect("serve state is preserved"),
+        .mode(0o600)
+        .open(app.join(lock))
+        .expect("open the target lock");
+    lock.try_lock_exclusive().expect("hold the target lock");
+    HeldLock {
+        target,
+        _source: source,
         daemon,
-        "a foreign lease holder must keep the state in place"
-    );
-    assert!(
-        !pid_alive(daemon.parse().expect("daemon PID")),
-        "the authorized Daemon must still have been stopped"
-    );
+        lock,
+    }
+}
+
+/// A held lease refuses both commands. A held `serve.lock` refuses only the restart, whose new
+/// Daemon needs it; a stop has nothing left to protect and clears the state.
+#[test]
+#[parallel]
+fn stop_and_restart_judge_a_lock_held_past_the_deadline() {
+    let lease = "another process holds the serve lifetime lease";
+    for (lock, action, refusal) in [
+        ("daemon/lifetime.lock", "--stop", Some(lease)),
+        ("daemon/lifetime.lock", "--restart", Some(lease)),
+        (
+            "serve.lock",
+            "--restart",
+            Some("another process holds serve.lock"),
+        ),
+        ("serve.lock", "--stop", None),
+    ] {
+        let held = hold_lock_across_daemon_exit(lock);
+        let state = || {
+            [daemon_pid_path, daemon_launch_path].map(|path| std::fs::read(path(&held.target)).ok())
+        };
+        let before = state();
+        assert!(before.iter().all(Option::is_some), "{lock} {action}");
+        let Some(refusal) = refusal else {
+            held.target.run_cli_ok(&["serve", action]);
+            assert!(!pid_alive(held.daemon as i32), "{lock} {action}");
+            assert_eq!(state(), [None, None], "{lock} {action}");
+            continue;
+        };
+        let stderr = held.target.run_cli_err(&["serve", action]);
+        assert!(stderr.contains(refusal), "{lock} {action}: {stderr}");
+        assert_eq!(state(), before, "{lock} {action} must keep the state");
+        assert!(
+            !pid_alive(held.daemon as i32),
+            "{lock} {action}: the authorized Daemon must still have been stopped"
+        );
+        if action == "--restart" {
+            assert!(
+                stderr.contains("AoE is stopped") && stderr.contains("`aoe serve --rollback`"),
+                "{lock}: {stderr}"
+            );
+            drop(held.lock);
+            held.target.run_cli_ok(&["serve", "--rollback"]);
+            let successor = daemon_pid(&held.target).expect("rolled back Daemon PID");
+            assert!(
+                successor != held.daemon && pid_alive(successor as i32),
+                "{lock}"
+            );
+        }
+    }
+}
+
+/// macOS reports a Daemon as gone before it has closed the files that carry its locks.
+#[test]
+#[parallel]
+fn restart_waits_for_locks_released_shortly_after_the_exit() {
+    for lock in ["daemon/lifetime.lock", "serve.lock"] {
+        let held = hold_lock_across_daemon_exit(lock);
+        let debug_log = app_dir_in(held.target.home_path()).join("debug.log");
+        let refused = format!("{lock} is still held after the Daemon exited; waiting");
+        let mut restart = held.target.spawn_cli(&["serve", "--restart"]);
+        let waited = wait_until(Duration::from_secs(20), Duration::from_millis(10), || {
+            let ended = restart.try_wait().expect("restart status").is_some();
+            let log = std::fs::read_to_string(&debug_log).unwrap_or_default();
+            if log.contains(&refused) {
+                Ok(true)
+            } else if ended {
+                Ok(false)
+            } else {
+                Err(format!("the restart has not tried {lock} yet: {log}"))
+            }
+        });
+        drop(held.lock);
+        let output = restart.wait_with_output().expect("restart output");
+        assert!(
+            waited && output.status.success(),
+            "{lock}: waited: {waited}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let successor = daemon_pid(&held.target).expect("successor PID");
+        assert_ne!(successor, held.daemon, "{lock}");
+        assert!(pid_alive(successor as i32), "{lock}");
+    }
+}
+
+/// Nothing may be signalled for a stop or restart that could not finish afterwards, and the
+/// launch that a rollback restores must stay the one retained before it.
+#[test]
+#[parallel]
+fn an_invalid_lock_file_leaves_the_daemon_running() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let h = TuiTestHarness::new_in_tmp("stop_invalid_lock");
+    h.run_cli_ok(&["serve", "--core-only"]);
+    let app = app_dir_in(h.home_path());
+    let daemon = daemon_pid(&h).expect("the Daemon publishes its PID");
+    let mut retained: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(daemon_launch_path(&h)).expect("read the launch record"),
+    )
+    .expect("parse the launch record");
+    retained["pid"] = 1.into();
+    let credential = serde_json::json!({
+        "pid": 1,
+        "instance_id": retained["instance_id"],
+        "passphrase": null,
+    });
+    let pair = [
+        (app.join("serve.rollback.launch"), retained.to_string()),
+        (
+            app.join("serve.rollback.passphrase"),
+            credential.to_string(),
+        ),
+    ];
+    for (path, content) in &pair {
+        std::fs::write(path, content).expect("retain an earlier launch");
+    }
+    for (lock, action) in [
+        ("serve.lock", "--restart"),
+        ("daemon/lifetime.lock", "--restart"),
+        ("daemon/lifetime.lock", "--stop"),
+    ] {
+        let path = app.join(lock);
+        let valid = std::fs::metadata(&path).expect("lock file").permissions();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666))
+            .expect("invalidate the lock file");
+        let stderr = h.run_cli_err(&["serve", action]);
+        std::fs::set_permissions(&path, valid).expect("restore the lock file");
+        assert!(
+            stderr.contains(&format!("the Daemon (PID {daemon}) was left running")),
+            "{lock} {action}: {stderr}"
+        );
+        assert!(
+            pid_alive(daemon as i32),
+            "{lock} {action} stopped the Daemon"
+        );
+        assert_eq!(daemon_pid(&h), Some(daemon), "{lock} {action}");
+        for (path, content) in &pair {
+            assert_eq!(
+                &std::fs::read_to_string(path).expect("read the retained pair"),
+                content,
+                "{lock} {action} replaced {}",
+                path.display()
+            );
+        }
+    }
+    h.run_cli_ok(&["serve", "--stop"]);
 }
