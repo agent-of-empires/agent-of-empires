@@ -455,6 +455,27 @@ pub(crate) fn after_text_typed(pane: &str) {
     }
 }
 
+static FOREGROUND_CHECK_STEPS: std::sync::Mutex<Vec<(String, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Runs the shell command `step` once, at the end of the next guarded write's foreground check
+/// of `pane`.
+pub(crate) fn on_foreground_checked(pane: &str, step: &str) {
+    FOREGROUND_CHECK_STEPS
+        .lock()
+        .unwrap()
+        .push((pane.to_string(), step.to_string()));
+}
+
+/// The registered step as a suffix for the check, empty when there is none.
+pub(crate) fn foreground_check_step(pane: &str) -> String {
+    let mut steps = FOREGROUND_CHECK_STEPS.lock().unwrap();
+    match steps.iter().position(|(watched, _)| watched == pane) {
+        Some(index) => format!(" && {}", steps.remove(index).1),
+        None => String::new(),
+    }
+}
+
 mod tests {
     #[test]
     fn server_state_runs_under_the_tmux_command_timeout() {

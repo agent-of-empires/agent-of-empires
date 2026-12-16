@@ -3153,10 +3153,14 @@ impl<'a> InputPane<'a> {
         self.apply(&argv)
     }
 
-    /// Run one tmux write. For a receipt pane the write is guarded inside the
-    /// same tmux command queue: the pane, its leader and its foreground command
-    /// must still match, and a shell check re-reads the foreground process and
-    /// executable immediately before the write.
+    /// Run one tmux write. For a receipt pane a shell check re-reads the
+    /// foreground process and executable, and tmux compares the pane, its leader
+    /// and its foreground command on both sides of that check, the second time in
+    /// the command queue step before the write.
+    ///
+    /// A pane cannot be written atomically with a process check: a handoff after
+    /// that last comparison, or one during the shell check to a process with the
+    /// same command name, still receives the write.
     fn apply(self, argv: &[String]) -> Result<()> {
         let Some(pane) = self.receipt_pane() else {
             let output = crate::tmux::tmux_command().args(argv).output()?;
@@ -3176,16 +3180,24 @@ impl<'a> InputPane<'a> {
             send.push_str(&Self::word(word));
         }
         send.push_str(" ; display-message -p aoe-input-applied");
-        let branch = format!(
-            "if-shell {} {}",
-            Self::quoted(&Self::foreground_check(pane)),
-            Self::quoted(&send)
-        );
         let guard = format!(
             "#{{&&:#{{==:#{{pane_id}},{}}},#{{&&:#{{==:#{{pane_pid}},{}}},#{{==:#{{pane_current_command}},{}}}}}}}",
             pane.pane_id,
             pane.pane_pid,
             Session::tmux_format_literal(&pane.foreground_command)
+        );
+        // The shell check runs outside tmux's command queue, so a stopped agent can
+        // hand the terminal back to its shell meanwhile and still pass the check.
+        let guarded_send = format!(
+            "if-shell -t {} -F {} {}",
+            Self::word(self.id()),
+            Self::quoted(&guard),
+            Self::quoted(&send)
+        );
+        let branch = format!(
+            "if-shell {} {}",
+            Session::tmux_command_string_literal(&Self::foreground_check(pane)),
+            Self::quoted(&guarded_send)
         );
         let output = crate::tmux::tmux_command()
             .args(["if-shell", "-t", self.id(), "-F", &guard, &branch])
@@ -3207,26 +3219,33 @@ impl<'a> InputPane<'a> {
         }
     }
 
-    /// Shell check run by tmux right before the write: the terminal's foreground
-    /// group must still be the probed process, and on Linux its executable must
-    /// still be the probed one.
+    /// Shell check run by tmux before the write: the probed process must still
+    /// exist, on Linux with the probed executable, and own the terminal's
+    /// foreground. Ownership comes last because it can change while the process
+    /// and its executable stay the same.
     fn foreground_check(pane: &crate::daemon::AgentPaneIdentity) -> String {
         let leader = pane.pane_pid;
         let foreground = pane.foreground_pid;
-        let mut check = format!(
-            "test \"$(ps -o tpgid= -p {leader} | tr -d ' ')\" = \"{foreground}\" \
-             && test -n \"$(ps -o pid= -p {foreground})\""
-        );
+        let mut check = format!("test -n \"$(ps -o pid= -p {foreground})\"");
         if let Some(image) = &pane.foreground_image {
             check.push_str(&format!(
                 " && test \"$(stat -Lc '%d:%i' /proc/{foreground}/exe 2>/dev/null)\" = \"{image}\""
             ));
         }
+        check.push_str(&format!(
+            " && test \"$(ps -o tpgid= -p {leader} | tr -d ' ')\" = \"{foreground}\""
+        ));
+        #[cfg(test)]
+        check.push_str(&crate::tmux::test_helpers::foreground_check_step(
+            &pane.pane_id,
+        ));
         check
     }
 
+    /// Quote for command parsing only. `if-shell` branches and `-F` conditions nest
+    /// without a format pass between the levels, so `#` must not be doubled.
     fn quoted(word: &str) -> String {
-        Session::tmux_command_string_literal(word)
+        Session::tmux_command_format_string(word)
     }
 
     /// Quote only words tmux would split or expand. Hex batches and key names
@@ -3267,7 +3286,7 @@ fn sanitize_session_name(name: &str) -> String {
 /// argv entry, so a bound well under ARG_MAX keeps the spawn safe on
 /// every platform (macOS caps argv+envp at 256KB). A guarded write also
 /// serializes the batch into one `if-shell` command, which tmux caps at
-/// 16 KiB; 3000 quoted hex words stay under it.
+/// 16 KiB; 3000 bare hex words stay under it.
 const MAX_RAW_BYTES_PER_SEND: usize = 3000;
 
 /// Split a raw byte payload into per-fork hex argument batches for
@@ -4592,18 +4611,24 @@ mod tests {
         super::super::test_helpers::require_tmux!();
         super::super::test_helpers::settle_server();
         let fixture = TmuxTestSession::new("aoe_test_input_batch");
-        let session = start_composite_session(fixture.name(), 80, 24, "exec cat");
+        // Canonical mode would cap the line the tty holds for `cat`.
+        let session =
+            start_composite_session(fixture.name(), 80, 24, "stty -icanon -echo; exec cat");
         let pane = only_pane_id(fixture.name());
         wait_for_pane_command(&pane, "cat");
         let identity = super::super::test_helpers::observe_test_agent(fixture.name(), &pane);
 
-        super::InputPane::Agent(&session, &identity)
-            .send_literal(&"A".repeat(4500))
-            .expect("a guarded batch must stay under tmux's command limit");
-        super::InputPane::Resolved(&pane)
-            .send_literal("\n")
-            .unwrap();
-        wait_for_pane_text(&session, "AAAA");
+        let mut sent = 0;
+        // One full batch, then a payload split over two.
+        for bytes in [super::MAX_RAW_BYTES_PER_SEND, 4500] {
+            super::InputPane::Agent(&session, &identity)
+                .send_literal(&"A".repeat(bytes))
+                .expect("a guarded batch must stay under tmux's command limit");
+            sent += bytes;
+            wait_for_text(&session, &"A".repeat(sent), "unwrapped pane", |s| {
+                Ok(s.capture_pane(200)?.split_whitespace().collect())
+            });
+        }
     }
 
     #[test]
@@ -4653,6 +4678,88 @@ mod tests {
                 .contains("stale"),
             "input reached the replacement foreground process"
         );
+    }
+
+    /// A stopped agent keeps its PID and executable while its shell takes the
+    /// terminal back, here after the shell check has passed.
+    #[test]
+    #[serial_test::serial]
+    #[cfg(unix)]
+    fn guarded_receipt_write_refuses_a_shell_that_resumed_during_the_check() {
+        use super::InputPane;
+
+        super::super::test_helpers::require_tmux!();
+        type Write = fn(InputPane<'_>) -> anyhow::Result<()>;
+        let writes: [(&str, Write); 3] = [
+            ("text", |input| input.send_literal("stale")),
+            ("paste", |input| input.paste("stale")),
+            ("Enter", |input| input.send_keys(&["Enter"])),
+        ];
+        for (case, write) in writes {
+            super::super::test_helpers::settle_server();
+            let fixture = TmuxTestSession::new("aoe_test_resumed_shell");
+            let session = start_composite_session(
+                fixture.name(),
+                80,
+                24,
+                "exec env PS1='READY> ' HISTFILE=/dev/null INPUTRC=/dev/null \
+                 /bin/bash --noprofile --norc -i",
+            );
+            let pane = only_pane_id(fixture.name());
+            wait_for_pane_text(&session, "READY>");
+            let shell = InputPane::Resolved(&pane);
+            shell.send_literal("cat").unwrap();
+            shell.send_keys(&["Enter"]).unwrap();
+            wait_for_pane_command(&pane, "cat");
+            let identity = super::super::test_helpers::observe_test_agent(fixture.name(), &pane);
+
+            // Ends once the shell owns the terminal. A handoff that never comes
+            // leaves the check passing, so the write goes through and the test fails.
+            super::super::test_helpers::on_foreground_checked(
+                &pane,
+                &format!(
+                    "{{ kill -STOP {agent}; n=0; \
+                     until test \"$(ps -o tpgid= -p {leader} | tr -d ' ')\" = {leader}; do \
+                     n=$((n + 1)); test $n -lt 500 || break; sleep 0.01; done; }}",
+                    agent = identity.foreground_pid,
+                    leader = identity.pane_pid,
+                ),
+            );
+            let result = write(InputPane::Agent(&session, &identity));
+
+            assert!(
+                crate::process::process_birth_is_live(
+                    identity.foreground_pid,
+                    &identity.foreground_birth
+                )
+                .unwrap(),
+                "{case}: the stopped agent must outlive the write"
+            );
+            assert_eq!(
+                crate::process::foreground_image_identity(identity.foreground_pid).unwrap(),
+                identity.foreground_image,
+                "{case}"
+            );
+            wait_for_text(&session, "READY>READY>", "prompts", |s| {
+                let screen = s.capture_pane(20)?;
+                Ok("READY>".repeat(screen.matches("READY>").count()))
+            });
+            shell.send_literal("fence").unwrap();
+            wait_for_pane_text(&session, "fence");
+            let screen = session.capture_pane(20).unwrap();
+            assert!(
+                screen.trim_end().ends_with("READY> fence")
+                    && screen.matches("READY>").count() == 2,
+                "{case}: input reached the resumed shell:\n{screen}"
+            );
+            let error = result.expect_err(case);
+            assert!(
+                error
+                    .to_string()
+                    .contains("confirmed agent process changed"),
+                "{case}: {error}"
+            );
+        }
     }
 
     #[test]
