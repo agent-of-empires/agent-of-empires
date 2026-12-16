@@ -402,7 +402,7 @@ enum EnableFailure {
 
 /// Built from the live row under the transition lock, since a provider switch
 /// may commit while the enable waits. `None` once the session left the
-/// structured view.
+/// structured view, or when its agent already runs or starts.
 async fn deferred_enable_request(
     state: &Arc<AppState>,
     expected: &Instance,
@@ -478,6 +478,8 @@ async fn deferred_enable_request(
         .await
     {
         Ok(reservation) => reservation,
+        // The reconciler started it first, from the same row.
+        Err(SupervisorError::AlreadyRunning(_)) => return None,
         Err(error) => {
             return Some(Err(EnableFailure::Other {
                 message: error.to_string(),
@@ -5409,6 +5411,62 @@ mod tests {
                 .collect();
             assert_eq!(launches, [expected], "{case}");
         }
+    }
+
+    /// The start that lost to the reconciler has nothing to report: the agent runs.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_enable_that_finds_the_agent_running_reports_no_error() {
+        let home = crate::session::test_support::isolate_app_dir();
+        let _ambient = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+        let row = terminal_claude_conversation(home.path(), true);
+        let (state, launches) = state_recording_launches(row.clone()).await;
+        let switched = commit_switch(&state, &row).await;
+        reconciler_tick(&state).await;
+        assert!(state.acp_supervisor.is_running(&row.id).await);
+
+        spawn_enabled_worker(state.clone(), switched, "claude".into(), None);
+        state.runtime.work.drain().await;
+
+        assert_eq!(launches.lock().unwrap().len(), 1);
+        assert_eq!(startup_errors(&state, &row.id), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_second_click_on_the_switch_starts_nothing() {
+        let home = crate::session::test_support::isolate_app_dir();
+        let _ambient = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+        let row = terminal_claude_conversation(home.path(), true);
+        let (state, launches) = state_recording_launches(row.clone()).await;
+        let click = || acp_enable(State(state.clone()), Path(row.id.clone()));
+
+        let (first, second) = tokio::join!(click(), click());
+        assert_eq!(first.into_response().status(), StatusCode::OK);
+        assert_eq!(second.into_response().status(), StatusCode::OK);
+        state.runtime.work.drain().await;
+        let one_start = [(Some(SWITCHED_SID.to_string()), true)];
+        assert_eq!(*launches.lock().unwrap(), one_start, "two clicks");
+
+        // The tick reaps a worker that has no registry record, and the fake launch writes none.
+        let _runner =
+            crate::acp::supervisor::test_support::save_agent_record(&row.id, "claude", true);
+        reconciler_tick(&state).await;
+        assert_eq!(*launches.lock().unwrap(), one_start, "next tick");
+        assert_eq!(startup_errors(&state, &row.id), Vec::<String>::new());
+    }
+
+    fn startup_errors(state: &AppState, id: &str) -> Vec<String> {
+        state.acp_supervisor.flush_events();
+        state
+            .acp_event_store
+            .replay_from(id, 0)
+            .into_iter()
+            .filter_map(|(_, event)| match event {
+                crate::acp::Event::AgentStartupError { message, .. } => Some(message),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The terminal-to-ACP switch settles the live slot to Idle itself. A plugin that last heard
