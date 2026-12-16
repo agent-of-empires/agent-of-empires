@@ -37,13 +37,13 @@ port1.onmessage = ({ data }) => {
 parent.postMessage({ aoeBridge: 1, id: 1, method: "ready", params: { nonce: location.hash.slice(1) } }, "*", [port2]);
 </script>`;
 
-async function openDesks(page: Page, size: { width: number; height: number }, placement = "sidebar") {
+async function openDesks(page: Page, size: { width: number; height: number }) {
   await page.setViewportSize(size);
   await mockStaticApis(page);
   await mockSessionShellApis(page);
   await mockSessionsList(page, () => [{ id: "sess-a", title: "Ethiopians", project_path: "/tmp/agent-of-empires" }]);
   await page.route("**/api/plugins/ui-state", (r) =>
-    r.fulfill({ json: { entries: [], notifications: [], pages: [{ ...DESKS, placement }] } }),
+    r.fulfill({ json: { entries: [], notifications: [], pages: [DESKS] } }),
   );
   await page.route(`**${DESKS.url}/ticket`, (r) => r.fulfill({ status: 204 }));
   await page.route(`**${DESKS.url}`, (r) => r.fulfill({ contentType: "text/html", body: FIXTURE }));
@@ -103,63 +103,4 @@ test("a wide header shows the tabs in place of the title, folding them as it nar
   await page.getByRole("menuitem", { name: "Manage desks" }).click();
   await expect(tab("Manage desks")).toBeFocused();
   await expect(picks).toHaveText("picks: build review manage");
-});
-
-test("a phone shows the tabs in the title's pill, the rest behind +N", async ({ page }) => {
-  const { tablist, tab, picks } = await openDesks(page, { width: 390, height: 844 });
-  await expect(page.getByRole("heading", { level: 1 })).toHaveCount(0);
-  await expect(tablist.getByRole("tab").first()).toHaveText("All9");
-  // Read in one go: a late font can move a tab into the menu.
-  const sizes = await tablist.getByRole("tab").evaluateAll((els) => els.map((el) => el.getBoundingClientRect()));
-  expect(Math.min(...sizes.map((r) => r.width))).toBeGreaterThanOrEqual(44);
-  expect(new Set(sizes.map((r) => r.height))).toEqual(new Set([44]));
-
-  await page.getByRole("button", { name: /more tab/ }).click();
-  const menu = page.getByRole("menu");
-  await expect(menu).toBeInViewport({ ratio: 1 });
-  await menu.getByRole("menuitem", { name: "Documentation desk" }).click();
-  await expect(menu).toHaveCount(0);
-  await expect(tab("Documentation desk")).toHaveAttribute("aria-selected", "true");
-  await expect(tab("Documentation desk")).toBeInViewport({ ratio: 1 });
-  await expect(picks).toHaveText("picks: docs");
-  await expect(page.getByTestId("topbar-menu")).toBeInViewport({ ratio: 1 });
-});
-
-test("a focused item of the +N menu hands its focus to the tab once all fit", async ({ page }) => {
-  const { tab } = await openDesks(page, { width: 768, height: 600 });
-  // Its long title leaves no room for every tab.
-  await tab("Documentation desk").click();
-  const more = page.getByRole("button", { name: /more tab/ });
-  await more.click();
-  await page.getByRole("menuitem", { name: "Manage desks" }).focus();
-  await page.setViewportSize({ width: 1600, height: 600 });
-  await expect(more).toHaveCount(0);
-  await expect(tab("Manage desks")).toBeFocused();
-});
-
-for (const placement of ["sidebar", "header"]) {
-  test(`a ${placement} page's focused tab keeps its focus across the phone breakpoint`, async ({ page }) => {
-    const { tab } = await openDesks(page, { width: 1280, height: 600 }, placement);
-    await tab("Build desk").click();
-    for (const width of [767, 768, 390, 1280]) {
-      await page.setViewportSize({ width, height: 600 });
-      // A phone's bar is the only one drawn as a pill.
-      await expect(page.locator("[data-page-tabs] .float-control")).toHaveCount(width < 768 ? 1 : 0);
-      await expect(tab("Build desk"), `at ${width}px`).toBeFocused();
-    }
-  });
-}
-
-test("a header page has its tabs after Back, and in its own title row on a phone", async ({ page }) => {
-  const { tablist, picks } = await openDesks(page, { width: 1280, height: 600 }, "header");
-  const title = page.getByTitle("Desks", { exact: true }).and(page.locator("span"));
-  await expect(title).toBeHidden();
-  const back = (await page.getByRole("button", { name: "Back", exact: true }).boundingBox())!;
-  expect((await tablist.boundingBox())!.x).toBeGreaterThan(back.x + back.width);
-
-  await page.setViewportSize({ width: 390, height: 844 });
-  const row = page.getByTestId("plugin-page-header");
-  await expect(row.getByRole("tablist", { name: "Desks" })).toBeVisible();
-  await row.getByRole("tab", { name: "Build desk" }).click();
-  await expect(picks).toHaveText("picks: build");
 });

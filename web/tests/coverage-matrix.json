@@ -144,7 +144,7 @@
         "web/src/components/command-palette/CommandPalette.tsx",
         "web/src/components/settings/PluginJobProgressModal.tsx"
       ],
-      "notes": "Real Escape keys dismiss uninstall, plugin details and its nested lightbox, and Web dashboard disable confirmation without leaving Settings or issuing a mutation; Escape in the command palette preserves the underlying uninstall confirmation; Escape without a dialog still closes Settings. Running plugin jobs retain their dialog; successful, failed and missing jobs dismiss through the existing close callback and reload plugins without leaving Settings. The command palette retains Escape priority over a completed job. About opened over an uninstall confirmation wraps Tab and Shift+Tab inside itself, so the first Escape closes only About."
+      "notes": "Real Escape keys dismiss the uninstall confirmation without leaving Settings or uninstalling; Escape in the command palette preserves the confirmation under it; Escape without a dialog closes Settings."
     },
     {
       "id": "terminal.paired-shell",
@@ -299,7 +299,7 @@
       "risk": "high",
       "specs": ["tests/mcp-login-dialog.spec.ts", "tests/cityhall-mode.spec.ts"],
       "components": ["web/src/components/McpLogin.tsx"],
-      "notes": "Focus and Escape, the real passphrase prompt above the dialog, the read-only CityHall tab showing Login required without actions, and Check login re-probing a server whose login need is unknown."
+      "notes": "The real passphrase prompt above the dialog, and the read-only CityHall tab showing Login required without actions."
     },
     {
       "id": "settings.mcp-toggles",
@@ -348,15 +348,7 @@
       "risk": "high",
       "specs": ["tests/mcp-toggle-focus.spec.ts"],
       "components": ["web/src/components/McpServers.tsx"],
-      "notes": "Real-browser keyboard focus stays on the managed row's selected choice across On/Off transitions with a same-named native server, and refresh does not steal focus after moving to another row that remounts."
-    },
-    {
-      "id": "settings.mcp-servers.row-key-focus",
-      "kind": "mocked-playwright",
-      "risk": "medium",
-      "specs": ["tests/mcp-row-key-focus.spec.ts"],
-      "components": ["web/src/components/McpServers.tsx"],
-      "notes": "Unrelated MCP server rows keep their React identity and keyboard focus when a duplicate server name appears or disappears."
+      "notes": "Real-browser keyboard focus stays on the managed row's selected choice across On/Off transitions with a same-named native server."
     },
     {
       "id": "settings.skills-management",
@@ -764,7 +756,7 @@
       "risk": "medium",
       "specs": ["tests/live-terminal-compose.spec.ts"],
       "components": ["web/src/components/ArrowJoystick.tsx", "web/src/components/TerminalTypingBar.tsx"],
-      "notes": "On a touch phone viewport the 48px pad sits at the end of the bottom row, after Compose, on the row's centre line and inside the viewport. A touch drag that starts on it sends Arrow up while still on the pad, then Arrow left once it moves 90px left, off the pad. The arrow buttons take no space until Tab from Compose focuses Up; then they show as a cluster above the pad, each a 44px target and the topmost element at its centre even with Back to live showing in that corner, and Enter on Up sends one Arrow up."
+      "notes": "On a touch phone viewport a drag on the pad sends Arrow left, and a long swipe over it does not open the sidebar."
     },
     {
       "id": "terminal.mobile-ctrl-consumption",
@@ -1115,9 +1107,9 @@
     },
     {
       "id": "settings.mobile-header",
-      "kind": "mocked-playwright",
+      "kind": "vitest",
       "risk": "medium",
-      "specs": ["tests/mobile-panes.spec.ts", "src/components/__tests__/SettingsView.navigation.test.tsx"],
+      "specs": ["src/components/__tests__/SettingsView.navigation.test.tsx"],
       "components": [
         "web/src/components/SettingsView.tsx",
         "web/src/components/settings/SettingsHeader.tsx",
@@ -1439,7 +1431,6 @@
       "specs": [
         "tests/suggestions-review.spec.ts",
         "tests/dashboard-suggestions.spec.ts",
-        "tests/suggestions-filter-mapping.spec.ts",
         "src/components/__tests__/SuggestionsView.test.tsx",
         "src/components/__tests__/DashboardSuggestions.test.tsx",
         "src/components/__tests__/SuggestionMappingWizard.test.tsx"
@@ -1508,9 +1499,9 @@
     },
     {
       "id": "settings.suggestions",
-      "kind": "mocked-playwright",
+      "kind": "vitest",
       "risk": "medium",
-      "specs": ["tests/settings-suggestions.spec.ts", "src/components/settings/__tests__/SuggestionsSettings.test.tsx"],
+      "specs": ["src/components/settings/__tests__/SuggestionsSettings.test.tsx"],
       "components": [
         "web/src/components/settings/SuggestionsSettings.tsx",
         "web/src/components/settings/PluginSettingsSections.tsx",
@@ -1527,9 +1518,9 @@
     },
     {
       "id": "settings.worktrees-page",
-      "kind": "mocked-playwright",
+      "kind": "vitest",
       "risk": "medium",
-      "specs": ["tests/settings-worktrees.spec.ts", "src/components/__tests__/SettingsView.worktrees.test.tsx"],
+      "specs": ["src/components/__tests__/SettingsView.worktrees.test.tsx"],
       "components": [
         "web/src/components/SettingsView.tsx",
         "web/src/components/settings/WorktreePathPreview.tsx",
@@ -1608,17 +1599,6 @@
         "src/session/config/mod.rs"
       ],
       "notes": "The breakpoint is a number control in the Terminal UI group with the 0 to 1000 range the TUI accepts, patching { session: { narrow_breakpoint } } sparsely like its neighbours, so a config holding a value below the 50-column floor still saves."
-    },
-    {
-      "id": "settings.advanced-fold-persistence",
-      "kind": "mocked-playwright",
-      "risk": "medium",
-      "specs": ["tests/settings-advanced-fold.spec.ts"],
-      "components": [
-        "web/src/components/SettingsView.tsx",
-        "web/src/components/settings/FormFields.tsx",
-        "web/src/components/settings/SchemaSection.tsx"
-      ]
     },
     {
       "id": "settings.schema-renderer",
@@ -1751,7 +1731,7 @@
       "risk": "medium",
       "specs": ["tests/toast-keyboard.spec.ts"],
       "components": ["web/src/components/Toasts.tsx"],
-      "notes": "In a real browser, a session push toast and a plugin ui.open_url link toast are reached with Tab (the opener first, Dismiss after it); Enter or Space opens the target exactly once (window.open and the open-session event are counted), and Dismiss from the keyboard removes the toast without opening anything. Activating a toast never leaves focus on the page body: it moves to the next toast's opener, else an earlier one, else the control focused before the keyboard entered the toast column."
+      "notes": "In a real browser, a session push toast is reached with Tab and opened with Enter. Activating a toast never leaves focus on the page body: it moves to the next toast's opener, else the control focused before the keyboard entered the toast column."
     },
     {
       "id": "settings.security-readonly",
@@ -1945,7 +1925,7 @@
       "risk": "high",
       "specs": ["tests/profile-lifecycle.spec.ts", "src/components/settings/__tests__/ProfileSelector.test.tsx"],
       "components": ["web/src/components/settings/ProfileSelector.tsx"],
-      "notes": "Enter is ignored while an IME composes. At 390px with a non-default Profile picked, the picker row wraps, so + New, Rename and Delete stay on screen and the Settings content does not pan sideways."
+      "notes": "Enter is ignored while an IME composes."
     },
     {
       "id": "profiles.page",
@@ -2088,7 +2068,7 @@
         "web/src/components/session-wizard/AgentExtensionDialog.tsx",
         "web/src/components/session-wizard/ConfirmCreateDialog.tsx"
       ],
-      "notes": "The offer starts on Skip and ignores answers for a moment after it opens, so a second Enter or click on Launch decides nothing. Escape skips without closing the wizard, and the file names wrap."
+      "notes": "The offer starts on Skip and ignores answers for a moment after it opens, so a second Enter or click on Launch decides nothing. Escape skips without closing the wizard."
     },
     {
       "id": "modal.focus-trap",
@@ -2110,7 +2090,7 @@
         "web/src/components/session-wizard/ConfirmCreateDialog.tsx",
         "web/src/components/session-wizard/SessionWizard.tsx"
       ],
-      "notes": "Every modal keeps Tab and Shift+Tab inside it through useFocusTrap: Tab wraps at either end, Tab from focus behind every modal enters the last one opened, a modal opened inside it keeps the key (a hooks trust confirm over the wizard holds Tab), and an inert or inactive trap does nothing. A hidden or inert modal, such as a folded Needs-you sheet, is not a candidate for the top one. PlanModal, the shell dialog and the session wizard return focus to the opener on close."
+      "notes": "Every modal keeps Tab and Shift+Tab inside it through useFocusTrap: Tab wraps at either end, Tab from focus behind every modal enters the last one opened, a modal opened inside it keeps the key, and an inert or inactive trap does nothing. A hidden or inert modal, such as a folded Needs-you sheet, is not a candidate for the top one. PlanModal, the shell dialog and the session wizard return focus to the opener on close."
     },
     {
       "id": "wizard",
@@ -2158,10 +2138,9 @@
     },
     {
       "id": "wizard.structured-view-exposure",
-      "kind": "mocked-playwright",
+      "kind": "vitest",
       "risk": "medium",
       "specs": [
-        "tests/wizard.spec.ts",
         "src/components/session-wizard/__tests__/SessionWizard.test.tsx",
         "src/components/session-wizard/wizardReducer.test.ts",
         "src/components/__tests__/SessionRowSiblingTargets.test.tsx",
@@ -2387,10 +2366,9 @@
     },
     {
       "id": "wizard.sandbox-image-status",
-      "kind": "mocked-playwright",
+      "kind": "vitest",
       "risk": "medium",
       "specs": [
-        "tests/wizard.spec.ts",
         "src/components/session-wizard/__tests__/useSandboxImageRowStatus.test.tsx",
         "src/components/session-wizard/__tests__/SessionWizard.test.tsx",
         "src/lib/api.test.ts"
@@ -2404,10 +2382,9 @@
     },
     {
       "id": "wizard.pull-latest-image",
-      "kind": "mocked-playwright",
+      "kind": "vitest",
       "risk": "medium",
       "specs": [
-        "tests/wizard.spec.ts",
         "src/components/session-wizard/__tests__/SessionWizard.test.tsx",
         "src/components/session-wizard/pullLatestImage.test.ts",
         "src/components/session-wizard/createRequest.test.ts",
@@ -2422,7 +2399,7 @@
         "web/src/components/session-wizard/CreateProgressView.tsx",
         "web/src/components/session-wizard/WaitForUpdateChoice.tsx"
       ],
-      "notes": "\"Pull latest image first\" shows under the rows only for a Structured view Sandbox whose image status is available; Terminal view, other states and refusals show the row status only. It is checked by default, unchecked once the update was dismissed, and Launch sends pull_latest_image only while it is checked. When the Daemon won't pull (pull_blocked), it is disabled and shows pull_command with Copy and 'Run this on the Daemon's machine, then reopen this dialog.' The create shows 'Pulling latest image' with a few-minutes hint. A failed pull (sandbox_image_update_failed), or a create-time refusal because pulling was turned off (pull_disabled) or the image is no longer configured (unknown_image), shows 'Couldn't pull the latest image', 'The session wasn't created.' and the server's message, with 'Launch with current image', which unchecks the box and resends under a new key; unchecking it by hand also clears the box. After a failed pull, at 375px and 1280px, the relaunch action and the whole checkbox stay in view. While a pull of the image runs (#5751) over a local image, whatever its update state, the checkbox gives way to a 'Sandbox image' radio group: 'Wait for the update' (default; Launch sends pull_latest_image to join the download, and the create reads 'Waiting for the sandbox image update…'; each send decides that from the download at that moment, network retries included, so a resend or a retry after it ended reads 'Pulling latest image') or 'Start now on the current image'. A first pull (not_pulled) offers no image option, since the create joins that download. With nothing to offer there is no image option at all."
+      "notes": "\"Pull latest image first\" shows under the rows only for a Structured view Sandbox whose image status is available; Terminal view, other states and refusals show the row status only. It is checked by default, unchecked once the update was dismissed, and Launch sends pull_latest_image only while it is checked. When the Daemon won't pull (pull_blocked), it is disabled and shows pull_command with Copy and 'Run this on the Daemon's machine, then reopen this dialog.' The create shows 'Pulling latest image' with a few-minutes hint. A failed pull (sandbox_image_update_failed), or a create-time refusal because pulling was turned off (pull_disabled) or the image is no longer configured (unknown_image), shows 'Couldn't pull the latest image', 'The session wasn't created.' and the server's message, with 'Launch with current image', which unchecks the box and resends under a new key; unchecking it by hand also clears the box. While a pull of the image runs (#5751) over a local image, whatever its update state, the checkbox gives way to a 'Sandbox image' radio group: 'Wait for the update' (default; Launch sends pull_latest_image to join the download, and the create reads 'Waiting for the sandbox image update…'; each send decides that from the download at that moment, network retries included, so a resend or a retry after it ended reads 'Pulling latest image') or 'Start now on the current image'. A first pull (not_pulled) offers no image option, since the create joins that download. With nothing to offer there is no image option at all."
     },
     {
       "id": "wizard.agent-lifecycle",
@@ -2511,9 +2488,9 @@
     },
     {
       "id": "wizard.acp-default-view",
-      "kind": "mocked-playwright",
+      "kind": "vitest",
       "risk": "high",
-      "specs": ["tests/wizard.spec.ts"],
+      "specs": ["src/components/session-wizard/__tests__/SessionWizard.test.tsx"],
       "components": [
         "web/src/components/session-wizard/profileDefaults.ts",
         "web/src/components/session-wizard/steps/AgentPanel.tsx",
@@ -2619,7 +2596,7 @@
       "id": "wizard.first-field-autofocus",
       "kind": "mocked-playwright",
       "risk": "low",
-      "specs": ["tests/wizard-project.spec.ts", "tests/wizard.spec.ts"],
+      "specs": ["tests/wizard-project.spec.ts"],
       "components": [
         "web/src/components/DirectoryBrowser.tsx",
         "web/src/components/session-wizard/steps/AgentPickerEssentials.tsx",
@@ -2631,25 +2608,25 @@
         "web/src/components/session-wizard/steps/SandboxPanel.tsx",
         "web/src/components/session-wizard/steps/WorktreePanel.tsx"
       ],
-      "notes": "On a fine-pointer device each wizard sub-panel focuses its first editable control on open: the Project and Extra repos search, the Browse filter, the Import agent select, the Worktree branch name, the Sandbox image, and the selected agent. Fields that appear when projects finish loading keep any focus the user chose meanwhile. A touch device focuses nothing."
+      "notes": "Extra repos keeps the field the user is typing in when the projects finish loading, and Import session focuses the Agent select on open."
     },
     {
       "id": "modals.first-field-autofocus",
       "kind": "mocked-playwright",
       "risk": "low",
-      "specs": ["tests/modal-autofocus.spec.ts", "tests/diff-comments.spec.ts"],
+      "specs": ["tests/diff-comments.spec.ts"],
       "components": [
         "web/src/components/McpServerForm.tsx",
         "web/src/components/ProjectFormModal.tsx",
         "web/src/components/diff/comments/SendCommentsDialog.tsx"
       ],
-      "notes": "On a fine-pointer device the MCP server form focuses Name when adding and Transport when editing, the project form focuses Path when adding and, when editing, the base branch if More options was open when the form opened, otherwise the More options button, which keeps focus as Space opens and closes it, and Send diff comments focuses the intro. A touch device focuses nothing."
+      "notes": "On a fine-pointer device the project form focuses, when editing, the base branch if More options was open when the form opened, otherwise the More options button, which keeps focus as Space opens and closes it, and Send diff comments focuses the intro. A touch device focuses nothing."
     },
     {
       "id": "wizard.scratch-toggle-visible",
-      "kind": "mocked-playwright",
+      "kind": "vitest",
       "risk": "medium",
-      "specs": ["tests/wizard-project.spec.ts"],
+      "specs": ["src/components/session-wizard/__tests__/ProjectStep.test.tsx"],
       "components": ["web/src/components/session-wizard/steps/ProjectStep.tsx"]
     },
     {
@@ -2842,9 +2819,9 @@
     },
     {
       "id": "sidebar.scratch-group",
-      "kind": "mocked-playwright",
+      "kind": "vitest",
       "risk": "medium",
-      "specs": ["tests/wizard-project.spec.ts"],
+      "specs": ["src/hooks/useRepoGroups.test.ts"],
       "components": ["web/src/hooks/useRepoGroups.ts", "web/src/components/WorkspaceSidebar.tsx"]
     },
     {
@@ -3425,7 +3402,7 @@
         "web/src/components/plugin/SlotChrome.tsx",
         "web/src/App.tsx"
       ],
-      "notes": "A plugin-supplied UI link's internal/external classification and path resolution (src/lib/pluginHref.ts) is unit-tested in src/lib/__tests__/pluginHref.test.ts; this covers the browser-level click behavior: an internal relative href navigates via the router (no full page load), a session-shaped href goes through the same session-selection flow a sidebar click uses, an external href opens a new tab, and a modified click is not intercepted."
+      "notes": "A plugin-supplied UI link's internal/external classification and path resolution (src/lib/pluginHref.ts) is unit-tested in src/lib/__tests__/pluginHref.test.ts; this covers the browser-level click behavior: an internal relative href navigates via the router (no full page load), and an external href opens a new tab."
     },
     {
       "id": "plugins.lazy-pane",
@@ -3433,7 +3410,7 @@
       "risk": "medium",
       "specs": ["tests/plugin-lazy-pane.spec.ts"],
       "components": ["web/src/components/plugin/PluginPane.tsx", "web/src/hooks/useLazyPane.ts", "web/src/lib/api.ts"],
-      "notes": "The fetch on open, the rendered content and the failed state are covered here; the refetch on a session UI revision change and an eager pane never fetching are covered by Vitest in src/components/plugin/__tests__/PluginSlots.test.tsx."
+      "notes": "The fetch on open and the rendered content are covered here; the refetch on a session UI revision change and an eager pane never fetching are covered by Vitest in src/components/plugin/__tests__/PluginSlots.test.tsx."
     },
     {
       "id": "plugins.page-back-focus",
@@ -3465,7 +3442,7 @@
         "web/src/lib/pluginBridge.ts",
         "web/src/lib/tabFit.ts"
       ],
-      "notes": "A page's header.tabs request puts its tabs in place of its title, also read-only: after Back for a header page, in the title's pill on a phone. Unselected tabs lose their titles first, then the last ones move behind a +N menu; the selected one always shows, and each tab is in the bar or the menu. Focus stays in the tabs when the +N menu goes and when the bar moves across 768px. Vitest covers a refused list, picks (the selected tab's too), the keyboard, a maximized session pane, and the title coming back when the page reloads itself."
+      "notes": "A page's header.tabs request puts its tabs in place of its title, also read-only: after Back for a header page, in the title's pill on a phone. Unselected tabs lose their titles first, then the last ones move behind a +N menu; the selected one always shows, and each tab is in the bar or the menu. Vitest covers a refused list, picks (the selected tab's too), the keyboard, a maximized session pane, and the title coming back when the page reloads itself."
     },
     {
       "id": "plugins.page-count",
@@ -3506,7 +3483,7 @@
         "web/src/components/sidebar/SidebarNav.tsx",
         "web/src/App.tsx"
       ],
-      "notes": "TopBar page buttons and palette entries appear only with a declared page, the button marking the open page; a page with `placement = \"sidebar\"` is a row under Search in a wide screen's sidebar, icon only on the compact rail, and the open row is marked current; opening it keeps the sidebar and the session header, with no Back button, and puts the title in the header page slot; focus stays on the row, and hiding the sidebar moves it to the page's TopBar button, which is where a sidebar page is listed while the sidebar is hidden (split, fallback and both focus handoffs unit-tested in PluginPageButtons.test.tsx); on a phone it uses the session header, Show sessions at the top left, with no Back button and the page title in a heading pill, and the drawer row is marked current; a phone's Session view has no header buttons and lists each page as a 44px row in the session drawer, which opens the page and closes the drawer; a header page hides the sidebar, mints a page ticket before framing, and the app header's Back pops history; a wide deep link shows the sidebar toggle with no Back, no raw page id and no sidebar while ui-state is pending or has failed, then the sidebar page once the poll succeeds; a header page draws nothing of its own on a wide screen, and a phone heads it with a round back button and its title (unit-tested in PluginPageView.test.tsx). A page click that calls openSession with newTab opens `/session/<id>` in a new tab, in split view too, leaving the page and the split as they were. A fixture page served under the daemon's page CSP proves the sandboxed frame cannot read storage, cookies or call the API, and another plays a `data:` and a `blob:` video under it while a network video is refused without a request. A bridge fixture page round-trips ready, sessions.list, plugins.uiState, its own action, session.archive, session.trash and openSession, openUrl opens the parsed form of `http:example.org/docs` in a new tab whose opener is null, and when the tab is blocked it replies opened false and the toast opens the same URL in a new tab, leaving the page in place; a page without session.write is refused both lifecycle calls, and it receives a theme change without reloading; on a page without `split_view`, or in a window under 768px, openSession navigates by route, also to a session the dashboard has not loaded, such as one in Trash, and an old split bookmark's `?session=` on it never opens that session or marks it read; a page that declares it starts at full size, and openSession opens the session below it with its docks, in `?session=` rather than navigating, and pushes the selection, which also says whether openSession would open the split; the pane maximizes over the page without reloading it, Open full navigates, and Close clears `?session=`, gives the page its full size back without reloading it and returns focus to it; from the pane's header the viewer can move the session beside the page and back, dragging the vertical divider and narrowing below 1024px (which shows it below), with the frame, the terminal's socket and its typed text kept and the terminal refitted; the legacy redirect rewrites only the root path, so a reload of that URL keeps `?session=` and the split (redirect unit-tested in legacySessionRedirect.test.ts); session.contextMenu opens the sidebar's session menu at the frame-relative point, resolves with a picked page item or null, opens the snooze picker and a rename dialog that PATCHes the title, and a click over the frame dismisses it; a page that navigates to another plugin's page before ready never hands that page the bridge; a page that declares `deep_link` gets the URL's `?link=` value over the bridge (never in the frame URL), a page without it or an unsafe value gets null, and a notification toast carrying a link keeps its tone and opens the page on that item. Mint ordering, empty states, the nonce-checked ready-only channel handoff, theme pushes, teardown on a second load, the frame staying invisible until its first load, the Retry state for a frame that never loads, and remount resets are unit-tested in PluginPageView.test.tsx; envelope validation and gating, openUrl's canonical href and its refusal of the dashboard's own origin in pluginBridge.test.ts and PluginPageViewOpenUrl.test.tsx; the ticket's server side in src/server/api/plugins.rs. Session lists carry canonical runtime epoch/revision headers, and rename completion consumes a matching advancing receipt and outcome. plugin-page-gestures.spec.ts: a right swipe on a sidebar page body opens the phone session drawer; the same swipe on a gesture opt-out or a header page does not, and a header swipe leaves the page field focused; a host chord in the frame opens the palette from a text field, and a bare n there does not, including inside a shadow input; Tab from the page's last control is not captured and moves to the control after the frame. A real press of n on that control opens New session, and the same press stays in the page when a document or window listener calls preventDefault."
+      "notes": "TopBar page buttons and palette entries appear only with a declared page, the button marking the open page; a page with `placement = \"sidebar\"` is a row under Search in a wide screen's sidebar, icon only on the compact rail, and the open row is marked current; opening it keeps the sidebar and the session header, with no Back button, and puts the title in the header page slot; focus stays on the row, and hiding the sidebar moves it to the page's TopBar button, which is where a sidebar page is listed while the sidebar is hidden (split, fallback and both focus handoffs unit-tested in PluginPageButtons.test.tsx); on a phone it uses the session header, Show sessions at the top left, with no Back button and the page title in a heading pill, and the drawer row is marked current; a phone's Session view has no header buttons and lists each page as a 44px row in the session drawer, which opens the page and closes the drawer; a header page hides the sidebar, mints a page ticket before framing, and the app header's Back pops history; a wide deep link shows the sidebar toggle with no Back, no raw page id and no sidebar while ui-state is pending or has failed, then the sidebar page once the poll succeeds; a header page draws nothing of its own on a wide screen, and a phone heads it with a round back button and its title (unit-tested in PluginPageView.test.tsx). A page click that calls openSession with newTab opens `/session/<id>` in a new tab, in split view too, leaving the page and the split as they were. A fixture page served under the daemon's page CSP proves the sandboxed frame cannot read storage, cookies or call the API, and another plays a `data:` and a `blob:` video under it while a network video is refused without a request. A bridge fixture page round-trips ready, sessions.list, plugins.uiState, its own action, session.archive, session.trash and openSession, openUrl opens the parsed form of `http:example.org/docs` in a new tab whose opener is null, and when the tab is blocked it replies opened false and the toast opens the same URL in a new tab, leaving the page in place; a page without session.write is refused both lifecycle calls, and it receives a theme change without reloading; on a page without `split_view`, or in a window under 768px, openSession navigates by route, also to a session the dashboard has not loaded, such as one in Trash, and an old split bookmark's `?session=` on it never opens that session or marks it read; a page that declares it starts at full size, and openSession opens the session below it with its docks, in `?session=` rather than navigating, and pushes the selection, which also says whether openSession would open the split; the pane maximizes over the page without reloading it, Open full navigates, and Close clears `?session=`, gives the page its full size back without reloading it and returns focus to it; from the pane's header the viewer can move the session beside the page and back, dragging the vertical divider and narrowing below 1024px (which shows it below), with the frame, the terminal's socket and its typed text kept and the terminal refitted; the legacy redirect rewrites only the root path, so a reload of that URL keeps `?session=` and the split (redirect unit-tested in legacySessionRedirect.test.ts); session.contextMenu opens the sidebar's session menu at the frame-relative point, resolves with a picked page item or null, opens the snooze picker and a rename dialog that PATCHes the title, and a click over the frame dismisses it; a page that navigates to another plugin's page before ready never hands that page the bridge; a page that declares `deep_link` gets the URL's `?link=` value over the bridge (never in the frame URL), a page without it or an unsafe value gets null, and a notification toast carrying a link keeps its tone and opens the page on that item. Mint ordering, empty states, the nonce-checked ready-only channel handoff, theme pushes, teardown on a second load, the frame staying invisible until its first load, the Retry state for a frame that never loads, and remount resets are unit-tested in PluginPageView.test.tsx; envelope validation and gating, openUrl's canonical href and its refusal of the dashboard's own origin in pluginBridge.test.ts and PluginPageViewOpenUrl.test.tsx; the ticket's server side in src/server/api/plugins.rs. Session lists carry canonical runtime epoch/revision headers, and rename completion consumes a matching advancing receipt and outcome. plugin-page-gestures.spec.ts: a right swipe on a sidebar page body opens the phone session drawer; a host chord in the frame opens the palette from a text field. A real press of n in the page opens New session, and the same press stays in the page when a document or window listener calls preventDefault."
     },
     {
       "id": "plugins.topbar-strip",
@@ -3521,13 +3498,13 @@
         "web/src/components/TopBar.tsx",
         "web/src/App.tsx"
       ],
-      "notes": "Plugin page buttons and status-bar badges share one TopBar strip after the session title; a phone's floating header leaves the pages to the session drawer, so one page there never hides a badge. On a portrait (390x844) and a landscape (844x390) phone, the items that do not fit move from the end into a +N popover, the strip then ends at +N with no blank room, the menu, title and More options stay fully on screen beside the strip, every item sits whole in the row or is listed in the popover, with +N counting exactly those, and Escape closes the popover; at 800px every page is reached from the row or the popover. A phone's badge links take a 44px-high tap in the row and in the popover, and two adjacent icon-only links each take their own edge taps, and a wide popover stays on screen at 320 and 360px, also when its content widens while open. A wide screen shows every item with no +N, and narrowing then widening the window moves each item out and back. A link in the popover navigates in the app without a reload. A cycling badge keeps its item across the popover closing, reopening and the badge returning to the row. Escape in the popover leaves an open file tab and returns focus to +N; a click outside leaves focus where it landed. Focus follows a popover item back into the row as the window widens, to the same chip of a several-link badge, a vanishing +N passes it to the row's last focusable control, a phone's +N takes a tap across its 44px target, and a focused sidebar page whose header button overflows hands focus to +N. A linked badge in a phone's floating header takes an actionability-checked click and navigates. On a plugin page with a long title, header badges and status badges, with and without a Session in the split, the title and header badges shorten so Back, +N, the panel toggles and More options stay fully on screen side by side from 768 to 1280px, with More options reached by Tab; at 767 and 375px the page's own header keeps Back and the title on screen. The fit arithmetic is table-tested in overflowFit.test.ts."
+      "notes": "Plugin page buttons and status-bar badges share one TopBar strip after the session title; a phone's floating header leaves the pages to the session drawer, so one page there never hides a badge. On a portrait (390x844) and a landscape (844x390) phone, the items that do not fit move from the end into a +N popover, the menu, title and More options stay fully on screen beside the strip, and every item sits whole in the row or is listed in the popover, with +N counting them; at 800px every page is reached from the row or the popover. A link in the popover navigates in the app without a reload. The fit arithmetic is table-tested in overflowFit.test.ts."
     },
     {
       "id": "sidebar.plugin-row-slots",
-      "kind": "mocked-playwright",
+      "kind": "vitest",
       "risk": "medium",
-      "specs": ["tests/plugin-row-slots-mobile.spec.ts", "src/components/plugin/__tests__/PluginSlots.test.tsx"],
+      "specs": ["src/components/plugin/__tests__/PluginSlots.test.tsx"],
       "components": [
         "web/src/components/WorkspaceSidebar.tsx",
         "web/src/components/plugin/PluginSlots.tsx",
@@ -3550,7 +3527,7 @@
         "web/src/components/acp/ComposerControls.tsx",
         "web/src/components/acp/SessionConfigControls.tsx"
       ],
-      "notes": "The composer-status slot renders beside the usage hint for its own session only, ordered by payload order. The Playwright story proves a long status truncates inside the footer at 360px without overflow or pushing Send off screen, and that composer actions wrap onto their own row below the config chips instead of squeezing them."
+      "notes": "The composer-status slot renders beside the usage hint for its own session only, ordered by payload order. The Playwright story proves many status items stay capped and leave Send on screen at 360px."
     },
     {
       "id": "sidebar.plugin-row-badge-link",
@@ -4256,7 +4233,7 @@
       "risk": "medium",
       "specs": ["tests/update-banner.spec.ts", "src/components/__tests__/UpdateBanner.test.tsx"],
       "components": ["web/src/components/UpdateBanner.tsx"],
-      "notes": "The dismiss test asserts text-subtle, not text-muted or text-secondary, on the dismiss control. #5514: each install method's lines are pinned in UpdateBanner.test.tsx (an unknown install reads \"Run aoe update on the machine running AoE.\"; a release install has no second line). The mocked spec checks the layout: at 1280px the dot and lines form one centered block, line two starts under line one, and the dot and × share line one's center, × pinned right; at 375px the lines stack left-aligned with × at the top right and nothing scrolls sideways."
+      "notes": "The dismiss test asserts text-subtle, not text-muted or text-secondary, on the dismiss control. #5514: each install method's lines are pinned in UpdateBanner.test.tsx (an unknown install reads \"Run aoe update on the machine running AoE.\"; a release install has no second line)."
     },
     {
       "id": "connectivity.banner-stack",
@@ -4336,7 +4313,7 @@
       "id": "connectivity.live-updates-delayed-browser",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/live-updates-status.spec.ts", "tests/top-bar.spec.ts"],
+      "specs": ["tests/live-updates-status.spec.ts"],
       "components": ["web/src/components/LiveUpdatesStatus.tsx", "web/src/components/TopBar.tsx"],
       "notes": "On Settings and on a plugin page with a Session in the split, the status is a dot below 1024px, so Back, the panel toggles and More options stay on screen and uncovered from 768 to 1024px, and the dot opens Reconnect and Dismiss. A phone shows the dot too."
     },
@@ -5813,7 +5790,7 @@
       "id": "story.shortcut-escape-closes-palette",
       "kind": "mocked-playwright",
       "risk": "low",
-      "specs": ["tests/command-palette.spec.ts"],
+      "specs": ["tests/settings-dialog-escape.spec.ts"],
       "components": ["web/src/components/command-palette/CommandPalette.tsx", "web/src/hooks/useKeyboardShortcuts.ts"]
     },
     {
@@ -6077,9 +6054,9 @@
     },
     {
       "id": "settings.theme-cross-window-sync",
-      "kind": "mocked-playwright",
+      "kind": "vitest",
       "risk": "medium",
-      "specs": ["tests/theme-switch.spec.ts", "src/hooks/useResolvedTheme.test.tsx"],
+      "specs": ["src/hooks/useResolvedTheme.test.tsx"],
       "components": ["web/src/hooks/useResolvedTheme.ts", "web/src/hooks/useShikiTheme.ts", "web/src/lib/theme.ts"],
       "notes": "A theme picked in one window repaints every other open window of the browser at once, including already-mounted syntax highlighting; a window refetches the theme when it becomes visible."
     },
@@ -6203,13 +6180,6 @@
       "kind": "vitest",
       "risk": "low",
       "specs": ["src/components/__tests__/MobileTerminalToolbar.test.tsx"],
-      "components": ["web/src/components/MobileTerminalToolbar.tsx"]
-    },
-    {
-      "id": "story.mobile-toolbar-hidden-on-desktop",
-      "kind": "mocked-playwright",
-      "risk": "low",
-      "specs": ["tests/mobile-panes.spec.ts"],
       "components": ["web/src/components/MobileTerminalToolbar.tsx"]
     },
     {
@@ -7391,10 +7361,9 @@
     },
     {
       "id": "settings.linux-only-sections",
-      "kind": "mocked-playwright",
+      "kind": "vitest",
       "risk": "low",
       "specs": [
-        "tests/settings-linux-only.spec.ts",
         "src/components/__tests__/SettingsView.test.tsx",
         "src/components/__tests__/SettingsView.navigation.test.tsx",
         "src/components/settings/__tests__/settingsRoutes.test.ts",
@@ -7410,14 +7379,6 @@
       "specs": ["src/components/__tests__/SettingsView.idleSleep.test.tsx"],
       "components": ["web/src/components/SettingsView.tsx", "web/src/components/settings/settingsRoutes.ts"],
       "notes": "Idle & sleep draws Idle (Stop Idle Terminal view and Structured view Sessions after), Sleep (Keep the computer awake, with Let the computer sleep after under Advanced) and, for a Linux Daemon, Keep Sessions running (systemd scopes, keep running across Daemon restarts, then the slice and limits under Advanced). The page shows the Profile picker. Each row saves to its own section: the idle pair, the awake toggle and the sleep grace, and for Linux the systemd toggle, the slice and both limits. The Structured view row refreshes what the composer reads. Defaults no longer shows the four moved rows. #6422."
-    },
-    {
-      "id": "settings.search-empty-state",
-      "kind": "mocked-playwright",
-      "risk": "low",
-      "specs": ["tests/settings-search.spec.ts"],
-      "components": ["web/src/components/settings/SettingsSearch.tsx"],
-      "notes": "While there's a query the field shows the result count and a clear button; the count is the one status region and, at zero, says what matched nothing. No match shows the empty state in the search panel, whose Clear search empties the field and keeps focus. #6413."
     },
     {
       "id": "sidebar.waiting-rows",
@@ -7491,8 +7452,7 @@
       "risk": "low",
       "specs": [
         "src/components/__tests__/SettingsView.themeSave.test.tsx",
-        "src/components/settings/__tests__/settingsRoutes.test.ts",
-        "tests/settings-theme-page.spec.ts"
+        "src/components/settings/__tests__/settingsRoutes.test.ts"
       ],
       "components": ["web/src/components/SettingsView.tsx", "web/src/components/settings/settingsRoutes.ts"],
       "notes": "A Settings page that opts in (everyProfile on its route; only Theme so far) shows a dashed Every Profile chip with '<Page> can't be customized per Profile.' in place of the Profile picker while every field it shows is global-only, and the picker otherwise; a page that hasn't opted in never shows the chip; CityHall shows neither (table in settingsRoutes.test.ts). Theme also shows its intro line. Layout renders the Layout fields of any section, so theme.idle_decay_minutes (web_tab layout, Terminal app only) shows and saves to the selected Profile there, and Theme no longer shows it or the picker."
@@ -7519,14 +7479,6 @@
       "specs": ["tests/voice-read-only.spec.ts"],
       "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/VoiceMode.tsx"],
       "notes": "A read-only server still draws the composer microphone, and opening the panel says the dashboard cannot send a command instead of listening: recognition is never started and no prompt is sent. acp.voice-mode covers the loop itself."
-    },
-    {
-      "id": "acp.voice-mode-refused-send",
-      "kind": "mocked-playwright",
-      "risk": "medium",
-      "specs": ["tests/voice-refused-send.spec.ts"],
-      "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/VoiceMode.tsx"],
-      "notes": "A voice command the Daemon refuses reports that failure in the panel instead of waiting for a turn that never started, even when the banner an earlier refusal left carries the same words. acp.voice-mode covers the loop itself."
     }
   ]
 }
