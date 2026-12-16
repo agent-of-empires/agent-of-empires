@@ -21,7 +21,7 @@ pub(crate) mod wraps;
 
 pub use composite::PaneGeom;
 pub use detect::{HookObservation, InputLine, InputLineWait, Observation, ObservationKey};
-pub(crate) use session::{peel_trailing_semicolons, submit_text, SubmitText};
+pub(crate) use session::{submit_text, SubmitText};
 pub use session::{
     PaneCursor, PaneEnvMutation, ReadyIn, Session, SIZE_OWNER_HEARTBEAT, SIZE_OWNER_TTL,
     VT_OWNER_TTL,

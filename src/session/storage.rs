@@ -1379,6 +1379,80 @@ pub struct Storage {
     file_watch: Arc<FileWatchService>,
 }
 
+/// A channel-local binding to the profile and the current sessions-file name.
+pub(crate) struct NativeInputStore {
+    storage: Storage,
+    sessions_directory: super::anchored_fs::AnchoredDir,
+    sessions_leaf: PathBuf,
+    lifecycle_leaf: std::ffi::OsString,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NativeInputRevision {
+    profile_identity: (u64, u64),
+    device: nix::libc::dev_t,
+    inode: nix::libc::ino_t,
+    size: nix::libc::off_t,
+    modified: (nix::libc::time_t, nix::libc::c_long),
+    changed: (nix::libc::time_t, nix::libc::c_long),
+}
+
+impl NativeInputStore {
+    pub(crate) fn profile(&self) -> &str {
+        self.storage.profile()
+    }
+
+    pub(crate) fn acquire_lifecycle_lock(&self) -> Result<StorageFlock> {
+        let files = self
+            .storage
+            .files
+            .as_deref()
+            .context("unbound input store")?;
+        let (file, path) = files.directory.open_lock(&self.lifecycle_leaf)?;
+        acquire_open_storage_flock(file, &path)
+    }
+
+    /// Inspect the current directory entry, never a retained data-file descriptor.
+    pub(crate) fn revision(&self) -> Result<NativeInputRevision> {
+        self.storage.verify_bound_profile()?;
+        let stat = self
+            .sessions_directory
+            .entry_stat(&self.sessions_leaf)?
+            .context("native input sessions file is missing")?;
+        anyhow::ensure!(
+            stat.st_mode & nix::libc::S_IFMT == nix::libc::S_IFREG && stat.st_size >= 0,
+            "native input sessions file is not regular"
+        );
+        Ok(NativeInputRevision {
+            profile_identity: self.storage.bound_profile_identity()?,
+            device: stat.st_dev,
+            inode: stat.st_ino,
+            size: stat.st_size,
+            modified: (stat.st_mtime, stat.st_mtime_nsec),
+            changed: (stat.st_ctime, stat.st_ctime_nsec),
+        })
+    }
+
+    pub(crate) fn load_complete(&self) -> Result<(NativeInputRevision, Vec<Instance>)> {
+        let files = self
+            .storage
+            .files
+            .as_deref()
+            .context("unbound input store")?;
+        let (file, path) = files
+            .directory
+            .open_lock(std::ffi::OsStr::new(STORAGE_LOCK_FILENAME))?;
+        let _flock = acquire_open_storage_shared_flock(file, &path)?;
+        let revision = self.revision()?;
+        let rows = self.storage.load_instances_complete()?;
+        anyhow::ensure!(
+            revision == self.revision()?,
+            "native input sessions revision changed while reading"
+        );
+        Ok((revision, rows))
+    }
+}
+
 pub(crate) type SessionMutation<'a> =
     dyn FnMut(&mut Vec<Instance>, &mut Vec<Group>) -> Result<()> + 'a;
 
@@ -1567,6 +1641,7 @@ impl LaunchConfig {
 pub(crate) enum CaptureStorage<'a> {
     Profiles(&'a Arc<FileWatchService>),
     Scoped(&'a dyn SessionStore),
+    Provided(&'a dyn Fn(&str) -> Result<&'a dyn SessionStore>),
 }
 
 impl CaptureStorage<'_> {
@@ -1577,12 +1652,8 @@ impl CaptureStorage<'_> {
     ) -> Result<LaunchConfig> {
         match self {
             Self::Profiles(_) => Ok(local_launch_configuration(profile, project)),
-            Self::Scoped(storage) => {
-                anyhow::ensure!(
-                    storage.storage().profile() == profile,
-                    "capture profile changed during launch"
-                );
-                storage.launch_configuration(project)
+            Self::Scoped(_) | Self::Provided(_) => {
+                self.with_store(profile, |storage| storage.launch_configuration(project))
             }
         }
     }
@@ -1592,19 +1663,19 @@ impl CaptureStorage<'_> {
         profile: &str,
         action: impl FnOnce(&dyn SessionStore) -> Result<R>,
     ) -> Result<R> {
-        match self {
+        let storage = match self {
             Self::Profiles(file_watch) => {
                 let storage = Storage::new(profile, (*file_watch).clone())?;
-                action(&storage)
+                return action(&storage);
             }
-            Self::Scoped(storage) => {
-                anyhow::ensure!(
-                    storage.storage().profile() == profile,
-                    "capture profile changed during launch"
-                );
-                action(*storage)
-            }
-        }
+            Self::Scoped(storage) => *storage,
+            Self::Provided(provider) => provider(profile)?,
+        };
+        anyhow::ensure!(
+            storage.storage().profile() == profile,
+            "capture profile changed during launch"
+        );
+        action(storage)
     }
 }
 
@@ -2083,6 +2154,30 @@ impl Storage {
     /// [`Storage::open`] without file-watch subscriptions.
     pub fn open_unwatched(profile: &str) -> Result<Self> {
         Self::open(profile, FileWatchService::noop())
+    }
+
+    pub(crate) fn bind_native_input(self, instance_id: &str) -> Result<NativeInputStore> {
+        super::validate_instance_id(instance_id)?;
+        self.verify_bound_profile()?;
+        let resolved = resolve_symlink_chain(&self.sessions_path)?;
+        let sessions_directory = super::anchored_fs::AnchoredDir::open_reference(
+            resolved.parent().context("sessions path needs a parent")?,
+        )?;
+        let leaf = resolved.file_name().context("sessions path needs a leaf")?;
+        let files = self.files.as_deref().context("unbound input store")?;
+        anyhow::ensure!(
+            sessions_directory
+                .bind_file(leaf)?
+                .same_target(&files.sessions)?,
+            "native input sessions binding changed"
+        );
+        self.verify_bound_profile()?;
+        Ok(NativeInputStore {
+            storage: self,
+            sessions_directory,
+            sessions_leaf: PathBuf::from(leaf),
+            lifecycle_leaf: format!("{INSTANCE_LIFECYCLE_LOCK_PREFIX}{instance_id}.lock").into(),
+        })
     }
 
     /// Serialize launch/restart and explicit resume-target mutation for one

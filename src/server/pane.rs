@@ -756,15 +756,22 @@ pub(crate) async fn respawn_container_if_dead(
     id: &str,
     inst: &crate::session::Instance,
     index: u32,
-) -> anyhow::Result<String> {
-    let tmux_name =
-        crate::tmux::ContainerTerminalSession::resolve_name_indexed(&inst.id, &inst.title, index);
+) -> anyhow::Result<(String, u64)> {
     if state.read_only {
-        return Ok(tmux_name);
+        let name = crate::tmux::ContainerTerminalSession::resolve_name_indexed(
+            &inst.id,
+            &inst.title,
+            index,
+        );
+        return Ok((name, inst.lifecycle_generation));
     }
 
     let (target, _) = ensure_native_container_terminal(state, id, index, None).await?;
-    Ok(target.tmux_session)
+    anyhow::ensure!(
+        target.profile == inst.source_profile,
+        crate::session::LifecycleReservationError::Superseded
+    );
+    Ok((target.tmux_session, target.lifecycle_generation))
 }
 
 pub(crate) async fn ensure_native_container_terminal(

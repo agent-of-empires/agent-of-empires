@@ -753,9 +753,8 @@ impl Instance {
         Ok((title_lock, lifecycle_lock))
     }
 
-    /// A peer archived or trashed the row while hooks ran: drop the launch reservation
-    /// without stamping an error, since the refusal is not a launch failure.
-    fn release_blocked_launch(
+    /// Release a refused launch without stamping a launch error.
+    pub(super) fn release_blocked_launch(
         &mut self,
         storage: &dyn crate::session::SessionStore,
         generation: u64,

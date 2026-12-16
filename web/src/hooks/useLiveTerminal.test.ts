@@ -657,6 +657,119 @@ describe("read-only policy", () => {
     expect(ws.bytes()).toEqual(["fresh"]);
   });
 
+  it.each(["deadline", "resize"] as const)(
+    "retires a deferred claim after read-only revocation before %s",
+    (trigger) => {
+      vi.useFakeTimers();
+      try {
+        const { result, rerender } = renderHook(({ readOnly }) => useLiveTerminal("s1", readOnly, "live-ws"), {
+          initialProps: { readOnly: false },
+        });
+        const ws = FakeWS.sockets[0]!;
+        ws.open();
+        const claims = () => ws.json().filter(({ type }) => type === "claim" || type === "claim_if_vacant");
+        act(() => result.current.claimAfterResize(1000));
+        expect(claims()).toEqual([{ type: "claim_if_vacant" }]);
+
+        rerender({ readOnly: true });
+        rerender({ readOnly: false });
+        if (trigger === "deadline") {
+          act(() => vi.advanceTimersByTime(1000));
+        } else {
+          act(() => result.current.sendResize(100, 31));
+          expect(ws.json()).toContainEqual({ type: "resize", cols: 100, rows: 31 });
+        }
+        expect(claims()).toEqual([{ type: "claim_if_vacant" }]);
+
+        act(() => {
+          result.current.claimAfterResize(1000);
+          result.current.sendResize(101, 33);
+        });
+        expect(claims()).toEqual([{ type: "claim_if_vacant" }, { type: "claim" }]);
+      } finally {
+        vi.clearAllTimers();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("drops buffered input when its socket is replaced but accepts fresh input", () => {
+    const { result } = mount();
+    const first = FakeWS.sockets[0]!;
+    act(() => expect(result.current.sendData("old")).toBe(true));
+    act(() => {
+      first.readyState = FakeWS.CLOSING;
+      expect(result.current.sendData("closing")).toBe(false);
+      first.close();
+      first.onclose?.(new CloseEvent("close", { code: 1006 }));
+      expect(result.current.sendPaste("disconnected", true)).toBe(false);
+    });
+    act(() => window.dispatchEvent(new Event("online")));
+    const next = FakeWS.sockets[1]!;
+    next.open();
+    act(() => expect(result.current.sendData("fresh")).toBe(true));
+    next.deliver({ type: "size_owner", is_owner: true });
+    expect(next.bytes()).toEqual(["fresh"]);
+    expect(next.json()).not.toContainEqual({ type: "paste", text: "disconnected", submit: true });
+  });
+
+  it.each([
+    { sessionId: "s2", wsPath: "live-ws" },
+    { sessionId: "s1", wsPath: "/other/live-ws" },
+  ])("retires a deferred claim when the target changes to $sessionId $wsPath", (target) => {
+    vi.useFakeTimers();
+    try {
+      const { result, rerender } = renderHook(({ sessionId, wsPath }) => useLiveTerminal(sessionId, false, wsPath), {
+        initialProps: { sessionId: "s1", wsPath: "live-ws" },
+      });
+      FakeWS.sockets[0]!.open();
+      act(() => result.current.claimAfterResize(1000));
+      rerender(target);
+      const next = FakeWS.sockets[1]!;
+      next.open();
+      act(() => result.current.sendResize(100, 31));
+      act(() => vi.advanceTimersByTime(1000));
+      expect(next.json()).not.toContainEqual({ type: "claim" });
+      act(() => {
+        result.current.claimAfterResize(1000);
+        result.current.sendResize(101, 33);
+      });
+      expect(next.json()).toContainEqual({ type: "claim" });
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it("retires an explicit reconnect claim after read-only revocation", () => {
+    const { result, rerender } = renderHook(({ readOnly }) => useLiveTerminal("s1", readOnly, "live-ws"), {
+      initialProps: { readOnly: false },
+    });
+    const first = FakeWS.sockets[0]!;
+    first.open();
+    const claims = (ws: FakeWS) => ws.json().filter(({ type }) => type === "claim" || type === "claim_if_vacant");
+
+    act(() => result.current.reconnectAndClaim());
+    rerender({ readOnly: true });
+    act(() => first.onclose?.(new CloseEvent("close")));
+    const observer = FakeWS.sockets[1]!;
+    observer.open();
+    expect(claims(observer)).toEqual([]);
+
+    rerender({ readOnly: false });
+    act(() => result.current.manualReconnect());
+    act(() => observer.onclose?.(new CloseEvent("close")));
+    const writable = FakeWS.sockets[2]!;
+    writable.open();
+    expect(claims(writable)).toEqual([{ type: "claim_if_vacant" }]);
+
+    act(() => result.current.reconnectAndClaim());
+    act(() => writable.onclose?.(new CloseEvent("close")));
+    const explicit = FakeWS.sockets[3]!;
+    explicit.open();
+    expect(claims(explicit)).toEqual([{ type: "claim" }]);
+  });
+
   it("sends a Compose paste only to a confirmed owner, never queueing it while ownership is pending", () => {
     const { result, ws } = mount();
     expect(result.current.state.connected).toBe(true);

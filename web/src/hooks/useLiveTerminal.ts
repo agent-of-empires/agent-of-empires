@@ -93,7 +93,7 @@ export function useLiveTerminal(
   const retryCountRef = useRef(0);
   // The live socket a user redial closed; its onclose reconnects instead of backing off.
   const redialRef = useRef<WebSocket | null>(null);
-  // A tap arms the next socket to open to take control outright; only spent retries drop it.
+  // A tap arms the next socket to open, including retries while write access remains.
   const claimOnOpenRef = useRef(false);
   const connectRef = useRef<(() => void) | null>(null);
   const desiredRef = useRef<{
@@ -107,14 +107,23 @@ export function useLiveTerminal(
   const pendingInputRef = useRef<(Uint8Array<ArrayBuffer> | string)[]>([]);
   // Hold input until the server confirms this connection owns the pane.
   const ownerKnownRef = useRef(false);
+  const claimAfterResizeRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const pendingClaimRef = useRef<(() => void) | null>(null);
+  const cancelDeferredClaim = useCallback(() => {
+    clearTimeout(claimAfterResizeRef.current);
+    claimAfterResizeRef.current = undefined;
+    pendingClaimRef.current = null;
+  }, []);
   const readOnlyRef = useRef(readOnly);
   useLayoutEffect(() => {
     readOnlyRef.current = readOnly;
     if (readOnly) {
       pendingInputRef.current = [];
       desiredRef.current.resize = null;
+      claimOnOpenRef.current = false;
+      cancelDeferredClaim();
     }
-  }, [readOnly]);
+  }, [readOnly, cancelDeferredClaim]);
 
   const { state, read, setState } = useSnapshotStore(() => INITIAL_STATE);
 
@@ -180,6 +189,7 @@ export function useLiveTerminal(
     setState(() => INITIAL_STATE);
 
     let disposed = false;
+    let hasDialed = false;
     let resumeWindowEnd = 0;
     // Bumped on every hide, so a hide voids the redial an earlier resume asked for.
     let resumeEpoch = 0;
@@ -230,6 +240,8 @@ export function useLiveTerminal(
       if (resumeRedial === resumeEpoch) resumeWindowEnd = Date.now() + RESUME_DIAL_GRACE_MS;
       resumeRedial = -1;
       disposeInflater();
+      if (hasDialed) pendingInputRef.current = [];
+      hasDialed = true;
       ownerKnownRef.current = false;
       // A replaced socket's onclose returns early, so its ownership must not outlive it here.
       setState((prev) =>
@@ -494,8 +506,8 @@ export function useLiveTerminal(
 
     return () => {
       disposed = true;
-      // A claim armed for this session's socket must not reach the next session's dial.
       claimOnOpenRef.current = false;
+      cancelDeferredClaim();
       disposeInflater();
       stopProbe();
       stopVisibility();
@@ -511,15 +523,16 @@ export function useLiveTerminal(
       wsRef.current = null;
       connectRef.current = null;
     };
-  }, [sessionId, wsPath, setState, read, setWindowInternal, closeAndRedial]);
+  }, [sessionId, wsPath, setState, read, setWindowInternal, closeAndRedial, cancelDeferredClaim]);
 
   /** Whether `message` was sent or queued for the owner confirmation. */
   const sendInput = useCallback(
     (message: Uint8Array<ArrayBuffer> | string): boolean => {
       if (readOnlyRef.current) return false;
       const ws = wsRef.current;
+      if (!ws || (ws.readyState !== WebSocket.CONNECTING && ws.readyState !== WebSocket.OPEN)) return false;
       const isOwner = read().isOwner;
-      if (ownerKnownRef.current && isOwner && ws?.readyState === WebSocket.OPEN) {
+      if (ownerKnownRef.current && isOwner && ws.readyState === WebSocket.OPEN) {
         ws.send(message);
         return true;
       }
@@ -566,31 +579,20 @@ export function useLiveTerminal(
   const sendKeysNow = useCallback((data: string) => sendNow(new TextEncoder().encode(data)), [sendNow]);
 
   // The Daemon resizes the pane to this socket's last reported grid when it grants a claim.
-  const claimAfterResizeRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // Set while a claim waits for that report; sendResize runs it.
-  const pendingClaimRef = useRef<(() => void) | null>(null);
   const claim = useCallback(() => {
-    if (claimAfterResizeRef.current) clearTimeout(claimAfterResizeRef.current);
-    claimAfterResizeRef.current = null;
-    pendingClaimRef.current = null;
+    cancelDeferredClaim();
     sendMutationIfOpen(encodeControl({ type: "claim" }));
-  }, [sendMutationIfOpen]);
+  }, [cancelDeferredClaim, sendMutationIfOpen]);
   /** Claims once the view's next grid report goes out, so the claim resizes the pane to that grid only; a view
    *  that reports nothing within `deadlineMs` claims with the grid it last reported. */
   const claimAfterResize = useCallback(
     (deadlineMs: number) => {
       if (readOnlyRef.current) return;
-      if (claimAfterResizeRef.current) clearTimeout(claimAfterResizeRef.current);
+      clearTimeout(claimAfterResizeRef.current);
       claimAfterResizeRef.current = setTimeout(claim, deadlineMs);
       pendingClaimRef.current = claim;
     },
     [claim],
-  );
-  useEffect(
-    () => () => {
-      if (claimAfterResizeRef.current) clearTimeout(claimAfterResizeRef.current);
-    },
-    [],
   );
 
   const forwardWheel = useCallback(

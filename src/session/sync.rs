@@ -52,6 +52,8 @@ impl SessionIdSyncOutcome {
 
 struct Update {
     id: String,
+    created_at: crate::time::Timestamp,
+    lifecycle_generation: u64,
     sid: String,
     expected_prior: ConversationState,
     profile: String,
@@ -93,6 +95,9 @@ impl CaptureStorage<'_> {
                 );
                 let row = instances.iter_mut().find(|row| {
                     row.id == instance.id
+                        && row.created_at == instance.created_at
+                        && row.source_profile == instance.source_profile
+                        && row.lifecycle_generation == instance.lifecycle_generation
                         && row.agent_session_id.as_deref() == Some(observation.sid.as_str())
                         && row.active_execution.as_ref() == observation.execution.as_ref()
                         && row.agent_session_binding.as_ref().is_none_or(|binding| {
@@ -123,7 +128,7 @@ impl CaptureStorage<'_> {
             }
             // A rejected CAS means this observation no longer owns the disk row.
             Ok(false) => Ok(true),
-            Err(error) if matches!(self, Self::Profiles(_)) => {
+            Err(error) if !matches!(self, Self::Scoped(_)) => {
                 tracing::warn!(target: "session.sync", instance = %instance.id, %error, "Pi transcript path persistence failed");
                 Ok(false)
             }
@@ -143,6 +148,18 @@ pub(crate) fn drain_and_persist_session_ids(
             tracing::warn!(target: "session.sync", %error, "capture drain failed");
             SessionIdSyncOutcome::default()
         })
+}
+
+pub(crate) fn drain_and_persist_session_ids_with_stores<'a>(
+    instances: &mut [Instance],
+    stores: &'a dyn Fn(&str) -> anyhow::Result<&'a dyn SessionStore>,
+) -> SessionIdSyncOutcome {
+    drain_and_persist_session_ids_inner(instances, CaptureStorage::Provided(stores)).unwrap_or_else(
+        |error| {
+            tracing::warn!(target: "session.sync", %error, "capture drain failed");
+            SessionIdSyncOutcome::default()
+        },
+    )
 }
 
 /// Variant for a one-session caller that already holds its lifecycle flock.
@@ -278,6 +295,8 @@ fn drain_and_persist_session_ids_inner(
                 == Some(true);
         updates.push(Update {
             id: inst.id.clone(),
+            created_at: inst.created_at,
+            lifecycle_generation: inst.lifecycle_generation,
             sid,
             expected_prior,
             profile: inst.source_profile.clone(),
@@ -378,11 +397,23 @@ fn drain_and_persist_session_ids_inner(
                 let lock = storage
                     .storage()
                     .acquire_instance_lifecycle_lock(&update.id)?;
+                let mut conversation_changed = false;
                 let generation = storage.update(|instances, _| {
                     let instance = instances
                         .iter_mut()
                         .find(|instance| instance.id == update.id)
                         .ok_or(crate::session::LifecycleReservationError::Superseded)?;
+                    anyhow::ensure!(
+                        instance.created_at == update.created_at
+                            && instance.lifecycle_generation == update.lifecycle_generation
+                            && instance.source_profile == update.profile,
+                        crate::session::LifecycleReservationError::Superseded
+                    );
+                    conversation_changed = !update.expected_prior.matches(instance);
+                    anyhow::ensure!(
+                        !conversation_changed,
+                        crate::session::LifecycleReservationError::Superseded
+                    );
                     instance
                         .try_acquire_lifecycle_reservation(
                             crate::session::LifecycleOperation::Capture,
@@ -390,7 +421,18 @@ fn drain_and_persist_session_ids_inner(
                             crate::time::Timestamp::now(),
                         )
                         .map_err(anyhow::Error::from)
-                })?;
+                });
+                let generation = match generation {
+                    Err(error)
+                        if conversation_changed
+                            && error
+                                .downcast_ref::<crate::session::LifecycleReservationError>()
+                                == Some(&crate::session::LifecycleReservationError::Superseded) =>
+                    {
+                        return Ok(CaptureCommit::unapplied(SidWrite::Skipped));
+                    }
+                    result => result?,
+                };
                 Some((lock, generation))
             };
             let result = persist_conversation_observation_to_store(
@@ -1207,6 +1249,32 @@ mod tests {
             Some(crate::session::LifecycleOperation::Trash)
         );
         assert_eq!(stored[0].lifecycle_generation, 1);
+    }
+
+    #[test]
+    #[serial]
+    fn stale_capture_does_not_reserve_a_newer_lifecycle() {
+        let temp = tempdir().unwrap();
+        let _guard = storage_home_guard(&temp);
+        let profile = "sync-stale-lifecycle";
+        let mut observed = Instance::new("observed", "/tmp/x");
+        observed.source_profile = profile.to_owned();
+        observed.status = Status::Running;
+        let mut newer = observed.clone();
+        newer.lifecycle_generation += 1;
+        seed_instance_on_disk(profile, &newer);
+        attach_poller_with_update(&mut observed, "019342ab-1234-7def-8901-bbbbbbbbbbbb");
+
+        let outcome = drain_and_persist_session_ids(
+            std::slice::from_mut(&mut observed),
+            &FileWatchService::noop(),
+        );
+
+        let stored = Storage::new_unwatched(profile).unwrap().load().unwrap();
+        assert!(outcome.lifecycle_advanced.is_empty());
+        assert_eq!(stored[0].lifecycle_generation, newer.lifecycle_generation);
+        assert!(stored[0].lifecycle_reservation.is_none());
+        assert_eq!(stored[0].agent_session_id, None);
     }
 
     #[test]

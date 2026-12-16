@@ -1,6 +1,6 @@
 //! tmux session management
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use std::io::Write;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1792,7 +1792,7 @@ impl Session {
     pub fn paste_text(&self, text: &str) -> Result<()> {
         let target =
             self.live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())?;
-        Self::send_via_paste_buffer(&target, text)
+        Self::send_via_paste_buffer(&target, text, None)
     }
 
     pub fn get_pane_pid(&self) -> Option<u32> {
@@ -1833,35 +1833,118 @@ impl Session {
 
         let target =
             self.live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())?;
-        Self::send_keys_to(&target, text, enter_delay_ms, None)
+        Self::send_keys_to(&target, text, enter_delay_ms, None, || {})
     }
 
-    /// [`Self::send_keys_with_delay`] to exactly `pane`, a `#{pane_id}`: text and Enter
-    /// reach the pane that was checked while it is still in this session, or fail. A pane moved
-    /// out after its text was typed keeps the text unsubmitted, rather than submitting it to
-    /// another session's agent.
+    /// Send text and Enter to the selected physical pane, not a later replacement.
     pub fn send_keys_to_pane(&self, pane: &str, text: &str, enter_delay_ms: u64) -> Result<()> {
-        if !self.holds_pane(pane) {
-            bail!("tmux pane '{pane}' is no longer in session {}", self.name);
-        }
-        Self::send_keys_to(pane, text, enter_delay_ms, Some(self))
+        let receipt = self.observe_input_pane(pane)?;
+        Self::send_keys_to_observed_pane(&receipt, text, enter_delay_ms, || {})
     }
 
-    fn holds_pane(&self, pane: &str) -> bool {
-        super::utils::session_holds_pane(
-            &self.name,
-            None,
-            pane,
-            &crate::tmux::TmuxCommandDeadline::new(),
+    pub(crate) fn observe_input_pane(
+        &self,
+        pane: &str,
+    ) -> Result<crate::session::LegacyToolObservation> {
+        super::utils::observe_input_pane(&self.name, pane, &crate::tmux::TmuxCommandDeadline::new())
+    }
+
+    pub(crate) fn send_keys_to_observed_pane(
+        receipt: &crate::session::LegacyToolObservation,
+        text: &str,
+        enter_delay_ms: u64,
+        on_text: impl FnMut(),
+    ) -> Result<()> {
+        Self::send_keys_to(
+            &receipt.identity.pane_id,
+            text,
+            enter_delay_ms,
+            Some(receipt),
+            on_text,
         )
     }
 
-    /// `checked`, when set, is the session `target` must still be in for Enter.
     fn send_keys_to(
         target: &str,
         text: &str,
         enter_delay_ms: u64,
-        checked: Option<&Self>,
+        receipt: Option<&crate::session::LegacyToolObservation>,
+        mut on_text: impl FnMut(),
+    ) -> Result<()> {
+        Self::send_input_body(target, text, receipt, &mut on_text)?;
+        if enter_delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(enter_delay_ms));
+        }
+        #[cfg(test)]
+        crate::tmux::test_helpers::after_text_typed(target);
+        match receipt {
+            Some(receipt) => Self::submit_observed_input(receipt),
+            None => Self::tmux_send(target, &["Enter"]),
+        }
+        .with_context(|| format!("did not submit text in tmux pane '{target}'"))
+    }
+
+    pub(crate) fn send_observed_input_body(
+        receipt: &crate::session::LegacyToolObservation,
+        text: &str,
+        submit: bool,
+    ) -> Result<()> {
+        let target = &receipt.identity.pane_id;
+        if submit {
+            Self::send_input_body(target, text, Some(receipt), || {})
+        } else {
+            Self::send_via_paste_buffer(target, text, Some(receipt))
+        }
+    }
+
+    pub(crate) fn submit_observed_input(
+        receipt: &crate::session::LegacyToolObservation,
+    ) -> Result<()> {
+        Self::guarded_input(receipt, "send-keys", &["Enter"])
+    }
+
+    pub(crate) fn send_observed_named_input(
+        receipt: &crate::session::LegacyToolObservation,
+        name: &str,
+        count: usize,
+    ) -> Result<()> {
+        if count == 1 {
+            Self::guarded_input(receipt, "send-keys", &[name])
+        } else {
+            Self::guarded_input(receipt, "send-keys", &["-N", &count.to_string(), name])
+        }
+    }
+
+    pub(crate) fn send_observed_input_bytes(
+        receipt: &crate::session::LegacyToolObservation,
+        bytes: &[u8],
+    ) -> Result<()> {
+        Self::send_guarded_raw_bytes(receipt, bytes, || {})
+    }
+
+    fn send_guarded_raw_bytes(
+        receipt: &crate::session::LegacyToolObservation,
+        bytes: &[u8],
+        mut on_chunk: impl FnMut(),
+    ) -> Result<()> {
+        // Each byte uses five characters in the nested tmux command. Leave room
+        // for its guard and argv framing within the 16 KiB client message.
+        for chunk in bytes.chunks(2048) {
+            let hex: Vec<_> = chunk.iter().map(|b| format!("{b:02x}")).collect();
+            let mut args = Vec::with_capacity(hex.len() + 1);
+            args.push("-H");
+            args.extend(hex.iter().map(String::as_str));
+            Self::guarded_input(receipt, "send-keys", &args)?;
+            on_chunk();
+        }
+        Ok(())
+    }
+
+    fn send_input_body(
+        target: &str,
+        text: &str,
+        receipt: Option<&crate::session::LegacyToolObservation>,
+        mut on_text: impl FnMut(),
     ) -> Result<()> {
         let delivery = submit_text(text);
         tracing::debug!(target: "tmux.command",
@@ -1872,38 +1955,96 @@ impl Session {
             target
         );
 
+        let send = |args: &[&str]| match receipt {
+            Some(receipt) => Self::guarded_input(receipt, "send-keys", args),
+            None => Self::tmux_send(target, args),
+        };
         match delivery {
-            SubmitText::Paste(text) => Self::send_via_paste_buffer(target, text)?,
+            SubmitText::Paste(text) => {
+                Self::send_via_paste_buffer(target, text, receipt)?;
+                on_text();
+            }
             SubmitText::Literal(payload) => {
+                if let Some(receipt) = receipt {
+                    return Self::send_guarded_raw_bytes(receipt, payload.as_bytes(), on_text);
+                }
                 let (head, semis) = peel_trailing_semicolons(&payload);
                 if !head.is_empty() {
-                    // `--` so lines starting with `-` are not read as tmux flags.
-                    Self::tmux_send(target, &["-l", "--", head])?;
+                    send(&["-l", "--", head])?;
+                    on_text();
                 }
                 if semis > 0 {
-                    Self::send_raw_bytes_to(target, &vec![b';'; semis])?;
+                    for batch in raw_byte_batches(&vec![b';'; semis]) {
+                        let mut args = Vec::with_capacity(batch.len() + 1);
+                        args.push("-H");
+                        args.extend(batch.iter().map(String::as_str));
+                        send(&args)?;
+                        on_text();
+                    }
                 }
             }
         }
 
-        if enter_delay_ms > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(enter_delay_ms));
-        }
-        #[cfg(test)]
-        crate::tmux::test_helpers::after_text_typed(target);
-        if let Some(session) = checked {
-            if !session.holds_pane(target) {
-                bail!(
-                    "typed into tmux pane '{target}' but did not submit it: the pane is no longer \
-                     in session {}",
-                    session.name
-                );
-            }
-        }
+        Ok(())
+    }
 
-        // Enter to submit
-        Self::tmux_send(target, &["Enter"])?;
-
+    fn guarded_input(
+        receipt: &crate::session::LegacyToolObservation,
+        verb: &str,
+        args: &[&str],
+    ) -> Result<()> {
+        let identity = &receipt.identity;
+        let server = &receipt.server;
+        anyhow::ensure!(
+            crate::process::process_birth_identity(server.pid)?.as_ref() == Some(&server.birth),
+            crate::session::LifecycleReservationError::Superseded
+        );
+        let pane_pid = identity
+            .pane_pid
+            .context("terminal pane process is unknown")?;
+        let session = Self::tmux_format_literal(&identity.session_id);
+        let pane = Self::tmux_format_literal(&identity.pane_id);
+        let socket = Self::tmux_format_literal(&server.socket);
+        let ownership =
+            format!("#{{&&:#{{==:#{{session_id}},{session}}},#{{==:#{{pane_id}},{pane}}}}}");
+        let process = format!("#{{&&:#{{==:#{{pane_dead}},0}},#{{==:#{{pane_pid}},{pane_pid}}}}}");
+        let server_guard = format!(
+            "#{{&&:#{{==:#{{pid}},{}}},#{{==:#{{socket_path}},{socket}}}}}",
+            server.pid
+        );
+        let condition = format!("#{{&&:{ownership},#{{&&:{process},{server_guard}}}}}");
+        let mut effect = format!(
+            "{verb} -t {}",
+            Self::tmux_command_format_string(&identity.pane_id)
+        );
+        for arg in args {
+            effect.push(' ');
+            effect.push_str(&Self::tmux_command_format_string(arg));
+        }
+        effect.push_str(" ; display-message -p aoe-input-accepted");
+        let mut command = crate::tmux::tmux_query_command_for_socket(&server.socket);
+        command.args([
+            "if-shell",
+            "-t",
+            &identity.pane_id,
+            "-F",
+            &condition,
+            &effect,
+            "display-message -p aoe-input-refused",
+        ]);
+        let output = crate::tmux::TmuxCommandDeadline::new().run(&mut command)?;
+        if output.status.success() && output.stdout == b"aoe-input-refused\n" {
+            return Err(
+                anyhow::Error::new(crate::session::LifecycleReservationError::Superseded)
+                    .context("aoe-input-refused"),
+            );
+        }
+        anyhow::ensure!(
+            output.status.success() && output.stdout == b"aoe-input-accepted\n",
+            "terminal input was not acknowledged: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
         Ok(())
     }
 
@@ -2824,12 +2965,20 @@ impl Session {
     /// integration hits this, the fallback is to short-circuit
     /// [`SubmitText::Paste`] for that agent and keep the per-line
     /// Shift+Enter path.
-    fn send_via_paste_buffer(target: &str, text: &str) -> Result<()> {
+    fn send_via_paste_buffer(
+        target: &str,
+        text: &str,
+        receipt: Option<&crate::session::LegacyToolObservation>,
+    ) -> Result<()> {
         static SEND_COUNTER: AtomicU64 = AtomicU64::new(0);
         let seq = SEND_COUNTER.fetch_add(1, Ordering::Relaxed);
         let buf_name = format!("aoe-send-{}-{}", std::process::id(), seq);
 
-        let mut child = crate::tmux::tmux_command()
+        let command = || match receipt {
+            Some(receipt) => crate::tmux::tmux_query_command_for_socket(&receipt.server.socket),
+            None => crate::tmux::tmux_command(),
+        };
+        let mut child = command()
             .args(["load-buffer", "-b", &buf_name, "-"])
             .stdin(Stdio::piped())
             .stderr(Stdio::piped())
@@ -2842,19 +2991,26 @@ impl Session {
             bail!("tmux load-buffer failed (status={:?})", status.code());
         }
 
-        let output = crate::tmux::tmux_command()
-            .args(["paste-buffer", "-d", "-p", "-b", &buf_name, "-t", target])
-            .output()?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            // `-d` only deletes on success.
-            let _ = crate::tmux::tmux_command()
-                .args(["delete-buffer", "-b", &buf_name])
-                .output();
-            bail!("tmux paste-buffer failed: {}", stderr);
+        let result = if let Some(receipt) = receipt {
+            Self::guarded_input(receipt, "paste-buffer", &["-d", "-p", "-b", &buf_name])
+        } else {
+            command()
+                .args(["paste-buffer", "-d", "-p", "-b", &buf_name, "-t", target])
+                .output()
+                .map_err(anyhow::Error::from)
+                .and_then(|output| {
+                    anyhow::ensure!(
+                        output.status.success(),
+                        "tmux paste-buffer failed: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    Ok(())
+                })
+        };
+        if result.is_err() {
+            let _ = command().args(["delete-buffer", "-b", &buf_name]).output();
         }
-
-        Ok(())
+        result
     }
 
     fn tmux_send(target: &str, args: &[&str]) -> Result<()> {
@@ -3124,7 +3280,7 @@ pub(crate) fn submit_text(text: &str) -> SubmitText<'_> {
 /// tmux drops a trailing `;` from a `send-keys -l` payload, reading it as a command
 /// separator even after `--` (#1942), so callers send `head` literally and the
 /// semicolons as raw bytes. Embedded and leading semicolons survive untouched.
-pub(crate) fn peel_trailing_semicolons(s: &str) -> (&str, usize) {
+fn peel_trailing_semicolons(s: &str) -> (&str, usize) {
     let head = s.trim_end_matches(';');
     (head, s.len() - head.len())
 }
@@ -4714,6 +4870,101 @@ mod tests {
             (5, 0),
             "cursor parks just past 'hello'"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn observed_input_refuses_a_replacement_before_text_or_delayed_enter() -> Result<()> {
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let guard = TmuxTestSession::new("aoe_test_native_input");
+        let session = Session::from_name(guard.name());
+        let command = r#"sh -c 'printf "reader-ready\n"; while IFS= read -r line; do printf "got:<%s>\n" "$line"; done'"#;
+        session.create("/tmp", Some(command), "default")?;
+        let pane = only_pane_id(guard.name());
+        wait_for_text(&session, "reader-ready", "original reader", |s| {
+            s.capture_pane(20)
+        });
+        let original = session.observe_input_pane(&pane)?;
+
+        let target = pane.clone();
+        crate::tmux::test_helpers::on_text_typed(&pane, move || {
+            let output = crate::tmux::tmux_command()
+                .args(["respawn-pane", "-k", "-t", &target, command])
+                .output()
+                .expect("respawn the checked pane before Enter");
+            assert!(output.status.success(), "{:?}", output.stderr);
+        });
+        let mut accepted = false;
+        let error =
+            Session::send_keys_to_observed_pane(&original, "old-body", 0, || accepted = true)
+                .expect_err("the replacement must not receive the delayed Enter");
+        assert!(accepted, "the original pane accepted the body: {error:#}");
+        assert!(
+            format!("{error:#}").contains("aoe-input-refused"),
+            "{error:#}"
+        );
+
+        wait_for_text(&session, "reader-ready", "replacement reader", |s| {
+            s.capture_pane(20)
+        });
+        let replacement = session.observe_input_pane(&pane)?;
+        assert_eq!(replacement.identity.pane_id, original.identity.pane_id);
+        assert_ne!(replacement.identity.pane_pid, original.identity.pane_pid);
+
+        let mut replayed = false;
+        let error =
+            Session::send_keys_to_observed_pane(&original, "stale\npaste", 0, || replayed = true)
+                .expect_err("the stale paste must not reach the replacement");
+        assert!(!replayed);
+        assert!(error.to_string().contains("aoe-input-refused"), "{error:#}");
+        Session::send_keys_to_observed_pane(&replacement, "-fresh ü;\"", 0, || {})?;
+        wait_for_text(
+            &session,
+            "got:<-fresh ü;\">",
+            "fresh input reached the replacement",
+            |s| s.capture_pane(20),
+        );
+        let screen = session.capture_pane(20)?;
+        assert!(!screen.contains("got:<>"), "{screen}");
+        assert!(!screen.contains("old-body"), "{screen}");
+        assert!(!screen.contains("stale"), "{screen}");
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn observed_input_delivers_long_bytes_and_alt_hash_exactly() -> Result<()> {
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let file = temp.path().join("received");
+        let guard = TmuxTestSession::new("aoe_test_native_wire_input");
+        let session = Session::from_name(guard.name());
+        let command = format!(
+            "stty raw -echo; printf 'wire-ready\\n'; head -c 4098 > {}; printf 'wire-done\\n'; exec sleep 30",
+            file.display()
+        );
+        session.create("/tmp", Some(&command), "default")?;
+        let pane = only_pane_id(guard.name());
+        wait_for_text(&session, "wire-ready", "raw reader", |s| s.capture_pane(20));
+        let receipt = session.observe_input_pane(&pane)?;
+        let payload = vec![b'x'; 4096];
+        Session::send_observed_input_bytes(&receipt, &payload)?;
+        Session::send_observed_named_input(&receipt, "M-#", 1)?;
+        wait_for_text(&session, "wire-done", "raw reader completion", |s| {
+            s.capture_pane(20)
+        });
+        let expected = [payload.as_slice(), b"\x1b#"].concat();
+        assert!(
+            std::fs::read(file)? == expected,
+            "input changed across the guarded wire"
+        );
+        Ok(())
     }
 
     #[test]

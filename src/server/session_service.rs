@@ -1220,7 +1220,11 @@ impl SessionService {
     /// stay hidden under the operator's own keystrokes. Only the marker and recency change,
     /// and only while the canonical row is still ignored and startable, so the write happens
     /// once rather than per keystroke.
-    pub(crate) async fn touch_after_direct_input(&self, id: &str) -> anyhow::Result<()> {
+    pub(crate) async fn touch_after_direct_input_if(
+        &self,
+        id: &str,
+        selected: impl Fn(&Instance) -> bool + Send + 'static,
+    ) -> anyhow::Result<()> {
         // The snapshot lags a peer's commit, so an already-ignored row is the only case
         // that needs no store read here; anything else asks the canonical store.
         if !self
@@ -1248,7 +1252,7 @@ impl SessionService {
             let native = super::session_store::NativeSessionStore::open(state, &profile, None)?;
             let store: &dyn SessionStore = &native;
             store.update(|rows, _| {
-                if let Some(row) = rows.iter_mut().find(|row| row.id == id) {
+                if let Some(row) = rows.iter_mut().find(|row| row.id == id && selected(row)) {
                     if row.is_ignored() {
                         row.touch_after_input();
                     }
@@ -1924,10 +1928,16 @@ impl SessionService {
             // The waits ran before these guards; what is on screen now decides.
             // Check, capture and type address the pane the process check saw.
             let tmux = target.tmux_session()?;
+            let receipt = tmux.observe_input_pane(&pane)?;
             if !pane_accepts_automatic_input(&target, &tmux, &pane)? {
                 return Ok(false);
             }
-            tmux.send_keys_to_pane(&pane, &typed, target.send_keys_enter_delay())?;
+            crate::tmux::Session::send_keys_to_observed_pane(
+                &receipt,
+                &typed,
+                target.send_keys_enter_delay(),
+                || {},
+            )?;
             Ok(true)
         })
         .await
@@ -9517,7 +9527,7 @@ blocked_markers = ["reached the concurrent session limit"]
         assert!(!state.instances.read().await[0].is_ignored());
 
         service
-            .touch_after_direct_input("peer-typed")
+            .touch_after_direct_input_if("peer-typed", |_| true)
             .await
             .unwrap();
 
@@ -9555,7 +9565,7 @@ blocked_markers = ["reached the concurrent session limit"]
             crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
             state
                 .session_service
-                .touch_after_direct_input(id)
+                .touch_after_direct_input_if(id, |_| true)
                 .await
                 .unwrap();
 
