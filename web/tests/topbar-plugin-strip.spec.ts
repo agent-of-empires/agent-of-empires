@@ -166,6 +166,62 @@ test.describe("TopBar plugin strip", () => {
     });
   }
 
+  for (const split of [false, true]) {
+    test(`a long page title and badges leave the header its controls, ${split ? "a Session in the split" : "the page alone"}`, async ({
+      page: p,
+    }) => {
+      const title = "Quarterly release planning board for every team";
+      const start = ["release train twelve", "staging is green"].map((text) => ({
+        ...badge(text, { text }),
+        slot: "header-start",
+      }));
+      await mockApis(p, [{ ...page("board", title), split_view: true }], [...start, ...PHONE_BADGES]);
+      await p.addInitScript((on) => {
+        if (window.origin !== "null") localStorage.setItem("aoe-plugin-page-split:acme.kit/board", String(on));
+      }, split);
+      await p.goto(`/plugins/acme.kit/board${split ? "?session=sess-a" : ""}`);
+      const header = p.getByRole("banner");
+      const back = p.getByRole("button", { name: "Back", exact: true });
+      const heading = header.getByText(title, { exact: true });
+      const more = header.getByRole("button", { name: "More options" });
+      const plusN = header.getByTestId("topbar-plugin-more");
+      const panels = ["Toggle terminal pane", "Panes"].map((name) => header.getByRole("button", { name, exact: true }));
+
+      for (const width of [1280, 1024, 800, 768]) {
+        await p.setViewportSize({ width, height: 800 });
+        const row = [
+          back,
+          heading,
+          header.getByTestId("topbar-header-start"),
+          header.getByRole("button", { name: "Split view" }),
+          plusN,
+          ...(split ? panels : []),
+          more,
+        ];
+        await expect(async () => {
+          for (const part of row) await expect(part, `at ${width}px`).toBeInViewport({ ratio: 1, timeout: 500 });
+          await expectSideBySide(...row);
+        }).toPass({ timeout: 5000 });
+        // The title and the badges both keep a share.
+        expect((await box(heading)).width, `title at ${width}px`).toBeGreaterThan(60);
+        for (const { payload } of start) {
+          const chip = header.locator('[data-plugin-slot="header-start"]', { hasText: payload.text as string });
+          expect((await box(chip)).width, `badge at ${width}px`).toBeGreaterThan(30);
+        }
+        await (split ? panels[1] : plusN).focus();
+        await p.keyboard.press("Tab");
+        await expect(more).toBeFocused();
+      }
+
+      for (const width of [767, 375]) {
+        await p.setViewportSize({ width, height: 800 });
+        await expect(header).toBeHidden();
+        await expect(back).toBeInViewport({ ratio: 1 });
+        await expect(p.getByRole("heading", { level: 1, name: title })).toBeInViewport({ ratio: 1 });
+      }
+    });
+  }
+
   test("a phone's header gives a page's room to the badges, and a wide screen reaches every page", async ({
     page: p,
   }) => {
