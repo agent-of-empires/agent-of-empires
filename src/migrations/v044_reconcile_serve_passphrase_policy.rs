@@ -24,15 +24,15 @@ pub(super) fn run_with_transaction(
 
 pub(super) fn run_with_exclusion(
     transaction: &crate::daemon::lifecycle::Transaction,
-    serve: Option<&crate::cli::serve::ServeLock>,
+    serve: Option<&crate::daemon::serve_lock::ServeLock>,
 ) -> Result<()> {
     let root = crate::session::AnchoredDir::open(&crate::session::get_app_dir()?)?;
     let malformed = malformed_records(&root)?;
     if malformed.is_empty() {
-        let _state = crate::cli::serve::lock_serve_state()?;
+        let _state = crate::daemon::serve_lock::lock_serve_state()?;
         return migrate_records(&root);
     }
-    crate::cli::serve::with_inactive_serve_state(transaction, serve, |_| {
+    crate::daemon::serve_lock::with_inactive_serve_state(transaction, serve, |_| {
         // Revalidate both slots before preserving or removing either one.
         let malformed = malformed_records(&root)?;
         for (name, bytes) in malformed {
@@ -326,7 +326,7 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
         let app = crate::session::get_app_dir()?;
         std::fs::write(app.join("serve.launch"), b"{")?;
-        let held = crate::cli::serve::try_lock_serve()?.unwrap();
+        let held = crate::daemon::serve_lock::try_lock_serve()?.unwrap();
         assert!(run().is_err());
         assert_eq!(std::fs::read(app.join("serve.launch"))?, b"{");
         assert!(!std::fs::read_dir(&app)?

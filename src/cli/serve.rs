@@ -1,5 +1,6 @@
 //! `aoe serve` command -- start a web dashboard for remote session access
 
+pub use crate::daemon::serve_files::{read_serve_urls, stdio_redirect_path, ServeUrl};
 use crate::daemon::serve_launch::{
     instance_is_live, launch_authorizes, launch_contradicts, launch_file,
     live_daemon_instance_matches, read_serve_launch, serve_launch_contradicts, write_serve_launch,
@@ -8,6 +9,11 @@ use crate::daemon::serve_launch::{
 pub(crate) use crate::daemon::serve_launch::{
     running_launch, serve_launch_matches, ServeLaunch, SERVE_LAUNCH_SCHEMA,
 };
+use crate::daemon::serve_lock::lock_serve_state;
+#[cfg(test)]
+use crate::daemon::serve_lock::try_lock_serve_at;
+pub(crate) use crate::daemon::serve_lock::with_inactive_serve_state;
+pub use crate::daemon::serve_lock::{try_lock_serve, ServeLock};
 pub use crate::daemon::status::daemon_pid;
 use crate::daemon::status::{
     classify_daemon_probe, inspect_daemon_process, parse_positive_pid, DaemonProbeDisposition,
@@ -564,63 +570,6 @@ pub fn pid_file_path() -> Result<PathBuf> {
     Ok(dir.join("serve.pid"))
 }
 
-/// Held by a foreground `aoe serve` for its lifetime and by `aoe migrate` for its run,
-/// so the two never overlap. The OS drops it with the process.
-#[derive(Debug)]
-pub struct ServeLock {
-    _file: std::fs::File,
-}
-
-pub fn try_lock_serve() -> Result<Option<ServeLock>> {
-    try_lock_serve_at(&crate::session::get_app_dir()?.join("serve.lock"))
-}
-pub(crate) fn with_inactive_serve_state<T>(
-    transaction: &crate::daemon::lifecycle::Transaction,
-    serve: Option<&ServeLock>,
-    operation: impl FnOnce(&ServeLock) -> Result<T>,
-) -> Result<T> {
-    let owned;
-    let serve = match serve {
-        Some(serve) => serve,
-        None => {
-            owned = try_lock_serve()?
-                .context("A daemon or migration owns serve.lock; recovery refused")?;
-            &owned
-        }
-    };
-    let _lifetime = transaction
-        .try_lifetime()?
-        .context("A daemon still owns its lifetime; recovery refused")?;
-    let _state = lock_serve_state_for_recovery()?;
-    anyhow::ensure!(
-        daemon_status() == DaemonStatus::Absent,
-        "Existing daemon identity is live or ambiguous; recovery refused"
-    );
-    operation(serve)
-}
-
-fn lock_serve_state_for_recovery() -> Result<std::fs::File> {
-    use fs2::FileExt as _;
-    let root = crate::session::AnchoredDir::open(&crate::session::get_app_dir()?)?;
-    let (file, path) = root.open_lock("serve.state.lock".as_ref())?;
-    crate::process::validate_recovery_file(&file)?;
-    match file.try_lock_exclusive() {
-        Ok(()) => Ok(file),
-        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-            anyhow::bail!(
-                "Serve-state publisher owns {}; recovery refused without changing authority",
-                path.display()
-            )
-        }
-        Err(error) => Err(error).with_context(|| {
-            format!(
-                "Acquiring recovery serve-state exclusion {}",
-                path.display()
-            )
-        }),
-    }
-}
-
 pub struct ServeStartup {
     lock: ServeLock,
     transaction: crate::daemon::lifecycle::Transaction,
@@ -755,19 +704,6 @@ fn daemon_running_error(pid: u32) -> anyhow::Error {
          Open UI: aoe url\n  \
          Stop:    aoe serve --stop"
     )
-}
-
-fn try_lock_serve_at(path: &std::path::Path) -> Result<Option<ServeLock>> {
-    use fs2::FileExt as _;
-    let directory =
-        crate::session::AnchoredDir::open(path.parent().context("Serve lock has no parent")?)?;
-    let (file, _) = directory.open_lock(path.file_name().context("Serve lock has no name")?)?;
-    crate::process::validate_recovery_file(&file)?;
-    match file.try_lock_exclusive() {
-        Ok(()) => Ok(Some(ServeLock { _file: file })),
-        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
-        Err(error) => Err(error.into()),
-    }
 }
 
 impl ServeLaunch {
@@ -1001,18 +937,6 @@ fn resolve_launch_passphrase(
     })
 }
 
-/// One URL we can show in the Active state. Tunnel mode has a public primary
-/// plus a loopback alternate for same-host clients. Local mode may have
-/// multiple entries (Tailscale + LAN + localhost), and the user can Tab-cycle
-/// between them.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ServeUrl {
-    /// Optional human-readable label ("tailscale", "lan", "localhost").
-    /// None for the primary URL, which does not need one.
-    pub label: Option<String>,
-    pub url: String,
-}
-
 /// Whether `aoe serve` starts the Daemon in the background. `Err` names the
 /// supervisor that keeps it in the foreground without `--foreground`.
 fn detaches(
@@ -1066,44 +990,6 @@ pub(crate) fn local_browser_url(urls: &[ServeUrl]) -> Option<String> {
             .filter(|u| u.url.starts_with("https://"))
             .map(|u| u.url.clone())
     })
-}
-
-/// Read `$APP_DIR/serve.url`. Returns `[]` when the file is missing or
-/// empty. The primary URL gets `label: None` for rendering; alternates
-/// carry their label.
-pub fn read_serve_urls() -> Vec<ServeUrl> {
-    let Some(raw) = launch_file("serve.url")
-        .ok()
-        .and_then(|file| file.read().ok().flatten())
-    else {
-        return Vec::new();
-    };
-    let mut out: Vec<ServeUrl> = Vec::new();
-    for (i, line) in raw.lines().enumerate() {
-        let line = line.trim_end_matches('\r');
-        if line.is_empty() {
-            continue;
-        }
-        if i == 0 {
-            // Primary line is the bare URL.
-            out.push(ServeUrl {
-                label: None,
-                url: line.to_string(),
-            });
-        } else if let Some((label, url)) = line.split_once('\t') {
-            out.push(ServeUrl {
-                label: Some(label.to_string()),
-                url: url.to_string(),
-            });
-        } else {
-            // Defensive: unlabeled extra line. Show as a nameless extra.
-            out.push(ServeUrl {
-                label: None,
-                url: line.to_string(),
-            });
-        }
-    }
-    out
 }
 
 /// Whether the Tailscale daemon's Funnel still routes here, from `$APP_DIR/serve.funnel`.
@@ -1198,19 +1084,6 @@ const SERVE_STATE_FILES: [&str; 5] = [
     "serve.launch",
     "serve.funnel",
 ];
-
-/// Separate from the lifetime lock a running server holds, which this state is
-/// published and cleared under. Publishers hold it from before spawning until the pid
-/// and launch files are written; cleanup holds it across its ownership check and deletion.
-pub(crate) fn lock_serve_state() -> Result<std::fs::File> {
-    use fs2::FileExt as _;
-    let root = crate::session::AnchoredDir::open(&crate::session::get_app_dir()?)?;
-    let (file, path) = root.open_lock("serve.state.lock".as_ref())?;
-    crate::process::validate_recovery_file(&file)?;
-    file.lock_exclusive()
-        .with_context(|| format!("locking {}", path.display()))?;
-    Ok(file)
-}
 
 /// Deletes the serve state only while `serve.pid` still names `expected_pid`.
 /// Returns whether it did.
@@ -1573,22 +1446,6 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
     clear_serve_state(std::process::id() as i32);
 
     result
-}
-
-/// Configured log shared by tracing and the Daemon's redirected stdout/stderr.
-pub fn stdio_redirect_path() -> Result<PathBuf> {
-    stdio_redirect_logging().map(|(path, _)| path)
-}
-
-pub(crate) fn stdio_redirect_logging() -> Result<(PathBuf, crate::session::config::LoggingConfig)> {
-    let dir = crate::session::get_app_dir()?;
-    let log_cfg = crate::session::load_config()
-        .ok()
-        .flatten()
-        .map(|c| c.logging)
-        .unwrap_or_default();
-    let path = crate::logging::resolve_log_path(&log_cfg, &dir);
-    Ok((path, log_cfg))
 }
 
 /// URL a CityHall-hosted workspace fetches its config bundle from. Unset means

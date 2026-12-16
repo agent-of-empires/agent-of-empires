@@ -70,7 +70,7 @@ fn log_tail(
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return LogContext::default();
     }
-    let Ok((path, config)) = crate::cli::serve::stdio_redirect_logging() else {
+    let Ok((path, config)) = crate::daemon::serve_files::stdio_redirect_logging() else {
         return LogContext::default();
     };
     let policy = crate::logging::RotationPolicy::from(&config);
@@ -243,7 +243,7 @@ mod tests {
             "[logging]\nfile_path = \"context.log\"\nrotation = \"size\"\nkeep_count = 2\n",
         )
         .unwrap();
-        let path = crate::cli::serve::stdio_redirect_path().unwrap();
+        let path = crate::daemon::serve_files::stdio_redirect_path().unwrap();
         let retained = [
             crate::logging::path_with_suffix(&path, ".1"),
             crate::logging::path_with_suffix(&path, ".2"),
@@ -336,7 +336,11 @@ mod tests {
         contents.push_str("large-start-");
         contents.push_str(&"x".repeat(LOG_LINE_BYTES * 2));
         contents.push_str("\nlast fixture context\n");
-        std::fs::write(crate::cli::serve::stdio_redirect_path().unwrap(), contents).unwrap();
+        std::fs::write(
+            crate::daemon::serve_files::stdio_redirect_path().unwrap(),
+            contents,
+        )
+        .unwrap();
         let cancel = CancellationToken::new();
         let context = startup_log_tail(17, &birth, &cancel);
         assert!(context.has_process_marker);
@@ -374,7 +378,11 @@ mod tests {
                 contents.extend(std::iter::repeat_n('x', physical_length - entry.len() - 2));
                 contents.push('\n');
             }
-            std::fs::write(crate::cli::serve::stdio_redirect_path().unwrap(), contents).unwrap();
+            std::fs::write(
+                crate::daemon::serve_files::stdio_redirect_path().unwrap(),
+                contents,
+            )
+            .unwrap();
             let context = initial_log_tail();
             assert!(
                 context
