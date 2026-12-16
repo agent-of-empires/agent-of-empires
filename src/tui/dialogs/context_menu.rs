@@ -93,12 +93,20 @@ pub struct ContextMenuDialog {
     reach_target: Option<String>,
     /// The associated records `OpenSource` can open, in menu order.
     source_urls: Vec<String>,
+    /// First visible item, adjusted on render to keep the highlight visible.
+    scroll: usize,
 }
 
-/// The menu item at `(col, row)`, or `None` on any border, past the last item,
-/// or outside `area`. Every border direction is excluded, or a click on the
-/// right-hand border would dispatch the row it sits beside.
-fn row_to_item_idx(area: Rect, items_len: usize, col: u16, row: u16) -> Option<usize> {
+/// The menu item at `(col, row)`, or `None` on any border, past the visible
+/// items, or outside `area`. Every border direction is excluded, or a click on
+/// the right-hand border would dispatch the row it sits beside.
+fn row_to_item_idx(
+    area: Rect,
+    items_len: usize,
+    scroll: usize,
+    col: u16,
+    row: u16,
+) -> Option<usize> {
     if !area.contains(Position::from((col, row))) {
         return None;
     }
@@ -108,11 +116,12 @@ fn row_to_item_idx(area: Rect, items_len: usize, col: u16, row: u16) -> Option<u
         return None;
     }
     let inner_y = area.y.saturating_add(1);
-    let last_item_y = inner_y.saturating_add(items_len as u16);
-    if row < inner_y || row >= last_item_y {
+    let last_inner_y = area.bottom().saturating_sub(1);
+    if row < inner_y || row >= last_inner_y {
         return None;
     }
-    Some((row - inner_y) as usize)
+    let idx = scroll + (row - inner_y) as usize;
+    (idx < items_len).then_some(idx)
 }
 
 impl ContextMenuDialog {
@@ -363,6 +372,7 @@ impl ContextMenuDialog {
             session_target: None,
             reach_target: None,
             source_urls: Vec::new(),
+            scroll: 0,
         }
     }
 
@@ -402,7 +412,7 @@ impl ContextMenuDialog {
         if !self.last_area.contains(Position::from((col, row))) {
             return None;
         }
-        match row_to_item_idx(self.last_area, self.items.len(), col, row) {
+        match row_to_item_idx(self.last_area, self.items.len(), self.scroll, col, row) {
             None => {
                 // A border or a gap: keep the menu open to try again.
                 Some(DialogResult::Continue)
@@ -429,7 +439,7 @@ impl ContextMenuDialog {
     /// and nothing is armed, so an accidental near-miss can't leave a
     /// misleading row lit for `Enter`.
     pub fn handle_hover(&mut self, col: u16, row: u16) -> bool {
-        let next = row_to_item_idx(self.last_area, self.items.len(), col, row);
+        let next = row_to_item_idx(self.last_area, self.items.len(), self.scroll, col, row);
         if self.highlight == next {
             return false;
         }
@@ -551,10 +561,23 @@ impl ContextMenuDialog {
         let inner = block.inner(dialog_area);
         frame.render_widget(block, dialog_area);
 
+        let visible_rows = (inner.height as usize).min(self.items.len());
+        self.scroll = self
+            .scroll
+            .min(self.items.len().saturating_sub(visible_rows));
+        if let Some(highlight) = self.highlight.filter(|_| visible_rows > 0) {
+            if highlight < self.scroll {
+                self.scroll = highlight;
+            } else if highlight >= self.scroll + visible_rows {
+                self.scroll = highlight + 1 - visible_rows;
+            }
+        }
         let rows: Vec<Line> = self
             .items
             .iter()
             .enumerate()
+            .skip(self.scroll)
+            .take(visible_rows)
             .map(|(idx, (_, label))| {
                 let style = if Some(idx) == self.highlight {
                     Style::default()
@@ -597,6 +620,49 @@ mod tests {
             .iter()
             .map(|(_, l)| l.clone())
             .collect()
+    }
+
+    #[test]
+    fn long_menus_scroll_to_the_highlight_and_click_only_visible_rows() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let links: Vec<_> = (0..8)
+            .map(|i| {
+                (
+                    format!("Open in Plugin: item {i}"),
+                    format!("https://example.test/{i}"),
+                )
+            })
+            .collect();
+        let mut menu = ContextMenuDialog::for_session((0, 0), false, None, None, false, None)
+            .with_source_links(links);
+        let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+        terminal
+            .draw(|frame| menu.render(frame, frame.area(), &Theme::default()))
+            .unwrap();
+        assert_eq!(menu.last_area.height, 8);
+        // The bottom border is not an item row, even when items overflow.
+        let bottom = menu.last_area.bottom() - 1;
+        assert!(matches!(
+            menu.handle_click(5, bottom),
+            Some(DialogResult::Continue)
+        ));
+
+        // Moving to the last item scrolls it into view; clicks map to the
+        // stored source URLs of the visible rows.
+        menu.handle_key(key(KeyCode::Up));
+        terminal
+            .draw(|frame| menu.render(frame, frame.area(), &Theme::default()))
+            .unwrap();
+        let inner_y = menu.last_area.y + 1;
+        let top = menu.handle_click(5, inner_y).unwrap();
+        assert!(matches!(top, DialogResult::Submit(A::OpenSource(2))));
+        assert_eq!(menu.source_url(2), Some("https://example.test/2"));
+        let bottom_row = menu.last_area.bottom() - 2;
+        let last = menu.handle_click(5, bottom_row).unwrap();
+        assert!(matches!(last, DialogResult::Submit(A::OpenSource(7))));
+        assert_eq!(menu.source_url(7), Some("https://example.test/7"));
     }
 
     #[test]

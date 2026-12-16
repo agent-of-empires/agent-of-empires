@@ -3102,6 +3102,12 @@ async fn scoped_credential_is_confined_to_its_own_session_tree() {
     let caller = session_in("caller", "work", None);
     let mut child = session_in("child", "work", Some(&caller.id));
     child.idempotency_key = Some("own-key".into());
+    child.suggestion = Some(aoe_daemon_client::SuggestionOrigin {
+        provider_id: "gh".into(),
+        id: "42".into(),
+        profile: None,
+        source_url: Some("https://example.test/42".into()),
+    });
     let mut other = session_in("other", "work", None);
     other.idempotency_key = Some("foreign-key".into());
     let mut trashed = session_in("trashed", "work", None);
@@ -3159,6 +3165,16 @@ async fn scoped_credential_is_confined_to_its_own_session_tree() {
     let mut reached = vec![caller_id.clone(), child_id.clone()];
     reached.sort();
     assert_eq!(ids, reached, "lists what the caller reaches");
+    let child_row = listed["structuredContent"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == child_id)
+        .unwrap();
+    assert!(
+        child_row["suggestion"].is_null(),
+        "a foreign suggestion source stays hidden: {child_row}"
+    );
     let envelope = &listed["structuredContent"];
     assert_eq!(envelope["workspace_ordering"], json!([]), "{envelope}");
     assert_eq!(envelope["repository_order"], json!([]), "{envelope}");
