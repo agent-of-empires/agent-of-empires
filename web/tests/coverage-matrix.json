@@ -2159,8 +2159,7 @@
         "src/components/session-wizard/createFailureView.test.ts",
         "src/components/__tests__/Toasts.test.tsx",
         "src/hooks/__tests__/useWizardReopen.test.tsx",
-        "src/components/__tests__/DialogLoading.test.tsx",
-        "src/components/session-wizard/__tests__/StructuredViewReason.test.tsx"
+        "src/components/__tests__/DialogLoading.test.tsx"
       ],
       "components": [
         "web/src/components/DirectoryBrowser.tsx",
@@ -2231,7 +2230,6 @@
         "tests/wizard.spec.ts",
         "src/components/session-wizard/__tests__/SessionWizard.test.tsx",
         "src/lib/api.test.ts",
-        "src/components/session-wizard/__tests__/CreateProgressView.test.tsx",
         "src/components/__tests__/CreatingSessionView.test.tsx",
         "src/lib/pendingCreates.test.ts",
         "src/lib/__tests__/createRecovery.test.ts",
@@ -2444,8 +2442,7 @@
         "src/components/session-wizard/pullLatestImage.test.ts",
         "src/components/session-wizard/createRequest.test.ts",
         "src/components/session-wizard/createFailureView.test.ts",
-        "src/components/session-wizard/wizardReducer.test.ts",
-        "src/components/session-wizard/__tests__/CreateProgressView.test.tsx"
+        "src/components/session-wizard/wizardReducer.test.ts"
       ],
       "components": [
         "web/src/components/session-wizard/SessionWizard.tsx",

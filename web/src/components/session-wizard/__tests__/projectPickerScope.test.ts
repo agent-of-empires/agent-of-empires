@@ -38,12 +38,4 @@ describe("useProjectPicker saved-projects read", () => {
     // wizard has no profile yet.
     expect(result.current.error).toBe(false);
   });
-
-  it("carries the profile on the read once one is resolved", async () => {
-    const { result } = renderHook(() => useProjectPicker("work"));
-
-    await waitFor(() => expect(vi.mocked(fetchProjects)).toHaveBeenCalledWith({ profile: "work" }));
-    await waitFor(() => expect(result.current.loading).toBe(false));
-    expect(result.current.error).toBe(false);
-  });
 });

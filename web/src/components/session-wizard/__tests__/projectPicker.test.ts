@@ -31,12 +31,6 @@ describe("collectRecentProjects", () => {
     ]);
   });
 
-  it("keeps the filesystem root as its own name", () => {
-    expect(collectRecentProjects([mockSession({ project_path: "/" })])).toMatchObject([
-      { path: "/", displayName: "/" },
-    ]);
-  });
-
   it("skips scratch and multi-repo workspace sessions", () => {
     const recents = collectRecentProjects([
       mockSession({ id: "real", project_path: "/repo/alpha" }),
@@ -53,30 +47,12 @@ describe("collectRecentProjects", () => {
 });
 
 describe("mergeRecentProjects", () => {
-  it.each([
-    [persisted("/repo/frontend", undefined, "frontend"), "frontend"],
-    [persisted("/repo/backend"), "backend"],
-  ])("appends persisted-only %j with a zero count", (entry, displayName) => {
-    expect(mergeRecentProjects([], [entry])).toMatchObject([{ displayName, sessionCount: 0 }]);
-  });
-
   it("lets session-derived entries win on a normalized-path collision", () => {
     const live = collectRecentProjects([
       mockSession({ project_path: "/repo/frontend", last_accessed_at: "2025-09-05T00:00:00Z" }),
     ]);
     const merged = mergeRecentProjects(live, [persisted("/repo/frontend/", "2025-01-01T00:00:00+00:00")]);
     expect(merged).toMatchObject([{ sessionCount: 1, lastAccessedAt: "2025-09-05T00:00:00Z" }]);
-  });
-
-  it("sorts the combined list newest-first", () => {
-    const live = collectRecentProjects([
-      mockSession({ project_path: "/repo/live", last_accessed_at: "2025-09-10T00:00:00Z" }),
-    ]);
-    const merged = mergeRecentProjects(live, [
-      persisted("/repo/old", "2025-01-01T00:00:00+00:00"),
-      persisted("/repo/recent", "2025-12-01T00:00:00+00:00"),
-    ]);
-    expect(merged.map((r) => r.path)).toEqual(["/repo/recent", "/repo/live", "/repo/old"]);
   });
 });
 

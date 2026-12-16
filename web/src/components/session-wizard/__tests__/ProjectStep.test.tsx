@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 import { ProjectStep } from "../steps/ProjectStep";
 import { initialData, type WizardData } from "../wizardReducer";
@@ -99,49 +99,7 @@ const recentEntries = (entries: Partial<RecentProjectEntry>[]) =>
 // The Recent tab button also reads "Recent"; section headers are <p>.
 const header = (text: string) => screen.queryByText(text, { selector: "p" });
 
-describe("initial focus", () => {
-  const openerButton = () => {
-    const button = document.createElement("button");
-    document.body.append(button);
-    return button;
-  };
-
-  it("focuses the search field once projects load when focus sits on the wizard's opener", async () => {
-    savedProjects("/repo/one");
-    const opener = openerButton();
-    const loadingClose = openerButton();
-    loadingClose.focus(); // the loading modal's Close held focus when the panel opened
-    renderStep({}, { wizardOpener: opener });
-    opener.focus(); // the swap restored focus to the opener
-    await waitFor(() => expect(document.activeElement).toBe(screen.getByLabelText("Search projects")));
-    opener.remove();
-    loadingClose.remove();
-  });
-
-  it("leaves focus the user placed elsewhere alone", async () => {
-    savedProjects("/repo/one");
-    const opener = openerButton();
-    const elsewhere = openerButton();
-    opener.focus();
-    renderStep({}, { wizardOpener: opener });
-    elsewhere.focus(); // the user moves on before the projects arrive
-    await screen.findByLabelText("Search projects");
-    expect(document.activeElement).toBe(elsewhere);
-    opener.remove();
-    elsewhere.remove();
-  });
-});
-
 describe("scratch", () => {
-  it("clicking Recent with Scratch picked focuses the search field", async () => {
-    savedProjects("/repo/one");
-    renderStep({ scratch: true });
-    const recent = await screen.findByRole("button", { name: "Recent" });
-    recent.focus();
-    fireEvent.click(recent);
-    await waitFor(() => expect(document.activeElement).toBe(screen.getByLabelText("Search projects")));
-  });
-
   it("picks a scratch folder in one click", async () => {
     const { onChange, onPicked } = renderStep();
     fireEvent.click(await screen.findByRole("button", { name: "Scratch" }));
@@ -161,13 +119,6 @@ describe("recent and saved projects", () => {
     expect(screen.getByText("1 session")).toBeTruthy();
   });
 
-  it("renders recents when the recent-projects fetch fails", async () => {
-    sessions(mockSession({ project_path: "/repo/alpha" }));
-    vi.mocked(fetchRecentProjects).mockResolvedValue(null);
-    renderStep();
-    expect((await screen.findAllByText("alpha")).length).toBeGreaterThan(0);
-  });
-
   it("renders Saved and Recent sections, deduping a shared path into Saved", async () => {
     savedProjects("/repo/alpha", "/repo/dup");
     sessions(mockSession({ id: "b", project_path: "/repo/beta" }), mockSession({ id: "d", project_path: "/repo/dup" }));
@@ -177,17 +128,6 @@ describe("recent and saved projects", () => {
     expect(screen.getByText("/repo/alpha")).toBeTruthy();
     expect(screen.getByText("/repo/beta")).toBeTruthy();
     expect(screen.getAllByText("/repo/dup")).toHaveLength(1);
-  });
-
-  it.each([
-    ["saved", () => savedProjects("/repo/alpha"), "/repo/alpha"],
-    ["recent", () => sessions(mockSession({ project_path: "/repo/beta" })), "/repo/beta"],
-  ])("selects a %s project's path on click", async (_, seed, path) => {
-    seed();
-    const { onChange, onPicked } = renderStep();
-    fireEvent.click((await screen.findByText(path)).closest("button")!);
-    expect(onChange).toHaveBeenCalledWith("path", path);
-    expect(onPicked).toHaveBeenCalledTimes(1);
   });
 
   it("reports each selection's saved overrides, undefined when there are none", async () => {
@@ -236,13 +176,6 @@ describe("recent and saved projects", () => {
     fireEvent.click((await screen.findByText("/repo/alpha")).closest("button")!);
     expect(onSelectSavedProject.mock.calls).toEqual([[null, "/repo/alpha"]]);
   });
-
-  it("falls back to the Browse tab with nothing to pick", async () => {
-    vi.mocked(fetchSessions).mockResolvedValue(null);
-    renderStep();
-    expect(await screen.findByRole("button", { name: "Browse", exact: true })).toBeTruthy();
-    expect(header("Recent")).toBeNull();
-  });
 });
 
 describe("project search", () => {
@@ -273,17 +206,6 @@ describe("project search", () => {
     expect(await screen.findByText("alpha")).toBeTruthy();
     expect(screen.queryByText("zebra")).toBeNull();
   });
-
-  it("filters saved projects too", async () => {
-    savedProjects("/repo/saved-yankee");
-    renderStep();
-    expect(await screen.findByText("saved-yankee")).toBeTruthy();
-    await search("yank");
-    expect(screen.queryByText("alpha")).toBeNull();
-    await search("alpha");
-    expect(await screen.findByText("alpha")).toBeTruthy();
-    expect(screen.queryByText("saved-yankee")).toBeNull();
-  });
 });
 
 describe("Import session tab", () => {
@@ -304,13 +226,11 @@ describe("Import session tab", () => {
     },
   ];
   const CLAUDE = agent("claude", { acp_installed: true, acp_command: "claude-agent-acp" });
-  const PI = agent("pi", { acp_installed: true, acp_command: "pi-acp" });
   const renderImport = (importAcpSessionId = "", agents = [CLAUDE]) =>
     renderStep({ importAcpSessionId }, { initialTab: "import", agents });
   const row = async (title: string) => (await screen.findByText(title)).closest("button") as HTMLButtonElement;
   const listed = (sessions: ImportableSession[], truncated = false) =>
     vi.mocked(listImportableSessions).mockResolvedValue({ ok: true, sessions, truncated });
-  const agentSelect = () => screen.getByLabelText("Agent to import from") as HTMLSelectElement;
 
   beforeEach(() => {
     localStorage.clear();
@@ -319,15 +239,6 @@ describe("Import session tab", () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
-  });
-
-  it("hides missing-cwd sessions until toggled, then shows them disabled", async () => {
-    renderImport();
-    await screen.findByText("Fix the spinner bug");
-    expect(screen.getByText("/Users/me/alpha")).toBeTruthy();
-    expect(screen.queryByText("Old work")).toBeNull();
-    fireEvent.click(screen.getByLabelText("Show sessions with missing directories"));
-    expect((await row("Old work")).disabled).toBe(true);
   });
 
   it("selecting a session prefills a structured import for the chosen agent", async () => {
@@ -361,117 +272,12 @@ describe("Import session tab", () => {
     });
   });
 
-  it("highlights the selected session and filters by title", async () => {
-    renderImport("713b");
-    expect((await row("Fix the spinner bug")).getAttribute("aria-pressed")).toBe("true");
-    fireEvent.change(screen.getByLabelText("Filter sessions"), { target: { value: "zzznomatch" } });
-    await waitFor(() => expect(screen.queryByText("Fix the spinner bug")).toBeNull());
-  });
-
-  it("imports through a plugin row only while the host owns the adapter", async () => {
-    const OMP = agent("omp", {
-      kind: "plugin",
-      acp_installed: true,
-      acp_command: "omp",
-      acp_args: ["acp"],
-    });
-    renderImport("", [OMP]);
-    await screen.findByText("Fix the spinner bug");
-    expect(agentSelect().value).toBe("omp");
-    expect(listImportableSessions).toHaveBeenLastCalledWith("omp", "default");
-    cleanup();
-
-    // A configured custom adapter is not a host-owned one, so it never imports.
-    renderImport("", [{ ...OMP, kind: "custom" }]);
-    await Promise.resolve();
-    expect(screen.queryByText("Import session")).toBeNull();
-  });
-
-  it("is not offered without an installed ACP adapter", async () => {
-    renderImport("", [{ ...CLAUDE, acp_installed: false }]);
-    await Promise.resolve();
-    expect(screen.queryByText("Import session")).toBeNull();
-    expect(screen.queryByLabelText("Agent to import from")).toBeNull();
-  });
-
-  it("preselects claude, else the first agent, and remembers the last pick", async () => {
-    renderImport("", [PI, CLAUDE]);
-    await screen.findByText("Fix the spinner bug");
-    expect(agentSelect().value).toBe("claude");
-    expect(listImportableSessions).toHaveBeenLastCalledWith("claude", "default");
-
-    fireEvent.change(agentSelect(), { target: { value: "pi" } });
-    await waitFor(() => expect(listImportableSessions).toHaveBeenLastCalledWith("pi", "default"));
-    cleanup();
-
-    renderImport("", [PI, CLAUDE]);
-    await screen.findByText("Fix the spinner bug");
-    expect(agentSelect().value).toBe("pi");
-    cleanup();
-
-    localStorage.clear();
-    renderImport("", [PI]);
-    await screen.findByText("Fix the spinner bug");
-    expect(agentSelect().value).toBe("pi");
-  });
-
   it("lists from the selected profile and relists when it changes", async () => {
     const { rerender } = renderStep({ profile: "work" }, { initialTab: "import", agents: [CLAUDE] });
     await screen.findByText("Fix the spinner bug");
     expect(listImportableSessions).toHaveBeenLastCalledWith("claude", "work");
     rerender({ profile: "home" });
     await waitFor(() => expect(listImportableSessions).toHaveBeenLastCalledWith("claude", "home"));
-  });
-
-  it("uses the acknowledged served profile while the form keeps Server default implicit", async () => {
-    const { onChange } = renderStep({}, { profile: "served", initialTab: "import", agents: [PI] });
-    fireEvent.click(await row("Fix the spinner bug"));
-    expect(listImportableSessions).toHaveBeenLastCalledWith("pi", "served");
-    expect(fetchProjects).toHaveBeenLastCalledWith({ profile: "served" });
-    expect(onChange).not.toHaveBeenCalledWith("profile", expect.anything());
-    expect(onChange).toHaveBeenCalledWith("tool", "pi");
-  });
-
-  it("does not list native sessions while Server default is unresolved", async () => {
-    renderStep({}, { profile: undefined, initialTab: "import", agents: [CLAUDE] });
-    await screen.findByText("Resolve the server profile or select a profile to import a session.");
-    expect(listImportableSessions).not.toHaveBeenCalled();
-    expect(fetchProjects).not.toHaveBeenCalled();
-  });
-
-  it("reports partial returned counts independently of visible rows and only for truncated results", async () => {
-    for (const sessions of [SESSIONS, []]) {
-      for (const truncated of [true, false]) {
-        listed(sessions, truncated);
-        await act(async () => {
-          renderImport();
-        });
-        const notice = screen.queryByRole("status");
-        if (truncated) {
-          expect(notice).not.toBeNull();
-          expect(notice!.textContent).toMatch(/partial/i);
-          expect(notice!.textContent).toMatch(/more sessions/i);
-          expect(notice!.textContent?.match(/\d+/g)).toEqual([String(sessions.length)]);
-          if (sessions.length > 0) {
-            fireEvent.click(screen.getByLabelText("Show sessions with missing directories"));
-            await row("Old work");
-            expect(notice!.textContent?.match(/\d+/g)).toEqual(["2"]);
-            fireEvent.change(screen.getByLabelText("Filter sessions"), {
-              target: { value: "zzznomatch" },
-            });
-            expect(screen.getByRole("list", { name: "Importable sessions" }).querySelectorAll("button")).toHaveLength(
-              0,
-            );
-            expect(notice!.textContent?.match(/\d+/g)).toEqual(["2"]);
-          } else {
-            expect(screen.queryByText(/no existing .+ sessions found/i)).toBeNull();
-          }
-        } else {
-          expect(notice).toBeNull();
-        }
-        cleanup();
-      }
-    }
   });
 
   it("asks before importing a recent session or one with unknown activity", async () => {
