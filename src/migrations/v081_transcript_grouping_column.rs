@@ -74,6 +74,15 @@ mod tests {
         assert_eq!(has_grouping_schema(&path), (false, false));
         migrate_database(&path).unwrap();
         assert_eq!(has_grouping_schema(&path), (true, true));
+        let stored: Option<String> = rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT transcript_grouping FROM acp_events WHERE seq = 7",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, None);
         migrate_database(&path).unwrap();
         let store = EventStore::open(&path, 0).unwrap();
         assert!(matches!(

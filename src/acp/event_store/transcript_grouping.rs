@@ -498,7 +498,7 @@ mod tests {
         let conn = store.hold_writer();
         let mut statement = conn
             .prepare(
-                "SELECT seq, transcript_grouping FROM acp_events
+                "SELECT seq, CAST(transcript_grouping AS TEXT) FROM acp_events
                  WHERE session_id = ?1 AND transcript_grouping IS NOT NULL ORDER BY seq",
             )
             .unwrap();
@@ -513,19 +513,10 @@ mod tests {
     }
 
     fn stored_seqs(store: &EventStore) -> Vec<u64> {
-        let conn = store.hold_writer();
-        let mut statement = conn
-            .prepare(
-                "SELECT seq FROM acp_events
-                 WHERE session_id = ?1 AND transcript_grouping IS NOT NULL ORDER BY seq",
-            )
-            .unwrap();
-        let seqs = statement
-            .query_map([SESSION], |row| Ok(row.get::<_, i64>(0)? as u64))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
-        seqs
+        stored_values(store)
+            .into_iter()
+            .map(|(seq, _)| seq)
+            .collect()
     }
 
     fn set_stored(store: &EventStore, seq: u64, value: &str) {

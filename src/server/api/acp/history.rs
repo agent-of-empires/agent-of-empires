@@ -1297,11 +1297,15 @@ done
             .collect()
     }
 
-    fn empty_output_ids(rows: &[TranscriptRow]) -> Vec<String> {
+    fn empty_output_rows(rows: &[TranscriptRow]) -> Vec<TranscriptRow> {
         rows.iter()
             .filter(|r| r.kind == TranscriptRowKind::EmptyOutput)
-            .map(|r| r.id.clone())
+            .cloned()
             .collect()
+    }
+
+    fn empty_output_ids(rows: &[TranscriptRow]) -> Vec<String> {
+        empty_output_rows(rows).into_iter().map(|r| r.id).collect()
     }
 
     fn without_empty_output(rows: &[TranscriptRow]) -> Vec<TranscriptRow> {
@@ -1520,16 +1524,10 @@ done
                             })
                             .collect();
                         assert_eq!(empty_output_ids(&rows), fold_empty_outputs, "{context}");
-                        let page_empty: Vec<TranscriptRow> = rows
-                            .iter()
-                            .filter(|r| r.kind == TranscriptRowKind::EmptyOutput)
-                            .cloned()
-                            .collect();
-                        let fold_empty: Vec<TranscriptRow> = fold
-                            .rows()
-                            .iter()
+                        let page_empty = empty_output_rows(&rows);
+                        let fold_empty: Vec<TranscriptRow> = empty_output_rows(fold.rows())
+                            .into_iter()
                             .filter(|r| fold_empty_outputs.contains(&r.id))
-                            .cloned()
                             .collect();
                         assert_eq!(
                             without_clock(&page_empty),
@@ -1667,7 +1665,7 @@ done
     }
 
     #[tokio::test]
-    async fn a_page_starting_at_stopped_shows_the_empty_output_row_when_a_full_fold_does() {
+    async fn a_page_starting_at_stopped_shows_the_empty_output_row_only_where_a_full_fold_does() {
         let caps = |steering| Event::PromptCapabilities {
             image: false,
             audio: false,
@@ -1796,12 +1794,6 @@ done
                     "{context}"
                 );
                 assert_eq!(empty_output_ids(&rows), want, "{context}");
-                assert!(
-                    empty_output_ids(&rows)
-                        .iter()
-                        .all(|id| fold_ids.contains(id)),
-                    "{context}: the page has an empty-output row the fold lacks"
-                );
                 assert_follows_fold(&rows, &fold, &context);
             }
         }
