@@ -685,8 +685,7 @@ impl Instance {
         // The hooks ran without the lifecycle lock, so a peer may have archived or trashed the
         // row meanwhile. The reconcile above reread it under the lock we just took back.
         if let Err(blocked) = self.ensure_startable() {
-            self.release_blocked_launch(storage, generation);
-            return Err(blocked.into());
+            return Err(self.release_blocked_launch(storage, generation, blocked.into()));
         }
         if let Err(error) = hook_result {
             self.fail_reserved_launch(storage, generation, &error, None, None);
@@ -758,7 +757,8 @@ impl Instance {
         &mut self,
         storage: &dyn crate::session::SessionStore,
         generation: u64,
-    ) {
+        refusal: anyhow::Error,
+    ) -> anyhow::Error {
         let live_pane = self
             .tmux_session()
             .is_ok_and(|session| session.exists() && !session.is_pane_dead());
@@ -771,12 +771,17 @@ impl Instance {
         if let Err(error) =
             self.commit_lifecycle_status(storage, LifecycleOperation::Launch, generation, status)
         {
-            tracing::warn!(
-                target: "session.store",
-                session = %self.id,
-                "could not release the launch reservation of a refused start: {error:#}"
-            );
+            if !error.is::<LifecycleReservationError>() {
+                tracing::warn!(
+                    target: "session.store",
+                    session = %self.id,
+                    "could not release the launch reservation of a refused start: {error:#}"
+                );
+                return refusal
+                    .context(crate::session::storage::RefusedLaunchRelease { generation, status });
+            }
         }
+        refusal
     }
 
     fn lifecycle_reservation_is_current(
@@ -907,6 +912,67 @@ impl Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn refused_launch_release_retries_only_its_owned_reservation() -> Result<()> {
+        use crate::session::SessionStore;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let storage = crate::session::Storage::new_unwatched("default")?;
+        for superseded in [false, true] {
+            let mut row = Instance::new("refused send", "/tmp");
+            row.source_profile = "default".into();
+            let generation = row.try_acquire_lifecycle_reservation(
+                LifecycleOperation::Launch,
+                Instance::LIFECYCLE_RESERVATION_TTL,
+                Timestamp::now(),
+            )?;
+            storage.update(|rows, _| {
+                *rows = vec![row.clone()];
+                Ok(())
+            })?;
+            let refusal = {
+                let _fault = storage.fail_writes_for_test();
+                row.release_blocked_launch(&storage, generation, anyhow::anyhow!("input refused"))
+            };
+            let debt = refusal
+                .downcast_ref::<crate::session::storage::RefusedLaunchRelease>()
+                .expect("preserve release debt on write failure");
+            assert!(storage.load()?[0]
+                .lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation));
+            if superseded {
+                storage.update(|rows, _| {
+                    let row = &mut rows[0];
+                    assert!(row.release_lifecycle_reservation_if_owned(
+                        LifecycleOperation::Launch,
+                        generation
+                    ));
+                    row.try_acquire_lifecycle_reservation(
+                        LifecycleOperation::Stop,
+                        Instance::LIFECYCLE_RESERVATION_TTL,
+                        Timestamp::now(),
+                    )?;
+                    Ok(())
+                })?;
+            }
+            storage.release_lifecycle_reservation(
+                &row.id,
+                crate::session::LifecycleRelease::RefusedLaunch(debt.status),
+                debt.generation,
+                None,
+            )?;
+            let current = &storage.load()?[0];
+            if superseded {
+                assert!(current
+                    .lifecycle_reservation_is_owned(LifecycleOperation::Stop, generation + 1));
+            } else {
+                assert!(current.lifecycle_reservation.is_none());
+                assert_eq!(current.status, Status::Stopped);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn sandbox_preparation_reservation_outlives_ordinary_recovery_without_blocking_it() {

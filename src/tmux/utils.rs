@@ -674,7 +674,7 @@ fn observe_pane_target(
     deadline: &crate::tmux::TmuxCommandDeadline,
 ) -> Result<(crate::session::LegacyToolObservation, PaneProbe, bool)> {
     command.args([
-        "display-message", "-p", "-t", pane,
+        "display-message", "-p", "-t", &format!("={session_name}:.{pane}"),
         "#{n:socket_path}|#{socket_path}|#{session_name}|#{session_id}|#{pane_id}|#{pane_pid}|#{pid}|#{pane_dead}|#{pane_current_command}|#{pane_start_command}",
     ]);
     let output = deadline.run(&mut command)?;

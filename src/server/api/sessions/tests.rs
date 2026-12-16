@@ -10473,6 +10473,8 @@ async fn assert_send_delivers_captured_snippet(peer_committed: bool) {
         .unwrap();
     let id = inst.id.clone();
     let pane = crate::tmux::Session::generate_name(&id, &inst.title);
+    let received = project.path().join("received");
+    let reader = "printf 'reader-ready\\n'; IFS= read -r line && printf '%s\\n' \"$line\" > received; exec cat";
     let created = crate::tmux::tmux_command()
         .args([
             "new-session",
@@ -10481,7 +10483,7 @@ async fn assert_send_delivers_captured_snippet(peer_committed: bool) {
             &pane,
             "-c",
             project.path().to_str().unwrap(),
-            "cat",
+            reader,
         ])
         .status();
     assert!(
@@ -10489,8 +10491,12 @@ async fn assert_send_delivers_captured_snippet(peer_committed: bool) {
         "tmux new-session failed"
     );
     let _pane_guard = crate::tmux::test_helpers::TmuxTestSession::from_name(pane.clone());
-    let pane_id = crate::tmux::test_helpers::only_pane_id(&pane);
-    crate::tmux::test_helpers::wait_for_pane_command(&pane_id, "cat");
+    let session = crate::tmux::Session::from_name(&pane);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !session.capture_pane(20).unwrap().contains("reader-ready") {
+        assert!(std::time::Instant::now() < deadline, "reader did not start");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     crate::tmux::refresh_session_cache();
     let cached_generation = inst.lifecycle_generation;
     let state = crate::server::test_support::build_test_app_state(vec![inst]);
@@ -10529,21 +10535,19 @@ async fn assert_send_delivers_captured_snippet(peer_committed: bool) {
         "{}",
         String::from_utf8_lossy(&response_body)
     );
-    let expected = "Captured snippet: prefixcode 雪following text";
+    let expected = "Captured snippet: prefixcode 雪following text\n";
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    let captured = loop {
-        let output = crate::tmux::tmux_command()
-            .args(["capture-pane", "-p", "-t", &pane])
-            .output()
-            .expect("tmux capture-pane");
-        let captured = String::from_utf8_lossy(&output.stdout).into_owned();
-        if captured.contains(expected) || std::time::Instant::now() >= deadline {
-            break captured;
+    loop {
+        let delivered = std::fs::read_to_string(&received).unwrap_or_default();
+        if delivered == expected {
+            break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    };
-    assert!(captured.contains(expected), "{captured:?}");
-    assert!(!captured.contains('\x1b'), "{captured:?}");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "reader received {delivered:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
 }
 /// #4116: web `/send` rechecks the stored row under the lifecycle lock, so a peer's archive or
 /// purge of a session with a live pane refuses the keystrokes, and an archive survives the send.

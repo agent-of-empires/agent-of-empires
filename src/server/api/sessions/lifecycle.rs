@@ -4751,6 +4751,16 @@ async fn prepare_agent_session_inner(
                         None,
                     );
                 }
+                if let Some(refused) = outcome.as_ref().err().and_then(|error| {
+                    error.downcast_ref::<crate::session::storage::RefusedLaunchRelease>()
+                }) {
+                    native.defer_lifecycle_release(
+                        started.id.clone(),
+                        crate::session::LifecycleRelease::RefusedLaunch(refused.status),
+                        refused.generation,
+                        None,
+                    );
+                }
                 Ok(Some((generation, started, outcome, (title, lifecycle), panes, send_pane)))
             })
             .await

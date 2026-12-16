@@ -1103,7 +1103,7 @@ impl LiveInputRoute {
             .validated
             .lock()
             .map_err(|_| crate::session::LifecycleReservationError::Superseded)?;
-        if *validated != Some(revision) {
+        if validated.as_ref() != Some(&revision) {
             let (revision, rows) = self.store.load_complete()?;
             let mut matching = rows.iter().filter(|row| row.id == self.row_id);
             let row = matching

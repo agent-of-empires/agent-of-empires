@@ -1382,19 +1382,13 @@ pub struct Storage {
 /// A channel-local binding to the profile and the current sessions-file name.
 pub(crate) struct NativeInputStore {
     storage: Storage,
-    sessions_directory: super::anchored_fs::AnchoredDir,
-    sessions_leaf: PathBuf,
     lifecycle_leaf: std::ffi::OsString,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NativeInputRevision {
     profile_identity: (u64, u64),
-    device: nix::libc::dev_t,
-    inode: nix::libc::ino_t,
-    size: nix::libc::off_t,
-    modified: (nix::libc::time_t, nix::libc::c_long),
-    changed: (nix::libc::time_t, nix::libc::c_long),
+    sessions: super::anchored_fs::DataFileStamp,
 }
 
 impl NativeInputStore {
@@ -1408,28 +1402,26 @@ impl NativeInputStore {
             .files
             .as_deref()
             .context("unbound input store")?;
-        let (file, path) = files.directory.open_lock(&self.lifecycle_leaf)?;
-        acquire_open_storage_flock(file, &path)
+        let (file, _) = files.directory.open_lock(&self.lifecycle_leaf)?;
+        // Never queue a keystroke behind another process's lifecycle mutation.
+        try_acquire_open_storage_flock(file)?.context("terminal lifecycle is busy")
     }
 
     /// Inspect the current directory entry, never a retained data-file descriptor.
     pub(crate) fn revision(&self) -> Result<NativeInputRevision> {
         self.storage.verify_bound_profile()?;
-        let stat = self
-            .sessions_directory
-            .entry_stat(&self.sessions_leaf)?
+        let files = self
+            .storage
+            .files
+            .as_deref()
+            .context("unbound input store")?;
+        let sessions = files
+            .sessions
+            .stamp()?
             .context("native input sessions file is missing")?;
-        anyhow::ensure!(
-            stat.st_mode & nix::libc::S_IFMT == nix::libc::S_IFREG && stat.st_size >= 0,
-            "native input sessions file is not regular"
-        );
         Ok(NativeInputRevision {
             profile_identity: self.storage.bound_profile_identity()?,
-            device: stat.st_dev,
-            inode: stat.st_ino,
-            size: stat.st_size,
-            modified: (stat.st_mtime, stat.st_mtime_nsec),
-            changed: (stat.st_ctime, stat.st_ctime_nsec),
+            sessions,
         })
     }
 
@@ -1439,10 +1431,11 @@ impl NativeInputStore {
             .files
             .as_deref()
             .context("unbound input store")?;
-        let (file, path) = files
+        let (file, _) = files
             .directory
             .open_lock(std::ffi::OsStr::new(STORAGE_LOCK_FILENAME))?;
-        let _flock = acquire_open_storage_shared_flock(file, &path)?;
+        FileExt::try_lock_shared(&file).context("terminal storage read lock unavailable")?;
+        let _flock = StorageFlock { file };
         let revision = self.revision()?;
         let rows = self.storage.load_instances_complete()?;
         anyhow::ensure!(
@@ -1469,12 +1462,24 @@ pub(crate) struct SessionCommitApplied;
 pub(crate) enum LifecycleRelease {
     Reservation(super::LifecycleOperation),
     IndeterminateLaunch(super::LaunchFinalizationPending),
+    RefusedLaunch(super::Status),
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Refused launch is pending durable reservation release")]
+pub(crate) struct RefusedLaunchRelease {
+    pub(crate) generation: u64,
+    pub(crate) status: super::Status,
 }
 
 impl LifecycleRelease {
+    pub(crate) fn retries(&self) -> bool {
+        !matches!(self, Self::Reservation(_))
+    }
+
     pub(crate) fn probe_birth(&self) -> Result<bool> {
         match self {
-            Self::Reservation(_) => Ok(false),
+            Self::Reservation(_) | Self::RefusedLaunch(_) => Ok(false),
             Self::IndeterminateLaunch(pending) => pending.probe_birth(),
         }
     }
@@ -1485,6 +1490,9 @@ impl LifecycleRelease {
                 row.release_lifecycle_reservation_if_owned(*operation, generation);
             }
             Self::IndeterminateLaunch(pending) => pending.apply(row, birth_proven),
+            Self::RefusedLaunch(status) => {
+                row.finish_lifecycle_status(super::LifecycleOperation::Launch, generation, *status);
+            }
         }
     }
 }
@@ -1583,7 +1591,7 @@ pub(crate) trait SessionStore: Send + Sync {
         if let Err(error) = std::thread::Builder::new()
             .name("aoe-lifecycle-reservation-release".into())
             .spawn(move || {
-                let retry = matches!(release, LifecycleRelease::IndeterminateLaunch(_));
+                let retry = release.retries();
                 let mut lifecycle = lifecycle;
                 if let Err(error) = retry_deferred_lifecycle_release(
                     retry,
@@ -2159,23 +2167,8 @@ impl Storage {
     pub(crate) fn bind_native_input(self, instance_id: &str) -> Result<NativeInputStore> {
         super::validate_instance_id(instance_id)?;
         self.verify_bound_profile()?;
-        let resolved = resolve_symlink_chain(&self.sessions_path)?;
-        let sessions_directory = super::anchored_fs::AnchoredDir::open_reference(
-            resolved.parent().context("sessions path needs a parent")?,
-        )?;
-        let leaf = resolved.file_name().context("sessions path needs a leaf")?;
-        let files = self.files.as_deref().context("unbound input store")?;
-        anyhow::ensure!(
-            sessions_directory
-                .bind_file(leaf)?
-                .same_target(&files.sessions)?,
-            "native input sessions binding changed"
-        );
-        self.verify_bound_profile()?;
         Ok(NativeInputStore {
             storage: self,
-            sessions_directory,
-            sessions_leaf: PathBuf::from(leaf),
             lifecycle_leaf: format!("{INSTANCE_LIFECYCLE_LOCK_PREFIX}{instance_id}.lock").into(),
         })
     }
@@ -4867,6 +4860,73 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn native_input_refuses_contended_lifecycle_and_storage_locks() -> Result<()> {
+        let temp = tempdir()?;
+        let _home = setup_test_home(temp.path());
+        let storage = Storage::open_reference("default")?;
+        let row = Instance::new("native input", "/tmp");
+        storage.update(|rows, _| {
+            rows.push(row.clone());
+            Ok(())
+        })?;
+        let id = row.id;
+        let native = Storage::open_reference("default")?.bind_native_input(&id)?;
+        let lifecycle = storage.acquire_instance_lifecycle_lock(&id)?;
+        let path = storage.sessions_path.parent().unwrap();
+        let data = acquire_storage_flock(path, STORAGE_LOCK_FILENAME)?;
+        let (send, receive) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _ = send.send(native.acquire_lifecycle_lock().err());
+            let _ = send.send(native.load_complete().err());
+        });
+        let result = [
+            receive.recv_timeout(std::time::Duration::from_secs(3)),
+            receive.recv_timeout(std::time::Duration::from_secs(3)),
+        ];
+        drop((lifecycle, data));
+        worker.join().expect("lock test worker exited");
+        assert!(result[0].as_ref().is_ok_and(|e| e
+            .as_ref()
+            .is_some_and(|e| e.to_string().contains("lifecycle is busy"))));
+        assert!(result[1].as_ref().is_ok_and(|e| e
+            .as_ref()
+            .is_some_and(|e| e.to_string().contains("storage read lock unavailable"))));
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn native_input_uses_the_bound_relative_parent_sessions_file() -> Result<()> {
+        let temp = tempdir()?;
+        let _home = setup_test_home(temp.path());
+        let profile = super::super::get_profile_dir("relative-native-input")?;
+        let shared = profile.parent().unwrap().join("shared");
+        fs::create_dir(&shared)?;
+        fs::write(shared.join("sessions.json"), b"[]")?;
+        let link = profile.join("sessions.json");
+        std::os::unix::fs::symlink("../shared/sessions.json", &link)?;
+        let storage = Storage::open_reference("relative-native-input")?;
+        let instance = Instance::new("native input", "/tmp");
+        storage.update(|rows, _| {
+            rows.push(instance.clone());
+            Ok(())
+        })?;
+        let native = storage.bind_native_input(&instance.id)?;
+        let (_, rows) = native.load_complete()?;
+        assert_eq!(rows[0].id, instance.id);
+
+        fs::write(shared.join("replacement.json"), b"[]")?;
+        fs::remove_file(&link)?;
+        std::os::unix::fs::symlink("../shared/replacement.json", &link)?;
+        assert!(
+            native.load_complete().is_err(),
+            "old binding must reject the new target"
+        );
+        Ok(())
+    }
+
     #[test]
     #[serial]
     fn bound_profile_commit_syncs_each_resolved_parent_before_success() -> Result<()> {

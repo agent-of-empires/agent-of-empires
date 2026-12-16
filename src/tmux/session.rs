@@ -1922,12 +1922,21 @@ impl Session {
         receipt: &crate::session::LegacyToolObservation,
         bytes: &[u8],
     ) -> Result<()> {
-        Self::send_guarded_raw_bytes(receipt, bytes, || {})
+        Self::send_observed_input_bytes_while(receipt, bytes, || Ok(()))
+    }
+
+    pub(crate) fn send_observed_input_bytes_while(
+        receipt: &crate::session::LegacyToolObservation,
+        bytes: &[u8],
+        before_chunk: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        Self::send_guarded_raw_bytes(receipt, bytes, before_chunk, || {})
     }
 
     fn send_guarded_raw_bytes(
         receipt: &crate::session::LegacyToolObservation,
         bytes: &[u8],
+        mut before_chunk: impl FnMut() -> Result<()>,
         mut on_chunk: impl FnMut(),
     ) -> Result<()> {
         // Each byte uses five characters in the nested tmux command. Leave room
@@ -1937,6 +1946,7 @@ impl Session {
             let mut args = Vec::with_capacity(hex.len() + 1);
             args.push("-H");
             args.extend(hex.iter().map(String::as_str));
+            before_chunk()?;
             Self::guarded_input(receipt, "send-keys", &args)?;
             on_chunk();
         }
@@ -1969,7 +1979,12 @@ impl Session {
             }
             SubmitText::Literal(payload) => {
                 if let Some(receipt) = receipt {
-                    return Self::send_guarded_raw_bytes(receipt, payload.as_bytes(), on_text);
+                    return Self::send_guarded_raw_bytes(
+                        receipt,
+                        payload.as_bytes(),
+                        || Ok(()),
+                        on_text,
+                    );
                 }
                 let (head, semis) = peel_trailing_semicolons(&payload);
                 if !head.is_empty() {
@@ -2030,10 +2045,8 @@ impl Session {
             server.pid
         );
         let condition = format!("#{{&&:{ownership},#{{&&:{process},{server_guard}}}}}");
-        let mut effect = format!(
-            "{verb} -t {}",
-            Self::tmux_command_format_string(&identity.pane_id)
-        );
+        let target = format!("{}:.{}", identity.session_id, identity.pane_id);
+        let mut effect = format!("{verb} -t {}", Self::tmux_command_format_string(&target));
         for arg in args {
             effect.push(' ');
             effect.push_str(&Self::tmux_command_format_string(arg));
@@ -2043,7 +2056,7 @@ impl Session {
         command.args([
             "if-shell",
             "-t",
-            &identity.pane_id,
+            &target,
             "-F",
             &condition,
             &effect,
@@ -4975,6 +4988,87 @@ mod tests {
         assert!(!screen.contains("got:<>"), "{screen}");
         assert!(!screen.contains("old-body"), "{screen}");
         assert!(!screen.contains("stale"), "{screen}");
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn guarded_input_uses_the_admitted_session_for_a_linked_pane() -> Result<()> {
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let source = TmuxTestSession::new("aoe_test_native_link_source");
+        let peer = TmuxTestSession::new("aoe_test_native_link_peer");
+        let session = Session::from_name(source.name());
+        let reader = r#"sh -c 'printf "reader-ready\n"; while IFS= read -r line; do printf "got:<%s>\n" "$line"; done'"#;
+        session.create("/tmp", Some(reader), "default")?;
+        Session::from_name(peer.name()).create("/tmp", Some("cat"), "default")?;
+        let pane = only_pane_id(source.name());
+        wait_for_text(&session, "reader-ready", "linked reader", |s| {
+            s.capture_pane(20)
+        });
+        let original = session.observe_input_pane(&pane)?;
+        let command = |args: &[&str]| -> Result<String> {
+            let output = crate::tmux::tmux_command().args(args).output()?;
+            anyhow::ensure!(output.status.success(), "{args:?}: {:?}", output.stderr);
+            Ok(String::from_utf8(output.stdout)?)
+        };
+        Session::send_observed_input_body(&original, "linked body", true)?;
+        command(&[
+            "link-window",
+            "-s",
+            &format!("={}:", source.name()),
+            "-t",
+            &format!("={}:3", peer.name()),
+        ])?;
+        assert_eq!(session.observe_input_pane(&pane)?, original);
+        Session::submit_observed_input(&original)?;
+        wait_for_text(
+            &session,
+            "got:<linked body>",
+            "delayed Enter in linked reader",
+            |s| s.capture_pane(20),
+        );
+        command(&["kill-session", "-t", &format!("={}", source.name())])?;
+        assert!(Session::send_observed_input_bytes(&original, b"stale").is_err());
+        assert_eq!(
+            command(&["display-message", "-p", "-t", &pane, "#{pane_id}"])?.trim(),
+            pane
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn observed_input_rechecks_authorization_between_tmux_chunks() -> Result<()> {
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let sink = dir.path().join("received");
+        let guard = TmuxTestSession::new("aoe_test_native_chunk_authority");
+        let session = Session::from_name(guard.name());
+        session.create("/tmp", Some(&format!(
+            "stty raw -echo; printf 'wire-ready'; head -c 2049 > '{}'; printf 'wire-done'; exec sleep 30",
+            sink.display()
+        )), "default")?;
+        wait_for_text(&session, "wire-ready", "raw reader", |s| s.capture_pane(20));
+        let receipt = session.observe_input_pane(&only_pane_id(guard.name()))?;
+        let mut allowed = true;
+        let error = Session::send_observed_input_bytes_while(&receipt, &[b'x'; 2049], || {
+            anyhow::ensure!(std::mem::take(&mut allowed), "lease revoked");
+            Ok(())
+        })
+        .expect_err("second chunk requires a fresh authorization check");
+        assert_eq!(error.to_string(), "lease revoked");
+        Session::send_observed_input_bytes(&receipt, b"!")?;
+        wait_for_text(&session, "wire-done", "raw reader completion", |s| {
+            s.capture_pane(20)
+        });
+        let expected = [vec![b'x'; 2048], vec![b'!']].concat();
+        assert_eq!(std::fs::read(sink)?, expected);
         Ok(())
     }
 

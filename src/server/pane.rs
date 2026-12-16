@@ -766,11 +766,7 @@ pub(crate) async fn respawn_container_if_dead(
         return Ok((name, inst.lifecycle_generation));
     }
 
-    let (target, _) = ensure_native_container_terminal(state, id, index, None).await?;
-    anyhow::ensure!(
-        target.profile == inst.source_profile,
-        crate::session::LifecycleReservationError::Superseded
-    );
+    let (target, _) = ensure_native_container_terminal(state, id, index, None, Some(inst)).await?;
     Ok((target.tmux_session, target.lifecycle_generation))
 }
 
@@ -779,7 +775,15 @@ pub(crate) async fn ensure_native_container_terminal(
     id: &str,
     index: u32,
     size: Option<(u16, u16)>,
+    selected: Option<&crate::session::Instance>,
 ) -> anyhow::Result<(crate::daemon::TerminalTarget, crate::daemon::RuntimeCursor)> {
+    let selection = selected.map(|row| {
+        (
+            row.source_profile.clone(),
+            row.created_at,
+            row.lifecycle_generation,
+        )
+    });
     let worker_state = state.clone();
     let worker_id = id.to_owned();
     let target = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
@@ -808,6 +812,17 @@ pub(crate) async fn ensure_native_container_terminal(
             index,
             size,
             &native,
+            |row| {
+                anyhow::ensure!(
+                    selection.is_none_or(|(profile, created, generation)| {
+                        row.source_profile == profile
+                            && row.created_at == created
+                            && row.lifecycle_generation == generation
+                    }),
+                    crate::session::LifecycleReservationError::Superseded
+                );
+                Ok(())
+            },
             // The namespace and instance guards are given up around the hook and taken back
             // once the session's slot is free.
             crate::session::Releasing::new(
@@ -993,6 +1008,44 @@ async fn probe_tmux_readiness(tmux_name: &str) -> PaneReadiness {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn stale_container_socket_cannot_adopt_a_peer_generation() -> anyhow::Result<()> {
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut selected = crate::session::Instance::new("container selection", "/tmp");
+        selected.source_profile = "default".into();
+        selected.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+            "enabled": true, "image": "test-image", "container_name": "selection"
+        }))?);
+        let mut current = selected.clone();
+        current.lifecycle_generation += 1;
+        let index = 0;
+        let name = crate::tmux::ContainerTerminalSession::generate_name_indexed(
+            &current.id,
+            &current.title,
+            index,
+        );
+        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(name.clone());
+        crate::tmux::Session::from_name(&name).create("/tmp", Some("cat"), "default")?;
+        let state =
+            crate::server::test_support::build_native_test_app_state(vec![current.clone()]).await;
+        let refused = respawn_container_if_dead(&state, &selected.id, &selected, index)
+            .await
+            .expect_err("stale socket adopted the peer's terminal");
+        assert!(
+            refused.is::<crate::session::LifecycleReservationError>(),
+            "{refused:#}"
+        );
+        let (terminal, generation) =
+            respawn_container_if_dead(&state, &current.id, &current, index).await?;
+        assert_eq!((terminal, generation), (name, current.lifecycle_generation));
+        Ok(())
+    }
 
     #[test]
     fn sampling_lists_live_extra_terminals() {

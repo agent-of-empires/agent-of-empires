@@ -669,10 +669,7 @@ impl SessionStore for NativeSessionStore {
         work.spawn("lifecycle reservation release", async move {
             let mut namespace = namespace;
             let source = Arc::new((self, id));
-            let retry = matches!(
-                release,
-                crate::session::LifecycleRelease::IndeterminateLaunch(_)
-            );
+            let retry = release.retries();
             settle_deferred_release(retry, &shutdown, || {
                 let source = Arc::clone(&source);
                 let namespace = namespace.take();

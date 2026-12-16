@@ -387,6 +387,7 @@ impl Instance {
             index,
             size,
             &storage,
+            |_| Ok(()),
             Self::mint_before_start_env,
         )
         .map(|_| ())
@@ -397,9 +398,11 @@ impl Instance {
         index: u32,
         size: Option<(u16, u16)>,
         store: &dyn crate::session::SessionStore,
+        admit: impl FnOnce(&Self) -> Result<()>,
         mut run_hook: impl BeforeStartHook,
     ) -> Result<(tmux::ContainerTerminalSession, bool)> {
         let mut ownership = Some(self.acquire_auxiliary_locks_in(store)?);
+        admit(self)?;
         anyhow::ensure!(
             self.is_sandboxed(),
             "Cannot create container terminal for non-sandboxed session"

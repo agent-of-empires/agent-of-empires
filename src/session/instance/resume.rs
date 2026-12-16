@@ -500,6 +500,26 @@ impl Instance {
         let storage = crate::session::storage::Storage::new(&profile, self.resolve_file_watch())
             .context("failed to open lifecycle lock storage")?;
         let outcome = self.orchestrate_resume_launch_in(&storage, size, skip_on_launch, options);
+        if let Some(pending) = outcome
+            .as_ref()
+            .err()
+            .and_then(|error| error.downcast_ref::<crate::session::storage::RefusedLaunchRelease>())
+        {
+            crate::session::storage::retry_deferred_lifecycle_release(
+                true,
+                || {
+                    crate::session::SessionStore::release_lifecycle_reservation(
+                        &storage,
+                        &self.id,
+                        crate::session::LifecycleRelease::RefusedLaunch(pending.status),
+                        pending.generation,
+                        None,
+                    )
+                },
+                std::thread::sleep,
+            )?;
+            return outcome;
+        }
         let Some(pending) = outcome
             .as_ref()
             .err()
@@ -913,8 +933,7 @@ impl Instance {
         let (_title_lock, _lifecycle_lock) =
             self.reacquire_launch_locks_after_hooks(storage, generation, hook_result)?;
         if let Err(error) = check_admission(self) {
-            self.release_blocked_launch(storage, generation);
-            return Err(error);
+            return Err(self.release_blocked_launch(storage, generation, error));
         }
         let ResumeLaunchOptions {
             resume_policy,
