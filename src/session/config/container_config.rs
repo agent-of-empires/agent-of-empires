@@ -1411,17 +1411,31 @@ fn seed_content_roles(
     Ok(carried)
 }
 
+/// The host config mount root and the paths it seeds for `tool`, when the tool
+/// has a config mount.
+pub(crate) fn sandbox_config_mount(
+    tool: &str,
+    session_config: &super::SessionConfig,
+) -> Option<(PathBuf, &'static [&'static str], &'static [&'static str])> {
+    let agent = resolve_active_agent(tool, None, session_config)?;
+    let mount = AGENT_CONFIG_MOUNTS
+        .iter()
+        .find(|mount| mount.tool_name == agent.name)?;
+    Some((
+        dirs::home_dir()?.join(mount.host_rel),
+        mount.copy_files,
+        mount.copy_dirs,
+    ))
+}
+
 /// Whether a sandboxed session for `tool` seeds and mounts an agent config
 /// directory, so a file AoE writes into the host one reaches the container.
+#[cfg(test)]
 pub(crate) fn sandbox_mounts_agent_config(
     tool: &str,
     session_config: &super::SessionConfig,
 ) -> bool {
-    resolve_active_agent(tool, None, session_config).is_some_and(|agent| {
-        AGENT_CONFIG_MOUNTS
-            .iter()
-            .any(|mount| mount.tool_name == agent.name)
-    })
+    sandbox_config_mount(tool, session_config).is_some()
 }
 
 /// Tool names with a config mount, deduplicated in table order.

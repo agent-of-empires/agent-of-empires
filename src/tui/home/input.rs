@@ -2305,6 +2305,8 @@ impl HomeView {
         match result {
             DialogResult::Continue => None,
             DialogResult::Cancel => {
+                // A cancelled form drops a pending offer request; its answer must not create a session.
+                self.pending_extension_offer = None;
                 // If creation is pending, mark it as cancelled
                 if self.is_creation_pending() {
                     self.cancel_creation();
@@ -8449,16 +8451,16 @@ impl HomeView {
     /// with the creation. An agent no plugin claims, or one the user already
     /// answered for, creates the session without a prompt.
     pub(super) fn offer_companion_extension(&mut self, data: NewSessionData) -> Option<Action> {
-        let tool_name = if data.tool.is_empty() {
-            "claude"
-        } else {
-            data.tool.as_str()
-        };
+        if let Some(dialog) = &mut self.new_dialog {
+            dialog.set_waiting_message(Some(
+                "Waiting for the Daemon's companion extension offer...",
+            ));
+        }
         self.pending_extension_offer = Some(PendingExtensionOffer {
             result: crate::tui::companion_extension::fetch_offer(
                 data.profile.clone(),
                 data.path.clone(),
-                tool_name.to_string(),
+                data.tool.clone(),
                 data.sandbox,
             ),
             data,
@@ -8758,6 +8760,7 @@ fn extension_decision(
         tool: offer.tool.clone(),
         profile: data.profile.clone(),
         path: data.path.clone(),
+        targets: offer.targets.clone(),
         action,
     }
 }

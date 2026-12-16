@@ -1802,7 +1802,7 @@ An ACP replay returns `202` with `disposition: "replayed"` and an `outcome`:
 - `queued` includes `queued_id`. Read the current queue for the row.
 - `delivered` means the Daemon submitted the prompt to its worker command queue,
   or confirmed a driven session reset. The worker may still be processing the command.
-- `cleared` means the row was removed without delivery.
+- `cleared` means the ID was cancelled before delivery, even if the cancellation arrived before the enqueue.
 - `delivery_unknown` means the Daemon could not confirm a worker handoff.
   The Daemon keeps the ID reserved. If the prompt came from the queue, its row
   holds the queue until the row is removed.

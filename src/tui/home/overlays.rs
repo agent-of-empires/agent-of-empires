@@ -86,6 +86,9 @@ impl HomeView {
             };
             if let Some(result) = received {
                 let pending = self.pending_extension_offer.take().expect("offer pending");
+                if let Some(dialog) = &mut self.new_dialog {
+                    dialog.set_waiting_message(None);
+                }
                 changed = true;
                 match result {
                     Ok(Some(offer)) => {
