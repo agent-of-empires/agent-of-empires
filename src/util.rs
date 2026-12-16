@@ -100,6 +100,13 @@ pub(crate) fn collapse_tilde(path: &str) -> String {
     }
 }
 
+pub(crate) fn truncate_id(id: &str, max_len: usize) -> &str {
+    match id.char_indices().nth(max_len) {
+        Some((byte_pos, _)) => &id[..byte_pos],
+        None => id,
+    }
+}
+
 /// Current Unix time in whole seconds, saturating to 0 if the clock is before
 /// the epoch (which should never happen on a sane system).
 pub(crate) fn now_secs() -> u64 {
@@ -145,6 +152,23 @@ mod tests {
                 expect,
                 "{path} (trailing /)"
             );
+        }
+    }
+
+    #[test]
+    fn truncate_id_clamps_to_char_boundaries() {
+        let cases = [
+            ("abc", 8, "abc"),
+            ("abcdefgh", 8, "abcdefgh"),
+            ("abcdefghij", 8, "abcdefgh"),
+            ("café", 3, "caf"),
+            ("café", 4, "café"),
+            ("café", 10, "café"),
+            ("abc", 0, ""),
+            ("café", 0, ""),
+        ];
+        for (input, max, expected) in cases {
+            assert_eq!(truncate_id(input, max), expected, "{input:?}/{max}");
         }
     }
 

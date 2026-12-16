@@ -20,7 +20,7 @@ pub async fn probe_agent(agent: &str) -> anyhow::Result<bool> {
         return Ok(false);
     };
     // Absent adapter would just ENOENT at exec; skip the spawn entirely.
-    if !crate::cli::acp::command_present(&spec.command) {
+    if !crate::acp::command_lookup::command_present(&spec.command) {
         return Ok(false);
     }
     if spec.command.contains("${aoe_data_dir}") {
