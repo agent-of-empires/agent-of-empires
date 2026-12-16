@@ -105,6 +105,7 @@ function contextPush(readOnly: boolean, cityhall: boolean, pluginId: string, pag
     link,
     inputBridge: true,
     headerTabs: true,
+    inlineMedia: true,
   });
 }
 

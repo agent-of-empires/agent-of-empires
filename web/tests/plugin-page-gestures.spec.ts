@@ -5,6 +5,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test, expect } from "./helpers/mockedTest";
 import { mockSessionShellApis, mockStaticApis } from "./helpers/apiMocks";
+import { PLUGIN_PAGE_CSP } from "./helpers/pluginPageCsp";
 import { mockSessionsList } from "./helpers/sessions";
 import { iPhone13 } from "./helpers/viewports";
 import type { Page } from "@playwright/test";
@@ -56,17 +57,13 @@ async function install(page: Page, placement: "sidebar" | "header") {
     route.fulfill({ json: { entries: [], notifications: [], pages: [spec] } }),
   );
   await page.route(`**${PAGE.url}/ticket`, (route) => route.fulfill({ status: 204 }));
-  await page.route(`**${PAGE.url}`, (route) => {
-    const csp =
-      "sandbox allow-scripts allow-downloads; default-src 'none'; " +
-      "script-src 'unsafe-inline'; style-src 'unsafe-inline'; " +
-      "img-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'";
-    return route.fulfill({
+  await page.route(`**${PAGE.url}`, (route) =>
+    route.fulfill({
       contentType: "text/html",
-      headers: { "content-security-policy": csp },
+      headers: { "content-security-policy": PLUGIN_PAGE_CSP },
       body: HTML,
-    });
-  });
+    }),
+  );
 }
 
 async function open(page: Page, placement: "sidebar" | "header") {

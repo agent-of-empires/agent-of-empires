@@ -393,6 +393,7 @@ describe("PluginPageView", () => {
         link: null,
         inputBridge: true,
         headerTabs: true,
+        inlineMedia: true,
       },
     });
     act(() => setResolvedTheme(darkTheme));
