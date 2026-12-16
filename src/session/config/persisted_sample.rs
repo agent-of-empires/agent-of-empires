@@ -29,6 +29,7 @@ pub(crate) fn config() -> Value {
         }},
         "logging": {"targets": {"aoe": "debug"}},
         "acp": {
+            "default_agent": "claude",
             "allowed_agents": ["claude"],
             "rate_limit_failover_accounts": ["work"],
             "acp_defaults": {"claude": {
@@ -41,6 +42,7 @@ pub(crate) fn config() -> Value {
         },
         "session": {
             "default_tool": "claude",
+            "default_instructions": "be terse",
             "agent_extra_args": {"claude": "--verbose"},
             "agent_command_override": {"claude": "claude-dev"},
             "smart_rename_model": {"claude": "haiku"},

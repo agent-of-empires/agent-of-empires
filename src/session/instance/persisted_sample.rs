@@ -184,6 +184,7 @@ pub(crate) fn instance() -> Value {
         "acp_mode_id": "plan",
         "scratch": true,
         "created_without_setup": true,
+        "default_instructions_sent": true,
         "worktree_info": {
             "branch": "b",
             "main_repo_path": "/repo",
