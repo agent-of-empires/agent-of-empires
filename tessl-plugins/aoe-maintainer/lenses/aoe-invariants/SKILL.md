@@ -28,7 +28,7 @@ Do not report:
 - Artifacts CI already regenerates or checks: `docs/cli/reference.md`, `web/src/lib/generated/settingsKeys.ts`, `DEFAULT_TARGET_ROOTS` and the logging target mirror, and `flake.nix` embedded assets.
 - Secrets in logs, injection and authorization; `review-security-and-privacy` owns them.
 - Claims in Markdown the change itself edits; `review-markdown` checks them against the code.
-- Coverage-matrix entries and Daemon HTTP or MCP contract docs; the `web-change-updates-coverage-matrix` and `api-contract-change-updates-docs` verifiers own them.
+- Coverage-matrix entries, which `validate-coverage-matrix.mjs` checks, and Daemon HTTP or MCP contract docs, which the `api-contract-change-updates-docs` verifier owns.
 - Owner-only file creation and paths a sandbox can write; `aoe-sandbox-boundary` owns them.
 - Whether tests reach, isolate or pin the change; `aoe-test-evidence` owns them.
 - Races and runtime state transitions; `aoe-runtime-lifecycle` owns them.
