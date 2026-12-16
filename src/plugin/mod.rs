@@ -169,7 +169,18 @@ impl<T> RwLockSafe<T> for RwLock<T> {
 }
 
 static REGISTRY: RwLock<Option<Arc<PluginRegistry>>> = RwLock::new(None);
+static REGISTRY_PLUGINS: RwLock<
+    Option<std::collections::BTreeMap<String, crate::session::PluginConfig>>,
+> = RwLock::new(None);
 static REGISTRY_RELOAD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn load_registry_for_config(config: &crate::session::Config) -> Arc<PluginRegistry> {
+    let reg = Arc::new(PluginRegistry::load(config));
+    *REGISTRY.write_safe() = Some(reg.clone());
+    *REGISTRY_PLUGINS.write_safe() = Some(config.plugins.clone());
+    agent_integration::install_pane_rules(&reg);
+    reg
+}
 
 pub fn registry() -> Arc<PluginRegistry> {
     if let Some(reg) = REGISTRY.read_safe().as_ref() {
@@ -178,15 +189,11 @@ pub fn registry() -> Arc<PluginRegistry> {
     let _reload = REGISTRY_RELOAD
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let mut slot = REGISTRY.write_safe();
-    if let Some(reg) = slot.as_ref() {
+    if let Some(reg) = REGISTRY.read_safe().as_ref() {
         return reg.clone();
     }
     let config = crate::session::Config::load_or_warn();
-    let reg = Arc::new(PluginRegistry::load(&config));
-    *slot = Some(reg.clone());
-    agent_integration::install_pane_rules(&reg);
-    reg
+    load_registry_for_config(&config)
 }
 
 pub fn active_plugin_themes() -> Vec<(String, PathBuf)> {
@@ -200,10 +207,21 @@ pub fn reload_registry() -> Arc<PluginRegistry> {
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let config = crate::session::Config::load_or_warn();
-    let reg = Arc::new(PluginRegistry::load(&config));
-    *REGISTRY.write_safe() = Some(reg.clone());
-    agent_integration::install_pane_rules(&reg);
-    reg
+    load_registry_for_config(&config)
+}
+
+/// Reload the cached registry when `config.plugins` differs from the config
+/// that produced it, so a plugin enabled or disabled by another process
+/// becomes visible to this one. Returns whether the registry was replaced.
+pub fn sync_registry_with_config(config: &crate::session::Config) -> bool {
+    let _reload = REGISTRY_RELOAD
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if REGISTRY_PLUGINS.read_safe().as_ref() == Some(&config.plugins) {
+        return false;
+    }
+    load_registry_for_config(config);
+    true
 }
 
 /// Test-only fixed registry, restored on drop.
@@ -213,6 +231,7 @@ pub fn reload_registry() -> Arc<PluginRegistry> {
 #[cfg(test)]
 pub(crate) struct TestRegistryGuard {
     previous: Option<Arc<PluginRegistry>>,
+    previous_plugins: Option<std::collections::BTreeMap<String, crate::session::PluginConfig>>,
     _reload: std::sync::MutexGuard<'static, ()>,
 }
 
@@ -221,6 +240,7 @@ impl Drop for TestRegistryGuard {
     fn drop(&mut self) {
         let previous = self.previous.take();
         *REGISTRY.write_safe() = previous.clone();
+        *REGISTRY_PLUGINS.write_safe() = self.previous_plugins.take();
         match previous {
             Some(registry) => agent_integration::install_pane_rules(&registry),
             None => crate::tmux::detect::install_declared_pane_rules(Vec::new()),
@@ -235,9 +255,13 @@ pub(crate) fn install_test_registry(plugins: Vec<LoadedPlugin>) -> TestRegistryG
         .unwrap_or_else(|error| error.into_inner());
     let registry = Arc::new(PluginRegistry::from_test_plugins(plugins));
     let previous = REGISTRY.write_safe().replace(registry.clone());
+    let previous_plugins = REGISTRY_PLUGINS
+        .write_safe()
+        .replace(crate::session::Config::load_or_warn().plugins);
     agent_integration::install_pane_rules(&registry);
     TestRegistryGuard {
         previous,
+        previous_plugins,
         _reload: reload,
     }
 }
