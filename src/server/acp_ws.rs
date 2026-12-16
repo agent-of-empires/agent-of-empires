@@ -275,7 +275,7 @@ async fn handle(
                             let _ = reduced.apply_event(frame.seq, (*frame.event).clone());
                         }
                         if projects_control_state(&frame.event)
-                            && !send_reduced_state(&mut socket, &session_id, frame.seq, &reduced, &mut cold).await
+                            && !send_reduced_state(&mut socket, &session_id, last_applied_seq, &reduced, &mut cold).await
                         {
                             break;
                         }
@@ -999,6 +999,7 @@ fn reduced_state_payload(
             return None;
         }
     };
+    state["prompt_failed"] = reduced.prompt_failed().into();
     let unchanged = cold.strip_unchanged(&mut state);
     let frame = serde_json::json!({
         "kind": "reduced_state",
@@ -2249,6 +2250,36 @@ mod tests {
                 .len(),
             1
         );
+        state.shutdown.cancel();
+        drop(socket);
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn a_cold_socket_restores_the_failed_prompt_fence_without_error_metadata() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
+        store
+            .record(
+                "s-1",
+                1,
+                &Event::Stopped {
+                    reason: "prompt_rejected".into(),
+                    initiator: None,
+                },
+            )
+            .unwrap();
+        store
+            .record("s-1", 2, &Event::startup_error("runner lost connection"))
+            .unwrap();
+        let state = state_with_store(store);
+        let (mut socket, server) = connect_test_socket(state.clone()).await;
+        let reduced = receive_kind(&mut socket, "reduced_state").await;
+        assert_eq!(reduced["seq"], 2);
+        assert_eq!(reduced["state"]["prompt_failed"], true);
+        assert_eq!(reduced["state"]["turn_active"], false);
+        assert!(reduced["state"]["operation_error"].is_null());
         state.shutdown.cancel();
         drop(socket);
         server.abort();
@@ -3684,8 +3715,10 @@ mod tests {
             }
             let _ = reduced.apply_event(seq, event);
         }
+        let mut wire = serde_json::to_value(&reduced).unwrap();
+        wire["prompt_failed"] = reduced.prompt_failed().into();
         (
-            masked(serde_json::to_value(&reduced).unwrap()),
+            masked(wire),
             masked(serde_json::to_value(transcript.rows()).unwrap()),
         )
     }
