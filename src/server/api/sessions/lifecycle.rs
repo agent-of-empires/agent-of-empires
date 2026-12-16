@@ -1364,7 +1364,7 @@ pub async fn force_smart_rename(
     if !structured {
         state.runtime.work.spawn(
             "server.terminal_smart_rename",
-            crate::session::smart_rename::try_terminal_smart_rename(
+            crate::server::smart_rename::try_terminal_smart_rename(
                 state.clone(),
                 profile,
                 id.clone(),
@@ -1397,8 +1397,8 @@ pub async fn force_smart_rename(
     }
     state.runtime.bump_projection();
 
-    use crate::session::smart_rename::SmartRenameError;
-    let Err(err) = crate::session::smart_rename::try_smart_rename(
+    use crate::server::smart_rename::SmartRenameError;
+    let Err(err) = crate::server::smart_rename::try_smart_rename(
         state.clone(),
         id.clone(),
         crate::session::smart_rename::SmartRenameInput {

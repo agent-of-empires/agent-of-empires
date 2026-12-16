@@ -645,7 +645,7 @@ pub(super) async fn status_poll_loop_observed(
                     if let Some((profile, id)) = candidate {
                         state.runtime.work.spawn(
                             "server.terminal_smart_rename",
-                            crate::session::smart_rename::try_terminal_smart_rename(
+                            crate::server::smart_rename::try_terminal_smart_rename(
                                 state.clone(),
                                 profile,
                                 id,
