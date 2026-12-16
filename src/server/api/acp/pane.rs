@@ -176,21 +176,34 @@ impl PaneApprovals {
     }
 
     /// Mark the accepted decision's wake as delivered, so its prompt leaves the row.
-    fn mark_woken(&self, session: &str, nonce: &str) {
+    /// A recovered reply whose session entry still holds an older prompt replaces it
+    /// here, after the wake succeeds.
+    fn mark_woken(&self, session: &str, nonce: &str, choice: IntegrationApprovalChoice) {
         let mut settled = self
             .settled
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(entry) = settled
+        if let Some(entry) = settled
             .get_mut(session)
             .filter(|entry| entry.nonce == nonce)
-        else {
-            return;
-        };
-        if entry.woken {
+        {
+            if entry.woken {
+                return;
+            }
+            entry.woken = true;
+            self.save(&settled);
             return;
         }
-        entry.woken = true;
+        let at_ms = u64::try_from(crate::time::Timestamp::now().as_millis()).unwrap_or(0);
+        settled.insert(
+            session.to_string(),
+            Settled {
+                nonce: nonce.to_string(),
+                choice,
+                woken: true,
+                at_ms,
+            },
+        );
         self.save(&settled);
     }
 
@@ -395,7 +408,7 @@ pub(crate) fn resolve(
         }
         return match agent_integration::wake_pane(instance, &snapshot.reply_keys) {
             Ok(()) => {
-                approvals.mark_woken(&instance.id, nonce);
+                approvals.mark_woken(&instance.id, nonce, settled.choice);
                 drop(answering);
                 PaneAnswer::Answered
             }
@@ -419,7 +432,7 @@ pub(crate) fn resolve(
         // that is still waiting, and only this answer may be retried.
         return PaneAnswer::WakeFailed(error.to_string());
     }
-    approvals.mark_woken(&instance.id, nonce);
+    approvals.mark_woken(&instance.id, nonce, choice);
     drop(answering);
     PaneAnswer::Answered
 }
@@ -516,7 +529,7 @@ mod tests {
         let path = dir.path().join("pane_approvals.json");
         let first = PaneApprovals::with_store(path.clone());
         first.record("s-1", "pane-aaa", IntegrationApprovalChoice::Allow);
-        first.mark_woken("s-1", "pane-aaa");
+        first.mark_woken("s-1", "pane-aaa", IntegrationApprovalChoice::Allow);
         let revived = PaneApprovals::with_store(path);
         let entry = revived.entry("s-1", "pane-aaa").unwrap();
         assert_eq!(entry.choice, IntegrationApprovalChoice::Allow);
