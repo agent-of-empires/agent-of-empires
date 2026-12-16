@@ -2,6 +2,7 @@
 
 pub use aoe_daemon_client::*;
 
+pub(crate) mod access_token;
 pub(crate) mod host_transport;
 pub(crate) mod lifecycle;
 pub mod live;

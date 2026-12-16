@@ -59,7 +59,6 @@ mod test_helpers;
 #[cfg(any(test, debug_assertions))]
 #[doc(hidden)]
 pub mod test_support;
-pub(crate) mod token;
 pub mod tunnel;
 
 /// Re-export of the broadcast frame defined in `crate::acp::protocol`, kept under
@@ -77,6 +76,7 @@ pub use assets::web_build_id;
 pub fn web_build_id() -> Option<&'static str> {
     None
 }
+use crate::daemon::access_token as token;
 pub(crate) use disk_watch::{
     add_profile_disk_watch, remove_profile_disk_watch, rename_profile_disk_watch,
 };

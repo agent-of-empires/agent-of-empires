@@ -4616,7 +4616,8 @@ time.sleep(60)
 
         let (_home, tmp) = isolate_home();
         let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
-        let _tokens = crate::server::token::test_support::DaemonTokensGuard::register("daemon");
+        let _tokens =
+            crate::daemon::access_token::test_support::DaemonTokensGuard::register("daemon");
         let (secret, endpoint, id) = oauth_fixture(tmp.path());
         drop(endpoint);
         let credential = secret.oauth_proxy_credential_for("sess-s", &id);

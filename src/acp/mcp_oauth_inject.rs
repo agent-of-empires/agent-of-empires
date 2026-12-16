@@ -4,7 +4,6 @@ use std::path::Path;
 use tracing::warn;
 
 use crate::acp::mcp_rewrite::McpCredentialVar;
-use crate::server::mcp_oauth_proxy::forwards_server_header;
 use crate::session::mcp::daemon_endpoint::{NoRoute, PluginRoute};
 use crate::session::mcp::mcp_auth::{McpAuthKey, McpAuthKeyId, McpProjectScope};
 use crate::session::mcp::mcp_auth_store::McpAuthStore;
@@ -12,6 +11,14 @@ use crate::session::mcp::mcp_model::{McpProvenance, ResolvedMcpServer};
 use crate::session::mcp::plugin_socket as socket;
 use crate::session::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
 use crate::session::mcp::session_credential::McpSessionSecret;
+
+pub(crate) fn forwards_server_header(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with("x-")
+        && !name.starts_with("x-aoe-")
+        && !name.starts_with("x-forwarded-")
+        && name != "x-real-ip"
+}
 
 #[derive(Default)]
 pub struct OAuthLogins {
