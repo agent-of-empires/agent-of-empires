@@ -33,6 +33,8 @@ const RELAY_NAME = 'Self-merge guard relay';
 const ACTIONS_APP_ID = 15368;
 const RERUN_DEADLINE_MS = 4 * 60 * 1000;
 const RERUN_POLL_MS = 10 * 1000;
+// A re-run GitHub has not started by then never starts; they take seconds.
+const UNSTARTED_MS = 10 * 60 * 1000;
 // A sweep stops starting refreshes past this, under the job's 10-minute limit.
 const SWEEP_BUDGET_MS = 8 * 60 * 1000;
 // What a guard result depends on besides the PR; a result older than their
@@ -379,8 +381,11 @@ async function warnIfStuck(core, refreshing) {
 // run to an older Actions suite, which required checks do not read. So a head
 // with no trusted job, or one GitHub will not re-run (past its age or attempt
 // limit), is `stuck` until a PR event starts a new guard run.
+// GitHub sometimes accepts a re-run and never starts it: the run stays queued
+// with no job of a new attempt. Cancelling it makes it re-runnable.
 async function refresh({ github, context, core, number, sha, wait, now, sleep, end = Infinity }) {
   const deadline = Math.min(now() + RERUN_DEADLINE_MS, end);
+  let cancelled = false;
   for (;;) {
     const { job, run } = await trustedGuard(github, context, sha);
     if (!job) throw stuck(`#${number} has no guard job at ${sha} to re-run`);
@@ -395,6 +400,18 @@ async function refresh({ github, context, core, number, sha, wait, now, sleep, e
           throw stuck(`GitHub will not re-run guard job ${job.id} for #${number}: ${error.message}`);
         }
       }
+    }
+    if (!cancelled && run.status === 'queued' && job.status === 'completed' &&
+        now() - Date.parse(run.run_started_at) > UNSTARTED_MS) {
+      try {
+        await github.rest.actions.cancelWorkflowRun({ ...context.repo, run_id: run.id });
+      } catch (error) {
+        if (![403, 409, 422].includes(error.status)) throw error;
+        throw stuck(`GitHub neither starts nor cancels guard run ${run.id} for #${number}: ${error.message}`);
+      }
+      core.info(`Cancelled guard run ${run.id} for #${number}, which GitHub never started.`);
+      cancelled = true;
+      wait = true;
     }
     if (!wait) {
       core.info(`Guard run ${run.id} for #${number} is busy; the next sweep revisits it.`);
