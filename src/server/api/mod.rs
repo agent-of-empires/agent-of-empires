@@ -4,6 +4,7 @@ pub(super) use super::AppState;
 
 use axum::{http::StatusCode, response::Response};
 mod acp;
+mod agent_extensions;
 pub(crate) use acp::{submit_prompt, PromptSubmission, PromptSubmitError, PromptSubmitted};
 mod client_log;
 mod file_provenance;
@@ -47,6 +48,7 @@ pub(crate) use acp::{
 
 pub use queue::{queue_clear, queue_edit, queue_enqueue, queue_list, queue_remove};
 
+pub use agent_extensions::{agent_extension_offer, decide_agent_extension};
 pub use client_log::post_client_log;
 pub use git::{is_git_repo, list_branches, list_worktrees};
 pub use groups::{collapse_group, create_group, delete_group, move_group, reorder};
@@ -756,6 +758,11 @@ mod tests {
                 "reset_telemetry_id",
                 "set_telemetry_consent",
             ],
+        ),
+        (
+            "agent_extensions.rs",
+            include_str!("agent_extensions.rs"),
+            &["decide_agent_extension"],
         ),
         (
             "plugins.rs",

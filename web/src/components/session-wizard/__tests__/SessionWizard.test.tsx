@@ -20,6 +20,8 @@ import {
   fetchSandboxImageStatus,
   fetchSettings,
   fetchVolumeIgnoresPreview,
+  fetchAgentExtensionOffer,
+  decideAgentExtension,
   type SettingsResponse,
 } from "../../../lib/api";
 import { agent } from "./fixtures";
@@ -61,6 +63,8 @@ vi.mock("../../../lib/api", () => ({
   fetchSandboxImageStatus: vi.fn().mockResolvedValue(null),
   fetchProfiles: vi.fn().mockResolvedValue([]),
   fetchVolumeIgnoresPreview: vi.fn().mockResolvedValue([]),
+  fetchAgentExtensionOffer: vi.fn().mockResolvedValue({ ok: true, offer: null }),
+  decideAgentExtension: vi.fn().mockResolvedValue({ ok: true }),
   markVolumeIgnoresGlobsAcknowledged: vi.fn().mockResolvedValue(undefined),
   fetchSessions: vi.fn().mockResolvedValue({ sessions: [] }),
   // One recent keeps ProjectStep on the Recent tab instead of the directory browser.
@@ -173,6 +177,155 @@ const sessionOpens = async () => {
     timeout: 3000,
   });
 };
+
+describe("SessionWizard companion extension offer", () => {
+  const offer = {
+    plugin_id: "acme.omp",
+    plugin_version: "1.0.0",
+    tool: "claude",
+    display_name: "Claude",
+    targets: ["/home/user/.claude/extensions/aoe-status.js"],
+    is_update: false,
+  };
+
+  it("installs the offered extension through the Daemon before it creates the session", async () => {
+    vi.mocked(fetchAgentExtensionOffer).mockResolvedValueOnce({ ok: true, offer });
+    vi.mocked(decideAgentExtension).mockResolvedValueOnce({ ok: true });
+    renderWizard();
+
+    await launch();
+
+    expect(await screen.findByText("Claude companion extension")).toBeTruthy();
+    expect(screen.getByText("/home/user/.claude/extensions/aoe-status.js")).toBeTruthy();
+    expect(createSession).not.toHaveBeenCalled();
+    expect(fetchAgentExtensionOffer).toHaveBeenCalledWith({
+      tool: "claude",
+      profile: expect.any(String),
+      path: "/tmp/proj",
+      sandbox: false,
+    });
+    fireEvent.click(screen.getByTestId("agent-extension-proceed"));
+    await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+    expect(decideAgentExtension).toHaveBeenCalledWith(
+      expect.objectContaining({
+        plugin_id: "acme.omp",
+        tool: "claude",
+        path: "/tmp/proj",
+        targets: offer.targets,
+        action: "install",
+      }),
+    );
+  });
+
+  it("sends a skip answer and still creates the session", async () => {
+    vi.mocked(fetchAgentExtensionOffer).mockResolvedValueOnce({ ok: true, offer: { ...offer, is_update: true } });
+    vi.mocked(decideAgentExtension).mockResolvedValueOnce({ ok: true });
+    renderWizard();
+
+    await launch();
+
+    expect(await screen.findByText("Claude companion extension")).toBeTruthy();
+    expect(screen.getByTestId("agent-extension-proceed").textContent).toContain("Update");
+    fireEvent.click(screen.getByText("Skip"));
+    await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+    expect(decideAgentExtension).toHaveBeenCalledWith(expect.objectContaining({ action: "skip" }));
+  });
+
+  it("keeps the offer open after an elevation refusal and installs on retry", async () => {
+    vi.mocked(fetchAgentExtensionOffer).mockResolvedValueOnce({ ok: true, offer });
+    vi.mocked(decideAgentExtension)
+      .mockResolvedValueOnce({ ok: false, code: "elevation_required", message: "Confirm your passphrase" })
+      .mockResolvedValueOnce({ ok: true });
+    renderWizard();
+
+    await launch();
+
+    expect(await screen.findByText("Claude companion extension")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("agent-extension-proceed"));
+    expect(await screen.findByTestId("agent-extension-notice")).toBeTruthy();
+    expect(screen.getByText("Claude companion extension")).toBeTruthy();
+    expect(createSession).not.toHaveBeenCalled();
+    expect((screen.getByTestId("agent-extension-proceed") as HTMLButtonElement).disabled).toBe(false);
+
+    fireEvent.click(screen.getByTestId("agent-extension-proceed"));
+    await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+    expect(decideAgentExtension).toHaveBeenCalledTimes(2);
+  });
+
+  it("treats Escape as Skip and still creates the session", async () => {
+    vi.mocked(fetchAgentExtensionOffer).mockResolvedValueOnce({ ok: true, offer });
+    vi.mocked(decideAgentExtension).mockResolvedValueOnce({ ok: true });
+    renderWizard();
+
+    await launch();
+
+    expect(await screen.findByText("Claude companion extension")).toBeTruthy();
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+    expect(decideAgentExtension).toHaveBeenCalledWith(
+      expect.objectContaining({ action: "skip", targets: offer.targets }),
+    );
+  });
+
+  it("creates without recording the answer when Skip is refused for elevation", async () => {
+    vi.mocked(fetchAgentExtensionOffer).mockResolvedValueOnce({ ok: true, offer });
+    vi.mocked(decideAgentExtension).mockResolvedValueOnce({
+      ok: false,
+      code: "elevation_required",
+      message: "Confirm your passphrase",
+    });
+    renderWizard();
+
+    await launch();
+
+    expect(await screen.findByText("Claude companion extension")).toBeTruthy();
+    fireEvent.click(screen.getByText("Skip"));
+    await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+    expect(decideAgentExtension).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId("agent-extension-notice")).toBeNull();
+  });
+
+  it("ignores a second answer while the first is in flight", async () => {
+    vi.mocked(fetchAgentExtensionOffer).mockResolvedValueOnce({ ok: true, offer });
+    let finish!: (value: { ok: boolean }) => void;
+    vi.mocked(decideAgentExtension).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    renderWizard();
+
+    await launch();
+
+    expect(await screen.findByText("Claude companion extension")).toBeTruthy();
+    fireEvent.click(screen.getByText("Skip"));
+    await waitFor(() => expect(decideAgentExtension).toHaveBeenCalledOnce());
+    fireEvent.click(screen.getByText("Skip"));
+    fireEvent.keyDown(document, { key: "Escape" });
+    finish({ ok: true });
+    await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+    expect(decideAgentExtension).toHaveBeenCalledTimes(1);
+    expect(createSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps Escape for an open passphrase prompt", async () => {
+    vi.mocked(fetchAgentExtensionOffer).mockResolvedValueOnce({ ok: true, offer });
+    renderWizard();
+
+    await launch();
+
+    expect(await screen.findByText("Claude companion extension")).toBeTruthy();
+    const prompt = document.createElement("div");
+    prompt.dataset.testid = "elevation-prompt";
+    document.body.appendChild(prompt);
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(decideAgentExtension).not.toHaveBeenCalled();
+    prompt.remove();
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(decideAgentExtension).toHaveBeenCalledOnce());
+  });
+});
 
 describe("SessionWizard dialog semantics", () => {
   it("is a modal dialog named by its heading", async () => {
@@ -1211,6 +1364,7 @@ describe("SessionWizard create progress", () => {
     createSession.mockReturnValueOnce(pending.promise);
     const { onCreated, onCreatedInBackground } = renderWizard();
     await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalled());
     const key = payload().idempotency_key;
     await waitFor(() => expect(fetchCreateProgress).toHaveBeenCalledWith(key, true));
     expect(onOpenCreating).not.toHaveBeenCalled();
@@ -1693,6 +1847,7 @@ describe("SessionWizard served-profile authority", () => {
     await act(async () => seed.resolve(settings("Alpha")));
     expect(screen.getByRole("switch", { name: "Yolo mode" }).getAttribute("aria-checked")).toBe("true");
     await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalled());
     expect(payload()).toMatchObject({ profile: "Beta", yolo_mode: true });
     cleanup();
     createSession.mockClear();
@@ -1707,6 +1862,7 @@ describe("SessionWizard served-profile authority", () => {
       "Alpha",
     );
     await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalled());
     expect(payload()).toMatchObject({ profile: "Beta", yolo_mode: false, worktree_enabled: false });
   });
 

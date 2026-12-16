@@ -25,12 +25,16 @@ import {
   fetchCreateProgress,
   CREATE_OUTCOME_UNKNOWN,
   fetchVolumeIgnoresPreview,
+  fetchAgentExtensionOffer,
+  decideAgentExtension,
   fetchIsGitRepo,
   markVolumeIgnoresGlobsAcknowledged,
   type VolumeIgnoresGlobPreview,
   type HooksNeedTrust,
   installAgentAdapter,
 } from "../../lib/api";
+import type { AgentExtensionOffer } from "../../lib/types";
+import { AgentExtensionDialog } from "./AgentExtensionDialog";
 import { VolumeIgnoresGlobDialog } from "./VolumeIgnoresGlobDialog";
 import { HooksTrustDialog } from "./HooksTrustDialog";
 import { StructuredViewReason } from "./StructuredViewReason";
@@ -551,6 +555,7 @@ export function SessionWizard({
   const backgroundRef = useRef(false);
   const unmountedRef = useRef(false);
   const approvingRef = useRef(false);
+  const extensionDecisionPendingRef = useRef(false);
   const { keyboardHeight } = useMobileKeyboard();
 
   // Launch-command preview maps, derived from the settings already fetched.
@@ -561,6 +566,13 @@ export function SessionWizard({
     body: CreateSessionRequest;
     sent: WizardData;
   } | null>(null);
+  // A create paused on the Daemon's companion extension offer, replayed once the user answers.
+  const [extensionOffer, setExtensionOffer] = useState<{
+    offer: AgentExtensionOffer;
+    body: CreateSessionRequest;
+    sent?: WizardData;
+  } | null>(null);
+  const [extensionOfferNotice, setExtensionOfferNotice] = useState<string | null>(null);
   const [hooksTrust, setHooksTrust] = useState<{
     info: HooksNeedTrust;
     body: CreateSessionRequest;
@@ -1233,7 +1245,26 @@ export function SessionWizard({
         return;
       }
     }
-    await runCreate(body, d.tool, undefined, d);
+    if (await promptExtensionOffer(body, d)) {
+      await runCreate(body, d.tool, undefined, d);
+    }
+  };
+
+  /** Asks the Daemon for the agent's companion extension offer and pauses on the dialog when
+   *  there is one. A failed or empty answer sends the create as it is. */
+  const promptExtensionOffer = async (body: CreateSessionRequest, sent?: WizardData): Promise<boolean> => {
+    const answer = await fetchAgentExtensionOffer({
+      tool: body.tool,
+      profile: body.profile ?? "",
+      path: body.path,
+      sandbox: !!body.sandbox,
+    });
+    if (answer.ok && answer.offer) {
+      setExtensionOfferNotice(null);
+      setExtensionOffer({ offer: answer.offer, body, sent });
+      return false;
+    }
+    return true;
   };
 
   // Own the adopted create while open; on close, hand an unresolved create back to the
@@ -1302,6 +1333,8 @@ export function SessionWizard({
 
   const cancelPending = () => {
     setGlobConfirm(null);
+    setExtensionOffer(null);
+    setExtensionOfferNotice(null);
     setHooksTrust(null);
     dispatch({ type: "SUBMIT_CANCEL" });
   };
@@ -1311,7 +1344,42 @@ export function SessionWizard({
     if (!pending) return;
     if (dontShowAgain) await markVolumeIgnoresGlobsAcknowledged();
     setGlobConfirm(null);
-    await runCreate(pending.body, pending.body.tool, undefined, pending.sent);
+    if (await promptExtensionOffer(pending.body, pending.sent)) {
+      await runCreate(pending.body, pending.body.tool, undefined, pending.sent);
+    }
+  };
+
+  /** Sends the offer answer to the Daemon, then creates the session whatever the answer. */
+  const handleExtensionOfferDecision = async (install: boolean): Promise<boolean | void> => {
+    const pending = extensionOffer;
+    if (!pending || extensionDecisionPendingRef.current) return false;
+    extensionDecisionPendingRef.current = true;
+    try {
+      setExtensionOfferNotice(null);
+      const result = await decideAgentExtension({
+        plugin_id: pending.offer.plugin_id,
+        plugin_version: pending.offer.plugin_version,
+        tool: pending.offer.tool,
+        profile: pending.body.profile ?? "",
+        path: pending.body.path,
+        targets: pending.offer.targets,
+        action: install ? "install" : "skip",
+      });
+      if (!result.ok && result.code === "elevation_required" && install) {
+        setExtensionOfferNotice("Confirm your passphrase, then try again.");
+        return false;
+      }
+      setExtensionOffer(null);
+      setExtensionOfferNotice(null);
+      if (!result.ok && (!install ? result.code !== "elevation_required" : true)) {
+        toastBus.handler?.error(
+          `Companion extension not ${install ? "installed" : "saved"}: ${result.message ?? "Unknown error"}`,
+        );
+      }
+      await runCreate(pending.body, pending.body.tool, undefined, pending.sent);
+    } finally {
+      extensionDecisionPendingRef.current = false;
+    }
   };
 
   const handleHooksTrustConfirm = async () => {
@@ -1940,6 +2008,14 @@ export function SessionWizard({
         <>
           {globConfirm && (
             <VolumeIgnoresGlobDialog globs={globConfirm.globs} onConfirm={handleGlobConfirm} onCancel={cancelPending} />
+          )}
+          {extensionOffer && (
+            <AgentExtensionDialog
+              offer={extensionOffer.offer}
+              notice={extensionOfferNotice}
+              onInstall={() => handleExtensionOfferDecision(true)}
+              onSkip={() => handleExtensionOfferDecision(false)}
+            />
           )}
           {hooksTrust && (
             <HooksTrustDialog

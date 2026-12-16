@@ -20,6 +20,8 @@ import type {
   CreateProgress,
   CreateStage,
   CreateSessionRequest,
+  AgentExtensionDecision,
+  AgentExtensionOffer,
   McpAccessChoice,
   CreationTrustFingerprint,
   ImportableSession,
@@ -2884,6 +2886,41 @@ export async function reviewCreationTrust(
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : String(e) };
   }
+}
+
+/** The companion extension the Daemon offers the tool, if any. A failed read is no offer. */
+export async function fetchAgentExtensionOffer(query: {
+  tool: string;
+  profile: string;
+  path: string;
+  sandbox: boolean;
+}): Promise<{ ok: boolean; offer: AgentExtensionOffer | null; message?: string }> {
+  try {
+    const params = new URLSearchParams({
+      tool: query.tool,
+      profile: query.profile,
+      path: query.path,
+      sandbox: String(query.sandbox),
+    });
+    const reply = await send(`/api/plugins/agent-extensions/offer?${params.toString()}`, {
+      headers: ACCEPT_JSON,
+    });
+    if (!reply.ok || !reply.payload) {
+      return { ok: false, offer: null, message: stringField(reply.payload, "message") };
+    }
+    const offer = reply.payload.offer as AgentExtensionOffer | null | undefined;
+    return { ok: true, offer: offer ?? null };
+  } catch (e) {
+    return { ok: false, offer: null, message: networkError(e) };
+  }
+}
+
+/** Record the user's companion extension answer with the Daemon. */
+export async function decideAgentExtension(
+  decision: AgentExtensionDecision,
+): Promise<{ ok: boolean; code?: string; message?: string }> {
+  const result = await okWithMessage("/api/plugins/agent-extensions/decision", jsonInit("POST", decision));
+  return { ok: result.ok, code: result.code, message: result.message };
 }
 
 // The Daemon's create stages; anything else from the wire is no stage.

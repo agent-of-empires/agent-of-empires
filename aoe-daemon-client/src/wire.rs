@@ -2263,6 +2263,64 @@ pub struct SessionsEnvelope {
     pub trashed_count: usize,
 }
 
+/// The companion extension one active plugin offers a tool, as the Daemon answers it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentExtensionOffer {
+    pub plugin_id: String,
+    pub plugin_version: String,
+    pub tool: String,
+    pub display_name: String,
+    /// Absolute host paths AoE would write, in declaration order.
+    pub targets: Vec<String>,
+    /// True when AoE installed an earlier version and offers to replace it.
+    pub is_update: bool,
+}
+
+/// Body of `GET /api/plugins/agent-extensions/offer`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentExtensionOfferResponse {
+    pub offer: Option<AgentExtensionOffer>,
+}
+
+/// Query params for `GET /api/plugins/agent-extensions/offer`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentExtensionOfferQuery {
+    /// Empty when the Daemon should resolve the agent the Session will launch.
+    pub tool: String,
+    pub profile: String,
+    #[serde(default)]
+    pub path: String,
+    /// Omitted when the Daemon should resolve the Session's sandbox setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<bool>,
+    /// The agent a fork inherits from its source, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_tool: Option<String>,
+}
+
+/// What the user answered for an offered companion extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentExtensionAction {
+    Install,
+    Skip,
+}
+
+/// Body of `POST /api/plugins/agent-extensions/decision`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentExtensionDecision {
+    pub plugin_id: String,
+    pub plugin_version: String,
+    pub tool: String,
+    pub profile: String,
+    #[serde(default)]
+    pub path: String,
+    /// The targets the user saw; a mismatch is refused.
+    #[serde(default)]
+    pub targets: Vec<String>,
+    pub action: AgentExtensionAction,
+}
+
 /// Query params for `GET /api/sessions`. `state` shares its vocabulary with
 /// the CLI's `aoe list --state` via [`crate::SessionScope`] so a
 /// future third caller cannot drift.
