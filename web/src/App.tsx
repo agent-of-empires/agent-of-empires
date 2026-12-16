@@ -3532,7 +3532,7 @@ function AppContent({
                   {phoneDrawer && (
                     // Floats over the Session, which scrolls beneath it; only its controls take taps. Placed by `top`, not a
                     // transform, which would bound the ⋯ backdrop's `fixed` box to this strip.
-                    <div className="md:hidden absolute inset-x-0 top-[var(--vv-offset-top,0px)] z-30 pointer-events-none [&_button]:pointer-events-auto [&_[role=menu]]:pointer-events-auto [&_[data-testid=session-title-pill]]:pointer-events-auto">
+                    <div className="md:hidden absolute inset-x-0 top-[var(--vv-offset-top,0px)] z-30 pointer-events-none [&_:is(a,button,[role=menu],[role=dialog])]:pointer-events-auto">
                       {topBar}
                     </div>
                   )}

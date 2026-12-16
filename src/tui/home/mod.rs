@@ -29,6 +29,7 @@ mod rows;
 mod sandbox_login;
 mod selection;
 mod send;
+pub(in crate::tui) mod session_filter;
 mod status;
 mod store_move;
 mod suggested;
@@ -57,8 +58,8 @@ use super::dialogs::{
     CreateHookFailedDialog, ExtensionInstallDialog, GroupDeleteOptionsDialog, GroupPickerDialog,
     HooksInstallDialog, InfoDialog, NewSessionData, NewSessionDialog, NoAgentsDialog,
     ProfilePickerDialog, ProjectSessionPickerDialog, ProjectsDialog, RenameDialog, RepoTrustDialog,
-    RestartDialog, SnoozeDurationDialog, SortPickerDialog, UnifiedDeleteDialog,
-    UpdateConfirmDialog, WelcomeDialog, WorktreeNameDialog,
+    RestartDialog, SessionFilterDialog, SnoozeDurationDialog, SortPickerDialog,
+    UnifiedDeleteDialog, UpdateConfirmDialog, WelcomeDialog, WorktreeNameDialog,
 };
 use super::diff::DiffView;
 use super::settings::SettingsView;
@@ -717,9 +718,15 @@ pub struct HomeView {
     pub(super) hide_snoozed_with_stopped: bool,
     /// Show only the sessions that need you, in their usual places.
     pub(super) needs_you_only: bool,
+    /// The Statuses and Agents the Filter dialog keeps, for this run only.
+    pub(super) sessions_filter: session_filter::SessionsFilter,
+    pub(super) session_filter_dialog: Option<SessionFilterDialog>,
     /// The selected session the needs-you filter keeps listed after it stops needing you,
     /// until the selection leaves it.
     pub(super) needs_you_kept: Option<String>,
+    /// The selected session the Filter dialog keeps listed after its picks no longer carry it,
+    /// until the selection leaves it.
+    pub(super) sessions_filter_kept: Option<String>,
     /// While stopped sessions are hidden, each group header's full count, keyed by path and
     /// profile, so the header can show `visible/total`.
     pub(super) group_totals: HashMap<(String, Option<String>), usize>,
@@ -777,6 +784,8 @@ pub(super) struct PendingExtensionDecision {
     pub(super) is_update: bool,
     /// False when the user skipped, so only an install reports an outcome.
     pub(super) installed: bool,
+    /// Creation waits for the answer so the first session sees the files.
+    pub(super) data: NewSessionData,
 }
 
 /// A one-click start to repeat once the runtime accepts its blocked Session's Trash.
