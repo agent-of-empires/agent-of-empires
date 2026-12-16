@@ -1086,23 +1086,25 @@ mod tests {
         seed_instance_on_disk(profile, &inst);
 
         let file_watch = FileWatchService::noop();
-        let mut drain = |sid: &str| {
-            attach_poller_with_update(&mut inst, sid);
-            let mut instances = vec![inst.clone()];
-            drain_and_persist_session_ids(&mut instances, &file_watch);
-            instances.remove(0)
+        let drain = |inst: &mut Instance, sid: &str| {
+            attach_poller_with_update(inst, sid);
+            drain_and_persist_session_ids(std::slice::from_mut(inst), &file_watch);
         };
 
-        let after_parent = drain(PARENT);
-        assert!(matches!(
-            after_parent.resume_intent,
-            ResumeIntent::Fork { .. }
-        ));
+        drain(&mut inst, PARENT);
+        assert_eq!(inst.agent_session_id, None);
+        assert!(matches!(inst.resume_intent, ResumeIntent::Fork { .. }));
+        assert_eq!(
+            inst.resume_binding
+                .as_ref()
+                .map(|binding| binding.session_id.as_str()),
+            Some(PARENT)
+        );
 
-        let after_child = drain(CHILD);
-        assert_eq!(after_child.agent_session_id.as_deref(), Some(CHILD));
-        assert_eq!(after_child.resume_intent, ResumeIntent::Default);
-        assert!(after_child.resume_binding.is_none());
+        drain(&mut inst, CHILD);
+        assert_eq!(inst.agent_session_id.as_deref(), Some(CHILD));
+        assert_eq!(inst.resume_intent, ResumeIntent::Default);
+        assert!(inst.resume_binding.is_none());
         let row = Storage::new_unwatched(profile)
             .unwrap()
             .load()

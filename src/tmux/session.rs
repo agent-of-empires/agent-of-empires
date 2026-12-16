@@ -21,6 +21,9 @@ use crate::util::now_ms;
 pub struct Session {
     name: String,
 }
+#[derive(Debug, thiserror::Error)]
+#[error("aoe-input-refused: terminal input target changed")]
+pub(crate) struct InputTargetChanged;
 
 /// How [`Session::wait_until_ready_in_unless`] ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1997,7 +2000,7 @@ impl Session {
         let server = &receipt.server;
         anyhow::ensure!(
             crate::process::process_birth_identity(server.pid)?.as_ref() == Some(&server.birth),
-            crate::session::LifecycleReservationError::Superseded
+            InputTargetChanged
         );
         let pane_pid = identity
             .pane_pid
@@ -2034,10 +2037,7 @@ impl Session {
         ]);
         let output = crate::tmux::TmuxCommandDeadline::new().run(&mut command)?;
         if output.status.success() && output.stdout == b"aoe-input-refused\n" {
-            return Err(
-                anyhow::Error::new(crate::session::LifecycleReservationError::Superseded)
-                    .context("aoe-input-refused"),
-            );
+            return Err(InputTargetChanged.into());
         }
         anyhow::ensure!(
             output.status.success() && output.stdout == b"aoe-input-accepted\n",

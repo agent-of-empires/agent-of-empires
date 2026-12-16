@@ -549,26 +549,27 @@ impl LiveSendWorker {
             let mut owned = session.steal_size_owner(&owner_id);
             // Refresh-or-flag: bump the heartbeat only while we still hold the lock; a
             // failed refresh means another surface took over, flagged once and not fought.
-            let maintain =
-                |owned: bool, pane: Option<&crate::session::LegacyToolObservation>| -> bool {
-                    if let Some(pane) = pane {
-                        if !session
-                            .observe_input_pane(&pane.identity.pane_id)
-                            .is_ok_and(|current| current == *pane)
-                        {
-                            thread_lock_lost.store(true, Ordering::Relaxed);
-                            return false;
-                        }
-                    }
-                    if !owned || thread_lock_lost.load(Ordering::Relaxed) {
-                        return false;
-                    }
-                    let still_owner = session.refresh_size_owner(&owner_id);
-                    if !still_owner {
-                        thread_lock_lost.store(true, Ordering::Relaxed);
-                    }
-                    still_owner
-                };
+            let maintain = |owned: bool| -> bool {
+                if !owned || thread_lock_lost.load(Ordering::Relaxed) {
+                    return false;
+                }
+                let still_owner = session.refresh_size_owner(&owner_id);
+                if !still_owner {
+                    thread_lock_lost.store(true, Ordering::Relaxed);
+                }
+                still_owner
+            };
+            let target_lost = |pane: Option<&crate::session::LegacyToolObservation>| {
+                let lost = pane.is_some_and(|pane| {
+                    !session
+                        .observe_input_pane(&pane.identity.pane_id)
+                        .is_ok_and(|current| current == *pane)
+                });
+                if lost {
+                    thread_lock_lost.store(true, Ordering::Relaxed);
+                }
+                lost
+            };
 
             // Block (up to a heartbeat) for the first message, then drain what piled up.
             // The drain plus `coalesce` collapses paste bursts and autorepeat into one
@@ -592,10 +593,16 @@ impl LiveSendWorker {
                         while let Ok(msg) = rx.try_recv() {
                             batch.push(msg);
                         }
-                        // A batch carrying a resize verifies ownership first; plain
-                        // keystrokes never read the lock.
+                        if input_pane.is_none() {
+                            input_pane = capture_input_pane(&tmux_name).ok();
+                            batch.retain(|msg| matches!(msg, WorkerMsg::Resize { .. }));
+                        }
+                        // Size ownership only gates resize. Input stays tied to the pane.
                         let mut resize_unverified = false;
                         if batch_needs_owner_first(&batch) {
+                            if target_lost(input_pane.as_ref()) {
+                                break;
+                            }
                             if !owned {
                                 // Entry steal failed, so claim rather than steal: a
                                 // vacant, stale or already-ours lock is still taken (the
@@ -616,10 +623,7 @@ impl LiveSendWorker {
                                     }
                                 }
                             } else {
-                                maintain(owned, input_pane.as_ref());
-                                if thread_lock_lost.load(Ordering::Relaxed) {
-                                    break;
-                                }
+                                maintain(owned);
                             }
                             last_owner_maintenance = std::time::Instant::now();
                         }
@@ -634,10 +638,6 @@ impl LiveSendWorker {
                             }
                         }
                         if !batch.is_empty() {
-                            if input_pane.is_none() {
-                                input_pane = capture_input_pane(&tmux_name).ok();
-                                batch.retain(|msg| matches!(msg, WorkerMsg::Resize { .. }));
-                            }
                             match dispatch_batch(
                                 &tmux_name,
                                 &owner_id,
@@ -663,17 +663,23 @@ impl LiveSendWorker {
                             }
                         }
 
-                        if last_owner_maintenance.elapsed() >= crate::tmux::SIZE_OWNER_HEARTBEAT
-                            && maintain(owned, input_pane.as_ref())
-                        {
-                            last_owner_maintenance = std::time::Instant::now();
+                        if last_owner_maintenance.elapsed() >= crate::tmux::SIZE_OWNER_HEARTBEAT {
+                            if target_lost(input_pane.as_ref()) {
+                                break;
+                            }
+                            if maintain(owned) {
+                                last_owner_maintenance = std::time::Instant::now();
+                            }
                         }
                     }
                     Err(RecvTimeoutError::Timeout) => {
                         // Idle heartbeat: a failed refresh here is usually the earliest
                         // takeover signal (the web steals while the desktop sits idle), so
                         // `maintain` flags it and the UI exits without waiting for input.
-                        if maintain(owned, input_pane.as_ref()) {
+                        if target_lost(input_pane.as_ref()) {
+                            break;
+                        }
+                        if maintain(owned) {
                             last_owner_maintenance = std::time::Instant::now();
                         }
                     }
@@ -2284,7 +2290,7 @@ fn dispatch_batch(
                     continue;
                 }
                 if let Some(pane) = input_pane {
-                    if err.is::<crate::session::LifecycleReservationError>()
+                    if err.is::<crate::tmux::InputTargetChanged>()
                         || !crate::tmux::Session::from_name(tmux_name)
                             .observe_input_pane(&pane.identity.pane_id)
                             .is_ok_and(|current| current == *pane)

@@ -10188,7 +10188,12 @@ async fn start_paths_refuse_archived_and_trashed_sessions() {
             let mut inst = make_test_instance();
             shelve(&mut inst);
             inst.status = Status::Stopped;
+            inst.source_profile = "default".into();
             let id = inst.id.clone();
+            crate::server::test_support::seed_instances_on_disk_for_test(
+                "default",
+                vec![inst.clone()],
+            );
             let state = crate::server::test_support::build_test_app_state(vec![inst]);
             let response = match which {
                 "start" => start_session(State(state.clone()), Path(id.clone()), Ok(None))

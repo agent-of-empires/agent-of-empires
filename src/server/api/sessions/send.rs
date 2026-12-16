@@ -314,6 +314,7 @@ async fn send_terminal_message_inner(
     if matches!(before.status, Status::Creating | Status::Deleting) {
         return Err(SendKeysError::Transient(before.status));
     }
+    let before_profile = before.effective_profile();
     let mut admitted = None;
     let direct = if revive || target.checked.is_some() {
         None
@@ -449,7 +450,7 @@ async fn send_terminal_message_inner(
                 anyhow::ensure!(
                     instance.created_at == before.created_at
                         && instance.lifecycle_generation == before.lifecycle_generation
-                        && instance.source_profile == before.source_profile
+                        && native.storage().profile() == before_profile
                         && instance.title == before.title,
                     crate::session::LifecycleReservationError::Superseded
                 );
