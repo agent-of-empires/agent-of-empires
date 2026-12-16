@@ -147,6 +147,22 @@ contains = [
   "yes, i trust this folder",
 ]
 
+# Claude's own setup before its first prompt: the theme, the sign-in method (no
+# footer), a `Press Enter to continue` page, the Bypass Permissions warning,
+# where Enter exits Claude. A box at column 0 means the text is quoted.
+[[rules]]
+id = "setup_screen"
+state = "waiting"
+priority = 955
+region = "whole_recent"
+visible = true
+any = [
+  { region = "bottom_non_empty_lines(3)", regex = ['(?i)\benter\s+to\s+continue\b'] },
+  { region = "collapsed_recent", contains = ["select login method:"] },
+  { region = "collapsed_recent", contains = ["running in bypass permissions mode", "yes, i accept"] },
+]
+not = [{ region = "prompt_box_body", line_regex = ['^\x{276F}'] }]
+
 # The completion line a finished turn leaves in the status slot above the input
 # box (`✻ Cooked for 1m 58s`).
 [[rules]]
@@ -228,14 +244,11 @@ not = [
   { contains = ["enter to select"] },
 ]
 
-# The input box on screen at all, whatever it holds.
+# The input box on screen at all, whatever it holds. A menu's selected row has
+# the same glyph, but indented.
 [[rules]]
 id = "live_prompt_box"
 state = "idle"
 priority = 350
 region = "prompt_box_body"
-line_regex = ['^\s*\x{276F}']
-not = [
-  { contains = ["enter to select"] },
-  { contains = ["esc to cancel"] },
-]
+line_regex = ['^\x{276F}']
