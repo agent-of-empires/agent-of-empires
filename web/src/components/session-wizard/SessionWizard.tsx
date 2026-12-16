@@ -1347,7 +1347,7 @@ export function SessionWizard({
       setExtensionOfferNotice(null);
       if (!result.ok && (!install ? result.code !== "elevation_required" : true)) {
         toastBus.handler?.error(
-          `Companion extension not ${install ? "installed" : "saved"}: ${result.message ?? "Unknown error"}`,
+          `Companion extension not ${install ? "installed" : "saved"}: ${result.message ?? "the Daemon did not confirm it"}`,
         );
       }
       await runCreate(pending.body, pending.body.tool, undefined, pending.sent);

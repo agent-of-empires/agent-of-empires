@@ -155,6 +155,19 @@ jobs:
         if: matrix.leg == 'core-rest'
         working-directory: acp-worker/aoe-agent
         run: npm ci
+      # GitHub-hosted runners have 16 GB of memory and 3 GB of swap. rustc takes
+      # about 15 GB for the lib tests alone, and a runner that runs out of memory
+      # hangs until the job times out. /mnt is a separate disk on some runners and
+      # on the root disk on the rest; both have room.
+      - name: Add swap (GitHub-hosted)
+        if: runner.environment == 'github-hosted'
+        run: |
+          sudo fallocate -l 8G /mnt/aoe-swapfile
+          sudo chmod 600 /mnt/aoe-swapfile
+          sudo mkswap /mnt/aoe-swapfile
+          sudo swapon /mnt/aoe-swapfile
+          free -m
+          df -h / /mnt
       - name: Vendored Crossterm consumer regressions (Linux)
         if: matrix.leg == 'core-rest'
         env:
@@ -191,7 +204,13 @@ jobs:
       # trade wall time for flake risk on tests that wait on an ACP handshake.
       - name: Build tests (web, e2e)
         if: matrix.leg == 'web-e2e'
-        run: cargo test --features web,e2e-tests --test e2e --test integration --lib --no-run
+        run: |
+          # The lib and its tests do not fit in a GitHub-hosted runner's memory
+          # together, so the tests compile first there.
+          if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
+            cargo test --features web,e2e-tests --lib --no-run
+          fi
+          cargo test --features web,e2e-tests --test e2e --test integration --lib --no-run
       - name: Cargo test (web, e2e only)
         if: matrix.leg == 'web-e2e' && github.event_name != 'push'
         env:
@@ -273,7 +292,13 @@ jobs:
               > "$RUNNER_TEMP/no-node/$stub"
             chmod +x "$RUNNER_TEMP/no-node/$stub"
           done
-          PATH="$RUNNER_TEMP/no-node:$PATH" cargo nextest run --no-run
+          export PATH="$RUNNER_TEMP/no-node:$PATH"
+          # Lib tests first, as in the web-e2e build. It stays in this step so
+          # build.rs never runs without the stubs.
+          if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
+            cargo nextest run --lib --no-run
+          fi
+          cargo nextest run --no-run
       - name: Cargo test (default features, everything except e2e)
         if: matrix.leg == 'core-rest' && github.event_name != 'push'
         # Echo the temp root so a silently-dropped TMPDIR is visible in the log

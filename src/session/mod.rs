@@ -921,6 +921,7 @@ impl ProfileCatalogueTransaction {
         let launches =
             crate::cli::serve::LaunchProfileUpdates::prepare(&self.lifecycle, name, &replacement)?;
         fs::remove_dir_all(&profile_dir)?;
+        crate::migrations::profile_gone(&self.root, name);
         update_config(|config| replacement.clone_into(&mut config.default_profile))?;
         launches.commit()?;
         Ok(replacement)
@@ -947,8 +948,10 @@ impl ProfileCatalogueTransaction {
                 old_name,
                 new_name,
             )?;
+            crate::migrations::profile_renaming(&self.root, old_name, new_name)?;
             fs::rename(&old_dir, &new_dir)?;
             directory_moved = true;
+            crate::migrations::profile_gone(&self.root, old_name);
             update_config(|config| {
                 if config.default_profile == old_name {
                     new_name.clone_into(&mut config.default_profile);

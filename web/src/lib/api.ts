@@ -1010,6 +1010,7 @@ export interface PluginAgentKey {
 export interface PluginAgentLaunch {
   aliases?: string[];
   oneshot_flag?: string;
+  oneshot_flag_takes_prompt?: boolean;
   instruction_flag?: string;
   model_flag?: string;
   yolo?: { kind: "flag"; flag: string } | { kind: "always" } | { kind: "env"; key: string; value: string };
@@ -1357,7 +1358,7 @@ export interface PluginPage {
   deep_link?: boolean;
   /** Where a wide screen lists the page. Absent on older daemons, which list every page in the header. */
   placement?: "header" | "sidebar";
-  /** The page offers split view, showing the session it opens below itself. Absent on older daemons. */
+  /** The page's `openSession` opens a split view with that session. Absent on older daemons. */
   split_view?: boolean;
 }
 
@@ -2901,7 +2902,11 @@ export async function fetchAgentExtensionOffer(query: {
 export async function decideAgentExtension(
   decision: AgentExtensionDecision,
 ): Promise<{ ok: boolean; code?: string; message?: string }> {
-  const result = await okWithMessage("/api/plugins/agent-extensions/decision", jsonInit("POST", decision));
+  // The create waits on this answer, so one that never comes must count as failed.
+  const result = await okWithMessage("/api/plugins/agent-extensions/decision", {
+    ...jsonInit("POST", decision),
+    signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
+  });
   return { ok: result.ok, code: result.code, message: result.message };
 }
 

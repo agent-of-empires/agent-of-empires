@@ -19,6 +19,8 @@ export function AgentExtensionDialog({ offer, notice, onInstall, onSkip }: Props
       confirmLabel={offer.is_update ? "Update" : "Install"}
       busyLabel={offer.is_update ? "Updating..." : "Installing..."}
       cancelLabel="Skip"
+      cancelBusyLabel="Skipping..."
+      deliberate
       onConfirm={onInstall}
       onCancel={onSkip}
     >
@@ -32,7 +34,7 @@ export function AgentExtensionDialog({ offer, notice, onInstall, onSkip }: Props
         <p className="text-[13px] md:text-body text-text-primary mb-1">Files AoE writes:</p>
         <ul className="space-y-1 max-h-40 overflow-y-auto" data-testid="agent-extension-targets">
           {offer.targets.map((target) => (
-            <li key={target} className="text-[13px] md:text-body font-mono text-text-primary truncate">
+            <li key={target} className="text-[13px] md:text-body font-mono text-text-primary wrap-anywhere">
               {target}
             </li>
           ))}
@@ -44,8 +46,10 @@ export function AgentExtensionDialog({ offer, notice, onInstall, onSkip }: Props
         it is.
       </p>
       <p className="text-meta text-text-secondary">
-        The extension runs inside the agent, so it can read what the agent sees, including prompts. Skipping it changes
-        nothing else, and AoE does not ask again for this agent.
+        The extension runs inside the agent, so it can read what the agent sees, including prompts.{" "}
+        {offer.is_update
+          ? "Skipping it keeps the installed files, and AoE asks again when a later version changes them."
+          : "Skipping it changes nothing else, and AoE does not ask again for this agent."}
       </p>
       {notice && (
         <p role="alert" data-testid="agent-extension-notice" className="text-meta text-status-warning">

@@ -1,5 +1,6 @@
 // New-session wizard: TUI-style rows, detail panels, agents, progress, and the create payload.
 
+import type { Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
 import {
   CLAUDE_AGENT,
@@ -215,6 +216,92 @@ test.describe("modal focus", () => {
       expect(await insideConfirm()).toBe(true);
     }
   });
+});
+
+test.describe("companion extension offer", () => {
+  const OFFER = {
+    plugin_id: "dev.example.greeter",
+    plugin_version: "1.0.0",
+    tool: "claude",
+    display_name: "Claude",
+    targets: [
+      "/home/somebody/.config/claude/agent/extensions/session-id.js",
+      "/home/somebody/.config/claude/agent/extensions/status.js",
+    ],
+    is_update: false,
+  };
+
+  /** Holds the clock once the form is ready, so the moment the offer ignores answers ends only when a test ends it. */
+  async function startWithOffer(page: Page, viewport?: { width: number; height: number }) {
+    const answers: string[] = [];
+    await page.clock.install();
+    const created = await startWizard(page);
+    if (viewport) await page.setViewportSize(viewport);
+    await page.route("**/api/plugins/agent-extensions/offer**", (r) => r.fulfill({ json: { offer: OFFER } }));
+    await page.route("**/api/plugins/agent-extensions/decision", (r) => {
+      answers.push(r.request().postDataJSON().action);
+      return r.fulfill({ json: { ok: true } });
+    });
+    const launchButton = wizard(page).getByRole("button", { name: /Launch session/ });
+    await expect(launchButton).toBeEnabled();
+    await page.clock.pauseAt(new Date(Date.now() + 60_000));
+    return { answers, created, launchButton, dialog: page.getByTestId("agent-extension-dialog") };
+  }
+
+  test("a second Enter decides nothing, and Enter on the offer then skips", async ({ page }) => {
+    const { answers, created, launchButton, dialog } = await startWithOffer(page);
+    await launchButton.press("Enter");
+    await expect(dialog.getByRole("button", { name: "Skip" })).toBeFocused();
+    await page.keyboard.press("Enter");
+    await page.clock.runFor(700);
+    await expect(dialog).toBeVisible();
+    expect(answers).toEqual([]);
+    await page.keyboard.press("Enter");
+    await expect.poll(() => created.length).toBe(1);
+    expect(answers).toEqual(["skip"]);
+  });
+
+  for (const focus of ["Skip", "the page"]) {
+    test(`Escape with focus on ${focus} skips and still creates the session`, async ({ page }) => {
+      const { answers, created, launchButton, dialog } = await startWithOffer(page);
+      await launchButton.click();
+      await expect(dialog.getByRole("button", { name: "Skip" })).toBeFocused();
+      if (focus === "the page") await dialog.getByText("Files AoE writes:").click();
+      await page.keyboard.press("Escape");
+      await page.clock.runFor(700);
+      await expect(dialog).toBeVisible();
+      await expect(wizard(page)).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect.poll(() => created.length).toBe(1);
+      expect(answers).toEqual(["skip"]);
+    });
+  }
+
+  for (const [name, viewport] of [
+    ["desktop", { width: 1280, height: 900 }],
+    ["phone", { width: 390, height: 844 }],
+  ] as const) {
+    test(`a double click on Launch decides nothing and the file names show in full (${name})`, async ({ page }) => {
+      const { answers, created, launchButton, dialog } = await startWithOffer(page, viewport);
+      const box = (await launchButton.boundingBox())!;
+      const [x, y] = [box.x + box.width * 0.75, box.y + box.height / 2];
+      await page.mouse.click(x, y);
+      await expect(dialog).toBeVisible();
+      await page.mouse.click(x, y);
+      await page.clock.runFor(700);
+      await expect(dialog).toBeVisible();
+      expect(answers).toEqual([]);
+
+      const files = dialog.getByTestId("agent-extension-targets").getByRole("listitem");
+      await expect(files).toHaveText(OFFER.targets);
+      for (const file of await files.all()) {
+        expect(await file.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+      }
+      await dialog.getByTestId("agent-extension-proceed").click();
+      await expect.poll(() => created.length).toBe(1);
+      expect(answers).toEqual(["install"]);
+    });
+  }
 });
 
 test.describe("panels focus their first field", () => {
