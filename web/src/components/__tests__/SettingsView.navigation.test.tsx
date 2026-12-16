@@ -340,6 +340,7 @@ describe("SettingsView navigation", () => {
       renderView("logs", undefined, { readOnly });
       await screen.findByText("level");
       expect(heading()).toBe("Logs");
+      expect(screen.getByRole("switch", { name: "Terminal debug overlay" })).toBeTruthy();
       expect(!!screen.queryByTestId("logs-viewer")).toBe(viewer);
     });
 

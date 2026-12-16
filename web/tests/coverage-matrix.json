@@ -1192,9 +1192,12 @@
       "id": "settings.live-debug-overlay",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/settings/__tests__/LiveDebugSetting.test.tsx"],
+      "specs": [
+        "src/components/settings/__tests__/LiveDebugSetting.test.tsx",
+        "src/components/__tests__/SettingsView.navigation.test.tsx"
+      ],
       "components": ["web/src/components/settings/LiveDebugSetting.tsx"],
-      "notes": "Settings > Logs switches the terminal debug overlay on and off for this device without a reload, and the saved choice is read on load; ?livedebug=1 still shows it for that page."
+      "notes": "Settings > Logs shows the terminal debug overlay switch. It applies without a reload, its saved choice is read on load, and input typed while it is off is never traced. Not covered: the live terminal's own use of it, and ?livedebug=1."
     },
     {
       "id": "settings.logs-endpoint-access",
