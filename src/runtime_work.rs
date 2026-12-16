@@ -7,7 +7,7 @@ use tracing::Instrument;
 
 #[derive(Default)]
 pub(crate) struct RuntimeWork {
-    tasks: std::sync::Mutex<JoinSet<()>>,
+    pub(crate) tasks: std::sync::Mutex<JoinSet<()>>,
     pub(crate) shutdown: tokio_util::sync::CancellationToken,
 }
 
