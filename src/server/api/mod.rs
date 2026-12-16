@@ -4,6 +4,7 @@ pub(super) use super::AppState;
 
 use axum::{http::StatusCode, response::Response};
 mod acp;
+mod agent_extensions;
 pub(crate) use acp::{submit_prompt, PromptSubmission, PromptSubmitError, PromptSubmitted};
 mod client_log;
 mod file_provenance;
@@ -36,7 +37,7 @@ pub use acp::{
     acp_disable, acp_enable, acp_files, acp_force_end_turn, acp_prompt, acp_prompt_diff_comments,
     acp_replay, acp_retained_source, acp_set_config_option, acp_set_mode, acp_task_output,
     acp_terminal_check, acp_worker_log, agent_install_info, apply_quickstart, get_option_catalog,
-    install_adapter, install_agent, list_acp_agents, list_importable_sessions, resolve_approval,
+    install_agent, list_acp_agents, list_importable_sessions, resolve_approval,
     resolve_elicitation, restart_acp, shutdown_acp, spawn_acp, switch_acp_agent,
     switch_acp_provider,
 };
@@ -47,6 +48,7 @@ pub(crate) use acp::{
 
 pub use queue::{queue_clear, queue_edit, queue_enqueue, queue_list, queue_remove};
 
+pub use agent_extensions::{agent_extension_offer, decide_agent_extension};
 pub use client_log::post_client_log;
 pub use git::{is_git_repo, list_branches, list_worktrees};
 pub use groups::{collapse_group, create_group, delete_group, move_group, reorder};
@@ -758,6 +760,11 @@ mod tests {
             ],
         ),
         (
+            "agent_extensions.rs",
+            include_str!("agent_extensions.rs"),
+            &["decide_agent_extension"],
+        ),
+        (
             "plugins.rs",
             include_str!("plugins.rs"),
             &[
@@ -824,7 +831,7 @@ mod tests {
         (
             "acp/install.rs",
             include_str!("acp/install.rs"),
-            &["install_adapter", "install_agent"],
+            &["install_agent"],
         ),
     ];
 

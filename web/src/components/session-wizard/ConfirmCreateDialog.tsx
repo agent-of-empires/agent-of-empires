@@ -7,13 +7,27 @@ interface Props {
   id: string;
   title: string;
   confirmLabel: string;
-  onConfirm: () => Promise<void> | void;
+  /** Shown on the confirm button while the request runs; defaults to the create's wording. */
+  busyLabel?: string;
+  /** Defaults to Cancel. */
+  cancelLabel?: string;
+  /** Returning false resets the confirm button while the dialog stays open. */
+  onConfirm: () => Promise<boolean | void> | boolean | void;
   onCancel: () => void;
   children: ReactNode;
 }
 
 /** Shared modal shell for confirmations that pause a session create. */
-export function ConfirmCreateDialog({ id, title, confirmLabel, onConfirm, onCancel, children }: Props) {
+export function ConfirmCreateDialog({
+  id,
+  title,
+  confirmLabel,
+  busyLabel = "Creating...",
+  cancelLabel,
+  onConfirm,
+  onCancel,
+  children,
+}: Props) {
   const [confirming, setConfirming] = useState(false);
   const confirmButtonRef = useRef<HTMLButtonElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
@@ -24,7 +38,8 @@ export function ConfirmCreateDialog({ id, title, confirmLabel, onConfirm, onCanc
   const handleConfirm = useCallback(async () => {
     setConfirming(true);
     try {
-      await onConfirm();
+      const keepOpen = await onConfirm();
+      if (keepOpen === false) setConfirming(false);
     } catch {
       setConfirming(false);
     }
@@ -41,6 +56,8 @@ export function ConfirmCreateDialog({ id, title, confirmLabel, onConfirm, onCanc
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        // A passphrase prompt above this dialog owns Escape until it closes.
+        if (document.querySelector('[data-testid="elevation-prompt"]')) return;
         onCancel();
         return;
       }
@@ -62,18 +79,19 @@ export function ConfirmCreateDialog({ id, title, confirmLabel, onConfirm, onCanc
       title={title}
       titleClassName="text-status-warning"
       rootRef={dialogRef}
+      noBareShortcuts
       bodyClassName="space-y-3"
       onDismiss={onCancel}
       footer={
         <>
-          <CancelButton onClick={onCancel} disabled={confirming} />
+          <CancelButton onClick={onCancel} disabled={confirming} label={cancelLabel} />
           <ConfirmButton
             buttonRef={confirmButtonRef}
             onClick={handleConfirm}
             busy={confirming}
             testId={`${id}-proceed`}
           >
-            {confirming ? "Creating..." : confirmLabel}
+            {confirming ? busyLabel : confirmLabel}
           </ConfirmButton>
         </>
       }
