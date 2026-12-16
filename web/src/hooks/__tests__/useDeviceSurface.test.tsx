@@ -215,6 +215,35 @@ describe("useDeviceSurface", () => {
     await waitFor(() => expect(result.current.surface).toBe("terminal"));
   });
 
+  it("does not reuse cards for a pane another tab moved to the terminal", async () => {
+    const other = {
+      id: "pane-2",
+      view: "terminal",
+      tool: "claude",
+    } as SessionResponse;
+    surfaces.mockResolvedValueOnce(paneWithFeed);
+    const { result, rerender } = renderHook(({ session }) => useDeviceSurface(session), {
+      initialProps: { session: pane },
+    });
+    await waitFor(() => expect([...result.current.cardSessions]).toEqual([pane.id]));
+
+    surfaces.mockResolvedValueOnce(null);
+    rerender({ session: other });
+    await waitFor(() => expect(result.current.surface).toBe("terminal"));
+
+    act(() => {
+      localStorage.setItem("aoe-web-surface-preference", "terminal");
+      window.dispatchEvent(new StorageEvent("storage", { key: "aoe-web-surface-preference" }));
+    });
+    await waitFor(() => expect([...result.current.cardSessions]).toEqual([]));
+
+    surfaces.mockImplementation(() => new Promise(() => {}));
+    rerender({ session: pane });
+    await waitFor(() => expect(surfaces.mock.calls.length).toBeGreaterThan(2));
+    expect(result.current.surface).toBe("terminal");
+    expect([...result.current.cardSessions]).toEqual([]);
+  });
+
   it("keeps no card id for a pane once this device defaults its panes to the terminal", async () => {
     // A on cards, open C, choose the terminal on C, tap A with A's read still in flight: A
     // must draw the terminal this device now asks for, and its id must not survive as a

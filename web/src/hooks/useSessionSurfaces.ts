@@ -166,11 +166,14 @@ export function useDeviceSurface(session: SessionResponse | null): DeviceSurface
   // A read in flight keeps the panel this device already shows: what it drew last for this
   // Session and runtime, else the cards it is already keeping while the preference names them.
   const lastDrawn = drawn?.key === drawnKey ? drawn.surface : null;
+  const cardsEligible =
+    sessionId !== null && cardSessions.has(sessionId) && preferredSurface(preference, view) === "structured";
   const pendingSurface =
-    lastDrawn ??
-    (sessionId !== null && cardSessions.has(sessionId) && preferredSurface(preference, view) === "structured"
-      ? "structured"
-      : null);
+    lastDrawn === "terminal" || (lastDrawn === "structured" && cardsEligible)
+      ? lastDrawn
+      : cardsEligible
+        ? "structured"
+        : null;
   const resolved = useMemo(
     () => resolveSurface(document, preference, view, read, pendingSurface),
     [document, preference, view, read, pendingSurface],
