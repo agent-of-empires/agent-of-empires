@@ -22,6 +22,10 @@ pub enum ApiErrorCode {
     PluginTreeHashMismatch,
     PluginJobActive,
     PluginAlreadyInstalled,
+    /// A companion extension decision named a changed plugin, or a target AoE did not install.
+    AgentExtensionRefused,
+    /// Another plugin operation holds the operation lock.
+    AgentExtensionBusy,
     LifecycleLocked,
     TrashIncomplete,
     LifecycleSuperseded,
@@ -140,6 +144,8 @@ impl ApiErrorCode {
             Self::PluginTreeHashMismatch => "plugin_tree_hash_mismatch",
             Self::PluginJobActive => "plugin_job_active",
             Self::PluginAlreadyInstalled => "plugin_already_installed",
+            Self::AgentExtensionRefused => "agent_extension_refused",
+            Self::AgentExtensionBusy => "agent_extension_busy",
             Self::LifecycleLocked => "lifecycle_locked",
             Self::TrashIncomplete => "trash_incomplete",
             Self::LifecycleSuperseded => "lifecycle_superseded",
@@ -256,6 +262,8 @@ impl ApiErrorCode {
             | Self::AgentHooksNotApproved
             | Self::PluginJobActive
             | Self::PluginAlreadyInstalled
+            | Self::AgentExtensionRefused
+            | Self::AgentExtensionBusy
             | Self::GroupNotEmpty
             | Self::SessionNotRunning
             | Self::SessionRunning
@@ -367,6 +375,8 @@ impl ApiErrorCode {
             b"plugin_tree_hash_mismatch" => Self::PluginTreeHashMismatch,
             b"plugin_job_active" => Self::PluginJobActive,
             b"plugin_already_installed" => Self::PluginAlreadyInstalled,
+            b"agent_extension_refused" => Self::AgentExtensionRefused,
+            b"agent_extension_busy" => Self::AgentExtensionBusy,
             b"lifecycle_locked" => Self::LifecycleLocked,
             b"trash_incomplete" => Self::TrashIncomplete,
             b"lifecycle_superseded" => Self::LifecycleSuperseded,
@@ -1165,6 +1175,8 @@ mod tests {
             PluginTreeHashMismatch,
             PluginJobActive,
             PluginAlreadyInstalled,
+            AgentExtensionRefused,
+            AgentExtensionBusy,
             LifecycleLocked,
             TrashIncomplete,
             LifecycleSuperseded,

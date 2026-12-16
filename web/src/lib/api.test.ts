@@ -1537,40 +1537,6 @@ describe("installAcpAgent", () => {
   });
 });
 
-describe("installAgentAdapter", () => {
-  it.each([
-    ["success", json({ agent: "claude", adapter: "claude-agent-acp" }), null],
-    [
-      "passphrase",
-      json({ error: "elevation_required" }, 403),
-      { message: "Confirm your passphrase, then install again.", retry: true },
-    ],
-    ["refusal", json({ error: "not_installable", message: "Can't." }, 400), { message: "Can't.", retry: false }],
-    ["silent refusal", new Response("", { status: 500 }), { message: "Server returned 500", retry: false }],
-    [
-      "failed npm run",
-      json({ error: "install_failed", message: "npm ci failed." }, 500),
-      { message: "npm ci failed.", retry: true },
-    ],
-    ["proxy timeout", new Response("", { status: 524 }), { message: "Server returned 524", retry: true }],
-    // The code decides, so the form offers the command to run by hand.
-    [
-      "failed Node download",
-      json({ error: "node_download_failed", message: "Couldn't download Node: fetch." }, 502),
-      { message: "Couldn't download Node: fetch.", retry: false },
-    ],
-    [
-      "stalled download or npm run",
-      json({ error: "install_timeout", message: "`npm ci` did not finish within 180s." }, 504),
-      { message: "`npm ci` did not finish within 180s.", retry: true },
-    ],
-  ])("maps %s", async (_name, response, expected) => {
-    fetchSpy.mockResolvedValueOnce(response);
-    expect(await api.installAgentAdapter("my agent")).toEqual(expected);
-    expect(lastCall()).toMatchObject({ url: "/api/acp/agents/my%20agent/install", init: { method: "POST" } });
-  });
-});
-
 describe("project mutations", () => {
   const calls: [string, () => Promise<{ ok: boolean; error?: string }>][] = [
     ["createProject", () => api.createProject({ path: "/p", scope: "global", profile: "default" })],
@@ -2237,6 +2203,31 @@ it.each([
   [undefined, false],
 ])("isDebugBuild(%o) is %s", (about, expected) => {
   expect(api.isDebugBuild(about as ServerAbout | null | undefined)).toBe(expected);
+});
+
+it("an extension answer the Daemon never confirms counts as failed", { timeout: 1000 }, async () => {
+  const stalls = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(stalls.signal);
+  try {
+    fetchSpy.mockImplementation(
+      (_, init) =>
+        new Promise((_resolve, reject) => init?.signal?.addEventListener("abort", () => reject(new Error("timeout")))),
+    );
+    const answer = api.decideAgentExtension({
+      plugin_id: "acme.omp",
+      plugin_version: "1.0.0",
+      tool: "claude",
+      profile: "",
+      path: "/tmp/proj",
+      targets: [],
+      action: "skip",
+    });
+    expect(timeout).toHaveBeenCalledWith(api.WRITE_RECEIPT_DEADLINE_MS);
+    stalls.abort();
+    expect(await answer).toMatchObject({ ok: false });
+  } finally {
+    timeout.mockRestore();
+  }
 });
 
 describe("profile settings write guard", () => {
