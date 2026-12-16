@@ -73,7 +73,7 @@ versions = {"1.0.0" = "sha256:1c4ed57deca62072ff0ebd061e4c849028f3a2ed25b35c25a4
 # plugin-linear v0.1.0 @ 69383b7a844f737f810118085b9178c53987e3b8
 [plugins."agent-of-empires.linear"]
 source = "gh:agent-of-empires/plugin-linear"
-versions = {"0.1.0" = "sha256:d83d52337a66bded91103cb88778cbbbee0f639e68b15d68d7981cd54c51a49f", "0.2.0" = "sha256:2b6b114738270bf749317746fecd2d112f8b60ef62fc341dc320765ed0902de7", "0.3.0" = "sha256:aa8672f92f5e5371615c260de7bcc74d8ce6d40baa3c86ee8ac0b923cfc0b179", "0.4.0" = "sha256:7d100316b6d76f98bfba8060a22ad86d1c2fb0fb39e43e529499d5b1ddc21025"}
+versions = {"0.1.0" = "sha256:d83d52337a66bded91103cb88778cbbbee0f639e68b15d68d7981cd54c51a49f", "0.2.0" = "sha256:2b6b114738270bf749317746fecd2d112f8b60ef62fc341dc320765ed0902de7", "0.3.0" = "sha256:aa8672f92f5e5371615c260de7bcc74d8ce6d40baa3c86ee8ac0b923cfc0b179", "0.4.0" = "sha256:7d100316b6d76f98bfba8060a22ad86d1c2fb0fb39e43e529499d5b1ddc21025", "0.5.1" = "sha256:d449cb492921deb58b2aaf978f21b6d605083465ed34e667965fd98e4e2ef5dd", "0.5.3" = "sha256:ecd8c10e42efdef6c42bb26a491e6b1202b5035e7ed7623240aeae489296a069", "0.6.0" = "sha256:4985dac999a7e9d199e17c743f081d41e4afd4b24b8b0e37493e3449544b0e7b"}
 
 # Released and pinned at `v0.1.2`, so an install with no `@ref` resolves that
 # tag instead of a moving default branch.
