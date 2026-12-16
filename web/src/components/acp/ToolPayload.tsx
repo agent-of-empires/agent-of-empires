@@ -2,19 +2,27 @@
 // text one click away.
 
 import {
+  createContext,
   useCallback,
+  useContext,
   useMemo,
   useRef,
   useState,
   type ComponentPropsWithoutRef,
   type ReactNode,
-  type RefCallback,
 } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
 
-import { inputView, outputView, parseExact, type SectionKind, type ValueNode } from "../../lib/toolPayload";
+import {
+  objectView,
+  outputView,
+  parseExact,
+  type PayloadView,
+  type SectionKind,
+  type ValueNode,
+} from "../../lib/toolPayload";
 import { CopyMarkdownButton } from "./CopyMarkdownButton";
 import { HighlightedBlock, RawBlock, SAFE_LINK_SCHEMES, isAcpBookkeepingKey, safeUri } from "./ToolCardChrome";
 
@@ -58,19 +66,29 @@ const BODY_TEXT = "text-xs md:text-meta";
 function BlockHeader({ label, children }: { label: string; children?: ReactNode }) {
   return (
     <div className="flex items-center justify-between px-1">
-      <span className="min-w-0 truncate px-2 font-mono text-meta text-text-dim">{label}</span>
-      <span className="flex min-h-8 items-center">{children}</span>
+      <span className="min-w-0 px-2 font-mono text-meta text-text-dim [overflow-wrap:anywhere]">{label}</span>
+      <span className="flex min-h-8 shrink-0 items-center">{children}</span>
     </div>
   );
 }
+
+/** Opens the enclosing folds, so showing all of an inner block never leaves an outer one clipping it. */
+const FoldContext = createContext<(() => void) | null>(null);
 
 // Folds by line count, or by rendered height once laid out, so one long wrapped line folds too.
 function Fold({ rows, maxRows, children }: { rows: number; maxRows: number; children: ReactNode }) {
   const [showAll, setShowAll] = useState(false);
   const [tall, setTall] = useState(false);
+  const expandOuter = useContext(FoldContext);
+  const expand = useCallback(() => {
+    setShowAll(true);
+    expandOuter?.();
+  }, [expandOuter]);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
   const maxHeight = `${maxRows * 1.6}em`;
   const measure = useCallback(
     (el: HTMLDivElement | null) => {
+      bodyRef.current = el;
       if (!el || showAll || typeof ResizeObserver === "undefined") return;
       const limit = Number.parseFloat(getComputedStyle(el).fontSize) * maxRows * 1.6;
       const content = el.firstElementChild;
@@ -84,13 +102,22 @@ function Fold({ rows, maxRows, children }: { rows: number; maxRows: number; chil
   const folds = !showAll && (tall || rows > maxRows);
   return (
     <>
-      <div ref={measure} className={folds ? "overflow-hidden" : undefined} style={folds ? { maxHeight } : undefined}>
-        {children}
+      <div
+        ref={measure}
+        tabIndex={-1}
+        className={folds ? "overflow-hidden outline-none" : "outline-none"}
+        style={folds ? { maxHeight } : undefined}
+      >
+        <FoldContext.Provider value={expand}>{children}</FoldContext.Provider>
       </div>
       {folds && (
         <button
           type="button"
-          onClick={() => setShowAll(true)}
+          onClick={(e) => {
+            // The button goes away with the fold; keep focus in the payload instead of dropping it on the page.
+            if (document.activeElement === e.currentTarget) bodyRef.current?.focus({ preventScroll: true });
+            expand();
+          }}
           className="block w-full border-t border-surface-800 px-3 py-1 text-center text-meta text-text-secondary hover:bg-surface-800 pointer-coarse:min-h-11"
         >
           Show all
@@ -123,16 +150,20 @@ function rowCount(node: ValueNode): number {
   }
 }
 
+/** A field's React key: its name, so fold state follows it when others come and go. The "N more" entry gets
+ *  one no field name can take, since a real value is never a `more` node. */
+const entryKey = (key: string, value?: ValueNode) => (value?.t === "more" ? "\u0000more" : `=${key}`);
+
 // Each level measures its own width: a narrow one stacks key over value, a wide one caps the key column.
 function KeyValues({ entries }: { entries: { key: string; value: ValueNode }[] }) {
   return (
     <div className="@container min-w-0">
       <dl
         data-testid="key-values"
-        className="grid grid-cols-1 gap-x-3 gap-y-0.5 @sm:grid-cols-[fit-content(40%)_minmax(0,1fr)]"
+        className="grid grid-cols-1 gap-x-3 gap-y-0.5 @sm:grid-cols-[fit-content(40%)_minmax(0,1fr)] [&>div:last-child>dd]:mb-0"
       >
         {entries.map((e) => (
-          <div key={e.key} className="contents">
+          <div key={entryKey(e.key, e.value)} className="contents">
             <dt className="min-w-0 font-mono text-text-dim [overflow-wrap:anywhere]">{e.key}</dt>
             <dd className="mb-1 min-w-0 pl-2 @sm:mb-0 @sm:pl-0">
               <ValueTree node={e.value} />
@@ -195,16 +226,6 @@ function ValueTree({ node }: { node: ValueNode }) {
   }
 }
 
-function TreeBody({ node, maxRows }: { node: ValueNode; maxRows: number }) {
-  return (
-    <Fold rows={rowCount(node)} maxRows={maxRows}>
-      <div data-testid="tool-tree" className={`px-3 pb-2 ${BODY_TEXT}`}>
-        <ValueTree node={node} />
-      </div>
-    </Fold>
-  );
-}
-
 function MarkdownBody({ text, maxRows }: { text: string; maxRows: number }) {
   // A streaming transcript re-renders every card per chunk; parse only when this text changes.
   const rendered = useMemo(
@@ -227,28 +248,33 @@ function MarkdownBody({ text, maxRows }: { text: string; maxRows: number }) {
   );
 }
 
-/** One titled block: its header row carries the title, `extra` controls, and wrap/copy where they apply. */
+/** One titled long text: its header row carries the title and wrap/copy where they apply.
+ *  `whole` marks a section holding a tool's entire text output: the block's header already copies it, and only
+ *  there is an outer fence the adapter's wrapping rather than content. A field's plain text reads like a
+ *  paragraph, so it starts wrapped; code, diffs and whole outputs follow the wrap setting. */
 function Section({
   label,
   kind,
   text,
   language,
   maxRows,
-  extra,
+  name,
+  whole,
 }: {
   label: string;
   kind: SectionKind;
   text: string;
   language?: string;
   maxRows: number;
-  extra?: ReactNode;
+  name: string;
+  whole: boolean;
 }) {
+  const expandFolds = useContext(FoldContext);
   if (kind === "markdown") {
     return (
       <>
         <BlockHeader label={label}>
-          {extra}
-          <CopyMarkdownButton compact source={text} label={`Copy ${label}`} />
+          {!whole && <CopyMarkdownButton compact source={text} label={`Copy ${name}`} />}
         </BlockHeader>
         <MarkdownBody text={text} maxRows={maxRows} />
       </>
@@ -257,58 +283,29 @@ function Section({
   const lang = kind === "diff" ? "diff" : kind === "code" ? language : undefined;
   return (
     <HighlightedBlock
+      onShowAll={expandFolds ?? undefined}
       bare
       label={label}
-      extra={extra}
       text={text}
       language={lang}
       maxLines={maxRows}
-      unwrapFence={kind === "text"}
-      copyLabel={`Copy ${label}`}
+      unwrapFence={whole && kind === "text"}
+      wrap={kind === "text" && !whole ? true : undefined}
+      copy={!whole}
+      copyLabel={`Copy ${name}`}
     />
   );
 }
 
-/** The toggle sits in a different header in each mode, so the new one takes focus back if the old one had it. */
-function useRawMode() {
-  const [raw, setRaw] = useState(false);
-  const refocusRef = useRef(false);
-  const buttonRef = useCallback((el: HTMLButtonElement | null) => {
-    if (!el || !refocusRef.current) return;
-    refocusRef.current = false;
-    el.focus();
-  }, []);
-  const toggle = (
-    <RawToggle
-      raw={raw}
-      buttonRef={buttonRef}
-      onToggle={(hadFocus) => {
-        refocusRef.current = hadFocus;
-        setRaw((v) => !v);
-      }}
-    />
-  );
-  return [raw, toggle] as const;
-}
-
-function RawToggle({
-  raw,
-  buttonRef,
-  onToggle,
-}: {
-  raw: boolean;
-  buttonRef: RefCallback<HTMLButtonElement>;
-  onToggle: (hadFocus: boolean) => void;
-}) {
+function RawToggle({ raw, onToggle }: { raw: boolean; onToggle: () => void }) {
   return (
     <button
-      ref={buttonRef}
       type="button"
       aria-pressed={raw}
       title={raw ? "Show formatted" : "Show the exact text"}
       onClick={(e) => {
         e.stopPropagation();
-        onToggle(document.activeElement === e.currentTarget);
+        onToggle();
       }}
       className={[
         "inline-flex min-h-8 items-center justify-center rounded px-2 text-[10px] md:text-meta uppercase tracking-wider pointer-coarse:min-h-11 pointer-coarse:min-w-11",
@@ -320,12 +317,107 @@ function RawToggle({
   );
 }
 
-const BLOCK = "border-t border-surface-800 bg-surface-950";
-const DIVIDED = "border-t border-surface-800";
+// flow-root keeps the last card's bottom margin inside the block's background.
+const BLOCK = "flow-root border-t border-surface-800 bg-surface-950";
+const CARD = "mx-3 mb-2 overflow-hidden rounded-lg border border-surface-800 bg-surface-900/40";
 
-/** Arguments as a key/value tree plus one section per long text. */
+function ValueBody({ node, maxRows }: { node: ValueNode; maxRows: number }) {
+  return (
+    <Fold rows={rowCount(node)} maxRows={maxRows}>
+      <div className={`px-3 pb-2 ${BODY_TEXT}`}>
+        <ValueTree node={node} />
+      </div>
+    </Fold>
+  );
+}
+
+/** Rows the cards take once each has folded on its own, title rows included. */
+function cardRows(view: PayloadView, maxRows: number): number {
+  const items = view.items.reduce(
+    (n, i) => n + 1 + Math.min(i.kind === "value" ? rowCount(i.value) : i.text.split("\n").length, maxRows),
+    0,
+  );
+  return items + (view.list ? Math.min(rowCount(view.list), maxRows) : 0);
+}
+
+/** Input and output share this: a header row, then one card per top-level key; a long run of them folds as a whole.
+ *  Raw swaps the cards for the exact text. */
+function PayloadBlock({
+  testId,
+  label,
+  view,
+  exact,
+  exactLanguage,
+  maxRows,
+}: {
+  testId: string;
+  label: string;
+  view: PayloadView;
+  exact: string;
+  exactLanguage?: string;
+  maxRows: number;
+}) {
+  const [raw, setRaw] = useState(false);
+  // Text that is not JSON is shown as one section holding all of it, which the header already copies.
+  const whole = exactLanguage !== "json";
+  return (
+    <div data-testid={testId} className={BLOCK}>
+      <BlockHeader label={label}>
+        <RawToggle raw={raw} onToggle={() => setRaw((v) => !v)} />
+        <CopyMarkdownButton compact source={exact} label={`Copy ${label}`} />
+      </BlockHeader>
+      {raw ? (
+        <div className={CARD}>
+          <HighlightedBlock
+            bare
+            label={exactLanguage ?? "text"}
+            text={exact}
+            language={exactLanguage}
+            maxLines={maxRows}
+            unwrapFence={false}
+            copy={false}
+          />
+        </div>
+      ) : (
+        <Fold rows={cardRows(view, maxRows)} maxRows={maxRows * 3}>
+          <div className="flow-root">
+            {view.list && (
+              <div data-testid="payload-value" className={CARD}>
+                <ValueBody node={view.list} maxRows={maxRows} />
+              </div>
+            )}
+            {view.items.map((item) =>
+              item.kind === "value" ? (
+                <div key={entryKey(item.key, item.value)} data-testid="payload-value" className={CARD}>
+                  <BlockHeader label={item.label} />
+                  <ValueBody node={item.value} maxRows={maxRows} />
+                </div>
+              ) : (
+                <div key={entryKey(item.key)} data-testid="payload-section" className={CARD}>
+                  {/* The section caps its own line count; this fold only catches wrapped lines that run too tall. */}
+                  <Fold rows={0} maxRows={maxRows + 4}>
+                    <Section
+                      label={item.label}
+                      name={item.key}
+                      whole={whole}
+                      kind={item.kind}
+                      text={item.text}
+                      language={item.language}
+                      maxRows={maxRows}
+                    />
+                  </Fold>
+                </div>
+              ),
+            )}
+          </div>
+        </Fold>
+      )}
+    </div>
+  );
+}
+
+/** A tool's arguments, one card each. */
 export function ToolInputBlock({ rawText, omit }: { rawText: string; omit?: string }) {
-  const [raw, toggle] = useRawMode();
   const parsed = useMemo(() => {
     const hide = (k: string) => isAcpBookkeepingKey(k) || k === omit;
     let args: unknown;
@@ -339,48 +431,15 @@ export function ToolInputBlock({ rawText, omit }: { rawText: string; omit?: stri
     const shown = Object.fromEntries(entries.filter(([k]) => !hide(k)));
     // The recorded text as is, unless aoe's own keys have to come out of it.
     const exact = entries.some(([k]) => hide(k)) ? JSON.stringify(shown, null, 2) : rawText;
-    return { view: inputView(shown, hide), exact };
+    return { view: objectView(shown, hide), exact };
   }, [rawText, omit]);
   if (!parsed) return <RawBlock label="input" text={rawText} />;
   const { view, exact } = parsed;
-  if (view.fields.length === 0 && view.sections.length === 0) return null;
-  if (raw) {
-    return (
-      <div data-testid="tool-input" className={BLOCK}>
-        <HighlightedBlock
-          bare
-          label="input"
-          extra={toggle}
-          text={exact}
-          language="json"
-          maxLines={40}
-          unwrapFence={false}
-          copyLabel="Copy input"
-        />
-      </div>
-    );
-  }
-  return (
-    <div data-testid="tool-input" className={BLOCK}>
-      <BlockHeader label="input">
-        {toggle}
-        <CopyMarkdownButton compact source={exact} label="Copy input" />
-      </BlockHeader>
-      {view.fields.length > 0 && (
-        <div className={`px-3 pb-2 ${BODY_TEXT}`}>
-          <KeyValues entries={view.fields} />
-        </div>
-      )}
-      {view.sections.map((s) => (
-        <div key={s.key} data-testid="tool-input-section" className={DIVIDED}>
-          <Section label={s.key} kind={s.kind} text={s.text} language={s.language} maxRows={16} />
-        </div>
-      ))}
-    </div>
-  );
+  if (view.items.length === 0) return null;
+  return <PayloadBlock testId="tool-input" label="input" view={view} exact={exact} exactLanguage="json" maxRows={16} />;
 }
 
-/** Output as a tree for JSON, a coloured diff, plain text, or markdown for a tool that writes prose. */
+/** A tool's result: a JSON object laid out like the input, any other text as one card. */
 export function ToolOutputBlock({
   text,
   maxLines = 24,
@@ -390,23 +449,15 @@ export function ToolOutputBlock({
   maxLines?: number;
   prose?: boolean;
 }) {
-  const [raw, toggle] = useRawMode();
   const view = useMemo(() => outputView(text, prose), [text, prose]);
   return (
-    <div data-testid="tool-output" className={BLOCK}>
-      {raw ? (
-        <HighlightedBlock bare label="output" extra={toggle} text={text} maxLines={maxLines} unwrapFence={false} />
-      ) : view.kind === "tree" ? (
-        <>
-          <BlockHeader label="output">
-            {toggle}
-            <CopyMarkdownButton compact source={text} label="Copy output" />
-          </BlockHeader>
-          <TreeBody node={view.node} maxRows={maxLines} />
-        </>
-      ) : (
-        <Section label="output" kind={view.kind} text={view.text} maxRows={maxLines} extra={toggle} />
-      )}
-    </div>
+    <PayloadBlock
+      testId="tool-output"
+      label="output"
+      view={view}
+      exact={text}
+      exactLanguage={view.json ? "json" : undefined}
+      maxRows={maxLines}
+    />
   );
 }

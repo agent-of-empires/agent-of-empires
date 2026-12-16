@@ -1,7 +1,8 @@
 //! Plugin-scoped idempotency keys for `sessions.message.send`: a key is delivered at most once.
 //! A repeat waits on a delivery still in flight, and a finished one is replayed from the
 //! `plugin_events.db` table for [`KEY_TTL`], so it survives a daemon restart. A key whose write
-//! failed is held in memory and written with the next finished key.
+//! failed is held in memory and written again on a repeat of that key or the next finished
+//! key; a restart before that write succeeds loses it.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -150,11 +151,12 @@ impl MessageKeys {
             };
         }
         if let Some(kept) = inner.unsaved.get(&scope).filter(|k| k.at > now - ttl_ms()) {
-            return if kept.fingerprint == fingerprint {
-                Ok(Claim::Replay(kept.stored.clone()))
-            } else {
-                Err(conflict())
-            };
+            if kept.fingerprint != fingerprint {
+                return Err(conflict());
+            }
+            let stored = kept.stored.clone();
+            inner.write_held(&scope, now);
+            return Ok(Claim::Replay(stored));
         }
         let row = inner
             .conn
@@ -215,16 +217,33 @@ impl Inner {
             match persist(conn, scope, finished, now) {
                 Ok(()) => false,
                 Err(e) => {
-                    tracing::warn!(
-                        target: "plugin.automation",
-                        plugin = %scope.0,
-                        "message key write failed, held in memory until a later write: {e:#}"
-                    );
+                    warn_held(scope, &e);
                     true
                 }
             }
         });
     }
+
+    /// Retries only `scope`'s held key, so a repeat waits on one write at most.
+    fn write_held(&mut self, scope: &Scope, now: i64) {
+        let Some(finished) = self.unsaved.get(scope) else {
+            return;
+        };
+        match persist(&self.conn, scope, finished, now) {
+            Ok(()) => {
+                self.unsaved.remove(scope);
+            }
+            Err(e) => warn_held(scope, &e),
+        }
+    }
+}
+
+fn warn_held(scope: &Scope, e: &anyhow::Error) {
+    tracing::warn!(
+        target: "plugin.automation",
+        plugin = %scope.0,
+        "message key write failed, held in memory until a later write: {e:#}"
+    );
 }
 
 fn create_table(conn: &Connection) -> Result<()> {
@@ -424,29 +443,40 @@ mod tests {
     }
 
     #[test]
-    fn a_key_whose_write_failed_is_held_and_written_later() {
+    fn a_repeat_writes_only_its_own_held_key() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("e.db");
         let t0 = 1_000_000_000_000;
         let keys = MessageKeys::open(&db).unwrap();
-        let mut pending = new(keys.claim_at("p", "k", "s", "hi", t0));
+        let mut a = new(keys.claim_at("p", "a", "s", "hi", t0));
+        let mut b = new(keys.claim_at("p", "b", "s", "hi", t0));
         keys.inner
             .lock()
             .unwrap()
             .conn
             .execute_batch("DROP TABLE plugin_message_keys")
             .unwrap();
-        keys.finish_at(&mut pending, Stored::of(&sent()), true, t0);
+        keys.finish_at(&mut a, Stored::of(&sent()), true, t0);
+        keys.finish_at(&mut b, Stored::of(&sent()), true, t0);
         create_table(&keys.inner.lock().unwrap().conn).unwrap();
-        let out = replay(keys.claim_at("p", "k", "s", "hi", t0 + 1)).expect("held in memory");
+        let out = replay(keys.claim_at("p", "a", "s", "hi", t0 + 1)).expect("held in memory");
         assert!(out.replayed);
-
-        let mut pending = new(keys.claim_at("p", "next", "s", "hi", t0 + 1));
-        keys.finish_at(&mut pending, Stored::of(&sent()), true, t0 + 1);
+        let held: Vec<String> = keys
+            .inner
+            .lock()
+            .unwrap()
+            .unsaved
+            .keys()
+            .map(|(_, key)| key.clone())
+            .collect();
+        assert_eq!(
+            held,
+            vec!["b".to_string()],
+            "only the repeated key is written"
+        );
         drop(keys);
         let keys = MessageKeys::open(&db).unwrap();
-        replay(keys.claim_at("p", "k", "s", "hi", t0 + 2))
-            .expect("written with the next finished key");
+        replay(keys.claim_at("p", "a", "s", "hi", t0 + 2)).expect("written by the repeat");
     }
 
     #[tokio::test]

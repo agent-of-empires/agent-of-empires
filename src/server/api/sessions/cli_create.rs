@@ -209,9 +209,9 @@ pub(crate) fn resolve_offer_tool(
             .is_some_and(|command| !command.trim().is_empty())
         {
             explicit.to_owned()
-        } else if let Some(tool) = plugin_tool(explicit) {
-            tool
         } else if let Some(tool) = normalize_tool(explicit) {
+            tool
+        } else if let Some(tool) = plugin_tool(explicit) {
             tool
         } else {
             explicit.to_owned()
@@ -248,7 +248,7 @@ pub(crate) fn resolve_offer_tool(
 
 /// Whether a session in `path` is sandboxed when its caller did not say: the project's own
 /// setting, then the configured default, given an available runtime.
-pub(super) fn default_sandbox(profile: &str, path: &std::path::Path) -> Result<bool> {
+pub(crate) fn default_sandbox(profile: &str, path: &std::path::Path) -> Result<bool> {
     let config = crate::session::config::repo_config::resolve_config_with_repo(profile, path)?;
     let enabled = crate::session::projects::find_by_canonical_path_strict(profile, path)?
         .and_then(|project| project.overrides.sandbox_enabled)
@@ -444,8 +444,8 @@ fn resolve_host_creation(
     };
     let explicit_tool = !body.tool.trim().is_empty() || options.command.is_some();
     if let Some(command) = options.command.as_deref() {
-        body.tool = plugin_tool(command)
-            .or_else(|| normalize_tool(command))
+        body.tool = normalize_tool(command)
+            .or_else(|| plugin_tool(command))
             .with_context(|| unknown_tool(&format!("Unknown tool in command: {command}")))?;
         if command.trim().contains(' ')
             && body.command_override.is_empty()
@@ -477,9 +477,9 @@ fn resolve_host_creation(
                 );
             }
             body.tool = name.to_owned();
-        } else if let Some(tool) = plugin_tool(name) {
-            body.tool = tool;
         } else if let Some(tool) = normalize_tool(name) {
+            body.tool = tool;
+        } else if let Some(tool) = plugin_tool(name) {
             body.tool = tool;
         } else {
             anyhow::ensure!(
@@ -841,6 +841,60 @@ provider_versions = ["^18"]
             refused.contains("Supported built-in and configured custom agents:"),
             "{refused}"
         );
+    }
+
+    /// A built-in name stays built-in when a plugin command runs the same binary.
+    #[test]
+    #[serial_test::serial]
+    fn a_built_in_name_stays_built_in_when_a_plugin_command_runs_it() {
+        let home = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        crate::session::test_support::write_stub_adapter(bin.path(), "claude");
+        let path = std::env::join_paths(
+            std::iter::once(bin.path().to_path_buf()).chain(
+                std::env::var_os("PATH")
+                    .iter()
+                    .flat_map(std::env::split_paths),
+            ),
+        )
+        .unwrap();
+        let _path = crate::session::test_support::EnvGuard::set(&[("PATH", path)]);
+        crate::tmux::invalidate_agent_availability();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        crate::session::update_config(|config| {
+            config.acp.structured_view = crate::session::config::StructuredView::Terminal;
+        })
+        .unwrap();
+        let manifest = r#"id = "aoe.tui"
+name = "Acme TUI"
+version = "1.0.0"
+api_version = 44
+capabilities = ["session.integration"]
+[[agent_integrations]]
+tool = "acme-tui"
+command = "claude --settings acme.json"
+provider_versions = [">=1.0.0"]
+"#;
+        crate::session::test_support::install_agent_plugin("aoe.tui", manifest);
+        let resolve = |tool: &str, command: Option<&str>| {
+            let body: CreateSessionBody = serde_json::from_value(serde_json::json!({
+                "path": home.path(),
+                "tool": tool,
+                "cli": { "command": command },
+            }))
+            .unwrap();
+            resolve_host_creation(body, Default::default(), None, None, "default")
+                .expect("tool resolves")
+                .0
+                .tool
+        };
+        assert_eq!(resolve("claude", None), "claude");
+        assert_eq!(resolve("", Some("claude --settings acme.json")), "claude");
+        assert_eq!(resolve("acme-tui", None), "acme-tui");
+        let config = crate::session::config::Config::default();
+        assert_eq!(resolve_offer_tool("claude", None, &config), "claude");
+        assert_eq!(resolve_offer_tool("acme-tui", None, &config), "acme-tui");
     }
 
     /// Sets the sandbox default and registers `repo` with a project setting.

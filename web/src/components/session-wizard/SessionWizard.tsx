@@ -555,6 +555,7 @@ export function SessionWizard({
   const backgroundRef = useRef(false);
   const unmountedRef = useRef(false);
   const approvingRef = useRef(false);
+  const extensionDecisionPendingRef = useRef(false);
   const { keyboardHeight } = useMobileKeyboard();
 
   // Launch-command preview maps, derived from the settings already fetched.
@@ -1349,29 +1350,34 @@ export function SessionWizard({
   /** Sends the offer answer to the Daemon, then creates the session whatever the answer. */
   const handleExtensionOfferDecision = async (install: boolean): Promise<boolean | void> => {
     const pending = extensionOffer;
-    if (!pending) return;
-    setExtensionOfferNotice(null);
-    const result = await decideAgentExtension({
-      plugin_id: pending.offer.plugin_id,
-      plugin_version: pending.offer.plugin_version,
-      tool: pending.offer.tool,
-      profile: pending.body.profile ?? "",
-      path: pending.body.path,
-      targets: pending.offer.targets,
-      action: install ? "install" : "skip",
-    });
-    if (!result.ok && result.code === "elevation_required") {
-      setExtensionOfferNotice("Confirm your passphrase, then try again.");
-      return false;
+    if (!pending || extensionDecisionPendingRef.current) return false;
+    extensionDecisionPendingRef.current = true;
+    try {
+      setExtensionOfferNotice(null);
+      const result = await decideAgentExtension({
+        plugin_id: pending.offer.plugin_id,
+        plugin_version: pending.offer.plugin_version,
+        tool: pending.offer.tool,
+        profile: pending.body.profile ?? "",
+        path: pending.body.path,
+        targets: pending.offer.targets,
+        action: install ? "install" : "skip",
+      });
+      if (!result.ok && result.code === "elevation_required" && install) {
+        setExtensionOfferNotice("Confirm your passphrase, then try again.");
+        return false;
+      }
+      setExtensionOffer(null);
+      setExtensionOfferNotice(null);
+      if (!result.ok && (!install ? result.code !== "elevation_required" : true)) {
+        toastBus.handler?.error(
+          `Companion extension not ${install ? "installed" : "saved"}: ${result.message ?? "Unknown error"}`,
+        );
+      }
+      await runCreate(pending.body, pending.body.tool, undefined, pending.sent);
+    } finally {
+      extensionDecisionPendingRef.current = false;
     }
-    setExtensionOffer(null);
-    setExtensionOfferNotice(null);
-    if (!result.ok) {
-      toastBus.handler?.error(
-        `Companion extension not ${install ? "installed" : "saved"}: ${result.message ?? "Unknown error"}`,
-      );
-    }
-    await runCreate(pending.body, pending.body.tool, undefined, pending.sent);
   };
 
   const handleHooksTrustConfirm = async () => {

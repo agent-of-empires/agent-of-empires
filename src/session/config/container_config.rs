@@ -1421,11 +1421,11 @@ pub(crate) fn sandbox_config_mount(
     let mount = AGENT_CONFIG_MOUNTS
         .iter()
         .find(|mount| mount.tool_name == agent.name)?;
-    Some((
-        dirs::home_dir()?.join(mount.host_rel),
-        mount.copy_files,
-        mount.copy_dirs,
-    ))
+    let home = dirs::home_dir()?;
+    let host_root = session_config
+        .agent_config_dir_for(tool, &home)
+        .unwrap_or_else(|| home.join(mount.host_rel));
+    Some((host_root, mount.copy_files, mount.copy_dirs))
 }
 
 /// Whether a sandboxed session for `tool` seeds and mounts an agent config

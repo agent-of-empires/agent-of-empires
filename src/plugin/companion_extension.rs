@@ -14,7 +14,8 @@ use aoe_plugin_api::agent_integration::AgentExtensionDeclaration;
 
 const RECORD_SCHEMA_VERSION: u32 = 1;
 
-/// The user's answer, recorded per plugin and tool so the offer is not repeated.
+/// The user's answer, recorded per plugin, tool and resolved config directory so
+/// the offer is not repeated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Choice {
@@ -168,6 +169,9 @@ struct Record {
     /// uninstall needs no manifest.
     config_dir: PathBuf,
     choice: Choice,
+    /// False while a failed write left only part of the declaration in place.
+    #[serde(default)]
+    incomplete: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     files: Vec<RecordedFile>,
 }
@@ -185,7 +189,6 @@ impl Record {
         self.config_dir == config_dir && self.files.iter().any(|file| file.target == target)
     }
 
-    /// The last directory the user answered about.
     /// Whether AoE wrote `target` in this exact directory and it still holds
     /// exactly what it wrote.
     fn owns(&self, config_dir: &Path, target: &str, contents: &[u8]) -> bool {
@@ -355,6 +358,7 @@ pub fn decided(extension: &Extension) -> Result<Option<State>> {
     };
     Ok(Some(match record.choice {
         Choice::Skipped => State::Skipped,
+        Choice::Installed if record.incomplete => State::UpdateAvailable,
         Choice::Installed if record.plugin_version == extension.plugin_version => State::Installed,
         Choice::Installed if same_contents(&record, extension) => State::Installed,
         Choice::Installed => State::UpdateAvailable,
@@ -549,7 +553,9 @@ pub fn install(extension: &Extension) -> Result<()> {
                 }
             }
             if !kept.is_empty() {
-                save_record(&record_for(extension, Choice::Installed, kept))?;
+                let mut record = record_for(extension, Choice::Installed, kept);
+                record.incomplete = true;
+                save_record(&record)?;
             }
             return Err(error).with_context(|| {
                 format!("writing {}", extension.host_path(&file.target).display())
@@ -572,6 +578,7 @@ fn record_for(extension: &Extension, choice: Choice, files: Vec<RecordedFile>) -
         tool: extension.tool.clone(),
         config_dir: extension.config_dir.clone(),
         choice,
+        incomplete: false,
         files,
     }
 }

@@ -423,10 +423,20 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         host_path(args.path.as_deref(), local)?
     };
     let mut inherited_tool = None;
+    let mut offer_sandbox = if args.sandbox || args.sandbox_image.is_some() {
+        Some(true)
+    } else if args.no_sandbox {
+        Some(false)
+    } else {
+        None
+    };
     if let Some(source) = args.fork_from.as_deref() {
         let row = select_source(&rows, &profile, source)?;
         path = row.project_path.clone();
         inherited_tool = Some(row.tool.clone());
+        if offer_sandbox.is_none() {
+            offer_sandbox = Some(row.is_sandboxed);
+        }
     }
     let mut title = args.title.as_deref().map(str::trim).map(str::to_owned);
     let review = client
@@ -478,13 +488,17 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         false
     };
     if args.interactive {
-        let tool = args.tool.clone().unwrap_or_default();
+        let tool = args
+            .tool
+            .clone()
+            .or_else(|| args.command.clone())
+            .unwrap_or_default();
         prompt_companion_extension(
             &client,
             &profile,
             &path,
             &tool,
-            sandbox,
+            offer_sandbox,
             inherited_tool.as_deref(),
         )
         .await?;
@@ -761,7 +775,7 @@ async fn prompt_companion_extension(
     profile: &str,
     path: &str,
     tool: &str,
-    sandbox: bool,
+    sandbox: Option<bool>,
     inherited_tool: Option<&str>,
 ) -> Result<()> {
     use std::io::Write;
