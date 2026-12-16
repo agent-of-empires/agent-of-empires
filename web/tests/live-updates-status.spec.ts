@@ -1,6 +1,6 @@
 import type { Page, WebSocketRoute } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
-import { mockStaticApis } from "./helpers/apiMocks";
+import { mockSessionShellApis, mockStaticApis } from "./helpers/apiMocks";
 import { mockSessionsList, sessionResponse } from "./helpers/sessions";
 import { DELAYED_AFTER_MS } from "../src/hooks/useLiveUpdatesStatus";
 
@@ -124,6 +124,96 @@ test.describe("Live updates delayed", () => {
     const dismissedAt = stream.dials;
     await expect.poll(() => stream.dials, { timeout: SHOWN_WITHIN }).toBeGreaterThan(dismissedAt);
     await expect(status).toHaveCount(0);
+  });
+
+  const BOARD = {
+    plugin_id: "acme.kit",
+    id: "board",
+    title: "Quarterly release planning board for every team",
+    icon: "kanban",
+    url: "/api/plugins/acme.kit/pages/board",
+    capabilities: ["session.read"],
+    split_view: true,
+  };
+  for (const { name, url, controls } of [
+    { name: "Settings, opened while it shows,", url: "/", controls: [] },
+    {
+      name: "a plugin page with a Session in the split",
+      url: "/plugins/acme.kit/board?session=s-1",
+      controls: ["Split view", "Toggle terminal pane", "Panes"],
+    },
+  ]) {
+    test(`${name} keeps its header controls beside the status, a dot below 1024px`, async ({ page }) => {
+      await page.setViewportSize({ width: url === "/" ? 768 : 1024, height: 800 });
+      // First, as it also answers the status stream.
+      await mockSessionShellApis(page);
+      await streamRefused(page, [sessionResponse({ id: "s-1", title: "alpha", project_path: "/repo" })]);
+      await page.route("**/api/plugins/ui-state", (r) =>
+        r.fulfill({ json: { entries: [], notifications: [], pages: [BOARD] } }),
+      );
+      await page.route(`**${BOARD.url}/ticket`, (r) => r.fulfill({ status: 204 }));
+      await page.route(`**${BOARD.url}`, (r) => r.fulfill({ contentType: "text/html", body: "<p>board</p>" }));
+      await page.addInitScript(() => {
+        if (window.origin !== "null") localStorage.setItem("aoe-plugin-page-split:acme.kit/board", "true");
+      });
+      await page.goto(url);
+      const header = page.getByRole("banner");
+      const dot = header.getByRole("button", { name: TEXT });
+      await expect(header.getByText(TEXT)).toBeVisible({ timeout: SHOWN_WITHIN });
+      if (url === "/") await page.getByRole("button", { name: "Settings", exact: true }).click();
+      for (const width of [768, 1023, 1024, 768]) {
+        await page.setViewportSize({ width, height: 800 });
+        const status = width < 1024 ? dot : header.getByRole("button", { name: "Dismiss" });
+        const named = ["Back", ...controls, "More options"].map((n) =>
+          header.getByRole("button", { name: n, exact: true }),
+        );
+        for (const control of [...named, status]) {
+          await expect(control, `at ${width}px`).toBeInViewport({ ratio: 1 });
+          // Checks that nothing covers it.
+          await control.click({ trial: true });
+        }
+      }
+      await dot.click();
+      const popover = page.getByRole("dialog", { name: TEXT });
+      await expect(popover).toBeInViewport({ ratio: 1 });
+      await popover.getByRole("button", { name: "Dismiss" }).click();
+      await expect(dot).toHaveCount(0);
+    });
+  }
+
+  test("on a full page, focus follows the status between its notice and its dot, and stays put elsewhere", async ({
+    page,
+  }) => {
+    const narrow = () => page.setViewportSize({ width: 1023, height: 800 });
+    const widen = () => page.setViewportSize({ width: 1024, height: 800 });
+    await widen();
+    await streamRefused(page);
+    await page.goto("/settings");
+    const header = page.getByRole("banner");
+    const reconnect = header.getByRole("button", { name: "Reconnect" });
+    const dot = header.getByRole("button", { name: TEXT });
+    const more = header.getByRole("button", { name: "More options" });
+    await expect(reconnect).toBeVisible({ timeout: SHOWN_WITHIN });
+
+    await reconnect.focus();
+    await narrow();
+    await expect(dot).toBeFocused();
+    await widen();
+    await expect(reconnect).toBeFocused();
+
+    await narrow();
+    await dot.press("Enter");
+    await page.getByRole("dialog", { name: TEXT }).getByRole("button", { name: "Dismiss" }).focus();
+    await widen();
+    await expect(reconnect).toBeFocused();
+
+    await more.focus();
+    await narrow();
+    await expect(dot).toBeVisible();
+    await expect(more).toBeFocused();
+    await widen();
+    await expect(reconnect).toBeVisible();
+    await expect(more).toBeFocused();
   });
 
   test("a phone shows a dot named for the status, which opens Reconnect and Dismiss", async ({ page }) => {

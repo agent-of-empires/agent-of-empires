@@ -3226,10 +3226,11 @@ function AppContent({
               )}
               {!phoneDrawer && (
                 // A phone's Settings and header plugin pages head themselves. A sidebar page uses the session header.
+                // Hidden here, not by a media query, which would drop a focused Back's focus before it can be handed on.
                 <div
                   className={
-                    showSettings || (pluginPageMatch && !sidebarPluginPage && !pluginPagesPending)
-                      ? "max-md:hidden"
+                    singlePane && (showSettings || (pluginPageMatch && !sidebarPluginPage && !pluginPagesPending))
+                      ? "hidden"
                       : undefined
                   }
                 >

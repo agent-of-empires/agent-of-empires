@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { SettingsFieldDescriptor } from "../../../lib/types";
 import {
   DefaultToolWidget,
@@ -20,7 +20,9 @@ const fetchThemes = vi.fn(() =>
     { name: "light", label: "Light" },
   ]),
 );
+const fetchResolvedTheme = vi.fn((_name: string): Promise<unknown> => Promise.resolve(null));
 const dispatchThemePickerChanged = vi.fn();
+let painted: { name: string } | null = null;
 const agent = (name: string, installed: boolean, oneshot_capable: boolean) => ({
   name,
   kind: "builtin" as const,
@@ -45,17 +47,21 @@ const fetchAgents = vi.fn(() =>
 vi.mock("../../../lib/api", () => ({
   fetchThemes: () => fetchThemes(),
   fetchAgents: () => fetchAgents(),
+  fetchResolvedTheme: (name: string) => fetchResolvedTheme(name),
 }));
 vi.mock("../../../hooks/useResolvedTheme", () => ({
   dispatchThemePickerChanged: (t?: string) => dispatchThemePickerChanged(t),
+  useCurrentTheme: () => painted,
 }));
 
 beforeEach(() => {
   vi.clearAllMocks();
+  fetchResolvedTheme.mockImplementation(() => Promise.resolve(null));
+  painted = null;
 });
 
-function mount(Widget: (p: CustomWidgetProps) => React.ReactElement, label: string, value: unknown, ok = true) {
-  const save = vi.fn(() => Promise.resolve(ok));
+function mount(Widget: (p: CustomWidgetProps) => React.ReactElement, label: string, value: unknown) {
+  const save = vi.fn(() => Promise.resolve(true));
   const descriptor = {
     section: "x",
     field: "f",
@@ -120,17 +126,40 @@ it("LoggingTargetsWidget exposes the v058 and v061 migration targets and saves t
 });
 
 describe("ThemeNameWidget", () => {
-  it.each([
-    [true, 1],
-    [false, 0],
-  ])("repaints only when the save succeeds (%s)", async (ok, repaints) => {
-    const { save } = mount(ThemeNameWidget, "Theme", "dark", ok);
-    // Options show labels and save names.
-    await screen.findByText("Light");
-    fireEvent.change(screen.getByRole("combobox", { name: "Theme" }), { target: { value: "light" } });
-    expect(save).toHaveBeenCalledWith("light");
-    await Promise.resolve();
-    await waitFor(() => expect(dispatchThemePickerChanged).toHaveBeenCalledTimes(repaints));
+  it("repaints only for a pick whose save succeeds", async () => {
+    const { save } = mount(ThemeNameWidget, "Theme", "");
+    save.mockResolvedValueOnce(false);
+    // Swatches show labels and save names.
+    fireEvent.click(await screen.findByRole("radio", { name: "Light" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Dark" }));
+    expect(save.mock.calls).toEqual([["light"], ["dark"]]);
+    // Both saves settle in pick order, so the rejected pick has had its turn once the accepted one repaints.
+    await waitFor(() => expect(dispatchThemePickerChanged).toHaveBeenCalledWith("dark"));
+    expect(dispatchThemePickerChanged.mock.calls).toEqual([["dark"]]);
+  });
+
+  it("shows a palette changed under the same name (a plugin update) after leaving Theme and coming back", async () => {
+    const palette = (background: string) => ({
+      web: { cssVars: { "--color-surface-900": background, "--color-brand-500": "#ff8800" } },
+    });
+    const bg = () =>
+      document.querySelector<HTMLElement>('[data-theme-swatch="dark"]')?.style.getPropertyValue("--swatch-bg");
+    fetchResolvedTheme.mockImplementation(() => Promise.resolve(palette("#111111")));
+    mount(ThemeNameWidget, "Theme", "");
+    await waitFor(() => expect(bg()).toBe("#111111"));
+    cleanup();
+
+    fetchResolvedTheme.mockImplementation(() => Promise.resolve(palette("#222222")));
+    mount(ThemeNameWidget, "Theme", "");
+    await waitFor(() => expect(bg()).toBe("#222222"));
+    expect(fetchResolvedTheme.mock.calls.filter(([n]) => n === "dark")).toHaveLength(2);
+  });
+
+  it("checks the painted theme until one is picked", async () => {
+    painted = { name: "light" };
+    mount(ThemeNameWidget, "Theme", "");
+    expect((await screen.findByRole("radio", { name: "Light" })).getAttribute("aria-checked")).toBe("true");
+    expect(screen.getByRole("radio", { name: "Dark" }).getAttribute("aria-checked")).toBe("false");
   });
 });
 

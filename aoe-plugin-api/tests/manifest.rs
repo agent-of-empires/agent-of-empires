@@ -373,7 +373,7 @@ fn agent_launch_env_accepts_only_declared_template_variables() {
 }
 
 #[test]
-fn an_extension_declares_relative_files_and_only_from_api_44() {
+fn an_extension_declares_relative_files_and_only_from_api_46() {
     let manifest = |extension: &str| {
         format!(
             "[[agent_integrations]]\ntool = \"session-agent\"\ncommand = \"session-agent\"\n{extension}"
@@ -388,10 +388,10 @@ fn an_extension_declares_relative_files_and_only_from_api_44() {
         format!("[agent_integrations.extension]\nconfig_dir = \"{config_dir}\"\n{files}")
     };
 
-    // At least one file: an otherwise valid API-44 manifest cannot declare the
+    // At least one file: an otherwise valid API-46 manifest cannot declare the
     // table with an explicit empty list.
     let empty = format!(
-        "id = \"dev.example.extension\"\nname = \"Extension\"\nversion = \"0.1.0\"\napi_version = 44\n\n{}",
+        "id = \"dev.example.extension\"\nname = \"Extension\"\nversion = \"0.1.0\"\napi_version = 46\n\n{}",
         manifest(&declared(".agent", "files = []\n"))
     );
     let error = PluginManifest::from_toml_str(&empty)
@@ -400,7 +400,7 @@ fn an_extension_declares_relative_files_and_only_from_api_44() {
     assert!(error.contains("1 to 16 files"), "{error}");
 
     let parsed = parse(
-        44,
+        46,
         &manifest(&declared(".agent", &file("ext/a.js", "extensions/a.js"))),
     );
     assert_eq!(
@@ -413,9 +413,9 @@ fn an_extension_declares_relative_files_and_only_from_api_44() {
         1
     );
 
-    // The table belongs to schema 44.
+    // The table belongs to schema 46.
     assert!(!invalid(
-        43,
+        45,
         &manifest(&declared(".agent", &file("ext/a.js", "extensions/a.js")))
     )
     .is_empty());
@@ -462,7 +462,7 @@ fn an_extension_declares_relative_files_and_only_from_api_44() {
             ),
         ),
     ] {
-        let errors = invalid(44, &manifest(&bad));
+        let errors = invalid(46, &manifest(&bad));
         assert!(
             errors.iter().any(|error| error.contains("extension")),
             "{bad:?}: {errors:?}"
