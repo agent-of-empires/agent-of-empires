@@ -1509,10 +1509,10 @@ pub async fn summarize_session(
     tracing::info!(target: "session.lifecycle", session = %id, "summary requested");
     state.runtime.work.spawn(
         "server.conversation_summary",
-        crate::session::conversation_summary::try_conversation_summary(
+        crate::server::conversation_summary::try_conversation_summary(
             state.clone(),
             id,
-            crate::session::conversation_summary::SummaryTrigger::Manual,
+            crate::server::conversation_summary::SummaryTrigger::Manual,
         ),
     );
     StatusCode::ACCEPTED.into_response()

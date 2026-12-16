@@ -13,6 +13,7 @@ pub(crate) mod assets;
 pub(crate) mod attach_project;
 pub mod auth;
 pub mod callback;
+pub(crate) mod conversation_summary;
 pub(crate) mod create_progress;
 pub(crate) mod disk_watch;
 pub mod exposure_auth;

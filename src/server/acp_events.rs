@@ -670,7 +670,7 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
                 .summary_inflight
                 .lock()
                 .expect("summary_inflight poisoned");
-            crate::session::conversation_summary::should_trigger_summary(
+            crate::server::conversation_summary::should_trigger_summary(
                 frame.event.as_ref(),
                 &frame.session_id,
                 &inflight,
@@ -683,10 +683,10 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
                 .runtime
                 .work
                 .spawn("server.acp_event_effect", async move {
-                    crate::session::conversation_summary::try_conversation_summary(
+                    crate::server::conversation_summary::try_conversation_summary(
                         state_for_summary,
                         session_id,
-                        crate::session::conversation_summary::SummaryTrigger::Auto,
+                        crate::server::conversation_summary::SummaryTrigger::Auto,
                     )
                     .await;
                 });
