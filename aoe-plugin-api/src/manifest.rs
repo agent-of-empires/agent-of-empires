@@ -2386,8 +2386,8 @@ impl PluginManifest {
                 format!("agent_integrations[{i}].detection.pane requires api_version >= 39"),
             );
             check(
-                self.api_version >= 44 || integration.extension.is_none(),
-                format!("agent_integrations[{i}].extension requires api_version >= 44"),
+                self.api_version >= 46 || integration.extension.is_none(),
+                format!("agent_integrations[{i}].extension requires api_version >= 46"),
             );
             if let Some(profile) = &integration.profile {
                 check(
@@ -2709,13 +2709,13 @@ impl PluginManifest {
                 "the session.transcript.read capability requires api_version >= 32".into(),
             );
         }
-        if self.api_version < 44 {
+        if self.api_version < 47 {
             check(
                 !self
                     .capabilities
                     .iter()
                     .any(|c| c.as_str() == "session.transcript.provide"),
-                "the session.transcript.provide capability requires api_version >= 44".into(),
+                "the session.transcript.provide capability requires api_version >= 47".into(),
             );
         }
         if self.api_version < 20 {

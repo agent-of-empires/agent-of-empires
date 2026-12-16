@@ -272,7 +272,66 @@ pub fn catalog<'a, 'b, 'c>(
     builtin_names: impl IntoIterator<Item = &'b str>,
     custom_names: impl IntoIterator<Item = &'c str>,
 ) -> Vec<PluginAgent<'a>> {
-    let candidates = registry.active().flat_map(|plugin| {
+    unique_candidates(
+        plugin_agents(registry.active()),
+        builtin_names,
+        custom_names,
+    )
+}
+
+/// [`catalog`] as it would be without the hold [`super::LoadedPlugin::held_by_remote`] describes.
+fn lifted_catalog<'a, 'b, 'c>(
+    registry: &'a super::PluginRegistry,
+    builtin_names: impl IntoIterator<Item = &'b str>,
+    custom_names: impl IntoIterator<Item = &'c str>,
+) -> Vec<PluginAgent<'a>> {
+    let lifted = registry
+        .all()
+        .iter()
+        .filter(|plugin| plugin.active() || plugin.held_by_remote());
+    unique_candidates(plugin_agents(lifted), builtin_names, custom_names)
+}
+
+fn held_by_remote(registry: &super::PluginRegistry, agent: &PluginAgent<'_>) -> bool {
+    registry
+        .get(agent.plugin)
+        .is_some_and(super::LoadedPlugin::held_by_remote)
+}
+
+/// The held agents lifting the hold would make runnable, so a tool an active plugin also
+/// declares, which would then collide, is left out.
+pub fn remote_held_catalog<'a, 'b, 'c>(
+    registry: &'a super::PluginRegistry,
+    builtin_names: impl IntoIterator<Item = &'b str>,
+    custom_names: impl IntoIterator<Item = &'c str>,
+) -> Vec<PluginAgent<'a>> {
+    let mut agents = lifted_catalog(registry, builtin_names, custom_names);
+    agents.retain(|agent| held_by_remote(registry, agent));
+    agents
+}
+
+/// Why `agent` cannot run here, for a create that names it and for the agent list.
+pub fn remote_held_reason(agent: &PluginAgent<'_>) -> String {
+    // Only a featured-verified release may claim a reserved id, so `--dev` is its only install.
+    let reserved =
+        aoe_plugin_api::PluginId::new(agent.plugin).is_ok_and(|id| id.is_reserved_namespace());
+    format!(
+        "{} comes from dev plugin {}, which stays inactive while this Daemon is exposed with \
+         `aoe serve --remote`. Restart the Daemon without --remote{}.",
+        agent.tool,
+        agent.plugin,
+        if reserved {
+            ""
+        } else {
+            ", or install the plugin without --dev"
+        }
+    )
+}
+
+fn plugin_agents<'a>(
+    plugins: impl Iterator<Item = &'a super::LoadedPlugin>,
+) -> impl Iterator<Item = PluginAgent<'a>> {
+    plugins.flat_map(|plugin| {
         plugin
             .manifest
             .agent_integrations
@@ -287,15 +346,42 @@ pub fn catalog<'a, 'b, 'c>(
                     icon: entry.icon.as_deref(),
                 })
             })
-    });
-    unique_candidates(candidates, builtin_names, custom_names)
+    })
 }
 
+/// The plugin tool `command` names: a tool's own name wins over another tool's command or alias.
+/// `Err` carries the reason when that tool is held by remote exposure, and only when `command`
+/// would mean it with the hold lifted, so following the reason always selects it.
 pub(crate) fn resolve_declared_tool<'a>(
     registry: &super::PluginRegistry,
     command: &str,
-    custom_names: impl IntoIterator<Item = &'a str>,
-) -> Option<String> {
+    custom_names: impl IntoIterator<Item = &'a str> + Clone,
+) -> Result<String, Option<String>> {
+    let builtins = crate::agents::builtin_tool_names;
+    let active = catalog(registry, builtins(), custom_names.clone());
+    let lifted = lifted_catalog(registry, builtins(), custom_names);
+    let named = |agents: &[PluginAgent<'_>]| agents.iter().any(|agent| agent.tool == command);
+    if named(&active) {
+        return Ok(command.to_owned());
+    }
+    if !named(&lifted) {
+        if let Some(agent) = resolve_among(registry, active, command) {
+            return Ok(agent.tool.to_owned());
+        }
+    }
+    Err(resolve_among(registry, lifted, command)
+        .filter(|agent| held_by_remote(registry, agent))
+        .map(|agent| remote_held_reason(&agent)))
+}
+
+fn resolve_among<'r>(
+    registry: &'r super::PluginRegistry,
+    candidates: Vec<PluginAgent<'r>>,
+    command: &str,
+) -> Option<PluginAgent<'r>> {
+    if let Some(named) = candidates.iter().find(|agent| agent.tool == command) {
+        return Some(*named);
+    }
     let words = shell_words::split(command).ok()?;
     let prefix = aoe_plugin_api::agent_integration::launch_prefix(command);
     let executable = prefix
@@ -303,9 +389,9 @@ pub(crate) fn resolve_declared_tool<'a>(
         .and_then(|(words, _)| words.last().copied())
         .or_else(|| words.first().map(String::as_str))?;
     let basename = std::path::Path::new(executable).file_name()?.to_str()?;
-    let mut best: Option<(&str, usize)> = None;
+    let mut best: Option<(PluginAgent<'r>, usize)> = None;
     let mut ambiguous = false;
-    for candidate in catalog(registry, crate::agents::builtin_tool_names(), custom_names) {
+    for candidate in candidates {
         let plugin = registry.get(candidate.plugin)?;
         let entry = plugin
             .manifest
@@ -330,14 +416,14 @@ pub(crate) fn resolve_declared_tool<'a>(
             }
             match best {
                 None => {
-                    best = Some((candidate.tool, token.len()));
+                    best = Some((candidate, token.len()));
                     ambiguous = false;
                 }
                 Some((_, length)) if token.len() > length => {
-                    best = Some((candidate.tool, token.len()));
+                    best = Some((candidate, token.len()));
                     ambiguous = false;
                 }
-                Some((name, length)) if token.len() == length && name != candidate.tool => {
+                Some((agent, length)) if token.len() == length && agent.tool != candidate.tool => {
                     ambiguous = true
                 }
                 _ => {}
@@ -347,7 +433,7 @@ pub(crate) fn resolve_declared_tool<'a>(
     if ambiguous {
         None
     } else {
-        best.map(|(tool, _)| tool.to_owned())
+        best.map(|(agent, _)| agent)
     }
 }
 
@@ -2311,6 +2397,207 @@ pub fn prompt_nonce(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a name resolves to under remote exposure and, once it ends, on the same Daemon. The
+    /// hold is named only when the name would then mean that agent.
+    #[test]
+    #[serial_test::serial]
+    fn a_remote_hold_is_named_only_for_the_agent_the_name_means_without_it() {
+        use super::super::registry::ValidationState;
+        const DEV: bool = true;
+        const LIVE: bool = false;
+        // (dev, tool, command, alias)
+        type Declared = (bool, &'static str, &'static str, &'static str);
+        type Case = (
+            &'static [Declared],
+            &'static [&'static str],
+            &'static str,
+            Result<&'static str, Option<&'static str>>,
+            Option<&'static str>,
+        );
+        const ONE_HELD: &[Declared] = &[(DEV, "zzone", "zzrun", "zzalias")];
+        const HELD_NAME_IS_LIVE_COMMAND: &[Declared] =
+            &[(DEV, "zzone", "zzrun", ""), (LIVE, "zztwo", "zzone", "")];
+        const SAME_TOOL: &[Declared] =
+            &[(LIVE, "zzone", "zzlive", ""), (DEV, "zzone", "zzheld", "")];
+        // (plugins, custom agents, name, under exposure, without it); `Err(Some)` is a hold.
+        let cases: &[Case] = &[
+            (ONE_HELD, &[], "zzone", Err(Some("zzone")), Some("zzone")),
+            (ONE_HELD, &[], "ZZONE", Err(Some("zzone")), Some("zzone")),
+            (ONE_HELD, &[], "zzrun", Err(Some("zzone")), Some("zzone")),
+            (ONE_HELD, &[], "zzalias", Err(Some("zzone")), Some("zzone")),
+            (
+                ONE_HELD,
+                &[],
+                "/opt/zzrun --flag",
+                Err(Some("zzone")),
+                Some("zzone"),
+            ),
+            (ONE_HELD, &[], "zznone", Err(None), None),
+            // A custom agent owns the name, so the plugin's agent never runs.
+            (ONE_HELD, &["zzone"], "zzrun", Err(None), None),
+            // As does a built-in whose name the tool contains.
+            (
+                &[(DEV, "my-claude", "zzrun", "")],
+                &[],
+                "zzrun",
+                Err(None),
+                None,
+            ),
+            // A held tool's name is another tool's command, held or active.
+            (
+                &[(DEV, "zzone", "zzrun", ""), (DEV, "zztwo", "zzone", "")],
+                &[],
+                "zzone",
+                Err(Some("zzone")),
+                Some("zzone"),
+            ),
+            (
+                HELD_NAME_IS_LIVE_COMMAND,
+                &[],
+                "zzone",
+                Err(Some("zzone")),
+                Some("zzone"),
+            ),
+            // An active tool's name is a held tool's command.
+            (
+                &[(LIVE, "zzone", "zzrun", ""), (DEV, "zztwo", "zzone", "")],
+                &[],
+                "zzone",
+                Ok("zzone"),
+                Some("zzone"),
+            ),
+            // One command shared by two held, one active and one held, two active and one held.
+            (
+                &[(DEV, "zzone", "zzrun", ""), (DEV, "zztwo", "zzrun", "")],
+                &[],
+                "zzrun",
+                Err(None),
+                None,
+            ),
+            (
+                &[(LIVE, "zzone", "zzrun", ""), (DEV, "zztwo", "zzrun", "")],
+                &[],
+                "zzrun",
+                Ok("zzone"),
+                None,
+            ),
+            (
+                &[
+                    (LIVE, "zzone", "zzrun", ""),
+                    (LIVE, "zztwo", "zzrun", ""),
+                    (DEV, "zzthree", "zzrun", ""),
+                ],
+                &[],
+                "zzrun",
+                Err(None),
+                None,
+            ),
+            // One command and another tool's alias.
+            (
+                &[
+                    (DEV, "zzone", "zzrun", ""),
+                    (DEV, "zztwo", "zzown", "zzrun"),
+                ],
+                &[],
+                "zzrun",
+                Err(None),
+                None,
+            ),
+            // One tool declared twice: both drop out once both are active.
+            (
+                &[(DEV, "zzone", "zzrun", ""), (DEV, "zzone", "zzown", "")],
+                &[],
+                "zzone",
+                Err(None),
+                None,
+            ),
+            (SAME_TOOL, &[], "zzone", Ok("zzone"), None),
+            (SAME_TOOL, &[], "zzheld", Err(None), None),
+            // Without the hold the collision drops `zztwo`, which leaves an active agent.
+            (
+                &[
+                    (LIVE, "zzone", "zzrun", ""),
+                    (LIVE, "zztwo", "zzrun", ""),
+                    (DEV, "zztwo", "zzheld", ""),
+                ],
+                &[],
+                "zzrun",
+                Err(None),
+                Some("zzone"),
+            ),
+        ];
+        for (plugins, custom, name, exposed, local) in cases {
+            let plugins: Vec<_> = plugins
+                .iter()
+                .enumerate()
+                .map(|(index, (dev, tool, command, alias))| {
+                    let launch = if alias.is_empty() {
+                        String::new()
+                    } else {
+                        format!("[agent_integrations.launch]\naliases = [\"{alias}\"]\n")
+                    };
+                    let manifest = format!(
+                        "id = \"acme.zz{index}\"\nname = \"Z\"\nversion = \"0.1.0\"\n\
+                         api_version = 21\n[[agent_integrations]]\ntool = \"{tool}\"\n\
+                         command = \"{command}\"\n{launch}"
+                    );
+                    super::super::LoadedPlugin {
+                        manifest: toml::from_str(&manifest).unwrap(),
+                        enabled: true,
+                        trust: aoe_plugin_api::TrustLevel::Community,
+                        validation: if *dev {
+                            ValidationState::Dev
+                        } else {
+                            ValidationState::Local
+                        },
+                        source: None,
+                        dir: None,
+                        manifest_hash: String::new(),
+                        granted: true,
+                    }
+                })
+                .collect();
+            let tools: Vec<_> = plugins
+                .iter()
+                .map(|plugin| plugin.manifest.agent_integrations[0].tool.clone())
+                .collect();
+            let registry = super::super::PluginRegistry::from_test_plugins(plugins);
+            let resolve = || resolve_declared_tool(&registry, name, custom.iter().copied());
+            let case = format!("{name} among {tools:?}, custom {custom:?}");
+            {
+                let _remote = crate::plugin::RemoteExposureGuard::new();
+                match (resolve(), exposed) {
+                    (Err(Some(reason)), Err(Some(tool))) => assert!(
+                        reason.starts_with(&format!("{tool} comes from dev plugin")),
+                        "{case}: {reason}"
+                    ),
+                    (resolved, expected) => assert_eq!(
+                        resolved.as_deref().map_err(Option::as_deref),
+                        *expected,
+                        "{case}"
+                    ),
+                }
+            }
+            assert_eq!(resolve().ok().as_deref(), *local, "{case}, not exposed");
+        }
+    }
+
+    /// A reserved id installs only as a dev plugin, so its hold suggests no other install.
+    #[test]
+    fn remote_held_reason_offers_a_non_dev_install_only_outside_reserved_namespaces() {
+        for (plugin, offered) in [("agent-of-empires.grok", false), ("acme.grok", true)] {
+            let reason = remote_held_reason(&PluginAgent {
+                plugin,
+                tool: "grok",
+                command: "grok",
+                display_name: "Grok",
+                icon: None,
+            });
+            assert!(reason.starts_with(&format!("grok comes from dev plugin {plugin}")));
+            assert_eq!(reason.contains("without --dev"), offered, "{reason}");
+        }
+    }
     use std::time::SystemTime;
 
     fn declared_extension_sidecar(host: &str, sandbox: &str) -> super::DeclaredAgent {
@@ -2663,12 +2950,12 @@ deny = [{ kind = "literal", value = "n" }]
             })
             .unwrap();
         assert_eq!(
-            resolve_declared_tool(&registry, "other-helper", std::iter::empty()).as_deref(),
-            Some("example-helper")
+            resolve_declared_tool(&registry, "other-helper", std::iter::empty()),
+            Ok("example-helper".to_string())
         );
         assert_eq!(
             resolve_declared_tool(&registry, "unrelated other-helper", std::iter::empty()),
-            None
+            Err(None)
         );
         let models = [("example-helper".to_string(), "model x".to_string())]
             .into_iter()

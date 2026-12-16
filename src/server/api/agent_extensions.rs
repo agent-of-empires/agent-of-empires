@@ -260,7 +260,7 @@ mod tests {
 
     fn manifest(version: &str) -> String {
         format!(
-            "id = \"acme.omp\"\nname = \"Acme\"\nversion = \"{version}\"\napi_version = 44\n\n\
+            "id = \"acme.omp\"\nname = \"Acme\"\nversion = \"{version}\"\napi_version = 46\n\n\
              [[agent_integrations]]\ntool = \"{TOOL}\"\ndisplay_name = \"Acme\"\ncommand = \"{TOOL}\"\n\n\
              [agent_integrations.extension]\nconfig_dir = \".acme/agent\"\n\
              [[agent_integrations.extension.files]]\nsource = \"{SOURCE}\"\ntarget = \"{FIRST}\"\n\

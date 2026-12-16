@@ -47,7 +47,7 @@ pub struct AgentIntegrationContribution {
     /// Requires API 37 and `acp.agent.provide`: the plugin supplies the agent's ACP adapter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp: Option<AcpDeclaration>,
-    /// Requires API 44: the companion extension files AoE installs into the
+    /// Requires API 46: the companion extension files AoE installs into the
     /// agent's own config directory, and only after the user asks for them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extension: Option<AgentExtensionDeclaration>,

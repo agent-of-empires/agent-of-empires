@@ -16,17 +16,19 @@ use super::launch::{
     overlay_env, proxy_degraded_notice, publish_rejection, refresh_spawn_model_effort,
     resolve_mcp_servers, McpAgent, McpHostEnv, McpPaths, McpSandboxScope,
 };
+use super::sink::DrainWriteError;
 use super::teardown::{
     settle_sweeping_if_owed, tear_down_runner, wait_for_exit, OrphanStop, OrphanStops,
 };
 use super::{
-    lock_recover, publish_next_persisted, publish_with_next_seq, BroadcastSink, Launcher,
+    lock_recover, publish_next_persisted, try_lock_recover, BroadcastSink, Launcher,
     PendingContextReset, Persisted, SeqMap, SharedSet, Supervisor, SupervisorError, WorkerKind,
     Workers, MAX_RESPAWNS_IN_WINDOW, RESPAWN_BACKOFF, RESTART_WINDOW,
 };
 use crate::acp::acp_client::{AcpClient, AcpError, ControlLoss, SpawnConfig};
 use crate::acp::runner_lifecycle::{
     InstallError, Lease, LifecycleTable, PrimeOwnership, ProcessControl, RunnerIdentity,
+    WorkerPhase,
 };
 
 /// Bounds recovery of a live runner whose control channel closed.
@@ -73,6 +75,8 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 }
 
+type EnqueueDrain<'a> = dyn FnMut(&Event, Option<u64>, bool) -> Option<Persisted> + 'a;
+
 struct Drain<S> {
     session_id: String,
     sink: Arc<S>,
@@ -114,6 +118,7 @@ struct StreamEnd {
     agent_unresponsive: bool,
     rate_limited: bool,
     startup_failed: bool,
+    superseded: bool,
     established: bool,
 }
 
@@ -151,7 +156,15 @@ impl<S: BroadcastSink> Drain<S> {
 
     async fn run(mut self, mut lease: Lease, mut inbound: mpsc::Receiver<Event>) {
         loop {
-            let (end, rate_limit_write) = self.pump(&mut inbound, lease.epoch()).await;
+            let (end, rate_limit_write) = self.pump(&mut inbound, &lease).await;
+            if end.superseded
+                || lease
+                    .retirement()
+                    .detaching
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return;
+            }
             warn!(
                 target: "acp.supervisor",
                 session = %self.session_id,
@@ -175,29 +188,33 @@ impl<S: BroadcastSink> Drain<S> {
                 // once stored; another reason would supersede the park, so only it is retried.
                 let mut stored = rate_limit_write.is_none_or(Persisted::wait);
                 if !stored {
-                    stored = publish_next_persisted(
-                        self.sink.as_ref(),
-                        &self.next_seqs,
-                        &self.session_id,
-                        &Event::Stopped {
-                            reason: "rate_limited".into(),
-                            initiator: None,
-                        },
-                    )
-                    .1;
+                    let mut stop = Event::Stopped {
+                        reason: "rate_limited".into(),
+                        initiator: None,
+                    };
+                    let Ok(receipt) = self.publish_owned(&lease, &mut stop).await else {
+                        return;
+                    };
+                    stored = receipt.is_some_and(Persisted::wait);
                 }
-                if !stored {
-                    warn!(
-                        target: "acp.supervisor",
-                        session = %self.session_id,
-                        "rate_limited stop was not stored; owed until a later write lands"
-                    );
-                    lock_recover(&self.orphan_stops)
-                        .entry(self.session_id.clone())
-                        .or_insert(OrphanStop::owed("rate_limited"));
-                }
-                if let Some(carried) = lease.carried_prompts() {
-                    carried.clear();
+                {
+                    let lifecycle = lock_recover(&self.lifecycle);
+                    if lifecycle.current_lease(&self.session_id).as_ref() != Some(&lease) {
+                        return;
+                    }
+                    if !stored {
+                        warn!(
+                            target: "acp.supervisor",
+                            session = %self.session_id,
+                            "rate_limited stop was not stored; owed until a later write lands"
+                        );
+                        lock_recover(&self.orphan_stops)
+                            .entry(self.session_id.clone())
+                            .or_insert(OrphanStop::owed("rate_limited"));
+                    }
+                    if let Some(carried) = lease.carried_prompts() {
+                        carried.clear();
+                    }
                 }
                 self.drop_handle(&lease, None, None).await;
                 self.rate_limit_wake.notify_one();
@@ -231,7 +248,18 @@ impl<S: BroadcastSink> Drain<S> {
                     session = %self.session_id,
                     "startup failed before a session was established; leaving the retry to the reconciler"
                 );
-                lock_recover(&self.startup_failures).insert(self.session_id.clone());
+                {
+                    let workers = self.workers.lock().await;
+                    let lifecycle = lock_recover(&self.lifecycle);
+                    if lifecycle.current_lease(&self.session_id).as_ref() != Some(&lease)
+                        || !workers
+                            .get(&self.session_id)
+                            .is_some_and(|handle| handle.lease == lease)
+                    {
+                        return;
+                    }
+                    lock_recover(&self.startup_failures).insert(self.session_id.clone());
+                }
                 self.drop_handle(&lease, None, None).await;
                 return;
             }
@@ -263,18 +291,149 @@ impl<S: BroadcastSink> Drain<S> {
         }
     }
 
-    /// Publish all events until the worker's channel closes. Resume confirmation
-    /// is timed inside the client, before it starts committing the replay.
-    /// Also returns the queued store of a `rate_limited` stop, for the drain's end to await.
+    /// Fence publication with the installed worker or exact retained retirement custody.
+    async fn publish_owned(
+        &self,
+        lease: &Lease,
+        event: &mut Event,
+    ) -> Result<Option<Persisted>, ()> {
+        self.with_drain_writes(lease, 1, true, |workers, enqueue| {
+            if let Some(handle) = workers.get_mut(&self.session_id) {
+                match event {
+                    Event::AcpSessionAssigned { acp_session_id } => {
+                        handle.native_session_id = Some(acp_session_id.clone());
+                        if let WorkerKind::Runner { spawn_config } = &mut handle.kind {
+                            spawn_config.stored_acp_session_id = Some(acp_session_id.clone());
+                            spawn_config.seed_history_replay = false;
+                        }
+                        if self.clear_pending_context_reset() {
+                            self.notify.notify_waiters();
+                        }
+                    }
+                    Event::SessionContextReset { .. } => {
+                        handle.native_session_id = None;
+                        if let WorkerKind::Runner { spawn_config } = &mut handle.kind {
+                            spawn_config.stored_acp_session_id = None;
+                            spawn_config.fork_from = None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Event::PromptRuntimeError {
+                evidence: Some(evidence),
+                ..
+            } = event
+            {
+                evidence.generation = Some(crate::session::ErrorEvidenceGeneration::AcpWorker(
+                    lease.epoch(),
+                ));
+            }
+            let receipt =
+                matches!(event, Event::Stopped { reason, .. } if reason == "rate_limited");
+            enqueue(event, Some(lease.epoch()), receipt)
+        })
+        .await
+    }
+
+    async fn with_drain_writes<R>(
+        &self,
+        lease: &Lease,
+        count: usize,
+        retained_worker: bool,
+        publish: impl FnOnce(
+            &mut std::collections::HashMap<String, super::WorkerHandle>,
+            &mut EnqueueDrain<'_>,
+        ) -> R,
+    ) -> Result<R, ()> {
+        let queue = self.sink.drain_write_queue();
+        loop {
+            let capacity_changed = queue.capacity_changed();
+            {
+                let mut workers = self.workers.lock().await;
+                let lifecycle = match try_lock_recover(&self.lifecycle) {
+                    Some(lifecycle) => lifecycle,
+                    None => {
+                        drop(workers);
+                        super::sink::blocking_io(|| drop(lock_recover(&self.lifecycle)));
+                        continue;
+                    }
+                };
+                if lifecycle.current_lease(&self.session_id).as_ref() != Some(lease) {
+                    return Err(());
+                }
+                if retained_worker
+                    && !match workers.get(&self.session_id) {
+                        Some(handle) => handle.lease == *lease,
+                        None => {
+                            matches!(
+                                lifecycle.phase(&self.session_id),
+                                WorkerPhase::Running | WorkerPhase::Stopping
+                            ) && lease.retirement().has_retained_drain()
+                        }
+                    }
+                {
+                    return Err(());
+                }
+                let counter = super::session_seq(&self.next_seqs, &self.session_id);
+                let Some(mut last) = try_lock_recover(&counter.next) else {
+                    drop(lifecycle);
+                    drop(workers);
+                    super::sink::blocking_io(|| drop(lock_recover(&counter.next)));
+                    continue;
+                };
+                match queue.try_reserve(count) {
+                    Err(DrainWriteError::Unavailable) => return Err(()),
+                    Err(DrainWriteError::Full) => {}
+                    Ok(mut writes) => {
+                        return Ok(publish(&mut workers, &mut |event, generation, receipt| {
+                            let seq = counter.allocate(&mut last);
+                            if matches!(event, Event::AcpSessionAssigned { .. }) {
+                                lease
+                                    .retirement()
+                                    .assigned_seq
+                                    .store(seq, std::sync::atomic::Ordering::Release);
+                            }
+                            writes.enqueue(
+                                self.sink.as_ref(),
+                                &self.session_id,
+                                seq,
+                                event,
+                                generation,
+                                receipt,
+                            )
+                        }))
+                    }
+                }
+            }
+            // Other publishers can need capacity while holding these fences.
+            capacity_changed.await;
+        }
+    }
+
     async fn pump(
         &mut self,
         inbound: &mut mpsc::Receiver<Event>,
-        generation: u64,
+        lease: &Lease,
     ) -> (StreamEnd, Option<Persisted>) {
+        let generation = lease.epoch();
         let mut end = StreamEnd::default();
         let mut rate_limit_write = None;
         let mut established = false;
-        while let Some(event) = inbound.recv().await {
+        let retirement = lease.retirement();
+        loop {
+            let _received = retirement.drain_event.lock().await;
+            let mut event = tokio::select! {
+                biased;
+                _ = retirement.detach.cancelled() => {
+                    end.superseded = true;
+                    return (end, rate_limit_write);
+                }
+                event = inbound.recv() => {
+                    let Some(event) = event else { break };
+                    event
+                }
+            };
             // A runner stopped on purpose closes its connection with an error that is no
             // failure: not published, and not a startup failure before the session is assigned.
             if matches!(event, Event::AgentStartupError { .. })
@@ -282,10 +441,75 @@ impl<S: BroadcastSink> Drain<S> {
             {
                 continue;
             }
+            if matches!(event, Event::AgentStartupError { .. })
+                && self.recovery.is_some()
+                && !established
+            {
+                end.startup_failed = true;
+                continue;
+            }
+            if let Event::AcpSessionAssigned { acp_session_id } = &event {
+                if let Some(pending) = self.context_reset.take() {
+                    let mut reset = Event::SessionContextReset {
+                        reason: pending.reason,
+                    };
+                    if self.publish_owned(lease, &mut reset).await.is_err() {
+                        end.superseded = true;
+                        return (end, rate_limit_write);
+                    }
+                    let id = self.session_id.clone();
+                    let assigned = acp_session_id.clone();
+                    let generation = lease.epoch();
+                    let acknowledged = tokio::task::spawn_blocking(move || {
+                        crate::migrations::v033_isolate_sandbox_content::acknowledge_context_reset(
+                            &pending.profile,
+                            &id,
+                            crate::migrations::v033_isolate_sandbox_content::NativeContextView::Structured,
+                            generation,
+                            &pending.transactions,
+                            Some(&assigned),
+                        )
+                    }).await;
+                    let failure = match acknowledged {
+                        Ok(Ok(())) => None,
+                        Ok(Err(error)) => Some(error.to_string()),
+                        Err(error) => Some(error.to_string()),
+                    };
+                    if let Some(error) = failure {
+                        let mut failure = Event::startup_error(format!(
+                            "Could not commit the isolated native context: {error}"
+                        ));
+                        if self.publish_owned(lease, &mut failure).await.is_err() {
+                            end.superseded = true;
+                            return (end, rate_limit_write);
+                        }
+                        end.startup_failed = true;
+                        let client = self
+                            .workers
+                            .lock()
+                            .await
+                            .get(&self.session_id)
+                            .filter(|handle| handle.lease == *lease)
+                            .map(|handle| Arc::clone(&handle.client));
+                        if let Some(client) = client {
+                            let _ = client.shutdown().await;
+                        }
+                        return (end, rate_limit_write);
+                    }
+                }
+            }
+            match self.publish_owned(lease, &mut event).await {
+                Ok(Some(receipt)) => rate_limit_write = Some(receipt),
+                Ok(None) => {}
+                Err(()) => {
+                    end.superseded = true;
+                    return (end, rate_limit_write);
+                }
+            }
             match &event {
                 Event::Stopped { reason, .. } => match reason.as_str() {
                     "agent_unresponsive" | "prompt_orphaned" | "user_forced" => {
-                        end.agent_unresponsive = true
+                        end.agent_unresponsive = true;
                     }
                     "rate_limited" => end.rate_limited = true,
                     "stored_session_rejected" => end.startup_failed = true,
@@ -293,142 +517,24 @@ impl<S: BroadcastSink> Drain<S> {
                 },
                 Event::AgentStartupError { .. } if !established => {
                     end.startup_failed = true;
-                    // A refused live resume consumes a recovery attempt. Publish the
-                    // original loss once only after the bounded recovery is exhausted.
-                    if self.recovery.is_some() {
-                        continue;
-                    }
                 }
-                Event::AcpSessionAssigned { acp_session_id } => {
-                    if let Some(pending) = self.context_reset.take() {
-                        publish_with_next_seq(&self.next_seqs, &self.session_id, |seq| {
-                            self.sink.publish_from_worker(
-                                &self.session_id,
-                                seq,
-                                &Event::SessionContextReset {
-                                    reason: pending.reason,
-                                },
-                                generation,
-                            )
-                        });
-                        let id = self.session_id.clone();
-                        let assigned = acp_session_id.clone();
-                        let acknowledged = tokio::task::spawn_blocking(move || {
-                            crate::migrations::v033_isolate_sandbox_content::acknowledge_context_reset(
-                                &pending.profile,
-                                &id,
-                                crate::migrations::v033_isolate_sandbox_content::NativeContextView::Structured,
-                                generation,
-                                &pending.transactions,
-                                Some(&assigned),
-                            )
-                        }).await;
-                        let failure = match acknowledged {
-                            Ok(Ok(())) => None,
-                            Ok(Err(error)) => Some(error.to_string()),
-                            Err(error) => Some(error.to_string()),
-                        };
-                        if let Some(error) = failure {
-                            end.startup_failed = true;
-                            publish_with_next_seq(&self.next_seqs, &self.session_id, |seq| {
-                                self.sink.publish_from_worker(
-                                    &self.session_id,
-                                    seq,
-                                    &Event::startup_error(format!(
-                                        "Could not commit the isolated native context: {error}"
-                                    )),
-                                    generation,
-                                )
-                            });
-                            let client = self
-                                .workers
-                                .lock()
-                                .await
-                                .get(&self.session_id)
-                                .filter(|handle| handle.lease.epoch() == generation)
-                                .map(|handle| Arc::clone(&handle.client));
-                            if let Some(client) = client {
-                                let _ = client.shutdown().await;
-                            }
-                            return (end, rate_limit_write);
-                        }
-                    }
-                    if self.clear_pending_context_reset() {
-                        self.notify.notify_waiters();
-                    }
+                Event::AcpSessionAssigned { .. } => {
                     established = true;
                     self.recovery = None;
-                    let mut workers = self.workers.lock().await;
-                    if let Some(handle) = workers.get_mut(&self.session_id) {
-                        if handle.lease.epoch() != generation {
-                            continue;
-                        }
-                        handle.native_session_id = Some(acp_session_id.clone());
-                        if let WorkerKind::Runner { spawn_config } = &mut handle.kind {
-                            info!(
-                                target: "acp.supervisor",
-                                session = %self.session_id,
-                                acp_session_id = %acp_session_id,
-                                "caching agent-assigned id for future respawn"
-                            );
-                            spawn_config.stored_acp_session_id = Some(acp_session_id.clone());
-                            spawn_config.seed_history_replay = false;
-                        }
-                    }
-                }
-                Event::SessionContextReset { reason } => {
-                    let mut workers = self.workers.lock().await;
-                    if let Some(handle) = workers.get_mut(&self.session_id) {
-                        if handle.lease.epoch() != generation {
-                            continue;
-                        }
-                        handle.native_session_id = None;
-                        if let WorkerKind::Runner { spawn_config } = &mut handle.kind {
-                            info!(
-                                target: "acp.supervisor",
-                                session = %self.session_id,
-                                %reason,
-                                "clearing cached id and any pending fork after a context reset"
-                            );
-                            spawn_config.stored_acp_session_id = None;
-                            spawn_config.fork_from = None;
+                    // A new connection retires the degraded notice, so a degraded worker re-asserts it.
+                    let degraded = worker_registry::load(&self.session_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|record| record.degraded);
+                    if let Some(name) = degraded {
+                        let mut notice = proxy_degraded_notice(&name);
+                        if self.publish_owned(lease, &mut notice).await.is_err() {
+                            end.superseded = true;
+                            return (end, rate_limit_write);
                         }
                     }
                 }
                 _ => {}
-            }
-            // Tagged so a frame queued by a replaced worker cannot mutate runtime state.
-            if matches!(&event, Event::Stopped { reason, .. } if reason == "rate_limited") {
-                rate_limit_write = Some(publish_with_next_seq(
-                    &self.next_seqs,
-                    &self.session_id,
-                    |seq| {
-                        self.sink
-                            .queue_from_worker(&self.session_id, seq, &event, generation)
-                    },
-                ));
-            } else {
-                publish_with_next_seq(&self.next_seqs, &self.session_id, |seq| {
-                    self.sink
-                        .publish_from_worker(&self.session_id, seq, &event, generation)
-                });
-            }
-            // A new connection retires the degraded notice, so a degraded worker re-asserts it.
-            if matches!(event, Event::AcpSessionAssigned { .. }) {
-                let degraded = worker_registry::load(&self.session_id)
-                    .ok()
-                    .flatten()
-                    .and_then(|record| record.degraded);
-                if let Some(name) = degraded {
-                    publish_with_next_seq(&self.next_seqs, &self.session_id, |seq| {
-                        self.sink.publish_from_worker(
-                            &self.session_id,
-                            seq,
-                            &proxy_degraded_notice(&name),
-                            generation,
-                        )
-                    });
-                }
             }
         }
         end.established = established;
@@ -887,7 +993,7 @@ impl<S: BroadcastSink> Drain<S> {
     /// Decide whether the closed worker respawns, publishing why when it does not.
     async fn approve_respawn(&self, lease: &Lease) -> Option<SpawnConfig> {
         let session_id = &self.session_id;
-        match restart_decision(&self.workers, session_id).await {
+        match restart_decision(&self.workers, &self.lifecycle, session_id, lease).await {
             RestartDecision::Respawn(config) => {
                 info!(
                     target: "acp.supervisor",
@@ -907,12 +1013,15 @@ impl<S: BroadcastSink> Drain<S> {
                     window_secs = RESTART_WINDOW.as_secs(),
                     "restart budget burned; parking session"
                 );
-                self.publish(Event::startup_error(format!(
+                let mut error = Event::startup_error(format!(
                     "ACP agent crashed more than {} times in {}s; \
-                             not respawning. Use the web dashboard to retry.",
+                         not respawning. Use the web dashboard to retry.",
                     MAX_RESPAWNS_IN_WINDOW,
                     RESTART_WINDOW.as_secs()
-                )));
+                ));
+                if self.publish_owned(lease, &mut error).await.is_err() {
+                    return None;
+                }
             }
             RestartDecision::LeaveToReconciler => {
                 info!(
@@ -920,6 +1029,15 @@ impl<S: BroadcastSink> Drain<S> {
                     session = %session_id,
                     "attached worker connection died; leaving the fresh spawn to the reconciler"
                 );
+                let workers = self.workers.lock().await;
+                let lifecycle = lock_recover(&self.lifecycle);
+                if lifecycle.current_lease(session_id).as_ref() != Some(lease)
+                    || !workers
+                        .get(session_id)
+                        .is_some_and(|handle| handle.lease == *lease)
+                {
+                    return None;
+                }
                 lock_recover(&self.startup_failures).insert(session_id.clone());
             }
             RestartDecision::Gone => return None,
@@ -1063,9 +1181,17 @@ impl<S: BroadcastSink> Drain<S> {
                         return None;
                     }
                     respawn_lease.owe_stop_completion(None);
-                    self.publish(Event::startup_error(
+                    let event = Event::startup_error(
                         "Prime native termination is unproven; replacement remains blocked",
-                    ));
+                    );
+                    if let Ok(Some(receipt)) = self
+                        .with_drain_writes(&respawn_lease, 1, false, |_, enqueue| {
+                            enqueue(&event, None, true)
+                        })
+                        .await
+                    {
+                        receipt.wait();
+                    }
                     self.settle_retirement(&respawn_lease, settlement).await;
                 }
                 return None;
@@ -1428,14 +1554,27 @@ impl<S: BroadcastSink> Drain<S> {
                 session = %session_id,
                 "respawn failed: {e}"
             );
-            if super::launch::blames_adapter_binary(&e) {
-                lock_recover(&self.incompatible_binaries)
-                    .insert(session_id.clone(), config.spec.command.clone());
-            }
-            if !publish_rejection(&e, |event| self.publish(event)) {
-                self.publish(Event::startup_error(format!(
+            let mut events = Vec::new();
+            if !publish_rejection(&e, |event| events.push(event)) {
+                events.push(Event::startup_error(format!(
                     "ACP agent respawn failed: {e}"
                 )));
+            }
+            if let Ok(last) = self
+                .with_drain_writes(respawn_lease, events.len(), false, |_, enqueue| {
+                    if super::launch::blames_adapter_binary(&e) {
+                        lock_recover(&self.incompatible_binaries)
+                            .insert(session_id.clone(), config.spec.command.clone());
+                    }
+                    let last = events.len() - 1;
+                    events.iter().enumerate().fold(None, |_, (index, event)| {
+                        enqueue(event, None, index == last)
+                    })
+                })
+                .await
+            {
+                last.expect("the last rejection publication has a receipt")
+                    .wait();
             }
         }
         if converted {
@@ -1549,7 +1688,12 @@ pub(super) async fn probe_sandbox_container(name: String) -> ContainerState {
     }
 }
 
-async fn restart_decision(workers: &Workers, session_id: &str) -> RestartDecision {
+async fn restart_decision(
+    workers: &Workers,
+    lifecycle: &std::sync::Mutex<LifecycleTable>,
+    session_id: &str,
+    lease: &Lease,
+) -> RestartDecision {
     let mut guard = workers.lock().await;
     let Some(handle) = guard.get_mut(session_id) else {
         debug!(
@@ -1559,6 +1703,10 @@ async fn restart_decision(workers: &Workers, session_id: &str) -> RestartDecisio
         );
         return RestartDecision::Gone;
     };
+    let lifecycle = lock_recover(lifecycle);
+    if handle.lease != *lease || lifecycle.current_lease(session_id).as_ref() != Some(lease) {
+        return RestartDecision::Gone;
+    }
     let runner_managed = matches!(
         handle.kind,
         WorkerKind::Runner { .. } | WorkerKind::Attached
@@ -1640,6 +1788,437 @@ mod tests {
     use super::super::ChannelSink;
     use super::*;
     use crate::daemon::AcpWorkerState;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn contending_drains_publish_instead_of_passing_the_workers_lock_around() {
+        let (_home, _temp) = isolate_home();
+        for saturated in [false, true] {
+            let (sink, store, _frames, _db) = channel_sink();
+            let supervisor = Supervisor::new(sink.clone());
+            let mut drains = Vec::new();
+            for id in ["s-one", "s-two", "s-three", "s-four"] {
+                let lease = supervisor.test_install_stdio(id).await;
+                drains.push((id, lease, recovery_test_drain(&supervisor, id)));
+            }
+
+            let (entered, at_writer) = std::sync::mpsc::channel();
+            let (release, held) = std::sync::mpsc::channel();
+            supervisor.test_run_on_writer(move || {
+                entered.send(()).unwrap();
+                let _ = held.recv_timeout(Duration::from_secs(10));
+            });
+            at_writer.recv_timeout(Duration::from_secs(5)).unwrap();
+            let parked_again = saturated.then(|| {
+                let (entered, at_writer) = std::sync::mpsc::channel();
+                let (release, held) = std::sync::mpsc::channel();
+                supervisor.test_run_on_writer(move || {
+                    entered.send(()).unwrap();
+                    let _ = held.recv_timeout(Duration::from_secs(10));
+                });
+                supervisor.test_fill_write_queue();
+                (at_writer, release)
+            });
+            let batch = futures_util::future::join_all(drains.iter().map(
+                |(id, lease, drain)| async move {
+                    let mut event = Event::AgentMessageChunk {
+                        text: (*id).into(),
+                        message_id: None,
+                    };
+                    assert!(drain.publish_owned(lease, &mut event).await.is_ok());
+                },
+            ));
+            tokio::pin!(batch);
+            let held_workers = supervisor.workers.lock().await;
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(batch.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            drop(held_workers);
+            std::future::poll_fn(|cx| {
+                assert_eq!(
+                    std::future::Future::poll(batch.as_mut(), cx).is_pending(),
+                    saturated,
+                    "an idle writer must not be needed to release the next workers waiter",
+                );
+                std::task::Poll::Ready(())
+            })
+            .await;
+            assert!(supervisor.workers.try_lock().is_ok());
+            assert!(supervisor.lifecycle.try_lock().is_ok());
+            release.send(()).unwrap();
+            if let Some((at_writer, release)) = parked_again {
+                at_writer.recv_timeout(Duration::from_secs(5)).unwrap();
+                std::future::poll_fn(|cx| {
+                    assert!(std::future::Future::poll(batch.as_mut(), cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                assert_eq!(
+                    drains
+                        .iter()
+                        .map(|(id, _, _)| supervisor.latest_seq(id))
+                        .sum::<u64>(),
+                    1,
+                    "the one freed slot must be used to enqueue, not passed between drains",
+                );
+                release.send(()).unwrap();
+                tokio::time::timeout(Duration::from_secs(5), batch)
+                    .await
+                    .unwrap();
+            }
+            sink.flush();
+            for (id, _, _) in &drains {
+                assert!(matches!(
+                    store.replay_from(id, 0).as_slice(),
+                    [(1, Event::AgentMessageChunk { text, .. })] if text == *id
+                ));
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn full_writer_queue_does_not_hold_worker_custody_or_accept_a_replaced_event() {
+        let (_home, _temp) = isolate_home();
+        let id = "s-stale-after-capacity";
+        let (sink, store, mut frames, _db) = channel_sink();
+        let supervisor = Supervisor::new(sink.clone());
+        let lease = supervisor.test_install_stdio(id).await;
+        let drain = recovery_test_drain(&supervisor, id);
+        let (at_writer, arrived) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        supervisor.test_run_on_writer(move || {
+            at_writer.send(()).unwrap();
+            let _ = held.recv_timeout(Duration::from_secs(10));
+        });
+        arrived.recv_timeout(Duration::from_secs(5)).unwrap();
+        supervisor.test_fill_write_queue();
+
+        let mut stale = Event::AcpSessionAssigned {
+            acp_session_id: "stale-id".into(),
+        };
+        let publication = drain.publish_owned(&lease, &mut stale);
+        tokio::pin!(publication);
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(publication.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(
+            supervisor.workers.try_lock().is_ok(),
+            "writer capacity must not hold workers"
+        );
+        assert!(
+            supervisor.lifecycle.try_lock().is_ok(),
+            "writer capacity must not hold lifecycle"
+        );
+        supervisor.test_install_stdio("unrelated").await;
+        let replacement = supervisor.test_respawn_worker(id).await;
+        assert_ne!(replacement, lease.epoch());
+        release.send(()).unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(5), publication)
+            .await
+            .unwrap()
+            .is_err());
+        sink.flush();
+        assert!(store.replay_from(id, 0).is_empty());
+        assert_eq!(supervisor.latest_seq(id), 0);
+        assert!(frames.try_recv().is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn detach_persists_the_event_taken_before_writer_capacity_returns() {
+        let (_home, _temp) = isolate_home();
+        let id = "s-detach-with-full-writer";
+        let (sink, store, _frames, _db) = channel_sink();
+        let supervisor = Supervisor::new(sink.clone());
+        let lease = supervisor.test_install_stdio(id).await;
+        let (started, at_writer) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        supervisor.test_run_on_writer(move || {
+            started.send(()).unwrap();
+            let _ = held.recv_timeout(Duration::from_secs(10));
+        });
+        at_writer.recv_timeout(Duration::from_secs(5)).unwrap();
+        supervisor.test_fill_write_queue();
+
+        let drain = recovery_test_drain(&supervisor, id);
+        let (tx, rx) = mpsc::channel(1);
+        supervisor
+            .workers
+            .lock()
+            .await
+            .get_mut(id)
+            .unwrap()
+            .drain_task = tokio::spawn(drain.run(lease.clone(), rx));
+        for text in ["received", "not received"] {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                tx.send(Event::AgentMessageChunk {
+                    text: text.into(),
+                    message_id: None,
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        }
+
+        // The first poll can be waiting for workers, not for the pending publication.
+        let held_workers = supervisor.workers.lock().await;
+        let detach = supervisor.detach_all();
+        tokio::pin!(detach);
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(detach.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(held_workers);
+        let cutoff = lease.retirement().detach.cancelled();
+        tokio::pin!(cutoff);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(detach.as_mut(), cx).is_pending());
+                std::future::Future::poll(cutoff.as_mut(), cx)
+            }),
+        )
+        .await
+        .expect("detach must stop receiving before waiting for writer capacity");
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), detach)
+            .await
+            .unwrap();
+        sink.flush();
+        assert!(matches!(
+            store.replay_from(id, 0).as_slice(),
+            [(1, Event::AgentMessageChunk { text, .. })] if text == "received"
+        ));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_detaching_running_lease_keeps_publication_custody() {
+        let (_home, _temp) = isolate_home();
+        let id = "s-detaching-custody";
+        let (sink, store, _frames, _db) = channel_sink();
+        let supervisor = Supervisor::new(sink.clone());
+        let lease = supervisor.test_install_stdio(id).await;
+        let drain = recovery_test_drain(&supervisor, id);
+        let handle = supervisor.workers.lock().await.remove(id).unwrap();
+        lease.retirement().record_worker(handle);
+        assert_eq!(
+            lock_recover(&supervisor.lifecycle).phase(id),
+            WorkerPhase::Running
+        );
+        let mut event = Event::AgentMessageChunk {
+            text: "buffered reply".into(),
+            message_id: None,
+        };
+        assert!(drain.publish_owned(&lease, &mut event).await.is_ok());
+        sink.flush();
+        let events = store.replay_from(id, 0);
+        assert!(
+            matches!(events.as_slice(), [(1, Event::AgentMessageChunk { text, .. })] if text == "buffered reply")
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_absent_worker_without_retained_custody_cannot_publish() {
+        use crate::acp::state::AgentName;
+        let (_home, _temp) = isolate_home();
+        for stopping in [false, true] {
+            let id = if stopping {
+                "s-uncaptured-stopping"
+            } else {
+                "s-uninstalled-running"
+            };
+            let cache = Arc::new(crate::acp::control_cache::ControlStateCache::new());
+            let (sink, store, mut frames, _db) = channel_sink_with_cache(cache.clone());
+            cache.get_or_hydrate(id, |gate| {
+                crate::acp::control_cache::hydrate(
+                    &store,
+                    id,
+                    AgentName("gemini".into()),
+                    None,
+                    None,
+                    gate,
+                )
+                .0
+            });
+            let supervisor = Supervisor::new(sink.clone());
+            let lease = supervisor.test_install_stdio(id).await;
+            let removed = {
+                let mut workers = supervisor.workers.lock().await;
+                let removed = workers.remove(id).unwrap();
+                if stopping {
+                    assert!(matches!(
+                        lock_recover(&supervisor.lifecycle).begin_stop(id, "user_stopped", false),
+                        crate::acp::runner_lifecycle::StopDecision::TearDown { .. }
+                    ));
+                }
+                removed
+            };
+            removed.drain_task.abort();
+            drop(removed);
+            assert_eq!(
+                lock_recover(&supervisor.lifecycle)
+                    .current_lease(id)
+                    .as_ref(),
+                Some(&lease)
+            );
+            assert!(!lease.retirement().has_retained_drain());
+            let (events, inbound) = mpsc::channel(1);
+            events
+                .send(Event::AcpSessionAssigned {
+                    acp_session_id: "uncaptured-native-sid".into(),
+                })
+                .await
+                .unwrap();
+            drop(events);
+            let drain = supervisor.start_drain_task(id.into(), lease, inbound, None);
+            tokio::time::timeout(Duration::from_secs(5), drain)
+                .await
+                .unwrap()
+                .unwrap();
+            sink.flush();
+            assert!(store.replay_from(id, 0).is_empty());
+            assert!(!supervisor.next_seqs.lock().unwrap().contains_key(id));
+            assert!(matches!(
+                frames.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ));
+            let (state, _) = cache.get_or_hydrate(id, |_| panic!("warm state must survive"));
+            assert_eq!(state.last_seq, 0);
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn superseded_worker_errors_never_allocate_persist_or_fold() {
+        use crate::acp::state::AgentName;
+        use crate::session::{
+            ErrorEvidenceGeneration, ErrorEvidenceSource, ErrorOperation, OperationErrorEvidence,
+            Status,
+        };
+        let (_home, _temp) = isolate_home();
+        let id = "s-evidence-fence";
+        let cache = Arc::new(crate::acp::control_cache::ControlStateCache::new());
+        let (sink, store, mut frames, _db) = channel_sink_with_cache(cache.clone());
+        cache.get_or_hydrate(id, |gate| {
+            crate::acp::control_cache::hydrate(
+                &store,
+                id,
+                AgentName("gemini".into()),
+                None,
+                None,
+                gate,
+            )
+            .0
+        });
+        let supervisor = Supervisor::new(sink.clone());
+        let old = supervisor.test_install_stdio(id).await;
+        let error = || Event::PromptRuntimeError {
+            message: "operation failed".into(),
+            evidence: Some(OperationErrorEvidence::new(
+                ErrorEvidenceSource::LocalPromptResult,
+                ErrorOperation::Prompt,
+            )),
+        };
+        let (queued, inbound) = mpsc::channel(4);
+        queued.send(error()).await.unwrap();
+        queued
+            .send(Event::Stopped {
+                reason: "prompt_failed".into(),
+                initiator: None,
+            })
+            .await
+            .unwrap();
+        supervisor.test_remove_worker(id).await;
+        let replacement = supervisor.test_install_stdio(id).await;
+        assert_ne!(old, replacement);
+        let old_drain = supervisor.start_drain_task(id.into(), old.clone(), inbound, None);
+        tokio::time::timeout(Duration::from_secs(5), old_drain)
+            .await
+            .unwrap()
+            .unwrap();
+        let (closed, inbound) = mpsc::channel(1);
+        drop(closed);
+        let empty_old_drain = supervisor.start_drain_task(id.into(), old, inbound, None);
+        tokio::time::timeout(Duration::from_secs(5), empty_old_drain)
+            .await
+            .unwrap()
+            .unwrap();
+        sink.flush();
+        assert!(supervisor
+            .workers
+            .lock()
+            .await
+            .get(id)
+            .unwrap()
+            .restart_history
+            .is_empty());
+        assert!(store.replay_from(id, 0).is_empty());
+        assert!(!supervisor.next_seqs.lock().unwrap().contains_key(id));
+        assert!(matches!(
+            frames.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        let (state, _) = cache.get_or_hydrate(id, |_| panic!("the warm fold must survive"));
+        assert_eq!(state.last_seq, 0);
+        assert_eq!(state.operation_error, None);
+        assert_eq!(supervisor.worker_state(id).await, AcpWorkerState::Running);
+        assert!(supervisor.take_startup_failures().is_empty());
+
+        let (events, inbound) = mpsc::channel(4);
+        let drain = supervisor.start_drain_task(id.into(), replacement.clone(), inbound, None);
+        events
+            .send(crate::acp::state::test_support::prompt("explicit request"))
+            .await
+            .unwrap();
+        events.send(error()).await.unwrap();
+        events
+            .send(Event::Stopped {
+                reason: "prompt_failed".into(),
+                initiator: None,
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let frame = frames.recv().await.unwrap();
+                if matches!(&*frame.event, Event::Stopped { reason, .. } if reason == "prompt_failed") {
+                    assert_eq!(frame.seq, 3, "stale evidence consumed no sequence");
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let (state, _) = cache.get_or_hydrate(id, |_| panic!("fold remains warm"));
+        assert_eq!(state.sidebar_status(), Status::Error);
+        assert!(!state.turn_active);
+        assert_eq!(
+            state.operation_error.unwrap().generation,
+            Some(ErrorEvidenceGeneration::AcpWorker(replacement.epoch()))
+        );
+        assert_eq!(store.replay_from(id, 0).len(), 3);
+        assert_eq!(supervisor.worker_state(id).await, AcpWorkerState::Running);
+        assert!(supervisor
+            .workers
+            .lock()
+            .await
+            .get(id)
+            .unwrap()
+            .restart_history
+            .is_empty());
+        drain.abort();
+        let _ = drain.await;
+    }
 
     /// The session-assigned event retires the degraded notice, so a degraded
     /// worker's drain must publish it after the assignment, never before.
@@ -1896,25 +2475,28 @@ mod tests {
         let sup = Supervisor::new(VecSink::new());
         let socket = tmp.path().join("budget.sock");
         worker_registry::save(&worker_record("s-1", std::process::id(), socket.clone())).unwrap();
-        sup.test_install_runner("s-1", runner_config(socket.clone()), None)
+        let first_lease = sup
+            .test_install_runner("s-1", runner_config(socket.clone()), None)
             .await;
-        sup.test_install_runner("s-stop", runner_config(socket), None)
+        let stopped_lease = sup
+            .test_install_runner("s-stop", runner_config(socket), None)
             .await;
 
         for i in 0..MAX_RESPAWNS_IN_WINDOW {
             assert!(
                 matches!(
-                    restart_decision(&sup.workers, "s-1").await,
+                    restart_decision(&sup.workers, &sup.lifecycle, "s-1", &first_lease).await,
                     RestartDecision::Respawn(_)
                 ),
                 "decision #{i} should be Respawn",
             );
         }
         assert!(matches!(
-            restart_decision(&sup.workers, "s-1").await,
+            restart_decision(&sup.workers, &sup.lifecycle, "s-1", &first_lease).await,
             RestartDecision::BudgetBurned
         ));
-        let decision = restart_decision(&sup.workers, "s-stop").await;
+        let decision =
+            restart_decision(&sup.workers, &sup.lifecycle, "s-stop", &stopped_lease).await;
         assert!(
             matches!(decision, RestartDecision::UserStopped),
             "no registry entry means a user stop, got {decision:?}"
@@ -1929,13 +2511,15 @@ mod tests {
         let socket = tmp.path().join("pick.sock");
         worker_registry::save(&worker_record("s-pick", std::process::id(), socket.clone()))
             .unwrap();
-        sup.test_install_runner("s-pick", runner_config(socket), None)
+        let lease = sup
+            .test_install_runner("s-pick", runner_config(socket), None)
             .await;
 
         sup.refresh_cached_model_config("s-pick", "ultracode", "on")
             .await;
 
-        let RestartDecision::Respawn(config) = restart_decision(&sup.workers, "s-pick").await
+        let RestartDecision::Respawn(config) =
+            restart_decision(&sup.workers, &sup.lifecycle, "s-pick", &lease).await
         else {
             panic!("a runner worker respawns");
         };
@@ -2984,7 +3568,7 @@ mod tests {
     /// store writes nothing.
     struct RateLimitWrites {
         inner: Arc<ChannelSink>,
-        fail_drain_write: bool,
+        fail_drain_write: std::sync::atomic::AtomicBool,
         fail_retry_write: std::sync::atomic::AtomicBool,
     }
 
@@ -3021,7 +3605,14 @@ mod tests {
             event: &Event,
             generation: u64,
         ) -> Persisted {
-            if self.fail_drain_write && is_rate_limited_stop(event) {
+            if is_rate_limited_stop(event)
+                && (self
+                    .fail_drain_write
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+                    || self
+                        .fail_retry_write
+                        .load(std::sync::atomic::Ordering::SeqCst))
+            {
                 return failed_write();
             }
             self.inner.queue_from_worker(id, seq, event, generation)
@@ -3058,7 +3649,7 @@ mod tests {
             );
             let sink = Arc::new(RateLimitWrites {
                 inner,
-                fail_drain_write: true,
+                fail_drain_write: std::sync::atomic::AtomicBool::new(true),
                 fail_retry_write: std::sync::atomic::AtomicBool::new(fail_retry_write),
             });
             let sup = Supervisor::new(Arc::clone(&sink));
@@ -5474,7 +6065,7 @@ exit 0
         tokio::time::advance(CONTROL_REATTACH_DEADLINE + Duration::from_millis(1)).await;
         tokio::time::resume();
         let mut driver = recovery_test_drain(&supervisor, id);
-        let pump = tokio::spawn(async move { driver.pump(&mut inbound, lease.epoch()).await });
+        let pump = tokio::spawn(async move { driver.pump(&mut inbound, &lease).await });
         let chunks = || {
             supervisor
                 .sink
