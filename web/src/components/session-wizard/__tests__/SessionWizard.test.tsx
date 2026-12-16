@@ -303,12 +303,37 @@ describe("SessionWizard companion extension offer", () => {
     await openOffer();
     fireEvent.click(screen.getByText("Skip"));
     await waitFor(() => expect(decideAgentExtension).toHaveBeenCalledOnce());
-    fireEvent.click(screen.getByText("Skip"));
+    const skipping = screen.getByRole<HTMLButtonElement>("button", { name: "Skipping..." });
+    expect(skipping.disabled).toBe(true);
+    expect(screen.getByTestId<HTMLButtonElement>("agent-extension-proceed").disabled).toBe(true);
+    fireEvent.click(skipping);
     fireEvent.keyDown(document, { key: "Escape" });
     finish({ ok: true });
     await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
     expect(decideAgentExtension).toHaveBeenCalledTimes(1);
     expect(createSession).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["Install", "Companion extension not installed: the Daemon did not confirm it"],
+    ["Skip", "Companion extension not saved: the Daemon did not confirm it"],
+  ])("says so and still creates the session when the answer to %s is lost", async (name, text) => {
+    vi.mocked(fetchAgentExtensionOffer).mockResolvedValueOnce({ ok: true, offer });
+    vi.mocked(decideAgentExtension).mockResolvedValueOnce({ ok: false });
+    const error = vi.fn();
+    toastBus.handler = { push: vi.fn(), error, info: vi.fn(), openLink: vi.fn() };
+    onTestFinished(() => {
+      toastBus.handler = null;
+    });
+    renderWizard();
+
+    await launch();
+
+    await openOffer();
+    fireEvent.click(screen.getByRole("button", { name }));
+    await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+    expect(error).toHaveBeenCalledWith(text);
+    expect(screen.queryByTestId("agent-extension-dialog")).toBeNull();
   });
 
   it("keeps Escape for an open passphrase prompt", async () => {

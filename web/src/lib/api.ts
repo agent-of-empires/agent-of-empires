@@ -2901,7 +2901,11 @@ export async function fetchAgentExtensionOffer(query: {
 export async function decideAgentExtension(
   decision: AgentExtensionDecision,
 ): Promise<{ ok: boolean; code?: string; message?: string }> {
-  const result = await okWithMessage("/api/plugins/agent-extensions/decision", jsonInit("POST", decision));
+  // The create waits on this answer, so one that never comes must count as failed.
+  const result = await okWithMessage("/api/plugins/agent-extensions/decision", {
+    ...jsonInit("POST", decision),
+    signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
+  });
   return { ok: result.ok, code: result.code, message: result.message };
 }
 

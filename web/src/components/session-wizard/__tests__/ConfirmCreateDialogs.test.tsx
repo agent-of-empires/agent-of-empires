@@ -162,6 +162,14 @@ describe("AgentExtensionDialog", () => {
     expect(onSkip).toHaveBeenCalledTimes(1);
   });
 
+  it.each(["Enter", "Escape"])("ignores the repeats of a held %s however long it has been open", (key) => {
+    const { onSkip, wait } = renderOffer();
+    wait(ANSWER_DELAY_MS * 10);
+    // Not prevented, the keydown would click the focused Skip.
+    expect(fireEvent.keyDown(skip(), { key, repeat: true })).toBe(false);
+    expect(onSkip).not.toHaveBeenCalled();
+  });
+
   it("starts on Skip, and Enter outside the buttons never installs", () => {
     const { onInstall, wait } = renderOffer();
     expect(document.activeElement).toBe(skip());

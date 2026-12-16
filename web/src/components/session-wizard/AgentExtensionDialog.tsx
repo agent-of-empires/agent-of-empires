@@ -19,6 +19,7 @@ export function AgentExtensionDialog({ offer, notice, onInstall, onSkip }: Props
       confirmLabel={offer.is_update ? "Update" : "Install"}
       busyLabel={offer.is_update ? "Updating..." : "Installing..."}
       cancelLabel="Skip"
+      cancelBusyLabel="Skipping..."
       deliberate
       onConfirm={onInstall}
       onCancel={onSkip}

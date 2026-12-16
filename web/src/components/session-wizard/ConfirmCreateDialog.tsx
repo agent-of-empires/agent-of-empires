@@ -12,6 +12,8 @@ interface Props {
   busyLabel?: string;
   /** Defaults to Cancel. */
   cancelLabel?: string;
+  /** Shown on the cancel button of a `deliberate` dialog while its answer is sent. */
+  cancelBusyLabel?: string;
   /**
    * For a dialog whose answers are both remembered: the cancel button holds focus, Escape answers with it,
    * only the confirm button itself confirms, and answers right after opening are ignored.
@@ -30,12 +32,15 @@ export function ConfirmCreateDialog({
   confirmLabel,
   busyLabel = "Creating...",
   cancelLabel,
+  cancelBusyLabel = cancelLabel,
   deliberate = false,
   onConfirm,
   onCancel,
   children,
 }: Props) {
   const [confirming, setConfirming] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const busy = confirming || cancelling;
   const answerReady = useAnswerDelay();
   const initialFocusRef = useRef<HTMLButtonElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
@@ -44,8 +49,11 @@ export function ConfirmCreateDialog({
   useFocusTrap(() => dialogRef.current);
 
   const handleCancel = useCallback(() => {
-    if (!deliberate || answerReady()) onCancel();
-  }, [deliberate, answerReady, onCancel]);
+    if (!deliberate) return onCancel();
+    if (busy || !answerReady()) return;
+    setCancelling(true);
+    onCancel();
+  }, [deliberate, busy, answerReady, onCancel]);
 
   const handleConfirm = useCallback(async () => {
     if (deliberate && !answerReady()) return;
@@ -68,6 +76,8 @@ export function ConfirmCreateDialog({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      // A held key repeats, which would also click the focused button.
+      if (deliberate && e.repeat && (e.key === "Enter" || e.key === "Escape")) return e.preventDefault();
       if (e.key === "Escape") {
         // A passphrase prompt above this dialog owns Escape until it closes.
         if (document.querySelector('[data-testid="elevation-prompt"]')) return;
@@ -101,13 +111,14 @@ export function ConfirmCreateDialog({
           <CancelButton
             buttonRef={deliberate ? initialFocusRef : undefined}
             onClick={handleCancel}
-            disabled={confirming}
-            label={cancelLabel}
+            disabled={busy}
+            label={cancelling ? cancelBusyLabel : cancelLabel}
           />
           <ConfirmButton
             buttonRef={deliberate ? undefined : initialFocusRef}
             onClick={handleConfirm}
             busy={confirming}
+            disabled={cancelling}
             testId={`${id}-proceed`}
           >
             {confirming ? busyLabel : confirmLabel}
