@@ -244,10 +244,6 @@ export function VoiceMode({
         applyRef.current({ kind: "error", message: recognitionErrorCopy(event.error) });
       };
       recognition.onend = () => {
-        // A session the loop stopped on purpose (close, a covered panel, a send) settles
-        // nothing: taking its half-heard words as the phrase would send what the user
-        // never finished.
-        if (!wantListeningRef.current) return;
         // Each recognition session starts an empty transcript, so what it settled
         // is kept; otherwise a restart mid-utterance drops the first half. A session
         // that ended because the command was sent keeps nothing for the next one.
@@ -255,6 +251,10 @@ export function VoiceMode({
           settledTextRef.current = `${settledTextRef.current} ${sessionTextRef.current}`.trim();
           sessionTextRef.current = "";
         }
+        // A session the loop stopped on purpose (close, a covered panel, a send) settles
+        // nothing: taking its half-heard words as the phrase would send what the user
+        // never finished. The finalized words above still survive for the next command.
+        if (!wantListeningRef.current) return;
         // The session can end before the engine finalizes its last words. Take what is on
         // screen as the phrase instead of keeping a candidate that is only its prefix.
         const pending = stateRef.current.heard;

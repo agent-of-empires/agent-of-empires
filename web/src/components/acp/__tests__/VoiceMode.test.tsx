@@ -542,6 +542,26 @@ describe("VoiceMode", () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 
+  it("keeps finalized words across a covered panel and prefixes the resumed result", () => {
+    window.localStorage.setItem(AUTO_SEND_KEY, "true");
+    const onSend = acceptsAs("u1");
+    vi.useFakeTimers();
+    const base = props({ onSend });
+    const { rerender } = render(<VoiceMode {...base} active />);
+
+    speakResult("deploy the", true);
+    rerender(<VoiceMode {...base} active={false} />);
+    act(() => recognition?.onend?.());
+    rerender(<VoiceMode {...base} active />);
+
+    speakResult("staging branch", true);
+    act(() => {
+      vi.advanceTimersByTime(2000);
+    });
+
+    expect(onSend).toHaveBeenCalledWith("deploy the staging branch");
+  });
+
   it("reads a turn that finished before the send id arrived", async () => {
     let answer: (outcome: PromptSendOutcome) => void = () => {};
     const onSend = vi.fn(
