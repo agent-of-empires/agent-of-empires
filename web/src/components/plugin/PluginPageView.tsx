@@ -102,6 +102,7 @@ function contextPush(readOnly: boolean, cityhall: boolean, pluginId: string, pag
     bridgeVersion: BRIDGE_VERSION,
     link,
     inputBridge: true,
+    inlineMedia: true,
   });
 }
 
