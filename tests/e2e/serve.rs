@@ -4892,23 +4892,25 @@ fn stop_and_restart_refuse_state_while_another_process_holds_the_lifetime_lease(
 fn restart_waits_for_locks_released_shortly_after_the_exit() {
     for lock in ["daemon/lifetime.lock", "serve.lock"] {
         let held = hold_lock_across_daemon_exit(lock);
+        let debug_log = app_dir_in(held.target.home_path()).join("debug.log");
+        let refused = format!("{lock} is still held after the Daemon exited; waiting");
         let mut restart = held.target.spawn_cli(&["serve", "--restart"]);
-        wait_until(Duration::from_secs(20), Duration::from_millis(10), || {
-            if pid_alive(held.daemon as i32) {
-                Err("the old Daemon is still running".to_owned())
+        let waited = wait_until(Duration::from_secs(20), Duration::from_millis(10), || {
+            let ended = restart.try_wait().expect("restart status").is_some();
+            let log = std::fs::read_to_string(&debug_log).unwrap_or_default();
+            if log.contains(&refused) {
+                Ok(true)
+            } else if ended {
+                Ok(false)
             } else {
-                Ok(())
+                Err(format!("the restart has not tried {lock} yet: {log}"))
             }
         });
-        let window = Instant::now() + Duration::from_millis(500);
-        while Instant::now() < window && restart.try_wait().expect("restart status").is_none() {
-            std::thread::sleep(Duration::from_millis(10));
-        }
         drop(held.lock);
         let output = restart.wait_with_output().expect("restart output");
         assert!(
-            output.status.success(),
-            "{lock}: {}",
+            waited && output.status.success(),
+            "{lock}: waited: {waited}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
         let successor = daemon_pid(&held.target).expect("successor PID");

@@ -3197,13 +3197,23 @@ async fn lifetime_after_exit(
 ) -> Result<Option<crate::daemon::lifecycle::Lifetime>> {
     let deadline = std::time::Instant::now() + LOCK_RELEASE_GRACE;
     let mut lifetime = None;
+    let mut reported = None;
     loop {
         if lifetime.is_none() {
             lifetime = transaction.try_lifetime()?;
         }
-        let released = lifetime.is_some() && !matches!(try_lock_serve(), Ok(None));
-        if released || std::time::Instant::now() >= deadline {
+        let held = if lifetime.is_none() {
+            "daemon/lifetime.lock"
+        } else if matches!(try_lock_serve(), Ok(None)) {
+            "serve.lock"
+        } else {
             return Ok(lifetime);
+        };
+        if std::time::Instant::now() >= deadline {
+            return Ok(lifetime);
+        }
+        if reported.replace(held) != Some(held) {
+            tracing::info!(target: "serve.lifecycle", "{held} is still held after the Daemon exited; waiting");
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
