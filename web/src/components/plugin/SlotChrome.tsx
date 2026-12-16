@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useSyncExternalStore } from "react";
 
 import { lucideIcon, toneClasses, validTone } from "../../lib/pluginUi";
 import { pluginLinkProps, renderIcon, safeHref, str, type Obj } from "./slotPayload";
@@ -61,6 +61,33 @@ function chipParts(item: Obj, slot: string, pluginId: string) {
   };
 }
 
+// Keyed by entry and group, so every copy of a badge (the TopBar strip's row and its +N popover) shows one position.
+// A position lives while any copy is mounted.
+const cyclePositions = new Map<string, number>();
+const cycleListeners = new Map<string, Set<() => void>>();
+
+function useCyclePosition(key: string): [number, (index: number) => void] {
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      const listeners = cycleListeners.get(key) ?? new Set();
+      cycleListeners.set(key, listeners.add(listener));
+      return () => {
+        listeners.delete(listener);
+        if (listeners.size > 0) return;
+        cycleListeners.delete(key);
+        cyclePositions.delete(key);
+      };
+    },
+    [key],
+  );
+  const index = useSyncExternalStore(subscribe, () => cyclePositions.get(key) ?? 0);
+  const setIndex = (next: number) => {
+    cyclePositions.set(key, next);
+    cycleListeners.get(key)?.forEach((l) => l());
+  };
+  return [index, setIndex];
+}
+
 /** One chip showing `items[index]`; a click advances and wraps. The position is
  *  local to this tab and clamped when a re-push shrinks the group. */
 function CyclingChip({
@@ -68,13 +95,15 @@ function CyclingChip({
   group,
   slot,
   pluginId,
+  stateKey,
 }: {
   items: Obj[];
   group: string;
   slot: string;
   pluginId: string;
+  stateKey: string;
 }) {
-  const [index, setIndex] = useState(0);
+  const [index, setIndex] = useCyclePosition(JSON.stringify([stateKey, group]));
   const at = index % items.length;
   const item = items[at];
   const chip = item && chipParts(item, slot, pluginId);
@@ -127,11 +156,24 @@ function segmentItems(items: Obj[]): Segment[] {
 }
 
 /** A badge's `items` list as chips, with grouped items cycling on click. */
-export function BadgeItems({ items, slot, pluginId }: { items: Obj[]; slot: string; pluginId: string }) {
+export function BadgeItems({
+  items,
+  slot,
+  pluginId,
+  stateKey,
+}: {
+  items: Obj[];
+  slot: string;
+  pluginId: string;
+  /** Identifies the badge, so its cycling position survives a remount. */
+  stateKey: string;
+}) {
   return segmentItems(items).map(({ key, group, items: members }) => {
     const [first] = members;
     if (group && members.length > 1) {
-      return <CyclingChip key={key} items={members} group={group} slot={slot} pluginId={pluginId} />;
+      return (
+        <CyclingChip key={key} items={members} group={group} slot={slot} pluginId={pluginId} stateKey={stateKey} />
+      );
     }
     return first && <BadgeChip key={key} item={first} slot={slot} pluginId={pluginId} />;
   });

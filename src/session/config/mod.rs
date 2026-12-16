@@ -211,7 +211,7 @@ pub struct PluginConfig {
     pub dismissed_update: Option<String>,
 
     /// Installed with `--dev` from a local directory: may claim a reserved
-    /// namespace, is never featured, and is refused under remote exposure.
+    /// namespace, is never featured, and stays inactive under remote exposure.
     #[serde(default, skip_serializing_if = "is_false")]
     pub dev: bool,
 }
@@ -664,8 +664,8 @@ pub struct AcpConfig {
         label = "Stop Idle Structured view Sessions after",
         widget = "number",
         min = 0,
-        advanced,
-        summary = "Stops the Agent to free memory. It starts again when you send a message."
+        web_tab = "idle-and-sleep",
+        summary = "In seconds; 0 never stops them. Stopping frees the Agent's memory, and it starts again when you send a message."
     )]
     pub auto_stop_idle_secs: u32,
     /// Opt-in auto-resume after a provider usage/rate-limit reset. When a
@@ -732,6 +732,20 @@ pub struct AcpConfig {
     )]
     pub allow_agent_install: bool,
 
+    /// Install or refresh aoe's pinned copy of an ACP adapter (with Node, when
+    /// none fits) the first time a Session needs it. Off for an offline or
+    /// air-gapped host, where `aoe acp doctor --fix` installs it instead.
+    #[serde(default = "default_true")]
+    #[setting(
+        label = "Install Agent adapters automatically",
+        widget = "toggle",
+        web = "local_only:downloads and runs npm on the host as the daemon user",
+        global_only,
+        advanced,
+        summary = "Set up the adapter an Agent needs the first time a Session starts it."
+    )]
+    pub auto_install_adapters: bool,
+
     /// Per-agent structured-view startup defaults, keyed by agent name
     /// (`{"<agent>": {"model": "...", "effort": "...", "mode": "...",
     /// "effort_by_model": {"<model>": "..."}}}`). `model` is forwarded at spawn;
@@ -796,6 +810,7 @@ impl Default for AcpConfig {
             rate_limit_failover: false,
             rate_limit_failover_accounts: Vec::new(),
             allow_agent_install: false,
+            auto_install_adapters: true,
             acp_defaults: HashMap::new(),
         }
     }
@@ -1690,8 +1705,8 @@ pub struct SessionConfig {
         widget = "number",
         min = 0,
         category = "Interaction",
-        advanced,
-        summary = "Ends a Session that has been Idle this long. A Session with a terminal attached is never stopped. Needs the Daemon running."
+        web_tab = "idle-and-sleep",
+        summary = "In seconds; 0 never stops them. A Session with a terminal attached is never stopped. Needs the Daemon running."
     )]
     pub auto_stop_idle_secs: u32,
 
@@ -1709,6 +1724,7 @@ pub struct SessionConfig {
         label = "Keep the computer awake",
         widget = "toggle",
         global_only,
+        web_tab = "idle-and-sleep",
         summary = "While a Session is working or waiting on you, and for a grace time after it goes Idle, the computer won't go to sleep on its own. Needs the Daemon running; macOS and Linux only."
     )]
     pub prevent_sleep_when_active: bool,
@@ -1725,6 +1741,7 @@ pub struct SessionConfig {
         validate = "range:0:240",
         global_only,
         advanced,
+        web_tab = "idle-and-sleep",
         summary = "How long after the last Session goes Idle."
     )]
     pub prevent_sleep_idle_grace_minutes: u32,
@@ -2726,6 +2743,21 @@ pub struct WebConfig {
     )]
     pub notify_on_wake_fire: bool,
 
+    /// How long an approval or question waits for an answer in AoE before a push is
+    /// sent. 0 notifies immediately.
+    #[serde(default = "default_attention_wait_secs")]
+    #[setting(
+        label = "Wait before notifying",
+        widget = "number",
+        min = 0,
+        max = 600,
+        validate = "range:0:600",
+        restart,
+        global_only,
+        summary = "Give yourself this many seconds to answer an approval or question before a notification is sent. 0 notifies at once."
+    )]
+    pub notify_wait_for_response_secs: u64,
+
     /// Show the diff pane when a Session opens whose pane layout the user has
     /// not changed in this browser.
     #[serde(default)]
@@ -2795,6 +2827,7 @@ impl Default for WebConfig {
             notify_on_idle: false,
             notify_on_error: true,
             notify_on_wake_fire: true,
+            notify_wait_for_response_secs: default_attention_wait_secs(),
             auto_open_diff_pane: false,
             auto_open_terminal_pane: false,
             auto_open_plugin_panes: false,
@@ -3102,7 +3135,7 @@ pub struct ThemeConfig {
         label = "Theme",
         widget = "custom:theme-name",
         global_only,
-        summary = "Used by the Web dashboard and the terminal app. Applies to every Profile."
+        summary = "Used by the Web dashboard and the terminal app."
     )]
     pub name: String,
     /// Truecolor (24-bit RGB) or palette (xterm-256). Use palette if your
@@ -3111,7 +3144,8 @@ pub struct ThemeConfig {
     #[setting(
         label = "Terminal colors",
         widget = "select",
-        options = "truecolor:truecolor,palette:palette",
+        options = "truecolor:Full color,palette:256 colors",
+        tui_only,
         global_only,
         summary = "Full color works in most terminals. Use 256 colors if yours can't show full color, which can happen in older terminals or over some remote connections."
     )]
@@ -3126,6 +3160,8 @@ pub struct ThemeConfig {
         label = "Highlight Sessions that just finished",
         widget = "number",
         min = 0,
+        tui_only,
+        web_tab = "layout",
         summary = "In the terminal app, newly Idle Sessions keep a soft highlight and a breathing icon for the set time, and w jumps to them."
     )]
     pub idle_decay_minutes: u64,
@@ -3218,6 +3254,10 @@ pub struct UpdatesConfig {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_attention_wait_secs() -> u64 {
+    10
 }
 
 /// Cross-agent sharing of AoE-managed skills. Off by default, and deliberately
@@ -3976,9 +4016,20 @@ pub struct SystemdSettings {
         widget = "toggle",
         restart,
         global_only,
-        summary = "Does nothing if systemd isn't available."
+        summary = "Each Session gets its own systemd scope, which the options below apply to. Does nothing if systemd isn't available."
     )]
     pub enabled: bool,
+
+    /// Keep sessions running when the aoe daemon service stops.
+    #[serde(default = "default_true")]
+    #[setting(
+        label = "Keep Sessions running when the Daemon restarts",
+        widget = "toggle",
+        restart,
+        global_only,
+        summary = "When off, a Daemon running as a systemd service stops its Sessions' scopes with it. Needs systemd scopes."
+    )]
+    pub survive_daemon_restart: bool,
 
     /// Slice for the session scopes; must end in `.slice`. `{profile}` and `{session}` expand to the escaped profile name and session id.
     #[serde(default = "default_systemd_slice")]
@@ -3988,19 +4039,10 @@ pub struct SystemdSettings {
         restart,
         validate = "systemd_slice",
         global_only,
+        advanced,
         summary = "Must end in .slice. {profile} becomes the Profile name and {session} the Session's id."
     )]
     pub slice: String,
-
-    /// Keep sessions running when the aoe daemon service stops.
-    #[serde(default = "default_true")]
-    #[setting(
-        label = "Keep Sessions running when the Daemon restarts",
-        widget = "toggle",
-        restart,
-        global_only
-    )]
-    pub survive_daemon_restart: bool,
 
     /// Per-session memory cap (e.g. `4G`, `512M`). Empty means unlimited.
     #[serde(default, skip_serializing_if = "Option::is_none")]

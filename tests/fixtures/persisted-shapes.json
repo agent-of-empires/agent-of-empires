@@ -70,6 +70,7 @@
         "allowed_agents": [
           "string"
         ],
+        "auto_install_adapters": "boolean",
         "auto_stop_idle_secs": "number",
         "compaction_reminder": "boolean",
         "compaction_reminder_percent": "number",
@@ -378,7 +379,8 @@
         "notify_on_error": "boolean",
         "notify_on_idle": "boolean",
         "notify_on_waiting": "boolean",
-        "notify_on_wake_fire": "boolean"
+        "notify_on_wake_fire": "boolean",
+        "notify_wait_for_response_secs": "number"
       },
       "worktree": {
         "auto_cleanup": "boolean",

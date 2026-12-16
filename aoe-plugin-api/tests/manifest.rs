@@ -373,6 +373,104 @@ fn agent_launch_env_accepts_only_declared_template_variables() {
 }
 
 #[test]
+fn an_extension_declares_relative_files_and_only_from_api_46() {
+    let manifest = |extension: &str| {
+        format!(
+            "[[agent_integrations]]\ntool = \"session-agent\"\ncommand = \"session-agent\"\n{extension}"
+        )
+    };
+    let file = |source: &str, target: &str| {
+        format!(
+            "[[agent_integrations.extension.files]]\nsource = \"{source}\"\ntarget = \"{target}\"\n"
+        )
+    };
+    let declared = |config_dir: &str, files: &str| {
+        format!("[agent_integrations.extension]\nconfig_dir = \"{config_dir}\"\n{files}")
+    };
+
+    // At least one file: an otherwise valid API-46 manifest cannot declare the
+    // table with an explicit empty list.
+    let empty = format!(
+        "id = \"dev.example.extension\"\nname = \"Extension\"\nversion = \"0.1.0\"\napi_version = 46\n\n{}",
+        manifest(&declared(".agent", "files = []\n"))
+    );
+    let error = PluginManifest::from_toml_str(&empty)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("1 to 16 files"), "{error}");
+
+    let parsed = parse(
+        46,
+        &manifest(&declared(".agent", &file("ext/a.js", "extensions/a.js"))),
+    );
+    assert_eq!(
+        parsed.agent_integrations[0]
+            .extension
+            .as_ref()
+            .unwrap()
+            .files
+            .len(),
+        1
+    );
+
+    // The table belongs to schema 46.
+    assert!(!invalid(
+        45,
+        &manifest(&declared(".agent", &file("ext/a.js", "extensions/a.js")))
+    )
+    .is_empty());
+
+    for bad in [
+        // Config directories and targets stay under the home directory and the
+        // agent's config directory.
+        declared("/etc/agent", &file("ext/a.js", "extensions/a.js")),
+        declared("../agent", &file("ext/a.js", "extensions/a.js")),
+        declared(".agent", &file("ext/a.js", "/etc/a.js")),
+        declared(".agent", &file("ext/a.js", "../a.js")),
+        declared(".agent", &file("../a.js", "extensions/a.js")),
+        // One target, once, with no alias or directory prefix.
+        declared(
+            ".agent",
+            &format!(
+                "{}{}",
+                file("ext/a.js", "extensions/a.js"),
+                file("ext/b.js", "extensions/a.js")
+            ),
+        ),
+        declared(
+            ".agent",
+            &format!(
+                "{}{}",
+                file("ext/a.js", "extensions/a.js"),
+                file("ext/b.js", "extensions/A.js")
+            ),
+        ),
+        declared(
+            ".agent",
+            &format!(
+                "{}{}",
+                file("ext/a.js", "extensions/a"),
+                file("ext/b.js", "extensions/a/b.js")
+            ),
+        ),
+        declared(
+            ".agent",
+            &format!(
+                "{}{}",
+                file("ext/a.js", "extensions/a/b.js"),
+                file("ext/b.js", "extensions/a")
+            ),
+        ),
+    ] {
+        let errors = invalid(46, &manifest(&bad));
+        assert!(
+            errors.iter().any(|error| error.contains("extension")),
+            "{bad:?}: {errors:?}"
+        );
+    }
+}
+
+#[test]
 fn contribution_sections_parse() {
     let m = parse(
         4,

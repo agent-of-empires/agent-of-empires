@@ -1,4 +1,4 @@
-import type { RateLimitInfo } from "./acpTypes";
+import type { OperationErrorEvidence, RateLimitInfo } from "./acpTypes";
 import type { AgentProfile } from "./agentProfile";
 import type { SchemaSettings } from "./generated/settingsKeys";
 
@@ -48,6 +48,7 @@ export interface SessionResponse {
   /** Latest transition into Idle, kept after leaving Idle; only moves forward. */
   last_idle_at?: string | null;
   last_error: string | null;
+  last_error_evidence?: OperationErrorEvidence | null;
   /** Why the initial prompt was not typed into this terminal session. */
   initial_prompt_error?: string | null;
   /** `agent_folder_not_trusted`, `agent_bypass_not_accepted`, or absent for other causes. */
@@ -355,6 +356,8 @@ export interface AgentInfo {
   acp_always_yolo?: boolean;
   installed: boolean;
   install_hint: string;
+  /** A dev plugin's agent the remote Daemon keeps inactive; `install_hint` says why. Never selectable. */
+  held_by_remote?: boolean;
   /** Has a one-shot mode for smart rename. Always false for custom agents. */
   oneshot_capable?: boolean;
   acp_capable: boolean;
@@ -374,8 +377,6 @@ export interface AgentInfo {
   acp_install_command?: string;
   /** No terminal UI: runs only in Structured view (the bundled `aoe-agent`). */
   structured_only?: boolean;
-  /** The missing adapter is one aoe pins and can install from the dashboard. */
-  acp_installable?: boolean;
 }
 
 export interface ProfileInfo {
@@ -463,6 +464,32 @@ export interface CreationTrustFingerprint {
   base_hooks_hash: string;
   hooks_hash: string | null;
   mcp_hash: string | null;
+}
+
+/** A companion extension one active plugin offers for the agent it claims. */
+export interface AgentExtensionOffer {
+  plugin_id: string;
+  plugin_version: string;
+  tool: string;
+  display_name: string;
+  /** Absolute paths AoE writes on the Daemon host, in declaration order. */
+  targets: string[];
+  /** AoE installed an earlier version and offers to replace it. */
+  is_update: boolean;
+}
+
+export type AgentExtensionAction = "install" | "skip";
+
+/** The user's answer for one offered companion extension. */
+export interface AgentExtensionDecision {
+  plugin_id: string;
+  plugin_version: string;
+  tool: string;
+  profile: string;
+  path: string;
+  /** The targets the user saw; a mismatch is refused. */
+  targets: string[];
+  action: AgentExtensionAction;
 }
 
 export interface CreateSessionRequest {

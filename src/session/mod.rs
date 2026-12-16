@@ -96,12 +96,13 @@ pub(crate) use instance::test_helpers::{
 #[cfg(test)]
 pub(crate) use instance::ActiveExecution;
 pub(crate) use instance::DestinationContainerDeferred;
+pub(crate) use instance::FirstTurnHandoff;
 pub use instance::LastError;
 pub use instance::{
-    compose_initial_prompt, initial_prompt_title_text, AuxiliaryObservation, AuxiliaryTarget,
-    ConversationBinding, ConversationProvenance, DetectionState, DirectoryIdentity,
-    EnsureReadyError, EnsureReadyOutcome, ExecutionBinding, ExecutionLocation, Instance,
-    LaunchIndeterminateCause, LaunchSidOutcome, LegacyToolAdoption, LegacyToolIdentity,
+    compose_initial_prompt, initial_prompt_title_text, sandbox_login_command, AuxiliaryObservation,
+    AuxiliaryTarget, ConversationBinding, ConversationProvenance, DetectionState,
+    DirectoryIdentity, EnsureReadyError, EnsureReadyOutcome, ExecutionBinding, ExecutionLocation,
+    Instance, LaunchIndeterminateCause, LaunchSidOutcome, LegacyToolAdoption, LegacyToolIdentity,
     LegacyToolObservation, LifecycleOperation, LifecycleReservation, LifecycleReservationError,
     ManagedResumeCause, PaneObservation, PanePresence, PendingInitialTurn, PluginCreateIdempotency,
     PollerStart, SandboxInfo, SandboxLoginRequired, SandboxLoginUnsupported, SessionBucket,
@@ -125,6 +126,10 @@ pub(crate) use instance::{
     ConversationState, LaunchFinalizationPending, LaunchReservation, ManagedResumeRefused,
     ResumeAttemptPolicy, ResumeLaunchOptions, ResumeProfileConfig,
     RevivalStateChangedBeforeRemoval, TerminalContextResume,
+};
+pub use instance::{
+    ErrorBlockingScope, ErrorEvidenceGeneration, ErrorEvidenceSource, ErrorOperation, ErrorOrigin,
+    OperationErrorEvidence, RuntimeEvidence,
 };
 pub(crate) use instance::{Held, SandboxPin, Unserved};
 pub(crate) use instance::{ModeEvidence, CAPTURE_FAILED_RULE};
@@ -210,10 +215,11 @@ pub(crate) use storage::{
     acquire_migration_lifecycle_lock, acquire_open_storage_flock, acquire_recovery_identity_lock,
     acquire_recovery_storage_flock, acquire_session_title_lock, acquire_storage_flock,
     acquire_storage_shared_flock, atomic_write, backup_before_migration, read_file_no_follow,
-    replace_file_no_follow, resolve_symlink_chain, try_acquire_storage_flock, CaptureStorage,
-    GroupMovePlan, LaunchConfig, LifecycleRelease, LockedDataFile, NativeStoreUnavailable,
-    ProfileMoveRejected, SessionCommitApplied, SessionMutation, SessionStore, StorageFlock,
-    StorageTransition, MAX_SYMLINK_HOPS, STORAGE_LOCK_FILENAME,
+    read_file_no_follow_bytes, remove_file_no_follow_if, replace_file_no_follow,
+    resolve_symlink_chain, try_acquire_storage_flock, CaptureStorage, GroupMovePlan, LaunchConfig,
+    LifecycleRelease, LockedDataFile, NativeStoreUnavailable, ProfileMoveRejected,
+    SessionCommitApplied, SessionMutation, SessionStore, StorageFlock, StorageTransition,
+    MAX_SYMLINK_HOPS, STORAGE_LOCK_FILENAME,
 };
 pub use storage::{
     load_recent_projects, load_workspace_ordering, recent_project_entry_for, record_recent_project,

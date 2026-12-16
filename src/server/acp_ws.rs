@@ -275,7 +275,7 @@ async fn handle(
                             let _ = reduced.apply_event(frame.seq, (*frame.event).clone());
                         }
                         if projects_control_state(&frame.event)
-                            && !send_reduced_state(&mut socket, &session_id, frame.seq, &reduced, &mut cold).await
+                            && !send_reduced_state(&mut socket, &session_id, last_applied_seq, &reduced, &mut cold).await
                         {
                             break;
                         }
@@ -999,6 +999,7 @@ fn reduced_state_payload(
             return None;
         }
     };
+    state["prompt_failed"] = reduced.prompt_failed().into();
     let unchanged = cold.strip_unchanged(&mut state);
     let frame = serde_json::json!({
         "kind": "reduced_state",
@@ -1112,6 +1113,7 @@ pub async fn trigger_approval_push(
     session_id: &str,
     approval_title: &str,
     destructive: bool,
+    nonce: &str,
     seq: u64,
 ) {
     let badge = if destructive {
@@ -1125,7 +1127,7 @@ pub async fn trigger_approval_push(
     } else {
         approval_title.to_string()
     };
-    let tag = approval_tag(session_id);
+    let tag = approval_tag(session_id, nonce);
     send_acp_push(state, session_id, false, |url| AcpNotifyPayload {
         kind: "notify",
         title: title.clone(),
@@ -1140,8 +1142,13 @@ pub async fn trigger_approval_push(
 
 /// Retract a previously shown approval notification on every device once the approval is
 /// handled.
-pub async fn trigger_approval_clear_push(state: &AppState, session_id: &str, seq: u64) {
-    let tag = approval_tag(session_id);
+pub async fn trigger_approval_clear_push(
+    state: &AppState,
+    session_id: &str,
+    nonce: &str,
+    seq: u64,
+) {
+    let tag = approval_tag(session_id, nonce);
     send_acp_push(state, session_id, true, |url| AcpClearPayload {
         kind: "clear",
         title: "Resolved",
@@ -1154,23 +1161,31 @@ pub async fn trigger_approval_clear_push(state: &AppState, session_id: &str, seq
     .await;
 }
 
-/// Tag shared by the approval show and clear pushes for a session.
-fn approval_tag(session_id: &str) -> String {
-    format!("acp-approval-{session_id}")
+/// Tag shared by one approval request's show and clear pushes. Per request, so
+/// another pending approval's clear cannot make the service worker drop this
+/// request's later notify.
+fn approval_tag(session_id: &str, nonce: &str) -> String {
+    format!("acp-approval-{session_id}:{nonce}")
 }
 
-/// Tag shared by the question show and clear pushes for a session.
-fn question_tag(session_id: &str) -> String {
-    format!("acp-question-{session_id}")
+/// Tag shared by one question's show and clear pushes.
+fn question_tag(session_id: &str, nonce: &str) -> String {
+    format!("acp-question-{session_id}:{nonce}")
 }
 
 /// Push-notification trigger for "agent asked you a question." Called by the worker
 /// supervisor when it observes an `ElicitationRequested` (`AskUserQuestion`) structured
 /// view event.
-pub async fn trigger_question_push(state: &AppState, session_id: &str, question: &str, seq: u64) {
+pub async fn trigger_question_push(
+    state: &AppState,
+    session_id: &str,
+    question: &str,
+    nonce: &str,
+    seq: u64,
+) {
     let title = format!("{} has a question", session_id);
     let body = push_body_snippet(question);
-    let tag = question_tag(session_id);
+    let tag = question_tag(session_id, nonce);
     send_acp_push(state, session_id, false, |url| AcpNotifyPayload {
         kind: "notify",
         title: title.clone(),
@@ -1184,8 +1199,13 @@ pub async fn trigger_question_push(state: &AppState, session_id: &str, question:
 }
 
 /// Retract a previously shown question notification once the question is answered.
-pub async fn trigger_question_clear_push(state: &AppState, session_id: &str, seq: u64) {
-    let tag = question_tag(session_id);
+pub async fn trigger_question_clear_push(
+    state: &AppState,
+    session_id: &str,
+    nonce: &str,
+    seq: u64,
+) {
+    let tag = question_tag(session_id, nonce);
     send_acp_push(state, session_id, true, |url| AcpClearPayload {
         kind: "clear",
         title: "Resolved",
@@ -2230,6 +2250,36 @@ mod tests {
                 .len(),
             1
         );
+        state.shutdown.cancel();
+        drop(socket);
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn a_cold_socket_restores_the_failed_prompt_fence_without_error_metadata() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
+        store
+            .record(
+                "s-1",
+                1,
+                &Event::Stopped {
+                    reason: "prompt_rejected".into(),
+                    initiator: None,
+                },
+            )
+            .unwrap();
+        store
+            .record("s-1", 2, &Event::startup_error("runner lost connection"))
+            .unwrap();
+        let state = state_with_store(store);
+        let (mut socket, server) = connect_test_socket(state.clone()).await;
+        let reduced = receive_kind(&mut socket, "reduced_state").await;
+        assert_eq!(reduced["seq"], 2);
+        assert_eq!(reduced["state"]["prompt_failed"], true);
+        assert_eq!(reduced["state"]["turn_active"], false);
+        assert!(reduced["state"]["operation_error"].is_null());
         state.shutdown.cancel();
         drop(socket);
         server.abort();
@@ -3665,8 +3715,10 @@ mod tests {
             }
             let _ = reduced.apply_event(seq, event);
         }
+        let mut wire = serde_json::to_value(&reduced).unwrap();
+        wire["prompt_failed"] = reduced.prompt_failed().into();
         (
-            masked(serde_json::to_value(&reduced).unwrap()),
+            masked(wire),
             masked(serde_json::to_value(transcript.rows()).unwrap()),
         )
     }
@@ -4163,26 +4215,29 @@ mod tests {
     }
 
     /// The clear path reuses the tag helpers, so a drift here would silently fail to
-    /// close the matching notification (#2491). Both payloads carry `kind` and `seq`,
-    /// and a clear keeps title/body so a not-yet-updated service worker degrades to a
-    /// benign notification rather than a blank one.
+    /// close the matching notification (#2491). Tags are per request, so a clear for
+    /// one approval or question cannot suppress another pending request's notify.
+    /// Both payloads carry `kind` and `seq`, and a clear keeps title/body so a
+    /// not-yet-updated service worker degrades to a benign notification rather than
+    /// a blank one.
     #[test]
-    fn attention_payloads_are_session_scoped_and_kind_distinct() {
-        assert_eq!(approval_tag("s1"), "acp-approval-s1");
-        assert_eq!(question_tag("s1"), "acp-question-s1");
+    fn attention_payloads_are_request_scoped_and_kind_distinct() {
+        assert_eq!(approval_tag("s1", "a1"), "acp-approval-s1:a1");
+        assert_eq!(question_tag("s1", "e1"), "acp-question-s1:e1");
+        assert_ne!(approval_tag("s1", "a1"), approval_tag("s1", "a2"));
 
         let clear = serde_json::to_value(AcpClearPayload {
             kind: "clear",
             title: "Resolved",
             body: "Handled on another device",
             url: "/sessions/s1/acp".into(),
-            tag: approval_tag("s1"),
+            tag: approval_tag("s1", "a1"),
             session_id: "s1".into(),
             seq: 7,
         })
         .unwrap();
         assert_eq!(clear["kind"], "clear");
-        assert_eq!(clear["tag"], "acp-approval-s1");
+        assert_eq!(clear["tag"], "acp-approval-s1:a1");
         assert_eq!(clear["seq"], 7);
         assert_eq!(clear["title"], "Resolved");
 
@@ -4191,13 +4246,13 @@ mod tests {
             title: "t".into(),
             body: "b".into(),
             url: "/sessions/s1/acp".into(),
-            tag: question_tag("s1"),
+            tag: question_tag("s1", "e1"),
             session_id: "s1".into(),
             seq: 3,
         })
         .unwrap();
         assert_eq!(notify["kind"], "notify");
-        assert_eq!(notify["tag"], "acp-question-s1");
+        assert_eq!(notify["tag"], "acp-question-s1:e1");
         assert_eq!(notify["seq"], 3);
 
         // Short text passes through with whitespace collapsed.

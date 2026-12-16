@@ -601,8 +601,11 @@ pub(crate) async fn start_server(
         }
     }
 
-    // Single live `FileWatchService` per daemon.
-    let file_watch = FileWatchService::new().unwrap_or_else(|e| {
+    // Single live `FileWatchService` per daemon. The token is the one
+    // `state.shutdown.cancel()` fires, created here so the dispatcher can
+    // watch it before `SessionService` exists.
+    let shutdown = CancellationToken::new();
+    let file_watch = FileWatchService::new_with_shutdown(shutdown.clone()).unwrap_or_else(|e| {
         tracing::warn!(
             target: "server.file_watch",
             error = %e,
@@ -811,6 +814,7 @@ pub(crate) async fn start_server(
             event_store: acp_event_store.clone(),
             control_cache: acp_control_cache.clone(),
         },
+        shutdown,
     ));
     // Before any producer of a hold (plugin workers, the reconcilers) can run.
     let login_notices = session_service.sandbox_login.subscribe();
@@ -896,11 +900,6 @@ pub(crate) async fn start_server(
         .unwrap_or(0);
     let socket_path = crate::daemon::host_transport::local_socket_path()?;
     let (unix_listener, _socket_lease) = super::peer::bind_private(&socket_path).await?;
-
-    {
-        let instances = instances.read().await;
-        crate::acp::version_probe::warn_for_structured_sessions(&instances, !is_daemon).await;
-    }
 
     let mut remote_serve_url: Option<Arc<RemoteServeUrl>> = None;
     let tunnel_handle = if remote || tailnet {
