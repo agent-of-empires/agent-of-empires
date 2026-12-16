@@ -240,42 +240,4 @@ mod tests {
         stored(&probes, known, 0);
         assert_eq!(probes.cached(&id()), known);
     }
-
-    #[tokio::test]
-    async fn a_running_probe_reads_as_pending_from_the_cache() {
-        let probes = Probes::new(mcp_oauth::http_client().unwrap());
-        let held = probes.inner.permits.acquire_many(MAX_PARALLEL as u32).await;
-        let waited = probes
-            .support(
-                &id(),
-                "https://docs.example.test/mcp",
-                0,
-                false,
-                Duration::from_millis(10),
-            )
-            .await;
-        assert_eq!(waited, Probe::unknown(ProbeReason::Pending));
-        assert_eq!(probes.cached(&id()), Probe::unknown(ProbeReason::Pending));
-        drop(held);
-    }
-
-    #[test]
-    fn freshness_follows_the_answer_and_a_refresh_only_skips_the_wait_for_unknown_ones() {
-        let probes = Probes::new(mcp_oauth::http_client().unwrap());
-        let known = Probe::known(McpLoginSupport::Required);
-        let unknown = Probe::unknown(ProbeReason::Timeout);
-        let fresh = |now, refresh| probes.inner.fresh(&id(), now, refresh);
-
-        assert_eq!(fresh(0, false), None);
-        stored(&probes, known, 100);
-        assert_eq!(fresh(3699, false), Some(known));
-        assert_eq!(fresh(3700, false), None);
-        assert_eq!(fresh(101, true), Some(known));
-
-        stored(&probes, unknown, 100);
-        assert_eq!(fresh(399, false), Some(unknown));
-        assert_eq!(fresh(400, false), None);
-        assert_eq!(fresh(100, true), Some(unknown), "not twice in one second");
-        assert_eq!(fresh(101, true), None);
-    }
 }

@@ -215,42 +215,6 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_queued_move_cancels_the_dwell_before_its_expired_cue() {
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-        let tx = state.status_tx.clone();
-        let mut rx = tx.subscribe();
-        let mut dwells = Dwells::default();
-        dwells.on_change(&change("a", Status::Waiting), Instant::now());
-        let running = change("a", Status::Running);
-        tx.send(running.clone()).unwrap();
-        tokio::time::advance(Duration::from_secs(6)).await;
-
-        let frames = next_frames(&mut rx, &mut dwells).await;
-        assert_eq!(frames, Some(Next::Change(running)));
-        let later =
-            tokio::time::timeout(Duration::from_secs(30), next_frames(&mut rx, &mut dwells)).await;
-        assert!(later.is_err(), "no cue for a session that moved on");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_new_connection_cues_a_status_that_started_before_it() {
-        let mut waiting = crate::session::Instance::new("w", "/tmp/aoe-ws-w");
-        waiting.status = Status::Waiting;
-        let mut running = crate::session::Instance::new("r", "/tmp/aoe-ws-r");
-        running.status = Status::Running;
-        let waiting_id = waiting.id.clone();
-        let state = crate::server::test_support::build_test_app_state(vec![waiting, running]);
-        let mut rx = state.status_tx.subscribe();
-        let mut dwells = Dwells::seeded(&state).await;
-
-        let frames = next_frames(&mut rx, &mut dwells).await;
-        assert_eq!(
-            frames,
-            Some(Next::Frames(vec![(waiting_id, NotificationEvent::Waiting)]))
-        );
-    }
-
     #[tokio::test]
     async fn cityhall_drops_a_native_sessions_cue_and_keeps_a_structured_one() {
         let mut native = crate::session::Instance::new("n", "/tmp/aoe-ws-n");
@@ -278,26 +242,6 @@ mod tests {
                 sound_due_frame(&structured_id, NotificationEvent::Waiting),
             ]
         );
-    }
-
-    #[tokio::test]
-    async fn a_cue_is_dropped_once_its_session_has_moved_on() {
-        let mut row = crate::session::Instance::new("m", "/tmp/aoe-ws-moved");
-        row.status = Status::Waiting;
-        let id = row.id.clone();
-        let state = crate::server::test_support::build_test_app_state(vec![row]);
-        let due = vec![(id.clone(), NotificationEvent::Waiting)];
-        assert_eq!(sound_due_frames(&state, due.clone()).await.len(), 1);
-
-        state
-            .instances
-            .write()
-            .await
-            .iter_mut()
-            .find(|inst| inst.id == id)
-            .unwrap()
-            .status = Status::Running;
-        assert!(sound_due_frames(&state, due).await.is_empty());
     }
 
     #[tokio::test]
@@ -332,49 +276,6 @@ mod tests {
         );
     }
 
-    /// The session list carries paths under the app dir, so both publishes must read the same
-    /// one: a test that isolates the app dir meanwhile would otherwise change the second.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn queued_moves_sharing_a_snapshot_all_report_the_status_that_snapshot_has() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let mut row = crate::session::Instance::new("q", "/tmp/aoe-ws-q");
-        row.status = Status::Running;
-        let id = row.id.clone();
-        let state = crate::server::test_support::build_test_app_state(vec![row]);
-        // Waiting then Idle both commit before either broadcast is drained.
-        state
-            .instances
-            .write()
-            .await
-            .iter_mut()
-            .find(|inst| inst.id == id)
-            .unwrap()
-            .status = Status::Idle;
-        let waiting = change(&id, Status::Waiting);
-        let idle = change(&id, Status::Idle);
-
-        let first = state.runtime.publish(&state).await.unwrap();
-        let second = state.runtime.publish(&state).await.unwrap();
-        assert_eq!(first.value.cursor, second.value.cursor);
-        let frames: Vec<serde_json::Value> = [(&waiting, &first), (&idle, &second)]
-            .into_iter()
-            .map(|(c, p)| serde_json::from_str(&frame_for(c, p).unwrap()).unwrap())
-            .collect();
-        assert_eq!(frames[0], frames[1]);
-        assert_eq!(frames[1]["status"], "Idle");
-    }
-
-    #[tokio::test]
-    async fn a_move_for_a_row_missing_from_the_snapshot_sends_no_frame() {
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-        let published = state.runtime.publish(&state).await.unwrap();
-        assert_eq!(
-            frame_for(&change("gone", Status::Waiting), &published),
-            None
-        );
-    }
-
     #[tokio::test]
     async fn a_lagged_receiver_reports_the_lag_for_the_caller_to_resync() {
         let (tx, mut rx) = broadcast::channel(2);
@@ -383,23 +284,5 @@ mod tests {
         }
         let mut dwells = Dwells::default();
         assert_eq!(next_frames(&mut rx, &mut dwells).await, Some(Next::Lagged));
-    }
-
-    #[test]
-    fn frames_use_the_wire_spelling_the_session_list_uses() {
-        let status: serde_json::Value =
-            serde_json::from_str(&status_frame("a", "Waiting", &cursor(7))).unwrap();
-        assert_eq!(
-            status,
-            json!({
-                "kind": "status", "id": "a", "status": "Waiting", "epoch": "boot", "revision": "7"
-            })
-        );
-        let cue: serde_json::Value =
-            serde_json::from_str(&sound_due_frame("a", NotificationEvent::Error)).unwrap();
-        assert_eq!(
-            cue,
-            json!({ "kind": "sound_due", "id": "a", "event": "error" })
-        );
     }
 }

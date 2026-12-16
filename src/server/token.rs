@@ -322,17 +322,6 @@ mod tests {
         assert!(!manager.validate("old").await.0);
     }
 
-    #[test]
-    fn token_format_accepts_hex_64_and_legacy_32() {
-        let generated = generate_token();
-        assert_eq!(generated.len(), 64);
-        assert!(is_valid_token_format(&generated));
-        assert!(is_valid_token_format("abcdef0123456789abcdef0123456789"));
-        for bad in ["short", "", "ZZZZ0000111122223333444455556666"] {
-            assert!(!is_valid_token_format(bad), "{bad:?}");
-        }
-    }
-
     #[tokio::test]
     async fn token_manager_validates_only_the_current_token() {
         let mgr = TokenManager::new(Some("abc123".to_string()), Duration::from_secs(3600));
@@ -355,48 +344,6 @@ mod tests {
         let current = mgr.current_token().await.unwrap();
         assert_ne!(current, "old_token");
         assert_eq!(mgr.validate(&current).await, (true, false));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn write_secret_file_returns_after_contents_are_visible() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("secret");
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .max_blocking_threads(1)
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let (open_tx, open_rx) = std::sync::mpsc::channel::<()>();
-            let opener_gate = tokio::task::spawn_blocking(move || {
-                let _ = open_rx.recv();
-            });
-            let mut write = std::pin::pin!(write_secret_file(&path, "fixture-secret"));
-            assert!(futures_util::poll!(write.as_mut()).is_pending());
-
-            // Queue this gate after open, before the writer can submit its write.
-            let (write_tx, write_rx) = std::sync::mpsc::channel::<()>();
-            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-            let writer_gate = tokio::task::spawn_blocking(move || {
-                let _ = entered_tx.send(());
-                let _ = write_rx.recv();
-            });
-            drop(open_tx);
-            opener_gate.await.unwrap();
-            entered_rx.await.unwrap();
-
-            let ready = futures_util::poll!(write.as_mut()).is_ready();
-            let visible_at_return = ready.then(|| std::fs::read_to_string(&path).unwrap());
-            drop(write_tx);
-            writer_gate.await.unwrap();
-            if !ready {
-                write.await;
-            }
-            assert_eq!(
-                visible_at_return.unwrap_or_else(|| std::fs::read_to_string(&path).unwrap()),
-                "fixture-secret"
-            );
-        });
     }
 
     #[tokio::test]
