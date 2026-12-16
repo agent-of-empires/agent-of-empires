@@ -20,6 +20,7 @@ pub mod mcp_oauth;
 pub mod migrations;
 pub mod plugin;
 pub mod process;
+pub(crate) mod runtime_work;
 pub mod server;
 pub mod session;
 pub mod sound;

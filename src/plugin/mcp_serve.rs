@@ -1791,7 +1791,7 @@ mod listing_tests {
             tmp.path(),
             "default",
             None,
-            std::sync::Arc::new(crate::server::runtime::RuntimeWork::default()),
+            std::sync::Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         let ms = [manifest("acme.a", true)];

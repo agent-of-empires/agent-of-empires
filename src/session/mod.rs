@@ -45,6 +45,7 @@ pub mod scratch;
 pub(crate) mod serde_helpers;
 pub mod skills_model;
 pub mod smart_rename;
+pub mod status_change;
 pub mod stop;
 mod storage;
 pub(crate) mod sync;
