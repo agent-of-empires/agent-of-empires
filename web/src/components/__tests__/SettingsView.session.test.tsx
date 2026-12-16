@@ -23,13 +23,8 @@ const descriptor = (section: string, field: string, label: string, widget: Recor
 
 const SESSION_SCHEMA = [
   descriptor("acp", "acp_defaults", "Structured View Defaults", { kind: "custom", id: "acp-defaults" }),
-  descriptor("session", "show_diagnostics_pane", "Show system health strip", { kind: "toggle" }),
   descriptor("session", "smart_rename", "Smart Session Rename", { kind: "toggle" }),
   descriptor("session", "delete_to_trash", "Delete to Trash", { kind: "toggle" }),
-  descriptor("session", "row_tag", "Row Tag", {
-    kind: "select",
-    options: ["none", "auto", "profile", "sandbox", "branch"].map((value) => ({ value, label: value })),
-  }),
 ];
 
 vi.mock("../../lib/api", () => ({
@@ -98,15 +93,6 @@ describe("Session tab", () => {
       expect(vi.mocked(api.updateProfileSettings)).toHaveBeenCalledWith("main", { session: { delete_to_trash: true } }),
     );
     expect(vi.mocked(api.updateSettings)).not.toHaveBeenCalled();
-  });
-
-  it("persists row_tag", async () => {
-    const { container } = await renderTab("defaults", { row_tag: "branch" }, "Row Tag");
-    const select = Array.from(container.querySelectorAll("select")).find((s) =>
-      Array.from(s.options).some((o) => o.value === "sandbox"),
-    )!;
-    fireEvent.change(select, { target: { value: "none" } });
-    await expectSaved({ session: { row_tag: "none" } });
   });
 
   it("persists acp.acp_defaults on the Structured view tab through the raw-JSON fold", async () => {

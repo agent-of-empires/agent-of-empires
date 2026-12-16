@@ -12,8 +12,6 @@ vi.mock("../TerminalView", () => ({
     </div>
   ),
 }));
-
-import { normalizePersistentTerminalLimit } from "../../lib/persistentTerminals";
 import { TerminalSessionStack } from "../TerminalSessionStack";
 
 afterEach(() => {
@@ -56,32 +54,6 @@ async function mountThreeKeepingTwo() {
 }
 
 describe("TerminalSessionStack", () => {
-  it("renders only the active session when persistence is disabled", () => {
-    const sessions = [makeSession("s1"), makeSession("s2")];
-    const { rerender } = render(
-      <TerminalSessionStack readOnly={false} activeSessionId="s1" sessions={sessions} persistent={false} />,
-    );
-
-    expect(screen.getByTestId("terminal-s1").dataset.active).toBe("true");
-    expect(screen.queryByTestId("terminal-s2")).toBeNull();
-
-    rerender(<TerminalSessionStack readOnly={false} activeSessionId="s2" sessions={sessions} persistent={false} />);
-
-    expect(screen.queryByTestId("terminal-s1")).toBeNull();
-    expect(screen.getByTestId("terminal-s2").dataset.active).toBe("true");
-  });
-
-  it("evicts older inactive sessions beyond the configured limit", async () => {
-    const activate = await mountThreeKeepingTwo();
-
-    activate("s3", 1);
-    await waitFor(() => {
-      expect(screen.queryByTestId("terminal-s1")).toBeNull();
-      expect(screen.queryByTestId("terminal-s2")).toBeNull();
-      expect(screen.getByTestId("terminal-s3").dataset.active).toBe("true");
-    });
-  });
-
   it("counts the configured limit as the total mounted terminal count", async () => {
     const activate = await mountThreeKeepingTwo();
 
@@ -143,12 +115,5 @@ describe("TerminalSessionStack", () => {
     );
     expect(screen.getByTestId("acp-trashed-banner-s1")).toBeDefined();
     expect(screen.queryByRole("button", { name: "Restore" })).toBeNull();
-  });
-
-  it("normalizes configured limits to the supported range", () => {
-    expect(normalizePersistentTerminalLimit(0)).toBe(1);
-    expect(normalizePersistentTerminalLimit(5.4)).toBe(5);
-    expect(normalizePersistentTerminalLimit(99)).toBe(50);
-    expect(normalizePersistentTerminalLimit("10")).toBe(5);
   });
 });

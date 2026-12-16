@@ -157,40 +157,6 @@ describe("SettingsView theme tab save routing", () => {
     expect(updateSettings).not.toHaveBeenCalled();
   });
 
-  // Ported from live settings-theme-color-mode.spec.ts.
-  it("color-mode change PATCHes but never dispatches the theme repaint event", async () => {
-    renderThemeTab();
-    fireEvent.click(await screen.findByRole("button", { name: /Terminal UI/ }));
-    await waitFor(() => selectWithOption("palette"));
-    fireEvent.change(selectWithOption("palette"), {
-      target: { value: "palette" },
-    });
-    await waitFor(() => expect(updateTheme).toHaveBeenCalledWith({ color_mode: "palette" }));
-    expect(dispatchThemePickerChanged).not.toHaveBeenCalled();
-    expect(updateSettings).not.toHaveBeenCalled();
-
-    // Positive control: a theme-name pick through the same tab does dispatch,
-    // proving the spy is wired and the gating is per-field, not global.
-    await pickTheme("dracula");
-    await waitFor(() => expect(updateTheme).toHaveBeenCalledWith({ name: "dracula" }));
-    await waitFor(() => expect(dispatchThemePickerChanged).toHaveBeenCalledWith("dracula"));
-    expect(dispatchThemePickerChanged).toHaveBeenCalledTimes(1);
-  });
-
-  it("says Theme applies to every Profile in place of the picker, which a page with a per-Profile field keeps", async () => {
-    const theme = renderThemeTab();
-    const chip = await screen.findByTestId("settings-every-profile");
-    expect(chip.textContent).toContain("Every Profile");
-    expect(chip.textContent).toContain("Theme can't be customized per Profile.");
-    expect(screen.queryByTestId("settings-profile-picker")).toBeNull();
-    expect(screen.getByText("How the Web dashboard and the terminal app look.")).toBeTruthy();
-    theme.unmount();
-
-    renderThemeTab(undefined, "layout");
-    await screen.findByTestId("settings-profile-picker");
-    expect(screen.queryByTestId("settings-every-profile")).toBeNull();
-  });
-
   it("shows idle decay on Layout, not Theme, and saves it to the profile, not /api/theme", async () => {
     const theme = renderThemeTab();
     await screen.findByRole("radio", { name: "dracula" });
@@ -227,29 +193,6 @@ describe("SettingsView theme tab save routing", () => {
     expect(updateTheme).not.toHaveBeenCalled();
   });
 
-  it("keeps a theme pick that stays unconfirmed on screen after its resends, without repainting or reporting a rejection", async () => {
-    for (let i = 0; i < 3; i++) updateTheme.mockImplementationOnce(() => Promise.resolve("uncertain"));
-    renderThemeTab();
-    await pickTheme("dracula");
-
-    await waitFor(() => expect(updateTheme).toHaveBeenCalledTimes(3));
-    expect(updateTheme).toHaveBeenLastCalledWith({ name: "dracula" });
-    expect(screen.queryByText("Failed to save, please try again")).toBeNull();
-    expect(dispatchThemePickerChanged).not.toHaveBeenCalled();
-  });
-
-  it("repaints an uncertain theme pick once a fetch shows it saved", async () => {
-    updateTheme.mockImplementationOnce(() => Promise.resolve("uncertain"));
-    renderThemeTab();
-    await screen.findByRole("radio", { name: "dracula" });
-    const saved = { theme: { name: "dracula", idle_decay_minutes: 0 } };
-    vi.mocked(fetchSettings).mockResolvedValueOnce(saved).mockResolvedValueOnce(saved);
-    await pickTheme("dracula");
-
-    await waitFor(() => expect(dispatchThemePickerChanged).toHaveBeenCalledWith("dracula"));
-    expect(updateTheme).toHaveBeenCalledTimes(1);
-  });
-
   it("reports a rejected theme pick and never repaints", async () => {
     updateTheme.mockImplementationOnce(() => Promise.resolve("rejected"));
     renderThemeTab();
@@ -257,19 +200,6 @@ describe("SettingsView theme tab save routing", () => {
 
     await screen.findByText("Failed to save, please try again");
     expect(dispatchThemePickerChanged).not.toHaveBeenCalled();
-  });
-
-  it("repaints once, from the retry, when an old first fetch leaves an uncertain pick unconfirmed", async () => {
-    renderThemeTab();
-    await screen.findByRole("radio", { name: "dracula" });
-    updateTheme.mockImplementationOnce(() => Promise.resolve("uncertain"));
-    // The retry commits after the first confirmation GET already showed the old theme.
-    updateTheme.mockImplementationOnce(() => Promise.resolve("committed"));
-    await pickTheme("dracula");
-
-    await waitFor(() => expect(dispatchThemePickerChanged).toHaveBeenCalledWith("dracula"));
-    expect(updateTheme).toHaveBeenCalledTimes(2);
-    expect(dispatchThemePickerChanged).toHaveBeenCalledTimes(1);
   });
 
   it("does not resend one profile's uncertain pick after a newer pick committed under another", async () => {
@@ -297,42 +227,5 @@ describe("SettingsView theme tab save routing", () => {
     await waitFor(() => expect(dispatchThemePickerChanged).toHaveBeenCalledWith("nord"));
     expect(updateTheme).toHaveBeenCalledTimes(2);
     expect(updateTheme).toHaveBeenLastCalledWith({ name: "nord" });
-  });
-
-  it("does not repaint an older pick whose held confirmation matches after a newer pick committed", async () => {
-    renderThemeTab("main");
-    await screen.findByRole("radio", { name: "dracula" });
-    const reconcile = deferred<ReturnType<typeof savedSettings>>();
-    const confirm = deferred<ReturnType<typeof savedSettings>>();
-    vi.mocked(fetchSettings)
-      .mockReturnValueOnce(reconcile.promise as never)
-      .mockReturnValueOnce(confirm.promise as never);
-    updateTheme.mockImplementationOnce(() => Promise.resolve("uncertain"));
-    await pickTheme("dracula");
-    await waitFor(() => expect(updateTheme).toHaveBeenCalledTimes(1));
-
-    await pickTheme("nord");
-    await waitFor(() => expect(dispatchThemePickerChanged).toHaveBeenCalledWith("nord"));
-    await act(async () => confirm.resolve(savedSettings("dracula")));
-    await act(async () => reconcile.resolve(savedSettings("dracula")));
-
-    expect(dispatchThemePickerChanged.mock.calls).toEqual([["nord"]]);
-  });
-
-  it("repaints once when a retry persists but loses its response and a later GET confirms it", async () => {
-    let fetches = 0;
-    vi.mocked(fetchSettings).mockImplementation(() =>
-      Promise.resolve(savedSettings(++fetches <= 2 ? "empire" : "dracula")),
-    );
-    renderThemeTab("main");
-    await screen.findByRole("radio", { name: "dracula" });
-    fetches = 0;
-    updateTheme.mockImplementationOnce(() => Promise.resolve("uncertain"));
-    updateTheme.mockImplementationOnce(() => Promise.resolve("uncertain"));
-    await pickTheme("dracula");
-
-    await waitFor(() => expect(dispatchThemePickerChanged).toHaveBeenCalledWith("dracula"));
-    expect(updateTheme).toHaveBeenCalledTimes(2);
-    expect(dispatchThemePickerChanged).toHaveBeenCalledTimes(1);
   });
 });

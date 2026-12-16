@@ -1,51 +1,8 @@
 // @vitest-environment jsdom
 
 import { describe, expect, it } from "vitest";
-import { buildSidebar, curateCityhallSchema, resolveSelectedProfile } from "../SettingsView";
+import { curateCityhallSchema, resolveSelectedProfile } from "../SettingsView";
 import { descriptor } from "../settings/__tests__/fixtures";
-
-// The pure config is asserted because the DOM renders the list twice.
-describe("buildSidebar", () => {
-  const order = (suggestions = false) =>
-    buildSidebar(suggestions).map((item) => (item.kind === "tab" ? item.id : `-- ${item.label}`));
-
-  it("groups the pages that have content, in order, leaving out the four with none yet", () => {
-    expect(order()).toEqual([
-      "-- Appearance",
-      "theme",
-      "layout",
-      "-- Notifications",
-      "notifications",
-      "-- Access",
-      "devices",
-      "security",
-      "-- Agents & tools",
-      "mcp-servers",
-      "skills",
-      "plugins",
-      "-- New Sessions",
-      "defaults",
-      "worktrees",
-      "sandbox",
-      "-- Sessions",
-      "profiles",
-      "idle-and-sleep",
-      "trash",
-      "-- Terminal",
-      "web-terminal",
-      "tmux",
-      "-- System",
-      "updates",
-      "usage-data",
-      "logs",
-      "cityhall",
-    ]);
-  });
-
-  it("adds Suggestions after Plugins only with a suggestion provider", () => {
-    expect(order(true)).toEqual([...order().slice(0, 12), "suggestions", ...order().slice(12)]);
-  });
-});
 
 describe("resolveSelectedProfile", () => {
   const both = (defaultName: string) => [

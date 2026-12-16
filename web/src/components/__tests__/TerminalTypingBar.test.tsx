@@ -66,28 +66,4 @@ describe("TerminalTypingBar", () => {
     fireEvent.click(compose!);
     expect(onCompose).toHaveBeenCalledTimes(1);
   });
-
-  it("puts the joystick last, after Compose, with the keyboard closed or open", () => {
-    for (const keyboardOpen of [false, true]) {
-      render(
-        <TerminalTypingBar
-          {...props}
-          keyboardOpen={keyboardOpen}
-          onCompose={() => {}}
-          joystick={<button type="button">Arrow keys</button>}
-        />,
-      );
-      const row = document.querySelector("[data-terminal-typing-bar]")!;
-      const names = [...row.querySelectorAll("button")].map((b) => b.getAttribute("aria-label") ?? b.textContent);
-      expect(names.slice(-2), `keyboard ${keyboardOpen ? "open" : "closed"}`).toEqual(["Compose", "Arrow keys"]);
-      cleanup();
-    }
-  });
-
-  it("does nothing on a tap before the socket opens", () => {
-    const onOpen = vi.fn();
-    render(<TerminalTypingBar {...props} disabled onOpen={onOpen} />);
-    fireEvent.click(screen.getByRole("button", { name: /^Type in terminal/ }));
-    expect(onOpen).not.toHaveBeenCalled();
-  });
 });

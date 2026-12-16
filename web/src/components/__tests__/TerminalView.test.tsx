@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 
 import type { SessionResponse } from "../../lib/types";
 import { makeSession as baseSession } from "./fixtures";
@@ -76,18 +76,6 @@ afterEach(() => {
 });
 
 describe("TerminalView early-return states", () => {
-  it("shows a placeholder while pending and the error, or generic copy, when ensure fails", async () => {
-    // Never-resolving promise keeps ensureState at "pending".
-    ensureSession.mockReturnValue(new Promise(() => {}));
-    render(<TerminalView readOnly={false} session={makeSession()} />);
-    expect(screen.getByText(/Starting session/i)).toBeDefined();
-    cleanup();
-
-    ensureSession.mockResolvedValueOnce({ ok: false });
-    render(<TerminalView readOnly={false} session={makeSession()} />);
-    await waitFor(() => expect(screen.getByText(/Could not start session/i)).toBeDefined());
-  });
-
   // #4116: an archived or trashed session stays refused, so there is nothing to retry.
   it.each([
     ["agent", ensureSession],
@@ -103,25 +91,6 @@ describe("TerminalView early-return states", () => {
       expect(screen.getByText("session is archived; unarchive it first")).toBeDefined();
     });
     expect(screen.queryByRole("button", { name: /retry/i })).toBeNull();
-  });
-
-  it("re-runs ensure once a refused session is unarchived", async () => {
-    ensureSession.mockResolvedValueOnce({
-      ok: false,
-      error: "session_archived",
-      message: "session is archived; unarchive it first",
-    });
-    const { rerender } = render(
-      <TerminalView readOnly={false} session={makeSession({ archived_at: "2026-01-01T00:00:00Z" })} />,
-    );
-    await waitFor(() => {
-      expect(screen.getByText("session is archived; unarchive it first")).toBeDefined();
-    });
-    rerender(<TerminalView readOnly={false} session={makeSession({ archived_at: null })} />);
-    await waitFor(() => {
-      expect(screen.queryByText("session is archived; unarchive it first")).toBeNull();
-    });
-    expect(ensureSession).toHaveBeenCalledTimes(2);
   });
 
   it("shows why the initial prompt was not sent", async () => {

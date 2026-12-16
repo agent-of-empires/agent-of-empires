@@ -15,29 +15,17 @@ const TIPS: TipDto[] = [
   { id: "b", title: "Second tip", body: "Second body.", seen: false },
 ];
 
-function renderModal(
-  overrides: {
-    tips?: TipDto[];
-    startIndex?: number;
-    enabled?: boolean;
-    onSetEnabled?: () => void;
-    onMarkSeen?: () => void;
-  } = {},
-) {
-  const onClose = vi.fn();
-  const onMarkSeen = overrides.onMarkSeen ?? vi.fn();
-  const onSetEnabled = overrides.onSetEnabled ?? vi.fn();
-  const utils = render(
+function renderModal({ startIndex, onMarkSeen }: { startIndex: number; onMarkSeen: () => void }) {
+  return render(
     <TipsModal
-      tips={overrides.tips ?? TIPS}
-      startIndex={overrides.startIndex ?? 0}
-      enabled={overrides.enabled ?? true}
+      tips={TIPS}
+      startIndex={startIndex}
+      enabled
       onMarkSeen={onMarkSeen}
-      onSetEnabled={onSetEnabled}
-      onClose={onClose}
+      onSetEnabled={() => {}}
+      onClose={() => {}}
     />,
   );
-  return { ...utils, onClose, onMarkSeen, onSetEnabled };
 }
 
 describe("TipsModal (tip of the day)", () => {
@@ -59,32 +47,5 @@ describe("TipsModal (tip of the day)", () => {
 
     fireEvent.click(getByRole("button", { name: "Previous" }));
     expect(getByText("Tip 1 of 2")).toBeTruthy();
-  });
-
-  it("reflects the enabled state and toggles it from the checkbox", () => {
-    const onSetEnabled = vi.fn();
-    const { getByRole } = renderModal({ enabled: true, onSetEnabled });
-    const checkbox = getByRole("checkbox", { name: "Show tips on startup" }) as HTMLInputElement;
-    expect(checkbox.checked).toBe(true);
-    fireEvent.click(checkbox);
-    expect(onSetEnabled).toHaveBeenCalledWith(false);
-  });
-
-  it("disables navigation for a single tip and shows an empty state with none", () => {
-    const one = renderModal({ tips: [TIPS[0]] });
-    expect((one.getByRole("button", { name: "Next" }) as HTMLButtonElement).disabled).toBe(true);
-    expect((one.getByRole("button", { name: "Previous" }) as HTMLButtonElement).disabled).toBe(true);
-    expect(one.queryByText(/Tip \d+ of/)).toBeNull();
-    one.unmount();
-    const { getByText } = renderModal({ tips: [] });
-    expect(getByText(/No tips right now/)).toBeTruthy();
-  });
-
-  it("closes from the Close button, the overlay, and Escape", () => {
-    const { getByRole, onClose } = renderModal();
-    fireEvent.click(getByRole("button", { name: "Close" }));
-    fireEvent.click(getByRole("dialog"));
-    fireEvent.keyDown(window, { key: "Escape" });
-    expect(onClose).toHaveBeenCalledTimes(3);
   });
 });

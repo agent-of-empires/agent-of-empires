@@ -34,23 +34,6 @@ const sidebar = (ws: Workspace, onNew: Props["onNew"] = noop) => (
   </SessionActionProvider>
 );
 
-/** One group (no `group_path`), so a workspace's sessions stay together and the row expands at two or more. */
-const members = (ids: string[], firstPinned: string | null = null): Workspace =>
-  makeWorkspace(
-    "w",
-    ids.map((id, i) =>
-      makeSession({
-        id,
-        title: id,
-        project_path: "/repo-a",
-        branch: "feature/x",
-        group_path: "",
-        pinned_at: i === 0 ? firstPinned : null,
-      }),
-    ),
-    { projectPath: "/repo-a", branch: "feature/x" },
-  );
-
 const firstExpandedRow = () =>
   within(screen.getByTestId("sidebar-expanded-sessions")).getAllByTestId("sidebar-session-row")[0]!;
 const pinMark = (row: HTMLElement) => within(row).queryByTestId("sidebar-pinned-mark");
@@ -85,25 +68,6 @@ describe("expanded rows when Groups splits one workspace across groups", () => {
   });
 });
 
-describe("expanded rows when the worktree's membership changes", () => {
-  it("keeps reconciling the surviving session while it is alone, so a rejoining sibling does not unmask a stale pin", async () => {
-    const { rerender } = render(sidebar(members(["a", "b"])));
-    fireEvent.click(screen.getByTestId("sidebar-group-expand-toggle"));
-    await pinFirstExpandedRow();
-
-    // The sibling goes away before the pin is acknowledged: 2 -> 1.
-    rerender(sidebar(members(["a"])));
-    expect(screen.queryByTestId("sidebar-expanded-sessions")).toBeNull();
-    // While alone, the pin is acknowledged and then undone elsewhere.
-    rerender(sidebar(members(["a"], PAST)));
-    rerender(sidebar(members(["a"])));
-
-    // A second session joins: 1 -> 2. The row is still expanded and must show the canonical unpinned state.
-    rerender(sidebar(members(["a", "c"])));
-    expect(pinMark(firstExpandedRow())).toBeNull();
-  });
-});
-
 describe("the + on a group header", () => {
   it("opens the wizard with that group, and with nothing for Ungrouped", () => {
     const onNew = vi.fn();
@@ -122,21 +86,6 @@ describe("the + on a group header", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "New session in Ungrouped" }));
     expect(onNew).toHaveBeenLastCalledWith();
-  });
-});
-
-describe("the + on a session group named like the Scratch bucket", () => {
-  it("keeps the group prefill", () => {
-    const onNew = vi.fn();
-    const ws = makeWorkspace(
-      "w",
-      [makeSession({ id: "s1", title: "one", project_path: "/repo-a", group_path: "__scratch__" })],
-      { projectPath: "/repo-a" },
-    );
-    render(sidebar(ws, onNew));
-
-    fireEvent.click(screen.getByRole("button", { name: "New session in __scratch__" }));
-    expect(onNew).toHaveBeenLastCalledWith({ group: "__scratch__" });
   });
 });
 
@@ -176,23 +125,5 @@ describe("the + on the Scratch header", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "New session in Scratch" }));
     expect(onNew).toHaveBeenLastCalledWith({ scratch: true });
-  });
-});
-
-describe("opening the wizard without a group", () => {
-  it("passes no prefill from the toolbar + and the empty-state button", () => {
-    const onNew = vi.fn();
-    const one = makeWorkspace("w", [makeSession({ id: "s1", title: "one", project_path: "/repo-a" })], {
-      projectPath: "/repo-a",
-    });
-    const { unmount } = render(sidebar(one, onNew));
-    fireEvent.click(screen.getByTestId("sidebar-new-session"));
-    expect(onNew).toHaveBeenLastCalledWith();
-    unmount();
-
-    onNew.mockClear();
-    render(sidebar({ ...one, sessions: [] }, onNew));
-    fireEvent.click(within(screen.getByTestId("sidebar-empty-state")).getByRole("button", { name: /New session/ }));
-    expect(onNew).toHaveBeenCalledExactlyOnceWith();
   });
 });

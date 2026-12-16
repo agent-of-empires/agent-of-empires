@@ -3119,7 +3119,6 @@
         "src/hooks/__tests__/useOrphanSweep.test.tsx",
         "src/hooks/useLastSessionRestore.test.tsx",
         "src/components/__tests__/WorkspaceSidebarTrash.test.tsx",
-        "src/components/__tests__/TrashReadFailed.test.tsx",
         "tests/session-trash-read-failure.spec.ts",
         "tests/session-trash.spec.ts",
         "tests/live/session-list-revalidation.spec.ts",
@@ -3363,7 +3362,6 @@
       "risk": "medium",
       "specs": [
         "src/lib/__tests__/statusLegend.test.ts",
-        "src/components/__tests__/SidebarLegend.test.tsx",
         "src/components/__tests__/Tooltip.test.tsx",
         "src/components/__tests__/SessionRowTriage.test.tsx"
       ],

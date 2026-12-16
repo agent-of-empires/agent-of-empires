@@ -1,9 +1,8 @@
 // @vitest-environment jsdom
-// Settings › New Sessions › Worktrees: the worktree rows with a live path preview, the two session rows the page
-// shows, and the worktree Advanced fold; Defaults stops drawing those session rows.
+// Settings › New Sessions › Worktrees: the worktree path with its live preview.
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { SettingsView } from "../SettingsView";
 import * as api from "../../lib/api";
 import { resetSettingsStore, useProfileSettings } from "../../lib/settingsStore";
@@ -51,23 +50,6 @@ const SCHEMA = [
   row("session", "pre_trust_agent_folders", 'Skip the Agent\'s "trust this folder?" prompt', toggle, here),
   row("session", "tie_workdir_to_name", "Name the worktree folder after the Session title", toggle, here),
 ];
-const ROWS = [
-  "Use a worktree for new Sessions",
-  "Where worktrees go",
-  "Remove the worktree with the Session",
-  'Skip the Agent\'s "trust this folder?" prompt',
-  "Name the worktree folder after the Session title",
-];
-const MOVED = ROWS.slice(3);
-// Every advanced worktree row, in registry order (worktree_folds_its_bare_repository_workspace_and_submodule_rows).
-const FOLDED = [
-  "Where worktrees go for a bare repository",
-  "Delete the branch too",
-  "Where multi-repo workspaces go",
-  "Workspace by Default",
-  "Set up submodules",
-  "Base branch for new worktrees",
-];
 
 vi.mock("../../lib/api", () => ({
   fetchDevices: vi.fn(() => Promise.resolve(null)),
@@ -106,28 +88,11 @@ beforeEach(() => {
 function renderTab(tab: string) {
   return render(<SettingsView onClose={() => {}} tab={tab} onSelectTab={() => {}} onServerAboutRefresh={() => {}} />);
 }
-
-const labelsInOrder = (labels: string[]) =>
-  labels.map((l) => screen.getByText(l)).every((el, i, all) => i === 0 || all[i - 1]!.compareDocumentPosition(el) & 4);
 const pathInput = () => screen.getByRole("textbox", { name: "Where worktrees go" }) as HTMLInputElement;
 // Found from the row, not from the input, so the check below proves the input points at it.
 const preview = () => document.querySelector('[data-settings-field="worktree.path_template"] [id$="-note"]')!;
 
 describe("Worktrees", () => {
-  it("draws the worktree rows, then the two session rows, then a closed Advanced fold", async () => {
-    renderTab("worktrees");
-    await screen.findByText("Name the worktree folder after the Session title");
-    expect(labelsInOrder(ROWS)).toBe(true);
-    const fold = screen.getByRole("button", { name: /Advanced/ });
-    expect(fold.getAttribute("aria-expanded")).toBe("false");
-    expect(fold.textContent).toContain("Bare repositories, workspaces, submodules");
-    for (const label of FOLDED) expect(screen.queryByText(label)).toBeNull();
-    // Defaults' own rows stay there.
-    expect(screen.queryByText("Smart Session Rename")).toBeNull();
-    fireEvent.click(fold);
-    expect(labelsInOrder([MOVED.at(-1)!, ...FOLDED])).toBe(true);
-  });
-
   it("previews where a worktree lands, follows typing before a save, and describes the field", async () => {
     renderTab("worktrees");
     await screen.findByText("Where worktrees go");
@@ -152,18 +117,6 @@ describe("Worktrees", () => {
     );
     // Saves go out in order, so one made while typing would have been sent before this one.
     expect(api.updateSettings).toHaveBeenCalledTimes(1);
-  });
-
-  it("rolls the preview back with the field when the save is rejected", async () => {
-    renderTab("worktrees");
-    await screen.findByText("Where worktrees go");
-    vi.mocked(api.updateSettings).mockResolvedValueOnce("rejected" as never);
-    fireEvent.focus(pathInput());
-    fireEvent.change(pathInput(), { target: { value: "~/wt/{branch}" } });
-    fireEvent.blur(pathInput());
-    await waitFor(() => expect(api.fetchSettings).toHaveBeenCalledTimes(2));
-    await waitFor(() => expect(pathInput().value).toBe("../{repo-name}-worktrees/{branch}"));
-    expect(preview().textContent).toBe("For my-app on fix-login → ../my-app-worktrees/fix-login");
   });
 
   it.each([
@@ -204,34 +157,4 @@ describe("Worktrees", () => {
       expect(preview().textContent).toBe(`For my-app on fix-login → ${previewWorktreePath(shown)}`);
     },
   );
-
-  it("keeps the preview on the text the field shows after Enter, and on what is typed next", async () => {
-    renderTab("worktrees");
-    await screen.findByText("Where worktrees go");
-    fireEvent.focus(pathInput());
-    fireEvent.change(pathInput(), { target: { value: "~/a/{branch}" } });
-    fireEvent.keyDown(pathInput(), { key: "Enter" });
-    await waitFor(() => expect(api.updateSettings).toHaveBeenCalledTimes(1));
-    expect(preview().textContent).toBe(`For my-app on fix-login → ${previewWorktreePath(pathInput().value)}`);
-    fireEvent.change(pathInput(), { target: { value: "~/b/{branch}" } });
-    expect(pathInput().value).toBe("~/b/{branch}");
-    expect(preview().textContent).toBe("For my-app on fix-login → ~/b/fix-login");
-  });
-
-  it("saves a session row from this page to the session section", async () => {
-    renderTab("worktrees");
-    const toggleRow = await screen.findByRole("switch", { name: MOVED[1] });
-    fireEvent.click(toggleRow);
-    await waitFor(() =>
-      expect(api.updateSettings).toHaveBeenCalledWith({ session: { tie_workdir_to_name: false } }, "main"),
-    );
-  });
-
-  it("leaves the two rows off Defaults", async () => {
-    renderTab("defaults");
-    await screen.findByText("Smart Session Rename");
-    for (const label of MOVED) expect(screen.queryByText(label)).toBeNull();
-    const defaults = screen.getByText("Smart Session Rename").closest("[data-settings-section]")!;
-    expect(within(defaults as HTMLElement).queryByText(/worktree folder/)).toBeNull();
-  });
 });

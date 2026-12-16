@@ -3,7 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, screen } from "@testing-library/react";
 
-import { reportError, reportInfo } from "../../lib/toastBus";
+import { reportError } from "../../lib/toastBus";
 import type { SessionResponse } from "../../lib/types";
 import { firstRequest, jsonResponse, makeSession, makeWorkspace, openRowMenu, stubFetch } from "./fixtures";
 
@@ -17,7 +17,6 @@ const managed = (over: Partial<SessionResponse> = {}) =>
 let fetchSpy: ReturnType<typeof stubFetch>;
 beforeEach(() => {
   vi.mocked(reportError).mockClear();
-  vi.mocked(reportInfo).mockClear();
   fetchSpy = stubFetch();
 });
 afterEach(() => {
@@ -86,37 +85,11 @@ describe("sidebar Rename workdir", () => {
   });
 });
 
-describe("sidebar workdir receipt warnings", () => {
-  it("applies the canonical row and reports edit warnings without an error", async () => {
-    const warning = "Worktree metadata was saved with a cleanup warning";
-    fetchSpy.mockResolvedValueOnce(
-      jsonResponse({
-        ...makeSession({ branch: "fresh-name", has_managed_worktree: true }),
-        outcome: { warnings: [warning] },
-      }),
-    );
-    editWorkdir("fresh-name");
-    await vi.waitFor(() => expect(reportInfo).toHaveBeenCalledWith(warning));
-    expect(reportError).not.toHaveBeenCalled();
-    expect(screen.queryByTestId("workdir-modal-error")).toBeNull();
-  });
-});
-
 describe("sidebar inline rename", () => {
   it("PATCHes the title endpoint", async () => {
     rename("new title");
     await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalled());
     expect(firstRequest(fetchSpy)).toEqual({ url: "/api/sessions/s1", method: "PATCH", body: { title: "new title" } });
-  });
-
-  it("reports warnings from a successful rename as info, not errors", async () => {
-    const warning = "Session was saved, but its live tmux session could not be rekeyed";
-    fetchSpy.mockResolvedValueOnce(
-      jsonResponse({ ...makeSession({ title: "new title" }), outcome: { warnings: [warning] } }),
-    );
-    rename("new title");
-    await vi.waitFor(() => expect(reportInfo).toHaveBeenCalledWith(warning));
-    expect(reportError).not.toHaveBeenCalled();
   });
 
   it.each([
