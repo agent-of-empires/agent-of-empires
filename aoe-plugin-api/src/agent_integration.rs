@@ -467,8 +467,8 @@ pub struct AgentLaunchDeclaration {
     pub aliases: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oneshot_flag: Option<String>,
-    /// `oneshot_flag` takes the prompt as its value, so the host puts the prompt
-    /// right after it and a model after the prompt.
+    /// Requires API 48: `oneshot_flag` takes the prompt as its value, so the host
+    /// puts the prompt right after it and a model after the prompt.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub oneshot_flag_takes_prompt: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

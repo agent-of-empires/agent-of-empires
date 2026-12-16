@@ -633,7 +633,7 @@ fn send_keys_enter_delay_requires_api_22_and_caps_at_two_seconds() {
 }
 
 #[test]
-fn a_prompt_taking_oneshot_flag_requires_api_45_and_the_flag() {
+fn a_prompt_taking_oneshot_flag_requires_api_48_and_the_flag() {
     let declaration = "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
                        [agent_integrations.launch]\noneshot_flag = \"-p\"\n\
                        oneshot_flag_takes_prompt = true\n";
@@ -642,7 +642,7 @@ fn a_prompt_taking_oneshot_flag_requires_api_45_and_the_flag() {
         launch.expect("declared").oneshot_flag_takes_prompt
     };
 
-    let parsed = parse(45, declaration);
+    let parsed = parse(48, declaration);
     assert!(takes_prompt(&parsed));
     let again = toml::to_string(&parsed).unwrap();
     assert!(takes_prompt(
@@ -655,12 +655,12 @@ fn a_prompt_taking_oneshot_flag_requires_api_45_and_the_flag() {
 
     for (version, declaration, want) in [
         (
-            44,
+            47,
             declaration.to_owned(),
-            "oneshot_flag_takes_prompt requires api_version >= 45",
+            "oneshot_flag_takes_prompt requires api_version >= 48",
         ),
         (
-            45,
+            48,
             declaration.replace("oneshot_flag = \"-p\"\n", ""),
             "oneshot_flag_takes_prompt requires oneshot_flag",
         ),
