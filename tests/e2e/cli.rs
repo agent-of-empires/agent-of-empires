@@ -1593,9 +1593,9 @@ exec sleep 60\n",
         "--cmd-override",
         agent.to_str().unwrap(),
     ]);
+    h.run_cli_ok(&["session", "start", &session_id]);
     h.run_cli_ok(&["serve", "--stop"]);
     h.set_env("AOE_NO_AUTOSTART", "1");
-    h.run_cli_ok(&["session", "start", &session_id]);
     wait_until(Duration::from_secs(10), Duration::from_millis(200), || {
         let json = json_out(&h, &["session", "capture", &session_id, "--json"]);
         let content = json["content"].as_str().unwrap_or_default();

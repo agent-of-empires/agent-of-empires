@@ -435,7 +435,7 @@ fn fork_from_an_unattributed_parent_dispatches_against_the_configured_store() {
     std::fs::write(
         bin.join("claude"),
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$CLAUDE_CONFIG_DIR\" > {store}\nprintf '%s ' \"$0\" \"$@\" > {argv}\nexit 0\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$CLAUDE_CONFIG_DIR\" > {store}\nprintf '%s ' \"$0\" \"$@\" > {argv}\nexec sleep 60\n",
             store = shell_words::quote(&h.home_path().join("claude.store").to_string_lossy()),
             argv = shell_words::quote(&argv_file.to_string_lossy()),
         ),
