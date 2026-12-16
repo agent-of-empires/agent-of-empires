@@ -324,6 +324,8 @@ pub struct NewSessionDialog {
     pub(super) browsing_from_recent: bool,
     pub(super) dir_picker: DirPicker,
     pub(super) error_message: Option<String>,
+    /// Shown while the Daemon answers the companion extension offer.
+    pub(super) waiting_message: Option<String>,
     /// The registry load failure shown in `error_message`, so a later successful load clears only it.
     registry_error: Option<String>,
     pub(super) show_help: bool,
@@ -794,6 +796,7 @@ impl NewSessionDialog {
             extra_args: Input::new(extra_args_value),
             command_override: Input::new(command_override_value),
             error_message: None,
+            waiting_message: None,
             registry_error: None,
             show_help: false,
             path_invalid_flash_until: None,
@@ -1163,6 +1166,11 @@ impl NewSessionDialog {
             .get(self.tool_index)
             .map(|s| s.as_str())
             .unwrap_or("")
+    }
+
+    /// Show or clear the waiting line while the Daemon answers the extension offer.
+    pub(crate) fn set_waiting_message(&mut self, message: Option<&str>) {
+        self.waiting_message = message.map(str::to_owned);
     }
 
     /// Advance dialog timers (spinner and transient highlights).
@@ -1697,6 +1705,7 @@ impl NewSessionDialog {
             extra_args: Input::default(),
             command_override: Input::default(),
             error_message: None,
+            waiting_message: None,
             registry_error: None,
             show_help: false,
             path_invalid_flash_until: None,
@@ -1797,6 +1806,7 @@ impl NewSessionDialog {
             extra_args: Input::default(),
             command_override: Input::default(),
             error_message: None,
+            waiting_message: None,
             registry_error: None,
             show_help: false,
             path_invalid_flash_until: None,

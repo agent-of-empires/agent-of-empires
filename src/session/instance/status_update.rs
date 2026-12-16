@@ -199,6 +199,7 @@ impl Instance {
                 // derive.
                 self.status = pending;
                 self.last_error.clear();
+                self.last_error_evidence = None;
             }
         }
         if let Some(prev) = baseline {
@@ -207,6 +208,7 @@ impl Instance {
                 // last_accessed_at is deliberately NOT restamped here.
                 self.set_idle_entry((self.status == Status::Idle).then(Timestamp::now));
             }
+            self.note_terminal_first_turn_status(prev);
         }
         self.live_status_baseline = Some(self.status);
     }
@@ -231,6 +233,7 @@ impl Instance {
     pub(crate) fn clear_stale_tmux_error(&mut self) {
         if reports_tmux_session_gone(&self.last_error) {
             self.last_error.clear();
+            self.last_error_evidence = None;
         }
     }
 
@@ -241,6 +244,10 @@ impl Instance {
             self.last_error.set(message.to_string());
         }
         self.last_error_check = Some(std::time::Instant::now());
+        self.record_terminal_error(
+            ErrorEvidenceSource::TmuxObservation,
+            RuntimeEvidence::Unknown,
+        );
     }
 
     /// Explain a pane failure from what the pane last printed, keeping any explanation already
@@ -261,6 +268,38 @@ impl Instance {
         if let Some(pane_content) = pane_content.filter(|_| self.last_error.is_none()) {
             self.last_error
                 .set(summarize_error_from_pane(&pane_content));
+        }
+    }
+
+    pub(super) fn record_terminal_error(
+        &mut self,
+        source: ErrorEvidenceSource,
+        runtime: RuntimeEvidence,
+    ) {
+        let mut evidence = OperationErrorEvidence::new(source, ErrorOperation::TerminalObservation);
+        evidence.runtime = runtime;
+        evidence.generation = Some(ErrorEvidenceGeneration::TerminalLifecycle(
+            self.lifecycle_generation,
+        ));
+        if source == ErrorEvidenceSource::TmuxObservation {
+            if runtime == RuntimeEvidence::Unknown {
+                evidence.origin = Some(ErrorOrigin::TmuxObservation);
+            }
+            evidence.blocking_scope = Some(ErrorBlockingScope::Runtime);
+        }
+        self.last_error_evidence = Some(evidence);
+    }
+
+    fn observed_pane_runtime(
+        metadata: Option<&tmux::PaneMetadata>,
+        is_dead: bool,
+    ) -> RuntimeEvidence {
+        if is_dead {
+            RuntimeEvidence::PaneExited { exit_code: None }
+        } else if metadata.and_then(|metadata| metadata.pane_pid).is_some() {
+            RuntimeEvidence::PaneAlive
+        } else {
+            RuntimeEvidence::Unknown
         }
     }
 
@@ -555,6 +594,7 @@ impl Instance {
                 // tmux shows the pane again, so it explains itself, from a fresh capture.
                 if self.last_error.absence().is_some() {
                     self.last_error.clear();
+                    self.last_error_evidence = None;
                     self.detection.activity = None;
                     self.detection.captured_at = None;
                     self.detection.observation_key = None;
@@ -599,6 +639,10 @@ impl Instance {
             if self.status == Status::Error {
                 if is_dead {
                     self.explain_error_from_pane(&session, metadata, true);
+                    self.record_terminal_error(
+                        ErrorEvidenceSource::TmuxObservation,
+                        Self::observed_pane_runtime(metadata, true),
+                    );
                 } else if self.last_error.is_none() {
                     self.last_error
                         .set(summarize_error_from_pane(&capture_for_status(
@@ -607,6 +651,7 @@ impl Instance {
                 }
             } else {
                 self.last_error.clear();
+                self.last_error_evidence = None;
             }
             return ModeEvidence::Unread;
         }
@@ -635,6 +680,10 @@ impl Instance {
         if is_dead && hook.is_some() {
             self.status = Status::Error;
             self.explain_error_from_pane(&session, metadata, true);
+            self.record_terminal_error(
+                ErrorEvidenceSource::TmuxObservation,
+                Self::observed_pane_runtime(metadata, true),
+            );
             return ModeEvidence::Unread;
         }
 
@@ -672,8 +721,13 @@ impl Instance {
                 // An Error keeps its explanation, as the manifest path does.
                 if hook.status == Status::Error {
                     self.explain_error_from_pane(&session, metadata, false);
+                    self.record_terminal_error(
+                        ErrorEvidenceSource::TerminalText,
+                        Self::observed_pane_runtime(metadata, is_dead),
+                    );
                 } else {
                     self.last_error.clear();
+                    self.last_error_evidence = None;
                 }
                 return ModeEvidence::Unread;
             }
@@ -740,8 +794,13 @@ impl Instance {
                 self.last_error
                     .set(summarize_error_from_pane(&pane_content));
             }
+            self.record_terminal_error(
+                ErrorEvidenceSource::TerminalText,
+                Self::observed_pane_runtime(metadata, is_dead),
+            );
         } else {
             self.last_error.clear();
+            self.last_error_evidence = None;
         }
         ModeEvidence::Unread
     }
@@ -1206,8 +1265,13 @@ impl Instance {
                         diagnostic.unwrap_or_else(|| summarize_error_from_pane(&pane_content)),
                     );
                 }
+                self.record_terminal_error(
+                    ErrorEvidenceSource::TerminalText,
+                    Self::observed_pane_runtime(metadata, is_dead),
+                );
             } else {
                 self.last_error.clear();
+                self.last_error_evidence = None;
             }
         }
         self.stamp_capture(capture_ok, activity, captured_at, is_dead);
@@ -1666,6 +1730,20 @@ provider_versions = ["^18"]
             ),
             "plugin-owned"
         );
+        assert_eq!(
+            owned
+                .last_error_evidence
+                .as_ref()
+                .map(|evidence| evidence.runtime),
+            Some(RuntimeEvidence::PaneExited { exit_code: None }),
+        );
+        owned.update_status_with_metadata_inner(
+            Some(&agent_pane_metadata("modeowner", None)),
+            Some(&name),
+        );
+        assert_ne!(owned.status, Status::Error);
+        assert!(owned.last_error.is_none());
+        assert!(owned.last_error_evidence.is_none());
         let mut live = row(|_| {});
         live.settle_mode(
             Some("plan mode on".into()),
@@ -2025,6 +2103,65 @@ provider_versions = ["^18"]
         );
         assert!(poll_forks(&mut inst) > 0, "a hook write captures");
         assert_eq!(poll_forks(&mut inst), 0, "once");
+
+        crate::hooks::cleanup_hook_status_dir(&inst.id);
+    }
+
+    /// #3738: a dev server left running must not hold Running past the limit, whether the Daemon
+    /// watched the limit pass over an unchanged screen or restarted in between.
+    #[test]
+    #[serial_test::serial]
+    fn claude_background_shell_hold_ends_for_a_running_and_a_restarted_daemon() {
+        let home = crate::session::test_support::isolate_app_dir();
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let secs = std::time::Duration::from_secs;
+        let limit = tmux::detect::rule_max_age("claude", "background_shell")
+            .expect("background_shell declares a bound");
+
+        let mut inst = Instance::new("aoe_test_6910_shell_hold", "/tmp");
+        inst.tool = "claude".into();
+        inst.view = crate::session::View::Terminal;
+        let name = tmux::Session::generate_name(&inst.id, &inst.title);
+        let cache = crate::tmux::SessionCacheGuard::capture();
+        cache.force_present(&[name.as_str()]);
+
+        let rule = "─".repeat(60);
+        let pane_file = home.path().join("pane.txt");
+        std::fs::write(
+            &pane_file,
+            format!("✻ Worked for 21m 25s · 1 shell still running\n\n{rule}\n❯ \n{rule}\nend\n"),
+        )
+        .expect("write pane fixture");
+        let _pane = spawn_pane(
+            &name,
+            &format!("cat {}; sleep 300", shell_quote(&pane_file)),
+        );
+        assert!(wait_for_pane(&name, "end"), "the fixture never painted");
+        let metadata = live_pane_metadata(&name, "claude", Some(100));
+
+        write_hook_status(&inst.id, "idle");
+        inst.update_status_with_metadata(Some(&metadata), None);
+        assert_eq!(inst.status, Status::Running, "just after Stop");
+        let stored = serde_json::to_string(&inst).expect("store the row");
+
+        set_hook_status_mtime(&inst.id, std::time::SystemTime::now() - limit - secs(1));
+        // The last poll saw this same write just before the limit.
+        let modified = HookRead::load(&inst.id)
+            .and_then(|hook| hook.modified)
+            .expect("hook mtime");
+        let stamp = inst.detection.hook.as_mut().expect("the poll stamps it");
+        stamp.modified = modified;
+        stamp.read_at = modified + limit - secs(1);
+        inst.update_status_with_metadata(Some(&metadata), None);
+        assert_eq!(inst.status, Status::Idle, "running Daemon");
+
+        let mut restarted: Instance = serde_json::from_str(&stored).expect("load the row");
+        assert_eq!(restarted.status, Status::Running, "fixture invariant");
+        restarted.update_status_with_metadata(Some(&metadata), None);
+        assert_eq!(restarted.status, Status::Idle, "restarted Daemon");
 
         crate::hooks::cleanup_hook_status_dir(&inst.id);
     }
@@ -2543,6 +2680,12 @@ contains = "working"
 
         // Present clears a streak and marks the session confirmed alive.
         let mut inst = Instance::new("present-clears-unknown", "/tmp/present-clears-unknown");
+        inst.latch_missing_pane(
+            TmuxAbsence::Unreachable,
+            TMUX_SERVER_UNREACHABLE_ERROR,
+            TMUX_SERVER_UNREACHABLE_LEAD,
+        );
+        inst.last_error_check = None;
         inst.unknown_since = Some(Instant::now() - Duration::from_secs(2));
         let name = tmux::Session::generate_name(&inst.id, &inst.title);
         let guard = crate::tmux::SessionCacheGuard::capture();
@@ -2550,6 +2693,8 @@ contains = "working"
         inst.update_status_with_metadata_inner(None, None);
         assert!(inst.ever_confirmed_present);
         assert_eq!(inst.unknown_since, None);
+        assert!(inst.last_error.absence().is_none());
+        assert!(inst.last_error_evidence.is_none());
     }
 
     /// A row whose launch is still reserved by another process reads Starting, not a missing pane.
@@ -3964,6 +4109,53 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
         assert!(mismatches.is_empty(), "{mismatches:#?}");
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn hooked_pane_death_replaces_live_error_evidence_on_public_session_response() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut inst = Instance::new("hooked-pane-error", "/tmp/hooked-pane-error");
+        inst.tool = "settl".into();
+        inst.status = Status::Running;
+        inst.agent_session_id = Some("native-history".into());
+        inst.lifecycle_generation = 7;
+        inst.last_error.set("earlier operation failed");
+        inst.record_terminal_error(
+            ErrorEvidenceSource::TerminalText,
+            RuntimeEvidence::PaneAlive,
+        );
+        write_hook_status(&inst.id, "running");
+        let name = tmux::Session::generate_name(&inst.id, &inst.title);
+        let cache = crate::tmux::SessionCacheGuard::capture();
+        cache.force_present(&[&name]);
+        let mut metadata = agent_pane_metadata("settl", None);
+        metadata.pane_dead = true;
+        inst.update_status_with_metadata_inner(Some(&metadata), Some(&name));
+        crate::hooks::cleanup_hook_status_dir(&inst.id);
+        assert_eq!(inst.status, Status::Error);
+        assert_eq!(inst.last_error.as_deref(), Some("earlier operation failed"));
+        assert_eq!(inst.agent_session_id.as_deref(), Some("native-history"));
+        let response = crate::server::api::sessions::session_response_from_instance(&inst);
+        let public: crate::daemon::SessionResponse =
+            serde_json::from_value(serde_json::to_value(response).unwrap()).unwrap();
+        let evidence = public
+            .last_error_evidence
+            .expect("runtime evidence crosses the session wire");
+        assert_eq!(
+            evidence.runtime,
+            RuntimeEvidence::PaneExited { exit_code: None }
+        );
+        assert_eq!(evidence.source, ErrorEvidenceSource::TmuxObservation);
+        assert_eq!(evidence.origin, None);
+        assert_eq!(evidence.retryable, None);
+        assert_eq!(
+            evidence.generation,
+            Some(ErrorEvidenceGeneration::TerminalLifecycle(7))
+        );
+        let stored = serde_json::to_value(&inst).unwrap();
+        assert!(stored.get("last_error").is_none());
+        assert!(stored.get("last_error_evidence").is_none());
+    }
+
     /// A turn's running and idle frames can share tmux's activity second.
     #[test]
     #[serial_test::serial]
@@ -4182,6 +4374,13 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
             let cache = crate::tmux::SessionCacheGuard::capture();
             cache.force_present(&[session_name.as_str()]);
             let mut metadata = live_pane_metadata(&session_name, "omp", None);
+            metadata.pane_pid = tmux::Session::from_name(&session_name).get_pane_pid();
+            assert!(
+                metadata.pane_pid.is_some(),
+                "the live pane has positive process evidence"
+            );
+            inst.agent_session_id = Some("durable-history".into());
+            inst.lifecycle_generation = 4;
             metadata.pane_title = Some(String::new());
 
             inst.update_status_with_metadata_inner(Some(&metadata), Some(&session_name));
@@ -4196,6 +4395,17 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
                 Some(message),
                 "footer_rows={footer_rows}, caption={caption:?}"
             );
+            let evidence = inst.last_error_evidence.expect("terminal error metadata");
+            assert_eq!(evidence.source, ErrorEvidenceSource::TerminalText);
+            assert_eq!(evidence.runtime, RuntimeEvidence::PaneAlive);
+            assert_eq!(
+                evidence.generation,
+                Some(ErrorEvidenceGeneration::TerminalLifecycle(4))
+            );
+            assert_eq!(evidence.origin, None);
+            assert_eq!(evidence.retryable, None);
+            assert_eq!(inst.agent_session_id.as_deref(), Some("durable-history"));
+            assert!(inst.resume_probe_failed_sid.is_none());
             inst.last_error
                 .set("Earlier failure remains latched".to_owned());
             inst.update_status_with_metadata_inner(Some(&metadata), Some(&session_name));
@@ -4214,16 +4424,19 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
             crate::test_require::skip_or_fail("tmux not available");
             return;
         }
-        for (current, expected) in [
+        for (current, expected, footer_rows) in [
             (
                 " ⠋ Auto server compaction…\n pi > model\n╰─",
                 Status::Running,
+                11,
             ),
             (
                 "╭─ Tool approval ─────╮\n│ ❯ Approve │\n│   Deny │\n\
                  │ up/down navigate enter select esc cancel │\n╰─────────────────────╯",
                 Status::Waiting,
+                11,
             ),
+            ("Retrying (1/3) in 2s…", Status::Running, 0),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let pane_file = dir.path().join("pane.txt");
@@ -4233,7 +4446,7 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
                     "--------------------\n Provider request denied\n\
                      Dismissed when you send your next message.\n--------------------\n\n\
                      {current}\n{}PLUGIN_READY\n",
-                    "PLUGIN\n".repeat(11)
+                    "PLUGIN\n".repeat(footer_rows)
                 ),
             )
             .unwrap();
@@ -4258,6 +4471,10 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
 
             assert_eq!(inst.status, expected, "{current}");
             assert_eq!(inst.last_error.as_deref(), None, "{current}");
+            assert!(
+                inst.last_error_evidence.is_none(),
+                "new activity retires heuristic error evidence"
+            );
         }
     }
 
@@ -4434,5 +4651,12 @@ HISTORY_READY",
             Status::Error,
             "death outranks a protected wrapper and title"
         );
+        let evidence = inst.last_error_evidence.expect("dead-pane observation");
+        assert_eq!(
+            evidence.runtime,
+            RuntimeEvidence::PaneExited { exit_code: None }
+        );
+        assert_eq!(evidence.origin, None, "exit is not a crash diagnosis");
+        assert_eq!(evidence.retryable, None);
     }
 }

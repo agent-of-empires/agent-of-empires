@@ -2246,6 +2246,8 @@ function AppContent({
             setPaletteQuery("");
             return;
           }
+          // The dialog takes Escape as its answer and still needs the wizard behind it.
+          if (document.querySelector("[data-answers-escape]")) return;
           // Only when the sheet is on top: Escape over Help, Settings or another dialog closes that first.
           if (rightSheetOpen && !showHelp && !showSessionWizard && !showSettings && !showAbout) {
             setDockCollapsed("right", true);
@@ -2563,6 +2565,9 @@ function AppContent({
         />
       ) : undefined,
     });
+    // A maximized or sheeted dock covers the conversation, so a structured view
+    // there is not on screen.
+    const conversationShown = !rightSheetOpen && !(rightMaximized && !rightDockCollapsed);
     return (
       <div className="flex-1 flex flex-col min-h-0">
         <PaneDndController groupsByDock={groupsByDock} descriptorFor={dockDescriptor} onPlaceTab={placeVisibleTab}>
@@ -2591,7 +2596,7 @@ function AppContent({
                   {activeSession?.view === "structured" ? (
                     <StructuredSessionStack
                       onDeleteCreating={caps.readOnly ? undefined : handleDeleteSession}
-                      active={!fileShown}
+                      active={!fileShown && conversationShown}
                       activeSessionId={activeSessionId!}
                       sessions={sessions.filter((session) => session.view === "structured")}
                       persistent={webSettings.persistentStructuredViews}

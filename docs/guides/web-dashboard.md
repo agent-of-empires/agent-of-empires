@@ -271,6 +271,8 @@ The server also sets `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`,
 
 ### Plugin pages
 
+A page that declares `split_view` starts at full size, and a session it opens shows in a pane below it. Close the pane to give the page its full size back. From 1024px wide, a button in the pane's header moves the session beside the page and back, and the browser remembers the choice for each page; from 768px to 1023px the session is always below. In a narrower window the page opens the session itself instead. Drag the divider, or focus it and use the arrow keys, to resize the panes.
+
 A plugin page is framed with `sandbox="allow-scripts allow-downloads"` and served under its own policy (see [Pages](../plugin-api.md#pages)), so its script runs in an opaque origin: it cannot read the dashboard's token, binding secret, storage or cookies, call the API, or navigate the dashboard; it can save files to the downloads folder, subject to the browser's download protections. The host inlines `/plugin-page-bridge.js` for a page that names it, and the page loads no other subresource. Because a frame load cannot send the device-binding header, the dashboard first mints a page ticket through a bound request. The ticket rides an `HttpOnly` cookie scoped to that page's URL, lasts 60 seconds, and authenticates only that page for the still-signed-in session that minted it; it never appears in the frame URL or document. That route is the only one framable, and only by the dashboard.
 
 ### DNS rebinding
