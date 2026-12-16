@@ -1448,6 +1448,7 @@ impl HomeView {
             render_dialogs!(info_dialog);
         }
         render_dialogs!(snooze_duration_dialog);
+        render_dialogs!(session_filter_dialog);
         if self.snooze_duration_dialog.is_some() {
             render_dialogs!(info_dialog, confirm_dialog);
         }
@@ -1641,6 +1642,9 @@ impl HomeView {
         );
         if self.needs_you_only {
             title.insert_str(title.len() - 1, " · needs you");
+        }
+        if self.sessions_filter.is_active() {
+            title.insert_str(title.len() - 1, " · filtered");
         }
         if !self.legacy_duplicate_reports.is_empty() {
             // Fail-closed surface (#3459): ambiguous copies are hidden from
