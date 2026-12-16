@@ -500,6 +500,7 @@ mod tests {
                 "rate_limit_failover",
                 "rate_limit_failover_accounts",
                 "allow_agent_install",
+                "auto_install_adapters",
                 "acp_defaults",
             ]
         );

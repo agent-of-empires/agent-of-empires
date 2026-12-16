@@ -1004,7 +1004,7 @@ mod tests {
             let flags = crate::process::processes_matching(
                 &[String::new()],
                 &[Some(sid_b.clone())],
-                &[None],
+                &[Vec::new()],
             );
             if flags.first().copied().unwrap_or(false) {
                 break;

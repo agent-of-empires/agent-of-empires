@@ -1367,7 +1367,7 @@ pub fn get_pane_pid(session_name: &str) -> Option<u32> {
 pub fn processes_matching(
     env_needles: &[String],
     cmdline_needles: &[Option<String>],
-    executable_needles: &[Option<String>],
+    executable_needles: &[Vec<String>],
 ) -> Vec<bool> {
     debug_assert_eq!(env_needles.len(), cmdline_needles.len());
     debug_assert_eq!(env_needles.len(), executable_needles.len());
@@ -3730,7 +3730,7 @@ finally:
         // kernel necessarily populates cmdline).
         let mut flags = vec![false, false];
         for _ in 0..100 {
-            flags = processes_matching(&env, &cmd, &[None, None]);
+            flags = processes_matching(&env, &cmd, &[Vec::new(), Vec::new()]);
             if flags[0] {
                 break;
             }
@@ -3804,8 +3804,8 @@ finally:
         let mut found = false;
         let mut prefix_hit = true;
         for _ in 0..100 {
-            found = processes_matching(&env, &cmd, &[None])[0];
-            prefix_hit = processes_matching(&env_prefix, &cmd, &[None])[0];
+            found = processes_matching(&env, &cmd, &[Vec::new()])[0];
+            prefix_hit = processes_matching(&env_prefix, &cmd, &[Vec::new()])[0];
             if found {
                 break;
             }

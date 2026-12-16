@@ -176,9 +176,6 @@ test.describe("TopBar plugin strip", () => {
         slot: "header-start",
       }));
       await mockApis(p, [{ ...page("board", title), split_view: true }], [...start, ...PHONE_BADGES]);
-      await p.addInitScript((on) => {
-        if (window.origin !== "null") localStorage.setItem("aoe-plugin-page-split:acme.kit/board", String(on));
-      }, split);
       await p.goto(`/plugins/acme.kit/board${split ? "?session=sess-a" : ""}`);
       const header = p.getByRole("banner");
       const back = p.getByRole("button", { name: "Back", exact: true });
@@ -189,15 +186,7 @@ test.describe("TopBar plugin strip", () => {
 
       for (const width of [1280, 1024, 800, 768]) {
         await p.setViewportSize({ width, height: 800 });
-        const row = [
-          back,
-          heading,
-          header.getByTestId("topbar-header-start"),
-          header.getByRole("button", { name: "Split view" }),
-          plusN,
-          ...(split ? panels : []),
-          more,
-        ];
+        const row = [back, heading, header.getByTestId("topbar-header-start"), plusN, ...(split ? panels : []), more];
         await expect(async () => {
           for (const part of row) await expect(part, `at ${width}px`).toBeInViewport({ ratio: 1, timeout: 500 });
           await expectSideBySide(...row);

@@ -377,8 +377,6 @@ export interface AgentInfo {
   acp_install_command?: string;
   /** No terminal UI: runs only in Structured view (the bundled `aoe-agent`). */
   structured_only?: boolean;
-  /** The missing adapter is one aoe pins and can install from the dashboard. */
-  acp_installable?: boolean;
 }
 
 export interface ProfileInfo {
@@ -466,6 +464,32 @@ export interface CreationTrustFingerprint {
   base_hooks_hash: string;
   hooks_hash: string | null;
   mcp_hash: string | null;
+}
+
+/** A companion extension one active plugin offers for the agent it claims. */
+export interface AgentExtensionOffer {
+  plugin_id: string;
+  plugin_version: string;
+  tool: string;
+  display_name: string;
+  /** Absolute paths AoE writes on the Daemon host, in declaration order. */
+  targets: string[];
+  /** AoE installed an earlier version and offers to replace it. */
+  is_update: boolean;
+}
+
+export type AgentExtensionAction = "install" | "skip";
+
+/** The user's answer for one offered companion extension. */
+export interface AgentExtensionDecision {
+  plugin_id: string;
+  plugin_version: string;
+  tool: string;
+  profile: string;
+  path: string;
+  /** The targets the user saw; a mismatch is refused. */
+  targets: string[];
+  action: AgentExtensionAction;
 }
 
 export interface CreateSessionRequest {
