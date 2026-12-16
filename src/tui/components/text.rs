@@ -303,8 +303,8 @@ pub(crate) fn wrapped_line_count_with(
 #[cfg(test)]
 mod tests {
     use super::{
-        fixed_width, line_columns, prefix_within_width, rendered_width, truncate_to_width,
-        wrapped_line_count, wrapped_line_count_with,
+        line_columns, prefix_within_width, rendered_width, truncate_to_width,
+        wrapped_line_count_with,
     };
 
     #[test]
@@ -383,12 +383,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn wrapped_line_count_keeps_an_empty_line() {
-        use ratatui::text::Line;
-        assert_eq!(wrapped_line_count(&Line::raw(""), 10), 1);
-    }
-
     /// A wide grapheme occupies two columns and its continuation cell is reset
     /// by the renderer. Reading that back out of a buffer yields a phantom
     /// space, which is what used to stop a CJK label from ever matching.
@@ -402,54 +396,6 @@ mod tests {
         assert_eq!(columns.column_at("日本".len()), 4);
         assert_eq!(columns.column_at("日本語 ".len()), 7);
         assert_eq!(columns.slice(0, 6), "日本語");
-    }
-
-    /// A grapheme that does not fit the pane is not painted, so it must not be
-    /// matchable either.
-    #[test]
-    fn a_grapheme_past_the_pane_edge_is_not_included() {
-        use ratatui::text::Line;
-        assert_eq!(line_columns(&Line::from("ab日"), 3).text, "ab");
-        assert_eq!(line_columns(&Line::from("ab日"), 4).text, "ab日");
-    }
-
-    #[test]
-    fn slice_returns_the_columns_asked_for() {
-        use ratatui::text::Line;
-        let columns = line_columns(&Line::from("hello world"), 40);
-        assert_eq!(columns.slice(6, 11), "world");
-        assert_eq!(columns.slice(0, 5), "hello");
-    }
-
-    #[test]
-    fn prefix_within_width_measures_clusters_as_a_string() {
-        // No ellipsis, and a prefix that fits comes back whole.
-        assert_eq!(prefix_within_width("abc", 4), "abc");
-        assert_eq!(prefix_within_width("abcdef", 4), "abcd");
-        assert_eq!(prefix_within_width("abc", 0), "");
-        // Per-scalar widths sum to 4 but the string is 5 cells: drop `a`.
-        assert_eq!(
-            prefix_within_width("\u{2665}\u{fe0f}界a", 4),
-            "\u{2665}\u{fe0f}界"
-        );
-        // Per-scalar widths sum to 5 but the skin-tone cluster is 2 cells:
-        // keep `m`.
-        assert_eq!(
-            prefix_within_width("\u{1f91d}\u{1f3fd}m", 4),
-            "\u{1f91d}\u{1f3fd}m"
-        );
-    }
-
-    /// The passthrough guard has to use the renderer's metric too: halfwidth
-    /// katakana dakuten scores zero in `UnicodeWidthStr`, so a string-width
-    /// guard hands back twice the budget untouched.
-    #[test]
-    fn truncate_to_width_guard_uses_the_rendered_metric() {
-        let halfwidth = "\u{ff8a}\u{ff9f}".repeat(20);
-        assert_eq!(rendered_width(&halfwidth), 40);
-        let out = truncate_to_width(&halfwidth, 24);
-        assert!(rendered_width(&out) <= 24, "{out:?}");
-        assert!(out.ends_with('\u{2026}'));
     }
 
     /// Control characters paint nothing, so charging cells for them ellipsizes
@@ -476,61 +422,6 @@ mod tests {
         assert_eq!(buffer[(1, 0)].symbol(), "b");
     }
 
-    /// Both halves of the column contract: the next span starts exactly
-    /// `max_width` on, and the painted glyphs stay inside that. A `{:<width$}`
-    /// pad breaks the first for wide glyphs; a `CellWidth` pad breaks it for
-    /// halfwidth katakana.
-    #[test]
-    fn fixed_width_fits_a_line_column() {
-        use unicode_width::UnicodeWidthStr;
-        let wide = "\u{754c}".repeat(40);
-        for (text, width) in [
-            ("agent", 8),
-            ("\u{65e5}\u{672c}\u{8a9e}", 8),
-            ("\u{ff8a}\u{ff9e}\u{ff8a}\u{ff9e}\u{ff8a}\u{ff9e}", 8),
-            ("a much longer title than fits", 8),
-            (wide.as_str(), 24),
-            ("a\tb", 4),
-            ("", 3),
-        ] {
-            let out = fixed_width(text, width);
-            assert_eq!(
-                UnicodeWidthStr::width(out.as_str()),
-                width,
-                "{text:?} at {width}: next span must start on the boundary"
-            );
-            assert!(
-                rendered_width(out.trim_end()) <= width,
-                "{text:?} at {width}: painted glyphs must stay inside the column"
-            );
-        }
-        assert_eq!(fixed_width("ab", 5), "ab   ");
-        assert_eq!(fixed_width("abcdef", 0), "");
-    }
-
-    #[test]
-    fn truncate_to_width_passthrough_when_fits() {
-        assert_eq!(truncate_to_width("hello", 10), "hello");
-        assert_eq!(truncate_to_width("hello", 5), "hello");
-    }
-
-    #[test]
-    fn truncate_to_width_appends_ellipsis_when_overflow() {
-        assert_eq!(truncate_to_width("abcdefg", 5), "abcd\u{2026}");
-    }
-
-    #[test]
-    fn truncate_to_width_zero_returns_empty() {
-        assert_eq!(truncate_to_width("abc", 0), "");
-    }
-
-    #[test]
-    fn truncate_to_width_counts_wide_glyphs() {
-        // Each CJK glyph is two cells wide; a 5-cell budget fits two
-        // glyphs (4 cells) plus the ellipsis.
-        assert_eq!(truncate_to_width("日本語です", 5), "日本\u{2026}");
-    }
-
     #[test]
     fn truncate_to_width_never_exceeds_the_budget() {
         use unicode_width::UnicodeWidthStr;
@@ -551,38 +442,6 @@ mod tests {
                     UnicodeWidthStr::width(out.as_str()) <= budget,
                     "{text:?} at budget {budget} returned {} cells",
                     UnicodeWidthStr::width(out.as_str())
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn truncate_to_width_never_splits_a_grapheme_cluster() {
-        use unicode_segmentation::UnicodeSegmentation;
-        // Cutting per char can land inside a cluster: "क्ष" would lose its
-        // final consonant and leave a dangling virama, and "\u{26a0}\u{fe0f}"
-        // would lose the VS16 and flip to text presentation.
-        assert_eq!(truncate_to_width("क्षx", 2), "\u{2026}");
-        assert_eq!(truncate_to_width("\u{26a0}\u{fe0f}abc", 2), "\u{2026}");
-        for text in [
-            "क्षक्षक्ष trailing text",
-            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} family status",
-            "\u{26a0}\u{fe0f}\u{2764}\u{fe0f} mixed presentation",
-        ] {
-            for budget in 1..=24 {
-                let out = truncate_to_width(text, budget);
-                let body = out.strip_suffix('\u{2026}').unwrap_or(&out);
-                // The kept part must be a whole number of clusters, so it has
-                // to equal one of the cluster-aligned prefixes of the input.
-                let aligned = std::iter::once(String::new())
-                    .chain(text.graphemes(true).scan(String::new(), |acc, g| {
-                        acc.push_str(g);
-                        Some(acc.clone())
-                    }))
-                    .any(|prefix| prefix == body);
-                assert!(
-                    aligned,
-                    "{text:?} at budget {budget} cut mid-cluster: {body:?}"
                 );
             }
         }

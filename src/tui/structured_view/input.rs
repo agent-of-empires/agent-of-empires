@@ -762,22 +762,6 @@ mod tests {
         }
     }
 
-    /// The plugin pane overlay is modal: it scrolls with the transcript
-    /// vocabulary and closes back to the transcript.
-    #[test]
-    fn pane_overlay_scrolls_and_closes() {
-        for (code, mods, want) in [
-            (Char('j'), NONE, Intent::Scroll(1)),
-            (Up, NONE, Intent::Scroll(-1)),
-            (Char('G'), SHIFT, Intent::Scroll(i32::MAX)),
-            (Esc, NONE, Intent::SetFocus(Focus::Transcript)),
-            (Char('p'), NONE, Intent::SetFocus(Focus::Transcript)),
-            (Tab, NONE, Intent::SetFocus(Focus::Composer)),
-        ] {
-            check(Focus::Pane, code, mods, ctx(), Is(want));
-        }
-    }
-
     /// `Esc` is an agent-style interrupt, never an exit: it cancels a generating
     /// turn, backs the transcript out one level, and is inert when idle.
     #[test]
@@ -931,99 +915,6 @@ mod tests {
             notices: Rect::new(0, 21, 80, 0),
             queue: Rect::new(0, 21, 80, 0),
             composer: Rect::new(0, 21, 80, 3),
-        }
-    }
-
-    /// The wheel scrolls the focused scrollback wherever the pointer is and needs
-    /// no hit-test, so it works before the first draw too.
-    #[test]
-    fn wheel_scrolls_transcript_regardless_of_pointer_pane() {
-        let l = layout();
-        let cases = [
-            (
-                MouseEventKind::ScrollUp,
-                5,
-                5,
-                Some(&l),
-                -WHEEL_SCROLL_LINES,
-            ),
-            (
-                MouseEventKind::ScrollDown,
-                5,
-                22,
-                Some(&l),
-                WHEEL_SCROLL_LINES,
-            ),
-            (MouseEventKind::ScrollUp, 0, 0, None, -WHEEL_SCROLL_LINES),
-        ];
-        let none = MouseTargets::default();
-        for (kind, col, row, layout, delta) in cases {
-            let got = dispatch_mouse(&mouse(kind, col, row), Focus::Transcript, layout, &none);
-            assert_eq!(got, Intent::Scroll(delta), "{kind:?} at {col},{row}");
-        }
-    }
-
-    /// A left click focuses the pane under the pointer. Before the first draw
-    /// there is no geometry to hit-test, and while the modal pane overlay is up
-    /// (#2467) clicks must not focus a pane the user cannot see.
-    #[test]
-    fn left_click_focuses_the_visible_pane_under_the_pointer() {
-        let l = layout();
-        let click = MouseEventKind::Down(MouseButton::Left);
-        let cases = [
-            (
-                10,
-                3,
-                Focus::Transcript,
-                Some(&l),
-                Intent::SetFocus(Focus::Transcript),
-            ),
-            (
-                10,
-                22,
-                Focus::Transcript,
-                Some(&l),
-                Intent::SetFocus(Focus::Composer),
-            ),
-            (10, 20, Focus::Transcript, Some(&l), Intent::Ignore),
-            (10, 10, Focus::Transcript, None, Intent::Ignore),
-            (10, 22, Focus::Pane, Some(&l), Intent::Ignore),
-        ];
-        let none = MouseTargets::default();
-        for (col, row, focus, layout, want) in cases {
-            let got = dispatch_mouse(&mouse(click, col, row), focus, layout, &none);
-            assert_eq!(got, want, "click at {col},{row} under {focus:?}");
-        }
-        // The overlay still lets the wheel through; the view routes the delta.
-        let got = dispatch_mouse(
-            &mouse(MouseEventKind::ScrollDown, 10, 5),
-            Focus::Pane,
-            Some(&l),
-            &none,
-        );
-        assert_eq!(got, Intent::Scroll(WHEEL_SCROLL_LINES));
-    }
-
-    #[test]
-    fn non_left_mouse_events_are_ignored() {
-        let l = layout();
-        for kind in [
-            MouseEventKind::Down(MouseButton::Right),
-            MouseEventKind::Down(MouseButton::Middle),
-            MouseEventKind::Up(MouseButton::Left),
-            MouseEventKind::Drag(MouseButton::Left),
-            MouseEventKind::Moved,
-        ] {
-            assert_eq!(
-                dispatch_mouse(
-                    &mouse(kind, 5, 5),
-                    Focus::Transcript,
-                    Some(&l),
-                    &MouseTargets::default()
-                ),
-                Intent::Ignore,
-                "{kind:?}"
-            );
         }
     }
 

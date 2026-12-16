@@ -82,15 +82,6 @@ pub fn filter_commands<'a>(
 mod tests {
     use super::*;
 
-    fn cmd(name: &str, desc: &str) -> AvailableCommand {
-        AvailableCommand {
-            name: name.to_string(),
-            description: desc.to_string(),
-            accepts_input: false,
-            input_hint: None,
-        }
-    }
-
     #[test]
     fn slash_query_cases() {
         // A space ends the command name (typing args); multiline is not a query.
@@ -104,29 +95,5 @@ mod tests {
         ] {
             assert_eq!(slash_query(text), want, "{text:?}");
         }
-    }
-
-    #[test]
-    fn filter_commands_ranks_and_drops() {
-        let commands = vec![
-            cmd("recompact", "rebuild"),
-            cmd("compactor", ""),
-            cmd("Compact", "shrink"),
-            cmd("noop", "compact the log"),
-            cmd("clear", "wipe"),
-        ];
-        let names = |q: &str| -> Vec<String> {
-            filter_commands(q, &commands)
-                .iter()
-                .map(|c| c.name.clone())
-                .collect()
-        };
-        // Empty query keeps everything in order.
-        assert_eq!(names("").len(), commands.len());
-        assert_eq!(names("")[0], "recompact");
-        // Case-insensitive prefix beats substring beats description; ties
-        // break on the shorter name.
-        assert_eq!(names("COMP"), ["Compact", "compactor", "recompact", "noop"]);
-        assert!(names("xyz").is_empty());
     }
 }

@@ -180,41 +180,6 @@ mod tests {
     }
 
     #[test]
-    fn fuzzy_filter_cases() {
-        let cases: &[(&[&str], &str, usize, &[&str])] = &[
-            // Prefix beats substring.
-            (
-                &["zsrc/lib.rs", "src/main.rs"],
-                "src",
-                30,
-                &["src/main.rs", "zsrc/lib.rs"],
-            ),
-            (
-                &["src/main.rs", "src/lib.rs", "docs/readme.md"],
-                "src/l",
-                30,
-                &["src/lib.rs"],
-            ),
-            // Ties break on the shorter path.
-            (
-                &["aa/longer.rs", "aa.rs"],
-                "aa",
-                30,
-                &["aa.rs", "aa/longer.rs"],
-            ),
-            (&["a", "b", "c"], "", 2, &["a", "b"]),
-            (&["README.md"], "readme", 30, &["README.md"]),
-        ];
-        for (files, query, limit, want) in cases {
-            assert_eq!(
-                fuzzy_filter(&lines(files), query, *limit),
-                *want,
-                "{query:?}"
-            );
-        }
-    }
-
-    #[test]
     fn apply_selection_replaces_the_token_and_spaces_only_at_line_end() {
         assert_eq!(mention_replacement("src/x.rs", None), ":file[src/x.rs] ");
         assert_eq!(

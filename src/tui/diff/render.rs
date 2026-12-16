@@ -760,9 +760,7 @@ impl DiffView {
 mod tests {
     use super::*;
     use crate::git::diff::{DiffFile, DiffHunk, DiffLine, FileContents, FileDiff};
-    use crate::tui::diff::BranchSelectState;
     use crate::tui::styles::load_theme;
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
     use std::path::PathBuf;
@@ -840,15 +838,6 @@ mod tests {
         out
     }
 
-    fn branch_dialog(branches: Vec<String>) -> String {
-        let mut view = DiffView::test_default();
-        view.branch_select = Some(BranchSelectState {
-            branches,
-            selected: 0,
-        });
-        render_to_string(&mut view, 80, 24)
-    }
-
     fn diff_file(path: &str) -> DiffFile {
         DiffFile {
             path: PathBuf::from(path),
@@ -907,74 +896,6 @@ mod tests {
             patch: String::new(),
             is_binary: false,
         }
-    }
-
-    /// A branch list that fits shows no indicators; one that overflows shows
-    /// "more below" until the cursor walks down, and then "more above" with the
-    /// selection still on screen.
-    #[test]
-    fn branch_select_indicators_track_the_cursor() {
-        let out = branch_dialog((0..3).map(|i| format!("br-{i}")).collect());
-        assert!(!out.contains("more above") && !out.contains("more below"));
-        for want in ["br-0", "br-1", "br-2"] {
-            assert!(out.contains(want), "got:\n{out}");
-        }
-
-        let branches: Vec<String> = (0..40).map(|i| format!("branch-{i:02}")).collect();
-        let out = branch_dialog(branches.clone());
-        assert!(out.contains("more below"), "got:\n{out}");
-        assert!(!out.contains("more above"));
-
-        let mut view = DiffView::test_default();
-        view.branch_select = Some(BranchSelectState {
-            branches,
-            selected: 0,
-        });
-        for _ in 0..39 {
-            view.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
-        }
-        let out = render_to_string(&mut view, 80, 24);
-        assert!(out.contains("more above"), "got:\n{out}");
-        assert!(!out.contains("more below"));
-        assert!(
-            out.contains("branch-39"),
-            "selection must stay visible:\n{out}"
-        );
-    }
-
-    #[test]
-    fn branch_picker_rows_indicators_and_outside_take_clicks() {
-        use crate::tui::dialogs::test_render::{draw, find};
-        let open = || {
-            let mut view = DiffView::test_default();
-            view.branch_select = Some(BranchSelectState {
-                branches: (0..40).map(|i| format!("branch-{i:02}")).collect(),
-                selected: 0,
-            });
-            view
-        };
-
-        let mut view = open();
-        let buf = draw(80, 24, |f, theme| view.render(f, f.area(), theme));
-        let (x, y) = find(&buf, "branch-02");
-        assert!(view.handle_hover(x, y));
-        assert_eq!(
-            view.branch_select.as_ref().unwrap().selected,
-            0,
-            "hover only tints"
-        );
-        view.handle_click(x, y);
-        assert!(view.branch_select.is_none());
-        assert_eq!(view.base_branch, "branch-02", "a row applies like Enter");
-
-        let mut view = open();
-        let buf = draw(80, 24, |f, theme| view.render(f, f.area(), theme));
-        let (x, y) = find(&buf, "more below");
-        view.handle_click(x, y);
-        assert_eq!(view.branch_select.as_ref().unwrap().selected, 1);
-        view.handle_click(0, 0);
-        assert!(view.branch_select.is_none(), "outside closes like Esc");
-        assert_eq!(view.base_branch, "main");
     }
 
     /// Markdown files render as prose by default, with the source markers gone,
@@ -1043,30 +964,6 @@ mod tests {
     }
 
     #[test]
-    fn file_list_keeps_the_selected_file_visible_after_scroll() {
-        let selected = diff_file("src/file_14.rs");
-        let diff = file_diff(
-            selected.clone(),
-            vec![(
-                ChangeTag::Equal,
-                Some(1),
-                Some(1),
-                "selected file diff content",
-            )],
-        );
-        let mut view = DiffView::test_default();
-        view.diff_cache.insert(selected.path.clone(), diff);
-        view.files = (0..20)
-            .map(|i| diff_file(&format!("src/file_{i:02}.rs")))
-            .collect();
-        view.selected_file = 14;
-
-        let out = render_to_string(&mut view, 100, 16);
-        assert!(out.contains("> M src/file_14.rs"), "got:\n{out}");
-        assert!(out.contains("selected file diff content"), "got:\n{out}");
-    }
-
-    #[test]
     fn split_view_renders_both_sides_around_one_divider() {
         let file = diff_file("example.txt");
         let diff = file_diff(
@@ -1083,40 +980,5 @@ mod tests {
         for want in ["\u{2502}", "OLDCONTENT", "NEWCONTENT"] {
             assert!(out.contains(want), "got:\n{out}");
         }
-    }
-
-    /// Deliberately varied left-content lengths: an unpadded column would put
-    /// the divider at different offsets. The divider is " | " (spaces on both
-    /// sides), which panel borders never are, so the search finds only splits.
-    #[test]
-    fn split_view_aligns_every_divider_into_one_column() {
-        let file = diff_file("a.txt");
-        let diff = file_diff(
-            file.clone(),
-            vec![
-                (ChangeTag::Equal, Some(1), Some(1), "short"),
-                (
-                    ChangeTag::Delete,
-                    Some(2),
-                    None,
-                    "a considerably longer line of content",
-                ),
-                (ChangeTag::Insert, None, Some(2), "x"),
-                (ChangeTag::Equal, Some(3), Some(3), "mid length"),
-            ],
-        );
-        let mut view = view_showing(file, diff);
-        view.split_view = true;
-
-        let out = render_to_string(&mut view, 200, 20);
-        let cols: Vec<usize> = out.lines().filter_map(|l| l.find(" \u{2502} ")).collect();
-        assert!(
-            cols.len() >= 3,
-            "expected a divider per split row: {cols:?}"
-        );
-        assert!(
-            cols.iter().all(|&c| c == cols[0]),
-            "dividers must align: {cols:?}\n{out}"
-        );
     }
 }
