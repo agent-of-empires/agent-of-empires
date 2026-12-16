@@ -1504,6 +1504,41 @@ path: /workspace/secrets.env
         )
     }
 
+    /// #6910: the wait line also names workflows, alone or next to agents.
+    #[test]
+    fn claude_waiting_for_a_background_workflow_is_running() {
+        for slot in [
+            "✻ Waiting for 1 dynamic workflow to finish",
+            "✻ Waiting for 3 dynamic workflows to finish",
+            "✻ Waiting for 1 background dynamic workflow to finish",
+            "✻ Waiting for 1 background agent and 1 dynamic workflow to finish",
+            "✻ Waiting for 2 background agents and 3 dynamic workflows to finish",
+            "✻ Waiting for 1 dynamic workflow to finish · 1 message hidden (/focus to show)",
+            "✻ Waiting for background work to finish",
+        ] {
+            assert_eq!(
+                detect_via_manifest(
+                    "claude",
+                    &claude_parked(slot),
+                    "",
+                    hook(Status::Idle, secs(5))
+                ),
+                Status::Running,
+                "{slot}"
+            );
+        }
+        for prose in [
+            "● Waiting for 2 dynamic workflows to finish before merging",
+            "● Waiting for background work to finish before merging",
+            "Waiting for 1 dynamic workflow to finish",
+        ] {
+            assert!(
+                !claude_rule_matches("background_agent_wait", &claude_parked(prose)),
+                "{prose}"
+            );
+        }
+    }
+
     /// #6910: long after the last hook write, with the title a host session keeps while it works,
     /// the spinner line is the only evidence of work.
     #[test]
