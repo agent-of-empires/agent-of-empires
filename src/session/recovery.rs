@@ -602,6 +602,12 @@ mod tests {
                 false,
                 "agent",
             ),
+            (
+                "cursor",
+                "88888888-7777-4888-8999-000000000000".to_string(),
+                false,
+                "cursor-agent",
+            ),
         ] {
             let agent = bin.path().join(program);
             // Reading another process's environment needs /proc.
@@ -641,7 +647,7 @@ mod tests {
             let _ = child.wait();
             assert!(
                 detected,
-                "{tool}: a live agent must be detected as an orphan"
+                "{tool} as {program:?}: a live agent must be detected as an orphan"
             );
         }
     }

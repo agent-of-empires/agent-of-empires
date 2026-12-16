@@ -6167,4 +6167,46 @@ primitive_schema_version = 3
                 .await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
+
+    /// Only `cursor-agent` is Cursor: another program can own the name `agent`.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn list_agents_finds_cursor_only_as_cursor_agent() {
+        if crate::tmux::tests::run_probe_test_in_subprocess() {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let memo = crate::tmux::AgentAvailabilityGuard::capture();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        for (program, installed) in [("cursor-agent", true), ("agent", false)] {
+            let bin = tempfile::tempdir().unwrap();
+            let file = bin.path().join(program);
+            std::fs::write(&file, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let path = format!("{}:/usr/bin:/bin", bin.path().display());
+            // A real login shell could add the machine's own Cursor to the PATH.
+            let _env = crate::session::test_support::EnvGuard::set(&[
+                ("PATH", path.as_str()),
+                ("SHELL", "false"),
+            ]);
+            memo.clear();
+
+            let Ok(Json(agents)) = list_agents(
+                State(state.clone()),
+                axum::extract::Query(AgentsQuery::default()),
+            )
+            .await
+            else {
+                panic!("list_agents failed");
+            };
+            let cursor = agents.iter().find(|a| a.name == "cursor").unwrap();
+            assert_eq!(
+                (cursor.installed, cursor.binary.as_str()),
+                (installed, "cursor-agent"),
+                "only {program} on PATH"
+            );
+        }
+    }
 }
