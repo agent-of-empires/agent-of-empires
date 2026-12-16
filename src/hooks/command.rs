@@ -246,8 +246,8 @@ fn hook_command_session_id_host(field: HookIdentityField, publisher: Option<&str
 
 /// A second ancestor of the pane's agent marks a nested one, whose id must not replace the pane's;
 /// with no launch pid in the container the walk runs to root. An ancestor is that agent by any name
-/// its binary has had, or by the file the launch resolved (`AOE_AGENT_EXE`), which can be named
-/// otherwise: Claude's native install runs as its version.
+/// its binary has had, by `AOE_AGENT_PROGRAM` as on the host, or by the file the launch resolved
+/// (`AOE_AGENT_EXE`), which can be named otherwise: Claude's native install runs as its version.
 fn hook_command_session_id_sandbox(
     base: &str,
     field: HookIdentityField,
@@ -295,11 +295,12 @@ fn hook_command_session_id_sandbox(
          LS=$(LC_ALL=C ls -ldn \"$D\" 2>/dev/null) || exit 0; \
          set -- $LS; M=\"$1\"; \
          case \"$M\" in drwx------|drwx------.|drwx------+|drwx------@) ;; *) exit 0 ;; esac; \
-         {publisher_guard}B=\"${{AOE_AGENT_BIN:-}}\"; E=\"${{AOE_AGENT_EXE:-}}\"; N=0; P=$PPID; \
-         while [ -n \"$B\" ] && [ \"${{P:-0}}\" -gt 0 ]; do \
-         A=$(tr \"\\0\" \"\\n\" < /proc/$P/cmdline 2>/dev/null | head -n 1); A=\"${{A##*/}}\"; \
+         {publisher_guard}B=\"${{AOE_AGENT_BIN:-}}\"; Q=\"${{AOE_AGENT_PROGRAM:-}}\"; E=\"${{AOE_AGENT_EXE:-}}\"; N=0; P=$PPID; \
+         while {{ [ -n \"$B\" ] || [ -n \"$Q\" ] || [ -n \"$E\" ]; }} && [ \"${{P:-0}}\" -gt 0 ]; do \
+         A=$(tr \"\\0\" \"\\n\" < /proc/$P/cmdline 2>/dev/null | head -n 1); \
+         A=\"${{A##*/}}\"; \
          X=; [ -z \"$E\" ] || {{ X=$(readlink /proc/$P/exe 2>/dev/null); X=\"${{X% (deleted)}}\"; }}; \
-         {{ [ \"$A\" = \"$B\" ]{family_names} || {{ [ -n \"$E\" ] && [ \"$X\" = \"$E\" ]; }}; }} && N=$((N + 1)); \
+         {{ {{ [ -n \"$B\" ] && [ \"$A\" = \"$B\" ]; }}{family_names} || {{ [ -n \"$Q\" ] && [ \"$A\" = \"$Q\" ]; }} || {{ [ -n \"$E\" ] && [ \"$X\" = \"$E\" ]; }}; }} && N=$((N + 1)); \
          P=$(sed -n \"s/^PPid:[[:space:]]*//p\" /proc/$P/status 2>/dev/null); \
          done; \
          [ \"$N\" -le 1 ] || exit 0; \
@@ -452,6 +453,7 @@ mod tests {
                     &common[..],
                     &[
                         "D=\"/tmp/aoe-hooks/$AOE_INSTANCE_ID\"",
+                        "Q=\"${AOE_AGENT_PROGRAM:-}\"",
                         "E=\"${AOE_AGENT_EXE:-}\"",
                         "readlink /proc/$P/exe",
                         "command -v jq >/dev/null 2>&1 || exit 0",
@@ -994,6 +996,7 @@ mod tests {
         };
         let sh = Path::new("/bin/sh");
         let agent = link("aoe-fake-agent", sh);
+        let fallback = link("aoe-fake-fallback", sh);
         let wrapper = link("aoe-fake-wrapper", sh);
         let cursor = link("cursor-agent", sh);
         let retired = link("agent", sh);
@@ -1005,11 +1008,12 @@ mod tests {
         let payload = r#"{"session_id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}"#;
         let own = r#"eval "$HOOK"; true"#;
         let nested = r#""$NESTED" -c 'eval "$HOOK"; true'; true"#;
-        for (id, outer, bin, exe, publisher, inner, writes) in [
+        for (id, outer, bin, program, exe, publisher, inner, writes) in [
             (
                 "pane_agent",
                 &agent,
                 "aoe-fake-agent",
+                None,
                 None,
                 None,
                 None,
@@ -1021,6 +1025,7 @@ mod tests {
                 "aoe-fake-agent",
                 None,
                 None,
+                None,
                 Some(&agent),
                 false,
             ),
@@ -1030,13 +1035,55 @@ mod tests {
                 "aoe-fake-agent",
                 None,
                 None,
+                None,
                 Some(&agent),
                 true,
+            ),
+            (
+                "pane_fallback_program",
+                &fallback,
+                "aoe-fake-agent",
+                Some("aoe-fake-fallback"),
+                None,
+                None,
+                None,
+                true,
+            ),
+            (
+                "nested_fallback_program",
+                &fallback,
+                "aoe-fake-agent",
+                Some("aoe-fake-fallback"),
+                None,
+                None,
+                Some(&fallback),
+                false,
+            ),
+            (
+                "mixed_primary_then_fallback",
+                &agent,
+                "aoe-fake-agent",
+                Some("aoe-fake-fallback"),
+                None,
+                None,
+                Some(&fallback),
+                false,
+            ),
+            (
+                "mixed_fallback_then_primary",
+                &fallback,
+                "aoe-fake-agent",
+                Some("aoe-fake-fallback"),
+                None,
+                None,
+                Some(&agent),
+                false,
             ),
             (
                 "version_pane",
                 &version,
                 "claude",
+                None,
                 Some(&version),
                 Some("claude"),
                 None,
@@ -1046,6 +1093,7 @@ mod tests {
                 "version_nested",
                 &version,
                 "claude",
+                None,
                 Some(&version),
                 Some("claude"),
                 Some(&claude),
@@ -1055,6 +1103,7 @@ mod tests {
                 "version_twice",
                 &version,
                 "claude",
+                None,
                 Some(&version),
                 Some("claude"),
                 Some(&version),
@@ -1065,6 +1114,7 @@ mod tests {
                 &cursor,
                 "cursor-agent",
                 None,
+                None,
                 Some("cursor-agent"),
                 None,
                 true,
@@ -1073,6 +1123,7 @@ mod tests {
                 "retired_in_cursor",
                 &cursor,
                 "cursor-agent",
+                None,
                 None,
                 Some("cursor-agent"),
                 Some(&retired),
@@ -1083,6 +1134,7 @@ mod tests {
                 &retired,
                 "agent",
                 None,
+                None,
                 Some("cursor-agent"),
                 None,
                 true,
@@ -1091,6 +1143,7 @@ mod tests {
                 "cursor_in_retired",
                 &retired,
                 "agent",
+                None,
                 None,
                 Some("cursor-agent"),
                 Some(&cursor),
@@ -1106,7 +1159,11 @@ mod tests {
             run_hook(outer, script, id, payload, |c| {
                 c.env("HOOK", &hook)
                     .env("AOE_AGENT_BIN", bin)
+                    .env_remove("AOE_AGENT_PROGRAM")
                     .env_remove("AOE_AGENT_EXE");
+                if let Some(program) = program {
+                    c.env("AOE_AGENT_PROGRAM", program);
+                }
                 if let Some(inner) = inner {
                     c.env("NESTED", inner);
                 }
