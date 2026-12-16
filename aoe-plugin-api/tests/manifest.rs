@@ -2137,6 +2137,15 @@ fn acp_declaration_rejects_bad_fields() {
 }
 
 #[test]
+fn session_transcript_provide_is_gated_on_v47() {
+    let body = "capabilities = [\"session.transcript.provide\"]\n";
+    let errors = invalid(46, body);
+    let want = "the session.transcript.provide capability requires api_version >= 47";
+    assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
+    parse(47, body);
+}
+
+#[test]
 fn acp_adapter_args_are_gated_and_validated() {
     let with = |args: &str| {
         acp_body(&ACP.replace(
