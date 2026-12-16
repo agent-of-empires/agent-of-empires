@@ -28,6 +28,7 @@ export type BridgeCall =
   | { method: "action"; action: string; params: Record<string, unknown>; sessionId?: string }
   | { method: "openSession"; sessionId: string; newTab: boolean }
   | { method: "openUrl"; url: string }
+  | ({ method: "header.tabs" } & PageTabs)
   | { method: "session.archive" | "session.trash"; sessionId: string }
   | { method: "session.contextMenu"; sessionId: string; x: number; y: number; items: PageMenuItem[] }
   | {
@@ -61,6 +62,24 @@ export interface PageMenuItem {
 
 const MAX_MENU_ITEMS = 20;
 
+/** One of the tabs a page draws in the dashboard header. */
+export interface PageTab {
+  id: string;
+  title: string;
+  icon?: string;
+  count?: number;
+  mark?: { icon: string; tone: "muted" | "warning" };
+  label?: string;
+  iconOnly?: boolean;
+}
+
+export interface PageTabs {
+  tabs: PageTab[];
+  selected: string | null;
+}
+
+const MAX_TABS = 50;
+
 export interface BridgeGrants {
   capabilities: readonly string[];
   readOnly: boolean;
@@ -71,7 +90,8 @@ export interface BridgeGrants {
 
 export type BridgeResolution = { call: BridgeCall } | { error: BridgeErrorCode; message: string };
 
-const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+export const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
 
 const isText = (v: unknown): v is string => typeof v === "string" && v.length > 0;
 
@@ -112,6 +132,26 @@ const parseContextMenu: Parse = ({ id, x, y, items }) => {
     return null;
   }
   return { method: "session.contextMenu", sessionId: id, x, y, items: items ?? [] };
+};
+
+const optional = (v: unknown, valid: (v: unknown) => boolean) => v === undefined || valid(v);
+
+const isTab = (v: unknown): v is PageTab =>
+  isRecord(v) &&
+  isBounded(v.id, 1, 128) &&
+  isBounded(v.title, 1, 80) &&
+  optional(v.icon, isText) &&
+  optional(v.count, (n) => Number.isSafeInteger(n) && (n as number) >= 0) &&
+  optional(v.mark, (m) => isRecord(m) && isText(m.icon) && (m.tone === "muted" || m.tone === "warning")) &&
+  optional(v.label, (l) => isBounded(l, 0, 200)) &&
+  optional(v.iconOnly, isBool);
+
+const parseHeaderTabs: Parse = ({ tabs, selected }) => {
+  // Spread, as `every` skips the holes of a sparse array.
+  if (!Array.isArray(tabs) || tabs.length > MAX_TABS || ![...tabs].every(isTab)) return null;
+  if (new Set(tabs.map((t) => t.id)).size !== tabs.length) return null;
+  if (selected !== null && typeof selected !== "string") return null;
+  return { method: "header.tabs", tabs, selected };
 };
 
 /** An absolute http(s) URL off `origin`, as its parsed `href`, or null. The parsed form is what gets opened:
@@ -164,6 +204,8 @@ const METHODS = new Map<string, { capabilities?: string[]; mutates?: boolean; pa
   ],
   // Not `mutates`: opening a link changes nothing in aoe.
   ["openUrl", { capabilities: ["browser_open"], parse: parseOpenUrl }],
+  // Not `mutates`: it changes only the header of the dashboard showing the page.
+  ["header.tabs", { parse: parseHeaderTabs }],
   ["session.archive", { capabilities: TARGET_CAPS, mutates: true, parse: sessionTarget("session.archive") }],
   ["session.trash", { capabilities: TARGET_CAPS, mutates: true, parse: sessionTarget("session.trash") }],
   // Not `mutates`: the user picks every action in the host's own menu, which applies the dashboard's modes itself.
@@ -233,7 +275,7 @@ export const bridgeError = (id: BridgeId, code: BridgeErrorCode, message: string
   error: { code, message },
 });
 
-export const bridgePush = (event: "context" | "theme" | "selection" | "link" | "blur", data: unknown) => ({
+export const bridgePush = (event: "context" | "theme" | "selection" | "link" | "blur" | "tab", data: unknown) => ({
   aoeBridge: BRIDGE_VERSION,
   event,
   data,
