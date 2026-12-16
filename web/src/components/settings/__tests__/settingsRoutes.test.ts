@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { fieldShownOn, pageForTabId, pageShownOn, profileScopedPages, resolveSettingsRoute } from "../settingsRoutes";
+import {
+  fieldShownOn,
+  pageForTabId,
+  profileScopedPages,
+  resolveSettingsRoute,
+  sectionShownOn,
+} from "../settingsRoutes";
 import { descriptor } from "./fixtures";
 
 const field = (key: string, web_tab?: string) => {
@@ -120,16 +126,17 @@ describe("profileScopedPages", () => {
   });
 });
 
-describe("pageShownOn and fieldShownOn", () => {
+describe("sectionShownOn and fieldShownOn", () => {
   it.each([
-    ["idle-and-sleep", "systemd.enabled", "linux", true],
-    ["idle-and-sleep", "systemd.enabled", "macos", false],
-    ["idle-and-sleep", "systemd.enabled", undefined, false],
-    ["tmux", "tmux.mouse", "macos", true],
-    ["tmux", "tmux.mouse", undefined, true],
-  ] as const)("%s and %s for a Daemon on %s: %s", (page, key, platform, shown) => {
-    expect(pageShownOn(page, platform)).toBe(shown);
-    expect(fieldShownOn(field(key), platform)).toBe(shown);
+    ["systemd.enabled", undefined, "linux", true],
+    ["systemd.enabled", undefined, "macos", false],
+    ["systemd.enabled", undefined, undefined, false],
+    ["session.prevent_sleep_when_active", "idle-and-sleep", "macos", true],
+    ["acp.auto_stop_idle_secs", "idle-and-sleep", undefined, true],
+    ["tmux.mouse", undefined, "macos", true],
+  ] as const)("%s (web_tab %s) for a Daemon on %s: %s", (key, webTab, platform, shown) => {
+    expect(sectionShownOn("idle-and-sleep", key.split(".")[0]!, platform)).toBe(shown);
+    expect(fieldShownOn(field(key, webTab), platform)).toBe(shown);
   });
 
   it("keeps a field with no page, which the palette still toggles directly", () => {

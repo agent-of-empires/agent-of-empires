@@ -624,9 +624,10 @@ impl SessionService {
         telemetry_session_creates: Arc<std::sync::atomic::AtomicU32>,
         mutation_epoch: Arc<std::sync::atomic::AtomicU64>,
         acp: AcpDeps,
+        shutdown: tokio_util::sync::CancellationToken,
     ) -> Self {
         Self {
-            work: Arc::new(super::runtime::RuntimeWork::default()),
+            work: Arc::new(super::runtime::RuntimeWork::with_shutdown(shutdown)),
             native_state: std::sync::OnceLock::new(),
             creations_by_profile: std::sync::Mutex::new(HashMap::new()),
             active_creations: std::sync::Mutex::new(HashMap::new()),
@@ -2441,8 +2442,8 @@ impl SessionService {
         QueueRoom::Available
     }
 
-    /// Internal enqueue with the session's submission guard already held.
-    /// The queue write advances recency without waking the session.
+    /// Test enqueue that ignores a failed write; callers use [`Self::enqueue_prompt_durably`].
+    #[cfg(test)]
     pub(crate) async fn enqueue_prompt(
         self: &Arc<Self>,
         id: &str,
@@ -2458,7 +2459,7 @@ impl SessionService {
         .await
     }
 
-    /// [`Self::enqueue_prompt`] for a fresh prompt that supersedes a queued rate-limit
+    /// [`Self::enqueue_prompt_durably`] for a fresh prompt that supersedes a queued rate-limit
     /// continuation (#3028). The row and the continuation's removal land in one durable
     /// write, so a restart cannot recover both. When the write fails the queue and the
     /// continuation are restored and the error is reported, so an accepted prompt is never

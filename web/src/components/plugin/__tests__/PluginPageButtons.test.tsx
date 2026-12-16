@@ -4,10 +4,11 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
 import type { PluginPage } from "../../../lib/api";
-import { PluginPageButtons, PluginPageDrawerRows, PluginPageSidebarRows } from "../PluginPageButtons";
+import { PluginPageDrawerRows, PluginPageSidebarRows } from "../PluginPageButtons";
+import { TopBarPluginStrip } from "../TopBarPluginStrip";
 
 const h = vi.hoisted(() => ({ pages: null as PluginPage[] | null, navigate: vi.fn() }));
-vi.mock("../../../lib/pluginUiContext", () => ({ usePluginPages: () => h.pages }));
+vi.mock("../../../lib/pluginUiContext", () => ({ usePluginPages: () => h.pages, usePluginUiEntries: () => [] }));
 vi.mock("../../../lib/sessionRoute", () => ({ requestNavigate: (path: string) => h.navigate(path) }));
 
 const page = (id: string, title: string, placement?: PluginPage["placement"]): PluginPage => ({
@@ -26,7 +27,7 @@ it("renders one button per page, marks the open one, and navigates on click", ()
   h.pages = [page("board", "Board"), page("stats", "Stats")];
   render(
     <MemoryRouter initialEntries={["/plugins/acme.kit/board"]}>
-      <PluginPageButtons sidebarVisible={false} />
+      <TopBarPluginStrip floating={false} sidebarVisible={false} />
     </MemoryRouter>,
   );
   expect(screen.getByRole("button", { name: "Board" }).getAttribute("aria-current")).toBe("page");
@@ -54,7 +55,7 @@ it("keeps sidebar pages out of the header while the sidebar shows them, and list
   const headerNames = (sidebarVisible: boolean) => {
     const { unmount } = render(
       <MemoryRouter>
-        <PluginPageButtons sidebarVisible={sidebarVisible} />
+        <TopBarPluginStrip floating={false} sidebarVisible={sidebarVisible} />
       </MemoryRouter>,
     );
     const names = screen.getAllByRole("button").map((b) => b.getAttribute("aria-label"));
@@ -93,7 +94,7 @@ it("hands focus from a sidebar row to the page's header button only after the na
   const header = () =>
     render(
       <MemoryRouter initialEntries={["/plugins/acme.kit/stats"]}>
-        <PluginPageButtons sidebarVisible={false} />
+        <TopBarPluginStrip floating={false} sidebarVisible={false} />
       </MemoryRouter>,
     );
   const openFromRow = (navigates: boolean, focused = true) => {
@@ -147,7 +148,7 @@ it("hands focus back to the sidebar row when the page closes, and drops a handof
   // The page is open with the sidebar hidden; closing it shows the sidebar in the same commit.
   const Chrome = ({ open }: { open: boolean }) => (
     <MemoryRouter initialEntries={["/plugins/acme.kit/stats"]}>
-      <PluginPageButtons sidebarVisible={!open} />
+      <TopBarPluginStrip floating={false} sidebarVisible={!open} />
       {!open && <PluginPageSidebarRows compact={false} rowClass="row" />}
     </MemoryRouter>
   );
@@ -161,7 +162,7 @@ it("hands focus back to the sidebar row when the page closes, and drops a handof
   // The button goes without a row coming back: a row mounted later leaves focus alone.
   const alone = render(
     <MemoryRouter initialEntries={["/plugins/acme.kit/stats"]}>
-      <PluginPageButtons sidebarVisible={false} />
+      <TopBarPluginStrip floating={false} sidebarVisible={false} />
     </MemoryRouter>,
   );
   screen.getByRole("button", { name: "Stats" }).focus();
@@ -176,7 +177,7 @@ it("keeps focus on the open sidebar row, and moves it when the sidebar hides and
   window.history.pushState({}, "", "/plugins/acme.kit/stats");
   const Chrome = ({ visible }: { visible: boolean }) => (
     <MemoryRouter initialEntries={["/plugins/acme.kit/stats"]}>
-      <PluginPageButtons sidebarVisible={visible} />
+      <TopBarPluginStrip floating={false} sidebarVisible={visible} />
       <PluginPageSidebarRows compact={false} rowClass="row" visible={visible} />
     </MemoryRouter>
   );
