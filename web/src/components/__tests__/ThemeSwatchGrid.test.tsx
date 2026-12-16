@@ -73,7 +73,8 @@ describe("ThemeSwatchGrid", () => {
   ])("%s moves focus and picks %s", (key, picked) => {
     const { onChange } = mount(["key-a", "key-b", "key-c", "key-d"], "key-b");
     radio("KEY-B").focus();
-    fireEvent.keyDown(radio("KEY-B"), { key });
+    // fireEvent returns false once the handler has prevented the default.
+    expect(fireEvent.keyDown(radio("KEY-B"), { key }), "default prevented").toBe(false);
     expect(document.activeElement).toBe(radio(picked.toUpperCase()));
     expect(onChange).toHaveBeenCalledWith(picked);
   });
@@ -87,6 +88,21 @@ describe("ThemeSwatchGrid", () => {
     fireEvent.keyDown(radio(from.toUpperCase()), { key });
     expect(document.activeElement).toBe(radio(picked.toUpperCase()));
     expect(onChange).toHaveBeenCalledWith(picked);
+  });
+
+  it.each([
+    ["altKey", "ArrowLeft"],
+    ["metaKey", "ArrowLeft"],
+    ["ctrlKey", "ArrowRight"],
+    ["altKey", "ArrowUp"],
+    ["metaKey", "Home"],
+    ["ctrlKey", "End"],
+  ])("with %s held, %s is left to the browser: no pick, no focus move, default kept", (modifier, key) => {
+    const { onChange } = mount(["mod-a", "mod-b", "mod-c"], "mod-b");
+    radio("MOD-B").focus();
+    expect(fireEvent.keyDown(radio("MOD-B"), { key, [modifier]: true }), "default kept").toBe(true);
+    expect(onChange).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(radio("MOD-B"));
   });
 
   it("leaves other keys alone", () => {

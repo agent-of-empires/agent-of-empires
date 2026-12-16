@@ -52,7 +52,8 @@ export function ThemeSwatchGrid({ themes, value, onChange, labelledBy, described
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     const step = STEP[event.key];
-    if (step === undefined) return;
+    // A held Alt, Ctrl or Meta makes a browser shortcut, such as Back (Alt+Left, Cmd+Left).
+    if (step === undefined || event.altKey || event.ctrlKey || event.metaKey) return;
     event.preventDefault();
     const from = buttons.current.findIndex((b) => b === document.activeElement);
     const start = from === -1 ? tabStop : from;
