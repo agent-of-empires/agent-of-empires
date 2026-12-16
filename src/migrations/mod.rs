@@ -647,7 +647,8 @@ fn run_explicit_recovery(
         // Not in the helper: registered v046 calls it, and an upgrade must reach v060 in order.
         v060_terminal_handoff_outcome::run()?;
         v069_shared_custom_order::recover()?;
-        v070_favorite_to_pin::recover()
+        v070_favorite_to_pin::recover()?;
+        v081_cursor_agent_command::recover()
     })?;
     legacy_scope_recovery::run_under_exclusion(transaction, serve)
 }
@@ -1008,6 +1009,32 @@ mod tests {
             !home.join(".gemini/sandbox").exists(),
             "a committed move retires the shared store it copied from"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn an_explicit_migrate_moves_cursor_commands_repaired_after_v081() {
+        let temp = tempfile::tempdir().unwrap();
+        let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let app = crate::session::get_app_dir().unwrap();
+        fs::create_dir_all(&app).unwrap();
+        crate::session::purge_owners::initialize(&app).unwrap();
+        crate::tmux::tool_retirement::initialize(&app).unwrap();
+        let sessions = app.join("sessions.json");
+        fs::write(&sessions, "[{").unwrap();
+        fs::write(app.join(VERSION_FILE), "80").unwrap();
+        run_migrations_with(None).unwrap();
+        assert_eq!(get_current_version(), CURRENT_VERSION);
+
+        let mut row = crate::session::Instance::new("One", "/tmp/repo");
+        row.tool = "cursor".into();
+        row.command = "agent --model x".into();
+        fs::write(&sessions, serde_json::to_vec(&[row]).unwrap()).unwrap();
+        run_migrations_announced(None).unwrap();
+
+        let rows: serde_json::Value =
+            serde_json::from_slice(&fs::read(&sessions).unwrap()).unwrap();
+        assert_eq!(rows[0]["command"], "cursor-agent --model x");
     }
 
     /// The generation a v027-committed row carries, as the JSON the registry
