@@ -116,10 +116,14 @@ fn publisher_names(publisher: &str) -> Vec<&str> {
         .collect()
 }
 
+/// Quotes only what is not a bare name, so the built-in agents' installed text stays the same.
 fn or_equals_any(value: &str, names: &[&str]) -> String {
     names
         .iter()
-        .map(|name| format!(" || [ \"{value}\" = {name} ]"))
+        .map(|name| {
+            let quote = installable_publisher(Some(name)).map_or("\"", |_| "");
+            format!(" || [ \"{value}\" = {quote}{name}{quote} ]")
+        })
         .collect()
 }
 
@@ -261,14 +265,14 @@ fn installable_publisher(publisher: Option<&str>) -> Option<&str> {
     })
 }
 
-/// As [`installable_publisher`], plus the path characters a status-only plugin's command may hold,
-/// none of which needs quoting either.
+/// A status-only plugin's command may launch any path, which double quotes carry unless it holds a
+/// character special to them or to the body's single quotes. `launch_prefix` accepts none of those.
 fn status_publisher(publisher: Option<&str>) -> Option<&str> {
     publisher.filter(|name| {
         !name.is_empty()
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-/+@%:,".contains(&b))
+            && !name
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\'' | '"' | '\\' | '$' | '`'))
     })
 }
 
@@ -1328,6 +1332,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let base = tight_dir(&tmp.path().join("aoe-hooks"));
         let path = "/opt/my-agent";
+        let accented = "/home/jo\u{e3}o/bin/my-agent";
         for (id, publisher, pane_agent, writes) in [
             ("own", Some("claude"), Some("claude"), true),
             ("other", Some("claude"), Some("grok"), false),
@@ -1340,7 +1345,9 @@ mod tests {
             ("own_path", Some(path), Some(path), true),
             ("path_in_another_pane", Some(path), Some("claude"), false),
             ("path_is_not_its_name", Some(path), Some("my-agent"), false),
-            ("needs_quoting", Some("/opt/$(id)"), Some("claude"), true),
+            ("accented_own", Some(accented), Some(accented), true),
+            ("accented_other", Some(accented), Some("claude"), false),
+            ("not_quotable", Some("/opt/$(id)"), Some("claude"), true),
         ] {
             let command = status_command_with_base(
                 "idle",
