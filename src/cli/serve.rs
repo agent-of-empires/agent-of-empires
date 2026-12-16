@@ -2876,7 +2876,10 @@ async fn replay_managed_launch(
     let successor = match replaced {
         Ok(successor) => successor,
         Err(error) => {
-            return Err(tokio::task::spawn_blocking(move || report_if_stopped(error)).await?)
+            let core_only = args.core_only;
+            return Err(
+                tokio::task::spawn_blocking(move || report_if_stopped(error, core_only)).await?,
+            );
         }
     };
     tracing::info!(target: "serve.lifecycle", old_pid = pid, new_pid = successor.pid, "daemon restarted");
@@ -2884,13 +2887,15 @@ async fn replay_managed_launch(
 }
 
 /// Says how to start AoE again when a failed restart left no Daemon behind.
-fn report_if_stopped(error: anyhow::Error) -> anyhow::Error {
+fn report_if_stopped(error: anyhow::Error, core_only: bool) -> anyhow::Error {
     if daemon_status() != DaemonStatus::Absent {
         return error;
     }
     // A successor that became ready before it died has already consumed the retained launch.
     let command = if retained_launch().is_ok() {
         "aoe serve --rollback"
+    } else if core_only {
+        "aoe serve --core-only"
     } else {
         "aoe serve"
     };
@@ -5090,7 +5095,12 @@ mod tests {
         let root = tempfile::tempdir()?;
         let _app = crate::session::test_support::isolate_app_dir_at(root.path());
         let transaction = crate::daemon::lifecycle::Transaction::try_acquire()?;
-        let report = || format!("{:#}", report_if_stopped(anyhow::anyhow!("not ready")));
+        let report = |core_only| {
+            format!(
+                "{:#}",
+                report_if_stopped(anyhow::anyhow!("not ready"), core_only)
+            )
+        };
         let expected = |command: &str| {
             format!(
                 "The restart failed and AoE is stopped. Start it again with `{command}`: not ready"
@@ -5098,14 +5108,20 @@ mod tests {
         };
 
         retain_rollback_launch(&transaction, &sample_launch(), Some("secret"))?;
-        assert_eq!(report(), expected("aoe serve --rollback"));
+        assert_eq!(report(false), expected("aoe serve --rollback"));
+        assert_eq!(report(true), expected("aoe serve --rollback"));
 
         launch_file("serve.rollback.passphrase")?.remove()?;
-        assert_eq!(report(), expected("aoe serve"), "credentials are gone");
+        assert_eq!(report(false), expected("aoe serve"), "credentials are gone");
 
         retain_rollback_launch(&transaction, &sample_launch(), Some("secret"))?;
         complete_rollback_after(Ok(()))?;
-        assert_eq!(report(), expected("aoe serve"), "the pair was consumed");
+        assert_eq!(
+            report(false),
+            expected("aoe serve"),
+            "the pair was consumed"
+        );
+        assert_eq!(report(true), expected("aoe serve --core-only"));
         Ok(())
     }
 
