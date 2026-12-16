@@ -96,6 +96,7 @@ pub(crate) use instance::test_helpers::{
 #[cfg(test)]
 pub(crate) use instance::ActiveExecution;
 pub(crate) use instance::DestinationContainerDeferred;
+pub(crate) use instance::FirstTurnHandoff;
 pub use instance::LastError;
 pub use instance::{
     compose_initial_prompt, initial_prompt_title_text, AuxiliaryObservation, AuxiliaryTarget,

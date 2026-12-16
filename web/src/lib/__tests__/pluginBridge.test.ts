@@ -29,6 +29,13 @@ describe("parseRequest", () => {
       params: { id: "s" },
     });
   });
+
+  it("lets only an input hint leave out its id", () => {
+    const hint = { aoeBridge: 1, method: "input.focus", params: { keyboard: true } };
+    expect(parseRequest(hint)).toEqual({ method: "input.focus", params: { keyboard: true } });
+    expect(parseRequest({ ...hint, id: "" })).toBeNull();
+    expect(parseRequest({ ...hint, method: "sessions.list" })).toBeNull();
+  });
 });
 
 describe("openSession newTab", () => {
@@ -104,6 +111,54 @@ describe("resolveRequest", () => {
       grants: {},
       error: "invalid_params",
     },
+    {
+      method: "input.touch",
+      params: { phase: "start", x: 1, y: 2, time: 5, roomLeft: false, roomRight: true, selection: false },
+      grants: { capabilities: [], readOnly: true, cityhall: true },
+      error: null,
+    },
+    {
+      method: "input.touch",
+      params: { phase: "swipe", x: 1, y: 2, time: 5, roomLeft: false, roomRight: false, selection: false },
+      grants: {},
+      error: "invalid_params",
+    },
+    {
+      method: "input.touch",
+      params: { phase: "start", x: Number.NaN, y: 0, time: 5, roomLeft: false, roomRight: false, selection: false },
+      grants: {},
+      error: "invalid_params",
+    },
+    {
+      method: "input.touch",
+      params: { phase: "start", x: 1, y: 0, roomLeft: false, roomRight: false, selection: false },
+      grants: {},
+      error: "invalid_params",
+    },
+    {
+      method: "input.key",
+      params: {
+        key: "k",
+        code: "KeyK",
+        meta: true,
+        ctrl: false,
+        alt: false,
+        shift: false,
+        repeat: false,
+        typing: true,
+      },
+      grants: { capabilities: [], readOnly: true, cityhall: true },
+      error: null,
+    },
+    {
+      method: "input.key",
+      params: { key: "", code: "", meta: false, ctrl: false, alt: false, shift: false, repeat: false, typing: false },
+      grants: {},
+      error: "invalid_params",
+    },
+    { method: "input.focus", params: { keyboard: false }, grants: { readOnly: true, cityhall: true }, error: null },
+    { method: "input.focus", params: { keyboard: "yes" }, grants: {}, error: "invalid_params" },
+    { method: "input.tab", params: { shift: true }, grants: { capabilities: [] }, error: "unknown_method" },
     { method: "sessions.archive", params: {}, grants: {}, error: "unknown_method" },
     { method: "toString", params: {}, grants: {}, error: "unknown_method" },
   ])("$method with $grants -> $error", ({ method, params, grants, error }) => {
@@ -119,6 +174,23 @@ describe("resolveRequest", () => {
   it("maps a context menu to the call, items defaulting to none", () => {
     expect(resolve("session.contextMenu", MENU)).toEqual({
       call: { method: "session.contextMenu", sessionId: "s", x: 10, y: 20, items: [] },
+    });
+  });
+
+  it("maps an input hint to the call", () => {
+    expect(
+      resolve("input.touch", { phase: "end", x: -3, y: 4, time: 5, roomLeft: true, roomRight: false, selection: true }),
+    ).toEqual({
+      call: {
+        method: "input.touch",
+        phase: "end",
+        x: -3,
+        y: 4,
+        time: 5,
+        roomLeft: true,
+        roomRight: false,
+        selection: true,
+      },
     });
   });
 
