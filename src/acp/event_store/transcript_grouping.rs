@@ -382,7 +382,7 @@ mod tests {
     use crate::acp::approvals::Nonce;
     use crate::acp::elicitations::{Elicitation, ElicitationKind};
     use crate::acp::state::test_support::{prompt, stopped};
-    use crate::acp::state::{ToolCall, WorkflowProgress};
+    use crate::acp::state::{StartupErrorDetail, ToolCall, WorkflowProgress};
     use crate::time::Timestamp;
     use serde_json::json;
 
@@ -548,10 +548,19 @@ mod tests {
     }
 
     fn stored_seqs(store: &EventStore) -> Vec<u64> {
-        stored_values(store)
-            .into_iter()
-            .map(|(seq, _)| seq)
-            .collect()
+        let conn = store.hold_writer();
+        let mut statement = conn
+            .prepare(
+                "SELECT seq FROM acp_events
+                 WHERE session_id = ?1 AND transcript_grouping IS NOT NULL ORDER BY seq",
+            )
+            .unwrap();
+        let seqs = statement
+            .query_map([SESSION], |row| Ok(row.get::<_, i64>(0)? as u64))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        seqs
     }
 
     fn set_stored(store: &EventStore, seq: u64, value: &str) {
@@ -778,8 +787,15 @@ mod tests {
     struct RestartCase {
         name: &'static str,
         steering: Option<bool>,
-        turn_ended: bool,
+        turn: Vec<Event>,
         stays_unindexed: bool,
+    }
+
+    fn turn_then(boundary: Vec<Event>) -> Vec<Event> {
+        [prompt("one"), message("a", None)]
+            .into_iter()
+            .chain(boundary)
+            .collect()
     }
 
     #[test]
@@ -788,25 +804,51 @@ mod tests {
             RestartCase {
                 name: "steering and a running turn",
                 steering: Some(true),
-                turn_ended: false,
+                turn: turn_then(Vec::new()),
                 stays_unindexed: true,
             },
             RestartCase {
                 name: "steering and an ended turn",
                 steering: Some(true),
-                turn_ended: true,
+                turn: turn_then(vec![stopped("end_turn")]),
                 stays_unindexed: false,
             },
             RestartCase {
                 name: "no steering and a running turn",
                 steering: Some(false),
-                turn_ended: false,
+                turn: turn_then(Vec::new()),
                 stays_unindexed: false,
             },
             RestartCase {
                 name: "no capabilities and a running turn",
                 steering: None,
-                turn_ended: false,
+                turn: turn_then(Vec::new()),
+                stays_unindexed: false,
+            },
+            RestartCase {
+                name: "steering and thinking started after an ended turn",
+                steering: Some(true),
+                turn: turn_then(vec![stopped("end_turn"), Event::ThinkingStarted]),
+                stays_unindexed: true,
+            },
+            RestartCase {
+                name: "steering and an incompatible agent ending the turn",
+                steering: Some(true),
+                turn: turn_then(vec![Event::IncompatibleAgent {
+                    detail: StartupErrorDetail::InvalidProxyHello { reason: "x".into() },
+                }]),
+                stays_unindexed: false,
+            },
+            RestartCase {
+                name: "steering and a startup error ending the turn",
+                steering: Some(true),
+                turn: turn_then(vec![Event::startup_error("boom")]),
+                stays_unindexed: false,
+            },
+            RestartCase {
+                name: "steering and no turn boundary at all",
+                steering: Some(true),
+                turn: Vec::new(),
                 stays_unindexed: false,
             },
         ];
@@ -816,11 +858,8 @@ mod tests {
                 .steering
                 .map(steering_capabilities)
                 .into_iter()
+                .chain(case.turn.iter().cloned())
                 .collect();
-            log.extend([prompt("one"), message("a", None)]);
-            if case.turn_ended {
-                log.push(stopped("end_turn"));
-            }
             record_log(&store, &log);
             clear_stored_states(&store);
             assert_eq!(stored_seqs(&store), Vec::<u64>::new(), "{}", case.name);
@@ -860,6 +899,34 @@ mod tests {
                 case.name
             );
         }
+    }
+
+    #[test]
+    fn a_prompt_after_an_undecodable_capabilities_row_is_stored_as_unknown() {
+        let store = EventStore::temporary_for_test(0).unwrap();
+        let mut log = vec![steering_capabilities(true), prompt("one")];
+        record_log(&store, &log);
+        clear_stored_states(&store);
+        store
+            .hold_writer()
+            .execute(
+                "UPDATE acp_events SET event_json = '{' WHERE discriminant = 'PromptCapabilities'",
+                [],
+            )
+            .unwrap();
+
+        record_more(&store, &mut log, &[prompt("two")]);
+
+        let prompt_seq = log.len() as u64;
+        assert!(
+            stored_seqs(&store).contains(&prompt_seq),
+            "{:?}",
+            stored_seqs(&store)
+        );
+        assert_eq!(
+            store.transcript_grouping_before(SESSION, prompt_seq + 1),
+            None
+        );
     }
 
     fn fail_updates(store: &EventStore, when: &str) {
@@ -957,6 +1024,43 @@ mod tests {
     #[test]
     fn replacing_a_progress_row_rolls_back_when_the_stored_states_cannot_be_cleared() {
         let store = store_with_a_stateful_progress_row();
+        let stored_before = stored_seqs(&store);
+        fail_updates(&store, "");
+
+        let result = store.record(SESSION, 4, &progress("run", 2));
+
+        assert!(result.is_err(), "the progress event was recorded");
+        assert_eq!(recorded_seqs(&store), [1, 2, 3]);
+        assert_eq!(stored_seqs(&store), stored_before);
+    }
+
+    #[test]
+    fn an_unreadable_state_on_a_replaced_progress_row_clears_every_stored_state() {
+        let store = store_with_a_stateful_progress_row();
+        store
+            .hold_writer()
+            .execute(
+                "UPDATE acp_events SET transcript_grouping = x'00' WHERE seq = 3",
+                [],
+            )
+            .unwrap();
+
+        store.record(SESSION, 4, &progress("run", 2)).unwrap();
+
+        assert_eq!(recorded_seqs(&store), [1, 2, 4]);
+        assert_eq!(stored_seqs(&store), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn replacing_a_progress_row_rolls_back_when_an_unreadable_state_cannot_be_cleared() {
+        let store = store_with_a_stateful_progress_row();
+        store
+            .hold_writer()
+            .execute(
+                "UPDATE acp_events SET transcript_grouping = x'00' WHERE seq = 3",
+                [],
+            )
+            .unwrap();
         let stored_before = stored_seqs(&store);
         fail_updates(&store, "");
 

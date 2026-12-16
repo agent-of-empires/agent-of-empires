@@ -1112,9 +1112,56 @@ done
         }
     }
 
+    use crate::acp::approvals::Nonce;
+    use crate::acp::elicitations::{Elicitation, ElicitationKind};
     use crate::acp::state::test_support::{prompt, stopped};
-    use crate::acp::state::WorkflowProgress;
+    use crate::acp::state::{ToolCall, WorkflowProgress};
     use crate::acp::transcript::{TranscriptModel, TranscriptRow, TranscriptRowKind};
+    use crate::time::Timestamp;
+
+    fn tool_started(id: &str) -> Event {
+        Event::ToolCallStarted {
+            tool_call: ToolCall {
+                prompt: None,
+                id: id.into(),
+                name: "Bash".into(),
+                kind: "execute".into(),
+                args_preview: "{}".into(),
+                started_at: Timestamp::default(),
+                parent_tool_call_id: None,
+                memory_recall: None,
+                diffs: Vec::new(),
+            },
+        }
+    }
+
+    fn tool_updated(id: &str) -> Event {
+        Event::ToolCallUpdated {
+            tool_call_id: id.into(),
+            title: None,
+            args_preview: None,
+            prompt: None,
+            started_at: None,
+            diffs: None,
+        }
+    }
+
+    fn form_elicitation(tool_call_id: &str) -> Event {
+        Event::ElicitationRequested {
+            elicitation: Elicitation {
+                nonce: Nonce("e-1".into()),
+                message: "Pick one".into(),
+                title: None,
+                description: None,
+                tool_call_id: Some(tool_call_id.into()),
+                kind: ElicitationKind::Form {
+                    questions: Vec::new(),
+                },
+                requested_at: Timestamp::default(),
+                resolved: None,
+            },
+        }
+    }
 
     fn agent_message(text: &str, id: Option<&str>) -> Event {
         Event::AgentMessageChunk {
@@ -1509,6 +1556,24 @@ done
                             })
                             .collect();
                         assert_eq!(empty_output_ids(&rows), fold_empty_outputs, "{context}");
+                        for row in rows
+                            .iter()
+                            .filter(|r| r.kind == TranscriptRowKind::EmptyOutput)
+                        {
+                            let want =
+                                fold.rows()
+                                    .iter()
+                                    .find(|r| r.id == row.id)
+                                    .unwrap_or_else(|| {
+                                        panic!("{context}: the fold has no row {}", row.id)
+                                    });
+                            assert_eq!(
+                                without_clock(std::slice::from_ref(row)),
+                                without_clock(std::slice::from_ref(want)),
+                                "{context}: {}",
+                                row.id
+                            );
+                        }
                     }
                     Stored::Corrupt => {
                         assert_eq!(without_clock(&rows), without_clock(&expected), "{context}")
@@ -1639,7 +1704,7 @@ done
             load_session: None,
             steering,
         };
-        let cases: Vec<(&str, Vec<Event>, bool)> = vec![
+        let cases: Vec<(&str, Vec<Event>, bool, bool)> = vec![
             (
                 "stopped then an id-bearing chunk",
                 vec![
@@ -1647,6 +1712,7 @@ done
                     stopped("end_turn"),
                     agent_message("done", Some("m-1")),
                 ],
+                true,
                 true,
             ),
             (
@@ -1657,10 +1723,12 @@ done
                     agent_message("done", None),
                 ],
                 true,
+                true,
             ),
             (
                 "stopped with nothing after",
                 vec![prompt("go"), stopped("end_turn")],
+                true,
                 true,
             ),
             (
@@ -1670,6 +1738,7 @@ done
                     agent_message("done", Some("m-1")),
                     stopped("end_turn"),
                 ],
+                false,
                 false,
             ),
             (
@@ -1683,6 +1752,7 @@ done
                     stopped("end_turn"),
                 ],
                 false,
+                false,
             ),
             (
                 "stopped after a prompt that reset the output",
@@ -1695,9 +1765,32 @@ done
                     stopped("end_turn"),
                 ],
                 true,
+                true,
+            ),
+            (
+                "tool updated after a start from before the prompt",
+                vec![
+                    tool_started("t-1"),
+                    prompt("go"),
+                    tool_updated("t-1"),
+                    stopped("end_turn"),
+                ],
+                true,
+                false,
+            ),
+            (
+                "tool started after its form elicitation",
+                vec![
+                    prompt("go"),
+                    form_elicitation("t-1"),
+                    tool_started("t-1"),
+                    stopped("end_turn"),
+                ],
+                true,
+                false,
             ),
         ];
-        for (label, events, expected) in cases {
+        for (label, events, fold_shows_row, page_shows_row) in cases {
             let log = numbered(events);
             let fold = folded(&log);
             let stopped_seq = log
@@ -1705,14 +1798,18 @@ done
                 .find(|(_, e)| matches!(e, Event::Stopped { .. }))
                 .map(|(seq, _)| *seq)
                 .expect("a stopped event");
-            let want = if expected {
-                vec![format!("empty-{stopped_seq}")]
-            } else {
-                Vec::new()
+            let row_ids = |shown: bool| {
+                if shown {
+                    vec![format!("empty-{stopped_seq}")]
+                } else {
+                    Vec::new()
+                }
             };
+            let fold_ids = row_ids(fold_shows_row);
+            let want = row_ids(page_shows_row);
             assert_eq!(
                 empty_output_ids(fold.rows()),
-                want,
+                fold_ids,
                 "{label}: the fold of the whole log"
             );
             let (state, id) = state_with_log(&log);
@@ -1728,6 +1825,12 @@ done
                     "{context}"
                 );
                 assert_eq!(empty_output_ids(&rows), want, "{context}");
+                assert!(
+                    empty_output_ids(&rows)
+                        .iter()
+                        .all(|id| fold_ids.contains(id)),
+                    "{context}: the page has an empty-output row the fold lacks"
+                );
                 assert_follows_fold(&rows, &fold, &context);
             }
         }
