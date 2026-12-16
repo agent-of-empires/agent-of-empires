@@ -535,17 +535,17 @@ pub struct AcpConfig {
     pub max_concurrent_workers: u32,
     /// What occupies one of a plugin's active-Session slots. `live` counts the
     /// Sessions the plugin is still driving; `retained` counts every Session it
-    /// created until that Session is deleted or archived. A finished run left
-    /// un-archived keeps its worktree and build cache, so `retained` is the one
-    /// that bounds how much a plugin can accumulate.
+    /// created until that Session is archived or trashed. Archiving frees the
+    /// slot but keeps the worktree, so `retained` limits the Sessions waiting for
+    /// review, not disk use.
     #[serde(default)]
     #[setting(
         label = "Count a plugin's Sessions",
         widget = "select",
-        options = "live:While they are being driven,retained:Until deleted or archived",
+        options = "live:While they are being driven,retained:Until archived or trashed",
         global_only,
         advanced,
-        summary = "Retained keeps a slot for every Session a plugin created, so finished Sessions cannot pile up without bound; live frees the slot as soon as a Session stops being driven."
+        summary = "Retained keeps a slot for every un-archived Session a plugin created; live frees the slot as soon as a Session stops being driven."
     )]
     pub plugin_session_count: PluginSessionCount,
     /// Per-session retention cap on acp events. 0 = unlimited (default);
@@ -797,9 +797,26 @@ pub enum PluginSessionCount {
     /// waiting, or explicitly revived) hold a slot.
     #[default]
     Live,
-    /// Every Session the plugin created holds a slot until it is deleted or
-    /// archived, whatever its status.
+    /// Every un-archived Session the plugin created holds a slot, whatever its
+    /// status, until it is archived or trashed.
     Retained,
+}
+
+impl PluginSessionCount {
+    /// The configured mode. A read failure logs and keeps the stricter
+    /// `Retained` mode, so admission cannot silently loosen.
+    pub(crate) fn configured() -> Self {
+        match Config::load() {
+            Ok(config) => config.acp.plugin_session_count,
+            Err(error) => {
+                tracing::warn!(
+                    target: "session.store",
+                    "Failed to read acp.plugin_session_count, using retained: {error}"
+                );
+                Self::Retained
+            }
+        }
+    }
 }
 
 impl Default for AcpConfig {

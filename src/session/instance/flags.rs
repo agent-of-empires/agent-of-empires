@@ -431,21 +431,21 @@ impl Instance {
     }
 
     /// Whether this session currently occupies a slot in its owning plugin's
-    /// `MAX_ACTIVE_PLUGIN_SESSIONS` cap: actively running, or not parked by the user and not
-    /// in one of the counted statuses. `is_trashed()` is checked first and wins outright: a
-    /// trashed row never reaches `apply_status_intent` (which returns early on it), so nothing
-    /// would ever clear a pending mark that outlived a trash. `plugin_revival_pending` then
-    /// counts unconditionally ahead of the remaining archived/snoozed checks:
-    /// `sessions.turn.send` sets it before waking a resting session, and the wake that follows
-    /// clears those park flags moments later, so a target caught mid-wake by a concurrent
-    /// count must not read as unparked-and-thus-uncounted.
+    /// `MAX_ACTIVE_PLUGIN_SESSIONS` cap. `Live` counts active, pending, or not-parked
+    /// Sessions; `Retained` counts every un-archived Session until archived or trashed.
+    /// `is_trashed()` is checked first and wins outright: a trashed row never reaches
+    /// `apply_status_intent` (which returns early on it), so nothing would ever clear a
+    /// pending mark that outlived a trash. Under `Live`, `plugin_revival_pending` counts
+    /// unconditionally ahead of the archived/snoozed checks: `sessions.turn.send` sets it
+    /// before waking a resting session, and the wake that follows clears those park flags
+    /// moments later, so a target caught mid-wake by a concurrent count must not read as
+    /// unparked-and-thus-uncounted.
     pub(crate) fn counts_toward_plugin_session_cap(&self, count: PluginSessionCount) -> bool {
         if self.is_trashed() {
             return false;
         }
         match count {
-            // A Session left un-archived keeps its worktree and build cache, so
-            // the slot stays taken until the user deletes or archives it.
+            // Archiving or trashing releases the slot.
             PluginSessionCount::Retained => !self.is_archived(),
             PluginSessionCount::Live => {
                 self.plugin_revival_pending
@@ -719,10 +719,9 @@ mod tests {
         assert!(!i.counts_toward_plugin_session_cap(PluginSessionCount::Live));
     }
 
-    /// `retained` keeps the slot for every Session the plugin still has: idle,
-    /// snoozed, and even a finished run left un-archived all hold it, because
-    /// each one keeps its worktree and build cache. Only delete (trash) and
-    /// archive release it.
+    /// `retained` keeps the slot for every un-archived Session the plugin has:
+    /// idle, snoozed, and finished runs left for review all hold it. Archiving
+    /// or trashing releases it.
     #[test]
     fn retained_counts_every_session_until_it_is_archived_or_trashed() {
         let mut i = inst();

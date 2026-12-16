@@ -15,6 +15,11 @@ describe("settingTags", () => {
     ["tui_only", descriptor({ section: "session", field: "f", label: "L", tui_only: true }), ["Terminal app only"]],
     ["section acp", descriptor({ section: "acp", field: "f", label: "L" }), ["Structured view only"]],
     [
+      "acp plugin_session_count also governs terminal auto-start",
+      descriptor({ section: "acp", field: "plugin_session_count", label: "L" }),
+      [],
+    ],
+    [
       "section systemd: the page shows only on Linux, so its rows carry no tag",
       descriptor({ section: "systemd", field: "f", label: "L" }),
       [],

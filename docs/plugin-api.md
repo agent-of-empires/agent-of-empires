@@ -566,7 +566,7 @@ With `api_version >= 9` a worker can discover ACP capabilities and create host-o
 
 **Idempotency.** `sessions.create` takes a plugin-scoped `idempotency_key`: retrying with the same key and payload returns the existing session (`created: false`), while a different payload under that key is a conflict. `sessions.message.send` takes one too (`api_version >= 39`); see [Messaging any session](#messaging-any-session).
 
-**Limits.** Per plugin: 20 creates per hour, 5 active plugin-created sessions, 120 turns per hour, 600 messages per hour, reported as `rate_limited` or `concurrency_limited`. Disabling the plugin stops all of its automation.
+**Limits.** Per plugin: 20 creates per hour, 5 active plugin-created sessions, 120 turns per hour, 600 messages per hour, reported as `rate_limited` or `concurrency_limited`. `acp.plugin_session_count` decides what occupies a session slot: `live` (default) frees it when the Session stops being driven; `retained` keeps it until the user archives or trashes the Session, so `concurrency_limited` lasts until then. Disabling the plugin stops all of its automation.
 A pending revival occupies an active slot until a real counted or terminal
 transition settles it. Metadata reloads and prompt recency writes do not release that slot.
 
@@ -855,7 +855,7 @@ Suggestions are stored per profile. The routes below list and act on them; only 
 | `GET /api/suggestions/presets` | none | `{ presets: [{ provider_id, criterion, customized, preset, defaults }] }`, one per declared source |
 | `PUT /api/suggestions/presets` | `{ provider_id, criterion, preset }` | `{ provider_id, criterion, customized: true, preset, defaults }` |
 | `DELETE /api/suggestions/presets?provider_id=&criterion=` | none | 204 |
-| `PUT /api/suggestions/auto-start` | `{ provider_id, criterion, enabled, cap?, in_flight? }` | `{ provider_id, criterion, auto_start: { cap, in_flight } \| null }`; `cap` (per refresh) and `in_flight` (Sessions this kind auto started, running at once in one Project) are each 1 to 10, default 3; `builtin.agent` is refused with 400 |
+| `PUT /api/suggestions/auto-start` | `{ provider_id, criterion, enabled, cap?, in_flight? }` | `{ provider_id, criterion, auto_start: { cap, in_flight } \| null }`; `cap` (per refresh) and `in_flight` (Sessions this kind auto started, counted in one Project under `acp.plugin_session_count`) are each 1 to 10, default 3; `builtin.agent` is refused with 400 |
 | `POST /api/suggestions/start` | `{ provider_id, id, project?: { path }, approve_hooks?, review_fingerprint? }` | 201 `{ session_id, title }` |
 | `POST /api/suggestions/start-batch` | `{ items: [{ provider_id, id }] }` (1 to 25) | 200 `{ results: [{ provider_id, id, status, body }] }`; each `status` and `body` is what `start` answers for that item |
 | `POST /api/suggestions/fix` | `{ provider_id }` | `{ ok, notified }` |

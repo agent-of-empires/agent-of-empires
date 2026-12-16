@@ -195,8 +195,9 @@ fn handed_off_first_turn(instance: &crate::session::Instance) -> bool {
         )
 }
 
-/// The Sessions of `started` that hold a slot, counted per Project. A Session
-/// the daemon no longer runs, or one parked by the user, holds no slot.
+/// The Sessions of `started` that are in flight, counted per Project. Under `Live`
+/// a Session the daemon no longer runs, or one parked by the user, holds no slot;
+/// under `Retained` every un-archived Session holds one until archived or trashed.
 fn in_flight_per_project(
     started: &[suggestions::AutoSession],
     instances: &[crate::session::Instance],
@@ -429,13 +430,11 @@ async fn sweep_criterion(
         })
         .await;
     }
+    // What a Session has to be for the Project to count it as in flight: the
+    // Sessions the daemon is driving, or every un-archived Session the plugin holds.
+    let count_mode = crate::session::config::PluginSessionCount::configured();
     // What this pass starts itself, since a publish is not due before these
     // creates land.
-    // What a Session has to be for the Project to count it as in flight: the
-    // Sessions the daemon is driving, or every Session the plugin still holds.
-    let count_mode = crate::session::config::Config::load()
-        .map(|config| config.acp.plugin_session_count)
-        .unwrap_or_default();
     let mut reserved: HashMap<String, usize> = HashMap::new();
     let remaining = allowance.left((provider.id.clone(), criterion.to_string()), cap);
     for item in candidates {
