@@ -26,6 +26,7 @@ export function SystemNotices({
   maxRetries,
   newSessionStarting = false,
   reconnectHere = null,
+  offlineCardInView = false,
 }: {
   status: AcpContext["status"];
   lagged: boolean;
@@ -41,6 +42,8 @@ export function SystemNotices({
   newSessionStarting?: boolean;
   /** Set while retries are spent and a card that outranks the offline card hides its Reconnect. */
   reconnectHere?: (() => void) | null;
+  /** The offline card's Reconnect is on screen, so it already says the connection is lost. */
+  offlineCardInView?: boolean;
 }) {
   const daemonDown = useConnectionBanner() === "down";
   const down = status !== "open";
@@ -70,7 +73,7 @@ export function SystemNotices({
       ? "Auto-resume stopped: the same prompt was re-sent too many times without getting through. Send a new prompt."
       : null,
   ].filter((l): l is string => l !== null);
-  const lost = (exhausted && !daemonDown) || !!reconnectHere;
+  const lost = (exhausted && !daemonDown && !offlineCardInView) || !!reconnectHere;
   if (lines.length === 0 && !lost) return null;
   return (
     <div className="bg-status-waiting/15 border-b border-status-waiting/30 px-4 py-1.5 space-y-1 text-xs md:text-meta text-status-waiting">

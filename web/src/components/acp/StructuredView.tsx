@@ -267,6 +267,8 @@ function AcpChrome({
   // Held here, not in the Stopped card: Start unmounts that card, and a refusal can come after. A new Agent session
   // clears it, and so does a startup error arriving or clearing, as its card or banner reports that failure.
   const start = useRespawnSession(sessionId, `${sessionId}:${state.startupRecoveries}:${state.startupError !== null}`);
+  // Until the offline card says otherwise; it reports when its Reconnect leaves or enters the screen.
+  const [offlineCardInView, setOfflineCardInView] = useState(true);
   const session = sessionState({
     agent: agentName(state.agent ?? acpAgent),
     incompatible: state.incompatibleAgent ? `${adapterFix(state.incompatibleAgent)} to send.` : null,
@@ -337,6 +339,7 @@ function AcpChrome({
             maxRetries={ctx.maxRetries}
             newSessionStarting={startingAgent !== null}
             reconnectHere={session.reconnectInStrip ? ctx.manualReconnect : null}
+            offlineCardInView={session.card === "offline" && offlineCardInView}
           />
         )}
 
@@ -494,7 +497,11 @@ function AcpChrome({
                 />
               )}
               {session.card === "offline" && (
-                <OfflineCard hasEverOpened={ctx.hasEverOpened} reconnect={ctx.manualReconnect} />
+                <OfflineCard
+                  hasEverOpened={ctx.hasEverOpened}
+                  reconnect={ctx.manualReconnect}
+                  onInView={setOfflineCardInView}
+                />
               )}
               {session.card === "stopped" && (
                 <StoppedCard

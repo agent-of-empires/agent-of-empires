@@ -34,20 +34,23 @@ const SharedBubbleContext = createContext(false);
  *  are not news. The transcript stays outside it. */
 export function SendResultStatus({ rows }: { rows: readonly ActivityRow[] }) {
   const [seen, setSeen] = useState(() => ({ rows, labels: labelsOf(rows) }));
-  const [text, setText] = useState("");
+  const [notice, setNotice] = useState({ text: "", count: 0 });
   if (seen.rows !== rows) {
     const labels = labelsOf(rows);
-    let next = text;
+    let next: string | null = null;
     for (const [id, label] of labels) {
-      if (seen.labels.get(id) !== label)
-        next = label === "notSent" ? "Your message was not sent." : "Your message may not have been sent.";
+      if (seen.labels.get(id) === label) continue;
+      const reason = rows.find((r) => r.id === id)?.sendFailure;
+      next = label === "notSent" ? "Your message was not sent." : "Your message may not have been sent.";
+      if (reason) next = `${next} ${reason}`;
     }
     setSeen({ rows, labels });
-    if (next !== text) setText(next);
+    if (next !== null) setNotice({ text: next, count: notice.count + 1 });
   }
+  // A new node per notice, so a repeated one is announced again; the region itself stays mounted.
   return (
     <div role="status" aria-live="polite" className="sr-only" data-testid="send-result-status">
-      {text}
+      {notice.count > 0 && <span key={notice.count}>{notice.text}</span>}
     </div>
   );
 }
@@ -61,7 +64,7 @@ function labelsOf(rows: readonly ActivityRow[]): Map<string, string> {
 }
 
 const LABEL_DISMISS =
-  "shrink-0 cursor-pointer text-text-secondary underline-offset-2 hover:text-text-primary hover:underline";
+  "shrink-0 cursor-pointer text-text-secondary underline-offset-2 hover:text-text-primary hover:underline pointer-coarse:min-h-11 pointer-coarse:px-2";
 
 export function UserMessage() {
   const originPlugin = useAuiState(
@@ -76,6 +79,9 @@ export function UserMessage() {
   );
   const attachmentsNotKept = useAuiState(
     (s) => (s.message.metadata?.custom as { attachmentsNotKept?: unknown } | undefined)?.attachmentsNotKept,
+  );
+  const sendFailure = useAuiState(
+    (s) => (s.message.metadata?.custom as { sendFailure?: unknown } | undefined)?.sendFailure,
   );
   const messageId = useAuiState((s) => s.message.id);
   const dismissLabelled = useContext(DismissLabelledPromptContext);
@@ -118,6 +124,15 @@ export function UserMessage() {
               Dismiss
             </button>
           )}
+        </div>
+      )}
+      {(notSent === true || unconfirmed === true) && typeof sendFailure === "string" && (
+        <div
+          data-testid="user-message-send-failure"
+          title={sendFailure}
+          className="line-clamp-3 max-w-full text-right text-meta text-text-secondary break-words"
+        >
+          {sendFailure}
         </div>
       )}
       {typeof attachmentsNotKept === "number" && attachmentsNotKept > 0 && (

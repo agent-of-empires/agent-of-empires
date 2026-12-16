@@ -1,6 +1,7 @@
 // A send the Daemon refused used to stay in the transcript looking sent until a reload. It goes back in an empty
-// composer instead, or stays in the transcript labelled Not sent over newer text. One that may have reached the Daemon
-// (a 5xx, or no answer) stays in the transcript, labelled as not confirmed, and nothing goes back.
+// composer instead, with the error in the strip, or stays in the transcript labelled Not sent over newer text. One that
+// may have reached the Daemon (a 5xx, or no answer) stays in the transcript, labelled as not confirmed, and nothing goes
+// back. A labelled message says why under its label, and the strip stays clear.
 
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -15,7 +16,9 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 // The fixture is saved whole from a debug aoe serve; a partial one would fall back to zinc's colours.
 const LATTE_WEB_VARS = 50;
 
-async function openSession(page: Page, title: string, status = 400) {
+// Each send is answered with the next status; the first answer waits for `fail`.
+async function openSession(page: Page, title: string, status: number | number[] = 400) {
+  const statuses = [status].flat();
   const mock = await mockAcpSession(page, {
     title,
     initialEvents: [{ AcpSessionAssigned: { acp_session_id: "acp-story" } }],
@@ -27,7 +30,7 @@ async function openSession(page: Page, title: string, status = 400) {
   await page.route("**/api/sessions/*/acp/prompt", async (r) => {
     seen();
     await answered;
-    await r.fulfill({ status, body: "the worker went away" });
+    await r.fulfill({ status: statuses.length > 1 ? statuses.shift()! : statuses[0]!, body: "the worker went away" });
   });
   await openStructuredSession(page, mock);
   const composer = composerBox(page);
@@ -96,6 +99,7 @@ test("a Not sent message keeps its place as later messages land, survives a relo
   await page.reload();
   await expect(transcript.getByText("docs updated")).toBeVisible();
   await expect(page.getByTestId("user-message-not-sent")).toHaveText("Not sent");
+  await expect(page.getByTestId("user-message-send-failure")).toHaveText("Refused (400): the worker went away");
   await inOrder();
 
   await page.getByRole("button", { name: "Dismiss this unsent message" }).click();
@@ -105,15 +109,18 @@ test("a Not sent message keeps its place as later messages land, survives a relo
   await expect(transcript.getByText("fix the flaky build")).toHaveCount(0);
 });
 
-test("a send that fails after the user typed again stays in the transcript, labelled Not sent", async ({ page }) => {
+test("a send that fails after the user typed again stays in the transcript, labelled Not sent with why, and the strip stays clear", async ({
+  page,
+}) => {
   const { composer, sent, fail, transcript } = await openSession(page, "story-unsent-labelled");
   await composer.fill("fix the flaky build");
   await composer.press("Enter");
   await sent;
   await composer.fill("and the docs");
   fail();
-  await expect(page.getByText(/Could not send prompt \(400\)/)).toBeVisible();
   await expect(page.getByTestId("user-message-not-sent")).toHaveText("Not sent");
+  await expect(page.getByTestId("user-message-send-failure")).toHaveText("Refused (400): the worker went away");
+  await expect(page.getByText(/Could not send prompt|Action did not complete/)).toHaveCount(0);
   await expect(transcript.getByText("fix the flaky build")).toHaveCount(1);
   await expect(composer).toHaveValue("and the docs");
 });
@@ -186,17 +193,21 @@ test("in a light theme with a pale warning hue, Not confirmed and its banner use
     vars["--color-status-warning"],
   );
   await page.route("**/api/theme/current", (r) => r.fulfill({ json: latte }));
-  const unconfirmed = await openSession(page, "story-unsent-warning-text", 500);
+  // A 500 marks the message Not confirmed; a 400 into the empty composer puts the error in the strip.
+  const unconfirmed = await openSession(page, "story-unsent-warning-text", [500, 400]);
   await unconfirmed.composer.fill("fix the flaky build");
   await unconfirmed.composer.press("Enter");
   await unconfirmed.sent;
   unconfirmed.fail();
   const rgb = `rgb(${[1, 3, 5].map((i) => parseInt(text.slice(i, i + 2), 16)).join(", ")})`;
   await expect(page.getByTestId("user-message-unconfirmed")).toHaveCSS("color", rgb);
+  await unconfirmed.composer.fill("and the docs");
+  await unconfirmed.composer.press("Enter");
+  await expect(unconfirmed.composer).toHaveValue("and the docs");
   await expect(page.getByText("Action did not complete", { exact: true })).toHaveCSS("color", rgb);
 });
 
-test("a send that may have reached the Daemon stays in the transcript, not confirmed, and nothing goes back", async ({
+test("a send that may have reached the Daemon stays in the transcript, not confirmed with why, and nothing goes back", async ({
   page,
 }) => {
   const { composer, sent, fail, transcript } = await openSession(page, "story-unsent-unconfirmed", 500);
@@ -204,11 +215,29 @@ test("a send that may have reached the Daemon stays in the transcript, not confi
   await composer.press("Enter");
   await sent;
   fail();
-  await expect(page.getByText(/Could not send prompt \(500\)/)).toBeVisible();
   await expect(page.getByTestId("user-message-unconfirmed")).toHaveText(
     "Not confirmed: it may still run. Check before sending it again.",
   );
+  await expect(page.getByTestId("user-message-send-failure")).toHaveText("Error 500: the worker went away");
+  await expect(page.getByText(/Could not send prompt|Action did not complete/)).toHaveCount(0);
   await expect(transcript.getByText("fix the flaky build")).toHaveCount(1);
   await expect(page.getByTestId("user-message-not-sent")).toHaveCount(0);
   await expect(composer).toHaveValue("");
+});
+
+test.describe("on a touch screen", () => {
+  test.use({ hasTouch: true, isMobile: true, viewport: { width: 375, height: 812 } });
+
+  test("Dismiss is a 44 px tall target", async ({ page }) => {
+    const { composer, sent, fail } = await openSession(page, "story-unsent-touch-target");
+    await composer.fill("fix the flaky build");
+    // On a touch screen Enter adds a line; Send sends.
+    await page.getByRole("button", { name: "Send message", exact: true }).tap();
+    await sent;
+    await composer.fill("and the docs");
+    fail();
+    const dismiss = page.getByRole("button", { name: "Dismiss this unsent message" });
+    await expect(dismiss).toBeVisible();
+    expect((await dismiss.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  });
 });

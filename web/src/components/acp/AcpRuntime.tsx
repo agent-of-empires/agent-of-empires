@@ -209,15 +209,22 @@ export function AcpRuntime({
   }, [canLoadEarlier, hasMoreOlder, loadEarlier, loadOlder]);
 
   const displayActivity = useMemo(
-    () => withOptimisticRows(acp.state.activity, windowedActivity, acp.state.optimisticRows),
-    [windowedActivity, acp.state.optimisticRows, acp.state.activity],
+    () => withOptimisticRows(acp.state.activity, windowedActivity, acp.state.optimisticRows, hasMoreOlder),
+    [windowedActivity, acp.state.optimisticRows, acp.state.activity, hasMoreOlder],
   );
 
   // A send nothing kept goes back in the Session's composer on screen when it settles (after a reopen, another
   // runtime's) if that holds nothing, its row dropped so the text shows once. Otherwise it stays in the transcript,
   // labelled Not sent: over newer text, a recalled message or staged files (or files not loaded yet), and with no
   // composer mounted, where only a stored draft could take it and nothing confirms that write.
-  const { sendPrompt: send, forgetUnsentPrompt, markPromptNotSent, keepNotSent, dismissLabelledPrompt } = acp;
+  const {
+    sendPrompt: send,
+    forgetUnsentPrompt,
+    markPromptNotSent,
+    keepNotSent,
+    showSendFailure,
+    dismissLabelledPrompt,
+  } = acp;
   const composerFieldRef = useRef<ComposerField | null>(null);
   useEffect(
     () =>
@@ -243,15 +250,17 @@ export function AcpRuntime({
         owner.attachments.current.length === 0
       ) {
         if (outcome.rowId) forgetUnsentPrompt(outcome.rowId);
+        // No labelled row says why, so the strip does.
+        if (outcome.message) showSendFailure(outcome.message);
         field.load(outcome.text);
         if (outcome.attachments?.length) owner.setAttachments(outcome.attachments);
         return outcome;
       }
-      if (outcome.rowId) markPromptNotSent(outcome.rowId);
-      else keepNotSent(outcome.text, outcome.attachments);
+      if (outcome.rowId) markPromptNotSent(outcome.rowId, outcome.text, outcome.attachments, outcome.reason);
+      else keepNotSent(outcome.text, outcome.attachments, outcome.reason);
       return outcome;
     },
-    [send, forgetUnsentPrompt, markPromptNotSent, keepNotSent, sessionId],
+    [send, forgetUnsentPrompt, markPromptNotSent, keepNotSent, showSendFailure, sessionId],
   );
 
   const visiblyBusy = isVisiblyBusy(acp.state);

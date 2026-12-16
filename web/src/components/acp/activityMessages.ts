@@ -133,6 +133,7 @@ export function activityToThreadMessages(
                   notSent: row.notSent,
                   unconfirmed: row.unconfirmed,
                   attachmentsNotKept: row.attachmentsNotKept,
+                  sendFailure: row.sendFailure,
                 },
               }
             : undefined,

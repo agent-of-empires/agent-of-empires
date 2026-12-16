@@ -141,6 +141,20 @@ describe("UserMessage send labels", () => {
     render(<Harness messages={activityToThreadMessages(rows, false)} />);
     expect(screen.getByTestId("user-message-attachments-not-kept").textContent).toBe(line);
   });
+
+  it.each([
+    ["notSent", "Refused (400): <b>prompt too long</b>"],
+    ["unconfirmed", "Error 500: boom"],
+  ] as const)("says why under a %s label, as plain text", (label, why) => {
+    const rows: ActivityRow[] = [
+      { id: "p1", kind: "user_prompt", text: "Bump", at: "2026-10-06T00:00:00Z", [label]: true, sendFailure: why },
+    ];
+    render(<Harness messages={activityToThreadMessages(rows, false)} />);
+    const reason = screen.getByTestId("user-message-send-failure");
+    expect([reason.textContent, reason.children.length, reason.title]).toEqual([why, 0, why]);
+    const labelLine = screen.getByTestId(label === "notSent" ? "user-message-not-sent" : "user-message-unconfirmed");
+    expect(labelLine.compareDocumentPosition(reason) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
 });
 
 describe("SendResultStatus", () => {
@@ -165,6 +179,24 @@ describe("SendResultStatus", () => {
     );
     expect(status.textContent).toBe("Your message was not sent.");
     expect(status.getAttribute("aria-live")).toBe("polite");
+  });
+
+  it("says why when the marked row carries a reason", () => {
+    const view = render(<SendResultStatus rows={[sent("a")]} />);
+    view.rerender(<SendResultStatus rows={[{ ...sent("a", "notSent"), sendFailure: "Refused (400): too long" }]} />);
+    expect(screen.getByRole("status").textContent).toBe("Your message was not sent. Refused (400): too long");
+  });
+
+  it("announces a second failure with the same label as a new message", () => {
+    const view = render(<SendResultStatus rows={[sent("a"), sent("b")]} />);
+    const status = screen.getByRole("status");
+    view.rerender(<SendResultStatus rows={[sent("a", "unconfirmed"), sent("b")]} />);
+    const first = status.firstChild;
+    expect(status.textContent).toBe("Your message may not have been sent.");
+    view.rerender(<SendResultStatus rows={[sent("a", "unconfirmed"), sent("b", "unconfirmed")]} />);
+    expect(screen.getByRole("status")).toBe(status);
+    expect(status.textContent).toBe("Your message may not have been sent.");
+    expect(status.firstChild).not.toBe(first);
   });
 });
 

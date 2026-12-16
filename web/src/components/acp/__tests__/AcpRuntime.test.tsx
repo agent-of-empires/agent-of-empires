@@ -24,6 +24,7 @@ const unsentRows = vi.hoisted(() => ({
   forgetUnsentPrompt: vi.fn(),
   markPromptNotSent: vi.fn(),
   keepNotSent: vi.fn(),
+  showSendFailure: vi.fn(),
 }));
 
 // Gates and counts the restore read/save so ordering is controlled, never slept on.
@@ -285,7 +286,8 @@ describe("AcpRuntime", () => {
       text: "go",
       attachments,
       rowId,
-      message: null,
+      message: "Could not send prompt (400). too long",
+      reason: "Refused (400): too long",
     });
     const answer = (outcome: unknown) => {
       let release: () => void = () => {};
@@ -297,6 +299,7 @@ describe("AcpRuntime", () => {
       unsentRows.forgetUnsentPrompt.mockClear();
       unsentRows.markPromptNotSent.mockClear();
       unsentRows.keepNotSent.mockClear();
+      unsentRows.showSendFailure.mockClear();
     });
 
     it("goes back in an empty field with its attachments, and its row is dropped", async () => {
@@ -322,7 +325,7 @@ describe("AcpRuntime", () => {
       const view = mount("sess-unsent-loading", field);
       await click(view, "append");
       await release();
-      expect(unsentRows.markPromptNotSent).toHaveBeenCalledWith("row-1");
+      expect(unsentRows.markPromptNotSent).toHaveBeenCalledWith("row-1", "go", [staged], "Refused (400): too long");
       expect(unsentRows.forgetUnsentPrompt).not.toHaveBeenCalled();
       expect(field.load).not.toHaveBeenCalled();
       releaseReads();
@@ -330,7 +333,7 @@ describe("AcpRuntime", () => {
       expect(await getDraftAttachments("sess-unsent-loading")).toEqual([stored]);
     });
 
-    it("goes back through the mounted composer, so it shows at once", async () => {
+    it("goes back through the mounted composer, so it shows at once, and the strip says why", async () => {
       session.activity = [];
       const field = typed("");
       const release = answer(unsent("row-1"));
@@ -340,12 +343,13 @@ describe("AcpRuntime", () => {
       await release();
       expect(field.load).toHaveBeenCalledWith("go");
       expect(unsentRows.forgetUnsentPrompt).toHaveBeenCalledWith("row-1");
+      expect(unsentRows.showSendFailure).toHaveBeenCalledWith("Could not send prompt (400). too long");
     });
 
     it.each([
       ["text typed", "newer", false],
       ["a file staged", "", true],
-    ])("stays in the transcript labelled Not sent over %s meanwhile", async (_label, text, stage) => {
+    ])("stays in the transcript labelled Not sent, with why, over %s meanwhile", async (_label, text, stage) => {
       session.activity = [];
       const field = typed(text);
       const release = answer(unsent("row-1"));
@@ -354,7 +358,8 @@ describe("AcpRuntime", () => {
       await click(view, "append");
       if (stage) await click(view, "stage");
       await release();
-      expect(unsentRows.markPromptNotSent).toHaveBeenCalledWith("row-1");
+      expect(unsentRows.markPromptNotSent).toHaveBeenCalledWith("row-1", "go", undefined, "Refused (400): too long");
+      expect(unsentRows.showSendFailure).not.toHaveBeenCalled();
       expect(unsentRows.forgetUnsentPrompt).not.toHaveBeenCalled();
       expect(field.load).not.toHaveBeenCalled();
     });
@@ -373,7 +378,7 @@ describe("AcpRuntime", () => {
       expect(other.load).not.toHaveBeenCalled();
       expect(window.localStorage.getItem("acp:draft:sess-y")).toBeNull();
       expect(window.localStorage.getItem("acp:draft:sess-x")).toBeNull();
-      expect(unsentRows.markPromptNotSent).toHaveBeenCalledWith("row-x");
+      expect(unsentRows.markPromptNotSent).toHaveBeenCalledWith("row-x", "go", undefined, "Refused (400): too long");
       expect(unsentRows.forgetUnsentPrompt).not.toHaveBeenCalled();
     });
 
@@ -387,7 +392,7 @@ describe("AcpRuntime", () => {
       const saves = store.saves;
       await release();
       await flush();
-      expect(unsentRows.markPromptNotSent).toHaveBeenCalledWith("row-gone");
+      expect(unsentRows.markPromptNotSent).toHaveBeenCalledWith("row-gone", "go", [staged], "Refused (400): too long");
       expect(unsentRows.forgetUnsentPrompt).not.toHaveBeenCalled();
       expect(window.localStorage.getItem("acp:draft:sess-gone")).toBeNull();
       expect(store.saves).toBe(saves);
@@ -419,7 +424,8 @@ describe("AcpRuntime", () => {
       await click(view, "append");
       await release();
       expect(field.load).not.toHaveBeenCalled();
-      expect(unsentRows.keepNotSent).toHaveBeenCalledWith("go", [staged]);
+      expect(unsentRows.keepNotSent).toHaveBeenCalledWith("go", [staged], "Refused (400): too long");
+      expect(unsentRows.showSendFailure).not.toHaveBeenCalled();
       expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();
       expect(unsentRows.forgetUnsentPrompt).not.toHaveBeenCalled();
     });
@@ -444,7 +450,7 @@ describe("AcpRuntime", () => {
 });
 
 describe("withOptimisticRows", () => {
-  const sent = (id: string, afterId: string | null, label?: "notSent" | "unconfirmed"): ActivityRow => ({
+  const sent = (id: string, afterId: string | null | undefined, label?: "notSent" | "unconfirmed"): ActivityRow => ({
     ...row(id, "user_prompt", id),
     afterId,
     ...(label && { [label]: true }),
@@ -489,8 +495,34 @@ describe("withOptimisticRows", () => {
       history.slice(1),
       ["hi-reply"],
     ],
-    ["one whose row has gone goes last", [sent("x", "gone", "notSent")], history, ["hi", "hi-reply", "x"]],
-  ])("%s", (_label, optimistic, windowed, want) => {
-    expect(ids(withOptimisticRows(history, windowed, optimistic))).toEqual(want);
+    [
+      "one whose row has gone goes last once all history is loaded",
+      [sent("x", "gone", "notSent")],
+      history,
+      ["hi", "hi-reply", "x"],
+    ],
+    [
+      "one whose row isn't loaded is hidden while older history can still load",
+      [sent("x", "gone", "unconfirmed")],
+      history,
+      ["hi", "hi-reply"],
+      true,
+    ],
+    [
+      "one sent into an empty transcript is hidden while older history can still load",
+      [sent("x", null, "notSent")],
+      history,
+      ["hi", "hi-reply"],
+      true,
+    ],
+    [
+      "one sent before any history loaded goes last",
+      [sent("x", undefined, "unconfirmed")],
+      history,
+      ["hi", "hi-reply", "x"],
+      true,
+    ],
+  ])("%s", (_label, optimistic, windowed, want, olderUnloaded = false) => {
+    expect(ids(withOptimisticRows(history, windowed, optimistic, olderUnloaded))).toEqual(want);
   });
 });

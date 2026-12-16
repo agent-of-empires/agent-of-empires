@@ -66,10 +66,11 @@ type PromptSendResult =
   | { kind: "queued_gone" }
   /** A replayed receipt recorded a removal, so this prompt never runs and its row never lands. */
   | { kind: "cleared" }
-  /** No answer after the same-id retry, or a 5xx: the Daemon may have admitted it. */
-  | { kind: "retryable_failure"; message: string | null }
+  /** No answer after the same-id retry, or a 5xx: the Daemon may have admitted it. `message` is the strip's error,
+   *  `reason` the shorter one a labelled row shows; the caller raises whichever applies. */
+  | { kind: "retryable_failure"; message: string | null; reason: string }
   /** A 4xx: the Daemon refused it. */
-  | { kind: "non_retryable_failure"; message: string | null };
+  | { kind: "non_retryable_failure"; message: string | null; reason: string };
 
 /** What one send did, and where it left its text. `message` says why a send failed when the sender knows. */
 export type PromptSendOutcome =
@@ -78,13 +79,14 @@ export type PromptSendOutcome =
   /** Nothing ran and the caller has nothing to restore: a queue retry row holds the text, or it was removed. */
   | { kind: "refused"; message: string | null }
   /** Refused, and nowhere but `rowId`'s transcript row, which looks sent until the caller rolls it back or marks it
-   *  Not sent. */
+   *  Not sent. The caller shows `message` as an error if the text goes back, or `reason` on the row it marks. */
   | {
       kind: "unsent";
       text: string;
       attachments?: PromptAttachmentInput[];
       rowId: string | null;
       message: string | null;
+      reason: string;
     }
   /** Its row is labelled unconfirmed: the Daemon may still run it, and a resend would be a new prompt. */
   | { kind: "uncertain"; rowId: string; message: string | null };
@@ -787,7 +789,7 @@ export function useAcpSession(
       queuedPromptId?: string,
       afterEarlier = false,
     ): Promise<PromptSendResult> => {
-      if (!sessionId) return { kind: "retryable_failure", message: null };
+      if (!sessionId) return { kind: "retryable_failure", message: null, reason: "" };
       const previews = attachmentPreviews(attachments);
       dispatchQueueAction(sessionId, {
         kind: "user_prompt",
@@ -849,14 +851,12 @@ export function useAcpSession(
               ? "rollback_optimistic_prompt"
               : "settle_inflight_prompt";
           dispatchQueueAction(sessionId, { kind: settle, id: promptId });
-          const failure = `Could not send prompt (${res.status}). ${detail}`.trim();
-          if (!workerNotReady) {
-            dispatchQueueAction(sessionId, { kind: "error", message: failure });
-          }
           if (workerNotReady) return { kind: "worker_not_ready" };
+          const failure = `Could not send prompt (${res.status}). ${detail}`.trim();
+          const said = detail.trim() ? `: ${detail.trim()}` : "";
           return rejected
-            ? { kind: "non_retryable_failure", message: failure }
-            : { kind: "retryable_failure", message: failure };
+            ? { kind: "non_retryable_failure", message: failure, reason: `Refused (${res.status})${said}` }
+            : { kind: "retryable_failure", message: failure, reason: `Error ${res.status}${said}` };
         }
         let body: PromptDispatchBody = {};
         try {
@@ -896,8 +896,7 @@ export function useAcpSession(
         // Settling is the safe direction: a false idle converges on the next frame, a false active never does.
         dispatchQueueAction(sessionId, { kind: "settle_inflight_prompt", id: promptId });
         const message = `Network error sending prompt: ${describeError(e)}`;
-        dispatchQueueAction(sessionId, { kind: "error", message });
-        return { kind: "retryable_failure", message };
+        return { kind: "retryable_failure", message, reason: "No answer from the Daemon" };
       } finally {
         dispatchQueueAction(sessionId, { kind: "prompt_answered", promptId });
       }
@@ -914,8 +913,7 @@ export function useAcpSession(
       // An archived session never starts on a prompt; the daemon refuses it too.
       if (archivedAtRef.current) {
         const message = "session is archived; unarchive it first";
-        dispatch({ kind: "error", message });
-        return { kind: "unsent", text, attachments, rowId: null, message };
+        return { kind: "unsent", text, attachments, rowId: null, message, reason: "This session is archived" };
       }
       // Set by the callback below, so a send that never reaches it stays refused.
       let outcome: PromptSendOutcome = { kind: "refused", message: null };
@@ -923,17 +921,36 @@ export function useAcpSession(
         // The reconciler skips snoozed sessions, so wake them before sending.
         if (snoozedUntilRef.current && !(await setSessionSnooze(sessionId, null))) {
           const message = "Could not wake this session. Please retry, or unsnooze from the sidebar.";
-          dispatchQueueAction(sessionId, { kind: "error", message });
-          outcome = { kind: "unsent", text: sent, attachments, rowId: null, message };
+          outcome = {
+            kind: "unsent",
+            text: sent,
+            attachments,
+            rowId: null,
+            message,
+            reason: "Could not wake this session",
+          };
           return;
         }
         const result = await dispatchPromptNow(promptId, sent, attachments, undefined, afterEarlier);
         if (result.kind === "non_retryable_failure") {
-          outcome = { kind: "unsent", text: sent, attachments, rowId: promptId, message: result.message };
+          outcome = {
+            kind: "unsent",
+            text: sent,
+            attachments,
+            rowId: promptId,
+            message: result.message,
+            reason: result.reason,
+          };
           return;
         }
         if (result.kind === "retryable_failure") {
-          dispatchQueueAction(sessionId, { kind: "mark_prompt_unconfirmed", id: promptId });
+          dispatchQueueAction(sessionId, {
+            kind: "mark_prompt_unconfirmed",
+            id: promptId,
+            text: sent,
+            attachments: attachmentPreviews(attachments),
+            reason: result.reason,
+          });
           outcome = { kind: "uncertain", rowId: promptId, message: result.message };
           return;
         }
@@ -1209,6 +1226,9 @@ export function useAcpSession(
           result.kind === "worker_not_ready" ||
           result.kind === "non_retryable_failure"
         ) {
+          // Back in the queue, so no row is labelled: the strip says why.
+          if (result.kind !== "worker_not_ready" && result.message)
+            dispatch({ kind: "error", message: result.message });
           showServerQueued(sid, prompt.id, prompt.text, prompt.attachments);
         }
       });
@@ -1262,7 +1282,7 @@ export function useAcpSession(
   // refused before it had a row gets one, labelled, when the field can't take it back.
   const unsentRows = useMemo(
     () => ({
-      keepNotSent: (text: string, attachments?: PromptAttachmentInput[]) => {
+      keepNotSent: (text: string, attachments?: PromptAttachmentInput[], reason?: string) => {
         if (!sessionId) return;
         const previews = attachmentPreviews(attachments);
         dispatchQueueAction(sessionId, {
@@ -1270,13 +1290,25 @@ export function useAcpSession(
           id: newRandomId(),
           text,
           attachments: previews,
+          reason,
         });
       },
       forgetUnsentPrompt: (id: string) => {
         if (sessionId) dispatchQueueAction(sessionId, { kind: "rollback_optimistic_prompt", id });
       },
-      markPromptNotSent: (id: string) => {
-        if (sessionId) dispatchQueueAction(sessionId, { kind: "mark_prompt_not_sent", id });
+      markPromptNotSent: (id: string, text: string, attachments?: PromptAttachmentInput[], reason?: string) => {
+        if (sessionId)
+          dispatchQueueAction(sessionId, {
+            kind: "mark_prompt_not_sent",
+            id,
+            text,
+            attachments: attachmentPreviews(attachments),
+            reason,
+          });
+      },
+      /** A failed send that left no labelled row (its text went back): the strip says why. */
+      showSendFailure: (message: string) => {
+        if (sessionId) dispatchQueueAction(sessionId, { kind: "error", message });
       },
       dismissLabelledPrompt: (id: string) => {
         if (sessionId) dispatchQueueAction(sessionId, { kind: "dismiss_labelled_prompt", id });

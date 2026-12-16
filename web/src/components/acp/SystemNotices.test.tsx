@@ -89,15 +89,17 @@ describe("SystemNotices", () => {
   });
 
   it.each([
-    [true, "Connection lost."],
-    [false, "Could not connect."],
+    [true, false, "Connection lost."],
+    [false, false, "Could not connect."],
+    [true, true, ""],
+    [false, true, ""],
   ])(
-    "still says so once retries are spent, leaving Reconnect to the offline card (previously connected: %s)",
-    (hasEverOpened, line) => {
+    "once retries are spent, says so only while the offline card is off screen, leaving Reconnect to it (previously connected: %s, card on screen: %s)",
+    (hasEverOpened, offlineCardInView, line) => {
       vi.useFakeTimers();
       const props = noticeProps({ status: "closed", hasEverOpened, retryCount: 7 });
       expect(isNewSessionStarting(emptyAcpState(), props, "resuming", false)).toBe(false);
-      const view = render(<SystemNotices {...props} />);
+      const view = render(<SystemNotices {...props} offlineCardInView={offlineCardInView} />);
       act(() => vi.advanceTimersByTime(2000));
       expect(view.container.textContent).toBe(line);
       expect(view.queryByRole("button", { name: "Reconnect" })).toBeNull();

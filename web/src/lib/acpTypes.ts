@@ -1031,8 +1031,10 @@ export interface ActivityRow {
   /** A `user_prompt` row whose send got no answer or a 5xx: the Daemon may still run it. Its server row replaces it if
    *  it does. */
   unconfirmed?: true;
-  /** On an optimistic `user_prompt` row: the last server row when it was sent (null for none). A labelled row shows
-   *  right after it. */
+  /** On a Not sent or Not confirmed row: why, from the failed send (the Daemon's status and trimmed detail). */
+  sendFailure?: string;
+  /** On an optimistic `user_prompt` row: the last server row when it was sent, null for an empty transcript, unset if
+   *  no history had loaded. A labelled row shows right after it. */
   afterId?: string | null;
   /** On a labelled row read back after a reload: how many attachments it had, whose bytes are not kept. */
   attachmentsNotKept?: number;

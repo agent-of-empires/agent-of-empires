@@ -354,12 +354,15 @@ function readLabelledRows(sessionId: string): ActivityRow[] {
   return rows.sort((a, b) => a.at.localeCompare(b.at));
 }
 
+// A row whose entry went past the cap: it stays on screen, unstored, and isn't written again.
+const CAPPED = "capped";
+
 /** Keeps the newest rows' entries; the oldest go past the cap. */
 function capLabelledRows(sessionId: string, labels: Map<string, string>): void {
   const rows = readLabelledRows(sessionId);
   for (const row of rows.slice(0, Math.max(0, rows.length - LABELLED_ROWS_CAP))) {
     window.localStorage.removeItem(labelledPrefix(sessionId) + row.id);
-    labels.delete(row.id);
+    if (labels.has(row.id)) labels.set(row.id, CAPPED);
   }
 }
 
@@ -371,12 +374,22 @@ function syncLabelledRows(sessionId: string, state: AcpState): void {
   const labels = new Map<string, string>();
   try {
     const live = new Set(rows.map((r) => r.id));
-    // Dismissed, or replaced by its server row.
-    for (const id of stored?.keys() ?? [])
-      if (!live.has(id)) window.localStorage.removeItem(labelledPrefix(sessionId) + id);
+    // Dismissed, or replaced by its server row. Tracked until its entry is gone, so a failed removal is retried.
+    for (const [id, label] of stored ?? []) {
+      if (live.has(id)) continue;
+      try {
+        window.localStorage.removeItem(labelledPrefix(sessionId) + id);
+      } catch {
+        labels.set(id, label);
+      }
+    }
     let wrote = false;
     for (const row of rows) {
       const label = labelOf(row)!;
+      if (stored?.get(row.id) === CAPPED) {
+        labels.set(row.id, CAPPED);
+        continue;
+      }
       if (stored?.get(row.id) !== label) {
         const key = labelledPrefix(sessionId) + row.id;
         const body = JSON.stringify({ savedAt: Date.now(), row: storedLabelledRow(row) } satisfies LabelledEntry);
@@ -394,6 +407,21 @@ function syncLabelledRows(sessionId: string, state: AcpState): void {
     // Storage unavailable.
   }
   storedLabels.set(sessionId, labels);
+}
+
+/** Removes the labelled rows of Sessions not in `sessionIds`, such as one deleted from another browser or the CLI. */
+export function sweepOrphanLabelledRows(sessionIds: ReadonlySet<string>): void {
+  try {
+    for (const key of keysWithPrefix(UNSENT_KEY_PREFIX)) {
+      // Row ids hold no colon; a Session id may.
+      const sessionId = key.slice(UNSENT_KEY_PREFIX.length, key.lastIndexOf(":"));
+      if (sessionIds.has(sessionId)) continue;
+      window.localStorage.removeItem(key);
+      storedLabels.delete(sessionId);
+    }
+  } catch {
+    // Storage unavailable.
+  }
 }
 
 /** The state with its stored labelled rows back in the transcript, dropping any whose server row has landed. */

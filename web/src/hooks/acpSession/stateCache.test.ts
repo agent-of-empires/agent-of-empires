@@ -28,9 +28,11 @@ import {
   loadPersistedState,
   persistQueueClearPause,
   persistState,
+  sweepOrphanLabelledRows,
   useBackgroundAgents,
   useBackgroundTasks,
 } from "./stateCache";
+import { reducer } from "./reducer";
 
 const key = (id: string) => STORAGE_KEY_PREFIX + id;
 const CURRENT = key("sess-current");
@@ -748,6 +750,32 @@ describe("Not sent and Not confirmed rows", () => {
     expect(reloaded.loadPersistedState("labelled-dismissed")?.optimisticRows.map((r) => r.id)).toEqual(["p2"]);
   });
 
+  it("keeps a row's copy through a history reset, so a reload still shows it", async () => {
+    const before = withOptimistic([labelled("p1", "notSent")]);
+    cacheSet("labelled-reset", before);
+    cacheSet("labelled-reset", reducer(before, { kind: "reset" }));
+    expect(localStorage.getItem("aoe:acp-unsent:v1:labelled-reset:p1")).not.toBeNull();
+    const reloaded = await reload();
+    expect(reloaded.loadPersistedState("labelled-reset")?.optimisticRows.map((r) => r.id)).toEqual(["p1"]);
+  });
+
+  it("removes a dismissed row's copy on the next sync when the first removal throws", async () => {
+    const key = "aoe:acp-unsent:v1:labelled-retry:p1";
+    cacheSet("labelled-retry", withOptimistic([labelled("p1", "notSent"), labelled("p2", "unconfirmed")]));
+    const remove = Storage.prototype.removeItem;
+    const spy = vi.spyOn(Storage.prototype, "removeItem").mockImplementation(function (this: Storage, k: string) {
+      if (k === key && spy.mock.calls.filter(([c]) => c === key).length === 1) throw new Error("storage busy");
+      remove.call(this, k);
+    });
+    cacheSet("labelled-retry", withOptimistic([labelled("p2", "unconfirmed")]));
+    expect(localStorage.getItem(key)).not.toBeNull();
+    cacheSet("labelled-retry", withOptimistic([labelled("p2", "unconfirmed")]));
+    spy.mockRestore();
+    expect(localStorage.getItem(key)).toBeNull();
+    const reloaded = await reload();
+    expect(reloaded.loadPersistedState("labelled-retry")?.optimisticRows.map((r) => r.id)).toEqual(["p2"]);
+  });
+
   it("drops a Not confirmed row and its copy on a reload once its server row is in the transcript", async () => {
     cacheSet("labelled-landed", withOptimistic([labelled("p1", "unconfirmed")]));
     writeEntry("labelled-landed", {
@@ -768,6 +796,30 @@ describe("Not sent and Not confirmed rows", () => {
     const reloaded = await reload();
     const kept = reloaded.loadPersistedState("labelled-cap")?.optimisticRows.map((r) => r.id);
     expect(kept).toEqual(rows.slice(1).map((r) => r.id));
+  });
+
+  it("sweeps the rows of a Session that's gone and keeps those of a listed one", () => {
+    cacheSet("labelled-kept", withOptimistic([labelled("p1", "notSent")]));
+    cacheSet("labelled-deleted", withOptimistic([labelled("p2", "unconfirmed")]));
+    sweepOrphanLabelledRows(new Set(["labelled-kept"]));
+    expect(localStorage.getItem("aoe:acp-unsent:v1:labelled-kept:p1")).not.toBeNull();
+    expect(localStorage.getItem("aoe:acp-unsent:v1:labelled-deleted:p2")).toBeNull();
+  });
+
+  it("doesn't write a row past the cap again on later saves", () => {
+    const rows = Array.from({ length: 21 }, (_, i) =>
+      labelled(`p${i}`, "notSent", { at: `2026-12-16T10:${String(10 + i).padStart(2, "0")}:00.000Z` }),
+    );
+    cacheSet("labelled-capped", withOptimistic(rows));
+    const capped = "aoe:acp-unsent:v1:labelled-capped:p0";
+    expect(localStorage.getItem(capped)).toBeNull();
+    const set = vi.spyOn(Storage.prototype, "setItem");
+    const remove = vi.spyOn(Storage.prototype, "removeItem");
+    for (let i = 0; i < 5; i++) cacheSet("labelled-capped", withOptimistic(rows, [server("a1"), server(`b${i}`)]));
+    const touched = [...set.mock.calls, ...remove.mock.calls].filter(([k]) => String(k).startsWith("aoe:acp-unsent:"));
+    set.mockRestore();
+    remove.mockRestore();
+    expect(touched).toEqual([]);
   });
 
   it("leaves a row another tab stored", () => {
