@@ -596,10 +596,16 @@ fn run_migrations_inner(
     Ok(())
 }
 
-/// Carry what recovery still owes a profile's files to the profile's new name.
-pub(crate) fn profile_renamed(app_dir: &std::path::Path, old: &str, new: &str) {
-    if let Err(error) = v081_cursor_agent_command::profile_renamed(app_dir, old, new) {
-        tracing::warn!(target: "migrations.v081", %error, old, new, "A renamed profile's Cursor commands stay owed under its old name");
+/// Before a profile's directory moves: what recovery still owes its files is owed under `new` too.
+pub(crate) fn profile_renaming(app_dir: &std::path::Path, old: &str, new: &str) -> Result<()> {
+    v081_cursor_agent_command::profile_renaming(app_dir, old, new)
+        .context("Cannot carry unfinished migration work to the new profile name")
+}
+
+/// After a profile's directory moved or was deleted: recovery owes nothing under `name` now.
+pub(crate) fn profile_gone(app_dir: &std::path::Path, name: &str) {
+    if let Err(error) = v081_cursor_agent_command::profile_gone(app_dir, name) {
+        tracing::warn!(target: "migrations.v081", %error, name, "Cursor commands stay owed under a profile name that is gone");
     }
 }
 
@@ -1053,6 +1059,66 @@ mod tests {
                 "renamed: {renamed}"
             );
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_profile_rename_or_delete_settles_the_cursor_commands_it_owes() {
+        const PENDING: &str = ".v081_cursor_command_pending";
+        let temp = tempfile::tempdir().unwrap();
+        let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let app = crate::session::get_app_dir().unwrap();
+        let dir = |profile: &str| app.join("profiles").join(profile);
+        let save_row = |profile: &str| {
+            let mut row = crate::session::Instance::new("One", "/tmp/repo");
+            row.tool = "cursor".into();
+            row.command = "agent --model x".into();
+            let rows = serde_json::to_vec(&[row]).unwrap();
+            fs::write(dir(profile).join("sessions.json"), rows).unwrap();
+        };
+        let command = |profile: &str| {
+            let rows = fs::read(dir(profile).join("sessions.json")).unwrap();
+            let rows: serde_json::Value = serde_json::from_slice(&rows).unwrap();
+            rows[0]["command"].clone()
+        };
+        for profile in ["deleted", "kept", "work"] {
+            fs::create_dir_all(dir(profile)).unwrap();
+            fs::write(dir(profile).join("sessions.json"), "[{").unwrap();
+        }
+        crate::session::purge_owners::initialize(&app).unwrap();
+        crate::tmux::tool_retirement::initialize(&app).unwrap();
+        fs::write(app.join(VERSION_FILE), "80").unwrap();
+        run_migrations_with(None).unwrap();
+        for profile in ["deleted", "kept", "work"] {
+            save_row(profile);
+        }
+
+        // A list it can't read refuses the rename while nothing has moved.
+        fs::rename(app.join(PENDING), app.join("aside")).unwrap();
+        fs::create_dir(app.join(PENDING)).unwrap();
+        assert!(crate::session::rename_profile("work", "moved").is_err());
+        assert!(dir("work").exists() && !dir("moved").exists());
+        fs::remove_dir(app.join(PENDING)).unwrap();
+        fs::rename(app.join("aside"), app.join(PENDING)).unwrap();
+
+        crate::session::rename_profile("work", "moved").unwrap();
+        crate::session::delete_profile("deleted").unwrap();
+        // New profiles under both names, with a command chosen after the upgrade.
+        for profile in ["deleted", "work"] {
+            crate::session::create_profile(profile).unwrap();
+            save_row(profile);
+        }
+        run_migrations_announced(None).unwrap();
+
+        for (profile, want) in [
+            ("moved", "cursor-agent --model x"),
+            ("kept", "cursor-agent --model x"),
+            ("work", "agent --model x"),
+            ("deleted", "agent --model x"),
+        ] {
+            assert_eq!(command(profile), want, "{profile}");
+        }
+        assert!(!app.join(PENDING).exists());
     }
 
     /// The generation a v027-committed row carries, as the JSON the registry

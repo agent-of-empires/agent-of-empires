@@ -182,35 +182,54 @@ fn run_in(app_dir: &Path, pass: Pass) -> Result<()> {
             owed.insert(name);
         }
     }
-    if !owed.is_empty() {
+    if pending.is_some() || !owed.is_empty() {
         write_owed(&pending_path, owed)?;
-    } else if pending.is_some() {
-        std::fs::remove_file(&pending_path)?;
     }
     Ok(())
 }
 
 fn write_owed(pending_path: &Path, owed: BTreeSet<String>) -> Result<()> {
+    if owed.is_empty() {
+        return Ok(std::fs::remove_file(pending_path)?);
+    }
     let lines = owed.into_iter().collect::<Vec<_>>().join("\n");
     crate::session::atomic_write(pending_path, lines.as_bytes())
 }
 
-/// Keep what a renamed profile's files owe under its new name.
-pub(super) fn profile_renamed(app_dir: &Path, old: &str, new: &str) -> Result<()> {
+/// Let what `old`'s files owe be found under `new` too, before its directory moves there.
+pub(super) fn profile_renaming(app_dir: &Path, old: &str, new: &str) -> Result<()> {
+    edit_owed(app_dir, |owed| {
+        let old = format!("profiles/{old}/");
+        let renamed: Vec<_> = owed
+            .iter()
+            .filter_map(|file| Some(format!("profiles/{new}/{}", file.strip_prefix(&old)?)))
+            .collect();
+        owed.extend(renamed);
+    })
+}
+
+/// Forget what the files of a profile that is gone owe, so a later one of that name does not.
+pub(super) fn profile_gone(app_dir: &Path, name: &str) -> Result<()> {
+    let files = format!("profiles/{name}/");
+    edit_owed(app_dir, |owed| {
+        owed.retain(|file| !file.starts_with(&files))
+    })
+}
+
+fn edit_owed(app_dir: &Path, edit: impl FnOnce(&mut BTreeSet<String>)) -> Result<()> {
     let pending_path = app_dir.join(PENDING_FILE);
-    let pending = match std::fs::read_to_string(&pending_path) {
-        Ok(pending) => pending,
+    let before: BTreeSet<String> = match std::fs::read_to_string(&pending_path) {
+        Ok(pending) => pending.lines().map(str::to_owned).collect(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("Failed to read {}", pending_path.display()))
+        }
     };
-    let old = format!("profiles/{old}/");
-    let owed = pending
-        .lines()
-        .map(|line| match line.strip_prefix(&old) {
-            Some(file) => format!("profiles/{new}/{file}"),
-            None => line.to_owned(),
-        })
-        .collect();
+    let mut owed = before.clone();
+    edit(&mut owed);
+    if owed == before {
+        return Ok(());
+    }
     write_owed(&pending_path, owed)
 }
 
