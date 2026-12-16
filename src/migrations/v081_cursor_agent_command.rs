@@ -19,7 +19,7 @@ const RETIRED: &str = "agent";
 const BINARY: &str = "cursor-agent";
 
 /// What a saved command that runs `agent` becomes: the default (empty) for the bare name, else the same
-/// command on Cursor's binary, after any plain `NAME=value` before it. None for any other command.
+/// command on Cursor's binary, after any literal `NAME=value` before it. None for any other command.
 fn renamed(command: &str) -> Option<String> {
     if command == RETIRED {
         return Some(String::new());
@@ -28,7 +28,7 @@ fn renamed(command: &str) -> Option<String> {
     loop {
         let rest = command[at..].trim_start();
         let start = command.len() - rest.len();
-        let word = rest.split_whitespace().next()?;
+        let word = &rest[..word_len(rest)?];
         let end = start + word.len();
         if word == RETIRED {
             return Some(format!("{}{BINARY}{}", &command[..start], &command[end..]));
@@ -37,14 +37,35 @@ fn renamed(command: &str) -> Option<String> {
         let assigns = !name.starts_with(|c: char| c.is_ascii_digit())
             && !name.is_empty()
             && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-        let plain = value
+        let literal = value
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-./:,".contains(&b));
-        if !assigns || !plain {
+            .all(|b| b.is_ascii_alphanumeric() || b"_-./:,@%+= \t'\"".contains(&b));
+        if !assigns || !literal {
             return None;
         }
         at = end;
     }
+}
+
+/// How long the first shell word of `text` is, with any quoted parts. None when there is none or a
+/// quote stays open.
+fn word_len(text: &str) -> Option<usize> {
+    let mut quote = None;
+    let end = text.bytes().position(|b| match quote {
+        Some(open) => {
+            if b == open {
+                quote = None;
+            }
+            false
+        }
+        None if b == b'\'' || b == b'"' => {
+            quote = Some(b);
+            false
+        }
+        None => b.is_ascii_whitespace(),
+    });
+    let len = end.unwrap_or(text.len());
+    (quote.is_none() && len > 0).then_some(len)
 }
 
 pub fn run() -> Result<()> {
@@ -136,7 +157,18 @@ mod tests {
             ("agent-wrapper --model x", None),
             ("/opt/agent --model x", None),
             ("my-wrapper agent", None),
-            ("KEY='a b' agent", None),
+            (
+                "KEY='a b' agent --model x",
+                Some("KEY='a b' cursor-agent --model x"),
+            ),
+            (
+                "A=\"it's one\" B=x'y z' agent",
+                Some("A=\"it's one\" B=x'y z' cursor-agent"),
+            ),
+            ("KEY='a agent' my-wrapper", None),
+            ("KEY='a agent", None),
+            ("KEY=\"$HOME\" agent", None),
+            ("KEY=a\\ b agent", None),
             ("helper-mode=x agent --model x", None),
             ("1KEY=x agent", None),
             ("=x agent", None),
