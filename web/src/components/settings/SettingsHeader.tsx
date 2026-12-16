@@ -5,6 +5,7 @@ import { SettingsSearch } from "./SettingsSearch";
 import type { SettingsFieldDescriptor } from "../../lib/types";
 import type { SettingsSearchHit } from "./settingsSearchIndex";
 import type { SidebarItem } from "./settingsSidebar";
+import { SETTINGS_TITLE_ID } from "./settingsSubPage";
 
 interface Props {
   onClose: () => void;
@@ -18,6 +19,8 @@ interface Props {
   onBackToList?: () => void;
   /** The open section's name, which a phone's header titles its page with. */
   sectionLabel: string;
+  /** The back button's name when it returns to a page other than the section list. */
+  backLabel?: string;
 }
 
 function SaveState({ saving, saveError }: Pick<Props, "saving" | "saveError">) {
@@ -51,6 +54,7 @@ export function SettingsHeader({
   onSearchJump,
   onBackToList,
   sectionLabel,
+  backLabel,
 }: Props) {
   const slot = useHeaderPageSlot();
   if (slot) {
@@ -72,12 +76,16 @@ export function SettingsHeader({
       <button
         type="button"
         onClick={onBackToList ?? onClose}
-        aria-label={onBackToList ? "All settings" : "Back"}
+        aria-label={onBackToList ? (backLabel ?? "All settings") : "Back"}
         className="w-10 h-10 shrink-0 flex items-center justify-center rounded-full float-control text-text-secondary cursor-pointer active:scale-95 transition-transform"
       >
         <ChevronLeft className="size-5" strokeWidth={1.75} aria-hidden />
       </button>
-      <h1 className="min-w-0 truncate text-[22px] font-semibold text-text-primary">
+      <h1
+        id={SETTINGS_TITLE_ID}
+        tabIndex={-1}
+        className="min-w-0 truncate text-[22px] font-semibold text-text-primary focus:outline-none"
+      >
         {onBackToList ? sectionLabel : "Settings"}
       </h1>
       <SaveState saving={saving} saveError={saveError} />

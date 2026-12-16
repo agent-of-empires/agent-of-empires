@@ -82,6 +82,10 @@ pub enum ActionId {
     ToggleDiagnostics,
     ToggleHideStopped,
     ToggleNeedsYou,
+    /// Open the Filter dialog, which keeps only the picked Statuses, Agents and Projects.
+    SessionFilter,
+    /// Clear the Filter dialog's picks from the list.
+    ClearSessionFilter,
     /// Open the read-only host and running-agent resource view.
     OpenSystemHealth,
     SortPicker,
@@ -292,6 +296,8 @@ pub enum Context {
     UnreadEnabled,
     /// Preview scrolling is available for live-send and visible retained history.
     PreviewScroll,
+    /// The Filter dialog keeps rows out, so `c` has a filter to clear.
+    SessionFilterActive,
     /// `App` dispatches the chord before the home view, so it never resolves here and the
     /// key still falls through to plugin bindings when `App` declines it.
     AppOnly,
@@ -336,6 +342,7 @@ pub struct Ctx {
     /// the pin toggle can claim its chord ahead of the projects-dialog binding.
     pub project_group_selected: bool,
     pub preview_scroll: bool,
+    pub session_filter_active: bool,
 }
 
 fn chord_matches(c: &Chord, key: &KeyEvent) -> bool {
@@ -360,6 +367,7 @@ fn context_holds(context: Context, ctx: &Ctx) -> bool {
         Context::ProjectGroupSelected => ctx.project_group_selected,
         Context::UnreadEnabled => crate::session::unread_enabled(),
         Context::PreviewScroll => ctx.preview_scroll,
+        Context::SessionFilterActive => ctx.session_filter_active,
         Context::AppOnly => false,
     }
 }
@@ -380,14 +388,27 @@ pub fn resolve(key: &KeyEvent, strict: bool, ctx: &Ctx) -> Option<ActionId> {
     keybinds::with_active(|km| resolve_in(km, key, strict, ctx))
 }
 
+/// Whether any Home binding uses this chord in some state, so a bare-key offer can't
+/// collide with a context-guarded binding that is not active yet.
+pub(super) fn binds_chord_in_any_context(key: &KeyEvent, strict: bool) -> bool {
+    keybinds::with_active(|km| {
+        BINDINGS
+            .iter()
+            .any(|b| b.context != Context::AppOnly && binding_matches(km, b, key, strict))
+    })
+}
+
 pub(super) fn resolve_in(km: &Keymap, key: &KeyEvent, strict: bool, ctx: &Ctx) -> Option<ActionId> {
     BINDINGS
         .iter()
-        .find(|b| {
-            context_holds(b.context, ctx)
-                && km.chords(b, strict).iter().any(|c| chord_matches(c, key))
-        })
+        .find(|b| context_holds(b.context, ctx) && binding_matches(km, b, key, strict))
         .map(|b| b.id)
+}
+
+fn binding_matches(km: &Keymap, binding: &Binding, key: &KeyEvent, strict: bool) -> bool {
+    km.chords(binding, strict)
+        .iter()
+        .any(|c| chord_matches(c, key))
 }
 
 /// A plugin-contributed action a key resolved to: a plugin id plus the command
@@ -1288,6 +1309,33 @@ pub static BINDINGS: &[Binding] = &[
         }),
     },
     Binding {
+        id: ActionId::SessionFilter,
+        non_strict: &[k('F')],
+        strict: &[ctrl('f')],
+        context: Context::Always,
+        help: Some(HelpMeta {
+            section: HelpSection::Views,
+            desc: "Filter by status, agent and project",
+        }),
+        palette: Some(PaletteMeta {
+            title: "Filter sessions by status, agent and project",
+            keywords: &[
+                "filter", "status", "agent", "project", "hide", "show", "only",
+            ],
+            group: PaletteGroup::Views,
+        }),
+    },
+    // `c` clears the picks from the list; the dialog owns it while open, and the terminal view
+    // keeps it for the container toggle.
+    Binding {
+        id: ActionId::ClearSessionFilter,
+        non_strict: &[k('c')],
+        strict: &[k('C')],
+        context: Context::SessionFilterActive,
+        help: None,
+        palette: None,
+    },
+    Binding {
         id: ActionId::ToggleNeedsYou,
         non_strict: &[],
         strict: &[],
@@ -1568,6 +1616,8 @@ pub fn palette_id(id: ActionId) -> &'static str {
         ActionId::ToggleSplitTerminal => "toggle-split-terminal",
         ActionId::ToggleHideStopped => "toggle-hide-stopped",
         ActionId::ToggleNeedsYou => "toggle-needs-you",
+        ActionId::SessionFilter => "session-filter",
+        ActionId::ClearSessionFilter => "clear-session-filter",
         ActionId::ToggleDiagnostics => "toggle-diagnostics",
         ActionId::OpenSystemHealth => "open-system-health",
         ActionId::SortPicker => "pick-sort",
@@ -1613,6 +1663,7 @@ mod tests {
             session_selected: true,
             project_group_selected: false,
             preview_scroll: false,
+            session_filter_active: false,
         }
     }
 

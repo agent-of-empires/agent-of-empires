@@ -74,9 +74,9 @@ pub(super) struct CreateSessionParams {
     #[serde(default)]
     create_new_branch: bool,
     base_branch: Option<String>,
-    /// Run the agent in a sandbox container.
-    #[serde(default)]
-    sandbox: bool,
+    /// Run the agent in a sandbox container. Omit to follow the project's own setting, then the
+    /// configured default.
+    sandbox: Option<bool>,
     sandbox_image: Option<String>,
     /// Let the agent act without asking for approval.
     #[serde(default)]
@@ -211,6 +211,9 @@ pub(super) struct SendOutcome {
     /// whose event was not recorded, in which case nothing marks where its turn began.
     #[serde(skip_serializing_if = "Option::is_none")]
     seq: Option<u64>,
+    /// `send_to_parent` only: the session the prompt went to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -315,6 +318,7 @@ impl McpServer {
                 initial_turn,
                 level_elevated,
                 level_check,
+                sandbox_omitted: params.sandbox.is_none(),
                 ..CreateOrigin::wizard(crate::daemon::PromptOrigin::Mcp)
             },
         )
@@ -503,9 +507,14 @@ impl McpServer {
                 "The calling session has no live parent session to send to",
             ));
         };
-        self.send_to(parent, params.message, &sender_of(&context))
+        self.send_to(parent.clone(), params.message, &sender_of(&context))
             .await
-            .map(Json)
+            .map(|outcome| {
+                Json(SendOutcome {
+                    parent_session_id: Some(parent),
+                    ..outcome
+                })
+            })
             .map_err(|e| *e)
     }
 
@@ -736,6 +745,7 @@ impl McpServer {
             reason: None,
             queued_id: None,
             seq: None,
+            parent_session_id: None,
         })
     }
 
@@ -1010,7 +1020,7 @@ fn create_body(params: &CreateSessionParams) -> Result<CreateSessionBody, String
         "worktree_branch": params.worktree_branch,
         "create_new_branch": params.create_new_branch,
         "base_branch": params.base_branch,
-        "sandbox": params.sandbox,
+        "sandbox": params.sandbox.unwrap_or_default(),
         "sandbox_image": params.sandbox_image,
         "yolo_mode": params.yolo_mode,
         "profile": params.profile,
@@ -1314,6 +1324,7 @@ fn send_outcome(submitted: PromptSubmitted) -> SendOutcome {
         reason,
         queued_id,
         seq,
+        parent_session_id: None,
     }
 }
 
@@ -1370,6 +1381,7 @@ fn prompt_refusal(id: &str, error: PromptSubmitError) -> CallToolResult {
         PromptSubmitError::StopFenced
         | PromptSubmitError::RevivalRefused
         | PromptSubmitError::Turn(SendTurnError::RevivalRefused)
+        | PromptSubmitError::Turn(SendTurnError::ContainerMissing)
         | PromptSubmitError::Turn(SendTurnError::NotOwner)
         | PromptSubmitError::Turn(SendTurnError::LoginRequired(_))
         | PromptSubmitError::Turn(SendTurnError::HookFailed(_))

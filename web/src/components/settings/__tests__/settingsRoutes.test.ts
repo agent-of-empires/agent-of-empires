@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { fieldShownOn, pageForTabId, pageShownOn, resolveSettingsRoute } from "../settingsRoutes";
+import {
+  fieldShownOn,
+  pageForTabId,
+  profileScopedPages,
+  resolveSettingsRoute,
+  sectionShownOn,
+} from "../settingsRoutes";
 import { descriptor } from "./fixtures";
 
 const field = (key: string, web_tab?: string) => {
@@ -81,16 +87,56 @@ describe("pageForTabId", () => {
   });
 });
 
-describe("pageShownOn and fieldShownOn", () => {
+describe("profileScopedPages", () => {
+  it("lists, in nav order, each page that renders a field a Profile can override", () => {
+    const overridable = [
+      "session.default_tool",
+      "acp.default_agent",
+      "session.delete_to_trash",
+      "theme.name",
+      "sandbox.default_image",
+      "worktree.path_template",
+      "tmux.status_bar",
+      "updates.update_check_mode",
+      "mcp.access",
+      "diff.context_lines",
+    ].map((k) => field(k));
+    const notOverridable = descriptor({
+      section: "systemd",
+      field: "enabled",
+      label: "enabled",
+      profile_overridable: false,
+    });
+    const localOnly = descriptor({
+      section: "sound",
+      field: "enabled",
+      label: "enabled",
+      web_write: { policy: "local_only", reason: "" },
+    });
+    expect(profileScopedPages([...overridable, notOverridable, localOnly])).toEqual([
+      "theme",
+      "mcp-servers",
+      "defaults",
+      "worktrees",
+      "sandbox",
+      "trash",
+      "tmux",
+      "updates",
+    ]);
+  });
+});
+
+describe("sectionShownOn and fieldShownOn", () => {
   it.each([
-    ["idle-and-sleep", "systemd.enabled", "linux", true],
-    ["idle-and-sleep", "systemd.enabled", "macos", false],
-    ["idle-and-sleep", "systemd.enabled", undefined, false],
-    ["tmux", "tmux.mouse", "macos", true],
-    ["tmux", "tmux.mouse", undefined, true],
-  ] as const)("%s and %s for a Daemon on %s: %s", (page, key, platform, shown) => {
-    expect(pageShownOn(page, platform)).toBe(shown);
-    expect(fieldShownOn(field(key), platform)).toBe(shown);
+    ["systemd.enabled", undefined, "linux", true],
+    ["systemd.enabled", undefined, "macos", false],
+    ["systemd.enabled", undefined, undefined, false],
+    ["session.prevent_sleep_when_active", "idle-and-sleep", "macos", true],
+    ["acp.auto_stop_idle_secs", "idle-and-sleep", undefined, true],
+    ["tmux.mouse", undefined, "macos", true],
+  ] as const)("%s (web_tab %s) for a Daemon on %s: %s", (key, webTab, platform, shown) => {
+    expect(sectionShownOn("idle-and-sleep", key.split(".")[0]!, platform)).toBe(shown);
+    expect(fieldShownOn(field(key, webTab), platform)).toBe(shown);
   });
 
   it("keeps a field with no page, which the palette still toggles directly", () => {

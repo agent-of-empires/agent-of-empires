@@ -133,6 +133,17 @@ fn session_not_found() -> Response {
     (StatusCode::NOT_FOUND, "session not found").into_response()
 }
 
+/// 503 for a worker that did not come up or was lost. The dashboard matches the body,
+/// which must start with `worker_not_ready`; native clients read the header.
+fn worker_not_ready_response(body: impl Into<String>) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        crate::daemon::ApiErrorCode::WorkerNotReady.header(),
+        body.into(),
+    )
+        .into_response()
+}
+
 /// Plain-text status mapping for a `SupervisorError`. The dashboard matches
 /// body prefixes (`worker_not_ready`, `rate_limited`, `spawn_cancelled`).
 fn supervisor_error_response(context: &str, err: &SupervisorError) -> Response {
@@ -165,10 +176,9 @@ fn supervisor_error_response(context: &str, err: &SupervisorError) -> Response {
             (StatusCode::SERVICE_UNAVAILABLE, err.to_string())
         }
         // The worker is mid-restart (e.g. a force stop); the client re-queues.
-        SupervisorError::Acp(AcpError::AgentExited | AcpError::NotRunning) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!("worker_not_ready: {context}: {err}"),
-        ),
+        SupervisorError::Acp(AcpError::AgentExited | AcpError::NotRunning) => {
+            return worker_not_ready_response(format!("worker_not_ready: {context}: {err}"))
+        }
         SupervisorError::Acp(AcpError::RateLimited(_)) => (
             StatusCode::TOO_MANY_REQUESTS,
             format!("rate_limited: {context}: {err}"),
@@ -450,12 +460,17 @@ mod tests {
         }
 
         // The composer re-queues on a 503 body starting with this prefix.
-        let body = supervisor_error_response(
+        let response = supervisor_error_response(
             "prompt failed",
             &SupervisorError::Acp(AcpError::AgentExited),
-        )
-        .into_body();
-        let bytes = axum::body::to_bytes(body, 4096).await.unwrap();
+        );
+        assert_eq!(
+            response.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "worker_not_ready"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
         assert!(String::from_utf8_lossy(&bytes).starts_with("worker_not_ready"));
     }
 
@@ -1545,6 +1560,7 @@ mod tests {
             let mut seq = 0;
             for event in orphan.iter().chain([&Event::Stopped {
                 reason: "end_turn".into(),
+                initiator: None,
             }]) {
                 seq += 1;
                 state.acp_event_store.record(&id, seq, event).unwrap();
@@ -1683,6 +1699,7 @@ mod tests {
                 false,
                 Event::Stopped {
                     reason: "end_turn".into(),
+                    initiator: None,
                 },
             ),
             (
@@ -1691,6 +1708,7 @@ mod tests {
                 false,
                 Event::Stopped {
                     reason: "end_turn".into(),
+                    initiator: None,
                 },
             ),
             (

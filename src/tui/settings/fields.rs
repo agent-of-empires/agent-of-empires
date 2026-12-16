@@ -1538,9 +1538,9 @@ mod tests {
             )),
             [
                 "systemd.enabled",
-                "systemd.slice",
                 "systemd.survive_daemon_restart",
                 "__section.Advanced",
+                "systemd.slice",
                 "systemd.memory_max",
                 "systemd.tasks_max",
             ]

@@ -701,7 +701,7 @@ export interface AcpState {
   startupRecoveries: number;
   /** `startupRecoveries` as each in-flight prompt was sent, for the refused-launch guard. */
   promptRecoveries: Record<string, number>;
-  /** Adapter compatibility failure; replaces the session view with `StartupErrorScreen`. */
+  /** Adapter compatibility failure; shown as `AdapterCard` at the end of the transcript. */
   incompatibleAgent: IncompatibleAgentDetail | null;
   lastError: string | null;
   /** Derived from `serverTurnActive || inflightPromptIds.length > 0`; never written directly. */
@@ -958,6 +958,8 @@ export interface QueuedPrompt {
   attachments?: PromptAttachmentInput[];
   /** Unconfirmed optimistic row, kept by a hydrate that races the enqueue POST. */
   pending?: boolean;
+  /** An unconfirmed Clear paused automatic replay of this pending row. */
+  clearPending?: boolean;
   /** An explicit edit to a pending row whose PATCH has not been confirmed. */
   pendingEdit?: true;
   /** Display only: this browser sends the row after an earlier message is answered. Never stored. */

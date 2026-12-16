@@ -8,6 +8,7 @@ mod persisted_shapes;
 pub mod progress;
 pub(crate) mod recovery;
 mod sessions_file;
+pub(crate) mod setting_notices;
 mod store_fs;
 #[cfg(test)]
 mod test_cases;
