@@ -2,11 +2,18 @@
 // composer instead, or stays in the transcript labelled Not sent over newer text. One that may have reached the Daemon
 // (a 5xx, or no answer) stays in the transcript, labelled as not confirmed, and nothing goes back.
 
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { Page } from "@playwright/test";
 
 import { test, expect } from "./helpers/mockedTest";
 import { composer as composerBox } from "./helpers/acp";
 import { mockAcpSession, openStructuredSession } from "./helpers/acpMock";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+// The fixture is saved whole from a debug aoe serve; a partial one would fall back to zinc's colours.
+const LATTE_WEB_VARS = 50;
 
 async function openSession(page: Page, title: string, status = 400) {
   const mock = await mockAcpSession(page, {
@@ -88,6 +95,28 @@ test("on a phone, the Not sent label ends at its message's right edge", async ({
   fail();
   await expect(page.getByTestId("user-message-not-sent")).toBeVisible();
   expect(await linesEndAtRight(page, "user-message-not-sent")).toEqual([true]);
+});
+
+test("in a light theme with a pale warning hue, Not confirmed and its banner use the theme's warning text colour", async ({
+  page,
+}) => {
+  // Catppuccin Latte as /api/theme/current serves it; its warning hue is too pale to read as text.
+  const latte = JSON.parse(readFileSync(join(HERE, "fixtures/theme-catppuccin-latte.json"), "utf8"));
+  const vars: Record<string, string> = latte.web.cssVars;
+  expect(Object.keys(vars)).toHaveLength(LATTE_WEB_VARS);
+  const text = vars["--color-status-warning-text"]!;
+  expect(text, "the projection lifts Latte's warning text off its warning hue").not.toBe(
+    vars["--color-status-warning"],
+  );
+  await page.route("**/api/theme/current", (r) => r.fulfill({ json: latte }));
+  const unconfirmed = await openSession(page, "story-unsent-warning-text", 500);
+  await unconfirmed.composer.fill("fix the flaky build");
+  await unconfirmed.composer.press("Enter");
+  await unconfirmed.sent;
+  unconfirmed.fail();
+  const rgb = `rgb(${[1, 3, 5].map((i) => parseInt(text.slice(i, i + 2), 16)).join(", ")})`;
+  await expect(page.getByTestId("user-message-unconfirmed")).toHaveCSS("color", rgb);
+  await expect(page.getByText("Action did not complete.")).toHaveCSS("color", rgb);
 });
 
 test("a send that may have reached the Daemon stays in the transcript, not confirmed, and nothing goes back", async ({

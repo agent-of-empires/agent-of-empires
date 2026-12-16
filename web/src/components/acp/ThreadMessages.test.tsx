@@ -96,7 +96,6 @@ describe("UserMessage attachment bubble", () => {
 });
 
 describe("UserMessage send labels", () => {
-  // resolved.rs lifts status-warning-text to 4.5:1 on the transcript's surfaces; the raw hue is too light in some themes.
   it("sets Not confirmed in the warning text colour", () => {
     const rows: ActivityRow[] = [
       { id: "p1", kind: "user_prompt", text: "Bump the changelog", at: "2026-10-06T00:00:00Z", unconfirmed: true },
