@@ -106,6 +106,13 @@ pub(crate) enum RuntimeWorkError {
 }
 
 impl RuntimeWork {
+    pub(crate) fn with_shutdown(shutdown: tokio_util::sync::CancellationToken) -> Self {
+        Self {
+            tasks: std::sync::Mutex::new(JoinSet::new()),
+            shutdown,
+        }
+    }
+
     fn enqueue_work<F>(work: &mut JoinSet<()>, name: &'static str, future: F)
     where
         F: Future<Output = ()> + Send + 'static,

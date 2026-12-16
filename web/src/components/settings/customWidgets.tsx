@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { fetchAgents, fetchThemes, type ThemeChoice } from "../../lib/api";
-import { dispatchThemePickerChanged } from "../../hooks/useResolvedTheme";
+import { dispatchThemePickerChanged, useCurrentTheme } from "../../hooks/useResolvedTheme";
+import { ThemeSwatchGrid } from "../ThemeSwatchGrid";
+import { forgetThemeSwatches } from "../../lib/themeSwatches";
 import type { AgentInfo, SettingsFieldDescriptor } from "../../lib/types";
 import { CAPTION_INLINE } from "../../lib/surfaces";
 import { PanelMessage } from "../panelParts";
@@ -34,25 +36,28 @@ function useOneshotAgents(): AgentInfo[] {
   return agents.filter((a) => a.installed && a.oneshot_capable);
 }
 
-/** Theme picker; repaints only after the save succeeds. */
-export function ThemeNameWidget({ descriptor, value, save, row }: CustomWidgetProps) {
+/** Theme picker; repaints only after the save succeeds. Until a theme is picked, the painted one shows as checked. */
+export function ThemeNameWidget({ value, save, row }: CustomWidgetProps) {
   const [themes, setThemes] = useState<ThemeChoice[]>([]);
+  const painted = useCurrentTheme()?.name;
   useEffect(() => {
+    // Each visit reads the palettes again, so one changed since the last visit (a plugin update) shows.
+    forgetThemeSwatches();
     fetchThemes()
       .then(setThemes)
       .catch(() => setThemes([]));
   }, []);
   return (
-    <SelectField
-      label={descriptor.label}
-      row={row}
-      value={typeof value === "string" ? value : ""}
+    <ThemeSwatchGrid
+      themes={themes}
+      value={typeof value === "string" && value ? value : (painted ?? "")}
+      labelledBy={row.labelId}
+      describedBy={row.describedBy}
       onChange={async (v) => {
         if (await didSave(save(v))) {
           dispatchThemePickerChanged(v || undefined);
         }
       }}
-      options={themes.map((t) => ({ value: t.name, label: t.label }))}
     />
   );
 }
