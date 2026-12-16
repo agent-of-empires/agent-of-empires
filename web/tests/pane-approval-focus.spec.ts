@@ -4,11 +4,7 @@
 
 import type { Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
-import {
-  agentMessageChunk,
-  mockAcpSession,
-  openStructuredSession,
-} from "./helpers/acpMock";
+import { agentMessageChunk, mockAcpSession, openStructuredSession } from "./helpers/acpMock";
 
 const SURFACES = {
   runtime: "pane",
@@ -26,23 +22,14 @@ function paneApproval(nonce: string, tool_name: string) {
   return { nonce, tool_name, target: "", destructive: false, choice: false };
 }
 
-async function openPaneCards(
-  page: Page,
-  approvals: unknown[],
-  hold?: Promise<void>,
-  onRequest?: () => void,
-) {
-  await page.addInitScript(() =>
-    localStorage.setItem("aoe-web-surface-preference", "structured"),
-  );
+async function openPaneCards(page: Page, approvals: unknown[], hold?: Promise<void>, onRequest?: () => void) {
+  await page.addInitScript(() => localStorage.setItem("aoe-web-surface-preference", "structured"));
   const mock = await mockAcpSession(page, {
     title: "pane-approval-focus",
     initialEvents: [agentMessageChunk("hello")],
     sessionFields: { view: "terminal", pending_approvals: approvals },
   });
-  await page.route("**/api/sessions/*/surfaces", (r) =>
-    r.fulfill({ json: SURFACES }),
-  );
+  await page.route("**/api/sessions/*/surfaces", (r) => r.fulfill({ json: SURFACES }));
   await page.route("**/api/sessions/*/acp/approvals/*", async (r) => {
     onRequest?.();
     await hold;
@@ -52,33 +39,20 @@ async function openPaneCards(
   await expect(page.getByTestId("pane-approval")).toHaveCount(approvals.length);
 }
 
-test("answering the first card moves focus to the next card", async ({
-  page,
-}) => {
-  await openPaneCards(page, [
-    paneApproval("pane-a", "Allow edit?"),
-    paneApproval("pane-b", "Run command?"),
-  ]);
+test("answering the first card moves focus to the next card", async ({ page }) => {
+  await openPaneCards(page, [paneApproval("pane-a", "Allow edit?"), paneApproval("pane-b", "Run command?")]);
   const cards = page.getByTestId("pane-approval");
-  const allow = cards
-    .nth(0)
-    .getByRole("button", { name: "Allow", exact: true });
+  const allow = cards.nth(0).getByRole("button", { name: "Allow", exact: true });
   await allow.focus();
   await allow.click();
 
   await expect(cards).toHaveCount(1);
-  await expect(
-    cards.nth(0).getByRole("button", { name: "Allow", exact: true }),
-  ).toBeFocused();
+  await expect(cards.nth(0).getByRole("button", { name: "Allow", exact: true })).toBeFocused();
 });
 
-test("answering the last card falls back to this Session's transcript", async ({
-  page,
-}) => {
+test("answering the last card falls back to this Session's transcript", async ({ page }) => {
   await openPaneCards(page, [paneApproval("pane-last", "Allow edit?")]);
-  const allow = page
-    .getByTestId("pane-approval")
-    .getByRole("button", { name: "Allow", exact: true });
+  const allow = page.getByTestId("pane-approval").getByRole("button", { name: "Allow", exact: true });
   await allow.focus();
   await allow.click();
 
@@ -86,19 +60,12 @@ test("answering the last card falls back to this Session's transcript", async ({
   await expect(page.getByTestId("acp-viewport")).toBeFocused();
 });
 
-test("focus moved elsewhere while the answer is in flight stays there", async ({
-  page,
-}) => {
+test("focus moved elsewhere while the answer is in flight stays there", async ({ page }) => {
   let release!: () => void;
   const hold = new Promise<void>((resolve) => (release = resolve));
   let requestStarted!: () => void;
   const started = new Promise<void>((resolve) => (requestStarted = resolve));
-  await openPaneCards(
-    page,
-    [paneApproval("pane-held", "Allow edit?")],
-    hold,
-    requestStarted,
-  );
+  await openPaneCards(page, [paneApproval("pane-held", "Allow edit?")], hold, requestStarted);
   const card = page.getByTestId("pane-approval");
   const allow = card.getByRole("button", { name: "Allow", exact: true });
   await allow.focus();

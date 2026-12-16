@@ -3,20 +3,12 @@
 // the endpoint answers it through the agent's plugin, so the POST body is the pin.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  cleanup,
-  fireEvent,
-  render,
-  screen,
-  waitFor,
-} from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 import { PaneApprovals } from "./PaneApprovals";
 import type { PendingApprovalSummary } from "../../lib/types";
 
-function makeApproval(
-  over: Partial<PendingApprovalSummary> = {},
-): PendingApprovalSummary {
+function makeApproval(over: Partial<PendingApprovalSummary> = {}): PendingApprovalSummary {
   return {
     nonce: "pane-abc",
     tool_name: "Allow edit?",
@@ -40,11 +32,7 @@ afterEach(() => {
 });
 
 // A 204 carries no body, which is exactly what the endpoint answers on success.
-function jsonResponse(
-  status: number,
-  body = "",
-  headers: Record<string, string> = {},
-): Response {
+function jsonResponse(status: number, body = "", headers: Record<string, string> = {}): Response {
   return new Response(status === 204 ? null : body, { status, headers });
 }
 
@@ -55,9 +43,7 @@ describe("PaneApprovals", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /Allow/ }));
 
-    await waitFor(() =>
-      expect(screen.queryByTestId("pane-approval")).toBeNull(),
-    );
+    await waitFor(() => expect(screen.queryByTestId("pane-approval")).toBeNull());
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toBe("/api/sessions/sess%201/acp/approvals/pane-abc");
@@ -71,18 +57,13 @@ describe("PaneApprovals", () => {
     render(
       <PaneApprovals
         sessionId="s-1"
-        approvals={[
-          makeApproval(),
-          makeApproval({ nonce: "pane-def", tool_name: "Run command?" }),
-        ]}
+        approvals={[makeApproval(), makeApproval({ nonce: "pane-def", tool_name: "Run command?" })]}
       />,
     );
 
     fireEvent.click(screen.getAllByRole("button", { name: /Deny/ })[0]);
 
-    await waitFor(() =>
-      expect(screen.getAllByTestId("pane-approval")).toHaveLength(1),
-    );
+    await waitFor(() => expect(screen.getAllByTestId("pane-approval")).toHaveLength(1));
     expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
       decision: "Deny",
     });
@@ -90,21 +71,14 @@ describe("PaneApprovals", () => {
   });
 
   it("shows the refusal and keeps the card answerable", async () => {
-    fetchMock.mockResolvedValue(
-      jsonResponse(409, "that approval is no longer pending"),
-    );
+    fetchMock.mockResolvedValue(jsonResponse(409, "that approval is no longer pending"));
     render(<PaneApprovals sessionId="s-1" approvals={[makeApproval()]} />);
 
     fireEvent.click(screen.getByRole("button", { name: /Allow/ }));
 
-    expect((await screen.findByTestId("pane-approval-error")).textContent).toBe(
-      "that approval is no longer pending",
-    );
+    expect((await screen.findByTestId("pane-approval-error")).textContent).toBe("that approval is no longer pending");
     expect(screen.getByTestId("pane-approval")).toBeTruthy();
-    expect(
-      (screen.getByRole("button", { name: /Allow/ }) as HTMLButtonElement)
-        .disabled,
-    ).toBe(false);
+    expect((screen.getByRole("button", { name: /Allow/ }) as HTMLButtonElement).disabled).toBe(false);
   });
 
   it("drops a card whose prompt the daemon no longer holds", async () => {
@@ -117,26 +91,17 @@ describe("PaneApprovals", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /Allow/ }));
 
-    await waitFor(() =>
-      expect(screen.queryByTestId("pane-approval")).toBeNull(),
-    );
+    await waitFor(() => expect(screen.queryByTestId("pane-approval")).toBeNull());
     expect(screen.queryByTestId("pane-approval-error")).toBeNull();
   });
 
   it("shows the API's message rather than its JSON body", async () => {
-    fetchMock.mockResolvedValue(
-      jsonResponse(
-        403,
-        '{"error":"read_only","message":"Server is in read-only mode"}',
-      ),
-    );
+    fetchMock.mockResolvedValue(jsonResponse(403, '{"error":"read_only","message":"Server is in read-only mode"}'));
     render(<PaneApprovals sessionId="s-1" approvals={[makeApproval()]} />);
 
     fireEvent.click(screen.getByRole("button", { name: /Allow/ }));
 
-    expect((await screen.findByTestId("pane-approval-error")).textContent).toBe(
-      "Server is in read-only mode",
-    );
+    expect((await screen.findByTestId("pane-approval-error")).textContent).toBe("Server is in read-only mode");
   });
 
   it("turns a wake failure into a retry for that choice and preserves it across refresh", async () => {
@@ -147,47 +112,31 @@ describe("PaneApprovals", () => {
         { "AoE-Error-Code": "approval_wake_failed" },
       ),
     );
-    const { rerender } = render(
-      <PaneApprovals sessionId="s-1" approvals={[makeApproval()]} />,
-    );
+    const { rerender } = render(<PaneApprovals sessionId="s-1" approvals={[makeApproval()]} />);
 
     fireEvent.click(screen.getByRole("button", { name: /Allow/ }));
 
-    expect(
-      (await screen.findByTestId("pane-approval-error")).textContent,
-    ).toContain("not woken");
+    expect((await screen.findByTestId("pane-approval-error")).textContent).toContain("not woken");
     expect(screen.getByRole("button", { name: /Retry Allow/ })).toBeTruthy();
     expect(screen.queryByRole("button", { name: /^Deny$/ })).toBeNull();
     expect(screen.queryByRole("button", { name: /^Allow$/ })).toBeNull();
 
     // The broker's next row names the accepted decision and its retry state.
-    rerender(
-      <PaneApprovals
-        sessionId="s-1"
-        approvals={[makeApproval({ accepted_decision: "Allow", retry: true })]}
-      />,
-    );
+    rerender(<PaneApprovals sessionId="s-1" approvals={[makeApproval({ accepted_decision: "Allow", retry: true })]} />);
     expect(screen.getByRole("button", { name: /Retry Allow/ })).toBeTruthy();
     expect(screen.queryByRole("button", { name: /^Deny$/ })).toBeNull();
 
     fetchMock.mockResolvedValueOnce(jsonResponse(204));
     fireEvent.click(screen.getByRole("button", { name: /Retry Allow/ }));
 
-    await waitFor(() =>
-      expect(screen.queryByTestId("pane-approval")).toBeNull(),
-    );
+    await waitFor(() => expect(screen.queryByTestId("pane-approval")).toBeNull());
     expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({
       decision: "Allow",
     });
   });
 
   it("draws only a retry for a published accepted choice", () => {
-    render(
-      <PaneApprovals
-        sessionId="s-1"
-        approvals={[makeApproval({ accepted_decision: "Deny", retry: true })]}
-      />,
-    );
+    render(<PaneApprovals sessionId="s-1" approvals={[makeApproval({ accepted_decision: "Deny", retry: true })]} />);
 
     expect(screen.getByRole("button", { name: /Retry Deny/ })).toBeTruthy();
     expect(screen.queryByRole("button", { name: /^Allow$/ })).toBeNull();
@@ -195,43 +144,26 @@ describe("PaneApprovals", () => {
   });
 
   it("re-enables the card when the answer is not confirmed", async () => {
-    fetchMock.mockRejectedValue(
-      new DOMException("The operation timed out.", "TimeoutError"),
-    );
+    fetchMock.mockRejectedValue(new DOMException("The operation timed out.", "TimeoutError"));
     render(<PaneApprovals sessionId="s-1" approvals={[makeApproval()]} />);
 
     fireEvent.click(screen.getByRole("button", { name: /Allow/ }));
 
-    expect(
-      (await screen.findByTestId("pane-approval-error")).textContent,
-    ).toContain("not confirmed");
-    expect(
-      (screen.getByRole("button", { name: /Allow/ }) as HTMLButtonElement)
-        .disabled,
-    ).toBe(false);
+    expect((await screen.findByTestId("pane-approval-error")).textContent).toContain("not confirmed");
+    expect((screen.getByRole("button", { name: /Allow/ }) as HTMLButtonElement).disabled).toBe(false);
   });
 
   it("refuses to answer on a read-only server", () => {
-    render(
-      <PaneApprovals sessionId="s-1" approvals={[makeApproval()]} readOnly />,
-    );
+    render(<PaneApprovals sessionId="s-1" approvals={[makeApproval()]} readOnly />);
 
-    expect(
-      (screen.getByRole("button", { name: /Allow/ }) as HTMLButtonElement)
-        .disabled,
-    ).toBe(true);
-    expect(
-      (screen.getByRole("button", { name: /Deny/ }) as HTMLButtonElement)
-        .disabled,
-    ).toBe(true);
+    expect((screen.getByRole("button", { name: /Allow/ }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: /Deny/ }) as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByText("The server is read-only.")).toBeTruthy();
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("renders nothing without a published approval", () => {
-    const { container } = render(
-      <PaneApprovals sessionId="s-1" approvals={[]} />,
-    );
+    const { container } = render(<PaneApprovals sessionId="s-1" approvals={[]} />);
     expect(container.firstChild).toBeNull();
   });
 
