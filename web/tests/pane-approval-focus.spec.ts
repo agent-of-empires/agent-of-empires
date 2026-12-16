@@ -30,6 +30,7 @@ async function openPaneCards(
   page: Page,
   approvals: unknown[],
   hold?: Promise<void>,
+  onRequest?: () => void,
 ) {
   await page.addInitScript(() =>
     localStorage.setItem("aoe-web-surface-preference", "structured"),
@@ -43,6 +44,7 @@ async function openPaneCards(
     r.fulfill({ json: SURFACES }),
   );
   await page.route("**/api/sessions/*/acp/approvals/*", async (r) => {
+    onRequest?.();
     await hold;
     await r.fulfill({ status: 204 });
   });
@@ -89,17 +91,28 @@ test("focus moved elsewhere while the answer is in flight stays there", async ({
 }) => {
   let release!: () => void;
   const hold = new Promise<void>((resolve) => (release = resolve));
-  await openPaneCards(page, [paneApproval("pane-held", "Allow edit?")], hold);
+  let requestStarted!: () => void;
+  const started = new Promise<void>((resolve) => (requestStarted = resolve));
+  await openPaneCards(
+    page,
+    [paneApproval("pane-held", "Allow edit?")],
+    hold,
+    requestStarted,
+  );
   const card = page.getByTestId("pane-approval");
   const allow = card.getByRole("button", { name: "Allow", exact: true });
   await allow.focus();
   await allow.click();
+  await started;
+  await expect(card).toBeVisible();
+
   await page.evaluate(() => {
     const elsewhere = document.createElement("button");
     elsewhere.id = "elsewhere";
     document.body.appendChild(elsewhere);
     elsewhere.focus();
   });
+  await expect(page.locator("#elsewhere")).toBeFocused();
 
   release();
 
