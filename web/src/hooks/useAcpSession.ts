@@ -218,13 +218,13 @@ function notifyQueueClears(): void {
   for (const listener of queueClearListeners) listener();
 }
 
-/** A caller waiting on one queued prompt learns when the user removes it. `null` means the
- *  whole queue was cleared. Only a confirmed removal is reported: a drain also takes the row
- *  away, and its transcript echo follows. */
-const queueDropListeners = new Map<string, Set<(promptId: string | null) => void>>();
+/** A caller waiting on queued prompts learns which rows the user removed or cleared. Only a
+ *  confirmed removal is reported: a drain also takes the row away, and its transcript echo
+ *  follows. */
+const queueDropListeners = new Map<string, Set<(promptIds: ReadonlySet<string>) => void>>();
 
-export function subscribeQueueDrops(sessionId: string, listener: (promptId: string | null) => void): () => void {
-  const listeners = queueDropListeners.get(sessionId) ?? new Set<(promptId: string | null) => void>();
+export function subscribeQueueDrops(sessionId: string, listener: (promptIds: ReadonlySet<string>) => void): () => void {
+  const listeners = queueDropListeners.get(sessionId) ?? new Set<(promptIds: ReadonlySet<string>) => void>();
   queueDropListeners.set(sessionId, listeners.add(listener));
   return () => {
     listeners.delete(listener);
@@ -232,8 +232,9 @@ export function subscribeQueueDrops(sessionId: string, listener: (promptId: stri
   };
 }
 
-function notifyQueueDrop(sessionId: string, promptId: string | null): void {
-  for (const listener of queueDropListeners.get(sessionId) ?? []) listener(promptId);
+function notifyQueueDrop(sessionId: string, promptIds: Iterable<string>): void {
+  const dropped = new Set(promptIds);
+  for (const listener of queueDropListeners.get(sessionId) ?? []) listener(dropped);
 }
 
 function admissionOrder(sessionId: string): QueueAdmissionOrder {
@@ -377,7 +378,7 @@ function startQueueClear(sessionId: string, visibleIds: readonly string[], refre
     // Drop stale server rows before re-listing, but keep paused local drafts.
     flushSync(() => dispatchQueueAction(sessionId, { kind: "clear_queue", ids, keepPending: true }));
     finish();
-    notifyQueueDrop(sessionId, null);
+    notifyQueueDrop(sessionId, ids);
   };
   const clear = { ids, deferred, state: "pending" as QueueClearState, allowAdmission, resume };
   order.clear = clear;
@@ -416,7 +417,7 @@ function startQueueClear(sessionId: string, visibleIds: readonly string[], refre
         if (posting && ids.has(posting.id)) posting.controller.abort();
         flushSync(() => dispatchQueueAction(sessionId, { kind: "clear_queue", ids }));
         finish();
-        notifyQueueDrop(sessionId, null);
+        notifyQueueDrop(sessionId, ids);
       } else {
         releasePause?.();
         deferLocal(false);
@@ -1064,13 +1065,13 @@ export function useAcpSession(
       if (!held) dispatch({ kind: "dequeue_prompt", id });
       if (!sessionId) return;
       if (queueAdmissionOrder.get(sessionId)?.waiting.delete(id)) {
-        notifyQueueDrop(sessionId, id);
+        notifyQueueDrop(sessionId, [id]);
         return;
       }
       markQueuedRemoved(sessionId, [id]);
       bumpQueueMutations();
       const write = removeServerQueuedPrompt(sessionId, id).then((removed) => {
-        if (removed) notifyQueueDrop(sessionId, id);
+        if (removed) notifyQueueDrop(sessionId, [id]);
         if (!held) return;
         if (removed) {
           dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id });

@@ -4231,22 +4231,24 @@ describe("server queue", () => {
     hook.unmount();
   });
 
-  it("reports a confirmed removal and a clear to a caller waiting on the queue", async () => {
+  it("reports a confirmed removal and only the cleared ids to a caller waiting on the queue", async () => {
     const id = "sess-queue-drops";
     serverQueue.set("q1", row("q1", "first"));
     serverQueue.set("q2", row("q2", "second"));
-    const dropped: Array<string | null> = [];
-    const unsubscribe = subscribeQueueDrops(id, (promptId) => dropped.push(promptId));
+    serverQueue.set("q3", row("q3", "kept"));
+    const dropped: string[][] = [];
+    const unsubscribe = subscribeQueueDrops(id, (promptIds) => dropped.push([...promptIds]));
     const hook = await openSession(id);
     await waitFor(() =>
-      expect(hook.result.current.state.queuedPrompts.map((q) => q.text)).toEqual(["first", "second"]),
+      expect(hook.result.current.state.queuedPrompts.map((q) => q.text)).toEqual(["first", "second", "kept"]),
     );
 
     act(() => hook.result.current.removeQueuedPrompt("q1"));
-    await waitFor(() => expect(dropped).toEqual(["q1"]));
+    await waitFor(() => expect(dropped).toEqual([["q1"]]));
 
     act(() => hook.result.current.clearQueue(["q2"]));
-    await waitFor(() => expect(dropped).toEqual(["q1", null]));
+    await waitFor(() => expect(dropped).toEqual([["q1"], ["q2"]]));
+    expect(serverQueue.has("q3")).toBe(true);
     unsubscribe();
     hook.unmount();
   });

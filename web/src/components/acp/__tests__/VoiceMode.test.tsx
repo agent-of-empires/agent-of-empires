@@ -28,13 +28,13 @@ let recognition: FakeRecognition | null = null;
 const spoken: Array<{ text: string; onend?: () => void }> = [];
 
 /** Queue removals this panel subscribed to, so a test can report the user's remove. */
-const drops = new Map<string, (promptId: string | null) => void>();
+const drops = new Map<string, (promptIds: ReadonlySet<string>) => void>();
 
 vi.mock("../../../hooks/useAcpSession", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../../hooks/useAcpSession")>();
   return {
     ...actual,
-    subscribeQueueDrops: (sessionId: string, listener: (promptId: string | null) => void) => {
+    subscribeQueueDrops: (sessionId: string, listener: (promptIds: ReadonlySet<string>) => void) => {
       drops.set(sessionId, listener);
       return () => drops.delete(sessionId);
     },
@@ -446,10 +446,25 @@ describe("VoiceMode", () => {
     });
     rerender(<VoiceMode {...props({ onSend })} />);
 
-    act(() => drops.get("s1")?.("u1"));
+    act(() => drops.get("s1")?.(new Set(["u1"])));
 
     expect(screen.getByText("The queued command was removed, so voice mode stopped.")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Close" })).toBeTruthy();
+  });
+
+  it("keeps waiting when a clear removes other queued commands", async () => {
+    const onSend = acceptsAs("u1", true);
+    const { rerender } = render(<VoiceMode {...props({ onSend })} />);
+    speakResult("new task", true);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    });
+    rerender(<VoiceMode {...props({ onSend })} />);
+
+    act(() => drops.get("s1")?.(new Set(["q9"])));
+
+    expect(screen.getByText("Waiting for the agent to finish the turn.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Close" })).toBeNull();
   });
 
   it("stops listening and explains a blocked microphone", () => {

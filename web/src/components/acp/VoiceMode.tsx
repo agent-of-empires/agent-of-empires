@@ -475,8 +475,8 @@ export function VoiceMode({
   // confirmed removal is reported: a drain also takes the row away, and its echo follows.
   useEffect(() => {
     if (state.phase !== "waiting" || !sent) return;
-    return subscribeQueueDrops(sessionId, (droppedId) => {
-      if (droppedId !== null && droppedId !== sent.promptId) return;
+    return subscribeQueueDrops(sessionId, (droppedIds) => {
+      if (!droppedIds.has(sent.promptId)) return;
       if (landedRef.current) return;
       applyRef.current({ kind: "error", message: COMMAND_REMOVED });
     });
