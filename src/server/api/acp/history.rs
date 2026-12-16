@@ -1300,16 +1300,13 @@ done
             .collect()
     }
 
-    fn page_seq_range(
-        cursor: Cursor,
-        limit: Option<u64>,
-        len: u64,
-    ) -> std::ops::RangeInclusive<u64> {
-        let limit = limit.unwrap_or(DEFAULT_REPLAY_PAGE as u64);
-        match cursor {
-            Cursor::Since(since) => since + 1..=(since + limit).min(len),
-            Cursor::Before(before) => before.saturating_sub(limit).max(1)..=(before - 1).min(len),
-        }
+    fn page_seqs(state: &AppState, id: &str, cursor: Cursor, limit: Option<u64>) -> Vec<u64> {
+        let limit = Some(limit.map_or(DEFAULT_REPLAY_PAGE, |l| l as usize));
+        let page = match cursor {
+            Cursor::Since(since) => state.acp_event_store.replay_page(id, since, limit),
+            Cursor::Before(before) => state.acp_event_store.replay_page_before(id, before, limit),
+        };
+        page.events.iter().map(|(seq, _)| *seq).collect()
     }
 
     fn assert_follows_fold(rows: &[TranscriptRow], fold: &TranscriptModel, context: &str) {
@@ -1502,13 +1499,13 @@ done
                             without_grouping(&without_empty_output(&expected)),
                             "{context}"
                         );
-                        let range = page_seq_range(cursor, limit, len);
+                        let seqs = page_seqs(&state, &id, cursor, limit);
                         let fold_empty_outputs: Vec<String> = empty_output_ids(fold.rows())
                             .into_iter()
                             .filter(|id| {
                                 id.strip_prefix("empty-")
                                     .and_then(|seq| seq.parse::<u64>().ok())
-                                    .is_some_and(|seq| range.contains(&seq))
+                                    .is_some_and(|seq| seqs.contains(&seq))
                             })
                             .collect();
                         assert_eq!(empty_output_ids(&rows), fold_empty_outputs, "{context}");
@@ -1702,7 +1699,6 @@ done
         ];
         for (label, events, expected) in cases {
             let log = numbered(events);
-            let len = log.len() as u64;
             let fold = folded(&log);
             let stopped_seq = log
                 .iter()
@@ -1728,7 +1724,7 @@ done
                 let context = format!("{label}: {cursor:?} limit {limit:?}");
                 let rows = rows_page(&state, &id, cursor, limit).await;
                 assert!(
-                    page_seq_range(cursor, limit, len).contains(&stopped_seq),
+                    page_seqs(&state, &id, cursor, limit).contains(&stopped_seq),
                     "{context}"
                 );
                 assert_eq!(empty_output_ids(&rows), want, "{context}");
