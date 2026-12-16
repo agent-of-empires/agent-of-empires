@@ -654,6 +654,7 @@ fn project_form_agents(view: &mut HomeView) -> Vec<String> {
 fn switching_profile_changes_the_agents_new_session_and_the_project_form_offer() {
     let temp = TempDir::new().unwrap();
     let _guard = setup_test_home(&temp);
+    let _unset = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR"]);
     for (profile, agent) in [("alpha", "alpha-agent"), ("beta", "beta-agent")] {
         crate::session::create_profile(profile).unwrap();
         crate::session::test_support::declare_profile_agents(profile, &[agent], None);

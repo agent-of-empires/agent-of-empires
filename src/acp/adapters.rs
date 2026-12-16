@@ -187,8 +187,15 @@ pub fn is_bundled(binary: &str) -> bool {
     lookup(binary).is_some()
 }
 
-/// `$AOE_DATA_DIR/acp-worker/adapters`, the parent of every adapter prefix.
-pub fn bundled_adapters_dir(app_dir: &Path) -> PathBuf {
+/// `$AOE_DATA_DIR/acp-worker/adapter-versions`, the parent of every adapter's
+/// version dirs. Not `adapters`: an aoe up to 1.28 sharing the data dir replaces
+/// `adapters/<binary>` whole and knows no leases.
+fn bundled_adapters_dir(app_dir: &Path) -> PathBuf {
+    app_dir.join("acp-worker").join("adapter-versions")
+}
+
+/// Where aoe up to 1.28 installs each adapter, as a single unversioned `<binary>` dir.
+fn legacy_adapters_dir(app_dir: &Path) -> PathBuf {
     app_dir.join("acp-worker").join("adapters")
 }
 
@@ -320,7 +327,7 @@ pub fn install(
     if installation_is_current(app_dir, binary) {
         return Ok(());
     }
-    sweep_stale(&bundled_adapters_dir(app_dir));
+    sweep_stale(&legacy_adapters_dir(app_dir));
     sweep_stale(&parent);
 
     // Build in a sibling temp dir, then publish by rename so readers never
@@ -406,7 +413,8 @@ pub fn install(
         let _ = std::fs::remove_dir_all(&tmp);
     })?;
     info!(target: "acp.adapters", adapter = binary, "installed");
-    remove_unused_versions(&parent, &final_dir, binary);
+    remove_unused_versions(&parent, &final_dir);
+    remove_legacy_install(app_dir, binary);
     Ok(())
 }
 
@@ -609,18 +617,11 @@ pub fn hold_version_lease(
     Ok(Some(lease))
 }
 
-/// Remove `binary`'s other versions that no runner holds, and the flat layout
-/// aoe used before versions, once no worker runs that adapter.
-fn remove_unused_versions(parent: &Path, current: &Path, binary: &str) {
+/// Remove the versions in `parent` other than `current` that no runner holds.
+fn remove_unused_versions(parent: &Path, current: &Path) {
     let Ok(entries) = std::fs::read_dir(parent) else {
         return;
     };
-    let legacy_in_use = || {
-        crate::process::worker_registry::list()
-            .map(|workers| workers.iter().any(|w| w.agent_name == binary))
-            .unwrap_or(true)
-    };
-    let mut legacy_checked = None;
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name();
@@ -628,36 +629,38 @@ fn remove_unused_versions(parent: &Path, current: &Path, binary: &str) {
         if path == current || name.starts_with(".tmp.") || name == ".install.lock" {
             continue;
         }
-        let is_version = path.join(DIGEST_FILE).is_file() || path.join(LEASE_FILE).is_file();
-        // Held through the removal, so no runner can lease the version midway.
-        let mut _held = None;
-        let removable = if is_version {
-            // Created if missing, so a runner that opens it next waits on this lock.
-            std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(path.join(LEASE_FILE))
-                .is_ok_and(|lease| {
-                    lease.try_lock().is_ok() && {
-                        _held = Some(lease);
-                        true
-                    }
-                })
-        } else {
-            !*legacy_checked.get_or_insert_with(legacy_in_use)
+        // Created if missing, so a runner that opens it next waits on this lock.
+        let Ok(lease) = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path.join(LEASE_FILE))
+        else {
+            continue;
         };
-        if !removable {
+        // Held through the removal, so no runner can lease the version midway.
+        if lease.try_lock().is_err() {
             continue;
         }
-        let removed = if path.is_dir() {
-            std::fs::remove_dir_all(&path)
-        } else {
-            std::fs::remove_file(&path)
-        };
-        if let Err(error) = removed {
+        if let Err(error) = std::fs::remove_dir_all(&path) {
             warn!(target: "acp.adapters", path = %path.display(), %error, "failed to remove an old adapter version");
         }
+    }
+}
+
+/// Remove the unversioned copy of `binary`, once no worker runs that adapter.
+fn remove_legacy_install(app_dir: &Path, binary: &str) {
+    let dir = legacy_adapters_dir(app_dir).join(binary);
+    let in_use = || {
+        crate::process::worker_registry::list()
+            .map(|workers| workers.iter().any(|w| w.agent_name == binary))
+            .unwrap_or(true)
+    };
+    if !dir.exists() || in_use() {
+        return;
+    }
+    if let Err(error) = std::fs::remove_dir_all(&dir) {
+        warn!(target: "acp.adapters", path = %dir.display(), %error, "failed to remove the unversioned adapter install");
     }
 }
 
@@ -902,11 +905,8 @@ mod tests {
             dir
         };
         let (current, leased, unused) = (version("current"), version("leased"), version("unused"));
-        let legacy = parent.join("node_modules");
         let staging = parent.join(".tmp.999");
-        for dir in [&legacy, &staging] {
-            std::fs::create_dir_all(dir).unwrap();
-        }
+        std::fs::create_dir_all(&staging).unwrap();
         let argv = [leased
             .join("node_modules/.bin")
             .join(binary)
@@ -922,13 +922,13 @@ mod tests {
             .unwrap()
             .expect("a runner leases its version");
 
-        remove_unused_versions(&parent, &current, binary);
+        remove_unused_versions(&parent, &current);
         sweep_stale(&parent);
         assert!(current.exists() && leased.exists() && staging.exists());
-        assert!(!unused.exists() && !legacy.exists());
+        assert!(!unused.exists());
 
         drop(lease);
-        remove_unused_versions(&parent, &current, binary);
+        remove_unused_versions(&parent, &current);
         assert!(!leased.exists());
         assert!(
             hold_version_lease(&app_dir, &argv).is_err(),
@@ -936,6 +936,59 @@ mod tests {
         );
         let outside = ["/usr/bin/claude-agent-acp".to_string()];
         assert!(hold_version_lease(&app_dir, &outside).unwrap().is_none());
+    }
+
+    /// aoe 1.28's `doctor --fix` renames `adapters/<binary>` away and deletes it without
+    /// taking a lease, so a leased version must live elsewhere.
+    #[test]
+    #[serial_test::serial]
+    fn a_legacy_install_never_replaces_a_leased_version() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let app_dir = crate::session::get_app_dir().unwrap();
+        let binary = "claude-agent-acp";
+        touch_bin(&app_dir, binary);
+        write_digest(&app_dir, binary);
+        let bin = bundled_adapter_bin(&app_dir, binary).unwrap();
+        let _lease = hold_version_lease(&app_dir, &[bin.to_string_lossy().into_owned()])
+            .unwrap()
+            .expect("a runner leases its version");
+
+        // Spelled out, not taken from the code under test: 1.28 hardcodes this path.
+        let legacy_root = app_dir.join("acp-worker/adapters");
+        let legacy = legacy_root.join(binary);
+        for pid in [1, 2] {
+            let staged = legacy_root.join(format!("{binary}.tmp.{pid}"));
+            std::fs::create_dir_all(staged.join("node_modules/.bin")).unwrap();
+            std::fs::write(staged.join(DIGEST_FILE), "1.28\n").unwrap();
+            if legacy.exists() {
+                let backup = legacy_root.join(format!("{binary}.old.{pid}"));
+                std::fs::rename(&legacy, &backup).unwrap();
+                std::fs::remove_dir_all(&backup).unwrap();
+            }
+            std::fs::rename(&staged, &legacy).unwrap();
+            assert!(bin.is_file(), "a running worker lost its files");
+            assert!(installation_is_current(&app_dir, binary));
+        }
+
+        let worker = crate::process::worker_registry::WorkerRecord::new(
+            "legacy-worker".into(),
+            std::process::id(),
+            app_dir.join("w.sock"),
+            binary.into(),
+            "claude".into(),
+            app_dir.clone(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+            None,
+        );
+        crate::process::worker_registry::save(&worker).unwrap();
+        remove_legacy_install(&app_dir, binary);
+        assert!(legacy.exists(), "a worker may still run from it");
+        crate::process::worker_registry::delete("legacy-worker").unwrap();
+        remove_legacy_install(&app_dir, binary);
+        assert!(!legacy.exists() && bin.is_file());
     }
 
     /// Every relative import reachable from an in-tree adapter's entry must be
