@@ -257,6 +257,33 @@ pub struct DetectionState {
     pub ended: bool,
 }
 
+/// The auto-start slot's claim while a Session's first turn is in delivery or running.
+/// Armed before the turn reaches the agent so a completion event can clear it, and
+/// cleared when delivery fails, the turn completes, the Session is stopped, or a
+/// terminal poll cannot classify the turn within [`FirstTurnHandoff::MAX_AGE`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FirstTurnHandoff {
+    /// Identity of the delivered `PendingInitialTurn`.
+    pub(crate) turn_key: String,
+    /// The turn reached the agent's publish/typing point.
+    pub(crate) delivered: bool,
+    /// The agent was observed working on the turn (`Running` or `Waiting`).
+    pub(crate) started: bool,
+    /// When delivery was recorded, used to bound a terminal turn the status poll
+    /// cannot classify.
+    pub(crate) delivered_at: Option<std::time::Instant>,
+}
+
+impl FirstTurnHandoff {
+    /// Bound for a delivered terminal turn whose completion polling cannot see.
+    pub(crate) const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+
+    pub(crate) fn expired(&self) -> bool {
+        self.delivered_at
+            .is_some_and(|at| at.elapsed() >= Self::MAX_AGE)
+    }
+}
+
 /// A turn queued for delivery once the (resumed) worker is live. See
 /// `Instance::pending_initial_turn`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -303,6 +330,22 @@ pub struct PendingInitialTurn {
 impl PendingInitialTurn {
     pub fn fresh_id() -> String {
         uuid::Uuid::new_v4().to_string()
+    }
+
+    /// A queued turn with nothing attached and no error. Tests build the record
+    /// through this, so a new field costs one line here and nothing elsewhere.
+    #[cfg(test)]
+    pub(crate) fn for_test(text: &str) -> Self {
+        Self {
+            text: text.to_string(),
+            attachments: Vec::new(),
+            synthesized: false,
+            error: None,
+            error_code: None,
+            id: Self::fresh_id(),
+            origin: crate::daemon::PromptOrigin::Unknown,
+            origin_session: None,
+        }
     }
 
     /// Stable across reloads: `id`, or for a row written before it existed, a key
@@ -787,6 +830,14 @@ pub struct Instance {
     /// be (`Running`, `Error`, ...); never persisted.
     #[serde(skip)]
     pub(crate) plugin_revival_pending: bool,
+
+    /// The first turn delivered to the agent, held until its completion is observed.
+    #[serde(skip)]
+    pub(crate) first_turn_handoff: Option<FirstTurnHandoff>,
+    /// Snapshot of `first_turn_handoff` seeded before a poll, so the merge accepts
+    /// poll updates only for the same claim.
+    #[serde(skip)]
+    pub(crate) first_turn_handoff_baseline: Option<FirstTurnHandoff>,
 
     /// A turn persisted with the session and not yet delivered to the agent:
     /// either the initial prompt from session create (#2897), or a
