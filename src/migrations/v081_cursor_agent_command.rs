@@ -22,20 +22,22 @@ const TOOL: &str = "cursor";
 const RETIRED: &str = "agent";
 const BINARY: &str = "cursor-agent";
 
-/// What a saved command that runs `agent` becomes: the default (empty) for the bare name, else the same
-/// command on Cursor's binary, after any literal `NAME=value` before it. None for any other command.
+/// What a saved command that runs `agent`, in any quoting, becomes: the default (empty) for the bare name,
+/// else the same command on Cursor's binary, after any literal `NAME=value` before it. None for any other
+/// command.
 fn renamed(command: &str) -> Option<String> {
-    if command == RETIRED {
-        return Some(String::new());
-    }
     let mut at = 0;
     loop {
         let rest = command[at..].trim_start();
         let start = command.len() - rest.len();
         let word = literal_word(rest)?;
         let end = start + word.len();
-        if word == RETIRED {
-            return Some(format!("{}{BINARY}{}", &command[..start], &command[end..]));
+        if shell_words::split(word).is_ok_and(|words| words == [RETIRED]) {
+            return Some(if command.trim() == word {
+                String::new()
+            } else {
+                format!("{}{BINARY}{}", &command[..start], &command[end..])
+            });
         }
         let (name, _) = word.split_once('=')?;
         let assigns = !name.starts_with(|c: char| c.is_ascii_digit())
@@ -161,7 +163,25 @@ mod tests {
     fn renames_only_a_saved_command_that_runs_agent() {
         for (command, want) in [
             ("agent", Some("")),
+            (" agent ", Some("")),
+            ("\"agent\"", Some("")),
             ("agent --model x", Some("cursor-agent --model x")),
+            ("'agent' --model x", Some("cursor-agent --model x")),
+            (
+                "\"agent\" --model 'a b'",
+                Some("cursor-agent --model 'a b'"),
+            ),
+            ("\\agent --force", Some("cursor-agent --force")),
+            (
+                "KEY='a b' \"agent\" --model x",
+                Some("KEY='a b' cursor-agent --model x"),
+            ),
+            ("'agent --model x'", None),
+            ("\"\\agent\" --model x", None),
+            ("'agent", None),
+            ("'KEY=a' agent", None),
+            ("env agent --model x", None),
+            ("~/.local/bin/agent --model x", None),
             (
                 "  agent  --model 'a b'",
                 Some("  cursor-agent  --model 'a b'"),
