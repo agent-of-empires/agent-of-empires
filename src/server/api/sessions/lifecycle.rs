@@ -2573,10 +2573,18 @@ pub async fn start_session(
             "An epoch is required for guarded Terminal start",
         );
     }
+    let mut expected_terminal_profile = None;
+    let body = body.map(|body| {
+        body.map(|Json(request)| {
+            expected_terminal_profile = request.expected_terminal_profile;
+            Json(request.start)
+        })
+    });
     Box::pin(prepare_agent_session_inner(
         state,
         id,
         body,
+        expected_terminal_profile,
         AgentPreparation::Start,
         None,
         None,
@@ -3632,14 +3640,8 @@ pub(super) async fn prepare_agent_session(
     Box::pin(prepare_agent_session_inner(
         state,
         id,
-        body.map(|body| {
-            body.map(|Json(start)| {
-                Json(crate::daemon::StartSessionRequest {
-                    start,
-                    expected_terminal_profile: None,
-                })
-            })
-        }),
+        body,
+        None,
         preparation,
         restart,
         None,
@@ -3730,6 +3732,7 @@ pub(super) async fn failover_account_swap_with(
         state.clone(),
         id.to_owned(),
         Ok(None),
+        None,
         AgentPreparation::Restart,
         Some(Arc::new(crate::daemon::RestartSessionBody {
             tool: Some(tool.to_owned()),
@@ -3870,6 +3873,7 @@ pub(crate) async fn recovery_restart(
         state,
         id,
         Ok(None),
+        None,
         AgentPreparation::Restart,
         Some(Arc::new(crate::daemon::RestartSessionBody {
             bound_hooks: true,
@@ -3928,9 +3932,10 @@ async fn prepare_agent_session_inner(
     state: Arc<AppState>,
     id: String,
     body: Result<
-        Option<Json<crate::daemon::StartSessionRequest>>,
+        Option<Json<crate::daemon::StartSessionBody>>,
         axum::extract::rejection::JsonRejection,
     >,
+    expected_terminal_profile: Option<String>,
     preparation: AgentPreparation,
     restart: Option<Arc<crate::daemon::RestartSessionBody>>,
     expected_generation: Option<u64>,
@@ -4064,7 +4069,7 @@ async fn prepare_agent_session_inner(
     if let Err(error) = check_terminal_start_target(
         &instance,
         &instance.source_profile,
-        body.expected_terminal_profile.as_deref(),
+        expected_terminal_profile.as_deref(),
     ) {
         return lifecycle_rejection(&state, &error.into())
             .unwrap_or_else(|| StatusCode::CONFLICT.into_response());
@@ -4189,7 +4194,7 @@ async fn prepare_agent_session_inner(
     let size = restart
         .as_ref()
         .and_then(|body| body.size.as_ref())
-        .or(body.start.size.as_ref())
+        .or(body.size.as_ref())
         .map(|size| (size.cols.get(), size.rows.get()));
     let expected_restart_generation = (instance.is_structured() && restart.is_some())
         .then_some(instance.lifecycle_generation)
@@ -4425,12 +4430,12 @@ async fn prepare_agent_session_inner(
                     .into_iter()
                     .find(|row| row.id == instance.id)
                     .ok_or(LifecycleTargetError::Missing)?;
-                if body.expected_terminal_profile.is_some() {
+                if expected_terminal_profile.is_some() {
                     snapshot.ensure_startable()?;
                     check_terminal_start_target(
                         &snapshot,
                         &profile,
-                        body.expected_terminal_profile.as_deref(),
+                        expected_terminal_profile.as_deref(),
                     )?;
                 }
                 let observed = if !snapshot.is_structured()
@@ -4455,7 +4460,7 @@ async fn prepare_agent_session_inner(
                             check_terminal_start_target(
                                 &current,
                                 &profile,
-                                body.expected_terminal_profile.as_deref(),
+                                expected_terminal_profile.as_deref(),
                             )?;
                             check_preparation_observation(&current, &snapshot)?;
                             anyhow::ensure!(
@@ -4510,11 +4515,7 @@ async fn prepare_agent_session_inner(
                     );
                 }
                 check_agent_preparation_row(row, now)?;
-                check_terminal_start_target(
-                    row,
-                    &profile,
-                    body.expected_terminal_profile.as_deref(),
-                )?;
+                check_terminal_start_target(row, &profile, expected_terminal_profile.as_deref())?;
                 if preparation == AgentPreparation::Start {
                     anyhow::ensure!(
                         row.is_structured() == instance.is_structured(),
