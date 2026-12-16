@@ -119,6 +119,28 @@ async function flush() {
 }
 
 describe("toolbar and send", () => {
+  it("opens voice mode from the microphone only where the browser can listen", () => {
+    const onOpenVoice = vi.fn();
+    // jsdom has no Web Speech API, so the microphone needs one to appear.
+    const globals = window as unknown as { SpeechRecognition?: unknown };
+    globals.SpeechRecognition = function () {};
+    try {
+      const { unmount } = render(<Harness onOpenVoice={onOpenVoice} />);
+      fireEvent.click(screen.getByRole("button", { name: "Voice mode" }));
+      expect(onOpenVoice).toHaveBeenCalledTimes(1);
+      unmount();
+
+      render(<Harness />);
+      expect(screen.queryByRole("button", { name: "Voice mode" })).toBeNull();
+      cleanup();
+    } finally {
+      delete globals.SpeechRecognition;
+    }
+
+    render(<Harness onOpenVoice={onOpenVoice} />);
+    expect(screen.queryByRole("button", { name: "Voice mode" })).toBeNull();
+  });
+
   it("enables Send only for non-whitespace text", () => {
     const { textarea } = mount();
     const send = screen.getByRole("button", { name: "Send message" }) as HTMLButtonElement;
@@ -209,7 +231,7 @@ describe("toolbar and send", () => {
         fireEvent(window, new Event("pagehide"));
       } else {
         rerender(<Harness {...props} queueClearState="unconfirmed" />);
-        expect(screen.getByText(/Clear all is unconfirmed/).closest('[role="status"]')).not.toBeNull();
+        expect(screen.getByText(/Clear is unconfirmed/).closest('[role="status"]')).not.toBeNull();
         fireEvent.submit(textarea().form!);
       }
 

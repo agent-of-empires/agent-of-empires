@@ -307,11 +307,6 @@ const requestCases: RequestCase[] = [
     { body: { text: "edited" }, result: "saved" },
   ],
   ["DELETE /api/sessions/a%2Fb/queue/c%20d", () => api.removeServerQueuedPrompt("a/b", "c d"), { result: true }],
-  [
-    "DELETE /api/sessions/s1/queue",
-    () => api.clearServerQueue("s1"),
-    { respond: new Response(null, { status: 204 }), result: "cleared" },
-  ],
   ["GET /api/devices", () => api.fetchDevices()],
   ["DELETE /api/login/sessions/sess%2F1", () => api.revokeDevice("sess/1"), { result: true }],
   ["POST /api/login/logout-all", () => api.signOutAllDevices(), { result: true }],
@@ -987,7 +982,7 @@ const failureCases: [string, () => Promise<unknown>, unknown][] = [
     { required: false, authenticated: true, elevated: true, elevated_until_secs: null },
   ],
   ["verifyToken", () => api.verifyToken(), false],
-  ["enqueueServerPrompt", () => api.enqueueServerPrompt("s1", { id: "q", text: "t" }), null],
+  ["enqueueServerPrompt", () => api.enqueueServerPrompt("s1", { id: "q", text: "t" }), "unconfirmed"],
   ["listServerQueue", () => api.listServerQueue("s1"), null],
   ["renameSession", () => api.renameSession("s1", "x"), { ok: false }],
   ["smartRenameSession", () => api.smartRenameSession("s1"), { ok: false }],
@@ -1008,6 +1003,69 @@ describe("failure fallbacks", () => {
     expect(await call()).toEqual(fallback);
     offline();
     expect(await call()).toEqual(fallback);
+  });
+});
+
+describe("queue Clear receipts", () => {
+  const refusal = () => new Response(null, { status: 500, headers: { "AoE-Error-Code": "queue_clear_not_saved" } });
+
+  it("keeps the Clear deadline off queue uploads", async () => {
+    fetchSpy.mockResolvedValueOnce(json({ id: "q1" }));
+    await api.enqueueServerPrompt("s1", {
+      id: "q1",
+      text: "upload",
+      attachments: [{ kind: "image", mimeType: "image/png", dataB64: "AA==" }],
+    });
+    expect(lastCall().init?.signal).toBeUndefined();
+  });
+
+  it("sends an explicit scope to the encoded queue URL in a single write", async () => {
+    fetchSpy.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    expect(await api.clearServerQueue("a/b", ["q/1", "q 2"])).toBe("accepted");
+    expect(fetchSpy).toHaveBeenCalledExactlyOnceWith(
+      "/api/sessions/a%2Fb/queue",
+      expect.objectContaining({
+        method: "PATCH",
+        signal: expect.any(AbortSignal),
+      }),
+    );
+    expect(bodyOf(lastCall().init)).toEqual({ remove_ids: ["q/1", "q 2"] });
+  });
+
+  it("cannot invoke legacy bulk Clear when the backend changes before the write", async () => {
+    const rows = ["selected", "hidden"];
+    fetchSpy.mockImplementation(async (_url, init) => {
+      if (init?.method === "HEAD") return new Response(null, { headers: { "AoE-Queue-Clear-Scope": "ids" } });
+      if (init?.method === "DELETE") {
+        rows.length = 0;
+        return new Response(null, { status: 204 });
+      }
+      return new Response(null, { status: 405 });
+    });
+    const result = await api.clearServerQueue("s1", ["selected"]);
+    expect(rows).toEqual(["selected", "hidden"]);
+    expect(result).toBe("unsupported");
+  });
+
+  it("reports an explicit rollback without a transport retry", async () => {
+    fetchSpy.mockResolvedValueOnce(refusal());
+    expect(await api.clearServerQueue("s1", ["q1"])).toBe("refused");
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["accepted", () => new Response(null, { status: 204 })],
+    ["unconfirmed", refusal],
+  ])("reports %s after a lost receipt and a retry of the original scope", async (expected, secondResponse) => {
+    offline().mockResolvedValueOnce(secondResponse());
+    const ids = ["q1"];
+    const clear = api.clearServerQueue("s1", ids);
+    ids.push("q2");
+    expect(await clear).toBe(expected);
+    expect(fetchSpy.mock.calls.map(([, init]) => [init?.method, bodyOf(init)])).toEqual([
+      ["PATCH", { remove_ids: ["q1"] }],
+      ["PATCH", { remove_ids: ["q1"] }],
+    ]);
   });
 });
 
@@ -1476,40 +1534,6 @@ describe("installAcpAgent", () => {
   ])("throws on %s", async (_name, response, message) => {
     fetchSpy.mockResolvedValueOnce(response);
     await expect(api.installAcpAgent("s-1")).rejects.toThrow(message);
-  });
-});
-
-describe("installAgentAdapter", () => {
-  it.each([
-    ["success", json({ agent: "claude", adapter: "claude-agent-acp" }), null],
-    [
-      "passphrase",
-      json({ error: "elevation_required" }, 403),
-      { message: "Confirm your passphrase, then install again.", retry: true },
-    ],
-    ["refusal", json({ error: "not_installable", message: "Can't." }, 400), { message: "Can't.", retry: false }],
-    ["silent refusal", new Response("", { status: 500 }), { message: "Server returned 500", retry: false }],
-    [
-      "failed npm run",
-      json({ error: "install_failed", message: "npm ci failed." }, 500),
-      { message: "npm ci failed.", retry: true },
-    ],
-    ["proxy timeout", new Response("", { status: 524 }), { message: "Server returned 524", retry: true }],
-    // The code decides, so the form offers the command to run by hand.
-    [
-      "failed Node download",
-      json({ error: "node_download_failed", message: "Couldn't download Node: fetch." }, 502),
-      { message: "Couldn't download Node: fetch.", retry: false },
-    ],
-    [
-      "stalled download or npm run",
-      json({ error: "install_timeout", message: "`npm ci` did not finish within 180s." }, 504),
-      { message: "`npm ci` did not finish within 180s.", retry: true },
-    ],
-  ])("maps %s", async (_name, response, expected) => {
-    fetchSpy.mockResolvedValueOnce(response);
-    expect(await api.installAgentAdapter("my agent")).toEqual(expected);
-    expect(lastCall()).toMatchObject({ url: "/api/acp/agents/my%20agent/install", init: { method: "POST" } });
   });
 });
 
@@ -2178,6 +2202,31 @@ it.each([
   [undefined, false],
 ])("isDebugBuild(%o) is %s", (about, expected) => {
   expect(api.isDebugBuild(about as ServerAbout | null | undefined)).toBe(expected);
+});
+
+it("an extension answer the Daemon never confirms counts as failed", { timeout: 1000 }, async () => {
+  const stalls = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(stalls.signal);
+  try {
+    fetchSpy.mockImplementation(
+      (_, init) =>
+        new Promise((_resolve, reject) => init?.signal?.addEventListener("abort", () => reject(new Error("timeout")))),
+    );
+    const answer = api.decideAgentExtension({
+      plugin_id: "acme.omp",
+      plugin_version: "1.0.0",
+      tool: "claude",
+      profile: "",
+      path: "/tmp/proj",
+      targets: [],
+      action: "skip",
+    });
+    expect(timeout).toHaveBeenCalledWith(api.WRITE_RECEIPT_DEADLINE_MS);
+    stalls.abort();
+    expect(await answer).toMatchObject({ ok: false });
+  } finally {
+    timeout.mockRestore();
+  }
 });
 
 describe("profile settings write guard", () => {

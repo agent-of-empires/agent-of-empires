@@ -4,6 +4,7 @@ pub(super) use super::AppState;
 
 use axum::{http::StatusCode, response::Response};
 mod acp;
+mod agent_extensions;
 pub(crate) use acp::{submit_prompt, PromptSubmission, PromptSubmitError, PromptSubmitted};
 mod client_log;
 mod file_provenance;
@@ -35,10 +36,9 @@ pub use acp::{
     acp_attachment, acp_cancel, acp_cancel_subagent, acp_cancel_turn, acp_context_primer,
     acp_disable, acp_enable, acp_files, acp_force_end_turn, acp_prompt, acp_prompt_diff_comments,
     acp_replay, acp_set_config_option, acp_set_mode, acp_task_output, acp_terminal_check,
-    acp_worker_log, agent_install_info, apply_quickstart, get_option_catalog, install_adapter,
-    install_agent, list_acp_agents, list_importable_sessions, resolve_approval,
-    resolve_elicitation, restart_acp, shutdown_acp, spawn_acp, switch_acp_agent,
-    switch_acp_provider,
+    acp_worker_log, agent_install_info, apply_quickstart, get_option_catalog, install_agent,
+    list_acp_agents, list_importable_sessions, resolve_approval, resolve_elicitation, restart_acp,
+    shutdown_acp, spawn_acp, switch_acp_agent, switch_acp_provider,
 };
 pub(crate) use acp::{
     publish_startup_error_if_current, publish_startup_error_with_cause_if_current,
@@ -47,6 +47,7 @@ pub(crate) use acp::{
 
 pub use queue::{queue_clear, queue_edit, queue_enqueue, queue_list, queue_remove};
 
+pub use agent_extensions::{agent_extension_offer, decide_agent_extension};
 pub use client_log::post_client_log;
 pub use git::{is_git_repo, list_branches, list_worktrees};
 pub use groups::{collapse_group, create_group, delete_group, move_group, reorder};
@@ -758,6 +759,11 @@ mod tests {
             ],
         ),
         (
+            "agent_extensions.rs",
+            include_str!("agent_extensions.rs"),
+            &["decide_agent_extension"],
+        ),
+        (
             "plugins.rs",
             include_str!("plugins.rs"),
             &[
@@ -824,7 +830,7 @@ mod tests {
         (
             "acp/install.rs",
             include_str!("acp/install.rs"),
-            &["install_adapter", "install_agent"],
+            &["install_agent"],
         ),
     ];
 
@@ -2137,6 +2143,7 @@ mod tests {
             ("POST", "/api/sessions/missing/acp/config-option"),
             ("POST", "/api/sessions/missing/acp/disable"),
             ("POST", "/api/sessions/missing/queue"),
+            ("PATCH", "/api/sessions/missing/queue"),
             ("PATCH", "/api/sessions/missing/queue/p1"),
             ("POST", "/api/sessions/missing/acp/approvals/n1"),
             ("POST", "/api/sessions/missing/acp/elicitations/n1"),
@@ -2147,7 +2154,6 @@ mod tests {
             ("DELETE", "/api/projects/work"),
             ("DELETE", "/api/suggestions/presets"),
             ("DELETE", "/api/suggestions/mappings"),
-            ("DELETE", "/api/sessions/missing/queue"),
             ("DELETE", "/api/sessions/missing/queue/p1"),
         ];
         const READS: &[&str] = &[

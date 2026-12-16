@@ -1422,6 +1422,7 @@ impl HomeView {
             mcp_login_dialog,
             new_group_dialog,
             restart_dialog,
+            extension_install_dialog,
             hooks_install_dialog,
             volume_ignores_glob_dialog,
             repo_trust_dialog,
@@ -1448,6 +1449,7 @@ impl HomeView {
             render_dialogs!(info_dialog);
         }
         render_dialogs!(snooze_duration_dialog);
+        render_dialogs!(session_filter_dialog);
         if self.snooze_duration_dialog.is_some() {
             render_dialogs!(info_dialog, confirm_dialog);
         }
@@ -1641,6 +1643,9 @@ impl HomeView {
         );
         if self.needs_you_only {
             title.insert_str(title.len() - 1, " · needs you");
+        }
+        if self.sessions_filter.is_active() {
+            title.insert_str(title.len() - 1, " · filtered");
         }
         if !self.legacy_duplicate_reports.is_empty() {
             // Fail-closed surface (#3459): ambiguous copies are hidden from
@@ -2003,6 +2008,7 @@ impl HomeView {
             || self.new_group_dialog.is_some()
             || self.repo_trust_dialog.is_some()
             || self.create_hook_failed.is_some()
+            || self.extension_install_dialog.is_some()
             || self.hooks_install_dialog.is_some()
             || self.volume_ignores_glob_dialog.is_some()
             || self.welcome_dialog.is_some()

@@ -42,7 +42,7 @@ pub(crate) use agents::{
 pub(crate) use drain::container_remains;
 pub(crate) use launch::enabled_container;
 pub(crate) use launch::{declared_config_key, host_spawn_environment, with_durable_launch};
-pub use sink::{BroadcastSink, ChannelSink, Persisted};
+pub use sink::{BroadcastSink, ChannelSink, DrainWriteQueue, Persisted};
 
 /// Post-startup respawns allowed within `RESTART_WINDOW` before the session is parked.
 const MAX_RESPAWNS_IN_WINDOW: u32 = 3;
@@ -305,6 +305,8 @@ pub struct Supervisor<S: BroadcastSink> {
     next_stop_request_id: AtomicU64,
     process_control: Arc<dyn ProcessControl>,
     launcher: Launcher,
+    /// Off under a test launcher, which spawns no real adapter.
+    installs_adapters: bool,
     native_admission_required: bool,
     /// Agents whose first spawn finished; until then spawns serialize on a
     /// per-agent lock so a lazy adapter install is not raced.
@@ -640,6 +642,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             next_stop_request_id: AtomicU64::new(1),
             process_control: Arc::new(SystemProcessControl::default()),
             launcher: Arc::new(|config, session_id| Box::pin(AcpClient::spawn(config, session_id))),
+            installs_adapters: true,
             native_admission_required: false,
             warmed_up_agents: Arc::default(),
             agent_warmup_locks: Arc::default(),
@@ -836,6 +839,10 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// replaced. Takes only its own lock, so it is safe under other locks.
     pub(crate) fn retired_through(&self, session_id: &str) -> Option<(u64, u64)> {
         lock_recover(&self.retired_through).get(session_id).copied()
+    }
+
+    pub(crate) fn current_lease(&self, session_id: &str) -> Option<Lease> {
+        lock_recover(&self.lifecycle).current_lease(session_id)
     }
 
     /// The running epoch, for a caller that must stop only that epoch.
@@ -1283,6 +1290,14 @@ impl SupervisorError {
         let session_id = session_id.into();
         warn!(target: "acp.supervisor", %site, session = %session_id, "spawn cancelled");
         Self::SpawnCancelled(session_id)
+    }
+}
+
+fn try_lock_recover<T>(m: &std::sync::Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(lock) => Some(lock),
+        Err(std::sync::TryLockError::Poisoned(err)) => Some(err.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
     }
 }
 

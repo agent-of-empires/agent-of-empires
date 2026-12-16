@@ -55,7 +55,7 @@ The approval shelf shows the request itself above its buttons: the command or pa
 | Any         | `Ctrl+C`        | Cancel the in-flight prompt |
 | Any         | `Ctrl+Q`        | Leave the structured view |
 | Any         | `Ctrl+O`        | Open the session in the web dashboard |
-| Any         | `Ctrl+X`        | Clear every queued prompt |
+| Any         | `Ctrl+X`        | Clear the prompts counted in the queue strip |
 | Any         | `Ctrl+T`        | Stop the newest running subagent; the turn continues |
 | Any         | Click the transcript | Focus the transcript |
 
@@ -91,6 +91,20 @@ The paperclip is disabled with a tooltip when the agent accepts no attachments, 
 
 Attachments persist with the transcript and queue alongside the prompt text, so sending one mid-turn parks the whole message until the session resumes. Audio and embedded resources are stored and sent but render as a labelled chip.
 
+### Voice mode
+
+The microphone in the web composer opens a hands-free loop for a structured session: **listen**, **send**, **wait**, then **speak** the reply and listen again. It uses the browser's Web Speech API, so it needs a browser that provides speech recognition (Chrome and Safari do) and a microphone permission for the dashboard's origin. A browser without that API shows no microphone in the composer (Firefox does not provide it).
+
+There is no confirm step by default: say what you need, and the command is sent once you stop speaking. Recognition finalizes a phrase at every pause, so the panel waits about a second and a half of silence before sending, which keeps a mid-sentence breath from splitting the command in two. The wait only starts once the words on screen are all final: while the engine is still revising the end of the phrase, nothing is sent, and a phrase the engine never finalizes is offered for review rather than sent as its first half. Clear **Send when I pause** in the panel to review each command first with **Send** or **Say again** instead; the choice is remembered in the browser. While the turn runs the panel says it is waiting; when the agent goes idle it reads the reply aloud and returns to listening, so you can keep the conversation going without touching the screen. **End** stops the loop and **Close** dismisses the panel.
+
+A command goes through the ordinary prompt sender: with a steerable agent and a turn still running (the manual path, where the panel is open mid-turn) it joins that turn the same as typing ahead in the composer, otherwise the daemon queues it. Either way the panel keeps waiting through the turn that is already running until its own command's answer is ready, so the previous turn's last words are not read as its reply. It follows its own command by the id the daemon files it under, not by its words: a reply from another client, a reload that renumbers the transcript, or a later prompt landing first does not change which turn it reads. A command the dashboard cannot send ends the loop with the sender's message, instead of waiting for a turn that never started, and so does a queued command the user removes or clears before it drains. An error that was already on the banner when the command landed belongs to an earlier turn and does not end the loop; one that appears after that ends it.
+
+Replies are filtered before they are spoken. Fenced code (backtick or tilde, closed or running to the end of its block), tables, HTML, markdown emphasis and list markers are dropped or replaced with short cues such as "Code omitted", a markdown link is read by its label while a bare URL becomes "a link", and inline code becomes "a file path" when it names a file or a path, looks like a filename such as `Node.js`, or runs longer than 40 characters. What is left is chunked at paragraph and sentence boundaries, so a long answer is read in pieces instead of one utterance. Only the finished turn is read: tool cards, approvals, and questions that need on-screen input are never spoken, and a turn with nothing speakable returns to listening silently.
+
+While the panel is open and the loop is running it asks the browser for a screen wake lock, so the phone does not dim or sleep in the middle of a call; the panel asks again whenever the page is hidden and comes back, and stops holding it once the loop ends or its session is covered. This is best effort: a browser without the Screen Wake Lock API (Firefox, iOS before 16.4) keeps the loop but lets the screen time out, and so does one that has the API and refuses the request, which is a normal refusal rather than an error. The panel can be open and usable without the lock held.
+
+Voice mode runs only while its panel is actually on screen. Switching to another session, opening a file over the conversation, maximizing the right dock over it, or moving the tab to the background stops recognition at once and silences the answer; a reply that finishes meanwhile is held and read when the panel is in front again, not spoken behind your back. Locking the phone relies on the browser suspending the page, which phone browsers do. The loop also stops when the panel is closed, when the session goes offline (reconnecting, stopped, or restarting), or when the dashboard is read-only, which opens the panel with the refusal instead of listening; it speaks with the system voice, and both recognition and playback request the browser's language, falling back to the page language. Recognition audio does not stay on your machine: Chrome sends it to Google's servers and Safari sends it to Apple's, under that provider's policy. Anything you dictate, such as a path or a secret, reaches that provider. An agent that only reads raw audio would need a different transport; this loop sends text.
+
 ### Queued prompts
 
 Queued prompts can drain between turns while background tasks or sub-agents continue running. A queued `/clear` waits for that background work to finish before resetting the conversation.
@@ -103,11 +117,15 @@ The composer keeps messages the session cannot accept yet:
 
 The daemon owns the queue, so any client reads the same entries and they survive a page reload, a reconnect, and leaving the view. Queued attachment bytes become eligible for periodic cleanup 24 hours after queueing; a drain batch is dropped unsent only when it has neither text nor remaining attachments, otherwise it is sent without the cleaned-up ones.
 
-In the dashboard, **Clear all** waits for earlier sends. If you press Send while Clear is pending, the composer keeps the draft and its files. An unchanged draft sends when the result is known while you stay in the session. If you leave the session or reload during the wait, you can send the draft yourself once that Clear has finished.
+In a collapsed dashboard queue, the Clear button counts the messages on screen. **Clear 1 shown** targets only the first message. Expand the queue to use **Clear all**. If the expanded queue has more than 200 messages, **Clear first 200** leaves the rest in order. In the TUI, **Ctrl+X** covers the rows counted in the queue strip when you press it. Prompts queued after either action stay queued.
 
-If the dashboard cannot confirm a Clear it already sent, it pauses sending in that session and keeps the draft. A later confirmation or refusal lets you send again. If the browser's request ends without a clear result, click **Resume sending** to refresh the queue, then send the draft yourself. An earlier Clear can still finish after you resume or reload and remove a later queued message.
+The dashboard can clear a selected message while it is still uploading. Hidden messages keep sending in order. Once Clear succeeds, a late retry from another tab cannot put a selected message back in the queue.
 
-In the dashboard, a message you send while an earlier one is still being sent waits in the queued strip, where you can edit or remove it. Each earlier message holds back the next one for at most 15 seconds, plus about 5 seconds per MB of attachments. A waiting message with attachments is lost if you reload the page.
+If you press Send while Clear is pending, the composer keeps the draft and its files. An unchanged draft sends when the result is known while you stay in the session. If you leave the session or reload during the wait, you can send the draft yourself when you return.
+
+If the dashboard cannot confirm a Clear, it retries once with the same row IDs. Sending pauses in that session and the composer keeps the draft. If the result remains unknown, click **Resume sending** to refresh the queue, then send the draft yourself. The browser won't resend messages marked **Paused**, even if you reopen the chat. Use the row's remove button to discard a paused message.
+
+In the dashboard, a message you send while an earlier one is still being sent waits in the queued strip, where you can edit or remove it. Clear cancels selected waiting messages immediately, even if the server refuses to clear other rows. Each earlier message holds back the next one for at most 15 seconds, plus about 5 seconds per MB of attachments. A waiting message with attachments is lost if you reload the page.
 
 Click a queued row to edit it inline (on a touch-only device, tap it and tap ✓ to save), or, with the composer empty and the caret at the start, press `↑` to pull the most recent queued prompt back in; `↑` and `↓` walk the queue and restore your draft once you step past the newest. A banner (TUI: the composer border title) reads **Editing queued message N of M** while you recall, `Esc` abandons the edit, and sending updates that entry in place rather than queueing a duplicate.
 

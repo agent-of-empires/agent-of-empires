@@ -20,6 +20,8 @@ import type {
   CreateProgress,
   CreateStage,
   CreateSessionRequest,
+  AgentExtensionDecision,
+  AgentExtensionOffer,
   McpAccessChoice,
   CreationTrustFingerprint,
   ImportableSession,
@@ -2301,6 +2303,29 @@ export interface QueueAttachmentUpload {
 
 const stringList = (value: unknown) => (Array.isArray(value) ? value : []);
 
+type QueueWriteOutcome = "accepted" | "refused" | "unconfirmed";
+
+async function queueWrite<T>(
+  sessionId: string,
+  init: RequestInit,
+  read: (response: Response) => T | Promise<T> | undefined,
+): Promise<T | "unconfirmed" | "refused"> {
+  try {
+    const response = await fetch(queuePath(sessionId), init);
+    const result = read(response);
+    if (result !== undefined) return await result;
+    if (
+      (response.status >= 400 && response.status < 500 && response.status !== 408) ||
+      (response.status === 500 && response.headers.get("AoE-Error-Code") === "queue_clear_not_saved")
+    ) {
+      return "refused";
+    }
+  } catch {
+    // The request may have reached the Daemon.
+  }
+  return "unconfirmed";
+}
+
 /** Enqueue a prompt server-side (POST /queue). `id` is the client-minted stable
  *  id so a retry returns the existing row or its durable outcome. */
 export async function enqueueServerPrompt(
@@ -2311,31 +2336,38 @@ export async function enqueueServerPrompt(
     originDevice?: string;
     attachments?: QueueAttachmentUpload[];
   },
-): Promise<ServerQueuedPrompt | { id: string; delivered?: true; cleared?: true; delivery_unknown?: true } | null> {
-  return fetchJson(
-    queuePath(sessionId),
-    jsonInit(
-      "POST",
-      {
-        id: prompt.id,
-        text: prompt.text,
-        origin_device: prompt.originDevice,
-        attachments: (prompt.attachments ?? []).map((a) => ({
-          kind: a.kind,
-          mime_type: a.mimeType,
-          data: a.dataB64,
-          name: a.name,
-        })),
-      },
-      { "X-Aoe-Prompt-Origin": "dashboard" },
-    ),
+  signal?: AbortSignal,
+) {
+  const request = jsonInit(
+    "POST",
+    {
+      id: prompt.id,
+      text: prompt.text,
+      origin_device: prompt.originDevice,
+      attachments: (prompt.attachments ?? []).map((a) => ({
+        kind: a.kind,
+        mime_type: a.mimeType,
+        data: a.dataB64,
+        name: a.name,
+      })),
+    },
+    { "X-Aoe-Prompt-Origin": "dashboard" },
+  );
+  request.signal = signal;
+  return queueWrite<ServerQueuedPrompt | { id: string; delivered?: true; cleared?: true; delivery_unknown?: true }>(
+    sessionId,
+    request,
+    (response) => (response.status === 200 ? response.json() : undefined),
   );
 }
 
 /** The session's server queue, ordered by `seq` (GET /queue), or `null` when the request fails or
  *  the body isn't an array, so a failure is never mistaken for an empty queue. */
 export async function listServerQueue(sessionId: string): Promise<ServerQueuedPrompt[] | null> {
-  const rows = await fetchJson<ServerQueuedPrompt[]>(queuePath(sessionId));
+  const rows = await fetchJson<ServerQueuedPrompt[]>(queuePath(sessionId), {
+    cache: "no-store",
+    signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
+  });
   return Array.isArray(rows) ? rows : null;
 }
 
@@ -2360,16 +2392,25 @@ export async function removeServerQueuedPrompt(sessionId: string, promptId: stri
   return fetchOk(queuePath(sessionId, promptId), { method: "DELETE" });
 }
 
-/** Drop the whole server queue for a session (DELETE /queue). */
-export async function clearServerQueue(sessionId: string): Promise<"cleared" | "rejected" | "uncertain"> {
-  try {
-    const res = await fetch(queuePath(sessionId), { method: "DELETE" });
-    if (res.status === 204) return "cleared";
-    if (res.status >= 400 && res.status < 500 && res.status !== 408) return "rejected";
-  } catch {
-    // The request may have reached the daemon.
-  }
-  return "uncertain";
+/** Retry an unconfirmed Clear once with its original scope. */
+export async function clearServerQueue(
+  sessionId: string,
+  ids: readonly string[],
+): Promise<QueueWriteOutcome | "unsupported"> {
+  // Legacy Daemons implement unscoped DELETE on this URL. Never fall back to it.
+  const request = jsonInit("PATCH", { remove_ids: ids });
+  const sendClear = () =>
+    queueWrite<"accepted" | "unsupported">(
+      sessionId,
+      { ...request, signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS) },
+      (response) => {
+        if (response.status === 405) return "unsupported";
+        if (response.status === 204) return "accepted";
+      },
+    );
+  const first = await sendClear();
+  if (first !== "unconfirmed") return first;
+  return (await sendClear()) === "accepted" ? "accepted" : "unconfirmed";
 }
 
 // --- Acp install agent (Tier 2 of #2109) ---
@@ -2409,36 +2450,6 @@ export async function installAcpAgent(sessionId: string): Promise<InstallAgentRe
   return payload as unknown as InstallAgentResponse;
 }
 
-/** Why an adapter install didn't finish; `retry` once the user can try again as is. */
-export interface InstallAdapterFailure {
-  message: string;
-  retry: boolean;
-}
-
-/**
- * Install an Agent's pinned ACP adapter into aoe's data dir. Resolves to null once installed. On
- * `elevation_required` the passphrase prompt opens and the failure asks for a retry.
- */
-export async function installAgentAdapter(agent: string): Promise<InstallAdapterFailure | null> {
-  try {
-    const { ok, status, payload } = await send(`/api/acp/agents/${encodeURIComponent(agent)}/install`, {
-      method: "POST",
-    });
-    if (ok) return null;
-    const code = stringField(payload, "error");
-    if (code === "elevation_required") return { message: "Confirm your passphrase, then install again.", retry: true };
-    // A failed npm run or a timeout may be transient, and a proxy (no error code) can time out
-    // a long install that then finishes; trying again is cheap once the adapter is current.
-    const retry =
-      code === "install_failed" ||
-      code === "install_timeout" ||
-      (!code && (status === 502 || status === 504 || status === 524));
-    return { message: rawMessage(payload) || `Server returned ${status}`, retry };
-  } catch {
-    return { message: "Couldn't reach the server.", retry: true };
-  }
-}
-
 /** How to install a session's ACP adapter, from `GET /acp/install-info`. */
 export interface AgentInstallInfo {
   agent: string;
@@ -2448,10 +2459,22 @@ export interface AgentInstallInfo {
   /** Whether `install-agent` would accept a request now. */
   install_allowed: boolean;
   /** Why it wouldn't: read-only and CityHall dashboards also can't respawn. */
-  install_blocked: "read_only" | "cityhall" | "setting_off" | "container_not_running" | null;
+  install_blocked:
+    | "read_only"
+    | "cityhall"
+    | "setting_off"
+    | "container_not_running"
+    | "managed"
+    | "auto_install_off"
+    | "prebuilt"
+    | null;
   sandboxed: boolean;
   /** `<runtime> exec <container> npm install -g <pkg>` for a sandboxed npm adapter. */
   container_install_command: string | null;
+  /** How AoE supplies this Session's pinned adapter, whatever this dashboard may do; null for others. */
+  managed_by: "managed" | "auto_install_off" | "prebuilt" | null;
+  /** How to install AoE's copy of a pinned adapter while automatic installs are off. */
+  doctor_command: string | null;
 }
 
 export function fetchAgentInstallInfo(sessionId: string): Promise<AgentInstallInfo | null> {
@@ -2845,6 +2868,45 @@ export async function reviewCreationTrust(
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : String(e) };
   }
+}
+
+/** The companion extension the Daemon offers the tool, if any. A failed read is no offer. */
+export async function fetchAgentExtensionOffer(query: {
+  tool: string;
+  profile: string;
+  path: string;
+  sandbox: boolean;
+}): Promise<{ ok: boolean; offer: AgentExtensionOffer | null; message?: string }> {
+  try {
+    const params = new URLSearchParams({
+      tool: query.tool,
+      profile: query.profile,
+      path: query.path,
+      sandbox: String(query.sandbox),
+    });
+    const reply = await send(`/api/plugins/agent-extensions/offer?${params.toString()}`, {
+      headers: ACCEPT_JSON,
+    });
+    if (!reply.ok || !reply.payload) {
+      return { ok: false, offer: null, message: stringField(reply.payload, "message") };
+    }
+    const offer = reply.payload.offer as AgentExtensionOffer | null | undefined;
+    return { ok: true, offer: offer ?? null };
+  } catch (e) {
+    return { ok: false, offer: null, message: networkError(e) };
+  }
+}
+
+/** Record the user's companion extension answer with the Daemon. */
+export async function decideAgentExtension(
+  decision: AgentExtensionDecision,
+): Promise<{ ok: boolean; code?: string; message?: string }> {
+  // The create waits on this answer, so one that never comes must count as failed.
+  const result = await okWithMessage("/api/plugins/agent-extensions/decision", {
+    ...jsonInit("POST", decision),
+    signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
+  });
+  return { ok: result.ok, code: result.code, message: result.message };
 }
 
 // The Daemon's create stages; anything else from the wire is no stage.

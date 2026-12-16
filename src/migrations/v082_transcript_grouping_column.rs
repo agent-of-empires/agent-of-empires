@@ -24,7 +24,7 @@ fn migrate_database(path: &Path) -> Result<()> {
         return Ok(());
     }
     crate::acp::event_store::transcript_grouping::ensure_schema(&conn)?;
-    info!(target: "migrations.v081", "Transcript grouping column ready");
+    info!(target: "migrations.v082", "Transcript grouping column ready");
     Ok(())
 }
 

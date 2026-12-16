@@ -321,7 +321,7 @@ fn terminal_prompt_is_deliverable(profile: &str, args: &AddArgs) -> bool {
     // plugin takes the agent over, with the markers of that binary.
     let native = crate::agents::get_agent(tool).or_else(|| crate::agents::native_definition(tool));
     if let (Some(launched), Some(native)) = (&launched, native) {
-        if native.matches_binary(launched) {
+        if launched == native.binary {
             return true;
         }
     }
@@ -422,8 +422,21 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
     } else {
         host_path(args.path.as_deref(), local)?
     };
+    let mut inherited_tool = None;
+    let mut offer_sandbox = if args.sandbox || args.sandbox_image.is_some() {
+        Some(true)
+    } else if args.no_sandbox {
+        Some(false)
+    } else {
+        None
+    };
     if let Some(source) = args.fork_from.as_deref() {
-        path = select_source(&rows, &profile, source)?.project_path.clone();
+        let row = select_source(&rows, &profile, source)?;
+        path = row.project_path.clone();
+        inherited_tool = Some(row.tool.clone());
+        if offer_sandbox.is_none() {
+            offer_sandbox = Some(row.is_sandboxed);
+        }
     }
     let mut title = args.title.as_deref().map(str::trim).map(str::to_owned);
     let review = client
@@ -474,6 +487,22 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
     } else {
         false
     };
+    if args.interactive {
+        let tool = args
+            .tool
+            .clone()
+            .or_else(|| args.command.clone())
+            .unwrap_or_default();
+        prompt_companion_extension(
+            &client,
+            &profile,
+            &path,
+            &tool,
+            offer_sandbox,
+            inherited_tool.as_deref(),
+        )
+        .await?;
+    }
     let key = uuid::Uuid::new_v4().to_string();
     let body = CreateSessionBody {
         title,
@@ -738,6 +767,80 @@ fn prompt_trust() -> Result<bool> {
     let mut input = String::new();
     std::io::stdin().read_line(&mut input)?;
     Ok(input.trim().eq_ignore_ascii_case("y"))
+}
+
+/// Offer the agent's companion extension once and send the answer to the Daemon.
+async fn prompt_companion_extension(
+    client: &crate::daemon::DaemonClient,
+    profile: &str,
+    path: &str,
+    tool: &str,
+    sandbox: Option<bool>,
+    inherited_tool: Option<&str>,
+) -> Result<()> {
+    use std::io::Write;
+    let query = crate::daemon::AgentExtensionOfferQuery {
+        tool: tool.to_string(),
+        profile: profile.to_string(),
+        path: path.to_string(),
+        sandbox,
+        inherited_tool: inherited_tool.map(str::to_owned),
+    };
+    let offer = match client.agent_extension_offer(&query).await {
+        Ok(Some(offer)) => offer,
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            eprintln!("warning: could not check the companion extension offer: {error}");
+            return Ok(());
+        }
+    };
+    eprintln!(
+        "The plugin for {} ships {} companion extension. Files AoE writes:",
+        offer.display_name,
+        if offer.is_update {
+            "a new version of its"
+        } else {
+            "a"
+        }
+    );
+    for target in &offer.targets {
+        eprintln!("  {target}");
+    }
+    eprintln!(
+        "The extension runs inside the agent, so it can read what the agent sees, including prompts."
+    );
+    eprintln!(
+        "{}",
+        if offer.is_update {
+            "No keeps the installed files; AoE asks again when a later version changes them."
+        } else {
+            "No is remembered: AoE does not ask again for this agent."
+        }
+    );
+    eprint!(
+        "{} it for this machine? [y/N] ",
+        if offer.is_update { "Update" } else { "Install" }
+    );
+    std::io::stderr().flush()?;
+    let mut input = String::new();
+    std::io::stdin().read_line(&mut input)?;
+    let decision = crate::daemon::AgentExtensionDecision {
+        plugin_id: offer.plugin_id,
+        plugin_version: offer.plugin_version,
+        tool: offer.tool,
+        profile: profile.to_string(),
+        path: path.to_string(),
+        targets: offer.targets,
+        action: if input.trim().eq_ignore_ascii_case("y") {
+            crate::daemon::AgentExtensionAction::Install
+        } else {
+            crate::daemon::AgentExtensionAction::Skip
+        },
+    };
+    if let Err(error) = client.decide_agent_extension(&decision).await {
+        eprintln!("warning: the companion extension was not installed: {error}");
+    }
+    Ok(())
 }
 
 fn explicit_hook_env(entries: &[String]) -> Vec<String> {
@@ -1337,39 +1440,6 @@ mod tests {
                 "{command}"
             );
         }
-    }
-
-    #[test]
-    fn cursor_fallback_binary_override_is_recognized_as_agents_own_program() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().to_str().unwrap();
-        for (command, deliverable) in [("cursor-agent", true), ("custom-cursor", false)] {
-            let args = parse_add(&[
-                "aoe",
-                "add",
-                path,
-                "--tool",
-                "cursor",
-                "--cmd-override",
-                command,
-                "--prompt",
-                "go",
-            ])
-            .unwrap();
-            assert_eq!(
-                super::terminal_prompt_is_deliverable("default", &args),
-                deliverable,
-                "{command}"
-            );
-            let mut inst = crate::session::Instance::new("cursor-test", path);
-            inst.tool = "cursor".into();
-            inst.command = command.into();
-            assert_eq!(inst.launches_agent_itself(), deliverable, "{command}");
-        }
-        assert_eq!(
-            crate::agents::execution_definition("cursor", "cursor-agent").map(|a| a.name),
-            Some("cursor")
-        );
     }
 
     #[test]

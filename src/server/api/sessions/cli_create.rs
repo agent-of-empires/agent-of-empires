@@ -171,9 +171,84 @@ pub(super) async fn resolve_cli_creation(
     Ok((body, warnings))
 }
 
+/// The canonical tool the creation path would launch for this selection.
+pub(crate) fn resolve_offer_tool(
+    explicit_tool: &str,
+    inherited_tool: Option<&str>,
+    config: &crate::session::Config,
+) -> String {
+    let bundled_tool = |name: &str| name.trim() == crate::acp::quickstart::BUNDLED_AGENT;
+    let normalize_tool = |name: &str| {
+        if bundled_tool(name) {
+            Some(crate::acp::quickstart::BUNDLED_AGENT.to_string())
+        } else {
+            crate::agents::resolve_tool_name(name).map(str::to_owned)
+        }
+    };
+    let plugin_registry = crate::plugin::registry();
+    let configured_custom_agents: Vec<&str> = config
+        .session
+        .custom_agents
+        .iter()
+        .filter(|(_, command)| !command.trim().is_empty())
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let plugin_tool = |command: &str| {
+        crate::plugin::agent_integration::resolve_declared_tool(
+            &plugin_registry,
+            command,
+            configured_custom_agents.iter().copied(),
+        )
+    };
+    let explicit = explicit_tool.trim();
+    if !explicit.is_empty() {
+        let resolved = if config
+            .session
+            .custom_agents
+            .get(explicit)
+            .is_some_and(|command| !command.trim().is_empty())
+        {
+            explicit.to_owned()
+        } else if let Some(tool) = normalize_tool(explicit) {
+            tool
+        } else if let Ok(tool) = plugin_tool(explicit) {
+            tool
+        } else {
+            explicit.to_owned()
+        };
+        return resolved;
+    }
+    let available = crate::tmux::AvailableTools::detect_with_custom_agents(&config.session);
+    let mut resolved = inherited_tool
+        .map(str::to_owned)
+        .or_else(|| {
+            config.session.default_tool.as_deref().and_then(|name| {
+                if config
+                    .session
+                    .custom_agents
+                    .get(name)
+                    .is_some_and(|command| !command.trim().is_empty())
+                    || available.available_list().iter().any(|tool| tool == name)
+                {
+                    Some(name.to_owned())
+                } else {
+                    normalize_tool(name).or_else(|| plugin_tool(name).ok())
+                }
+            })
+        })
+        .or_else(|| available.available_list().first().cloned())
+        .unwrap_or_else(|| "claude".to_owned());
+    if !config.session.custom_agents.contains_key(&resolved) {
+        if let Some(name) = normalize_tool(&resolved) {
+            resolved = name;
+        }
+    }
+    resolved
+}
+
 /// Whether a session in `path` is sandboxed when its caller did not say: the project's own
 /// setting, then the configured default, given an available runtime.
-pub(super) fn default_sandbox(profile: &str, path: &std::path::Path) -> Result<bool> {
+pub(crate) fn default_sandbox(profile: &str, path: &std::path::Path) -> Result<bool> {
     let config = crate::session::config::repo_config::resolve_config_with_repo(profile, path)?;
     let enabled = crate::session::projects::find_by_canonical_path_strict(profile, path)?
         .and_then(|project| project.overrides.sandbox_enabled)
@@ -320,12 +395,6 @@ fn resolve_host_creation(
         !options.generated_name || options.workspace != Some(true),
         "--generated-name does not apply to a workspace"
     );
-    let unknown_tool = |description: &str| {
-        unknown_agent_message(
-            description,
-            config.session.custom_agents.keys().map(String::as_str),
-        )
-    };
     let configured_custom_agents: Vec<&str> = config
         .session
         .custom_agents
@@ -334,6 +403,12 @@ fn resolve_host_creation(
         .map(|(name, _)| name.as_str())
         .collect();
     let plugin_registry = crate::plugin::registry();
+    let unknown_tool = |description: &str| {
+        unknown_agent_message(
+            description,
+            config.session.custom_agents.keys().map(String::as_str),
+        )
+    };
     let plugin_tool = |command: &str| {
         crate::plugin::agent_integration::resolve_declared_tool(
             &plugin_registry,
@@ -369,9 +444,14 @@ fn resolve_host_creation(
     };
     let explicit_tool = !body.tool.trim().is_empty() || options.command.is_some();
     if let Some(command) = options.command.as_deref() {
-        body.tool = normalize_tool(command)
-            .or_else(|| plugin_tool(command))
-            .with_context(|| unknown_tool(&format!("Unknown tool in command: {command}")))?;
+        body.tool = match normalize_tool(command) {
+            Some(tool) => tool,
+            None => plugin_tool(command).map_err(|held| {
+                anyhow::Error::msg(held.unwrap_or_else(|| {
+                    unknown_tool(&format!("Unknown tool in command: {command}"))
+                }))
+            })?,
+        };
         if command.trim().contains(' ')
             && body.command_override.is_empty()
             && config.session.resolve_tool_command(&body.tool).is_empty()
@@ -404,14 +484,18 @@ fn resolve_host_creation(
             body.tool = name.to_owned();
         } else if let Some(tool) = normalize_tool(name) {
             body.tool = tool;
-        } else if let Some(tool) = plugin_tool(name) {
-            body.tool = tool;
         } else {
-            anyhow::ensure!(
-                !config.session.custom_agents.contains_key(name),
-                "custom agent '{name}' has an empty command"
-            );
-            anyhow::bail!("{}", unknown_tool(&format!("Unknown tool: {name}")));
+            body.tool = match plugin_tool(name) {
+                Ok(tool) => tool,
+                Err(Some(held)) => bail!(held),
+                Err(None) => {
+                    anyhow::ensure!(
+                        !config.session.custom_agents.contains_key(name),
+                        "custom agent '{name}' has an empty command"
+                    );
+                    bail!(unknown_tool(&format!("Unknown tool: {name}")))
+                }
+            };
         }
     } else {
         let available = crate::tmux::AvailableTools::detect_with_custom_agents(&config.session);
@@ -427,7 +511,7 @@ fn resolve_host_creation(
                     {
                         Some(name.to_owned())
                     } else {
-                        normalize_tool(name).or_else(|| plugin_tool(name))
+                        normalize_tool(name).or_else(|| plugin_tool(name).ok())
                     }
                 })
             })
@@ -715,6 +799,69 @@ provider_versions = ["^18"]
         assert_eq!(created(home.path()), "profile-agent");
     }
 
+    /// A dev plugin's agent, which `aoe serve --remote` keeps inactive, is refused with that
+    /// cause rather than as an unknown tool, and resolves once the exposure ends. A name that
+    /// would stay ambiguous without the exposure is unknown either way.
+    #[test]
+    #[serial_test::serial]
+    fn a_dev_plugin_agent_held_by_remote_exposure_names_the_cause() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let home = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        let repo = home.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        crate::session::test_support::install_overlapping_agent_plugins();
+        // An empty command declares no custom agent, so the plugin's keeps the name.
+        crate::session::update_config(|config| {
+            config
+                .session
+                .custom_agents
+                .insert("zzdev".into(), " ".into());
+        })
+        .unwrap();
+        let create = |tool: &str, command: Option<&str>| {
+            let body: CreateSessionBody =
+                serde_json::from_value(serde_json::json!({ "path": repo, "tool": tool })).unwrap();
+            let options = crate::daemon::CliCreationOptions {
+                command: command.map(str::to_owned),
+                ..Default::default()
+            };
+            resolve_host_creation(body, options, None, None, "default")
+                .map(|(body, _)| body.tool)
+                .map_err(|error| format!("{error:#}"))
+        };
+        let grok = "zzgrok-cli comes from dev plugin agent-of-empires.zzgrok,";
+        {
+            let _remote = crate::plugin::RemoteExposureGuard::new();
+            for (tool, command, prefix) in [
+                ("zzgrok-cli", None, grok),
+                ("zzgrok", None, grok),
+                ("", Some("zzgrok --flag"), grok),
+                (
+                    "zzdev",
+                    None,
+                    "zzdev comes from dev plugin agent-of-empires.zzdev,",
+                ),
+                ("zzshared", None, "Unknown tool: zzshared\n"),
+                (
+                    "",
+                    Some("zzshared --flag"),
+                    "Unknown tool in command: zzshared --flag\n",
+                ),
+            ] {
+                let refused = create(tool, command).expect_err("refused under exposure");
+                assert!(
+                    refused.starts_with(prefix),
+                    "{tool:?} {command:?}: {refused}"
+                );
+            }
+        }
+        for tool in ["zzgrok-cli", "zzgrok"] {
+            assert_eq!(create(tool, None), Ok("zzgrok-cli".to_string()));
+        }
+        assert!(create("zzshared", None).is_err());
+    }
+
     /// A project default of the bundled agent stays that agent, not the agent
     /// that owns a substring of its name, and an explicit unknown tool is refused.
     #[test]
@@ -766,6 +913,60 @@ provider_versions = ["^18"]
             refused.contains("Supported built-in and configured custom agents:"),
             "{refused}"
         );
+    }
+
+    /// A built-in name stays built-in when a plugin command runs the same binary.
+    #[test]
+    #[serial_test::serial]
+    fn a_built_in_name_stays_built_in_when_a_plugin_command_runs_it() {
+        let home = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        crate::session::test_support::write_stub_adapter(bin.path(), "claude");
+        let path = std::env::join_paths(
+            std::iter::once(bin.path().to_path_buf()).chain(
+                std::env::var_os("PATH")
+                    .iter()
+                    .flat_map(std::env::split_paths),
+            ),
+        )
+        .unwrap();
+        let _path = crate::session::test_support::EnvGuard::set(&[("PATH", path)]);
+        crate::tmux::invalidate_agent_availability();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        crate::session::update_config(|config| {
+            config.acp.structured_view = crate::session::config::StructuredView::Terminal;
+        })
+        .unwrap();
+        let manifest = r#"id = "aoe.tui"
+name = "Acme TUI"
+version = "1.0.0"
+api_version = 44
+capabilities = ["session.integration"]
+[[agent_integrations]]
+tool = "acme-tui"
+command = "claude --settings acme.json"
+provider_versions = [">=1.0.0"]
+"#;
+        crate::session::test_support::install_agent_plugin("aoe.tui", manifest);
+        let resolve = |tool: &str, command: Option<&str>| {
+            let body: CreateSessionBody = serde_json::from_value(serde_json::json!({
+                "path": home.path(),
+                "tool": tool,
+                "cli": { "command": command },
+            }))
+            .unwrap();
+            resolve_host_creation(body, Default::default(), None, None, "default")
+                .expect("tool resolves")
+                .0
+                .tool
+        };
+        assert_eq!(resolve("claude", None), "claude");
+        assert_eq!(resolve("", Some("claude --settings acme.json")), "claude");
+        assert_eq!(resolve("acme-tui", None), "acme-tui");
+        let config = crate::session::config::Config::default();
+        assert_eq!(resolve_offer_tool("claude", None, &config), "claude");
+        assert_eq!(resolve_offer_tool("acme-tui", None, &config), "acme-tui");
     }
 
     /// Sets the sandbox default and registers `repo` with a project setting.

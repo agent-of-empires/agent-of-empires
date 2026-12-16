@@ -1,7 +1,6 @@
 //! Bringing the server up: auth mode, fd limits, the listener, and the
 //! background loops it owns.
 
-use crate::cli::serve::AuthMode;
 use crate::file_watch::FileWatchService;
 use crate::server::push::{PushState, STATUS_CHANNEL_CAPACITY};
 use crate::server::rate_limit::RateLimiter;
@@ -21,6 +20,7 @@ use super::access::{
 };
 use super::acp_events::{acp_event_listener, seed_acp_statuses};
 use super::disk_watch::{disk_watcher_consumer, init_disk_watch_subscriptions};
+use super::exposure_auth::AuthMode;
 use super::ip_discovery::{classify_host, local_published_hosts, IpKind};
 use super::reload::load_all_instances;
 use super::router::build_router;
@@ -420,11 +420,8 @@ pub(crate) async fn resolve_auth_mode(
 /// Refuse to bind when the requested [`AuthMode`] has no live gate.
 ///
 /// Each mode names one thing that must exist: `token` a URL token,
-/// `passphrase` the login wall. `none` is the only mode allowed to have
-/// neither, and the CLI already confines it to a loopback bind or an
-/// explicit `--behind-proxy`. Asking for a stronger mode must never
-/// resolve to a weaker one than the default, so an unwired gate is a
-/// startup failure rather than a warning over an open port. See #3843.
+/// `passphrase` the login wall. Exposure policy has already validated `none`.
+/// An unwired requested gate fails startup rather than opening a port. See #3843.
 fn check_auth_gate(
     auth_mode: AuthMode,
     token_gate: bool,
@@ -441,7 +438,7 @@ fn check_auth_gate(
     anyhow::bail!(
         "--auth={} was requested but its gate did not come up; refusing to serve \
          unauthenticated. Use --auth=none if an unauthenticated port is intended.",
-        auth_mode.as_cli_str()
+        auth_mode.as_str()
     )
 }
 
@@ -604,8 +601,11 @@ pub(crate) async fn start_server(
         }
     }
 
-    // Single live `FileWatchService` per daemon.
-    let file_watch = FileWatchService::new().unwrap_or_else(|e| {
+    // Single live `FileWatchService` per daemon. The token is the one
+    // `state.shutdown.cancel()` fires, created here so the dispatcher can
+    // watch it before `SessionService` exists.
+    let shutdown = CancellationToken::new();
+    let file_watch = FileWatchService::new_with_shutdown(shutdown.clone()).unwrap_or_else(|e| {
         tracing::warn!(
             target: "server.file_watch",
             error = %e,
@@ -814,6 +814,7 @@ pub(crate) async fn start_server(
             event_store: acp_event_store.clone(),
             control_cache: acp_control_cache.clone(),
         },
+        shutdown,
     ));
     // Before any producer of a hold (plugin workers, the reconcilers) can run.
     let login_notices = session_service.sandbox_login.subscribe();
@@ -899,11 +900,6 @@ pub(crate) async fn start_server(
         .unwrap_or(0);
     let socket_path = crate::daemon::host_transport::local_socket_path()?;
     let (unix_listener, _socket_lease) = super::peer::bind_private(&socket_path).await?;
-
-    {
-        let instances = instances.read().await;
-        crate::acp::version_probe::warn_for_structured_sessions(&instances, !is_daemon).await;
-    }
 
     let mut remote_serve_url: Option<Arc<RemoteServeUrl>> = None;
     let tunnel_handle = if remote || tailnet {

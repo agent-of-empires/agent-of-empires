@@ -55,6 +55,7 @@ import { UsageLimitSection } from "./UsageLimitBanner";
 import { ToolExpansionProvider } from "./ToolExpansion";
 import { ToolDensityToggle, ToolDisplayModeProvider, useToolDensityPref } from "./ToolDisplayMode";
 import { useTranscriptScroll } from "./useTranscriptScroll";
+import { VoiceMode } from "./VoiceMode";
 import { WorkingSpinner } from "./WorkingSpinner";
 import type { ShellMode } from "../PairedTerminal";
 
@@ -263,8 +264,8 @@ function AcpChrome({
     !state.rateLimitParked;
   const workerStarting = state.workerRestarting || acpWorkerState === "resuming";
   // Held here, not in the Stopped card: Start unmounts that card, and a refusal can come after. A new Agent session
-  // clears it.
-  const start = useRespawnSession(sessionId, `${sessionId}:${state.startupRecoveries}`);
+  // clears it, and so does a startup error arriving or clearing, as its card or banner reports that failure.
+  const start = useRespawnSession(sessionId, `${sessionId}:${state.startupRecoveries}:${state.startupError !== null}`);
   const session = sessionState({
     agent: agentName(state.agent ?? acpAgent),
     incompatible: state.incompatibleAgent ? `${adapterFix(state.incompatibleAgent)} to send.` : null,
@@ -576,6 +577,7 @@ function ComposerDock({
     acpWorkerState === "running" && status !== "open" && !state.workerStopped && !state.workerRestarting;
   const agentName = useAgentDisplayNames();
   const signInAgent = state.agent ?? acpAgent ?? view.tool;
+  const [voiceOpen, setVoiceOpen] = useState(false);
   const { clear_aliases: clearAliases, compact_aliases: compactAliases } = useAgentProfile();
   // The Daemon's solo commands: they run as their own turn, never steered into one.
   const soloAliases = useMemo(() => [...clearAliases, ...compactAliases], [clearAliases, compactAliases]);
@@ -620,6 +622,7 @@ function ComposerDock({
         onRemove={ctx.removeQueuedPrompt}
         onEdit={ctx.editQueuedPrompt}
         onClear={ctx.clearQueue}
+        clearing={ctx.queueClearState !== null}
         onSendNow={ctx.sendQueuedNow}
         canSendNow={ctx.canSendQueuedNow}
         reason={queuedReason({
@@ -679,6 +682,30 @@ function ComposerDock({
           state={state}
           onCompact={() => ctx.sendPrompt("/compact")}
           onDismiss={ctx.dismissCompactionReminder}
+        />
+      )}
+
+      {voiceOpen && (
+        <VoiceMode
+          sessionId={sessionId}
+          activity={state.activity}
+          turnActive={state.turnActive}
+          active={view.active !== false}
+          sessionError={state.lastError}
+          disabledReason={
+            status !== "open" || state.workerStopped || state.workerRestarting
+              ? "This session is offline. Reconnect before using voice."
+              : view.serverReadOnly
+                ? "This dashboard is read-only, so it cannot send a command."
+                : blockedReason
+          }
+          onSend={(text) => {
+            // The banner on screen belongs to an earlier send, so a refusal of this one
+            // has to read as this turn's failure rather than the one already shown.
+            ctx.dismissError();
+            return ctx.sendPrompt(text);
+          }}
+          onClose={() => setVoiceOpen(false)}
         />
       )}
 
@@ -743,13 +770,14 @@ function ComposerDock({
           queuedPrompts={state.queuedPrompts}
           editQueuedPrompt={ctx.editQueuedPrompt}
           modelDefault={modelDefault}
+          onOpenVoice={() => setVoiceOpen(true)}
         />
       </CollapsibleRegion>
     </>
   );
 }
 
-function EmptyState({ onPick, notRunning }: { onPick: (text: string) => Promise<void>; notRunning: string | null }) {
+function EmptyState({ onPick, notRunning }: { onPick: (text: string) => Promise<unknown>; notRunning: string | null }) {
   if (notRunning)
     return (
       <div data-testid="acp-empty-not-running" className="mt-12 text-center text-sm text-text-muted">

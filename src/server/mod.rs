@@ -15,6 +15,7 @@ pub mod callback;
 pub(crate) mod create_progress;
 pub(crate) mod daemon_endpoint;
 pub(crate) mod disk_watch;
+pub mod exposure_auth;
 pub(crate) mod idle_reap;
 pub(crate) mod ingress;
 pub(crate) mod ip_discovery;

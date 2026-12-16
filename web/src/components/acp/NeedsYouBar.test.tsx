@@ -206,7 +206,7 @@ describe("NeedsYouBar", () => {
     answer();
     fireEvent.change(within(sheet()).getByPlaceholderText("Type your answer"), { target: { value: "main" } });
     fireEvent.click(within(sheet()).getByRole("button", { name: "Submit" }));
-    expect(await within(sheet()).findByText("Could not reach the server. Try again.")).toBeTruthy();
+    expect(await within(sheet()).findByText("Could not submit response. Try again.")).toBeTruthy();
     expect(sheet().getAttribute("aria-label")).toBe("Question: Which branch?");
   });
 
