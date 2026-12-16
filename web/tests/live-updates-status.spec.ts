@@ -181,6 +181,41 @@ test.describe("Live updates delayed", () => {
     });
   }
 
+  test("on a full page, focus follows the status between its notice and its dot, and stays put elsewhere", async ({
+    page,
+  }) => {
+    const narrow = () => page.setViewportSize({ width: 1023, height: 800 });
+    const widen = () => page.setViewportSize({ width: 1024, height: 800 });
+    await widen();
+    await streamRefused(page);
+    await page.goto("/settings");
+    const header = page.getByRole("banner");
+    const reconnect = header.getByRole("button", { name: "Reconnect" });
+    const dot = header.getByRole("button", { name: TEXT });
+    const more = header.getByRole("button", { name: "More options" });
+    await expect(reconnect).toBeVisible({ timeout: SHOWN_WITHIN });
+
+    await reconnect.focus();
+    await narrow();
+    await expect(dot).toBeFocused();
+    await widen();
+    await expect(reconnect).toBeFocused();
+
+    await narrow();
+    await dot.press("Enter");
+    await page.getByRole("dialog", { name: TEXT }).getByRole("button", { name: "Dismiss" }).focus();
+    await widen();
+    await expect(reconnect).toBeFocused();
+
+    await more.focus();
+    await narrow();
+    await expect(dot).toBeVisible();
+    await expect(more).toBeFocused();
+    await widen();
+    await expect(reconnect).toBeVisible();
+    await expect(more).toBeFocused();
+  });
+
   test("a phone shows a dot named for the status, which opens Reconnect and Dismiss", async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await streamRefused(page);

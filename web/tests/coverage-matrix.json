@@ -4324,7 +4324,7 @@
       "risk": "medium",
       "specs": ["tests/live-updates-status.spec.ts", "tests/top-bar.spec.ts"],
       "components": ["web/src/components/LiveUpdatesStatus.tsx", "web/src/components/TopBar.tsx"],
-      "notes": "On Settings and on a plugin page with a Session in the split, the status is a dot below 1024px, so Back, the panel toggles and More options stay on screen and uncovered from 768 to 1024px, and the dot opens Reconnect and Dismiss. A 320px phone keeps the popover inside the viewport, a tap on its text doesn't dismiss it, Escape from a focused action returns focus to the dot, and a keyboard Dismiss leaves focus in the header."
+      "notes": "On Settings and on a plugin page with a Session in the split, the status is a dot below 1024px, so Back, the panel toggles and More options stay on screen and uncovered from 768 to 1024px, and the dot opens Reconnect and Dismiss. Focus in the status follows it between the notice and the dot, both ways at 1024px on Settings, and stays put on another control. A 320px phone keeps the popover inside the viewport, a tap on its text doesn't dismiss it, Escape from a focused action returns focus to the dot, and a keyboard Dismiss leaves focus in the header."
     },
     {
       "id": "connectivity.offline-shell",

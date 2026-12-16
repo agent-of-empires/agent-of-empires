@@ -16,12 +16,17 @@ export interface LiveUpdatesStatusProps {
 }
 
 /** The notice goes when dismissed or reconnected; focus inside it moves to the next visible header control, not
- *  the body. */
+ *  the body. Between its wide and compact forms, focus moves to the new one's first button. */
 function useFocusHandOff() {
   // The root mounted last: crossing the breakpoint swaps it, and a cleared ref must not erase it before cleanup.
   const lastRoot = useRef<HTMLDivElement | null>(null);
-  const rootRef = useCallback((el: HTMLDivElement | null) => {
-    if (el) lastRoot.current = el;
+  const hadFocus = useRef(false);
+  const rootRef = useCallback((el: HTMLDivElement) => {
+    lastRoot.current = el;
+    if (hadFocus.current) el.querySelector("button")?.focus();
+    return () => {
+      hadFocus.current = el.contains(document.activeElement);
+    };
   }, []);
   useLayoutEffect(
     () => () => {
