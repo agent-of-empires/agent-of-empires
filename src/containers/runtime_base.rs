@@ -119,6 +119,15 @@ fn chooses_cgroup_placement(args: &[String]) -> bool {
         || explicit_cgroups_mode(args).is_some_and(mode_blocks_cgroup_parent)
 }
 
+/// Whether `args` decide about PID 1 themselves: their own `--init`, or a PID
+/// namespace or systemd mode, both of which Podman can refuse next to `--init`.
+fn chooses_pid1(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
+        matches!(flag, "--init" | "--pid" | "--systemd")
+    })
+}
+
 /// The `--cgroups` default in `run --help`, which Podman takes from
 /// `containers.conf`.
 fn default_cgroups_mode(help: &str) -> Option<&str> {
@@ -533,6 +542,10 @@ impl RuntimeBase {
             "-w".to_string(),
             config.working_dir.clone(),
         ];
+        // `sleep` as PID 1 never reaps the orphans reparented to it.
+        if !chooses_pid1(&config.run_policy.extra_run_args) {
+            args.push("--init".to_string());
+        }
 
         let mut push = |flag: &str, value: String| {
             args.push(flag.to_string());
@@ -1662,6 +1675,42 @@ mod tests {
         let args = create_args(&DOCKER, ContainerConfig::default());
         for flag in ["--privileged", "--cap-add", "--cap-drop", "--security-opt"] {
             assert!(!args.contains(&flag.to_string()), "unexpected {flag}");
+        }
+    }
+
+    #[test]
+    fn create_args_run_an_init_unless_the_user_decides_about_pid1() {
+        let inits = |base: &RuntimeBase, extra: &[&str]| {
+            let args = create_args(
+                base,
+                ContainerConfig {
+                    run_policy: RunPolicy {
+                        extra_run_args: strings(extra),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+            let image = args.iter().position(|a| a == "alpine:latest").unwrap();
+            args[..image]
+                .iter()
+                .filter(|a| a.starts_with("--init"))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        for base in [&DOCKER, &PODMAN, &APPLE] {
+            assert_eq!(inits(base, &[]), ["--init"], "{}", base.name);
+        }
+        let cases: [(&[&str], &[&str]); 6] = [
+            (&["--pids-limit", "100"], &["--init"]),
+            (&["--init"], &["--init"]),
+            (&["--init=false"], &["--init=false"]),
+            (&["--pid=host"], &[]),
+            (&["--pid", "host"], &[]),
+            (&["--systemd=always"], &[]),
+        ];
+        for (extra, expected) in cases {
+            assert_eq!(inits(&PODMAN, extra), expected, "{extra:?}");
         }
     }
 

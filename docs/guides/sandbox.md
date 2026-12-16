@@ -65,6 +65,8 @@ environment = ["ANTHROPIC_API_KEY"]
 
 Docker and Podman honor every run-policy option. Apple Container honors `cap_add` / `cap_drop` and ignores `privileged` and `security_opt` with a warning; `extra_run_args` is passed through everywhere. Apple Container also ignores read-only mounts, including the `.git` overlays described in [Git config and hooks](#git-config-and-hooks).
 
+AoE creates containers with `--init`, so PID 1 is a small init that cleans up orphaned processes and passes on the stop signal. An image whose `ENTRYPOINT` must itself be PID 1, such as s6-overlay or systemd, needs `extra_run_args = ["--init=false"]` (Docker and Podman). AoE also leaves `--init` out when `extra_run_args` sets `--pid` or `--systemd`. Podman needs its init program on the host, usually the `catatonit` package.
+
 ## Volume mounts
 
 ### Automatic mounts
