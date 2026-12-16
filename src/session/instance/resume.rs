@@ -4429,7 +4429,8 @@ exec sleep 60
                 {
                     assert!(
                         std::time::Instant::now() < deadline,
-                        "the resumed real Agent did not start"
+                        "the resumed real Agent did not start with {SID}: {:?}",
+                        std::fs::read_to_string(&argv)
                     );
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
