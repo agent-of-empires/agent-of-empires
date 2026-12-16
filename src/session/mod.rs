@@ -127,6 +127,10 @@ pub(crate) use instance::{
     ResumeAttemptPolicy, ResumeLaunchOptions, ResumeProfileConfig,
     RevivalStateChangedBeforeRemoval, TerminalContextResume,
 };
+pub use instance::{
+    ErrorBlockingScope, ErrorEvidenceGeneration, ErrorEvidenceSource, ErrorOperation, ErrorOrigin,
+    OperationErrorEvidence, RuntimeEvidence,
+};
 pub(crate) use instance::{Held, SandboxPin, Unserved};
 pub(crate) use instance::{ModeEvidence, CAPTURE_FAILED_RULE};
 pub(crate) use instance::{
