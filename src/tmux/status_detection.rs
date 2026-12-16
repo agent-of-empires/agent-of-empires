@@ -254,7 +254,11 @@ mod tests {
         let manifest = super::super::detect::detector("claude").expect("claude has a manifest");
         let mut expected: Vec<_> = manifest.hook_age_bounds().collect();
         expected.sort();
-        assert_eq!(expected, [secs(30), secs(900)], "fixture invariant");
+        assert_eq!(
+            expected,
+            [secs(30), secs(900), secs(1800)],
+            "fixture invariant"
+        );
 
         let _registry = super::super::status_rules::ProfileRegistryGuard::take(PROFILE);
         let plan = DetectionPlan::for_manifest(PROFILE, "claude", "claude").unwrap();
@@ -1502,6 +1506,53 @@ path: /workspace/secrets.env
             "● Earlier prose.\n\n{status_slot}\n\n{rule}\n❯ \n{rule}\n  \
              ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents\n"
         )
+    }
+
+    /// #6910: a finished turn holds Running for a shell that may resume it. #3738: a shell that
+    /// never ends (a dev server) must still settle on Idle.
+    #[test]
+    fn claude_background_shell_holds_running_for_a_bounded_time() {
+        let limit = super::super::detect::rule_max_age("claude", "background_shell")
+            .expect("background_shell declares a bound")
+            .as_secs();
+        for slot in [
+            "✻ Worked for 21m 25s · 1 shell still running",
+            "✻ Brewed for 17s · done 1:08 PM · 1 shell still running",
+            "✻ Worked for 25s · 2 shells still running",
+            "✻ Worked for 25s · 12 shells still running · 3 messages hidden (/focus to show)",
+            "✻ Worked for 25s · 1 shell, 1 monitor still running",
+        ] {
+            let pane = claude_parked(slot);
+            for (age, expected) in [
+                (5, Status::Running),
+                (limit - 1, Status::Running),
+                (limit, Status::Idle),
+                (24 * 3600, Status::Idle),
+            ] {
+                assert_eq!(
+                    detect_via_manifest("claude", &pane, "", hook(Status::Idle, secs(age))),
+                    expected,
+                    "{age}s after the idle write: {slot}"
+                );
+            }
+            assert_eq!(
+                detect_via_manifest("claude", &pane, "", None),
+                Status::Idle,
+                "no write to measure from: {slot}"
+            );
+        }
+        let ended =
+            "✻ Worked for 25s · 1 shell still running\n\n● Build passed.\n\n✻ Worked for 4s";
+        let footer_only = claude_parked("✻ Worked for 25s")
+            .replace("· ← for agents", "· 5 shells · ← for agents");
+        assert!(footer_only.contains("5 shells"), "fixture invariant");
+        for pane in [claude_parked(ended), footer_only] {
+            assert_eq!(
+                detect_via_manifest("claude", &pane, "", hook(Status::Idle, secs(5))),
+                Status::Idle,
+                "{pane}"
+            );
+        }
     }
 
     /// #6910: the wait line also names workflows, alone or next to agents.

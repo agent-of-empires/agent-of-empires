@@ -125,9 +125,20 @@ region = "last_non_empty_above_prompt_box"
 visible = true
 line_regex = ['(?i)^\s*[\x{00B7}\x{2722}\x{2733}\x{2736}\x{273B}\x{273D}*\x{25CF}]\s+\S.*\x{b7}\s*[1-9]\d*\s+monitors? still running(?:\s+\x{b7}.*)?\s*$']
 
-# There is deliberately no rule for the footer's `· N shells ·` segment: it
-# counts live children of the pane's shell, which a user can attach to for the
-# session's lifetime, not work the agent is doing.
+# `✻ Worked for 21m 25s · 1 shell still running`: a command that resumes the agent
+# when it ends, or a dev server that never does, so the hold ends 30 minutes after
+# the last idle hook write. The footer's `· N shells ·` is not read: it also counts
+# shells the agent did not start.
+[[rules]]
+id = "background_shell"
+state = "running"
+priority = 970
+region = "hook"
+hook_status = "idle"
+max_age_secs = 1800
+all = [
+  { region = "last_non_empty_above_prompt_box", line_regex = ['(?i)^\s*[\x{00B7}\x{2722}\x{2733}\x{2736}\x{273B}\x{273D}*\x{25CF}]\s+\S.*\x{b7}[^\x{b7}]*\b[1-9]\d*\s+shells?\b[^\x{b7}]*\s+still running(?:\s+\x{b7}.*)?\s*$'] },
+]
 
 # MCP tasks still running behind a finished turn.
 [[rules]]
