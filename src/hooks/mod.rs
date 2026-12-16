@@ -33,7 +33,7 @@ pub(crate) use config_io::with_config_lock_policy;
 pub use config_io::SymlinkPolicy;
 pub(crate) use dir_guard::{
     ensure_instance_dir_path, hook_base_path, session_id_leaf, unlink_session_id_via_guard,
-    write_session_id_via_guard,
+    unlink_status_via_guard, write_session_id_via_guard,
 };
 pub(crate) use status_file::{
     parse_status, read_hook_session_id_within, read_hook_sidecar_at, read_hook_status_for_launch,

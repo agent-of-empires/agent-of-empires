@@ -664,7 +664,9 @@ impl Instance {
             let stale_running = hook.status == Status::Running
                 && hook
                     .age
-                    .is_some_and(|age| age >= LEGACY_RUNNING_HOOK_MAX_AGE);
+                    .is_some_and(|age| age >= LEGACY_RUNNING_HOOK_MAX_AGE)
+                && (tmux::has_pane_detector(&self.source_profile, &pane_tool)
+                    || self.pane_is_stale_shell(metadata, &session));
             if !stale_running {
                 self.status = hook.status;
                 // An Error keeps its explanation, as the manifest path does.
@@ -2017,16 +2019,10 @@ provider_versions = ["^18"]
         assert_eq!(poll_forks(&mut inst), 0, "an unchanged hook and screen");
         assert_eq!(poll_forks(&mut inst), 0, "and again");
 
-        let status = crate::hooks::hook_status_dir(&inst.id)
-            .expect("hook dir")
-            .join("status");
-        std::fs::File::options()
-            .write(true)
-            .open(&status)
-            .and_then(|file| {
-                file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(5))
-            })
-            .expect("rewrite the hook mtime");
+        set_hook_status_mtime(
+            &inst.id,
+            std::time::SystemTime::now() - std::time::Duration::from_secs(5),
+        );
         assert!(poll_forks(&mut inst) > 0, "a hook write captures");
         assert_eq!(poll_forks(&mut inst), 0, "once");
 
@@ -2721,6 +2717,41 @@ contains = "working"
         false
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn a_dead_hookless_pane_with_a_running_last_frame_is_error() {
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let home = crate::session::test_support::isolate_app_dir();
+        let frame = home.path().join("running.txt");
+        std::fs::write(
+            &frame,
+            format!("{}\u{2736} Working\u{2026} (5s)\n", "\n".repeat(150)),
+        )
+        .expect("write frame");
+        for (dead, want) in [(true, Status::Error), (false, Status::Running)] {
+            let mut inst = Instance::new("hookless", "/tmp/hookless");
+            inst.tool = "claude".into();
+            inst.command = "claude".into();
+            let name = tmux::Session::generate_name(&inst.id, &inst.title);
+            let _pane = spawn_pane(&name, &format!("cat {}; sleep 300", shell_quote(&frame)));
+            assert!(
+                wait_for_pane(&name, "Working"),
+                "running frame never painted"
+            );
+            let guard = crate::tmux::SessionCacheGuard::capture();
+            guard.force_present(&[name.as_str()]);
+            let metadata = tmux::PaneMetadata {
+                pane_dead: dead,
+                ..agent_pane_metadata("claude", None)
+            };
+            inst.update_status_with_metadata_inner(Some(&metadata), Some(&name));
+            assert_eq!(inst.status, want, "dead={dead}");
+        }
+    }
+
     /// A read of a given pane takes that pane's title and death, not the first pane's: a working
     /// title on another pane doesn't make an idle prompt read as running, and a dead first pane
     /// doesn't make a live pinned one read as not the agent's.
@@ -3004,6 +3035,17 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
         metadata
     }
 
+    fn set_hook_status_mtime(instance_id: &str, modified: std::time::SystemTime) {
+        let status = crate::hooks::hook_status_dir(instance_id)
+            .expect("hook dir")
+            .join("status");
+        std::fs::File::options()
+            .write(true)
+            .open(&status)
+            .and_then(|file| file.set_modified(modified))
+            .expect("rewrite the hook mtime");
+    }
+
     fn write_hook_status(instance_id: &str, status: &str) {
         use std::os::unix::fs::PermissionsExt;
         let base = crate::hooks::hook_base_path();
@@ -3076,6 +3118,46 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
             Status::Idle,
             "configured rules must decide over a fresh `running` hook write"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    fn a_stale_running_hook_stays_running_without_a_pane_detector() {
+        const PROFILE: &str = "stale-running-hook-detector-test";
+        let _app = crate::session::test_support::isolate_app_dir();
+        let (_base, _path, _tmp) = crate::hooks::test_support::BaseGuard::ready();
+
+        for (tool, pane_command, want) in [
+            ("detectorless-agent", "detectorless-agent", Status::Running),
+            ("detectorless-agent", "bash", Status::Unknown),
+            ("kiro", "kiro", Status::Unknown),
+        ] {
+            let _registry = install_status_rules(PROFILE, tool, Vec::new());
+
+            let mut inst = Instance::new("stale-running", "/tmp/stale-running");
+            inst.source_profile = PROFILE.to_string();
+            inst.tool = tool.to_string();
+            inst.command = tool.to_string();
+            inst.status = Status::Running;
+            write_hook_status(&inst.id, "running");
+            set_hook_status_mtime(
+                &inst.id,
+                std::time::SystemTime::now()
+                    - LEGACY_RUNNING_HOOK_MAX_AGE
+                    - std::time::Duration::from_secs(1),
+            );
+
+            let name = tmux::Session::generate_name(&inst.id, &inst.title);
+            let guard = crate::tmux::SessionCacheGuard::capture();
+            guard.force_present(&[name.as_str()]);
+
+            let metadata = agent_pane_metadata(pane_command, None);
+            inst.update_status_with_metadata_inner(Some(&metadata), None);
+            crate::hooks::cleanup_hook_status_dir(&inst.id);
+
+            assert_eq!(inst.status, want, "{tool} in a {pane_command} pane");
+        }
     }
 
     /// the legacy hook path cleared `last_error` unconditionally, so an `error` write landed a row

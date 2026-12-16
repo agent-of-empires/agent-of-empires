@@ -34,7 +34,7 @@ import {
   rememberFileEditLocation,
 } from "./lib/fileEditGuard";
 import type { NavigateOptions, To } from "react-router-dom";
-import { useLocation, useMatch, useNavigate, useSearchParams } from "react-router-dom";
+import { useLocation, useMatch, useNavigate, useNavigationType, useSearchParams } from "react-router-dom";
 import { SettingsRedirect } from "./components/settings/SettingsRedirect";
 import { settingsSubPageOf } from "./components/settings/settingsSubPage";
 import { IDLE_DECAY_WINDOW_MS } from "./lib/session";
@@ -554,6 +554,7 @@ function AppContent({
   }, []);
 
   const location = useLocation();
+  const navigationType = useNavigationType();
   const rawNavigate = useNavigate();
   const navigate = useCallback(
     (to: To | number, options?: NavigateOptions) => {
@@ -2840,6 +2841,7 @@ function AppContent({
             }}
             profile={searchParams.get("profile")}
             historyKey={location.key}
+            navigationType={navigationType}
             subPage={settingsSubPageOf(location.state)}
             onOpenSuggestions={(dismissed) => navigate(dismissed ? "/suggestions?dismissed=1" : "/suggestions")}
             presetFocus={
@@ -3224,10 +3226,11 @@ function AppContent({
               )}
               {!phoneDrawer && (
                 // A phone's Settings and header plugin pages head themselves. A sidebar page uses the session header.
+                // Hidden here, not by a media query, which would drop a focused Back's focus before it can be handed on.
                 <div
                   className={
-                    showSettings || (pluginPageMatch && !sidebarPluginPage && !pluginPagesPending)
-                      ? "max-md:hidden"
+                    singlePane && (showSettings || (pluginPageMatch && !sidebarPluginPage && !pluginPagesPending))
+                      ? "hidden"
                       : undefined
                   }
                 >
@@ -3343,7 +3346,7 @@ function AppContent({
                   {phoneDrawer && (
                     // Floats over the Session, which scrolls beneath it; only its controls take taps. Placed by `top`, not a
                     // transform, which would bound the ⋯ backdrop's `fixed` box to this strip.
-                    <div className="md:hidden absolute inset-x-0 top-[var(--vv-offset-top,0px)] z-30 pointer-events-none [&_button]:pointer-events-auto [&_[role=menu]]:pointer-events-auto [&_[data-testid=session-title-pill]]:pointer-events-auto">
+                    <div className="md:hidden absolute inset-x-0 top-[var(--vv-offset-top,0px)] z-30 pointer-events-none [&_:is(a,button,[role=menu],[role=dialog])]:pointer-events-auto">
                       {topBar}
                     </div>
                   )}

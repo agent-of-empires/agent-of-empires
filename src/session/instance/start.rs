@@ -853,6 +853,11 @@ impl Instance {
             );
 
             self.clear_pane_identity_sidecar();
+            // The outgoing process is gone, so its last status says nothing about this launch.
+            if let Err(error) = crate::hooks::unlink_status_via_guard(&self.id) {
+                tracing::warn!(target: "hooks.status", session = %self.id, %error,
+                    "could not clear the previous process's status");
+            }
 
             let mut omp_capture_metadata = if let Some(plan) = prepared.omp_capture_plan.take() {
                 let launched_at_ms = SystemTime::now()
@@ -1624,6 +1629,90 @@ mod tests {
             inst.apply_prepared_launch_state(&mut prepared, None);
             assert_eq!(inst.sandbox_launch, want, "{launched:?}");
             assert!(inst.active_execution.is_none());
+        }
+    }
+
+    /// A launch replaces the process whose hooks wrote `status`, so that value must not be served
+    /// as the new process's, while the Session's other sidecars outlive it.
+    #[test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    fn a_relaunch_drops_only_the_previous_processs_hook_status() {
+        use crate::session::Status;
+        use crate::tmux::test_helpers::{pane_field, tmux_available, TmuxTestSession};
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_home(root.path());
+        let (_base, base, _tmp) = crate::hooks::test_support::BaseGuard::ready();
+        crate::session::config::update_config(|config| config.systemd.enabled = false).unwrap();
+        crate::session::config::update_app_state(|state| {
+            state.has_acknowledged_agent_hooks = true;
+        })
+        .unwrap();
+        let mut inst = Instance::new("stale status", root.path().to_str().unwrap());
+        inst.source_profile = "stale-status".into();
+        inst.command = "sleep 60".into();
+        crate::session::Storage::new_unwatched(&inst.source_profile)
+            .unwrap()
+            .update(|rows, _| {
+                rows.push(inst.clone());
+                Ok(())
+            })
+            .unwrap();
+        let name = inst.tmux_session().unwrap().name().to_owned();
+        let _pane = TmuxTestSession::from_name(&name);
+        let _ = inst.start_with_size_opts(None, true).unwrap();
+
+        let dir = base.join(&inst.id);
+        for path in ["restart", "start over a dead pane"] {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)
+                .unwrap();
+            std::fs::write(dir.join("status"), "running").unwrap();
+            std::fs::write(dir.join("attention.json"), r#"{"urgent":true}"#).unwrap();
+            std::fs::write(dir.join("session_path"), "/store/kept.jsonl").unwrap();
+            assert_eq!(
+                crate::hooks::read_hook_status(&inst.id),
+                Some(Status::Running)
+            );
+
+            let pid = pane_field(&name, "#{pane_pid}");
+            if path == "restart" {
+                inst.restart_with_size_opts(None, true).unwrap();
+            } else {
+                nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(pid.parse().unwrap()),
+                    nix::sys::signal::Signal::SIGKILL,
+                )
+                .unwrap();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while pane_field(&name, "#{pane_dead}") != "1" {
+                    assert!(std::time::Instant::now() < deadline, "pane did not exit");
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                let _ = inst.start_with_size_opts(None, true).unwrap();
+            }
+
+            assert_ne!(pane_field(&name, "#{pane_pid}"), pid, "{path}");
+            assert_eq!(crate::hooks::read_hook_status(&inst.id), None, "{path}");
+            assert!(crate::hooks::read_hook_urgent(&inst.id), "{path}");
+            assert_eq!(
+                crate::hooks::read_hook_session_path(&inst.id).as_deref(),
+                Some("/store/kept.jsonl"),
+                "{path}"
+            );
+            std::fs::write(dir.join("status"), "waiting").unwrap();
+            assert_eq!(
+                crate::hooks::read_hook_status(&inst.id),
+                Some(Status::Waiting),
+                "{path}: the new process's report"
+            );
         }
     }
 

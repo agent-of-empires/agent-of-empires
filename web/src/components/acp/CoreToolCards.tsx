@@ -14,14 +14,16 @@ import {
   ClickableFilePath,
   HighlightedBlock,
   PlaceholderLine,
-  RawBlock,
+  isAcpBookkeepingKey,
   statusFor,
   unwrapMarkdownFence,
+  useToolArgs,
   useToolCardExpansion,
   type ToolCardProps,
 } from "./ToolCardChrome";
 import { ReadFileResult } from "./ReadFileResult";
 import { ToolErrorBody } from "./ToolErrorBody";
+import { ToolInputBlock, ToolOutputBlock } from "./ToolPayload";
 import { ToolOutputMedia } from "./ToolOutputMedia";
 
 const ICON = "h-3.5 w-3.5";
@@ -327,9 +329,11 @@ export function SearchToolCard({ tool, result, provenance }: ToolCardProps & { p
 
 export function FetchToolCard({ tool, result }: ToolCardProps) {
   const status = statusFor(result);
-  const url = primaryArg(tool, parseJsonObject(tool.args_preview), "url", "uri", "endpoint") ?? "(no url)";
+  const args = useToolArgs(tool);
+  const url = primaryArg(tool, args, "url", "uri", "endpoint") ?? "(no url)";
   const output = result?.text ?? "";
   const [open, setOpen] = useToolCardExpansion(status);
+  const hasInput = Boolean(args && Object.keys(args).some((k) => !isAcpBookkeepingKey(k) && k !== "url"));
 
   return (
     <CardChrome
@@ -340,10 +344,11 @@ export function FetchToolCard({ tool, result }: ToolCardProps) {
       label="fetch"
       primary={url}
       expanded={open}
-      onToggle={status === "err" || output ? () => setOpen((v) => !v) : undefined}
+      onToggle={status === "err" || output || hasInput ? () => setOpen((v) => !v) : undefined}
       body={
         <ToolErrorBody status={status} errorText={result?.text}>
-          {output && status !== "err" && <HighlightedBlock text={output} language="json" maxLines={16} />}
+          {hasInput && <ToolInputBlock rawText={tool.args_preview} omit="url" />}
+          {output && status !== "err" && <ToolOutputBlock text={output} maxLines={16} />}
         </ToolErrorBody>
       }
     />
@@ -375,8 +380,8 @@ export function GenericToolCard({ tool, result }: ToolCardProps) {
       onToggle={status === "err" || tool.args_preview || output ? () => setOpen((v) => !v) : undefined}
       body={
         <ToolErrorBody status={status} errorText={result?.text}>
-          {tool.args_preview && <RawBlock label="input" text={tool.args_preview} />}
-          {output && status !== "err" && <RawBlock label="output" text={output} />}
+          {tool.args_preview && <ToolInputBlock rawText={tool.args_preview} />}
+          {output && status !== "err" && <ToolOutputBlock text={output} />}
         </ToolErrorBody>
       }
     />

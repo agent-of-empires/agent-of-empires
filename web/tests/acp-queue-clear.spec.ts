@@ -22,10 +22,11 @@ async function openQueue(page: Page, clearStatus = 204) {
   await page.route("**/api/sessions/*/queue", async (route) => {
     const method = route.request().method();
     if (method === "GET") return route.fulfill({ json: rows });
-    if (method !== "DELETE") return route.fallback();
+    if (method !== "PATCH") return route.fallback();
+    const { remove_ids } = route.request().postDataJSON() as { remove_ids: string[] };
     started.resolve();
     await release.promise;
-    if (clearStatus === 204) rows = [];
+    if (clearStatus === 204) rows = rows.filter((row) => !remove_ids.includes(row.id));
     cleared.resolve();
     await route.fulfill({ status: clearStatus });
   });
@@ -125,7 +126,7 @@ test("resuming after an unconfirmed Clear keeps the draft for a manual send", as
     release.resolve();
   }
   await expect(resume).toBeVisible();
-  await expect(page.getByText(/A late Clear may still remove new queued messages/)).toBeVisible();
+  await expect(page.getByText(/Resume to refresh the queue/)).toBeVisible();
   await expect(send).toBeDisabled();
   await resume.click();
   await expect(page.getByRole("button", { name: "first follow-up", exact: true })).toBeVisible();
@@ -163,45 +164,37 @@ test("reload restores the editable draft and requires a new Send", async ({ page
     .toMatchObject([{ text: "recover me", attachments: [{ name: "notes.txt", data: bytes.toString("base64") }] }]);
 });
 
-test("an older admission cannot expose queue editors or recall while Clear waits for a second admission", async ({
-  page,
-}) => {
+test("a late admission cannot expose queue editors or recall during Clear", async ({ page }) => {
   const { composer, started, release } = await openQueue(page);
-  const old = ["first in flight", "second in flight"].map((text) => ({
-    text,
-    posted: Promise.withResolvers<void>(),
-    reply: Promise.withResolvers<void>(),
-  }));
+  const text = "in flight";
+  const reply = Promise.withResolvers<void>();
+  const posted = Promise.withResolvers<void>();
   await page.route("**/api/sessions/*/acp/prompt", async (route) => {
-    const { text, prompt_id: id } = route.request().postDataJSON() as { text: string; prompt_id: string };
-    const admission = old.find((candidate) => candidate.text === text);
-    if (!admission) return route.fallback();
-    admission.posted.resolve();
-    await admission.reply.promise;
-    await route.fulfill({ status: 202, json: { disposition: "queued", queued_id: id } });
+    const { prompt_id } = route.request().postDataJSON() as { prompt_id: string };
+    posted.resolve();
+    await reply.promise;
+    await route.fulfill({ status: 202, json: { disposition: "queued", queued_id: prompt_id } });
   });
   const strip = page.getByTestId("queued-strip");
-  const firstBubble = page.getByText(old[0]!.text, { exact: true });
+  const bubble = page.getByTestId("user-message-bubble").filter({ hasText: text });
   try {
-    for (const admission of old) {
-      await composer.fill(admission.text);
-      await composer.press("Enter");
-      await admission.posted.promise;
-    }
-    await expect(firstBubble).toBeVisible();
+    await composer.fill(text);
+    await composer.press("Enter");
+    await posted.promise;
+    await expect(bubble).toBeVisible();
     await page.getByRole("button", { name: "Clear all" }).click();
     await expect(strip).toHaveCount(0);
 
-    old[0]!.reply.resolve();
-    await expect(firstBubble).toHaveCount(0);
-    await expect(strip).toHaveCount(0);
+    await started.promise;
+    reply.resolve();
+    await expect(bubble).toHaveCount(0);
+    await expect(strip.getByRole("button", { name: text, exact: true })).toBeDisabled();
+    await expect(strip.getByTitle("Drop this queued message")).toBeDisabled();
+    await expect(strip.getByTestId("queued-send-now")).toHaveCount(0);
     await composer.press("ArrowUp");
     await expect(composer).toHaveValue("");
-
-    old[1]!.reply.resolve();
-    await started.promise;
   } finally {
-    for (const admission of old) admission.reply.resolve();
+    reply.resolve();
     release.resolve();
   }
   await expect(composer).toBeFocused();

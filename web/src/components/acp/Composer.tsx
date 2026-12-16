@@ -321,7 +321,7 @@ export function Composer(props: Props) {
                 </span>
                 <span className="text-text-dim">
                   {clearing
-                    ? "Waiting for Clear all… · Esc restores draft"
+                    ? "Waiting for Clear… · Esc restores draft"
                     : "Enter saves · Esc restores draft · ↑ ↓ to browse"}
                 </span>
               </div>
@@ -417,9 +417,9 @@ export function Composer(props: Props) {
               <div className="flex flex-wrap items-center gap-2 px-4 text-xs text-text-muted">
                 <p role="status">
                   {clearUnconfirmed
-                    ? "Clear all is unconfirmed. Sending is paused and your draft is kept."
-                    : "Waiting for Clear all…"}
-                  {canResumeAfterClear && " A late Clear may still remove new queued messages."}
+                    ? "Clear is unconfirmed. Sending is paused and your draft is kept."
+                    : "Waiting for Clear…"}
+                  {canResumeAfterClear && " Resume to refresh the queue, then send your draft."}
                 </p>
                 {canResumeAfterClear && (
                   <button type="button" className={BUTTON_INLINE} onClick={props.resumeAfterClear}>
