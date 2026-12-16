@@ -249,3 +249,46 @@ describe("resolveRequest", () => {
     });
   });
 });
+
+describe("header.tabs", () => {
+  const tabs = (params: Record<string, unknown>, grants: Partial<BridgeGrants> = {}) =>
+    resolveRequest({ id: 1, method: "header.tabs", params }, { ...open, capabilities: [], ...grants });
+  const one = { id: "a", title: "A" };
+
+  it("needs no capability and is allowed on a read-only or CityHall dashboard", () => {
+    const full = {
+      id: "b",
+      title: "B",
+      icon: "hammer",
+      count: 0,
+      mark: { icon: "pause", tone: "muted" },
+      label: "B, paused",
+      iconOnly: true,
+    };
+    for (const grants of [{}, { readOnly: true }, { cityhall: true }]) {
+      expect(tabs({ tabs: [one, full], selected: "a" }, grants)).toEqual({
+        call: { method: "header.tabs", tabs: [one, full], selected: "a" },
+      });
+    }
+    expect(tabs({ tabs: [], selected: null })).toHaveProperty("call");
+    expect(tabs({ tabs: [one], selected: "gone" })).toHaveProperty("call");
+  });
+
+  it.each([
+    ["no list", { selected: null }],
+    ["no selected", { tabs: [one] }],
+    ["51 tabs", { tabs: Array.from({ length: 51 }, (_, i) => ({ id: `${i}`, title: "T" })), selected: null }],
+    ["a repeated id", { tabs: [one, one], selected: null }],
+    ["an empty title", { tabs: [{ ...one, title: "" }], selected: null }],
+    ["a title over 80 characters", { tabs: [{ ...one, title: "x".repeat(81) }], selected: null }],
+    ["a fractional count", { tabs: [{ ...one, count: 1.5 }], selected: null }],
+    ["a negative count", { tabs: [{ ...one, count: -1 }], selected: null }],
+    ["an unknown mark tone", { tabs: [{ ...one, mark: { icon: "x", tone: "danger" } }], selected: null }],
+    ["a label over 200 characters", { tabs: [{ ...one, label: "x".repeat(201) }], selected: null }],
+    ["a non-boolean iconOnly", { tabs: [{ ...one, iconOnly: 1 }], selected: null }],
+    ["one bad tab among good ones", { tabs: [one, null], selected: null }],
+    ["a list with a hole", { tabs: Object.assign(Array(2), { 0: one }), selected: null }],
+  ])("refuses %s", (_name, params) => {
+    expect(tabs(params)).toMatchObject({ error: "invalid_params" });
+  });
+});

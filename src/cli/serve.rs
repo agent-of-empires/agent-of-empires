@@ -689,7 +689,7 @@ pub async fn lock_for_startup(
             if announce {
                 println!("Replacing the background aoe daemon (PID {pid}) with the web dashboard");
             }
-            stop_daemon_locked(&transaction, false).await?;
+            stop_daemon_locked(&transaction, AfterStop::Replacement, false).await?;
         }
         DaemonStatus::Unverified => {
             bail!("Cannot verify the existing daemon; refusing replacement")
@@ -911,7 +911,7 @@ struct RollbackPassphrase<S> {
 }
 
 fn retain_rollback_launch(
-    _transaction: &crate::daemon::lifecycle::Transaction,
+    transaction: &crate::daemon::lifecycle::Transaction,
     launch: &ServeLaunch,
     passphrase: Option<&str>,
 ) -> Result<()> {
@@ -919,6 +919,14 @@ fn retain_rollback_launch(
         launch.has_passphrase == passphrase.is_some(),
         "Incomplete rollback credentials"
     );
+    // An invalid lock refuses the replacement, so the pair retained before it must survive.
+    check_lifetime_lock(transaction, launch.pid)?;
+    try_lock_serve().with_context(|| {
+        format!(
+            "Cannot use serve.lock; the Daemon (PID {}) was left running",
+            launch.pid
+        )
+    })?;
     let record = launch_file("serve.rollback.launch")?;
     let secret = launch_file("serve.rollback.passphrase")?;
     let credential = RollbackPassphrase {
@@ -954,9 +962,8 @@ fn complete_rollback_after(result: Result<()>) -> Result<()> {
     Ok(())
 }
 
-async fn rollback_daemon() -> Result<()> {
-    let transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
-    let transaction = migrate_managed_launch(transaction, false).await?;
+/// The retained launch and its passphrase, refused when either half is missing or they differ.
+fn retained_launch() -> Result<(ServeLaunch, Option<String>)> {
     let launch: ServeLaunch = serde_json::from_str(
         &launch_file("serve.rollback.launch")?
             .read()?
@@ -979,12 +986,19 @@ async fn rollback_daemon() -> Result<()> {
             && credential.passphrase.is_some() == launch.has_passphrase,
         "Retained credentials do not match the retained launch",
     );
-    let args = rollback_args(&launch, credential.passphrase)?;
+    Ok((launch, credential.passphrase))
+}
+
+async fn rollback_daemon() -> Result<()> {
+    let transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
+    let transaction = migrate_managed_launch(transaction, false).await?;
+    let (launch, passphrase) = retained_launch()?;
+    let args = rollback_args(&launch, passphrase)?;
     validate_launch_args(&launch.profile, &args).await?;
     match daemon_status() {
         DaemonStatus::Verified(pid) => {
             managed_launch(pid)?;
-            stop_daemon_locked(&transaction, true).await?;
+            stop_daemon_locked(&transaction, AfterStop::Replacement, true).await?;
         }
         DaemonStatus::Unverified => bail!("Cannot verify the existing daemon; refusing rollback"),
         DaemonStatus::Absent => {}
@@ -2744,21 +2758,53 @@ async fn replay_managed_launch(
         println!("Restarting aoe serve daemon (PID {pid})…");
     }
     tracing::info!(target: "serve.lifecycle", old_pid = pid, "restarting daemon");
-    stage("Stopping the old Daemon");
-    stop_daemon_locked(&transaction, announce).await?;
-    stage("Applying data migrations");
-    let reporter = progress
-        .clone()
-        .unwrap_or_else(crate::cli::migrate::stderr_reporter);
-    let transaction = migrate_managed_launch_reporting(transaction, true, reporter).await?;
-    stage("Starting the new Daemon");
-    complete_rollback_after(start_daemon(&launch.profile, &args, &transaction, announce).await)?;
-    let successor = tokio::task::spawn_blocking(|| {
-        managed_launch(daemon_pid().context("Restart successor is unavailable")?)
-    })
-    .await??;
+    let replaced = async {
+        stage("Stopping the old Daemon");
+        stop_daemon_locked(&transaction, AfterStop::Replacement, announce).await?;
+        stage("Applying data migrations");
+        let reporter = progress
+            .clone()
+            .unwrap_or_else(crate::cli::migrate::stderr_reporter);
+        let transaction = migrate_managed_launch_reporting(transaction, true, reporter).await?;
+        stage("Starting the new Daemon");
+        complete_rollback_after(
+            start_daemon(&launch.profile, &args, &transaction, announce).await,
+        )?;
+        tokio::task::spawn_blocking(|| {
+            managed_launch(daemon_pid().context("Restart successor is unavailable")?)
+        })
+        .await?
+    }
+    .await;
+    let successor = match replaced {
+        Ok(successor) => successor,
+        Err(error) => {
+            let core_only = args.core_only;
+            return Err(
+                tokio::task::spawn_blocking(move || report_if_stopped(error, core_only)).await?,
+            );
+        }
+    };
     tracing::info!(target: "serve.lifecycle", old_pid = pid, new_pid = successor.pid, "daemon restarted");
     Ok(successor)
+}
+
+/// Says how to start AoE again when a failed restart left no Daemon behind.
+fn report_if_stopped(error: anyhow::Error, core_only: bool) -> anyhow::Error {
+    if daemon_status() != DaemonStatus::Absent {
+        return error;
+    }
+    // A successor that became ready before it died has already consumed the retained launch.
+    let command = if retained_launch().is_ok() {
+        "aoe serve --rollback"
+    } else if core_only {
+        "aoe serve --core-only"
+    } else {
+        "aoe serve"
+    };
+    error.context(format!(
+        "The restart failed and AoE is stopped. Start it again with `{command}`"
+    ))
 }
 
 fn stale_cleanup_notice(pid: i32, announce: bool) -> Option<&'static str> {
@@ -2902,7 +2948,7 @@ impl TuiControlLease {
         if self.target.process.is_none() {
             return Ok(());
         }
-        stop_daemon_locked(&self.transaction, false).await
+        stop_daemon_locked(&self.transaction, AfterStop::Nothing, false).await
     }
 
     async fn restart(self, args: ServeArgs) -> Result<ServeLaunch> {
@@ -3049,11 +3095,69 @@ fn bail_foreign_pid(pid: i32) -> Result<()> {
 #[tracing::instrument(target = "serve.shutdown", skip_all)]
 pub(crate) async fn stop_daemon() -> Result<()> {
     let transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
-    stop_daemon_locked(&transaction, true).await
+    stop_daemon_locked(&transaction, AfterStop::Nothing, true).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AfterStop {
+    Nothing,
+    /// A new Daemon, which cannot start while `serve.lock` is held.
+    Replacement,
+}
+
+/// How long a lock may outlive the observed exit of the Daemon that held it.
+const LOCK_RELEASE_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The lifetime lease of a Daemon that exited, or `None` while another process keeps it.
+/// macOS hides an exiting process before it closes its files, the lowest descriptor last, so the
+/// lease and then `serve.lock` can still be held for a moment. A `serve.lock` held past the
+/// deadline refuses only a replacement: the lease alone proves that the state has no owner.
+async fn lifetime_after_exit(
+    transaction: &crate::daemon::lifecycle::Transaction,
+    next: AfterStop,
+) -> Result<Option<crate::daemon::lifecycle::Lifetime>> {
+    let deadline = std::time::Instant::now() + LOCK_RELEASE_GRACE;
+    let mut lifetime = None;
+    let mut reported = None;
+    loop {
+        if lifetime.is_none() {
+            lifetime = transaction.try_lifetime()?;
+        }
+        let held = if lifetime.is_none() {
+            "daemon/lifetime.lock"
+        } else if matches!(try_lock_serve(), Ok(None)) {
+            "serve.lock"
+        } else {
+            return Ok(lifetime);
+        };
+        if std::time::Instant::now() >= deadline {
+            anyhow::ensure!(
+                lifetime.is_none() || next == AfterStop::Nothing,
+                "Daemon exited, but another process holds serve.lock; preserving serve state"
+            );
+            return Ok(lifetime);
+        }
+        if reported.replace(held) != Some(held) {
+            tracing::info!(target: "serve.lifecycle", "{held} is still held after the Daemon exited; waiting");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+/// A lease that cannot be taken after the exit must be refused while the Daemon still runs.
+fn check_lifetime_lock(
+    transaction: &crate::daemon::lifecycle::Transaction,
+    pid: u32,
+) -> Result<()> {
+    transaction.try_lifetime().with_context(|| {
+        format!("Cannot use the lifetime lock; the Daemon (PID {pid}) was left running")
+    })?;
+    Ok(())
 }
 
 async fn stop_daemon_locked(
     transaction: &crate::daemon::lifecycle::Transaction,
+    next: AfterStop,
     announce: bool,
 ) -> Result<()> {
     let path = pid_file_path()?;
@@ -3121,6 +3225,7 @@ async fn stop_daemon_locked(
             );
         }
     }
+    check_lifetime_lock(transaction, pid as u32)?;
     anyhow::ensure!(
         crate::process::process_birth_identity(pid as u32)?.as_ref() == Some(&birth)
             && !process.exited()?,
@@ -3147,9 +3252,8 @@ async fn stop_daemon_locked(
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
-    // The proven-exited Daemon released its lease. Hold it here so the state is deleted only
-    // while nothing else owns the namespace.
-    let _lifetime = transaction.try_lifetime()?.context(
+    // Held so the state is deleted only while nothing else owns the namespace.
+    let _lifetime = lifetime_after_exit(transaction, next).await?.context(
         "Daemon exited, but another process holds the serve lifetime lease; preserving serve state",
     )?;
     clear_serve_state(pid);
@@ -4917,6 +5021,41 @@ mod tests {
         assert!(launch.read()?.is_none());
         assert!(secret.read()?.is_none());
         assert!(complete_rollback_after(Ok(())).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_stopped_restart_names_rollback_only_while_the_retained_pair_is_usable() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let _app = crate::session::test_support::isolate_app_dir_at(root.path());
+        let transaction = crate::daemon::lifecycle::Transaction::try_acquire()?;
+        let report = |core_only| {
+            format!(
+                "{:#}",
+                report_if_stopped(anyhow::anyhow!("not ready"), core_only)
+            )
+        };
+        let expected = |command: &str| {
+            format!(
+                "The restart failed and AoE is stopped. Start it again with `{command}`: not ready"
+            )
+        };
+
+        retain_rollback_launch(&transaction, &sample_launch(), Some("secret"))?;
+        assert_eq!(report(false), expected("aoe serve --rollback"));
+        assert_eq!(report(true), expected("aoe serve --rollback"));
+
+        launch_file("serve.rollback.passphrase")?.remove()?;
+        assert_eq!(report(false), expected("aoe serve"), "credentials are gone");
+
+        retain_rollback_launch(&transaction, &sample_launch(), Some("secret"))?;
+        complete_rollback_after(Ok(()))?;
+        assert_eq!(
+            report(false),
+            expected("aoe serve"),
+            "the pair was consumed"
+        );
+        assert_eq!(report(true), expected("aoe serve --core-only"));
         Ok(())
     }
 
