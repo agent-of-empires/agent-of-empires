@@ -9,7 +9,7 @@ import type { Page } from "@playwright/test";
 
 import { test, expect } from "./helpers/mockedTest";
 import { composer as composerBox } from "./helpers/acp";
-import { mockAcpSession, openStructuredSession } from "./helpers/acpMock";
+import { agentMessageChunk, mockAcpSession, openStructuredSession, stopped } from "./helpers/acpMock";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 // The fixture is saved whole from a debug aoe serve; a partial one would fall back to zinc's colours.
@@ -47,6 +47,64 @@ test("a send the Daemon refuses goes back in the empty composer, not the transcr
   await expect(page.getByTestId("user-message-not-sent")).toHaveCount(0);
 });
 
+test("a Not sent message keeps its place as later messages land, survives a reload, and Dismiss removes it", async ({
+  page,
+}) => {
+  const mock = await mockAcpSession(page, {
+    title: "story-unsent-kept",
+    initialEvents: [
+      { AcpSessionAssigned: { acp_session_id: "acp-story" } },
+      { UserPromptSent: { text: "hello", prompt_id: "p-hello" } },
+      agentMessageChunk("hi there"),
+      stopped(),
+    ],
+    onPrompt: () => [agentMessageChunk("docs updated"), stopped()],
+  });
+  let refuse = true;
+  let answer: () => void = () => {};
+  const answered = new Promise<void>((resolve) => (answer = resolve));
+  let seen: () => void = () => {};
+  const sent = new Promise<void>((resolve) => (seen = resolve));
+  // Only the first send is refused; later ones go to the mock, which answers them.
+  await page.route("**/api/sessions/*/acp/prompt", async (r) => {
+    if (!refuse) return r.fallback();
+    refuse = false;
+    seen();
+    await answered;
+    await r.fulfill({ status: 400, body: "the worker went away" });
+  });
+  await openStructuredSession(page, mock);
+  const composer = composerBox(page);
+  const transcript = page.getByTestId("acp-viewport");
+  await expect(transcript.getByText("hi there")).toBeVisible();
+  await composer.fill("fix the flaky build");
+  await composer.press("Enter");
+  await sent;
+  await composer.fill("and the docs");
+  answer();
+  await expect(page.getByTestId("user-message-not-sent")).toHaveText("Not sent");
+  await composer.press("Enter");
+  await expect(transcript.getByText("docs updated")).toBeVisible();
+
+  const top = async (text: string) => (await transcript.getByText(text, { exact: true }).boundingBox())!.y;
+  const inOrder = async () => {
+    const ys = await Promise.all(["hi there", "fix the flaky build", "and the docs", "docs updated"].map(top));
+    expect(ys).toEqual([...ys].sort((a, b) => a - b));
+  };
+  await inOrder();
+
+  await page.reload();
+  await expect(transcript.getByText("docs updated")).toBeVisible();
+  await expect(page.getByTestId("user-message-not-sent")).toHaveText("Not sent");
+  await inOrder();
+
+  await page.getByRole("button", { name: "Dismiss this unsent message" }).click();
+  await expect(transcript.getByText("fix the flaky build")).toHaveCount(0);
+  await page.reload();
+  await expect(transcript.getByText("docs updated")).toBeVisible();
+  await expect(transcript.getByText("fix the flaky build")).toHaveCount(0);
+});
+
 test("a send that fails after the user typed again stays in the transcript, labelled Not sent", async ({ page }) => {
   const { composer, sent, fail, transcript } = await openSession(page, "story-unsent-labelled");
   await composer.fill("fix the flaky build");
@@ -72,17 +130,36 @@ async function linesEndAtRight(page: Page, label: string) {
   return ends.map((end) => Math.abs(end - right) <= 2);
 }
 
-test("on a phone, the Not confirmed label wraps right-aligned over its message, as Not sent sits", async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 844 });
+test("on a phone, the Not confirmed label wraps right-aligned over its message, as Not sent sits, with Dismiss by it", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 375, height: 812 });
   const unconfirmed = await openSession(page, "story-unsent-align", 500);
   await unconfirmed.composer.fill("fix the flaky build");
   await unconfirmed.composer.press("Enter");
   await unconfirmed.sent;
   unconfirmed.fail();
   await expect(page.getByTestId("user-message-unconfirmed")).toBeVisible();
-  const lines = await linesEndAtRight(page, "user-message-unconfirmed");
-  expect(lines.length, "the label wraps at this width").toBeGreaterThan(1);
-  expect(lines).toEqual(lines.map(() => true));
+  const ends = await linesEndAtRight(page, "user-message-unconfirmed");
+  expect(ends.length, "the label wraps at this width").toBeGreaterThan(1);
+  expect(ends).toEqual(ends.map(() => true));
+  // Measured from the label's text lines, not its box: a right-aligned label's box can reach far left of its text.
+  const dismiss = (await page.getByRole("button", { name: "Dismiss this unconfirmed message" }).boundingBox())!;
+  const lines = await page.getByTestId("user-message-unconfirmed").evaluate((el) => {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    return Array.from(range.getClientRects(), ({ left, right, top, bottom }) => ({ left, right, top, bottom }));
+  });
+  const apart = (a0: number, a1: number, b0: number, b1: number) => Math.max(0, b0 - a1, a0 - b1);
+  const nearest = Math.min(
+    ...lines.map((l) =>
+      Math.max(
+        apart(l.left, l.right, dismiss.x, dismiss.x + dismiss.width),
+        apart(l.top, l.bottom, dismiss.y, dismiss.y + dismiss.height),
+      ),
+    ),
+  );
+  expect(nearest, "Dismiss's distance from the nearest line of the label").toBeLessThanOrEqual(12);
 });
 
 test("on a phone, the Not sent label ends at its message's right edge", async ({ page }) => {

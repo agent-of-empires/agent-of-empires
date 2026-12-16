@@ -64,6 +64,8 @@ export type Action =
   | { kind: "mark_prompt_unconfirmed"; id: string }
   /** A send refused before it had a row (a failed wake, an archived Session): kept as a Not sent row, never sent. */
   | { kind: "keep_not_sent_prompt"; id: string; text: string; attachments?: AcpAttachment[] }
+  /** Removes a Not sent or Not confirmed row. A Not confirmed prompt's server row still shows if it lands. */
+  | { kind: "dismiss_labelled_prompt"; id: string }
   | { kind: "error"; message: string; target?: NonNullable<AcpState["interactionError"]>["target"] }
   // A launch the daemon refused and kept the prompt for: shown through the startup banner.
   | { kind: "blocked_launch"; message: string; cause: StartupCause | null; promptId: string }
@@ -358,6 +360,7 @@ export function reducer(state: AcpState, action: Action): AcpState {
         text: action.text,
         attachments: action.attachments && action.attachments.length > 0 ? action.attachments : undefined,
         at: new Date().toISOString(),
+        afterId: state.activity.at(-1)?.id ?? null,
       };
       return {
         ...state,
@@ -394,8 +397,14 @@ export function reducer(state: AcpState, action: Action): AcpState {
           text: action.text,
           attachments: action.attachments && action.attachments.length > 0 ? action.attachments : undefined,
           at: new Date().toISOString(),
+          afterId: state.activity.at(-1)?.id ?? null,
           notSent: true,
         }),
+      };
+    case "dismiss_labelled_prompt":
+      return {
+        ...state,
+        optimisticRows: state.optimisticRows.filter((r) => r.id !== action.id || (!r.notSent && !r.unconfirmed)),
       };
     case "mark_prompt_not_sent":
     case "mark_prompt_unconfirmed": {

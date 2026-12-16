@@ -40,6 +40,7 @@ import type {
 import { useAgentProfile } from "../../lib/agentProfileContext";
 import { canOfferEarlier, earlierAction } from "../../lib/historyScroll";
 import { activityToThreadMessages, clearFoldGeneration } from "./activityMessages";
+import { withOptimisticRows } from "./optimisticRows";
 import { useCancelEscalation } from "./useCancelEscalation";
 
 type Session = ReturnType<typeof useAcpSession>;
@@ -101,6 +102,8 @@ export interface AcpContext {
   canSendQueuedNow: boolean;
   sendNowInterruptsTurn: boolean;
   dismissRejectedPrompt: (id: string) => void;
+  /** Removes a Not sent or Not confirmed row and its stored copy. */
+  dismissLabelledPrompt: (id: string) => void;
   dismissModeSwitchFailed: () => void;
   dismissSessionNotice: (id: string) => void;
   setConfigOption: (configId: string, value: string) => Promise<void>;
@@ -169,7 +172,7 @@ function usePendingAttachments(sessionId: string) {
       cancelled = true;
     };
   }, [sessionId]);
-  return { pendingAttachments, setPendingAttachments, pendingAttachmentsRef };
+  return { pendingAttachments, setPendingAttachments, pendingAttachmentsRef, hydratedRef };
 }
 
 export function AcpRuntime({
@@ -183,7 +186,8 @@ export function AcpRuntime({
 }: Props) {
   const acp = useAcpSession(sessionId, acpWorkerState, archivedAt, snoozedUntil, queuedCount);
   const agentProfile = useAgentProfile();
-  const { pendingAttachments, setPendingAttachments, pendingAttachmentsRef } = usePendingAttachments(sessionId);
+  const { pendingAttachments, setPendingAttachments, pendingAttachmentsRef, hydratedRef } =
+    usePendingAttachments(sessionId);
   const onCancel = useCancelEscalation(
     sessionId,
     acp.state.promptSeq,
@@ -204,29 +208,26 @@ export function AcpRuntime({
     else if (action === "fetch") void loadOlder();
   }, [canLoadEarlier, hasMoreOlder, loadEarlier, loadOlder]);
 
-  // Optimistic rows append until their server row (by id, in the full activity) lands.
-  const displayActivity = useMemo(() => {
-    const optimistic = acp.state.optimisticRows;
-    if (optimistic.length === 0) return windowedActivity;
-    const serverIds = new Set(acp.state.activity.map((r) => r.id));
-    const pending = optimistic.filter((o) => !serverIds.has(o.id));
-    return pending.length > 0 ? windowedActivity.concat(pending) : windowedActivity;
-  }, [windowedActivity, acp.state.optimisticRows, acp.state.activity]);
+  const displayActivity = useMemo(
+    () => withOptimisticRows(acp.state.activity, windowedActivity, acp.state.optimisticRows),
+    [windowedActivity, acp.state.optimisticRows, acp.state.activity],
+  );
 
   // A send nothing kept goes back in the Session's composer on screen when it settles (after a reopen, another
   // runtime's) if that holds nothing, its row dropped so the text shows once. Otherwise it stays in the transcript,
-  // labelled Not sent: over newer text, a recalled message or staged files, and with no composer mounted, where only a
-  // stored draft could take it and nothing confirms that write.
-  const { sendPrompt: send, forgetUnsentPrompt, markPromptNotSent, keepNotSent } = acp;
+  // labelled Not sent: over newer text, a recalled message or staged files (or files not loaded yet), and with no
+  // composer mounted, where only a stored draft could take it and nothing confirms that write.
+  const { sendPrompt: send, forgetUnsentPrompt, markPromptNotSent, keepNotSent, dismissLabelledPrompt } = acp;
   const composerFieldRef = useRef<ComposerField | null>(null);
   useEffect(
     () =>
       claimComposer(sessionId, {
         field: composerFieldRef,
         attachments: pendingAttachmentsRef,
+        attachmentsLoaded: hydratedRef,
         setAttachments: setPendingAttachments,
       }),
-    [sessionId, pendingAttachmentsRef, setPendingAttachments],
+    [sessionId, pendingAttachmentsRef, hydratedRef, setPendingAttachments],
   );
   const sendPrompt = useCallback(
     async (text: string, attachments?: PromptAttachmentInput[]) => {
@@ -234,7 +235,13 @@ export function AcpRuntime({
       if (outcome.kind !== "unsent") return outcome;
       const owner = composerOwner(sessionId);
       const field = owner?.field.current;
-      if (owner && field && !field.occupied() && owner.attachments.current.length === 0) {
+      if (
+        owner &&
+        field &&
+        !field.occupied() &&
+        owner.attachmentsLoaded.current &&
+        owner.attachments.current.length === 0
+      ) {
         if (outcome.rowId) forgetUnsentPrompt(outcome.rowId);
         field.load(outcome.text);
         if (outcome.attachments?.length) owner.setAttachments(outcome.attachments);
@@ -320,6 +327,7 @@ export function AcpRuntime({
         canSendQueuedNow: acp.canSendQueuedNow,
         sendNowInterruptsTurn: acp.sendNowInterruptsTurn,
         dismissRejectedPrompt: acp.dismissRejectedPrompt,
+        dismissLabelledPrompt,
         dismissModeSwitchFailed: acp.dismissModeSwitchFailed,
         dismissSessionNotice: acp.dismissSessionNotice,
         setConfigOption: acp.setConfigOption,

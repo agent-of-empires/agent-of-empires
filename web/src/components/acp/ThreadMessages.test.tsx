@@ -18,7 +18,8 @@ import { writeClipboard } from "../../lib/clipboard";
 import * as openInNewTabModule from "../../lib/openInNewTab";
 import type { ActivityRow, ToolCall } from "../../lib/acpTypes";
 import { activityToThreadMessages, SUBAGENT_TASK_NAME, TODO_GROUP_NAME, TOOL_GROUP_NAME } from "./activityMessages";
-import { AssistantMessage, UserMessage } from "./ThreadMessages";
+import { DismissLabelledPromptContext } from "./dismissLabelledPrompt";
+import { AssistantMessage, SendResultStatus, UserMessage } from "./ThreadMessages";
 
 vi.mock("../../lib/clipboard", () => ({ writeClipboard: vi.fn().mockResolvedValue(true) }));
 
@@ -102,6 +103,68 @@ describe("UserMessage send labels", () => {
     ];
     render(<Harness messages={activityToThreadMessages(rows, false)} />);
     expect(screen.getByTestId("user-message-unconfirmed").className.split(/\s+/)).toContain("text-status-warning-text");
+  });
+
+  it.each([
+    ["notSent", "Dismiss this unsent message"],
+    ["unconfirmed", "Dismiss this unconfirmed message"],
+  ] as const)("offers Dismiss on a %s message, for that message", (label, name) => {
+    const dismiss = vi.fn();
+    const rows: ActivityRow[] = [
+      { id: "p0", kind: "user_prompt", text: "Sent fine", at: "2026-10-06T00:00:00Z" },
+      { id: "p1", kind: "user_prompt", text: "Bump the changelog", at: "2026-10-06T00:00:01Z", [label]: true },
+    ];
+    render(
+      <DismissLabelledPromptContext.Provider value={dismiss}>
+        <Harness messages={activityToThreadMessages(rows, false)} />
+      </DismissLabelledPromptContext.Provider>,
+    );
+    expect(screen.getAllByRole("button", { name: /^Dismiss this/ })).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name }));
+    expect(dismiss).toHaveBeenCalledWith("p1");
+  });
+
+  it.each([
+    [1, "1 attachment wasn't kept"],
+    [2, "2 attachments weren't kept"],
+  ])("says when %s attachment bytes weren't kept across a reload", (count, line) => {
+    const rows: ActivityRow[] = [
+      {
+        id: "p1",
+        kind: "user_prompt",
+        text: "See these",
+        at: "2026-10-06T00:00:00Z",
+        notSent: true,
+        attachmentsNotKept: count,
+      },
+    ];
+    render(<Harness messages={activityToThreadMessages(rows, false)} />);
+    expect(screen.getByTestId("user-message-attachments-not-kept").textContent).toBe(line);
+  });
+});
+
+describe("SendResultStatus", () => {
+  const sent = (id: string, label?: "notSent" | "unconfirmed"): ActivityRow => ({
+    id,
+    kind: "user_prompt",
+    text: id,
+    at: "2026-10-06T00:00:00Z",
+    ...(label && { [label]: true }),
+  });
+
+  it("says nothing about rows marked before it mounted, then says when a message is marked", () => {
+    const view = render(<SendResultStatus rows={[sent("old", "notSent")]} />);
+    const status = screen.getByRole("status");
+    expect(status.textContent).toBe("");
+    view.rerender(<SendResultStatus rows={[sent("old", "notSent"), sent("new")]} />);
+    expect(status.textContent).toBe("");
+    view.rerender(<SendResultStatus rows={[sent("old", "notSent"), sent("new", "unconfirmed")]} />);
+    expect(status.textContent).toBe("Your message may not have been sent.");
+    view.rerender(
+      <SendResultStatus rows={[sent("old", "notSent"), sent("new", "unconfirmed"), sent("x", "notSent")]} />,
+    );
+    expect(status.textContent).toBe("Your message was not sent.");
+    expect(status.getAttribute("aria-live")).toBe("polite");
   });
 });
 

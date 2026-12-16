@@ -1,5 +1,5 @@
 // #6872 S4: once this view's connection stops retrying while the Daemon still answers, the transcript ends in a
-// card that says so, with Reconnect, instead of a line in the banner strip.
+// card that says so, with Reconnect; the banner strip keeps saying the connection is lost, without a second Reconnect.
 
 import type { Route } from "@playwright/test";
 
@@ -26,7 +26,8 @@ test("a connection that runs out of retries ends the transcript in a card whose 
     await expect(card).toBeVisible({ timeout: 500 });
   }).toPass({ timeout: 30_000 });
   await expect(card.getByRole("heading", { name: "Connection lost" })).toBeVisible();
-  await expect(page.getByText("Connection lost.")).toHaveCount(0);
+  await expect(page.getByText("Connection lost.", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Reconnect" })).toHaveCount(1);
 
   // While the app's Daemon-down banner speaks for every Session, the card steps aside, and comes back after.
   const list = /\/api\/sessions(\?.*)?$/;

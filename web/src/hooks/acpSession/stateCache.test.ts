@@ -682,3 +682,103 @@ describe("useBackgroundTasks", () => {
     clearAcpCache("sess-sh");
   });
 });
+
+describe("Not sent and Not confirmed rows", () => {
+  const server = (id: string, kind: ActivityRow["kind"] = "message"): ActivityRow => ({
+    id,
+    kind,
+    text: id,
+    at: "2026-12-16T10:00:00.000Z",
+  });
+  const labelled = (id: string, label: "notSent" | "unconfirmed", extra: Partial<ActivityRow> = {}): ActivityRow => ({
+    id,
+    kind: "user_prompt",
+    text: `text of ${id}`,
+    at: "2026-12-16T10:01:00.000Z",
+    afterId: "a1",
+    [label]: true,
+    ...extra,
+  });
+  const withOptimistic = (rows: ActivityRow[], activity: ActivityRow[] = [server("a1")]): AcpState => ({
+    ...emptyAcpState(),
+    activity,
+    optimisticRows: rows,
+  });
+  const reload = async () => {
+    vi.resetModules();
+    return import("./stateCache");
+  };
+  const file = (name: string) => ({
+    id: name,
+    kind: "image" as const,
+    mimeType: "image/png",
+    name,
+    size: 3,
+    url: "data:",
+  });
+  afterEach(() => clearAcpCache());
+
+  it.each(["notSent", "unconfirmed"] as const)(
+    "keeps a %s row across a reload with its text, label and anchor, and says how many attachments weren't kept",
+    async (label) => {
+      cacheSet(
+        "labelled-reload",
+        withOptimistic([labelled("p1", label, { attachments: [file("a.png"), file("b.png")] })]),
+      );
+      const reloaded = await reload();
+      const rows = reloaded.loadPersistedState("labelled-reload")?.optimisticRows;
+      expect(rows).toEqual([
+        {
+          id: "p1",
+          kind: "user_prompt",
+          text: "text of p1",
+          at: "2026-12-16T10:01:00.000Z",
+          afterId: "a1",
+          [label]: true,
+          attachmentsNotKept: 2,
+        },
+      ]);
+    },
+  );
+
+  it("drops a dismissed row's copy, so a reload doesn't bring it back", async () => {
+    cacheSet("labelled-dismissed", withOptimistic([labelled("p1", "notSent"), labelled("p2", "unconfirmed")]));
+    cacheSet("labelled-dismissed", withOptimistic([labelled("p2", "unconfirmed")]));
+    const reloaded = await reload();
+    expect(reloaded.loadPersistedState("labelled-dismissed")?.optimisticRows.map((r) => r.id)).toEqual(["p2"]);
+  });
+
+  it("drops a Not confirmed row and its copy on a reload once its server row is in the transcript", async () => {
+    cacheSet("labelled-landed", withOptimistic([labelled("p1", "unconfirmed")]));
+    writeEntry("labelled-landed", {
+      ...emptyAcpState(),
+      lastSeq: 9,
+      activity: [server("a1"), server("p1", "user_prompt")],
+    } as unknown as Record<string, unknown>);
+    const reloaded = await reload();
+    expect(reloaded.loadPersistedState("labelled-landed")?.optimisticRows).toEqual([]);
+    expect(localStorage.getItem("aoe:acp-unsent:v1:labelled-landed:p1")).toBeNull();
+  });
+
+  it("keeps the newest 20 rows of a Session", async () => {
+    const rows = Array.from({ length: 21 }, (_, i) =>
+      labelled(`p${i}`, "notSent", { at: `2026-12-16T10:${String(10 + i).padStart(2, "0")}:00.000Z` }),
+    );
+    cacheSet("labelled-cap", withOptimistic(rows));
+    const reloaded = await reload();
+    const kept = reloaded.loadPersistedState("labelled-cap")?.optimisticRows.map((r) => r.id);
+    expect(kept).toEqual(rows.slice(1).map((r) => r.id));
+  });
+
+  it("leaves a row another tab stored", () => {
+    const stored = labelled("theirs", "notSent");
+    localStorage.setItem(
+      "aoe:acp-unsent:v1:labelled-other:theirs",
+      JSON.stringify({ savedAt: Date.now(), row: stored }),
+    );
+    cacheSet("labelled-other", withOptimistic([labelled("mine", "notSent")]));
+    cacheSet("labelled-other", withOptimistic([]));
+    expect(localStorage.getItem("aoe:acp-unsent:v1:labelled-other:theirs")).not.toBeNull();
+    expect(localStorage.getItem("aoe:acp-unsent:v1:labelled-other:mine")).toBeNull();
+  });
+});

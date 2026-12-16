@@ -7,7 +7,7 @@ export interface SessionStateInput extends Pick<QueuedReasonInput, "agent" | "wa
   containerGone: string | null;
   /** The Daemon refuses every send. */
   readOnly: boolean;
-  /** The Daemon is unreachable; a send that fails then goes back in the composer. */
+  /** The Daemon is unreachable; a send that fails then is marked in the transcript. */
   serverDown: boolean;
   /** This view's connection stopped retrying while the Daemon itself answers. */
   offline: boolean;

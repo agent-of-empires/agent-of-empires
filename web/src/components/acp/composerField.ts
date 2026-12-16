@@ -13,6 +13,8 @@ export interface ComposerField {
 export interface ComposerOwner {
   field: RefObject<ComposerField | null>;
   attachments: RefObject<PromptAttachmentInput[]>;
+  /** False until the stored files have loaded: until then `attachments` may be missing some. */
+  attachmentsLoaded: RefObject<boolean>;
   setAttachments: (attachments: PromptAttachmentInput[]) => void;
 }
 

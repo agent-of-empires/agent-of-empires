@@ -66,6 +66,7 @@ vi.mock("../../../hooks/useAcpSession", () => ({
 }));
 
 import { AcpRuntime } from "../AcpRuntime";
+import { withOptimisticRows } from "../optimisticRows";
 import type { ComposerField } from "../composerField";
 
 const row = (id: string, kind: ActivityRow["kind"], text: string): ActivityRow => ({
@@ -312,6 +313,23 @@ describe("AcpRuntime", () => {
       expect(names(view)).toBe("staged.png");
     });
 
+    it("stays Not sent while a reopened Session's stored files are loading, which stay as stored", async () => {
+      session.activity = [];
+      await setDraftAttachments("sess-unsent-loading", [stored]);
+      const field = typed("");
+      const release = answer(unsent("row-1", [staged]));
+      const releaseReads = holdReads();
+      const view = mount("sess-unsent-loading", field);
+      await click(view, "append");
+      await release();
+      expect(unsentRows.markPromptNotSent).toHaveBeenCalledWith("row-1");
+      expect(unsentRows.forgetUnsentPrompt).not.toHaveBeenCalled();
+      expect(field.load).not.toHaveBeenCalled();
+      releaseReads();
+      await vi.waitFor(() => expect(names(view)).toBe("stored.png"));
+      expect(await getDraftAttachments("sess-unsent-loading")).toEqual([stored]);
+    });
+
     it("goes back through the mounted composer, so it shows at once", async () => {
       session.activity = [];
       const field = typed("");
@@ -422,5 +440,57 @@ describe("AcpRuntime", () => {
       expect(unsentRows.forgetUnsentPrompt).not.toHaveBeenCalled();
       expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe("withOptimisticRows", () => {
+  const sent = (id: string, afterId: string | null, label?: "notSent" | "unconfirmed"): ActivityRow => ({
+    ...row(id, "user_prompt", id),
+    afterId,
+    ...(label && { [label]: true }),
+  });
+  const ids = (rows: ActivityRow[]) => rows.map((r) => r.id);
+  const history = [row("hi", "user_prompt", "hi"), row("hi-reply", "message", "hello")];
+
+  it("keeps a refused message where it was sent, above a later message and its reply", () => {
+    const activity = [...history, row("second", "user_prompt", "second"), row("second-reply", "message", "ok")];
+    expect(ids(withOptimisticRows(activity, activity, [sent("first", "hi-reply", "notSent")]))).toEqual([
+      "hi",
+      "hi-reply",
+      "first",
+      "second",
+      "second-reply",
+    ]);
+  });
+
+  it.each([
+    [
+      "a message still awaiting its answer goes last",
+      [sent("new", "hi", undefined)],
+      history,
+      ["hi", "hi-reply", "new"],
+    ],
+    [
+      "two marked on one row keep their send order",
+      [sent("x", "hi", "unconfirmed"), sent("y", "hi", "notSent")],
+      history,
+      ["hi", "x", "y", "hi-reply"],
+    ],
+    ["one sent into an empty transcript goes first", [sent("x", null, "notSent")], history, ["x", "hi", "hi-reply"]],
+    [
+      "one after a row this window doesn't show is hidden",
+      [sent("x", "hi", "notSent")],
+      history.slice(1),
+      ["hi-reply"],
+    ],
+    [
+      "one sent into an empty transcript is hidden while the window starts later",
+      [sent("x", null, "notSent")],
+      history.slice(1),
+      ["hi-reply"],
+    ],
+    ["one whose row has gone goes last", [sent("x", "gone", "notSent")], history, ["hi", "hi-reply", "x"]],
+  ])("%s", (_label, optimistic, windowed, want) => {
+    expect(ids(withOptimisticRows(history, windowed, optimistic))).toEqual(want);
   });
 });

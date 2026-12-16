@@ -49,7 +49,8 @@ import { adapterFix } from "./adapterProtocol";
 import { focusAfterCard } from "./cardFocus";
 import { SystemNotices } from "./SystemNotices";
 import { TRANSCRIPT_COLUMN } from "./transcriptColumn";
-import { AssistantMessage, UserMessage } from "./ThreadMessages";
+import { DismissLabelledPromptContext } from "./dismissLabelledPrompt";
+import { AssistantMessage, SendResultStatus, UserMessage } from "./ThreadMessages";
 import { NeedsYouBar } from "./NeedsYouBar";
 import { UsageLimitSection } from "./UsageLimitBanner";
 import { ToolExpansionProvider } from "./ToolExpansion";
@@ -401,7 +402,10 @@ function AcpChrome({
                 </div>
               )}
 
-              <ThreadPrimitive.Messages components={{ UserMessage, AssistantMessage }} />
+              <DismissLabelledPromptContext.Provider value={ctx.dismissLabelledPrompt}>
+                <ThreadPrimitive.Messages components={{ UserMessage, AssistantMessage }} />
+              </DismissLabelledPromptContext.Provider>
+              <SendResultStatus rows={state.optimisticRows} />
 
               <ThreadPrimitive.If running>
                 {/* A turn parked on an approval or question is waiting on the user, not stalled. */}

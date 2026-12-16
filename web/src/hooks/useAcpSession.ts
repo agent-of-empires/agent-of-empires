@@ -814,7 +814,11 @@ export function useAcpSession(
         );
         const url = acpUrl(sessionId, "prompt");
         // A transport failure can come after admission. Retry the same submission once.
-        const res = await fetch(url, request).catch(() => fetch(url, request));
+        let retried = false;
+        const res = await fetch(url, request).catch(() => {
+          retried = true;
+          return fetch(url, request);
+        });
         if (!res.ok) {
           const body = await safeText(res, Infinity);
           const detail = body.slice(0, 200);
@@ -835,7 +839,8 @@ export function useAcpSession(
             }
             return { kind: "queued", queuedId: kept.queuedId, submissionId: promptId };
           }
-          const rejected = res.status >= 400 && res.status < 500;
+          // A retry's 4xx (a revoked device's 401, say) can't say whether the first attempt ran.
+          const rejected = res.status >= 400 && res.status < 500 && !retried;
           // The worker is not up yet (idle-stopped or parked): the caller re-queues it, so no banner.
           const workerNotReady = res.status === 503 && detail.startsWith("worker_not_ready");
           const settle = rejected
@@ -1272,6 +1277,9 @@ export function useAcpSession(
       },
       markPromptNotSent: (id: string) => {
         if (sessionId) dispatchQueueAction(sessionId, { kind: "mark_prompt_not_sent", id });
+      },
+      dismissLabelledPrompt: (id: string) => {
+        if (sessionId) dispatchQueueAction(sessionId, { kind: "dismiss_labelled_prompt", id });
       },
     }),
     [sessionId],

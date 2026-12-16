@@ -132,6 +132,7 @@ export function activityToThreadMessages(
                   originSession: row.originSession,
                   notSent: row.notSent,
                   unconfirmed: row.unconfirmed,
+                  attachmentsNotKept: row.attachmentsNotKept,
                 },
               }
             : undefined,

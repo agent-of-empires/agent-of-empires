@@ -1720,6 +1720,29 @@ describe("sendPrompt outcomes", () => {
     });
   });
 
+  it.each([
+    ["after a first attempt that got no answer", "uncertain", true],
+    ["with no earlier attempt", "unsent", false],
+  ] as const)("reports a 401 %s as %s", async (_label, want, lostFirst) => {
+    let attempts = 0;
+    calls = installAcpFakes(({ url }) => {
+      if (!url.includes("/acp/prompt")) return undefined;
+      attempts += 1;
+      if (lostFirst && attempts === 1) throw new TypeError("response lost");
+      return new Response("device revoked", { status: 401 });
+    });
+    const hook = await openSession(`s-retry-401-${want}`);
+    let outcome: PromptSendOutcome | undefined;
+    await act(async () => {
+      outcome = await hook.result.current.sendPrompt("hello");
+    });
+    expect(outcome?.kind).toBe(want);
+    expect(attempts).toBe(lostFirst ? 2 : 1);
+    const sent = hook.result.current.state.optimisticRows.find((r) => r.text === "hello");
+    expect(sent?.unconfirmed ?? false).toBe(want === "uncertain");
+    hook.unmount();
+  });
+
   it("keeps a queued reset visible when a fresh submission replays an uncertain handoff", async () => {
     const reply = Promise.withResolvers<Response>();
     const rows: ServerQueuedPrompt[] = [];

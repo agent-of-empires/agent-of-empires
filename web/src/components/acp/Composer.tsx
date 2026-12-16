@@ -98,7 +98,8 @@ interface Props {
   blockedReason?: string | null;
   /** What Send does instead of sending now, shown under the composer. */
   sendReason?: string | null;
-  /** The Daemon is unreachable. A send that fails then isn't kept, so Send promises no later delivery. */
+  /** The Daemon is unreachable: a send that fails then is marked in the transcript, so Send promises no later
+   *  delivery. */
   serverDown?: boolean;
   /** The Worker is running; only the connection is down. */
   connecting?: boolean;

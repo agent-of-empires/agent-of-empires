@@ -11,9 +11,9 @@ const ACTION_BUTTON =
 
 /**
  * The conversation's own connection line, one at a time, and only what the app's banners do not already say:
- * while the Daemon is unreachable its banner speaks for every Session, so this keeps quiet. Once retries run out
- * the offline card at the end of the transcript takes over, unless a card that outranks it is showing: then Reconnect
- * stays here.
+ * while the Daemon is unreachable its banner speaks for every Session, so this keeps quiet. Once retries run out it
+ * says the connection is lost, so the line never just vanishes for someone scrolled up; Reconnect is on the offline
+ * card at the end of the transcript, or here when a card that outranks it is showing.
  */
 export function SystemNotices({
   status,
@@ -70,18 +70,21 @@ export function SystemNotices({
       ? "Auto-resume stopped: the same prompt was re-sent too many times without getting through. Send a new prompt."
       : null,
   ].filter((l): l is string => l !== null);
-  if (lines.length === 0 && !reconnectHere) return null;
+  const lost = (exhausted && !daemonDown) || !!reconnectHere;
+  if (lines.length === 0 && !lost) return null;
   return (
     <div className="bg-status-waiting/15 border-b border-status-waiting/30 px-4 py-1.5 space-y-1 text-xs md:text-meta text-status-waiting">
       {lines.map((text) => (
         <div key={text}>{text}</div>
       ))}
-      {reconnectHere && (
+      {lost && (
         <div className="flex items-center justify-between gap-3">
           <span>{hasEverOpened ? "Connection lost." : "Could not connect."}</span>
-          <button type="button" onClick={reconnectHere} className={ACTION_BUTTON}>
-            Reconnect
-          </button>
+          {reconnectHere && (
+            <button type="button" onClick={reconnectHere} className={ACTION_BUTTON}>
+              Reconnect
+            </button>
+          )}
         </div>
       )}
     </div>
