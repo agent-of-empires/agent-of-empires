@@ -3800,7 +3800,18 @@ fn pane_accepts_automatic_input(
         // No marker says the box is drawn, but a status rule can still show the
         // agent parked on a question for a person: never type into that. A bundled
         // fallback without a pane detector cannot rule out a dialog either, so hold
-        // its prompt; a launch-only plugin agent keeps the documented allowance.
+        // its prompt when no matching rule decides; a launch-only plugin agent keeps
+        // the documented allowance.
+        let alias = crate::tmux::status_rules::effective_detect_as(
+            &instance.source_profile,
+            &instance.tool,
+            &instance.detect_as,
+        );
+        let detector_tool = if alias.is_empty() {
+            instance.tool.as_str()
+        } else {
+            alias.as_ref()
+        };
         match instance.detect_pane_now(
             &instance.source_profile,
             tmux,
@@ -3810,11 +3821,29 @@ fn pane_accepts_automatic_input(
             Some((Some(crate::session::Status::Waiting), _)) => {
                 return Err(TerminalPromptBlocker::AgentWaiting.into());
             }
-            None if crate::tmux::status_detection::is_bundled_fallback_without_pane_detector(
-                &instance.tool,
-            ) =>
-            {
-                return Err(TerminalPromptBlocker::AgentWaiting.into());
+            None => {
+                let rules_tool = crate::tmux::status_rules::detection_tool(
+                    &instance.source_profile,
+                    &instance.tool,
+                    &instance.detect_as,
+                );
+                match crate::tmux::status_rules::matched_rule(
+                    &instance.source_profile,
+                    rules_tool.as_ref(),
+                    &screen,
+                ) {
+                    Some(crate::session::Status::Waiting) => {
+                        return Err(TerminalPromptBlocker::AgentWaiting.into());
+                    }
+                    Some(_) => {}
+                    None if crate::tmux::status_detection::is_bundled_fallback_without_pane_detector(
+                        detector_tool,
+                    ) =>
+                    {
+                        return Err(TerminalPromptBlocker::AgentWaiting.into());
+                    }
+                    None => {}
+                }
             }
             _ => {}
         }
@@ -8114,6 +8143,216 @@ mod tests {
             .await
             .expect("turn is kept");
         assert_eq!(turn.error_code.as_deref(), Some("agent_waiting"));
+    }
+
+    /// A wrapper aliased to OMP through `agent_detect_as` gets the same refusal
+    /// as a direct OMP session when no pane detector can read the dialog.
+    #[test]
+    #[serial_test::serial]
+    fn terminal_initial_turn_is_refused_for_an_omp_alias_without_a_pane_detector() {
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        const PROFILE: &str = "omp-alias-no-detector-test";
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(PROFILE);
+        let mut config = crate::session::Config::default();
+        config
+            .session
+            .agent_detect_as
+            .insert("my-omp".to_string(), "omp".to_string());
+        crate::tmux::status_rules::install_from_config(PROFILE, &config);
+        let mut inst = terminal_turn_instance(
+            "sess-no-detector-alias",
+            "term-no-detector-alias",
+            "must-not-type",
+        );
+        inst.tool = "my-omp".into();
+        inst.source_profile = PROFILE.to_string();
+        assert!(inst.ready_markers().is_empty());
+        let pane = start_terminal_pane(&inst, "printf 'Confirm?\\n'; exec cat", false);
+        wait_for_pane(&pane, |screen| screen.contains("Confirm?"));
+        let tmux = crate::tmux::Session::from_name(pane.name());
+        let pane_id = tmux
+            .live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())
+            .unwrap();
+        let error = pane_accepts_automatic_input(&inst, &tmux, &pane_id)
+            .expect_err("the aliased wrapper cannot rule out a dialog");
+        assert_eq!(
+            error.downcast_ref::<TerminalPromptBlocker>(),
+            Some(&TerminalPromptBlocker::AgentWaiting)
+        );
+    }
+
+    /// A configured `idle` rule that matches the screen lets a markerless OMP
+    /// pane receive its first prompt even though OMP has no pane detector.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn terminal_initial_turn_honors_a_configured_idle_rule_without_a_pane_detector() {
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        const PROFILE: &str = "omp-idle-rule-no-detector-test";
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(PROFILE);
+        let rule = crate::session::config::StatusRule {
+            status: crate::agents::HookStatus::Idle,
+            contains: Some("composer ready".to_string()),
+            regex: None,
+        };
+        crate::session::config::update_config(|config| {
+            config
+                .agents
+                .entry("omp".to_string())
+                .or_default()
+                .status_rules = vec![rule.clone()];
+        })
+        .unwrap();
+        let mut config = crate::session::Config::default();
+        config
+            .agents
+            .entry("omp".to_string())
+            .or_default()
+            .status_rules = vec![rule];
+        crate::tmux::status_rules::install_from_config(PROFILE, &config);
+
+        let mut inst = terminal_turn_instance(
+            "sess-omp-idle-rule",
+            "term-omp-idle-rule",
+            "typed-with-rule",
+        );
+        inst.tool = "omp".into();
+        inst.source_profile = PROFILE.to_string();
+        let pane = start_terminal_pane(&inst, "printf 'composer ready\\n'; exec cat", false);
+        let service = crate::server::test_support::build_test_app_state(vec![inst])
+            .session_service
+            .clone();
+
+        service
+            .drain_terminal_initial_turn_within(
+                "sess-omp-idle-rule",
+                std::time::Duration::from_secs(10),
+            )
+            .await;
+
+        assert!(pane_text(&pane).contains("typed-with-rule"));
+        assert!(pending_turn(&service, "sess-omp-idle-rule").await.is_none());
+    }
+
+    /// A configured `waiting` rule that matches the screen still holds the
+    /// prompt back for a markerless OMP pane.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn terminal_initial_turn_refuses_a_configured_waiting_rule_without_a_pane_detector() {
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        const PROFILE: &str = "omp-waiting-rule-no-detector-test";
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(PROFILE);
+        let rule = crate::session::config::StatusRule {
+            status: crate::agents::HookStatus::Waiting,
+            contains: Some("confirm?".to_string()),
+            regex: None,
+        };
+        crate::session::config::update_config(|config| {
+            config
+                .agents
+                .entry("omp".to_string())
+                .or_default()
+                .status_rules = vec![rule.clone()];
+        })
+        .unwrap();
+        let mut config = crate::session::Config::default();
+        config
+            .agents
+            .entry("omp".to_string())
+            .or_default()
+            .status_rules = vec![rule];
+        crate::tmux::status_rules::install_from_config(PROFILE, &config);
+
+        let mut inst = terminal_turn_instance(
+            "sess-omp-waiting-rule",
+            "term-omp-waiting-rule",
+            "must-not-type",
+        );
+        inst.tool = "omp".into();
+        inst.source_profile = PROFILE.to_string();
+        let pane = start_terminal_pane(&inst, "printf 'Confirm?\\n'; exec cat", false);
+        let service = crate::server::test_support::build_test_app_state(vec![inst])
+            .session_service
+            .clone();
+
+        service
+            .drain_terminal_initial_turn_within(
+                "sess-omp-waiting-rule",
+                std::time::Duration::from_secs(10),
+            )
+            .await;
+
+        assert!(!pane_text(&pane).contains("must-not-type"));
+        let turn = pending_turn(&service, "sess-omp-waiting-rule")
+            .await
+            .expect("turn is kept");
+        assert_eq!(turn.error_code.as_deref(), Some("agent_waiting"));
+    }
+
+    /// A launch-only plugin agent without a pane detector keeps its startup
+    /// allowance instead of taking the bundled OMP fallback's refusal.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn terminal_initial_turn_is_typed_for_a_launch_only_plugin_agent() {
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+            r#"
+id = "acme.launch-only"
+name = "Launch Only"
+version = "1.0.0"
+api_version = 36
+[[agent_integrations]]
+tool = "launch-helper"
+command = "launch-helper"
+"#,
+        )
+        .unwrap();
+        let _registry =
+            crate::plugin::install_test_registry(vec![crate::plugin::registry::LoadedPlugin {
+                manifest,
+                enabled: true,
+                trust: aoe_plugin_api::TrustLevel::Community,
+                validation: crate::plugin::registry::ValidationState::Local,
+                source: None,
+                dir: None,
+                manifest_hash: String::new(),
+                granted: true,
+            }]);
+        let mut inst =
+            terminal_turn_instance("sess-launch-only", "term-launch-only", "typed-launch-only");
+        inst.project_path = temp.path().to_string_lossy().to_string();
+        inst.tool = "launch-helper".into();
+        inst.command = "launch-helper".into();
+        let pane = start_terminal_pane(&inst, "exec cat", false);
+        let service = crate::server::test_support::build_test_app_state(vec![inst])
+            .session_service
+            .clone();
+
+        service
+            .drain_terminal_initial_turn_within(
+                "sess-launch-only",
+                std::time::Duration::from_secs(10),
+            )
+            .await;
+
+        assert!(pane_text(&pane).contains("typed-launch-only"));
+        assert!(pending_turn(&service, "sess-launch-only").await.is_none());
     }
 
     /// A plugin launch stores its declared command, so the automatic-input probe
