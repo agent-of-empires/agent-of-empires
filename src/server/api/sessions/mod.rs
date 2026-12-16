@@ -51,7 +51,9 @@ mod surfaces;
 mod update;
 
 pub use artifacts::*;
-pub(crate) use cli_create::{resolve_cli_parent, resolve_offer_tool, unknown_agent_message};
+pub(crate) use cli_create::{
+    default_sandbox, resolve_cli_parent, resolve_offer_tool, unknown_agent_message,
+};
 pub use create::*;
 pub use delete::*;
 pub use diff::*;

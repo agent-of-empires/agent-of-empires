@@ -1,7 +1,6 @@
 //! Bringing the server up: auth mode, fd limits, the listener, and the
 //! background loops it owns.
 
-use crate::cli::serve::AuthMode;
 use crate::file_watch::FileWatchService;
 use crate::server::push::{PushState, STATUS_CHANNEL_CAPACITY};
 use crate::server::rate_limit::RateLimiter;
@@ -21,6 +20,7 @@ use super::access::{
 };
 use super::acp_events::{acp_event_listener, seed_acp_statuses};
 use super::disk_watch::{disk_watcher_consumer, init_disk_watch_subscriptions};
+use super::exposure_auth::AuthMode;
 use super::ip_discovery::{classify_host, local_published_hosts, IpKind};
 use super::reload::load_all_instances;
 use super::router::build_router;
@@ -420,11 +420,8 @@ pub(crate) async fn resolve_auth_mode(
 /// Refuse to bind when the requested [`AuthMode`] has no live gate.
 ///
 /// Each mode names one thing that must exist: `token` a URL token,
-/// `passphrase` the login wall. `none` is the only mode allowed to have
-/// neither, and the CLI already confines it to a loopback bind or an
-/// explicit `--behind-proxy`. Asking for a stronger mode must never
-/// resolve to a weaker one than the default, so an unwired gate is a
-/// startup failure rather than a warning over an open port. See #3843.
+/// `passphrase` the login wall. Exposure policy has already validated `none`.
+/// An unwired requested gate fails startup rather than opening a port. See #3843.
 fn check_auth_gate(
     auth_mode: AuthMode,
     token_gate: bool,
@@ -441,7 +438,7 @@ fn check_auth_gate(
     anyhow::bail!(
         "--auth={} was requested but its gate did not come up; refusing to serve \
          unauthenticated. Use --auth=none if an unauthenticated port is intended.",
-        auth_mode.as_cli_str()
+        auth_mode.as_str()
     )
 }
 

@@ -56,6 +56,8 @@ export function ConfirmCreateDialog({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        // A passphrase prompt above this dialog owns Escape until it closes.
+        if (document.querySelector('[data-testid="elevation-prompt"]')) return;
         onCancel();
         return;
       }

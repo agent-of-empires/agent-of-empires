@@ -41,7 +41,7 @@ pub(crate) fn fetch_offer(
                 tool,
                 profile,
                 path,
-                sandbox,
+                sandbox: Some(sandbox),
                 inherited_tool: None,
             };
             let endpoint = crate::acp::client::locate_daemon()
