@@ -4288,8 +4288,8 @@ mod tests {
         assert!(remote_held_agent_infos(&registry, ["zzgrok"]).is_empty());
     }
 
-    /// A held dev plugin adds no row for a name an active plugin or the restored Claude
-    /// fallback still provides, so that row keeps its label and availability.
+    /// A held dev plugin adds no row for a name an active plugin, the restored Claude
+    /// fallback or the bundled agent provides, so that row keeps its label and availability.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_held_dev_plugin_agent_leaves_an_available_row_alone() {
@@ -4334,6 +4334,7 @@ mod tests {
         install("aoe.claude-dev", true, "claude", launch);
         install("acme.zz", false, "zzgrok", "");
         install("aoe.zz-dev", true, "zzgrok", "");
+        install("aoe.bundled-dev", true, "aoe-agent", "");
         crate::plugin::reload_registry();
         crate::session::create_profile("default").unwrap();
 
@@ -4348,6 +4349,7 @@ mod tests {
         for (name, kind, label) in [
             ("claude", "builtin", "Claude Code"),
             ("zzgrok", "plugin", "acme.zz"),
+            ("aoe-agent", "builtin", "aoe-agent"),
         ] {
             let rows: Vec<_> = agents
                 .iter()
