@@ -1079,9 +1079,6 @@ mod tests {
     const KERNEL_WAIT: Duration = Duration::from_millis(2_500);
     const NEG_WAIT: Duration = Duration::from_millis(300);
 
-    // Environment-disabled construction lives in tests/filewatch_degradation.rs so its
-    // process-wide switch cannot disable concurrent live-watch tests.
-
     #[tokio::test]
     #[serial(file_watch)]
     async fn subscribe_channel_demuxes_and_filters_real_writes() {

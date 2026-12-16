@@ -248,17 +248,6 @@ impl Instance {
         self.persist_omp_capture_generation(storage, &tombstone, expected_prior)
     }
 
-    #[cfg(test)]
-    pub(super) fn publish_omp_launch_generation(
-        &mut self,
-        profile: &str,
-        metadata: Option<&OmpCaptureMetadata>,
-        expected_prior: Option<&str>,
-    ) -> Result<bool> {
-        let storage = crate::session::storage::Storage::new_unwatched(profile)?;
-        self.publish_omp_launch_generation_with_store(&storage, metadata, expected_prior)
-    }
-
     /// CAS-persist one OMP capture generation and reload the durable winner
     /// when another writer has already advanced it.
     fn persist_omp_capture_generation(
