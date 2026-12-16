@@ -7,9 +7,9 @@ import type { RightPanelView } from "../lib/rightPanelView";
 import type { SessionResponse, Workspace } from "../lib/types";
 import { PaletteTriggerPill } from "./PaletteTriggerPill";
 import { OPEN_HEADER_MENU_EVENT, OverflowMenu, type OverflowItem } from "./OverflowMenu";
-import { PluginHeaderStartSegments, PluginStatusBarSegments } from "./plugin/PluginSlots";
+import { PluginHeaderStartSegments } from "./plugin/PluginSlots";
 import { SandboxPullChip } from "./SandboxPullChip";
-import { PluginPageButtons } from "./plugin/PluginPageButtons";
+import { TopBarPluginStrip } from "./plugin/TopBarPluginStrip";
 import { PanelControl, TerminalToggle, type PanelControlProps } from "./PanelControl";
 import { useWebSettings } from "../hooks/useWebSettings";
 import { StrokeIcon } from "./icons";
@@ -269,10 +269,11 @@ export function TopBar({
       </div>
 
       {/* Center zone: on desktop the open session's `project / title`, as Claude Code desktop heads its pane, with
-          search in the sidebar; otherwise the palette trigger. Plugin page buttons follow. */}
+          search in the sidebar; otherwise the palette trigger. The plugin strip follows, giving way to the title's
+          minimum width. */}
       <div className="flex-1 flex items-center px-3 max-md:px-1 min-w-0">
         <div
-          className={`group/center flex-1 flex justify-center items-center gap-1 px-2 min-w-0 ${activeSession ? "md:justify-start" : ""}`}
+          className={`group/center flex-1 flex justify-center items-center gap-1 px-2 max-md:px-1 min-w-[min(16rem,100%)] max-md:min-w-[min(8rem,100%)] ${activeSession ? "md:justify-start" : ""}`}
         >
           {activeSession && (
             <div
@@ -350,10 +351,9 @@ export function TopBar({
               <PaletteTriggerPill onClick={onOpenPalette} />
             </div>
           )}
-          {/* A phone with the session drawer lists plugin pages there instead. */}
-          {!phoneFloat && <PluginPageButtons sidebarVisible={sidebarColumnVisible} />}
           <LiveSlowNotice sessionId={activeSession?.id ?? null} />
         </div>
+        <TopBarPluginStrip floating={phoneFloat} sidebarVisible={sidebarColumnVisible} />
       </div>
 
       {/* Right zone: widens to the right-panel column when it's visible, so its controls sit over the panel. */}
@@ -363,7 +363,6 @@ export function TopBar({
         }`}
       >
         <SandboxPullChip />
-        <PluginStatusBarSegments />
         {isDevBuild && (
           <span
             className={`font-mono text-[11px] md:text-meta px-1.5 py-0.5 rounded-full bg-status-waiting/15 text-status-waiting ring-1 ring-status-waiting/30 ${
