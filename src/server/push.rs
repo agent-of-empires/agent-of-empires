@@ -393,13 +393,7 @@ fn write_private_file(target: &Path, body: &str) -> anyhow::Result<()> {
 }
 
 impl SubscriptionStore {
-    pub fn load_or_empty(path: PathBuf) -> Self {
-        let subs = match std::fs::read_to_string(&path) {
-            Ok(raw) => serde_json::from_str::<Vec<Subscription>>(&raw)
-                .map(|v| v.into_iter().map(|s| (s.endpoint.clone(), s)).collect())
-                .unwrap_or_default(),
-            Err(_) => HashMap::new(),
-        };
+    fn new(path: PathBuf, subs: HashMap<String, Subscription>) -> Self {
         let next_generation = subs
             .values()
             .map(|s| s.generation.saturating_add(1))
@@ -413,6 +407,29 @@ impl SubscriptionStore {
             persist_lock: Default::default(),
             delivery: Default::default(),
         }
+    }
+
+    /// Load the persisted rows, treating only an absent store as an empty one.
+    pub fn load(path: PathBuf) -> anyhow::Result<Self> {
+        let subs = match std::fs::read_to_string(&path) {
+            Ok(raw) => serde_json::from_str::<Vec<Subscription>>(&raw)?
+                .into_iter()
+                .map(|s| (s.endpoint.clone(), s))
+                .collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Self::new(path, subs))
+    }
+
+    /// Startup retains its existing best-effort behavior; sign-out uses [`Self::load`] so a
+    /// cleanup failure cannot masquerade as an already empty store.
+    pub fn load_or_empty(path: PathBuf) -> Self {
+        Self::load(path.clone()).unwrap_or_else(|_| Self::new(path, HashMap::new()))
+    }
+
+    fn has_unsaved_changes(&self) -> bool {
+        self.pending_persist.load(Ordering::SeqCst)
     }
 
     pub async fn get(&self, endpoint: &str) -> Option<Subscription> {
@@ -1252,6 +1269,7 @@ async fn fire_due_pushes(
                 tag: tag.clone(),
                 session_id: instance_id.clone(),
             };
+            let login = app_state.login_manager.clone();
             app_state
                 .runtime
                 .work
@@ -1259,6 +1277,9 @@ async fn fire_due_pushes(
                     let Ok(_permit) = permit_sem.acquire_owned().await else {
                         return;
                     };
+                    if !subscription_is_current(&push, &login, &sub).await {
+                        return;
+                    }
                     deliver(&push, &client, &sub, &payload_clone, PUSH_TTL_SECS).await;
                 });
         }
@@ -1350,10 +1371,14 @@ pub async fn fire_wake_fired_push(
             tag: tag.clone(),
             session_id: session_id.to_string(),
         };
+        let login = state.login_manager.clone();
         state.runtime.work.spawn("server.wake_push", async move {
             let Ok(_permit) = permit_sem.acquire_owned().await else {
                 return;
             };
+            if !subscription_is_current(&push, &login, &sub).await {
+                return;
+            }
             deliver(&push, &client, &sub, &payload_clone, PUSH_TTL_SECS).await;
         });
     }
@@ -1461,6 +1486,7 @@ pub async fn fire_sandbox_login_push(
             tag: content.tag.to_string(),
             session_id: session_id.to_string(),
         };
+        let login = state.login_manager.clone();
         state
             .runtime
             .work
@@ -1468,6 +1494,9 @@ pub async fn fire_sandbox_login_push(
                 let Ok(_permit) = permit_sem.acquire_owned().await else {
                     return;
                 };
+                if !subscription_is_current(&push, &login, &sub).await {
+                    return;
+                }
                 deliver(&push, &client, &sub, &payload, PUSH_TTL_SECS).await;
             });
     }
@@ -1499,6 +1528,27 @@ pub(crate) async fn live_subscriptions(
         }
     }
     live
+}
+
+/// Whether the recipient observed before a queue wait is still the stored row and, on a
+/// passphrase daemon, still belongs to a live login.
+pub(crate) async fn subscription_is_current(
+    push: &PushState,
+    login: &super::login::LoginManager,
+    observed: &Subscription,
+) -> bool {
+    let Some(current) = push.store.get(&observed.endpoint).await else {
+        return false;
+    };
+    if current.generation != observed.generation || current.login_session != observed.login_session
+    {
+        return false;
+    }
+    !login.is_enabled()
+        || match current.login_session.as_deref() {
+            Some(session) => login.session_live(session).await,
+            None => false,
+        }
 }
 
 /// Build an absolute URL for a push payload by joining the
@@ -1674,11 +1724,12 @@ async fn subscription_status(
     // live login belongs to an earlier browser sign-in. Report both as needing registration so
     // the dashboard rebinds the row to the login it holds now. Without a passphrase there is
     // nothing to rebind to, so a stored binding is not stale.
-    let session_bound = !login.is_enabled()
-        || match sub.as_ref().and_then(|s| s.login_session.as_deref()) {
-            Some(id) => login.session_live(id).await && current_login == Some(id),
-            None => false,
-        };
+    let session_bound = !push.store.has_unsaved_changes()
+        && (!login.is_enabled()
+            || match sub.as_ref().and_then(|s| s.login_session.as_deref()) {
+                Some(id) => login.session_live(id).await && current_login == Some(id),
+                None => false,
+            });
     serde_json::json!({
         "registered": sub.is_some(),
         "session_bound": session_bound,
@@ -1975,6 +2026,19 @@ pub async fn action(
     // token that reuses the same endpoint must not revive a button minted under the retired one.
     let bound_owner = owner_binding(&subscription.owner_token_hash);
     if payload.owner() != Some(bound_owner.as_str()) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let owner_is_authorized = if state.token_manager.is_no_auth().await {
+        subscription.owner_token_hash == [0u8; 32]
+    } else {
+        state
+            .token_manager
+            .accepted_tokens()
+            .await
+            .iter()
+            .any(|token| sha256_token(token) == subscription.owner_token_hash)
+    };
+    if !owner_is_authorized {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     // A passphrase daemon accepts a button only from a device bound to a live login. A row
@@ -2515,6 +2579,44 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn action_needs_a_current_or_grace_token_for_the_subscription_owner() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let dir = tempfile::tempdir().unwrap();
+        let old_token = "retired-after-grace";
+        let state = action_state(dir.path(), |state| {
+            state.token_manager = Arc::new(crate::server::token::TokenManager::new(
+                Some(old_token.into()),
+                std::time::Duration::from_secs(3600),
+            ));
+        });
+        let push = state.push.clone().unwrap();
+        let owner = sha256_token(old_token);
+        let mut sub = subscription("https://p/a", None);
+        sub.owner_token_hash = owner;
+        push.store.upsert(sub).await.unwrap();
+        let mut payload = approval_payload(&device_id("https://p/a"));
+        if let ActionPayload::Approval { owner: claim, .. } = &mut payload {
+            *claim = Some(owner_binding(&owner));
+        }
+        let token = push.sign_action(&payload).unwrap();
+
+        assert_eq!(
+            post_action(state.clone(), &token).await,
+            StatusCode::BAD_GATEWAY
+        );
+        state.token_manager.rotate().await;
+        assert_eq!(
+            post_action(state.clone(), &token).await,
+            StatusCode::BAD_GATEWAY,
+            "the rotation grace token remains authorized"
+        );
+        state.token_manager.clear_previous().await;
+        assert_eq!(post_action(state, &token).await, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn action_refuses_a_subscription_with_no_login_binding() {
         let home = tempfile::tempdir().unwrap();
         let _home = crate::session::test_support::isolate_app_dir_at(home.path());
@@ -2532,6 +2634,39 @@ mod tests {
             .sign_action(&approval_payload(&device_id("https://p/a")))
             .unwrap();
         assert_eq!(post_action(state, &token).await, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn delivery_rechecks_login_and_generation_after_the_recipient_snapshot() {
+        let (_dir, push) = push_state();
+        let login = crate::server::login::LoginManager::new(Some("pass"));
+        let first = login
+            .create_session(&[0xAB; 32], "203.0.113.7", "one")
+            .await;
+        push.store
+            .upsert(subscription("https://p/a", Some(&first)))
+            .await
+            .unwrap();
+        let observed = push.store.get("https://p/a").await.unwrap();
+        assert!(subscription_is_current(&push, &login, &observed).await);
+
+        // The recipient was live when the sender took its snapshot, but signed out before the
+        // send slot became available. The row remains here to isolate the liveness check.
+        login.invalidate_session(&first).await;
+        assert!(!subscription_is_current(&push, &login, &observed).await);
+
+        // A replacement at the same endpoint has its own generation; neither an old snapshot
+        // nor its cleanup may authorize or remove that replacement.
+        let second = login
+            .create_session(&[0xCD; 32], "203.0.113.8", "two")
+            .await;
+        push.store
+            .upsert(subscription("https://p/a", Some(&second)))
+            .await
+            .unwrap();
+        assert!(!subscription_is_current(&push, &login, &observed).await);
+        let replacement = push.store.get("https://p/a").await.unwrap();
+        assert!(subscription_is_current(&push, &login, &replacement).await);
     }
 
     #[tokio::test]
@@ -2564,6 +2699,51 @@ mod tests {
         // Without a passphrase there is nothing to rebind to, and the row still gets pushes.
         let open = crate::server::login::LoginManager::new(None);
         let status = subscription_status(&push, "https://p/a", None, None, &open).await;
+        assert_eq!(status["session_bound"], true);
+    }
+
+    #[tokio::test]
+    async fn status_reports_a_failed_rebind_as_unsaved_until_a_retry_saves_it() {
+        let (dir, push) = push_state();
+        let login = crate::server::login::LoginManager::new(Some("pass"));
+        let session = login
+            .create_session(&[0xAB; 32], "203.0.113.7", "agent")
+            .await;
+        push.store
+            .upsert(subscription("https://p/a", None))
+            .await
+            .unwrap();
+
+        // A directory where the temporary file belongs makes the write fail after the new
+        // binding is installed in memory. Health must not tell the browser that write saved.
+        std::fs::create_dir(dir.path().join("push.subscriptions.json.tmp")).unwrap();
+        assert!(push
+            .store
+            .upsert(subscription("https://p/a", Some(&session)))
+            .await
+            .is_err());
+        let status = subscription_status(
+            &push,
+            "https://p/a",
+            Some([0u8; 32]),
+            Some(&session),
+            &login,
+        )
+        .await;
+        assert_eq!(status["registered"], true);
+        assert_eq!(status["session_bound"], false);
+
+        std::fs::remove_dir(dir.path().join("push.subscriptions.json.tmp")).unwrap();
+        let retry = push.store.get("https://p/a").await.unwrap();
+        push.store.upsert(retry).await.unwrap();
+        let status = subscription_status(
+            &push,
+            "https://p/a",
+            Some([0u8; 32]),
+            Some(&session),
+            &login,
+        )
+        .await;
         assert_eq!(status["session_bound"], true);
     }
 
@@ -2687,6 +2867,20 @@ mod tests {
         let second = VapidKeypair::load_or_generate(&path).unwrap();
         assert_eq!(first.public_b64url, second.public_b64url);
         assert_eq!(first.private_pem, second.private_pem);
+    }
+
+    #[test]
+    fn fallible_subscription_loading_only_accepts_a_missing_file_as_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("subscriptions.json");
+        assert!(SubscriptionStore::load(path.clone()).is_ok());
+
+        std::fs::write(&path, "not JSON").unwrap();
+        assert!(SubscriptionStore::load(path.clone()).is_err());
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(SubscriptionStore::load(path).is_err());
     }
 
     /// Re-subscribing bumps the generation, and a GC only removes the

@@ -1684,7 +1684,7 @@
       "risk": "medium",
       "specs": ["src/components/__tests__/PushHealthBanner.test.tsx"],
       "components": ["web/src/components/PushHealthBanner.tsx"],
-      "notes": "The dismiss test asserts the contrast-safe token classes: text-subtle dismiss, text-primary body, no hover opacity on Re-enable."
+      "notes": "The dismiss test asserts the contrast-safe token classes: text-subtle dismiss, text-primary body, no hover opacity on Re-enable. Recovery or dismissal hands focused banner controls to the next visible surviving control and leaves outside focus unchanged."
     },
     {
       "id": "notifications.toast-lifetime",

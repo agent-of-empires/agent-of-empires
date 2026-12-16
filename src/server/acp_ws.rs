@@ -1165,8 +1165,8 @@ fn approval_body(approval: &crate::acp::approvals::Approval) -> (String, bool) {
 }
 
 /// Inline Allow/Deny buttons for an approval, minted once per device so a revoked one
-/// cannot redeem them. Destructive approvals, answer lists, plan approvals (whose text does
-/// not fit on a lock screen) and CityHall's shared sessions keep only tap-to-open.
+/// cannot redeem them. Destructive approvals keep Deny but not Allow. Answer lists, plan
+/// approvals and CityHall's shared sessions keep only tap-to-open.
 fn approval_actions(
     state: &AppState,
     session_id: &str,
@@ -1219,6 +1219,16 @@ fn approval_actions(
         .into_iter()
         .filter_map(|(action, title, decision, option)| {
             let option = option?;
+            // Resolution picks the first option with this ID, which need not be the kind signed here.
+            if approval
+                .options
+                .iter()
+                .filter(|candidate| candidate.option_id == option.option_id)
+                .count()
+                != 1
+            {
+                return None;
+            }
             // Denying needs no preview, but allowing must show everything it approves.
             if decision == ApprovalDecisionWire::Allow
                 && (approval.destructive || !body_shows_target)
@@ -1336,11 +1346,11 @@ fn question_body(elicitation: &crate::acp::elicitations::Elicitation) -> (String
     // Option descriptions and previews can carry the reply being authorized, so they must
     // be shown in the body before its buttons can answer for them.
     for option in &question.options {
-        if let Some(part) = option.description.as_deref() {
-            append(part);
-        }
-        if let Some(part) = option.preview.as_deref() {
-            append(part);
+        for part in [option.description.as_deref(), option.preview.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            append(&format!("{}: {part}", option.label));
         }
     }
     let snippet = push_body_snippet(&full);
@@ -1397,16 +1407,19 @@ fn question_actions(
         return Vec::new();
     };
     let exp = crate::time::Timestamp::now().as_unix_secs() + ACTION_TOKEN_TTL_SECS;
-    let candidates: Vec<(usize, &crate::acp::elicitations::ElicitationOption, String)> = question
-        .options
-        .iter()
-        .enumerate()
-        // The resolver reads an empty value as a missing answer.
-        .filter(|(_, option)| !option.value.trim().is_empty())
-        .map(|(index, option)| (index, option, action_title(&option.label)))
-        .collect();
-    // Two buttons a truncation made identical are worse than none: the reader cannot tell
-    // which answer they are sending. Check ambiguity before an oversized token can hide one.
+    let candidates: Option<Vec<(usize, &crate::acp::elicitations::ElicitationOption, String)>> =
+        question
+            .options
+            .iter()
+            .enumerate()
+            // The resolver reads an empty value as a missing answer.
+            .filter(|(_, option)| !option.value.trim().is_empty())
+            .map(|(index, option)| Some((index, option, action_title(&option.label)?)))
+            .collect();
+    let Some(candidates) = candidates else {
+        return Vec::new();
+    };
+    // Identical buttons are unreadable. Check ambiguity before an oversized token can hide one.
     let mut titles: Vec<&str> = candidates
         .iter()
         .map(|(_, _, title)| title.as_str())
@@ -1442,7 +1455,7 @@ fn question_actions(
 }
 
 /// The optional `question_N_custom` free-text box the form parser pairs with `question_N`.
-/// A required one is a question of its own that a bare answer would leave unanswered.
+/// A required or non-empty defaulted one is another answer the dashboard would submit.
 fn is_custom_companion(
     field: &crate::acp::elicitations::ElicitationQuestion,
     all: &[crate::acp::elicitations::ElicitationQuestion],
@@ -1450,20 +1463,22 @@ fn is_custom_companion(
     use crate::acp::elicitations::ElicitationFieldKind;
     field.kind == ElicitationFieldKind::FreeText
         && !field.required
+        && field.default.as_ref().is_none_or(|value| {
+            matches!(
+                value,
+                crate::acp::elicitations::AnswerValue::Text(text) if text.trim().is_empty()
+            )
+        })
         && field
             .field_key
             .strip_suffix("_custom")
             .is_some_and(|base| all.iter().any(|other| other.field_key == base))
 }
 
-/// Notification action labels are one short line on a lock screen.
-fn action_title(label: &str) -> String {
+/// A button submits the full answer, so its label must fit without hiding any of it.
+fn action_title(label: &str) -> Option<String> {
     const MAX: usize = 32;
-    if label.chars().count() > MAX {
-        format!("{}…", label.chars().take(MAX).collect::<String>())
-    } else {
-        label.to_string()
-    }
+    (label.chars().count() <= MAX).then(|| label.to_string())
 }
 
 /// Retract a previously shown question notification once the question is answered.
@@ -1619,6 +1634,9 @@ where
         let Some(url) = super::push::build_push_url(&sub, &path) else {
             continue;
         };
+        if !super::push::subscription_is_current(push, &state.login_manager, &sub).await {
+            continue;
+        }
         super::push::deliver(push, &client, &sub, &make_payload(&sub, url), 60).await;
     }
 }
@@ -4623,6 +4641,22 @@ mod tests {
     }
 
     #[test]
+    fn approval_buttons_skip_an_option_id_that_resolves_to_another_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = action_test_state(dir.path(), |_| {});
+        let sub = subscription("https://p/a");
+        let approval = approval(vec![
+            option("shared", ApprovalOptionKind::AllowAlways),
+            option("shared", ApprovalOptionKind::AllowOnce),
+            option("deny-shared", ApprovalOptionKind::RejectOnce),
+            option("deny-shared", ApprovalOptionKind::AllowAlways),
+        ]);
+        let actions = approval_actions(&state, "s1", &approval, &sub, approval_body(&approval).1);
+        assert!(actions.is_empty());
+    }
+
+    #[test]
     fn approval_buttons_need_a_one_shot_option() {
         let dir = tempfile::tempdir().unwrap();
         let _home = crate::session::test_support::isolate_app_dir();
@@ -4901,14 +4935,14 @@ mod tests {
     }
 
     #[test]
-    fn question_buttons_ignore_the_paired_custom_box() {
+    fn question_buttons_ignore_only_an_empty_paired_custom_box() {
         let dir = tempfile::tempdir().unwrap();
         let _home = crate::session::test_support::isolate_app_dir();
         let state = action_test_state(dir.path(), |_| {});
         // AskUserQuestion pairs every selectable question with an optional free-text box.
         let mut companion = question("question_0_custom", ElicitationFieldKind::FreeText, &[]);
         companion.required = false;
-        let form = elicitation(vec![
+        let mut form = elicitation(vec![
             question(
                 "question_0",
                 ElicitationFieldKind::SingleSelect,
@@ -4934,6 +4968,17 @@ mod tests {
                 field: "question_0".into(),
                 value: "Prod".into(),
             })
+        );
+
+        // The dashboard submits a non-empty default with the selected answer, so this form
+        // cannot be answered by signing only the select field.
+        if let ElicitationKind::Form { questions } = &mut form.kind {
+            questions[1].default = Some(crate::acp::elicitations::AnswerValue::Text(
+                "Use this account too".into(),
+            ));
+        }
+        assert!(
+            question_actions(&state, "s1", &form, &subscription("https://p/a"), true).is_empty()
         );
     }
 
@@ -4967,20 +5012,31 @@ mod tests {
     }
 
     #[test]
+    fn question_buttons_need_the_full_answer_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = action_test_state(dir.path(), |_| {});
+        let form = elicitation(vec![question(
+            "question_0",
+            ElicitationFieldKind::SingleSelect,
+            &["Use the existing account without saving changes", "Cancel"],
+        )]);
+        assert!(
+            question_actions(&state, "s1", &form, &subscription("https://p/a"), true).is_empty()
+        );
+    }
+
+    #[test]
     fn question_buttons_are_dropped_when_their_labels_collide() {
         let dir = tempfile::tempdir().unwrap();
         let _home = crate::session::test_support::isolate_app_dir();
         let state = action_test_state(dir.path(), |_| {});
-        let shared = "Deploy the current release to the ";
         let form = elicitation(vec![question(
             "question_0",
             ElicitationFieldKind::SingleSelect,
-            &[
-                &format!("{shared}staging cluster"),
-                &format!("{shared}production cluster"),
-            ],
+            &["Same", "Same"],
         )]);
-        // Truncation makes both titles identical, so no button may offer either.
+        // Identical titles cannot tell the reader which answer each button sends.
         assert!(
             question_actions(&state, "s1", &form, &subscription("https://p/a"), true).is_empty()
         );
@@ -4991,20 +5047,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let _home = crate::session::test_support::isolate_app_dir();
         let state = action_test_state(dir.path(), |_| {});
-        let shared = "Deploy the current release to the ";
         let mut form = elicitation(vec![question(
             "question_0",
             ElicitationFieldKind::SingleSelect,
-            &[
-                &format!("{shared}staging cluster"),
-                &format!("{shared}production cluster"),
-            ],
+            &["Same", "Same"],
         )]);
         if let ElicitationKind::Form { questions } = &mut form.kind {
             questions[0].options[1].value = "x".repeat(2_000);
         }
-        // The oversized option would drop its token, but the remaining button would still
-        // show a title that could mean either answer.
+        // The oversized token must not hide the collision and leave one ambiguous button.
         assert!(
             question_actions(&state, "s1", &form, &subscription("https://p/a"), true).is_empty()
         );
@@ -5016,11 +5067,14 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir();
         let state = action_test_state(dir.path(), |_| {});
         let huge = "x".repeat(2_000);
-        let form = elicitation(vec![question(
+        let mut form = elicitation(vec![question(
             "question_0",
             ElicitationFieldKind::SingleSelect,
-            &["Short", &huge],
+            &["Short", "Other"],
         )]);
+        if let ElicitationKind::Form { questions } = &mut form.kind {
+            questions[0].options[1].value = huge;
+        }
         let actions = question_actions(
             &state,
             "s1",
@@ -5195,20 +5249,15 @@ mod tests {
             ElicitationFieldKind::SingleSelect,
             &["A", "B"],
         )]);
-        form.title = Some("Production release".into());
-        form.description = Some("This starts the production release now".into());
+        form.title = Some("Release".into());
+        form.description = Some("Start now".into());
         if let ElicitationKind::Form { questions } = &mut form.kind {
-            questions[0].options[0].description = Some("Send first reply".into());
-            questions[0].options[1].preview = Some("Send second reply".into());
+            questions[0].options[0].description = Some("First reply".into());
+            questions[0].options[1].preview = Some("Second reply".into());
         }
         let (body, complete) = question_body(&form);
         assert!(complete);
-        for expected in [
-            "Production release",
-            "This starts the production release now",
-            "Send first reply",
-            "Send second reply",
-        ] {
+        for expected in ["Release", "Start now", "A: First reply", "B: Second reply"] {
             assert!(body.contains(expected), "missing {expected}: {body}");
         }
 

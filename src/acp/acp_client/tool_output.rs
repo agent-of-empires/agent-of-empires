@@ -28,19 +28,25 @@ pub(super) fn tool_kind_str(kind: &agent_client_protocol::v1::schema::ToolKind) 
     .into()
 }
 
-/// 16 KB cap on tool-call argument preview, with control chars stripped.
+/// 16 KB cap on tool-call argument preview. Removed control characters mark the preview as
+/// truncated so a reader cannot mistake it for the complete raw arguments.
 pub(super) fn preview_args(raw: &serde_json::Value) -> String {
     let serialised = serde_json::to_string(raw).unwrap_or_default();
     let mut out = String::with_capacity(serialised.len().min(16 * 1024));
+    let mut stripped = false;
     for c in serialised.chars() {
         if out.len() >= 16 * 1024 {
             out.push_str(ARGS_CUT_MARKER);
             break;
         }
         if c.is_control() && c != '\n' && c != '\t' {
+            stripped = true;
             continue;
         }
         out.push(c);
+    }
+    if stripped && !out.ends_with(ARGS_CUT_MARKER) {
+        out.push_str(ARGS_CUT_MARKER);
     }
     out
 }
@@ -329,6 +335,14 @@ mod tests {
         let preview = preview_args(&serde_json::Value::String("x".repeat(20_000)));
         assert!(preview.len() <= 16 * 1024 + 32);
         assert!(preview.contains("[truncated]"));
+    }
+
+    #[test]
+    fn preview_marks_removed_control_characters_as_incomplete() {
+        let preview = preview_args(&serde_json::json!({ "path": "/tmp/a\u{7f}b" }));
+        assert!(!preview.contains('\u{7f}'));
+        assert!(preview.ends_with(ARGS_CUT_MARKER));
+        assert!(!preview_args(&serde_json::json!({ "path": "/tmp/ab" })).ends_with(ARGS_CUT_MARKER));
     }
 
     #[test]

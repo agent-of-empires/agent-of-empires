@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { fireEvent, render, screen } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { PushState } from "../../hooks/usePushSubscription";
 import type { PushHealth } from "../../lib/pushHealth";
@@ -19,7 +19,14 @@ beforeEach(() => {
   localStorage.clear();
   enable.mockClear();
   hook = { state: { kind: "off" }, health: "revoked" };
+  // jsdom has no layout; all controls are visible unless a test hides one with CSS.
+  vi.spyOn(Element.prototype, "getClientRects").mockImplementation(function (this: Element) {
+    const rects = getComputedStyle(this).display === "none" ? [] : [new DOMRect(0, 0, 1, 1)];
+    return Object.assign(rects, { item: (i: number) => rects[i] ?? null }) as unknown as DOMRectList;
+  });
 });
+
+afterEach(() => vi.restoreAllMocks());
 
 const reEnable = () => screen.queryByRole("button", { name: "Re-enable" });
 
@@ -69,6 +76,39 @@ describe("PushHealthBanner", () => {
     hook.health = "key-mismatch";
     rerender(<PushHealthBanner />);
     expect(screen.queryByRole("alert")).not.toBeNull();
+  });
+
+  it.each(["Re-enable", "Dismiss notifications notice"])(
+    "moves focus from %s to the next surviving control when recovery removes the banner",
+    (name) => {
+      const view = () => (
+        <>
+          <button type="button">Before</button>
+          <PushHealthBanner />
+          <button type="button">After</button>
+        </>
+      );
+      const { rerender } = render(view());
+      screen.getByRole("button", { name }).focus();
+      hook.health = "healthy";
+      rerender(view());
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "After" }));
+    },
+  );
+
+  it("leaves outside focus alone when recovery removes the banner", () => {
+    const view = () => (
+      <>
+        <button type="button">Before</button>
+        <PushHealthBanner />
+      </>
+    );
+    const { rerender } = render(view());
+    const before = screen.getByRole("button", { name: "Before" });
+    before.focus();
+    hook.health = "healthy";
+    rerender(view());
+    expect(document.activeElement).toBe(before);
   });
 
   it("shows a recurrence after the dismissed failure recovered", () => {

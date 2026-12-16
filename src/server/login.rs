@@ -1162,12 +1162,10 @@ async fn drop_push_subscriptions(state: &AppState, sessions: &[String]) -> anyho
     if let Some(push) = state.push.as_ref() {
         return push.store.drop_login_sessions(sessions).await;
     }
-    let Ok(app_dir) = crate::session::get_app_dir() else {
-        return Ok(0);
-    };
-    let store = crate::server::push::SubscriptionStore::load_or_empty(
+    let app_dir = crate::session::get_app_dir()?;
+    let store = crate::server::push::SubscriptionStore::load(
         app_dir.join(crate::server::push::SUBSCRIPTIONS_FILE),
-    );
+    )?;
     store.drop_login_sessions(sessions).await
 }
 
@@ -1366,6 +1364,9 @@ async fn trigger_new_login_push(state: &AppState, user_agent: &str) {
         let Some(url) = super::push::build_push_url(&sub, "/") else {
             continue;
         };
+        if !super::push::subscription_is_current(push, &state.login_manager, &sub).await {
+            continue;
+        }
         let payload = super::push_send::PushPayload {
             title: title.clone(),
             body: body.clone(),

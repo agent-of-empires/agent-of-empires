@@ -205,9 +205,9 @@ fn names_one_target(args: &serde_json::Map<String, serde_json::Value>, keys: &[&
         }
         named += 1;
         let names_it = keys.contains(&key.as_str())
-            && value
-                .as_str()
-                .is_some_and(|target| !target.trim().is_empty() && !target.contains('\n'));
+            && value.as_str().is_some_and(|target| {
+                !target.trim().is_empty() && !target.chars().any(char::is_control)
+            });
         if !names_it {
             return false;
         }
@@ -237,6 +237,7 @@ mod tests {
             // A second path entry is approved unseen behind the one the body shows.
             ("read", r#"{"path":"/safe","file_path":"/secret"}"#, false),
             ("read", r#"{"path":"  "}"#, false),
+            ("read", r#"{"path":"/tmp/a\u007fb"}"#, false),
             ("execute", r#"{"command":"ls"}"#, true),
             // Claude's Bash calls carry a description for the reader; it runs nothing.
             (
