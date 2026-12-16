@@ -193,6 +193,48 @@ impl EventStore {
         self.bump_revision();
     }
 
+    /// Record that a turn finished on `account_key` at `at_ms` without hitting a limit: every
+    /// limit observed before then on a window that covers all models is over. A model's own
+    /// window (`seven_day_opus`) may still hold for that model. The rows stay, ended at `at_ms`,
+    /// so replaying an older report cannot bring its deadline back.
+    pub fn record_account_success(&self, account_key: &str, at_ms: i64) {
+        let conn = self.conn();
+        let ended = logged(
+            conn.execute(
+                &format!(
+                    "UPDATE {ACCOUNT_LIMITS_TABLE}
+                     SET limited_until_ms = 0, updated_at_ms = ?2
+                     WHERE account_key = ?1 AND window_kind != ?3
+                       AND window_kind NOT LIKE 'five\\_hour\\_%' ESCAPE '\\'
+                       AND window_kind NOT LIKE 'seven\\_day\\_%' ESCAPE '\\'
+                       AND updated_at_ms < ?2 AND limited_until_ms > ?2"
+                ),
+                params![account_key, at_ms, LOGIN_ROW],
+            ),
+            "record_account_success",
+            account_key,
+        );
+        if ended.is_some_and(|rows| rows > 0) {
+            self.bump_revision();
+        }
+    }
+
+    /// Accounts holding a limit in force at `now_ms`.
+    pub fn limited_accounts(&self, now_ms: i64) -> Vec<String> {
+        let conn = self.conn();
+        let keys = conn
+            .prepare(&format!(
+                "SELECT DISTINCT account_key FROM {ACCOUNT_LIMITS_TABLE}
+                 WHERE limited_until_ms > ?1"
+            ))
+            .and_then(|mut statement| {
+                statement
+                    .query_map(params![now_ms], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            });
+        logged(keys, "limited_accounts", "").unwrap_or_default()
+    }
+
     /// The stored state of `account_key`, `None` for an account never seen, or the lookup's
     /// error: a failed read says nothing about the account and must not read as headroom.
     pub fn account_state_checked(

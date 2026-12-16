@@ -24,6 +24,8 @@ pub struct RateLimitPark {
     pub cap_reached: bool,
     /// When auto-resume last fired for this park, so a failed resume retries on a schedule.
     pub last_resume_attempt_ms: Option<i64>,
+    /// The account the limit was hit on, `None` for a `RateLimit` recorded without one.
+    pub account: Option<String>,
 }
 
 /// Key the sink adds to a `RateLimit` whose reset it copied from an earlier event: when that
@@ -32,6 +34,10 @@ pub(super) const INHERITED_OBSERVATION_KEY: &str = "inherited_observed_at_ms";
 
 /// Key beside it naming the window the inherited reset was reported for. Decoding ignores it.
 pub(super) const INHERITED_WINDOW_KEY: &str = "inherited_window";
+
+/// Key the sink adds to a `RateLimit` naming the account (its config-root key) of the launch
+/// that hit it. Decoding ignores it.
+pub(super) const ACCOUNT_KEY: &str = "account";
 
 /// Where the latest `RateLimit`'s reset came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,21 +155,28 @@ impl EventStore {
     /// (a prompt, an agent switch, a new session, or an organic stop) superseded it.
     pub fn rate_limit_park(&self, session_id: &str) -> Option<RateLimitPark> {
         let conn = self.conn();
-        let latest_rate_limit: Option<(i64, String, i64)> = conn
+        let latest_rate_limit: Option<(i64, String, i64, Option<String>)> = conn
             .query_row(
-                "SELECT seq, event_json, created_at FROM acp_events
-                 WHERE session_id = ?1 AND discriminant = 'RateLimit'
-                 ORDER BY seq DESC LIMIT 1",
+                &format!(
+                    "SELECT seq, event_json, created_at,
+                            json_extract(event_json, '$.RateLimit.{ACCOUNT_KEY}')
+                     FROM acp_events
+                     WHERE session_id = ?1 AND discriminant = 'RateLimit'
+                     ORDER BY seq DESC LIMIT 1"
+                ),
                 params![session_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()
             .unwrap_or_else(|e| {
                 warn!(target: "acp.event_store", "rate_limit_park query for {session_id}: {e}");
                 None
             });
+        let account = latest_rate_limit
+            .as_ref()
+            .and_then(|(.., account)| account.clone());
         let (anchor_seq, info, recorded_at_ms) = match latest_rate_limit {
-            Some((seq, json, created_at)) => {
+            Some((seq, json, created_at, _)) => {
                 match decode_logged(&json, session_id, "rate_limit_park") {
                     Some(Event::RateLimit { info }) => (seq, Some(info), created_at),
                     _ => (seq, None, created_at),
@@ -234,6 +247,7 @@ impl EventStore {
             inherited_window: provenance.and_then(|p| p.source_window),
             cap_reached: cap_seq.is_some(),
             last_resume_attempt_ms,
+            account,
         })
     }
 

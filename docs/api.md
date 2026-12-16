@@ -776,7 +776,9 @@ removed in the next minor release.
 
 Each row also carries `detect_as`, the session's persisted `detect_as` alias (empty
 when unset). A client that reads the session's prompt footer resolves the tool's
-detection manifest from `tool`, then from `detect_as`. Rows may also carry `agent_mode`, the
+detection manifest from `tool`, then from `detect_as`. Rows may carry `agent_name`, the agent the
+session was launched as when it names one other than `tool` (an account of the same agent picked
+with `--agent`). Rows may also carry `agent_mode`, the
 agent's mode as its detection manifest reads it from the mode line under the input box (for
 example `"auto mode on"`); it is omitted when the agent has no mode line, none is on screen, or the
 screen is not read for the session: a plugin reports its status, it is stopped, archived or

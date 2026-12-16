@@ -626,6 +626,7 @@ pub(crate) fn spawn_request(session_id: &str) -> SpawnRequest {
         agent_command_override: None,
         claude_store_pin: None,
         proxy: None,
+        account: None,
     }
 }
 

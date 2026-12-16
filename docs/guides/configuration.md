@@ -149,6 +149,7 @@ Structured view defaults live under `[acp]`, not `[session]`:
 | `acp.rate_limit_auto_resume` | `false` | Respawn a worker parked on a provider rate limit once the reported reset passes. See [Rate-limit recovery](../structured-view/troubleshooting.md#rate-limits-and-agent-hand-off). |
 | `acp.rate_limit_failover` | `false` | Continue a session parked on a rate limit on another account from `acp.rate_limit_failover_accounts` instead of waiting for the reset. Host Claude sessions only; local-only. See [Automatic account failover](../structured-view/troubleshooting.md#automatic-account-failover). You are responsible for complying with the agent provider's terms for the accounts you configure. |
 | `acp.rate_limit_failover_accounts` | `[]` | Ordered failover pool: tool names declared under `agent_config_dir` that run the same agent as the session. Others are ignored with a warning. |
+| `acp.rate_limit_prefer_first_account` | `false` | With `rate_limit_failover` on, create, start, restart and wake sessions on the first pool account that is not limited, unless you pinned them by naming one account. Local-only. See [Using the pool as a preference order](../structured-view/troubleshooting.md#using-the-pool-as-a-preference-order). |
 
 Agent status overrides use `[agents.<name>]`:
 
