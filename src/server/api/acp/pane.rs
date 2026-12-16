@@ -111,6 +111,21 @@ impl PaneApprovals {
         self.entry(session, nonce).map(|entry| entry.choice)
     }
 
+    /// Simulate an unconfirmed wake after a restart, so a retry attempts delivery again.
+    #[cfg(test)]
+    pub(crate) fn mark_unwoken(&self, session: &str, nonce: &str) {
+        let mut settled = self
+            .settled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = settled
+            .get_mut(session)
+            .filter(|entry| entry.nonce == nonce)
+        {
+            entry.woken = false;
+        }
+    }
+
     /// Record the decision an answer published. The reply file is written before
     /// the pane is woken, so recording here is what preserves the decision when
     /// the wake fails.
@@ -373,9 +388,7 @@ pub(crate) fn resolve(
         // ownership and the prompt before sending keys into a pane that may have moved
         // on, and hold the answer lock until the wake is recorded so two retries cannot
         // both send keys.
-        if agent_integration::published_reply_choice(instance, &snapshot, &prompt)
-            != Some(settled.choice)
-        {
+        if !agent_integration::replies_configured(instance) {
             return PaneAnswer::Refused(
                 "the provider integration no longer owns this reply".to_string(),
             );
