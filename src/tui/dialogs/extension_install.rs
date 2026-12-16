@@ -15,8 +15,6 @@ use crate::tui::styles::Theme;
 /// How long the dialog ignores answers after it opens. It opens by itself, so
 /// a second Enter meant for the form, or a key still held down, must not decide.
 const ANSWER_DELAY: Duration = Duration::from_millis(600);
-/// Longer than the gap between the repeats of a held key.
-const REPEAT_GAP: Duration = Duration::from_millis(150);
 
 pub struct ExtensionInstallDialog {
     offer: AgentExtensionOffer,
@@ -66,13 +64,14 @@ impl ExtensionInstallDialog {
         self
     }
 
-    /// Whether an answer given `now` counts. One that comes too early also
-    /// holds off the next, so a held key stays ignored until it is let go.
+    /// Whether an answer given `now` counts. One that comes too early starts the
+    /// delay again, so a held key stays ignored until it is let go, however late
+    /// its repeats start.
     fn takes_answer(&mut self, now: Instant) -> bool {
         if now >= self.ready_at {
             return true;
         }
-        self.ready_at = self.ready_at.max(now + REPEAT_GAP);
+        self.ready_at = now + ANSWER_DELAY;
         false
     }
 
@@ -386,7 +385,7 @@ mod tests {
             );
             assert!(
                 !matches!(
-                    dialog.handle_key_at(key(code), early + REPEAT_GAP),
+                    dialog.handle_key_at(key(code), early + ANSWER_DELAY),
                     DialogResult::Continue
                 ),
                 "{code:?} later"
@@ -399,15 +398,16 @@ mod tests {
         let mut dialog = dialog();
         let mut now = Instant::now();
         dialog.ready_at = now + ANSWER_DELAY;
-        for _ in 0..60 {
-            now += Duration::from_millis(30);
+        // The press, the wait before the first repeat, then the repeats.
+        for gap in [500, 500].into_iter().chain([30; 60]) {
+            now += Duration::from_millis(gap);
             assert!(matches!(
                 dialog.handle_key_at(key(KeyCode::Enter), now),
                 DialogResult::Continue
             ));
         }
         assert!(matches!(
-            dialog.handle_key_at(key(KeyCode::Enter), now + REPEAT_GAP),
+            dialog.handle_key_at(key(KeyCode::Enter), now + ANSWER_DELAY),
             DialogResult::Cancel
         ));
     }

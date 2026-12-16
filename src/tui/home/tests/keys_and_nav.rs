@@ -2211,7 +2211,10 @@ fn enter_in_the_form_while_an_extension_answer_is_saved_submits_nothing() {
         let mut env = create_test_env_empty();
         crate::session::config::update_config(|config| {
             config.acp.structured_view = crate::session::config::StructuredView::Off;
-            config.app_state.has_acknowledged_agent_hooks = true;
+        })
+        .unwrap();
+        crate::session::config::update_app_state(|state| {
+            state.has_acknowledged_agent_hooks = true;
         })
         .unwrap();
         env.view.open_new_session_dialog();
