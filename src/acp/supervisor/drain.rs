@@ -1967,14 +1967,27 @@ mod tests {
             .unwrap();
         }
 
+        // The first poll can be waiting for workers, not for the pending publication.
+        let held_workers = supervisor.workers.lock().await;
         let detach = supervisor.detach_all();
         tokio::pin!(detach);
         std::future::poll_fn(|cx| {
             assert!(std::future::Future::poll(detach.as_mut(), cx).is_pending());
-            assert!(lease.retirement().detach.is_cancelled());
             std::task::Poll::Ready(())
         })
         .await;
+        drop(held_workers);
+        let cutoff = lease.retirement().detach.cancelled();
+        tokio::pin!(cutoff);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(detach.as_mut(), cx).is_pending());
+                std::future::Future::poll(cutoff.as_mut(), cx)
+            }),
+        )
+        .await
+        .expect("detach must stop receiving before waiting for writer capacity");
         release.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(5), detach)
             .await
