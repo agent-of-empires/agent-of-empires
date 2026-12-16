@@ -2147,6 +2147,7 @@ async fn create_session_delivers_an_omitted_views_prompt_in_the_opened_view() {
     .expect("acknowledge the agent hook paths");
     crate::session::config::update_config(|config| {
         config.acp.structured_view_agents = vec!["claude".into()];
+        config.acp.auto_install_adapters = false;
     })
     .expect("configure the Agent's default view");
     crate::session::Storage::new_unwatched("test").unwrap();

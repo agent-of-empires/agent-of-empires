@@ -611,6 +611,23 @@ fn staging_image_identity(path: &std::path::Path) -> anyhow::Result<Option<(u64,
             Ok(metadata.is_file().then(|| metadata_identity(&metadata)))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        // Another account's image is in the inventory too, often in a folder closed to
+        // this one. Ours is in a folder of our own, so its identity resolves without opening it.
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            match std::fs::symlink_metadata(path) {
+                Ok(metadata) => Ok(metadata.is_file().then(|| metadata_identity(&metadata))),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    Ok(None)
+                }
+                Err(error) => Err(error)
+                    .with_context(|| format!("reading inventory image {}", path.display())),
+            }
+        }
         Err(error) => {
             Err(error).with_context(|| format!("opening inventory image {}", path.display()))
         }
@@ -1909,7 +1926,7 @@ pub(super) fn collect_descendant_pids(
 pub(super) fn processes_matching(
     env_needles: &[String],
     cmdline_needles: &[Option<String>],
-    executable_needles: &[Option<String>],
+    executable_needles: &[Vec<String>],
 ) -> Vec<bool> {
     let n = env_needles.len();
     let mut found = vec![false; n];
@@ -1937,22 +1954,20 @@ pub(super) fn processes_matching(
                 .as_deref()
                 .is_some_and(|s| !s.is_empty() && line.contains(s));
             let command_end = env_position.unwrap_or(tokens.len());
-            let executable_hit = executable_needles[i].as_deref().is_some_and(|needle| {
+            let executable_hit = executable_needles[i].iter().any(|needle| {
                 !needle.is_empty()
                     && tokens[..command_end].iter().any(|token| {
                         std::path::Path::new(token)
                             .file_name()
                             .and_then(|value| value.to_str())
-                            == Some(needle)
+                            == Some(needle.as_str())
                     })
             });
             let has_env = !env_needles[i].is_empty();
             let has_cmd = cmdline_needles[i]
                 .as_deref()
                 .is_some_and(|value| !value.is_empty());
-            let has_executable = executable_needles[i]
-                .as_deref()
-                .is_some_and(|value| !value.is_empty());
+            let has_executable = executable_needles[i].iter().any(|value| !value.is_empty());
             let matched = (has_env || has_cmd || has_executable)
                 && (!has_env || env_hit)
                 && (!has_cmd || cmd_hit)
@@ -3398,6 +3413,40 @@ mod tests {
             .unwrap_err()
             .is::<StagingInventoryMissing>());
         assert!(staging_verify_unattached_inventory(&bundled_inventory, image_identity).is_ok());
+        // #6880: an image this account may not open, in a closed folder or by its own mode.
+        let set_mode = |path: &std::path::Path, mode| {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let closed = parent.path().join("closed");
+        std::fs::create_dir(&closed).unwrap();
+        let hidden_image = closed.join("volume.dmg");
+        std::fs::write(&hidden_image, b"another account's image").unwrap();
+        set_mode(&closed, 0o000);
+        // Root opens it all the same, and then nothing below covers the refusal.
+        let hidden_open = std::fs::File::open(&hidden_image);
+        let beside_hidden = snapshot(&[hidden_image, aliased_image.clone()], &root, "/dev/disk42");
+        let hidden = without_entities(&closed.join("volume.dmg"));
+        let hidden_detached = verify(&hidden, false);
+        let hidden_unattached = staging_verify_unattached_inventory(&hidden, image_identity);
+        let hidden_claims_mount = verify(&beside_hidden, true);
+        set_mode(&closed, 0o700);
+        assert!(hidden_open.is_err(), "run this test as a normal user");
+        hidden_detached.unwrap();
+        hidden_unattached.unwrap();
+        assert!(hidden_claims_mount
+            .unwrap_err()
+            .to_string()
+            .contains("another inventory image claims the staging mount"));
+        set_mode(&image, 0o000);
+        let unreadable_owned = verify(&inventory, false);
+        let unreadable_unattached = staging_verify_unattached_inventory(&inventory, image_identity);
+        set_mode(&image, 0o600);
+        assert!(unreadable_owned.is_err());
+        assert!(unreadable_unattached
+            .unwrap_err()
+            .to_string()
+            .contains("rejected staging image remains attached"));
         let incomplete_foreign = without_entities(&other_image);
         assert!(verify(&incomplete_foreign, true)
             .unwrap_err()

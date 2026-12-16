@@ -126,6 +126,30 @@ mod tests {
     }
 
     #[test]
+    fn response_wait_is_bounded_when_saved() {
+        assert_eq!(
+            crate::session::config::WebConfig::default().notify_wait_for_response_secs,
+            10
+        );
+
+        let d = descriptor("web", "notify_wait_for_response_secs").unwrap();
+        assert_eq!(
+            d.validation,
+            ValidationKind::RangeU64 {
+                min: 0,
+                max: Some(600),
+            }
+        );
+        for (value, valid) in [(0, true), (600, true), (601, false)] {
+            assert_eq!(
+                super::super::validate_value(&d.validation, &serde_json::json!(value)).is_ok(),
+                valid,
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
     fn schema_has_no_duplicate_paths() {
         let schema = schema();
         let mut seen = std::collections::HashSet::new();
@@ -160,19 +184,19 @@ mod tests {
         let cases = [
             ("enabled", WidgetKind::Toggle, ValidationKind::None, false),
             (
+                "survive_daemon_restart",
+                WidgetKind::Toggle,
+                ValidationKind::None,
+                false,
+            ),
+            (
                 "slice",
                 WidgetKind::Text {
                     multiline: false,
                     mono: false,
                 },
                 ValidationKind::SystemdSlice,
-                false,
-            ),
-            (
-                "survive_daemon_restart",
-                WidgetKind::Toggle,
-                ValidationKind::None,
-                false,
+                true,
             ),
             (
                 "memory_max",
@@ -198,7 +222,7 @@ mod tests {
             .filter(|d| d.section == "systemd")
             .map(|d| d.field.as_str())
             .collect();
-        // The web tags every systemd row "Linux only" by section.
+        // Idle & sleep lists the rows in this order, the two toggles first.
         assert_eq!(fields, cases.iter().map(|c| c.0).collect::<Vec<_>>());
         for (field, widget, validation, advanced) in cases {
             let d = descriptor("systemd", field).unwrap();
@@ -309,6 +333,7 @@ mod tests {
             "web.notify_on_idle",
             "web.notify_on_waiting",
             "web.notify_on_wake_fire",
+            "web.notify_wait_for_response_secs",
         ];
         assert_eq!(paths_where(|d| d.restart), restart);
         assert_eq!(
@@ -353,14 +378,18 @@ mod tests {
 
     #[test]
     fn web_tab_fields_land_on_a_page_that_renders_their_section() {
-        // Panels and Terminal render `web` fields; Worktrees, two `session` ones.
+        // Panels (now Layout) renders fields of any section, Terminal only `web` ones, Worktrees two `session` ones, and
+        // Idle & sleep `session` and `acp` ones.
         let tabbed = paths_where(|d| d.web_tab.is_some());
         assert!(!tabbed.is_empty(), "no field carries web_tab");
         for d in schema_ref().iter().filter(|d| d.web_tab.is_some()) {
             assert!(
                 matches!(
                     (d.section.as_str(), d.web_tab.as_deref()),
-                    ("web", Some("panels" | "terminal")) | ("session", Some("worktrees"))
+                    (_, Some("panels" | "layout"))
+                        | ("web", Some("terminal"))
+                        | ("session", Some("worktrees"))
+                        | ("session" | "acp", Some("idle-and-sleep"))
                 ),
                 "{}",
                 d.path()
@@ -376,6 +405,23 @@ mod tests {
                 "{path} renders on Worktrees"
             );
         }
+        for path in [
+            "session.auto_stop_idle_secs",
+            "acp.auto_stop_idle_secs",
+            "session.prevent_sleep_when_active",
+            "session.prevent_sleep_idle_grace_minutes",
+        ] {
+            assert_eq!(
+                served_row(path)["web_tab"],
+                "idle-and-sleep",
+                "{path} renders on Idle & sleep"
+            );
+        }
+        assert_eq!(
+            served_row("theme.idle_decay_minutes")["web_tab"],
+            "layout",
+            "the terminal app's list highlight renders on Layout, not Theme"
+        );
         assert!(served_row("web.notify_on_wake_fire")
             .as_object()
             .unwrap()
@@ -454,6 +500,7 @@ mod tests {
                 "rate_limit_failover",
                 "rate_limit_failover_accounts",
                 "allow_agent_install",
+                "auto_install_adapters",
                 "acp_defaults",
             ]
         );

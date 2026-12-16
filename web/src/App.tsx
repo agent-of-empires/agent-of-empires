@@ -2246,6 +2246,8 @@ function AppContent({
             setPaletteQuery("");
             return;
           }
+          // The dialog takes Escape as its answer and still needs the wizard behind it.
+          if (document.querySelector("[data-answers-escape]")) return;
           // Only when the sheet is on top: Escape over Help, Settings or another dialog closes that first.
           if (rightSheetOpen && !showHelp && !showSessionWizard && !showSettings && !showAbout) {
             setDockCollapsed("right", true);
@@ -2563,6 +2565,9 @@ function AppContent({
         />
       ) : undefined,
     });
+    // A maximized or sheeted dock covers the conversation, so a structured view
+    // there is not on screen.
+    const conversationShown = !rightSheetOpen && !(rightMaximized && !rightDockCollapsed);
     return (
       <div className="flex-1 flex flex-col min-h-0">
         <PaneDndController groupsByDock={groupsByDock} descriptorFor={dockDescriptor} onPlaceTab={placeVisibleTab}>
@@ -2591,7 +2596,7 @@ function AppContent({
                   {activeSession?.view === "structured" ? (
                     <StructuredSessionStack
                       onDeleteCreating={caps.readOnly ? undefined : handleDeleteSession}
-                      active={!fileShown}
+                      active={!fileShown && conversationShown}
                       activeSessionId={activeSessionId!}
                       sessions={sessions.filter((session) => session.view === "structured")}
                       persistent={webSettings.persistentStructuredViews}
@@ -3226,10 +3231,11 @@ function AppContent({
               )}
               {!phoneDrawer && (
                 // A phone's Settings and header plugin pages head themselves. A sidebar page uses the session header.
+                // Hidden here, not by a media query, which would drop a focused Back's focus before it can be handed on.
                 <div
                   className={
-                    showSettings || (pluginPageMatch && !sidebarPluginPage && !pluginPagesPending)
-                      ? "max-md:hidden"
+                    singlePane && (showSettings || (pluginPageMatch && !sidebarPluginPage && !pluginPagesPending))
+                      ? "hidden"
                       : undefined
                   }
                 >
@@ -3345,7 +3351,7 @@ function AppContent({
                   {phoneDrawer && (
                     // Floats over the Session, which scrolls beneath it; only its controls take taps. Placed by `top`, not a
                     // transform, which would bound the ⋯ backdrop's `fixed` box to this strip.
-                    <div className="md:hidden absolute inset-x-0 top-[var(--vv-offset-top,0px)] z-30 pointer-events-none [&_button]:pointer-events-auto [&_[role=menu]]:pointer-events-auto [&_[data-testid=session-title-pill]]:pointer-events-auto">
+                    <div className="md:hidden absolute inset-x-0 top-[var(--vv-offset-top,0px)] z-30 pointer-events-none [&_:is(a,button,[role=menu],[role=dialog])]:pointer-events-auto">
                       {topBar}
                     </div>
                   )}

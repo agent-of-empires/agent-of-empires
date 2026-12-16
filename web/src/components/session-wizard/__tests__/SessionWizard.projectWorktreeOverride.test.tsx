@@ -33,6 +33,8 @@ vi.mock("../../../lib/api", () => ({
   fetchGroups: vi.fn().mockResolvedValue([]),
   fetchProfiles: (...args: unknown[]) => fetchProfiles(...args),
   fetchVolumeIgnoresPreview: vi.fn().mockResolvedValue({ acknowledged: true, globs: [] }),
+  fetchAgentExtensionOffer: vi.fn().mockResolvedValue({ ok: true, offer: null }),
+  decideAgentExtension: vi.fn().mockResolvedValue({ ok: true }),
   markVolumeIgnoresGlobsAcknowledged: vi.fn().mockResolvedValue(undefined),
   fetchSessions: vi.fn().mockResolvedValue({ sessions: [] }),
   getHomePath: vi.fn().mockResolvedValue(null),

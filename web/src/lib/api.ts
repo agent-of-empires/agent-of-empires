@@ -20,6 +20,8 @@ import type {
   CreateProgress,
   CreateStage,
   CreateSessionRequest,
+  AgentExtensionDecision,
+  AgentExtensionOffer,
   McpAccessChoice,
   CreationTrustFingerprint,
   ImportableSession,
@@ -2448,36 +2450,6 @@ export async function installAcpAgent(sessionId: string): Promise<InstallAgentRe
   return payload as unknown as InstallAgentResponse;
 }
 
-/** Why an adapter install didn't finish; `retry` once the user can try again as is. */
-export interface InstallAdapterFailure {
-  message: string;
-  retry: boolean;
-}
-
-/**
- * Install an Agent's pinned ACP adapter into aoe's data dir. Resolves to null once installed. On
- * `elevation_required` the passphrase prompt opens and the failure asks for a retry.
- */
-export async function installAgentAdapter(agent: string): Promise<InstallAdapterFailure | null> {
-  try {
-    const { ok, status, payload } = await send(`/api/acp/agents/${encodeURIComponent(agent)}/install`, {
-      method: "POST",
-    });
-    if (ok) return null;
-    const code = stringField(payload, "error");
-    if (code === "elevation_required") return { message: "Confirm your passphrase, then install again.", retry: true };
-    // A failed npm run or a timeout may be transient, and a proxy (no error code) can time out
-    // a long install that then finishes; trying again is cheap once the adapter is current.
-    const retry =
-      code === "install_failed" ||
-      code === "install_timeout" ||
-      (!code && (status === 502 || status === 504 || status === 524));
-    return { message: rawMessage(payload) || `Server returned ${status}`, retry };
-  } catch {
-    return { message: "Couldn't reach the server.", retry: true };
-  }
-}
-
 /** How to install a session's ACP adapter, from `GET /acp/install-info`. */
 export interface AgentInstallInfo {
   agent: string;
@@ -2487,10 +2459,22 @@ export interface AgentInstallInfo {
   /** Whether `install-agent` would accept a request now. */
   install_allowed: boolean;
   /** Why it wouldn't: read-only and CityHall dashboards also can't respawn. */
-  install_blocked: "read_only" | "cityhall" | "setting_off" | "container_not_running" | null;
+  install_blocked:
+    | "read_only"
+    | "cityhall"
+    | "setting_off"
+    | "container_not_running"
+    | "managed"
+    | "auto_install_off"
+    | "prebuilt"
+    | null;
   sandboxed: boolean;
   /** `<runtime> exec <container> npm install -g <pkg>` for a sandboxed npm adapter. */
   container_install_command: string | null;
+  /** How AoE supplies this Session's pinned adapter, whatever this dashboard may do; null for others. */
+  managed_by: "managed" | "auto_install_off" | "prebuilt" | null;
+  /** How to install AoE's copy of a pinned adapter while automatic installs are off. */
+  doctor_command: string | null;
 }
 
 export function fetchAgentInstallInfo(sessionId: string): Promise<AgentInstallInfo | null> {
@@ -2884,6 +2868,45 @@ export async function reviewCreationTrust(
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : String(e) };
   }
+}
+
+/** The companion extension the Daemon offers the tool, if any. A failed read is no offer. */
+export async function fetchAgentExtensionOffer(query: {
+  tool: string;
+  profile: string;
+  path: string;
+  sandbox: boolean;
+}): Promise<{ ok: boolean; offer: AgentExtensionOffer | null; message?: string }> {
+  try {
+    const params = new URLSearchParams({
+      tool: query.tool,
+      profile: query.profile,
+      path: query.path,
+      sandbox: String(query.sandbox),
+    });
+    const reply = await send(`/api/plugins/agent-extensions/offer?${params.toString()}`, {
+      headers: ACCEPT_JSON,
+    });
+    if (!reply.ok || !reply.payload) {
+      return { ok: false, offer: null, message: stringField(reply.payload, "message") };
+    }
+    const offer = reply.payload.offer as AgentExtensionOffer | null | undefined;
+    return { ok: true, offer: offer ?? null };
+  } catch (e) {
+    return { ok: false, offer: null, message: networkError(e) };
+  }
+}
+
+/** Record the user's companion extension answer with the Daemon. */
+export async function decideAgentExtension(
+  decision: AgentExtensionDecision,
+): Promise<{ ok: boolean; code?: string; message?: string }> {
+  // The create waits on this answer, so one that never comes must count as failed.
+  const result = await okWithMessage("/api/plugins/agent-extensions/decision", {
+    ...jsonInit("POST", decision),
+    signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
+  });
+  return { ok: result.ok, code: result.code, message: result.message };
 }
 
 // The Daemon's create stages; anything else from the wire is no stage.

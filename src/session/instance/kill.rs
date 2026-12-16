@@ -223,6 +223,7 @@ impl Instance {
             }
         };
         self.finish_removed_runtime_cleanup(processes, removed_pane)?;
+        // The pane's runtime client cannot stop what this launch runs inside its sandbox.
         if self.is_sandboxed() {
             if let Err(error) = self.stop_container_launch() {
                 tracing::warn!(target: "session.lifecycle", session = %self.id, error = %format_args!("{error:#}"), "container stop failed before restart");
@@ -920,7 +921,8 @@ mod tests {
 
         std::fs::remove_file(bin.path().join("argv")).unwrap();
         (inst.active_execution, inst.sandbox_launch) = (None, None);
-        inst.kill_for_revival_locked(None).unwrap();
+        let target = inst.capture_revival_target().unwrap();
+        inst.kill_for_revival_locked(target.as_ref()).unwrap();
         assert!(!bin.path().join("argv").exists());
     }
 

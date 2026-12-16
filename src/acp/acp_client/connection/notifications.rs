@@ -84,6 +84,8 @@ pub(super) struct Shared {
     pub(super) adopted_turn_active: AtomicBool,
     /// While set, the per-prompt watchdog owns idle detection.
     pub(super) prompt_in_flight: Arc<AtomicBool>,
+    pub(super) local_prompt_settled: tokio::sync::Notify,
+    pub(super) runner_completion_pending: AtomicBool,
     /// Bumped before each prompt so stale lifecycle envelopes are discarded.
     pub(super) prompt_epoch: AtomicU64,
     lifecycle_tx: mpsc::Sender<LifecycleEnvelope>,
@@ -96,6 +98,10 @@ pub(super) struct Shared {
     pub(super) cancel_deadline: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
     #[cfg(test)]
     pub(super) cancel_send_gate: Arc<tokio::sync::RwLock<()>>,
+    #[cfg(test)]
+    terminal_publication_waiting: Arc<tokio::sync::Notify>,
+    #[cfg(test)]
+    pub(super) transport_settlement_waiting: Arc<tokio::sync::Notify>,
     pub(super) adopted_completion_tx: watch::Sender<Option<PromptOutcome>>,
     /// A stored-session rejection already emitted its context reset.
     pub(super) context_reset_emitted: AtomicBool,
@@ -159,6 +165,8 @@ impl Shared {
             terminal_claim: state.terminal_claim.clone(),
             adopted_turn_active: AtomicBool::new(false),
             prompt_in_flight,
+            local_prompt_settled: tokio::sync::Notify::new(),
+            runner_completion_pending: AtomicBool::new(false),
             prompt_epoch: AtomicU64::new(0),
             lifecycle_tx,
             between_prompt: BetweenPromptTracker::default(),
@@ -167,6 +175,10 @@ impl Shared {
             cancel_deadline: state.cancel_deadline.clone(),
             #[cfg(test)]
             cancel_send_gate: state.cancel_send_gate.clone(),
+            #[cfg(test)]
+            terminal_publication_waiting: state.terminal_publication_waiting.clone(),
+            #[cfg(test)]
+            transport_settlement_waiting: state.transport_settlement_waiting.clone(),
             adopted_completion_tx: watch::channel(None).0,
             context_reset_emitted: AtomicBool::new(false),
             agent_msg_dedup: Default::default(),
@@ -273,9 +285,25 @@ impl Shared {
             initiator: None,
         });
         let event_tx = self.event_tx.clone();
+        #[cfg(test)]
+        let waiting = self.terminal_publication_waiting.clone();
         let publication = tokio::spawn(async move {
             for event in preceding {
-                let _ = event_tx.send(event).await;
+                let send = event_tx.send(event);
+                #[cfg(not(test))]
+                let _ = send.await;
+                #[cfg(test)]
+                {
+                    tokio::pin!(send);
+                    let _ = std::future::poll_fn(|cx| {
+                        let poll = std::future::Future::poll(send.as_mut(), cx);
+                        if poll.is_pending() {
+                            waiting.notify_one();
+                        }
+                        poll
+                    })
+                    .await;
+                }
             }
             let _ = event_tx
                 .send(Event::Stopped {
@@ -293,7 +321,7 @@ impl Shared {
         &self,
         id: SessionId,
     ) -> Result<(), agent_client_protocol::Error> {
-        let _guard = self.ingress.fence.lock().await;
+        let _guard = self.ingress.fence.write().await;
         let replay = self.ingress.finish(Some(id.clone()))?;
         self.pre_assignment.mark_assigned();
         self.emit(Event::AcpSessionAssigned {
@@ -536,7 +564,8 @@ impl Shared {
         if lifecycle.is_some() || wakeup.is_some() {
             self.first_event_after_attach.store(true, Ordering::Relaxed);
         }
-        let prompt_active = self.prompt_in_flight.load(Ordering::Relaxed);
+        let prompt_active = self.prompt_in_flight.load(Ordering::Acquire);
+        let failed_main_turn = !prompt_active && self.terminal_claim.failed();
         let adopted = self.adopted_turn_active.load(Ordering::Relaxed);
         if !prompt_active
             && self.between_prompt.observe(
@@ -585,6 +614,9 @@ impl Shared {
         )
         .await;
         for mut event in events {
+            if failed_main_turn && matches!(event, Event::ThinkingStarted) {
+                continue;
+            }
             if let Event::BackgroundAgentLaunched {
                 agent_id,
                 output_file,
@@ -668,6 +700,14 @@ impl Shared {
                 &update_for_tool_context,
             );
             if !suppressing {
+                if !user_echo
+                    && matches!(event, Event::UserPromptSent { .. })
+                    && self
+                        .between_prompt
+                        .begin_remote_after_failure(now_ms(), &self.terminal_claim)
+                {
+                    self.start_turn().await;
+                }
                 self.observe_turn_text(&event);
             }
             if self.event_tx.send(event).await.is_err() {
@@ -801,6 +841,63 @@ mod tests {
                 "seed={seed} in_flight={in_flight}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_live_remote_prompt_after_rejection_can_finish_but_echoes_and_replay_cannot() {
+        let (shared, mut events) = echo_shared(false);
+        assert!(shared.terminal_claim.claim_failed());
+        let failed_epoch = shared.terminal_claim.current_turn();
+        *shared.last_prompt.lock().unwrap() = ("rejected".into(), now_ms());
+        let notify = |update, live| {
+            shared.handle_notification(
+                Admitted {
+                    notification: SessionNotification::new("native", update),
+                    from_child: false,
+                    announced: false,
+                    delegation: None,
+                },
+                live,
+            )
+        };
+        let chunk = |text| ContentChunk::new(ContentBlock::Text(TextContent::new(text)));
+        notify(SessionUpdate::UserMessageChunk(chunk("rejected")), true).await;
+        notify(SessionUpdate::UserMessageChunk(chunk("historical")), false).await;
+        notify(
+            SessionUpdate::AgentMessageChunk(chunk("late rejected reply")),
+            true,
+        )
+        .await;
+        assert!(shared.terminal_claim.failed());
+        assert_eq!(
+            shared.between_prompt.take_idle_fire(i64::MAX, false, false),
+            None
+        );
+        assert_eq!(shared.terminal_claim.current_turn(), failed_epoch);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::AgentMessageChunk { .. })
+        ));
+        assert!(events.try_recv().is_err());
+
+        notify(
+            SessionUpdate::UserMessageChunk(chunk("remote request")),
+            true,
+        )
+        .await;
+        notify(SessionUpdate::AgentMessageChunk(chunk("new reply")), true).await;
+        assert!(matches!(events.try_recv(), Ok(Event::TurnStarted { .. })));
+        assert!(
+            matches!(events.try_recv(), Ok(Event::UserPromptSent { text, .. }) if text == "remote request")
+        );
+        assert!(
+            matches!(events.try_recv(), Ok(Event::AgentMessageChunk { text, .. }) if text == "new reply")
+        );
+        assert!(shared
+            .between_prompt
+            .take_idle_fire(i64::MAX, false, false)
+            .is_some());
+        assert!(shared.terminal_claim.claim());
     }
 
     #[tokio::test]

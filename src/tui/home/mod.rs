@@ -29,6 +29,7 @@ mod rows;
 mod sandbox_login;
 mod selection;
 mod send;
+pub(in crate::tui) mod session_filter;
 mod status;
 mod store_move;
 mod suggested;
@@ -54,11 +55,11 @@ use crate::tmux::AvailableTools;
 use super::dialogs::ServeView;
 use super::dialogs::{
     AttachProjectDialog, ChangelogDialog, CommandPaletteDialog, ConfirmDialog, ContextMenuDialog,
-    CreateHookFailedDialog, GroupDeleteOptionsDialog, GroupPickerDialog, HooksInstallDialog,
-    InfoDialog, NewSessionData, NewSessionDialog, NoAgentsDialog, ProfilePickerDialog,
-    ProjectSessionPickerDialog, ProjectsDialog, RenameDialog, RepoTrustDialog, RestartDialog,
-    SnoozeDurationDialog, SortPickerDialog, UnifiedDeleteDialog, UpdateConfirmDialog,
-    WelcomeDialog, WorktreeNameDialog,
+    CreateHookFailedDialog, ExtensionInstallDialog, GroupDeleteOptionsDialog, GroupPickerDialog,
+    HooksInstallDialog, InfoDialog, NewSessionData, NewSessionDialog, NoAgentsDialog,
+    ProfilePickerDialog, ProjectSessionPickerDialog, ProjectsDialog, RenameDialog, RepoTrustDialog,
+    RestartDialog, SessionFilterDialog, SnoozeDurationDialog, SortPickerDialog,
+    UnifiedDeleteDialog, UpdateConfirmDialog, WelcomeDialog, WorktreeNameDialog,
 };
 use super::diff::DiffView;
 use super::settings::SettingsView;
@@ -415,6 +416,14 @@ pub struct HomeView {
     pub(super) pending_repo_trust_recovery: Option<CreateHookFailedDialog>,
     pub(super) hooks_install_dialog: Option<HooksInstallDialog>,
     pub(super) pending_hooks_install_data: Option<NewSessionData>,
+    /// The first-use offer for the agent's companion extension, and the
+    /// creation it holds until the user answers.
+    pub(super) extension_install_dialog: Option<ExtensionInstallDialog>,
+    pub(super) pending_extension_install_data: Option<NewSessionData>,
+    /// The Daemon's answer to the offer asked for a pending creation.
+    pub(super) pending_extension_offer: Option<PendingExtensionOffer>,
+    /// The answer on its way to the Daemon, and what to report when it lands.
+    pub(super) pending_extension_decision: Option<PendingExtensionDecision>,
     pub(super) volume_ignores_glob_dialog: Option<ConfirmDialog>,
     pub(super) pending_volume_ignores_glob_data: Option<NewSessionData>,
     pub(super) welcome_dialog: Option<WelcomeDialog>,
@@ -706,9 +715,15 @@ pub struct HomeView {
     pub(super) hide_snoozed_with_stopped: bool,
     /// Show only the sessions that need you, in their usual places.
     pub(super) needs_you_only: bool,
+    /// The Statuses and Agents the Filter dialog keeps, for this run only.
+    pub(super) sessions_filter: session_filter::SessionsFilter,
+    pub(super) session_filter_dialog: Option<SessionFilterDialog>,
     /// The selected session the needs-you filter keeps listed after it stops needing you,
     /// until the selection leaves it.
     pub(super) needs_you_kept: Option<String>,
+    /// The selected session the Filter dialog keeps listed after its picks no longer carry it,
+    /// until the selection leaves it.
+    pub(super) sessions_filter_kept: Option<String>,
     /// While stopped sessions are hidden, each group header's full count, keyed by path and
     /// profile, so the header can show `visible/total`.
     pub(super) group_totals: HashMap<(String, Option<String>), usize>,
@@ -750,6 +765,24 @@ pub struct HomeView {
     pub(super) watcher_config_refresh_count: std::sync::atomic::AtomicU64,
     pub(super) reload_failure_state: ReloadFailureState,
     pub(super) pending_watcher_theme: Option<String>,
+}
+
+/// The offer request for a creation waiting on the Daemon's answer.
+pub(super) struct PendingExtensionOffer {
+    pub(super) data: NewSessionData,
+    pub(super) result:
+        std::sync::mpsc::Receiver<Result<Option<crate::daemon::AgentExtensionOffer>, String>>,
+}
+
+/// The companion extension answer sent to the Daemon.
+pub(super) struct PendingExtensionDecision {
+    pub(super) result: std::sync::mpsc::Receiver<Result<(), String>>,
+    pub(super) display_name: String,
+    pub(super) is_update: bool,
+    /// False when the user skipped, so only an install reports an outcome.
+    pub(super) installed: bool,
+    /// Creation waits for the answer so the first session sees the files.
+    pub(super) data: NewSessionData,
 }
 
 /// A one-click start to repeat once the runtime accepts its blocked Session's Trash.

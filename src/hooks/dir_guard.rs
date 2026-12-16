@@ -491,18 +491,28 @@ pub(crate) fn write_session_id_via_guard(
     write_atomic(dir.as_fd(), &leaf, session_id.as_bytes())
 }
 
-/// Delete the `session_id` sidecar with `unlinkat` against a verified
-/// per-instance dirfd, so deletion runs under the same discipline as every
-/// other hook write. Idempotent; `Err` only on guard validation or a hard
-/// `unlinkat` failure, and callers treat that as best-effort.
+/// Delete the `session_id` sidecar.
 pub(crate) fn unlink_session_id_via_guard(instance_id: &str) -> Result<()> {
+    unlink_leaf_via_guard(instance_id, "session_id")
+}
+
+/// Delete the `status` file, keeping every other sidecar.
+pub(crate) fn unlink_status_via_guard(instance_id: &str) -> Result<()> {
+    unlink_leaf_via_guard(instance_id, "status")
+}
+
+/// Delete one sidecar with `unlinkat` against a verified per-instance dirfd, so
+/// deletion runs under the same discipline as every other hook write.
+/// Idempotent; `Err` only on guard validation or a hard `unlinkat` failure, and
+/// callers treat that as best-effort.
+fn unlink_leaf_via_guard(instance_id: &str, leaf: &str) -> Result<()> {
     let Some(dir) = open_instance_dir_read_only(instance_id)? else {
         return Ok(());
     };
-    match unlinkat(dir.as_fd(), "session_id", UnlinkatFlags::NoRemoveDir) {
+    match unlinkat(dir.as_fd(), leaf, UnlinkatFlags::NoRemoveDir) {
         Ok(()) => Ok(()),
         Err(Errno::ENOENT) => Ok(()),
-        Err(e) => Err(e).with_context(|| format!("unlinkat session_id in {instance_id}")),
+        Err(e) => Err(e).with_context(|| format!("unlinkat {leaf} in {instance_id}")),
     }
 }
 

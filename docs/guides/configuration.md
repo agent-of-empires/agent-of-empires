@@ -218,7 +218,7 @@ custom_agents = { "lenovo-claude" = "ssh -t lenovo claude" }
 agent_detect_as = { "lenovo-claude" = "claude" }
 ```
 
-- **`custom_agents`** maps a display name to the command AoE runs in a tmux pane.
+- **`custom_agents`** maps a display name to the command AoE runs in a tmux pane. For Cursor, run `cursor-agent`: AoE does not recognize `agent` as Cursor, so resuming its conversations then needs `agent_execution_as` and `agent_config_dir`.
 - **`agent_detect_as`** reuses built-in status detection and ACP adapter inheritance. It never proves which native CLI owns a terminal conversation. Use [status rules](#status-rules-for-custom-agents) when output differs from the built-in. With neither, AoE cannot tell whether the agent is working, and reports a live pane it cannot read as Running in every client.
 - **`agent_acp_cmd`** (optional): ACP launch command that lets the agent run in the structured view (see below).
 - **`agent_execution_as`** declares the native agent actually invoked by an opaque wrapper, together with its `agent_config_dir` store contract. This is required for managed resume and fork through such a wrapper.

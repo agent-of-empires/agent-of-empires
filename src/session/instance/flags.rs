@@ -66,43 +66,44 @@ impl SandboxLoginRequired {
     pub const CODE: &'static str = "sandbox_login_required";
 
     /// The `aoe sandbox login` invocation that logs the launch's file in, quoted for a shell.
-    /// A value starting with `-` is joined to its flag (`--tool=-x`), which clap would
-    /// otherwise read as a flag of its own.
     pub fn login_command(&self) -> String {
-        fn flag(line: &mut String, short: Option<&str>, long: &str, value: &str) {
-            let quoted = shell_words::quote(value);
-            match short {
-                Some(short) if !value.starts_with('-') => {
-                    line.push_str(&format!(" {short} {quoted}"));
-                }
-                _ if value.starts_with('-') => line.push_str(&format!(" {long}={quoted}")),
-                _ => line.push_str(&format!(" {long} {quoted}")),
-            }
-        }
-        let mut line = String::from("aoe sandbox login");
-        if let Some(profile) = self
-            .profile
-            .as_ref()
-            .filter(|profile| **profile != crate::session::config::effective_profile(""))
-        {
-            flag(&mut line, Some("-p"), "--profile", profile);
-        }
-        flag(&mut line, None, "--tool", &self.tool);
-        if let Some(command) = &self.command {
-            flag(&mut line, None, "--command", command);
-        }
-        line
+        sandbox_login_command(self.profile.as_deref(), &self.tool, self.command.as_deref())
     }
-}
 
-impl SandboxLoginRequired {
     /// The cause a launch error carries to clients that act on it.
     pub fn startup_cause(&self) -> crate::acp::state::StartupCause {
         crate::acp::state::StartupCause::SandboxLoginRequired {
+            tool: Some(self.tool.clone()),
             command: self.command.clone(),
             profile: self.profile.clone(),
         }
     }
+}
+
+/// `aoe sandbox login` for `tool`, quoted for a shell. A value starting with `-` is joined
+/// to its flag (`--tool=-x`), which clap would otherwise read as a flag of its own.
+pub fn sandbox_login_command(profile: Option<&str>, tool: &str, command: Option<&str>) -> String {
+    fn flag(line: &mut String, short: Option<&str>, long: &str, value: &str) {
+        let quoted = shell_words::quote(value);
+        match short {
+            Some(short) if !value.starts_with('-') => {
+                line.push_str(&format!(" {short} {quoted}"));
+            }
+            _ if value.starts_with('-') => line.push_str(&format!(" {long}={quoted}")),
+            _ => line.push_str(&format!(" {long} {quoted}")),
+        }
+    }
+    let mut line = String::from("aoe sandbox login");
+    if let Some(profile) =
+        profile.filter(|profile| *profile != crate::session::config::effective_profile(""))
+    {
+        flag(&mut line, Some("-p"), "--profile", profile);
+    }
+    flag(&mut line, None, "--tool", tool);
+    if let Some(command) = command {
+        flag(&mut line, None, "--command", command);
+    }
+    line
 }
 
 impl std::fmt::Display for SandboxLoginRequired {
@@ -200,6 +201,94 @@ impl Instance {
     /// for inactivity. Idempotent: re-marking refreshes the timestamp.
     pub fn mark_idle_dormant(&mut self) {
         self.idle_dormant_since = Some(Timestamp::now());
+    }
+
+    /// Arm the first-turn claim before the turn can complete.
+    pub(crate) fn arm_first_turn_handoff(&mut self, turn_key: &str) {
+        self.first_turn_handoff = Some(FirstTurnHandoff {
+            turn_key: turn_key.to_string(),
+            delivered: false,
+            started: false,
+            delivered_at: None,
+        });
+    }
+
+    /// Record that the armed turn reached the agent.
+    pub(crate) fn mark_first_turn_delivered(&mut self) {
+        if let Some(handoff) = self.first_turn_handoff.as_mut() {
+            handoff.delivered = true;
+            handoff.delivered_at = Some(std::time::Instant::now());
+        }
+    }
+
+    /// Drop the claim for a turn whose delivery failed or was abandoned.
+    pub(crate) fn abandon_first_turn_handoff(&mut self, turn_key: &str) {
+        if self
+            .first_turn_handoff
+            .as_ref()
+            .is_some_and(|handoff| handoff.turn_key == turn_key)
+        {
+            self.first_turn_handoff = None;
+        }
+    }
+
+    /// Fold a structured status into the first-turn claim. A completion event after
+    /// the turn was published ends the claim.
+    pub(crate) fn note_structured_first_turn_status(&mut self) {
+        let delivered = self
+            .first_turn_handoff
+            .as_ref()
+            .is_some_and(|handoff| handoff.delivered);
+        if !delivered {
+            return;
+        }
+        match self.status {
+            Status::Running | Status::Waiting => {
+                if let Some(handoff) = self.first_turn_handoff.as_mut() {
+                    handoff.started = true;
+                }
+            }
+            Status::Idle | Status::Stopped | Status::Error | Status::Deleting => {
+                self.first_turn_handoff = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// Fold a terminal poll into the first-turn claim. An `Idle` ends the claim
+    /// after the turn was observed working, after a `Running`/`Waiting` baseline,
+    /// or once the delivery bound expires; an early idle-looking poll before the
+    /// turn starts keeps it. Statuses the poll cannot classify expire at the same
+    /// bound.
+    pub(crate) fn note_terminal_first_turn_status(&mut self, previous: Status) {
+        let Some(handoff) = self.first_turn_handoff.as_ref() else {
+            return;
+        };
+        if !handoff.delivered {
+            return;
+        }
+        let started = handoff.started;
+        let expired = handoff.expired();
+        match self.status {
+            Status::Running | Status::Waiting => {
+                if let Some(handoff) = self.first_turn_handoff.as_mut() {
+                    handoff.started = true;
+                }
+            }
+            Status::Idle => {
+                if started || matches!(previous, Status::Running | Status::Waiting) || expired {
+                    self.first_turn_handoff = None;
+                }
+            }
+            Status::Stopped | Status::Error | Status::Deleting => {
+                self.first_turn_handoff = None;
+            }
+            _ => {
+                if expired {
+                    self.first_turn_handoff = None;
+                }
+            }
+        }
     }
 
     /// Whether this session should render as "dormant" (worker auto-stopped
