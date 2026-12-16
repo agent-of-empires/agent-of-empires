@@ -116,6 +116,9 @@ impl HomeView {
                     .pending_extension_decision
                     .take()
                     .expect("decision pending");
+                if let Some(dialog) = &mut self.new_dialog {
+                    dialog.set_waiting_message(None);
+                }
                 changed = true;
                 match result {
                     Ok(()) if pending.installed => self.flash_status(format!(
