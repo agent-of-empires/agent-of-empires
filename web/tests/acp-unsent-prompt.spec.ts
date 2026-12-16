@@ -53,6 +53,43 @@ test("a send that fails after the user typed again stays in the transcript, labe
   await expect(composer).toHaveValue("and the docs");
 });
 
+// Each line of a status label ends at the message's right edge, where its bubble ends, even when a long one wraps.
+async function linesEndAtRight(page: Page, label: string) {
+  const { right, ends } = await page.getByTestId(label).evaluate((el) => {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const right = el.parentElement!.getBoundingClientRect().right;
+    return { right, ends: Array.from(range.getClientRects(), (r) => r.right) };
+  });
+  expect(ends.length).toBeGreaterThan(0);
+  return ends.map((end) => Math.abs(end - right) <= 2);
+}
+
+test("on a phone, the Not confirmed label wraps right-aligned over its message, as Not sent sits", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const unconfirmed = await openSession(page, "story-unsent-align", 500);
+  await unconfirmed.composer.fill("fix the flaky build");
+  await unconfirmed.composer.press("Enter");
+  await unconfirmed.sent;
+  unconfirmed.fail();
+  await expect(page.getByTestId("user-message-unconfirmed")).toBeVisible();
+  const lines = await linesEndAtRight(page, "user-message-unconfirmed");
+  expect(lines.length, "the label wraps at this width").toBeGreaterThan(1);
+  expect(lines).toEqual(lines.map(() => true));
+});
+
+test("on a phone, the Not sent label ends at its message's right edge", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const { composer, sent, fail } = await openSession(page, "story-unsent-align-not-sent");
+  await composer.fill("fix the flaky build");
+  await composer.press("Enter");
+  await sent;
+  await composer.fill("and the docs");
+  fail();
+  await expect(page.getByTestId("user-message-not-sent")).toBeVisible();
+  expect(await linesEndAtRight(page, "user-message-not-sent")).toEqual([true]);
+});
+
 test("a send that may have reached the Daemon stays in the transcript, not confirmed, and nothing goes back", async ({
   page,
 }) => {
