@@ -3552,7 +3552,7 @@
         "web/src/lib/pluginBridge.ts",
         "web/src/lib/tabFit.ts"
       ],
-      "notes": "A page's header.tabs request puts its tabs in place of its title, also read-only: after Back for a header page, in the title's pill on a phone. Unselected tabs lose their titles first, then the last ones move behind a +N menu; the selected one always shows. Vitest covers a refused list, picks (the selected tab's too), the keyboard, a maximized session pane, and the title coming back when the page reloads itself."
+      "notes": "A page's header.tabs request puts its tabs in place of its title, also read-only: after Back for a header page, in the title's pill on a phone. Unselected tabs lose their titles first, then the last ones move behind a +N menu; the selected one always shows, and each tab is in the bar or the menu. Focus stays in the tabs when the +N menu goes and when the bar moves across 768px. Vitest covers a refused list, picks (the selected tab's too), the keyboard, a maximized session pane, and the title coming back when the page reloads itself."
     },
     {
       "id": "plugins.page-count",

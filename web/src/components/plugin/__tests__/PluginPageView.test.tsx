@@ -1114,5 +1114,52 @@ describe("PluginPageView", () => {
       expect(selectedTab().textContent).toBe("Manage desks");
       expect(document.activeElement).toBe(selectedTab());
     });
+
+    it.each([
+      { control: "a menu item", role: "menuitem", name: "Manage desks", to: "Manage desks" },
+      { control: "the +N button", role: "button", name: "1 more tab", to: "All" },
+    ])("take the focus of $control that goes once every tab fits", async ({ role, name, to }) => {
+      h.wide = false;
+      const { request, rerender } = await readyFrame();
+      await request(ask(list));
+      fireEvent.click(screen.getByRole("button", { name: "1 more tab" }));
+      screen.getByRole(role, { name }).focus();
+      h.wide = true;
+      rerender(<Host />);
+      expect(screen.queryByRole("button", { name: "1 more tab" })).toBeNull();
+      expect(document.activeElement).toBe(screen.getByRole("tab", { name: to }));
+    });
+
+    it("keep their focus when the bar moves to the page's own row and back, and take none from elsewhere", async () => {
+      h.pages = [board];
+      const { request, rerender, frame } = await readyFrame();
+      await request(ask(list));
+      const move = (wide: boolean) => {
+        h.wide = wide;
+        act(() => setHeaderPageSlot(wide ? headerSlot : null));
+        rerender(<Host />);
+        expect(headerSlot.contains(selectedTab())).toBe(wide);
+      };
+      selectedTab().focus();
+      for (const wide of [false, true]) {
+        move(wide);
+        expect(document.activeElement).toBe(selectedTab());
+      }
+      frame.focus();
+      move(false);
+      expect(document.activeElement).toBe(frame);
+      act(() => frame.blur());
+      move(true);
+      expect(document.activeElement).toBe(document.body);
+    });
+
+    it("leave focus alone when the page takes them away and asks again", async () => {
+      const { request } = await readyFrame();
+      await request(ask(list));
+      selectedTab().focus();
+      await request(ask([]));
+      await request(ask(list));
+      expect(document.activeElement).toBe(document.body);
+    });
   });
 });

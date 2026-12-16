@@ -87,9 +87,16 @@ test("a wide header shows the tabs in place of the title, folding them as it nar
   await expect(tab("Review desk")).toBeInViewport({ ratio: 1 });
   await expect(banner.getByRole("button", { name: "More options" })).toBeInViewport({ ratio: 1 });
 
-  // A click on the page's frame closes the menu.
+  // Every tab is whole in the bar or an item of the menu, and "+N" counts the menu's.
   await more.click();
-  await expect(page.getByRole("menu")).toBeVisible();
+  const inMenu = page.getByRole("menu").getByRole("menuitem");
+  const behind = (await inMenu.allTextContents()).map((text) => text.replace(/\d+$/, ""));
+  const shown = await tablist.getByRole("tab").evaluateAll((els) => els.map((el) => el.ariaLabel));
+  expect([...shown, ...behind].sort()).toEqual(TABS.map((t) => t.title).sort());
+  await expect(more.getByText(`+${behind.length}`, { exact: true })).toBeVisible();
+  for (const name of shown) await expect(tab(name!)).toBeInViewport({ ratio: 1 });
+
+  // A click on the page's frame closes the menu.
   await page.mouse.click(600, 500);
   await expect(page.getByRole("menu")).toHaveCount(0);
   await more.click();
@@ -104,8 +111,8 @@ test("a phone shows the tabs in the title's pill, the rest behind +N", async ({ 
   await expect(tablist.getByRole("tab").first()).toHaveText("All9");
   // Read in one go: a late font can move a tab into the menu.
   const sizes = await tablist.getByRole("tab").evaluateAll((els) => els.map((el) => el.getBoundingClientRect()));
-  expect(Math.min(...sizes.map((r) => r.width))).toBeGreaterThanOrEqual(40);
-  expect(new Set(sizes.map((r) => r.height))).toEqual(new Set([40]));
+  expect(Math.min(...sizes.map((r) => r.width))).toBeGreaterThanOrEqual(44);
+  expect(new Set(sizes.map((r) => r.height))).toEqual(new Set([44]));
 
   await page.getByRole("button", { name: /more tab/ }).click();
   const menu = page.getByRole("menu");
@@ -116,6 +123,24 @@ test("a phone shows the tabs in the title's pill, the rest behind +N", async ({ 
   await expect(tab("Documentation desk")).toBeInViewport({ ratio: 1 });
   await expect(picks).toHaveText("picks: docs");
   await expect(page.getByTestId("topbar-menu")).toBeInViewport({ ratio: 1 });
+});
+
+test("focus stays in the tabs when +N goes, and when the bar moves across the phone breakpoint", async ({ page }) => {
+  const { tab } = await openDesks(page, { width: 768, height: 600 }, "header");
+  const more = page.getByRole("button", { name: /more tab/ });
+  await more.click();
+  await page.getByRole("menuitem", { name: "Manage desks" }).focus();
+  await page.setViewportSize({ width: 1600, height: 600 });
+  await expect(more).toHaveCount(0);
+  await expect(tab("Manage desks")).toBeFocused();
+
+  const row = page.getByTestId("plugin-page-header");
+  await tab("Build desk").click();
+  for (const width of [767, 768, 390, 1280]) {
+    await page.setViewportSize({ width, height: 600 });
+    await expect(row).toHaveCount(width < 768 ? 1 : 0);
+    await expect(tab("Build desk"), `at ${width}px`).toBeFocused();
+  }
 });
 
 test("a header page has its tabs after Back, and in its own title row on a phone", async ({ page }) => {

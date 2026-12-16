@@ -287,6 +287,7 @@ describe("header.tabs", () => {
     ["a label over 200 characters", { tabs: [{ ...one, label: "x".repeat(201) }], selected: null }],
     ["a non-boolean iconOnly", { tabs: [{ ...one, iconOnly: 1 }], selected: null }],
     ["one bad tab among good ones", { tabs: [one, null], selected: null }],
+    ["a list with a hole", { tabs: Object.assign(Array(2), { 0: one }), selected: null }],
   ])("refuses %s", (_name, params) => {
     expect(tabs(params)).toMatchObject({ error: "invalid_params" });
   });

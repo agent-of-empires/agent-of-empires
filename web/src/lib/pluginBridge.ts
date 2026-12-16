@@ -147,7 +147,8 @@ const isTab = (v: unknown): v is PageTab =>
   optional(v.iconOnly, isBool);
 
 const parseHeaderTabs: Parse = ({ tabs, selected }) => {
-  if (!Array.isArray(tabs) || tabs.length > MAX_TABS || !tabs.every(isTab)) return null;
+  // Spread, as `every` skips the holes of a sparse array.
+  if (!Array.isArray(tabs) || tabs.length > MAX_TABS || ![...tabs].every(isTab)) return null;
   if (new Set(tabs.map((t) => t.id)).size !== tabs.length) return null;
   if (selected !== null && typeof selected !== "string") return null;
   return { method: "header.tabs", tabs, selected };
