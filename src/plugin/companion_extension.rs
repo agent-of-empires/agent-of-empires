@@ -792,7 +792,7 @@ mod tests {
                 })
                 .collect::<String>();
             let manifest = format!(
-                "id = \"acme.omp\"\nname = \"Acme\"\nversion = \"{version}\"\napi_version = 44\n\n\
+                "id = \"acme.omp\"\nname = \"Acme\"\nversion = \"{version}\"\napi_version = 46\n\n\
                  [[agent_integrations]]\ntool = \"omp\"\ncommand = \"omp\"\n\n\
                  [agent_integrations.extension]\nconfig_dir = \".omp/agent\"\n{files}"
             );
