@@ -222,6 +222,9 @@ component_management:
         - "web/src/lib/**"
 
 coverage:
+  # Both statuses are informational only during the test cleanup (`halftests-*`
+  # PRs), which lowers coverage on purpose. Afterwards set `informational` back
+  # to false.
   status:
     project:
       default:
@@ -235,7 +238,7 @@ coverage:
         threshold: 1%
         base: auto
         if_ci_failed: error
-        informational: false
+        informational: true
         only_pulls: false
     patch:
       default:
@@ -249,6 +252,7 @@ coverage:
         threshold: 1%
         base: auto
         if_ci_failed: error
+        informational: true
 
 # Commit statuses, not check runs. Codecov creates a check run as in_progress and
 # completes it in a second call that fails about 8% of the time with no retry,

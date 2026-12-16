@@ -1,0 +1,126 @@
+name: Coverage net
+
+# Temporary, for the test cleanup: checks the PRs that only delete tests. Delete
+# with .github/scripts/coverage-net.py once the last `halftests-*` PR is in.
+
+on:
+  pull_request:
+
+concurrency:
+  group: coverage-net-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: default
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: Coverage net
+    if: github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'halftests-')
+    runs-on: ${{ vars.RUNS_ON_DISABLED == 'true' && 'ubuntu-latest' || format('runs-on={0}-coverage-net-{1}/runner=8cpu-linux-x64/family=m8a+c8i+m8i/image=ubuntu26-full-x64/volume=80gb:250mbs/extras=s3-cache', github.run_id, github.run_attempt) }}
+    timeout-minutes: 90
+    steps:
+      - uses: runs-on/action@v2.7.1
+      # The merge commit: its first parent is main, its tree is what would land.
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Only test code may change
+        id: product
+        run: |
+          set -euo pipefail
+          cp .github/scripts/coverage-net.py "$RUNNER_TEMP/"
+          python3 "$RUNNER_TEMP/coverage-net.py" product HEAD^1 HEAD
+          {
+            echo "base=$(git rev-parse HEAD^1)"
+            echo "head=$(git rev-parse HEAD)"
+            paths="$(git diff --name-only HEAD^1 HEAD)"
+            grep -qE '\.rs$|^tests/' <<<"$paths" && echo rust=true || echo rust=false
+            grep -q '^web/' <<<"$paths" && echo web=true || echo web=false
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: '22'
+      - if: steps.product.outputs.rust == 'true'
+        uses: $/.github/actions/rust-toolchain
+        with:
+          components: llvm-tools-preview
+      - if: steps.product.outputs.rust == 'true'
+        uses: taiki-e/install-action@v2.90.11
+        with:
+          tool: cargo-nextest,cargo-llvm-cov
+      # The same setup as the core-rest leg in tests.yml, so the same tests run.
+      - name: Prepare the runner for the Rust tests
+        if: steps.product.outputs.rust == 'true'
+        run: |
+          sudo apt-get update && sudo apt-get install -y tmux jq python3 bubblewrap iproute2 apparmor
+          sudo sed -i '/runs-on\/env/d' /etc/profile
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apparmor_parser -r -K <<'PROFILE'
+          abi <abi/4.0>,
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+          npm ci --prefix acp-worker/test-shim
+          npm ci --prefix acp-worker/aoe-agent
+      - name: Rust tests of main and of this PR
+        if: steps.product.outputs.rust == 'true'
+        env:
+          AOE_REQUIRE_TOOLS: '1'
+          BASE: ${{ steps.product.outputs.base }}
+          HEAD: ${{ steps.product.outputs.head }}
+        run: |
+          set -euo pipefail
+          for side in "$BASE" "$HEAD"; do
+            git checkout --quiet --detach "$side"
+            cargo llvm-cov clean --workspace
+            # tests.yml judges failures. Here a failed test only covers less.
+            cargo llvm-cov --no-report nextest --workspace --no-fail-fast \
+              || echo "::warning::Tests failed at $side; their lines may be missing below."
+            cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/rust-$side.lcov"
+          done
+      - name: Vitest of main and of this PR
+        if: steps.product.outputs.web == 'true'
+        env:
+          BASE: ${{ steps.product.outputs.base }}
+          HEAD: ${{ steps.product.outputs.head }}
+        run: |
+          set -euo pipefail
+          npm ci --prefix web
+          for side in "$BASE" "$HEAD"; do
+            git checkout --quiet --detach "$side"
+            rm -rf web/coverage
+            (cd web && npm run test:unit -- --coverage --coverage.reporter=lcovonly --coverage.reportOnFailure) \
+              || echo "::warning::Tests failed at $side; their lines may be missing below."
+            sed 's|^SF:src/|SF:web/src/|' web/coverage/vitest/lcov.info > "$RUNNER_TEMP/web-$side.lcov"
+          done
+      - name: Report
+        env:
+          BASE: ${{ steps.product.outputs.base }}
+          HEAD: ${{ steps.product.outputs.head }}
+        run: |
+          set -euo pipefail
+          for side in "$BASE" "$HEAD"; do
+            touch "$RUNNER_TEMP/rust-$side.lcov" "$RUNNER_TEMP/web-$side.lcov"
+            cat "$RUNNER_TEMP/rust-$side.lcov" "$RUNNER_TEMP/web-$side.lcov" > "$RUNNER_TEMP/$side.lcov"
+          done
+          {
+            echo "Rust unit and integration tests and Vitest, without the e2e suite and Playwright. A line only timing reaches can show up here by chance."
+            echo
+            python3 "$RUNNER_TEMP/coverage-net.py" compare "$BASE" "$HEAD" "$RUNNER_TEMP/$BASE.lcov" "$RUNNER_TEMP/$HEAD.lcov"
+          } > "$RUNNER_TEMP/coverage-net.md"
+          # A step summary holds 1 MiB; the artifact has the whole list.
+          head -c 900000 "$RUNNER_TEMP/coverage-net.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: coverage-net
+          path: ${{ runner.temp }}/coverage-net.md
+          retention-days: 14

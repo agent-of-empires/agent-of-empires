@@ -32,6 +32,14 @@ workflows:
         - 'actions/checkout@v7.0.1'
         - 'github/codeql-action@v4.39.5'
         - 'runs-on/action@v2.7.1'
+    '.github/workflows/coverage-net.yml':
+        - 'actions/cache@v6.1.0'
+        - 'actions/checkout@v7.0.1'
+        - 'actions/setup-node@v7.1.0'
+        - 'actions/upload-artifact@v7.0.2'
+        - 'dtolnay/rust-toolchain@master'
+        - 'runs-on/action@v2.7.1'
+        - 'taiki-e/install-action@v2.90.11'
     '.github/workflows/deny-advisories.yml':
         - 'actions/checkout@v7.0.1'
         - 'embarkstudios/cargo-deny-action@v2.1.5'
