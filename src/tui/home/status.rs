@@ -1048,6 +1048,16 @@ impl HomeView {
                 .insert(row.id.clone(), row.pending_approvals.clone());
             changed = true;
         }
+        if row.view == crate::session::View::Structured
+            || row.archived_at.is_some()
+            || row.trashed_at.is_some()
+            || row.pending_approvals.is_empty()
+        {
+            self.integration_pending_approvals.remove(&row.id);
+        } else if self.integration_pending_approvals.get(&row.id) != Some(&row.pending_approvals) {
+            self.integration_pending_approvals
+                .insert(row.id.clone(), row.pending_approvals.clone());
+        }
         changed
     }
     /// Queue a structured approval response without blocking input handling.
@@ -1057,7 +1067,15 @@ impl HomeView {
         nonce: String,
         choice: crate::tui::dialogs::PermissionResponseChoice,
     ) {
-        if self.get_instance(&session_id).is_none() || self.start_blocked(&session_id).is_some() {
+        if let Some(blocked) = self.start_blocked(&session_id) {
+            self.info_dialog = Some(InfoDialog::new("Respond Failed", &blocked.to_string()));
+            return;
+        }
+        if self.get_instance(&session_id).is_none() {
+            self.info_dialog = Some(InfoDialog::new(
+                "Respond Failed",
+                "The session is no longer available. The response was not sent.",
+            ));
             return;
         }
         let decision = Self::approval_decision_wire(choice);

@@ -12948,6 +12948,8 @@ async fn list_sessions_projects_pending_approvals_only_for_running_workers() {
             target: "echo hello".to_string(),
             destructive: false,
             choice: false,
+            accepted_decision: None,
+            retry: false,
         }]
     );
 }

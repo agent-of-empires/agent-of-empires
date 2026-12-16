@@ -3411,28 +3411,27 @@ impl HomeView {
                                 session_id,
                                 snapshot,
                             } => {
-                                let Some(instance) = self.get_instance(&session_id) else {
+                                if self.get_instance(&session_id).is_none() {
                                     self.info_dialog = Some(InfoDialog::new(
                                         "Response Not Sent",
                                         "The session is no longer available. The response was not sent.",
                                     ));
                                     return None;
-                                };
-                                let response = aoe_plugin_api::agent_integration::AgentIntegrationResponse::Approval {
-                                    choice: match choice {
-                                        crate::tui::dialogs::PermissionResponseChoice::Allow => aoe_plugin_api::agent_integration::IntegrationApprovalChoice::Allow,
-                                        crate::tui::dialogs::PermissionResponseChoice::AllowAlways => aoe_plugin_api::agent_integration::IntegrationApprovalChoice::AllowAlways,
-                                        crate::tui::dialogs::PermissionResponseChoice::Deny => aoe_plugin_api::agent_integration::IntegrationApprovalChoice::Deny,
-                                    },
-                                };
-                                if let Err(error) = crate::plugin::agent_integration::respond(
-                                    instance, &snapshot, response,
-                                ) {
+                                }
+                                let Some(prompt) = snapshot.prompt.as_ref() else {
                                     self.info_dialog = Some(InfoDialog::new(
                                         "Response Not Sent",
-                                        &error.to_string(),
+                                        "The provider no longer has a pending prompt. The response was not sent.",
                                     ));
-                                }
+                                    return None;
+                                };
+                                // The Daemon owns the reply: it publishes this prompt under a
+                                // nonce and writes the plugin's reply file itself, so the
+                                // snapshot only had to draw the dialog.
+                                let nonce = crate::plugin::agent_integration::prompt_nonce(
+                                    &snapshot, prompt,
+                                );
+                                self.resolve_structured_approval(session_id, nonce, choice);
                             }
                         }
                     }
@@ -8129,13 +8128,24 @@ impl HomeView {
                 return;
             }
             self.session_dialog_target = self.selected_dialog_target();
-            self.permission_response_dialog =
-                Some(crate::tui::dialogs::PermissionResponseDialog::structured(
+            let dialog = match (approval.retry, approval.accepted_decision.as_deref()) {
+                (true, Some(accepted)) => {
+                    crate::tui::dialogs::PermissionResponseDialog::structured_retry(
+                        &title,
+                        &approval.tool_name,
+                        &approval.target,
+                        approval.destructive,
+                        accepted,
+                    )
+                }
+                _ => crate::tui::dialogs::PermissionResponseDialog::structured(
                     &title,
                     &approval.tool_name,
                     &approval.target,
                     approval.destructive,
-                ));
+                ),
+            };
+            self.permission_response_dialog = Some(dialog);
             self.pending_permission_response = Some(PermissionResponseTarget::Structured {
                 session_id: id,
                 nonce: approval.nonce,
@@ -8152,24 +8162,42 @@ impl HomeView {
                 return;
             };
             if let Some(prompt) = snapshot.prompt.clone() {
+                let expected_nonce =
+                    crate::plugin::agent_integration::prompt_nonce(&snapshot, &prompt);
                 match prompt {
                     aoe_plugin_api::agent_integration::AgentIntegrationPrompt::Approval {
                         title: prompt_title,
                         allow_always,
                         ..
                     } => {
+                        let retry = self
+                            .integration_pending_approvals
+                            .get(&id)
+                            .and_then(|approvals| approvals.first())
+                            .filter(|approval| approval.nonce == expected_nonce && approval.retry)
+                            .and_then(|approval| approval.accepted_decision.as_deref());
                         self.pending_permission_response =
                             Some(PermissionResponseTarget::Integration {
                                 session_id: id,
                                 snapshot,
                             });
-                        self.permission_response_dialog = Some(
-                            crate::tui::dialogs::PermissionResponseDialog::integration(
-                                &title,
-                                &prompt_title,
-                                allow_always,
-                            ),
-                        );
+                        let dialog = match retry {
+                            Some(accepted) => {
+                                crate::tui::dialogs::PermissionResponseDialog::integration_retry(
+                                    &title,
+                                    &prompt_title,
+                                    accepted,
+                                )
+                            }
+                            None => {
+                                crate::tui::dialogs::PermissionResponseDialog::integration(
+                                    &title,
+                                    &prompt_title,
+                                    allow_always,
+                                )
+                            }
+                        };
+                        self.permission_response_dialog = Some(dialog);
                     }
                     prompt @ aoe_plugin_api::agent_integration::AgentIntegrationPrompt::Question {
                         ..
