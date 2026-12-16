@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { FilesPane } from "../FilesPane";
 import * as api from "../../lib/api";
@@ -41,6 +41,9 @@ afterEach(() => {
 });
 
 describe("FilesPane", () => {
+  // Preload the lazy markdown view so the first case does not race a cold import against waitFor's timeout.
+  beforeAll(() => import("../diff/MarkdownFileView"));
+
   it("lists project files and filters them", () => {
     render(<FilesPane sessionId="s1" />);
     expect(screen.getByRole("button", { name: "docs/plan.md" })).toBeTruthy();
