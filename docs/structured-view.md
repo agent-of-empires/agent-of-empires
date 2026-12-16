@@ -7,7 +7,7 @@ AoE is the client of the [Agent Client Protocol](https://agentclientprotocol.com
 ![The structured view rendering an agent's plan, tool-call cards, and a pending approval](assets/structured-view/overview.png)
 
 - **[Quickstart](structured-view/quickstart.md)**: the default path, the bundled `aoe-agent` on Otari, and model ids.
-- **[Interface](structured-view/interface.md)**: surfaces, keybinds, composer, queued prompts, timeline grouping.
+- **[Interface](structured-view/interface.md)**: surfaces, keybinds, composer (including voice mode), queued prompts, timeline grouping.
 - **[Modes, approvals & model controls](structured-view/controls.md)**: permission modes, approval cards, notifications, model selectors.
 - **[Troubleshooting](structured-view/troubleshooting.md)**: the security model and a field guide to each failure mode.
 - Contributors: [Structured View Internals](development/internals/structured-view.md).

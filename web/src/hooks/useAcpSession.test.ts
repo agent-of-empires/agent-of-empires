@@ -36,7 +36,14 @@ import {
   type Route,
 } from "./__tests__/acpHarness";
 import { useQueuedCounts } from "./useAcpQueueCount";
-import { clearAcpCache, pendingRowIds, pendingRowsChanged, useAcpSession } from "./useAcpSession";
+import {
+  clearAcpCache,
+  pendingRowIds,
+  pendingRowsChanged,
+  subscribeQueueDrops,
+  useAcpSession,
+  type PromptSendOutcome,
+} from "./useAcpSession";
 
 vi.mock("../lib/api", async (importActual) => {
   const actual = await importActual<typeof import("../lib/api")>();
@@ -1466,6 +1473,89 @@ describe("sendPrompt outcomes", () => {
     const { result, unmount } = await openSession("s-1");
     await act(() => result.current.sendPrompt("hello"));
     expect(posts("/acp/prompt")[0]!.headers["X-Aoe-Prompt-Origin"]).toBe("dashboard");
+    unmount();
+  });
+
+  // A caller that has to follow this one send (voice mode) waits for the row the prompt lands
+  // under, so the id has to come back with the submission, and a refusal has to come back as
+  // one with its reason rather than as an id.
+  it.each<[string, () => Response, (outcome: PromptSendOutcome) => void]>([
+    [
+      "an accepted prompt",
+      () => json({ disposition: "sent" }, 202),
+      (outcome) => {
+        const { prompt_id: sent } = JSON.parse(posts("/acp/prompt")[0]!.body!) as { prompt_id: string };
+        expect(outcome).toEqual({ status: "accepted", promptId: sent, queued: false });
+      },
+    ],
+    [
+      "a parked prompt",
+      () => json({ disposition: "queued", queued_id: "q-parked" }, 202),
+      (outcome) => expect(outcome).toEqual({ status: "accepted", promptId: "q-parked", queued: true }),
+    ],
+    [
+      "a refused prompt",
+      () => new Response("no", { status: 400 }),
+      (outcome) => expect(outcome).toEqual({ status: "refused", message: "Could not send prompt (400). no" }),
+    ],
+    [
+      "a failed prompt",
+      () => new Response("boom", { status: 500 }),
+      (outcome) => expect(outcome).toEqual({ status: "refused", message: "Could not send prompt (500). boom" }),
+    ],
+  ])("reports the outcome for %s", async (_label, respond, check) => {
+    calls = installAcpFakes(({ url }) => (url.includes("/acp/prompt") ? respond() : undefined));
+    const { result, unmount } = await openSession("s-1");
+    let outcome: PromptSendOutcome = { status: "refused", message: null };
+    await act(async () => {
+      outcome = await result.current.sendPrompt("hello");
+    });
+    check(outcome);
+    unmount();
+  });
+
+  // A replayed receipt can record the row's removal, so the prompt never runs and its row
+  // never lands; reporting an id would leave the caller waiting for a turn that cannot come.
+  it("reports a cleared receipt as a refusal", async () => {
+    calls = installAcpFakes(({ url }) =>
+      url.includes("/acp/prompt") ? json({ disposition: "replayed", outcome: "cleared" }, 202) : undefined,
+    );
+    const { result, unmount } = await openSession("s-1");
+    let outcome: PromptSendOutcome = { status: "refused", message: null };
+    await act(async () => {
+      outcome = await result.current.sendPrompt("hello");
+    });
+    expect(outcome).toEqual({ status: "refused", message: "This message was removed before it was sent." });
+    unmount();
+  });
+
+  it("reports a cleared queue receipt as a refusal", async () => {
+    calls = installAcpFakes(({ url, method, body }) => {
+      if (url.includes("/acp/prompt")) return new Response("worker_not_ready", { status: 503 });
+      if (url.endsWith("/queue") && method === "POST") return json({ id: JSON.parse(body!).id, cleared: true });
+      return undefined;
+    });
+    const { result, unmount } = await openSession("s-1");
+    let outcome: PromptSendOutcome = { status: "refused", message: null };
+    await act(async () => {
+      outcome = await result.current.sendPrompt("hello");
+    });
+    expect(outcome).toEqual({ status: "refused", message: "This message was removed before it was sent." });
+    unmount();
+  });
+
+  it("reports a refused queue POST as a refusal", async () => {
+    calls = installAcpFakes(({ url, method }) => {
+      if (url.includes("/acp/prompt")) return new Response("worker_not_ready", { status: 503 });
+      if (url.endsWith("/queue") && method === "POST") return new Response("no", { status: 500 });
+      return undefined;
+    });
+    const { result, unmount } = await openSession("s-1");
+    let outcome: PromptSendOutcome = { status: "refused", message: null };
+    await act(async () => {
+      outcome = await result.current.sendPrompt("hello");
+    });
+    expect(outcome.status).toBe("refused");
     unmount();
   });
 
@@ -4136,6 +4226,26 @@ describe("server queue", () => {
     lastSocket().open();
     await waitFor(() => expect(lists()).toBeGreaterThan(listed));
     expect(hook.result.current.state.queuedPrompts).toEqual([]);
+    hook.unmount();
+  });
+
+  it("reports a confirmed removal and a clear to a caller waiting on the queue", async () => {
+    const id = "sess-queue-drops";
+    serverQueue.set("q1", row("q1", "first"));
+    serverQueue.set("q2", row("q2", "second"));
+    const dropped: Array<string | null> = [];
+    const unsubscribe = subscribeQueueDrops(id, (promptId) => dropped.push(promptId));
+    const hook = await openSession(id);
+    await waitFor(() =>
+      expect(hook.result.current.state.queuedPrompts.map((q) => q.text)).toEqual(["first", "second"]),
+    );
+
+    act(() => hook.result.current.removeQueuedPrompt("q1"));
+    await waitFor(() => expect(dropped).toEqual(["q1"]));
+
+    act(() => hook.result.current.clearQueue(["q2"]));
+    await waitFor(() => expect(dropped).toEqual(["q1", null]));
+    unsubscribe();
     hook.unmount();
   });
 

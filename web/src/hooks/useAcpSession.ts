@@ -64,8 +64,18 @@ type PromptSendResult =
   | { kind: "worker_not_ready" }
   /** 409 `queued_prompt_gone`: the drain or another tab already delivered the named queue row. */
   | { kind: "queued_gone" }
-  | { kind: "retryable_failure" }
-  | { kind: "non_retryable_failure" };
+  /** A replayed receipt recorded a removal, so this prompt never runs and its row never lands. */
+  | { kind: "cleared" }
+  | { kind: "retryable_failure"; message: string | null }
+  | { kind: "non_retryable_failure"; message: string | null };
+
+/** What one submission did, for a caller that has to follow this send to its turn. */
+export type PromptSendOutcome =
+  /** The Daemon took it; `promptId` is the id its row lands under. `queued` says it waits for
+   *  the running turn instead of starting one. */
+  | { status: "accepted"; promptId: string; queued: boolean }
+  /** Nothing was submitted. `message` says why when the sender knows it. */
+  | { status: "refused"; message: string | null };
 
 /** `/acp/prompt` 202 body (Rust `PromptDispatchResponse`). */
 interface PromptDispatchBody {
@@ -206,6 +216,24 @@ function subscribeQueueClears(listener: () => void): () => void {
 
 function notifyQueueClears(): void {
   for (const listener of queueClearListeners) listener();
+}
+
+/** A caller waiting on one queued prompt learns when the user removes it. `null` means the
+ *  whole queue was cleared. Only a confirmed removal is reported: a drain also takes the row
+ *  away, and its transcript echo follows. */
+const queueDropListeners = new Map<string, Set<(promptId: string | null) => void>>();
+
+export function subscribeQueueDrops(sessionId: string, listener: (promptId: string | null) => void): () => void {
+  const listeners = queueDropListeners.get(sessionId) ?? new Set<(promptId: string | null) => void>();
+  queueDropListeners.set(sessionId, listeners.add(listener));
+  return () => {
+    listeners.delete(listener);
+    if (!listeners.size && queueDropListeners.get(sessionId) === listeners) queueDropListeners.delete(sessionId);
+  };
+}
+
+function notifyQueueDrop(sessionId: string, promptId: string | null): void {
+  for (const listener of queueDropListeners.get(sessionId) ?? []) listener(promptId);
 }
 
 function admissionOrder(sessionId: string): QueueAdmissionOrder {
@@ -349,6 +377,7 @@ function startQueueClear(sessionId: string, visibleIds: readonly string[], refre
     // Drop stale server rows before re-listing, but keep paused local drafts.
     flushSync(() => dispatchQueueAction(sessionId, { kind: "clear_queue", ids, keepPending: true }));
     finish();
+    notifyQueueDrop(sessionId, null);
   };
   const clear = { ids, deferred, state: "pending" as QueueClearState, allowAdmission, resume };
   order.clear = clear;
@@ -387,6 +416,7 @@ function startQueueClear(sessionId: string, visibleIds: readonly string[], refre
         if (posting && ids.has(posting.id)) posting.controller.abort();
         flushSync(() => dispatchQueueAction(sessionId, { kind: "clear_queue", ids }));
         finish();
+        notifyQueueDrop(sessionId, null);
       } else {
         releasePause?.();
         deferLocal(false);
@@ -461,7 +491,7 @@ function postQueuedInOrder<T>(sessionId: string, task: (entry: QueuePosts) => Pr
   return run;
 }
 
-type QueuePostResult = "confirmed" | "post_failed" | "edit_failed" | "deferred";
+type QueuePostResult = "confirmed" | "post_failed" | "edit_failed" | "deferred" | "cleared";
 
 async function postQueuedRow(
   sessionId: string,
@@ -498,7 +528,8 @@ async function postQueuedRow(
         message: "The Daemon could not confirm delivery of this prompt.",
       });
     }
-    return "confirmed";
+    // A cleared receipt is a removal, not a delivery: no turn follows it.
+    return "cleared" in saved ? "cleared" : "confirmed";
   }
   // A removal can reach the server before the POST.
   if (entry.removed.has(row.id)) {
@@ -722,7 +753,7 @@ export function useAcpSession(
       queuedPromptId?: string,
       afterEarlier = false,
     ): Promise<PromptSendResult> => {
-      if (!sessionId) return { kind: "retryable_failure" };
+      if (!sessionId) return { kind: "retryable_failure", message: null };
       const previews: AcpAttachment[] = (attachments ?? []).map((a, i) => ({
         id: `local-${Date.now()}-${i}`,
         kind: a.kind,
@@ -786,14 +817,14 @@ export function useAcpSession(
               ? "rollback_optimistic_prompt"
               : "settle_inflight_prompt";
           dispatchQueueAction(sessionId, { kind: settle, id: promptId });
+          const failure = `Could not send prompt (${res.status}). ${detail}`.trim();
           if (!workerNotReady) {
-            dispatchQueueAction(sessionId, {
-              kind: "error",
-              message: `Could not send prompt (${res.status}). ${detail}`.trim(),
-            });
+            dispatchQueueAction(sessionId, { kind: "error", message: failure });
           }
           if (workerNotReady) return { kind: "worker_not_ready" };
-          return { kind: rejected ? "non_retryable_failure" : "retryable_failure" };
+          return rejected
+            ? { kind: "non_retryable_failure", message: failure }
+            : { kind: "retryable_failure", message: failure };
         }
         let body: PromptDispatchBody = {};
         try {
@@ -817,6 +848,11 @@ export function useAcpSession(
               message: "The Daemon could not confirm delivery of this prompt.",
             });
           }
+          if (body.outcome === "cleared") {
+            // The recorded receipt says the row was removed, so no turn follows.
+            refreshQueue();
+            return { kind: "cleared" };
+          }
           if (unconfirmed) {
             refreshQueue();
           } else {
@@ -827,8 +863,9 @@ export function useAcpSession(
       } catch (e) {
         // Settling is the safe direction: a false idle converges on the next frame, a false active never does.
         dispatchQueueAction(sessionId, { kind: "settle_inflight_prompt", id: promptId });
-        dispatchQueueAction(sessionId, { kind: "error", message: `Network error sending prompt: ${describeError(e)}` });
-        return { kind: "retryable_failure" };
+        const message = `Network error sending prompt: ${describeError(e)}`;
+        dispatchQueueAction(sessionId, { kind: "error", message });
+        return { kind: "retryable_failure", message };
       } finally {
         dispatchQueueAction(sessionId, { kind: "prompt_answered", promptId });
       }
@@ -836,34 +873,67 @@ export function useAcpSession(
     [sessionId, lastActivityRef],
   );
 
+  // Reports what the submission did, including the prompt id the daemon files the row under,
+  // so a caller that has to follow this one send (voice mode) can find its turn; refused when
+  // nothing was submitted, with the sender's reason when there is one.
   const sendPrompt = useCallback(
-    async (text: string, attachments?: PromptAttachmentInput[]) => {
-      if (!sessionId) return;
+    async (text: string, attachments?: PromptAttachmentInput[]): Promise<PromptSendOutcome> => {
+      if (!sessionId) return { status: "refused", message: null };
       // An archived session never starts on a prompt; the daemon refuses it too.
       if (archivedAtRef.current) {
-        dispatch({ kind: "error", message: "session is archived; unarchive it first" });
-        return;
+        const message = "session is archived; unarchive it first";
+        dispatch({ kind: "error", message });
+        return { status: "refused", message };
       }
+      // Set by the callback below, so a send that never reaches it stays refused.
+      let outcome: PromptSendOutcome = { status: "refused", message: null };
       await orderPromptSend(sessionId, text, attachments, async (promptId, sent, afterEarlier) => {
         // The reconciler skips snoozed sessions, so wake them before sending.
         if (snoozedUntilRef.current && !(await setSessionSnooze(sessionId, null))) {
-          dispatchQueueAction(sessionId, {
-            kind: "error",
-            message: "Could not wake this session. Please retry, or unsnooze from the sidebar.",
-          });
+          const message = "Could not wake this session. Please retry, or unsnooze from the sidebar.";
+          dispatchQueueAction(sessionId, { kind: "error", message });
+          outcome = { status: "refused", message };
           return;
         }
         const result = await dispatchPromptNow(promptId, sent, attachments, undefined, afterEarlier);
         if (result.kind === "queued") {
           showServerQueued(sessionId, result.queuedId, sent, attachments, result.submissionId);
           reportAcpInteraction("prompt_queued");
+          // The daemon parked it under this row id, which is the id it delivers under.
+          outcome = { status: "accepted", promptId: result.queuedId, queued: true };
+          return;
         }
         if (result.kind === "worker_not_ready") {
           heldBackIds.delete(promptId);
           const queued = await enqueueServer(sessionId, promptId, sent, attachments);
           if (queued === "edit_failed") refreshQueue();
+          // A refused queue POST leaves the retry row and its banner, and nothing to follow.
+          if (queued === "post_failed") {
+            outcome = { status: "refused", message: "Couldn't queue your message on the server; it may not send." };
+            return;
+          }
+          if (queued === "cleared") {
+            outcome = { status: "refused", message: "This message was removed before it was sent." };
+            return;
+          }
+          outcome = { status: "accepted", promptId, queued: true };
+          return;
         }
+        if (result.kind === "queued_gone") {
+          outcome = { status: "refused", message: "That queued message was already delivered or removed." };
+          return;
+        }
+        if (result.kind === "cleared") {
+          outcome = { status: "refused", message: "This message was removed before it was sent." };
+          return;
+        }
+        // A refusal leaves nothing to follow; its banner says why.
+        outcome =
+          result.kind === "dispatched"
+            ? { status: "accepted", promptId, queued: false }
+            : { status: "refused", message: result.message };
       });
+      return outcome;
     },
     [sessionId, archivedAtRef, snoozedUntilRef, dispatchPromptNow],
   );
@@ -984,10 +1054,14 @@ export function useAcpSession(
       const held = queuedPromptsRef.current.some((q) => q.id === id && q.held);
       if (!held) dispatch({ kind: "dequeue_prompt", id });
       if (!sessionId) return;
-      if (queueAdmissionOrder.get(sessionId)?.waiting.delete(id)) return;
+      if (queueAdmissionOrder.get(sessionId)?.waiting.delete(id)) {
+        notifyQueueDrop(sessionId, id);
+        return;
+      }
       markQueuedRemoved(sessionId, [id]);
       bumpQueueMutations();
       const write = removeServerQueuedPrompt(sessionId, id).then((removed) => {
+        if (removed) notifyQueueDrop(sessionId, id);
         if (!held) return;
         if (removed) {
           dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id });
