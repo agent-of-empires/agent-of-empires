@@ -4478,7 +4478,8 @@ exec sleep 60
         let _path = crate::session::test_support::path_prepended(&bin);
         let result = instance.start_with_size_opts(None, true);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !births.exists() {
+        // The shell creates the file before printf writes to it.
+        while std::fs::read(&births).unwrap_or_default().is_empty() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the real Native program did not start: {result:?}"
