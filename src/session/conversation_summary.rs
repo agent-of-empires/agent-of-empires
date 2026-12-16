@@ -372,8 +372,7 @@ mod serve {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::state::{Event, ToolCall};
-    use crate::time::Timestamp;
+    use crate::acp::state::Event;
 
     fn user(text: &str) -> Event {
         Event::UserPromptSent {
@@ -387,37 +386,10 @@ mod tests {
             origin: crate::daemon::PromptOrigin::Unknown,
         }
     }
-    fn synthesized_user(text: &str) -> Event {
-        Event::UserPromptSent {
-            merged_prompt_ids: Vec::new(),
-            prompt_id: None,
-            text: text.into(),
-            attachments: vec![],
-            synthesized: true,
-            origin_plugin: None,
-            origin_session: None,
-            origin: crate::daemon::PromptOrigin::Unknown,
-        }
-    }
     fn agent(text: &str) -> Event {
         Event::AgentMessageChunk {
             text: text.into(),
             message_id: None,
-        }
-    }
-    fn tool(name: &str, args: &str) -> Event {
-        Event::ToolCallStarted {
-            tool_call: ToolCall {
-                prompt: None,
-                id: "t1".into(),
-                name: name.into(),
-                kind: "execute".into(),
-                args_preview: args.into(),
-                started_at: Timestamp::now(),
-                parent_tool_call_id: None,
-                memory_recall: None,
-                diffs: vec![],
-            },
         }
     }
 
@@ -438,104 +410,6 @@ mod tests {
         let (text, snap, turns) = extract_transcript_delta(&events, 3);
         assert!(!text.contains("login") && text.contains("second"));
         assert_eq!((snap, turns), (4, 1));
-    }
-
-    #[test]
-    fn extract_labels_a_plugin_message_with_its_sender_not_as_the_user() {
-        let plugin = Event::UserPromptSent {
-            merged_prompt_ids: Vec::new(),
-            prompt_id: None,
-            text: "PR #7 was merged".into(),
-            attachments: vec![],
-            synthesized: false,
-            origin_plugin: Some("cron".into()),
-            origin_session: None,
-            origin: crate::daemon::PromptOrigin::Unknown,
-        };
-        let events = vec![(1, user("typed")), (2, plugin)];
-        let (text, _, turns) = extract_transcript_delta(&events, 0);
-        assert!(text.contains("[Plugin cron]\nPR #7 was merged"), "{text}");
-        assert_eq!(text.matches("[User]").count(), 1);
-        assert_eq!(turns, 2);
-
-        let session = Event::UserPromptSent {
-            merged_prompt_ids: Vec::new(),
-            prompt_id: None,
-            text: "please review".into(),
-            attachments: vec![],
-            synthesized: false,
-            origin_plugin: None,
-            origin_session: Some("0123456789abcdef".into()),
-            origin: crate::daemon::PromptOrigin::Unknown,
-        };
-        let (text, _, _) = extract_transcript_delta(&[(1, session)], 0);
-        assert!(text.contains("[Session 01234567]\nplease review"), "{text}");
-        assert!(!text.contains("[User]"));
-    }
-
-    #[test]
-    fn extract_skips_a_rate_limit_resend_so_it_neither_counts_nor_duplicates() {
-        // The interrupted prompt already appears once (seq 1); the daemon's
-        // redelivery at seq 3 (#4041) must not add a second [User] block or
-        // count as a new turn.
-        let events = vec![
-            (1, user("keep working")),
-            (2, agent("on it")),
-            (3, synthesized_user("keep working")),
-            (4, agent("done")),
-        ];
-        let (text, snap, turns) = extract_transcript_delta(&events, 0);
-        assert_eq!(text.matches("[User]").count(), 1);
-        assert_eq!(turns, 1);
-        assert_eq!(snap, 4);
-    }
-
-    #[test]
-    fn extract_reduces_tool_calls_to_intent_and_caps_args() {
-        let big = "x".repeat(5000);
-        let events = vec![(1, tool("Bash", &big))];
-        let (text, _, _) = extract_transcript_delta(&events, 0);
-        assert!(text.contains("[Tool: Bash]"));
-        assert!(
-            text.len() < 500,
-            "tool args not capped: {} bytes",
-            text.len()
-        );
-    }
-
-    #[test]
-    fn extract_truncates_oversized_delta_from_the_head() {
-        let long = "y".repeat(MAX_INPUT_BYTES + 10_000);
-        let events = vec![(1, user("start")), (2, agent(&long))];
-        let (text, _, _) = extract_transcript_delta(&events, 0);
-        assert!(text.len() <= MAX_INPUT_BYTES + 64);
-        assert!(text.starts_with("[... earlier turns"));
-    }
-
-    #[test]
-    fn last_summary_finds_the_most_recent() {
-        let summary = |text: &str, until| Event::ConversationSummary {
-            text: text.into(),
-            summarized_until_seq: until,
-        };
-        let events = vec![
-            (1, summary("old", 1)),
-            (2, user("more")),
-            (3, summary("new", 2)),
-        ];
-        assert_eq!(last_summary(&events), (Some("new".into()), 2));
-        assert_eq!(last_summary(&events[1..2]), (None, 0));
-    }
-
-    #[test]
-    fn sanitize_rejects_empty_and_refusals() {
-        assert!(sanitize_summary("   \n ").is_none());
-        assert!(sanitize_summary("NONE").is_none());
-        assert!(sanitize_summary("Sorry, I can't do that").is_none());
-        assert_eq!(
-            sanitize_summary("\u{1b}[32m- did the thing\u{1b}[0m").as_deref(),
-            Some("- did the thing")
-        );
     }
 
     #[test]

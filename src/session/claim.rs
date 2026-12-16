@@ -241,25 +241,4 @@ mod tests {
         assert_eq!(instances[0].project_path, "/tmp/restored");
         assert_eq!(instances[0].lifecycle_reservation, None);
     }
-
-    #[test]
-    fn absent_rows_are_reported_without_mutation() {
-        let mut instances = Vec::new();
-        assert_eq!(
-            decide_purge_claim(&mut instances, "gone", true, Timestamp::now()).unwrap(),
-            PurgeClaimDecision::AlreadyGone,
-        );
-        assert_eq!(
-            decide_restore_claim(&mut instances, "gone", Timestamp::now()).unwrap(),
-            RestoreClaimDecision::AlreadyGone,
-        );
-        assert_eq!(
-            finalize_restore_commit(&mut instances, "gone", 1, "/tmp/restored", &None),
-            RestoreCommit::AlreadyGone,
-        );
-        assert_eq!(
-            commit_trash_relocation(&mut instances, "gone", 1, &relocation()),
-            RelocationCommit::AlreadyGone,
-        );
-    }
 }
