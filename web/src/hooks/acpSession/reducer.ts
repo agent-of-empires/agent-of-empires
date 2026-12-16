@@ -82,10 +82,12 @@ export type Action =
       id: string;
       text: string;
       attachments?: PromptAttachmentInput[];
+      submissionId?: string;
     }
   | { kind: "dequeue_prompt"; id: string }
   | { kind: "edit_queued_prompt"; id: string; text: string }
-  | { kind: "clear_queue"; pendingOnly?: boolean }
+  | { kind: "clear_queue"; ids: ReadonlySet<string>; keepPending?: boolean }
+  | { kind: "defer_queue_posts"; ids: ReadonlySet<string>; defer: boolean }
   | { kind: "hydrate_server_queue"; rows: ServerQueuedPrompt[] }
   | { kind: "confirm_queued_prompt"; id: string; text?: string }
   | { kind: "dismiss_primer" }
@@ -380,9 +382,16 @@ export function reducer(state: AcpState, action: Action): AcpState {
     case "rollback_optimistic_prompt":
       return rollbackOptimisticPrompt(state, action.id);
     case "enqueue_prompt": {
+      const alreadyQueued = state.queuedPrompts.some((q) => q.id === action.id);
+      if (action.submissionId !== undefined) {
+        const stillOptimistic = state.optimisticRows.some((row) => row.id === action.submissionId);
+        state = rollbackOptimisticPrompt(state, action.submissionId);
+        // A list may have confirmed the submission before Clear removed its row.
+        if (!stillOptimistic && !alreadyQueued) return state;
+      }
       // A late POST response can land after hydration already added the row: keep its server text and
       // order, but restore the local bytes hydration could only see as metadata.
-      if (state.queuedPrompts.some((q) => q.id === action.id)) {
+      if (alreadyQueued) {
         const attachments = action.attachments;
         return attachments && attachments.length > 0
           ? mapQueued(state, action.id, (q) => ({ ...q, attachments }))
@@ -409,7 +418,17 @@ export function reducer(state: AcpState, action: Action): AcpState {
         ...(q.pending && q.text !== action.text ? { pendingEdit: true } : {}),
       }));
     case "clear_queue":
-      return { ...state, queuedPrompts: action.pendingOnly ? state.queuedPrompts.filter((q) => !q.pending) : [] };
+      return {
+        ...state,
+        queuedPrompts: state.queuedPrompts.filter((q) => !action.ids.has(q.id) || (action.keepPending && q.pending)),
+      };
+    case "defer_queue_posts":
+      return {
+        ...state,
+        queuedPrompts: state.queuedPrompts.map((q) =>
+          q.pending && action.ids.has(q.id) ? { ...q, clearPending: action.defer || undefined } : q,
+        ),
+      };
     case "hydrate_server_queue":
       return hydrateServerQueue(state, action.rows);
     case "confirm_queued_prompt":

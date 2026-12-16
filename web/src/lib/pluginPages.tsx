@@ -7,6 +7,14 @@ export function pluginPagePath(page: Pick<PluginPage, "plugin_id" | "id">): stri
   return `/plugins/${encodeURIComponent(page.plugin_id)}/${encodeURIComponent(page.id)}`;
 }
 
+export const inSidebar = (page: PluginPage) => page.placement === "sidebar";
+
+/** The pages the TopBar shows: sidebar pages join the header ones while the sidebar is hidden, so none is left only
+ *  in the palette. */
+export function headerPages(pages: PluginPage[] | null, sidebarVisible: boolean): PluginPage[] {
+  return (pages ?? []).filter((page) => !sidebarVisible || !inSidebar(page));
+}
+
 export function buildPluginPageActions(pages: PluginPage[]): CommandAction[] {
   return pages.map((page) => ({
     id: `plugin-page:${page.plugin_id}:${page.id}`,

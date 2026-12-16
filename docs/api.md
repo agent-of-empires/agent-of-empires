@@ -1717,6 +1717,8 @@ Admitted stop work survives HTTP cancellation; its committed native fence surviv
 
 A new prompt sent from the dashboard, TUI or CLI to a stopped session (`POST /api/sessions/{id}/acp/prompt` without `no_revive` or a queued prompt id) starts it. If a newer stop wins that start, the answer is `409` with header `aoe-error-code: resume_failed` and a `stop_fenced: ...` body. The prompt is not queued, so do not retry it automatically. Prompts from other origins stay queued behind the stop until an explicit start.
 
+A prompt whose worker does not come up, or is lost, answers `503` with header `aoe-error-code: worker_not_ready` and a body that starts with `worker_not_ready`. The prompt may already be recorded. A transcript row proves only that, not that the agent received it. A resend counts as a new prompt and can be recorded twice; keep the same `prompt_id` so the transcript shows one row. If the worker limit prevents the start, the body starts with `worker_capacity_full` and the header is missing.
+
 If a write commits but canonical publication fails, the stop remains durable and the response reports an unconfirmed outcome. Unproven retirement remains pending rather than reporting success. Daemon detach, idle shutdown and internal provider teardown do not independently create user-stop intent. Reversible stop preserves native transcript history.
 
 ## CLI Terminal session stop
@@ -1804,7 +1806,7 @@ An ACP replay returns `202` with `disposition: "replayed"` and an `outcome`:
 - `queued` includes `queued_id`. Read the current queue for the row.
 - `delivered` means the Daemon submitted the prompt to its worker command queue,
   or confirmed a driven session reset. The worker may still be processing the command.
-- `cleared` means the row was removed without delivery.
+- `cleared` means the ID was cancelled before delivery, even if the cancellation arrived before the enqueue.
 - `delivery_unknown` means the Daemon could not confirm a worker handoff.
   The Daemon keeps the ID reserved. If the prompt came from the queue, its row
   holds the queue until the row is removed.

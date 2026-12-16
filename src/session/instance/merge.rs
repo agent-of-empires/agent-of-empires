@@ -222,6 +222,8 @@ impl Instance {
         });
         self.last_start_time = previous.last_start_time;
         self.plugin_revival_pending = previous.plugin_revival_pending;
+        self.first_turn_handoff = previous.first_turn_handoff.clone();
+        self.first_turn_handoff_baseline = None;
         self.capture_poller.adopt_reload(
             &previous.capture_poller,
             previous.held(),
@@ -684,6 +686,23 @@ mod tests {
         }
         live.swap_tool("codex");
         assert_eq!(live.sandbox_launch, None);
+    }
+
+    /// A reload or a committed profile move keeps the first-turn handoff claim.
+    #[test]
+    fn reload_and_profile_move_preserve_first_turn_handoff() {
+        let mut previous = inst();
+        previous.arm_first_turn_handoff("turn");
+        previous.mark_first_turn_delivered();
+        let handoff = previous.first_turn_handoff.clone();
+
+        let mut reloaded = inst();
+        reloaded.merge_runtime_from_reload(&previous);
+        assert_eq!(reloaded.first_turn_handoff, handoff);
+
+        let mut moved = inst();
+        moved.merge_runtime_for_profile_move(&previous);
+        assert_eq!(moved.first_turn_handoff, handoff);
     }
 
     /// An error that never reached disk survives a reload of the same turn of

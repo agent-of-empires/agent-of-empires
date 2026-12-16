@@ -63,10 +63,12 @@ import { WorktreePathPreview } from "./settings/WorktreePathPreview";
 import {
   CITYHALL_TAB_IDS,
   SETTINGS_GROUPS,
+  SLEEP_FIELDS,
   TRASH_FIELDS,
+  fieldShownOn,
   fieldsOnTab,
   pageForTabId,
-  pageShownOn,
+  sectionShownOn,
   settingsPage,
   profileScopedPages,
   tabOf,
@@ -101,13 +103,10 @@ const PROFILES_ICON = (
 );
 
 // Exported to test the order without the duplicated list and sidebar in the DOM.
-export function buildSidebar(suggestions = false, platform?: string): SidebarItem[] {
+export function buildSidebar(suggestions = false): SidebarItem[] {
   return SETTINGS_GROUPS.flatMap((group) => {
     const pages = group.pages.filter(
-      (p) =>
-        !("unavailable" in p && p.unavailable) &&
-        (p.id !== "suggestions" || suggestions) &&
-        pageShownOn(p.id, platform),
+      (p) => !("unavailable" in p && p.unavailable) && (p.id !== "suggestions" || suggestions),
     );
     return pages.length === 0
       ? []
@@ -169,7 +168,7 @@ interface Props {
    *  advanced settings PATCH is closed server-side in this mode; theme and the
    *  surfaced fields write through their own endpoints. See #7. */
   cityhall?: boolean;
-  /** The Daemon's OS from `/api/about`; Linux-only pages show only for `"linux"`. */
+  /** The Daemon's OS from `/api/about`; Linux-only sections show only for `"linux"`. */
   daemonPlatform?: string;
   /** Opens the full Suggested sessions view, optionally on its Dismissed filter. */
   onOpenSuggestions?: (dismissed: boolean) => void;
@@ -278,8 +277,8 @@ export function SettingsView({
     [onSelectProfile],
   );
   const sidebar = useMemo(
-    () => (cityhall ? CITYHALL_SIDEBAR : buildSidebar(hasSuggestionProviders, daemonPlatform)),
-    [cityhall, hasSuggestionProviders, daemonPlatform],
+    () => (cityhall ? CITYHALL_SIDEBAR : buildSidebar(hasSuggestionProviders)),
+    [cityhall, hasSuggestionProviders],
   );
   const tabs = sidebar.filter((s): s is SidebarTab => s.kind === "tab");
   const allowedTab = (t: unknown): t is TabId => tabs.some((s) => s.id === t);
@@ -296,11 +295,11 @@ export function SettingsView({
     else if (anchorRequest) setAnchorRequest(null);
   }
   // No usable tab in the URL: mobile shows the section list, desktop reopens the last visited page, which a browser
-  // may still hold under an earlier tab's id. That page is held until a navigation, so one appearing later doesn't
+  // may still hold under an earlier tab's id. That page is held until a navigation, so another window's pick doesn't
   // swap the page in use. Replaces (a Profile switch, the redirects) aren't navigations.
   const [held, setHeld] = useState<{ tab: string | null; page: TabId } | null>(null);
   const holding = held !== null && held.tab === tab && !enteredAgain;
-  const usable = !holding && allowedTab(tab);
+  const usable = allowedTab(tab);
   const fallback: TabId = holding && allowedTab(held.page) ? held.page : allowedTab(lastTab) ? lastTab : "theme";
   if (usable && held) setHeld(null);
   else if (!usable && (held?.tab !== tab || held?.page !== fallback)) setHeld({ tab, page: fallback });
@@ -309,7 +308,6 @@ export function SettingsView({
   const onSelectTab = useCallback(
     (next: TabId) => {
       setAnchorRequest(null);
-      setHeld((h) => (h?.tab === next ? null : h));
       safeSetItem(LAST_TAB_KEY, next);
       selectTabRoute(next);
     },
@@ -361,7 +359,11 @@ export function SettingsView({
   const [schemaError, setSchemaError] = useState<string | null>(null);
   // Search indexes the curated schema in CityHall mode, so it cannot offer a
   // field whose tab is hidden (the jump would clamp back to Theme).
-  const searchSchema = useMemo(() => (cityhall ? curateCityhallSchema(schema) : schema), [cityhall, schema]);
+  // It also leaves out fields in a section the Daemon's platform hides, as their page does.
+  const searchSchema = useMemo(
+    () => (cityhall ? curateCityhallSchema(schema) : schema).filter((d) => fieldShownOn(d, daemonPlatform)),
+    [cityhall, schema, daemonPlatform],
+  );
   const profileScopedTabs = useMemo(() => profileScopedPages(schema), [schema]);
   // Set when a settings-search hit is chosen: switch to the hit's tab and ask
   // the matching SchemaSection to scroll the field into view and highlight it.
@@ -638,7 +640,7 @@ export function SettingsView({
                   values={session}
                   onSaveField={sendSave}
                   onlyFields={fieldsOnTab(schema, "session", "defaults")}
-                  advancedSubtitle="Idle auto-stop, sleep inhibit, session-id polling, and other session tuning."
+                  advancedSubtitle="Session-id polling and other session tuning."
                 />
                 <div className="space-y-4">
                   <h4 className={CAPTION}>Structured view</h4>
@@ -654,6 +656,7 @@ export function SettingsView({
                     focusRequest={focusRequest}
                     values={acp}
                     onSaveField={sendSave}
+                    onlyFields={fieldsOnTab(schema, "acp", "defaults")}
                     // The acp section mirrors three fields into serverAbout, which
                     // ToolCards and the composer read live; refresh it after any acp
                     // save so those surfaces pick up the change without a reload.
@@ -783,20 +786,59 @@ export function SettingsView({
           />
         );
 
-      case "idle-and-sleep":
+      case "idle-and-sleep": {
+        const sessionHere = fieldsOnTab(schema, "session", "idle-and-sleep");
         return (
-          <div className="space-y-4">
-            <h4 className={CAPTION}>Keep Sessions running</h4>
-            <SchemaSection
-              section="systemd"
-              schema={schema}
-              focusRequest={focusRequest}
-              values={settings?.systemd ?? {}}
-              onSaveField={sendSave}
-              advancedSubtitle="Per-session memory and task limits."
-            />
+          <div className="space-y-6">
+            <div className="space-y-4">
+              <h4 className={CAPTION}>Idle</h4>
+              <SchemaSection
+                section="session"
+                schema={schema}
+                focusRequest={focusRequest}
+                values={session}
+                onSaveField={sendSave}
+                onlyFields={sessionHere.filter((f) => !SLEEP_FIELDS.includes(f))}
+              />
+              <SchemaSection
+                section="acp"
+                schema={schema}
+                focusRequest={focusRequest}
+                values={settings?.acp ?? {}}
+                onSaveField={sendSave}
+                onlyFields={fieldsOnTab(schema, "acp", "idle-and-sleep")}
+                onAfterSave={() => onServerAboutRefresh()}
+              />
+            </div>
+            <div className="space-y-4">
+              <h4 className={CAPTION}>Sleep</h4>
+              <SchemaSection
+                section="session"
+                schema={schema}
+                focusRequest={focusRequest}
+                values={session}
+                onSaveField={sendSave}
+                onlyFields={sessionHere.filter((f) => SLEEP_FIELDS.includes(f))}
+                advancedSubtitle="When the computer may sleep again."
+              />
+            </div>
+            {/* Unknown until /api/about answers, so the section appears then rather than showing and vanishing. */}
+            {sectionShownOn("idle-and-sleep", "systemd", daemonPlatform) && (
+              <div className="space-y-4" data-testid="settings-keep-sessions-running">
+                <h4 className={CAPTION}>Keep Sessions running</h4>
+                <SchemaSection
+                  section="systemd"
+                  schema={schema}
+                  focusRequest={focusRequest}
+                  values={settings?.systemd ?? {}}
+                  onSaveField={sendSave}
+                  advancedSubtitle="The slice, and memory and process limits per Session."
+                />
+              </div>
+            )}
           </div>
         );
+      }
 
       case "updates":
         return (
