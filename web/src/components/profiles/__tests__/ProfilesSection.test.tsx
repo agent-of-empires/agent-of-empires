@@ -9,6 +9,7 @@ import { DESCRIPTION_SAVE_DELAY_MS, ProfileDescriptionField } from "../ProfileDe
 import { newestSave, profileNamed, refusedDraft, setRefusedDraft } from "../refusedDrafts";
 import { profileScopedPages, settingsPage, type TabId } from "../../settings/settingsRoutes";
 import { onSettingsChanged } from "../../../lib/settingsEvents";
+import type { SaveOutcome } from "../../../lib/api";
 
 const jsonResponse = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -467,7 +468,8 @@ describe("ProfilesSection", () => {
     finish(commits);
     if (commits) {
       await waitFor(() => expect(row("qa").getAttribute("aria-current")).toBe("true"));
-      expect(loads, "qa loaded only once the save came back").toEqual([true]);
+      // The load starts in an effect, which can run after the row shows as current.
+      await waitFor(() => expect(loads, "qa loaded only once the save came back").toEqual([true]));
     } else {
       await waitFor(() => api.getByText("The description didn't save, so work is still open."));
       expect(row("work").getAttribute("aria-current")).toBe("true");
@@ -1073,6 +1075,23 @@ describe("ProfilesSection", () => {
     expect(api.getByRole("button", { name: "Try again" })).toBeTruthy();
   });
 
+  it("sends a description's kept text for an action in the commit that shows the field", async () => {
+    setRefusedDraft("work", { text: "client repos", outcome: "rejected" });
+    const flushers = { current: new Map<string, () => Promise<SaveOutcome>>() };
+    // A click can land after the field shows and before its effects run; a layout effect stands in for it.
+    function ActAtOnce() {
+      useLayoutEffect(() => void flushers.current.get("work")?.(), []);
+      return null;
+    }
+    render(
+      <>
+        <ProfileDescriptionField profile="work" stored="" onDraft={() => {}} flushers={flushers} />
+        <ActAtOnce />
+      </>,
+    );
+    await expectBody("/api/profiles/work/settings", "PATCH", { description: "client repos" });
+  });
+
   it("makes a rename wait for a description save sent before the page came back, and stay if it's refused", async () => {
     let refuse: () => void = () => {};
     patchWith(
@@ -1375,6 +1394,31 @@ describe("ProfilesSection", () => {
     );
     await act(async () => {});
     expect(api.getByRole("button", { name: "Rename qa" }), "qa stays selected").toBeTruthy();
+  });
+
+  it("deletes another Profile on a wide screen while the first delete is out", async () => {
+    wide();
+    // ops keeps the list on screen once work and qa are gone.
+    const ops = { name: "ops", is_default: false, description: "" };
+    profileList = [...TWO_PROFILES, { name: "qa", is_default: false, description: "" }, ops];
+    const del = hold("/api/profiles/work", "DELETE");
+    const api = await mountAndSelectWork();
+    fireEvent.click(api.getByRole("button", { name: "Delete" }));
+    fireEvent.click(api.getByRole("button", { name: "Delete work" }));
+    await expectBody("/api/profiles/work", "DELETE");
+    fireEvent.click(within(profilesGroup(api)).getByRole("button", { name: "qa" }));
+    await waitFor(() => api.getByRole("button", { name: "Rename qa" }));
+    fireEvent.click(api.getByRole("button", { name: "Delete" }));
+    profileList = [TWO_PROFILES[0], ops];
+    fireEvent.click(api.getByRole("button", { name: "Delete qa" }));
+    await expectBody("/api/profiles/qa", "DELETE");
+    await act(async () => del.release());
+    await waitFor(() => {
+      expect(within(profilesGroup(api)).queryByRole("button", { name: "qa" })).toBeNull();
+      expect(within(profilesGroup(api)).queryByRole("button", { name: /^work/ })).toBeNull();
+    });
+    expect(calls("/api/profiles/work", "DELETE")).toHaveLength(1);
+    expect(api.queryByText(/Couldn't delete/)).toBeNull();
   });
 
   it("opens a Profile once on a phone when it is tapped twice while a save holds the pick", async () => {

@@ -74,10 +74,10 @@ jobs:
       contents: read
       id-token: write
     env:
-      # A missing required tool (tmux, node, jq, python3, curl, perl, ACP shim)
-      # fails its test instead of skipping it. Every leg installs or provides
-      # the first four below; the ACP shim deps are only probed by the
-      # integration tests that core-rest runs.
+      # A missing required tool (tmux, node, jq, python3, curl, perl, ACP shim,
+      # aoe-agent adapter) fails its test instead of skipping it. Every leg
+      # installs or provides the first four below; the ACP shim and adapter deps
+      # are only probed by the integration tests that core-rest runs.
       AOE_REQUIRE_TOOLS: '1'
     strategy:
       fail-fast: false
@@ -100,6 +100,7 @@ jobs:
           cache-dependency-path: |
             web/package-lock.json
             acp-worker/test-shim/package-lock.json
+            acp-worker/aoe-agent/package-lock.json
       - name: Validate web lockfile
         if: matrix.leg == 'web-e2e'
         working-directory: web
@@ -145,6 +146,14 @@ jobs:
       - name: Install ACP shim deps
         if: matrix.leg == 'core-rest'
         working-directory: acp-worker/test-shim
+        run: npm ci
+      # tests/integration/acp_aoe_agent.rs spawns the in-tree aoe-agent adapter,
+      # which needs the same deps installed; AOE_REQUIRE_TOOLS=1 above turns a
+      # missing-dep skip into a failure, so core-rest proves the adapter tests
+      # ran rather than skip silently.
+      - name: Install aoe-agent adapter deps
+        if: matrix.leg == 'core-rest'
+        working-directory: acp-worker/aoe-agent
         run: npm ci
       # Built before the 10 minute suite so a bad download fails fast.
       - name: Cache tmux 3.8

@@ -305,13 +305,21 @@ async function waitForReplays(replays: Promise<void>, refresh: () => void): Prom
   if (!finished) void replays.then(refresh);
 }
 
-function resumeDeferredPosts(sessionId: string, deferred: ReadonlySet<string>, refresh: () => void): void {
+function resumeDeferredPosts(
+  sessionId: string,
+  deferred: ReadonlySet<string>,
+  refresh: () => void,
+  skipped?: Set<string>,
+): void {
   if (!deferred.size) return;
   const resumed = postQueuedInOrder(sessionId, async (entry) => {
     const rows = cacheGet(sessionId)?.queuedPrompts ?? [];
     for (const row of rows) {
       if (!row.pending || !deferred.has(row.id)) continue;
-      if ((await postQueuedRow(sessionId, entry, row)) === "post_failed") {
+      const result = await postQueuedRow(sessionId, entry, row);
+      // Another Clear can pause the row again before its replay starts.
+      if (result === "deferred") skipped?.add(row.id);
+      if (result === "post_failed") {
         dispatchQueueAction(sessionId, { kind: "error", message: QUEUE_POST_FAILED });
       }
     }
@@ -892,13 +900,16 @@ export function useAcpSession(
   }, [sessionId]);
   useEffect(() => {
     if (!sessionId || status !== "open") return;
-    return onQueueClearRelease(sessionId, (ids) => {
+    const resume = (ids: Iterable<string>) => {
       const skipped = queueMigrationRef.current.get(sessionId)?.skipped;
       if (!skipped?.size) return;
-      const retry = new Set(ids.filter((id) => skipped.has(id) && !isQueuedReplayBlocked(sessionId, id)));
+      const retry = new Set([...ids].filter((id) => skipped.has(id) && !isQueuedReplayBlocked(sessionId, id)));
       for (const id of retry) skipped.delete(id);
-      resumeDeferredPosts(sessionId, retry, refreshQueue);
-    });
+      resumeDeferredPosts(sessionId, retry, refreshQueue, skipped);
+    };
+    // A release can land while the connection is closed.
+    resume(queueMigrationRef.current.get(sessionId)?.skipped ?? []);
+    return onQueueClearRelease(sessionId, resume);
   }, [sessionId, status]);
   // The sidebar badge takes this browser's count only between the first queue list after an open and the close.
   const queueListedRef = useRef(false);
