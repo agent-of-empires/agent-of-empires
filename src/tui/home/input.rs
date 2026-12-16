@@ -2303,8 +2303,10 @@ impl HomeView {
         match result {
             DialogResult::Continue => None,
             DialogResult::Cancel => {
-                // A cancelled form drops a pending offer request; its answer must not create a session.
+                // A cancelled form drops a pending offer request or a sent answer;
+                // its result must not create a session.
                 self.pending_extension_offer = None;
+                self.pending_extension_decision = None;
                 // If creation is pending, mark it as cancelled
                 if self.is_creation_pending() {
                     self.cancel_creation();
@@ -8497,6 +8499,7 @@ impl HomeView {
         offer: &crate::daemon::AgentExtensionOffer,
         data: NewSessionData,
     ) {
+        self.show_extension_waiting_message();
         self.pending_extension_decision = Some(PendingExtensionDecision {
             result: crate::tui::companion_extension::submit_decision(extension_decision(
                 offer,
@@ -8516,6 +8519,7 @@ impl HomeView {
         offer: &crate::daemon::AgentExtensionOffer,
         data: NewSessionData,
     ) {
+        self.show_extension_waiting_message();
         self.pending_extension_decision = Some(PendingExtensionDecision {
             result: crate::tui::companion_extension::submit_decision(extension_decision(
                 offer,
@@ -8527,6 +8531,15 @@ impl HomeView {
             installed: false,
             data,
         });
+    }
+
+    /// Show the waiting line on the form while the Daemon saves the answer.
+    fn show_extension_waiting_message(&mut self) {
+        if let Some(dialog) = &mut self.new_dialog {
+            dialog.set_waiting_message(Some(
+                "Waiting for the Daemon to save the companion extension choice...",
+            ));
+        }
     }
 
     /// Gate sandbox creation on a one-time confirmation when the resolved config has glob
