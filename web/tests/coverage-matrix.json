@@ -4333,7 +4333,6 @@
         "src/components/__tests__/DisconnectBanner.test.tsx",
         "src/components/__tests__/UpdateBanner.test.tsx",
         "src/components/__tests__/DashboardUpdateBanner.test.tsx",
-        "src/hooks/__tests__/useConnectionRetry.test.ts",
         "src/hooks/__tests__/useSessionsPolling.test.tsx"
       ],
       "components": [

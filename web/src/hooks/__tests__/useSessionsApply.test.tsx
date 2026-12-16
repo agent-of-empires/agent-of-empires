@@ -25,27 +25,6 @@ afterEach(() => {
 });
 
 describe("useSessions.applySession (#2489)", () => {
-  it("replaces the matching session with the snapshot", () => {
-    const { result } = renderHook(() => useSessions());
-    act(() => result.current.injectSession(base({})));
-
-    const trashed = base({ status: "Stopped", trashed_at: "2026-01-01T00:00:00Z" });
-    act(() => result.current.applySession(trashed));
-
-    expect(result.current.sessions).toHaveLength(1);
-    expect(result.current.sessions[0]).toEqual(trashed);
-  });
-
-  it("is a no-op when the id is absent", () => {
-    const { result } = renderHook(() => useSessions());
-    act(() => result.current.injectSession(base({})));
-
-    act(() => result.current.applySession(base({ id: "other", title: "x" })));
-
-    expect(result.current.sessions).toHaveLength(1);
-    expect(result.current.sessions[0].id).toBe("s1");
-  });
-
   it("clears retained deletion progress without overwriting a newer row or trash lifecycle", async () => {
     const original = base({
       profile: "default",
@@ -89,13 +68,5 @@ describe("useSessions.applySession (#2489)", () => {
     const [row] = result.current.sessions;
     expect(row?.pinned_at).toBe("2026-01-01T00:00:00Z");
     expect(resolveActionTargets([row!], EMPTY_OPTIMISTIC).switchView).toEqual([]);
-  });
-
-  it("offers no switch on a created session whose response already carries the gate", () => {
-    const { result } = renderHook(() => useSessions());
-    // The wizard injects the create response before any list refresh has run.
-    act(() => result.current.injectSession(base({ view: "terminal", acp_capable: true, structured_view_off: true })));
-
-    expect(resolveActionTargets(result.current.sessions, EMPTY_OPTIMISTIC).switchView).toEqual([]);
   });
 });

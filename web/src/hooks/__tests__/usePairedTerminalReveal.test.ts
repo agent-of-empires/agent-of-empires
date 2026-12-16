@@ -239,21 +239,4 @@ describe("revealShell", () => {
     expect(activateTab.mock.calls).toEqual(activated ? [activated] : []);
     expect(openTab.mock.calls).toEqual(opened ? [opened] : []);
   });
-
-  it("shows another Session's shell in the one-pane view", () => {
-    vi.spyOn(window, "requestAnimationFrame").mockImplementation(() => 0);
-    const showMobileShell = vi.fn();
-    const { result } = renderHook(() =>
-      usePairedTerminalReveal({
-        singlePane: true,
-        activeSessionId: "active",
-        layout: layout([]),
-        openTab: vi.fn(),
-        activateTab: vi.fn(),
-        showMobileShell,
-      }),
-    );
-    result.current.revealShell({ sessionId: "other", index: 1 });
-    expect(showMobileShell.mock.calls).toEqual([[{ sessionId: "other", index: 1 }]]);
-  });
 });

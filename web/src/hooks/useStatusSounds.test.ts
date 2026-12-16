@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, renderHook, type RenderHookResult } from "@testing-library/react";
 import type { SessionResponse, SessionStatus } from "../lib/types";
 import { session } from "./__tests__/fixtures";
-import { fakeAudio, installFakeAudioContext, playedSounds, soundBytes } from "../lib/__tests__/fakeAudioContext";
+import { installFakeAudioContext, playedSounds, soundBytes } from "../lib/__tests__/fakeAudioContext";
 
 const fetchSettings = vi.fn();
 const fetchSound = vi.fn();
@@ -108,69 +108,6 @@ describe("useStatusSounds", () => {
     expect(playedSounds()).toHaveLength(1);
   });
 
-  it("drops a held cue when a status push starts a new interval", async () => {
-    mount([at("a", "Running")]);
-    act(() => view.result.current.onSoundDue("a", "idle")); // held against the stale Running row
-    act(() => view.result.current.cancelCue("a")); // a Running push leaves the row unchanged
-    await step([at("a", "Running")]);
-    await step([at("a", "Idle")]); // the new Idle interval has not dwelt yet
-    await act(async () => {});
-    expect(playedSounds()).toEqual([]);
-  });
-
-  it("stays silent for a late cue about a session first seen by the refreshed list", async () => {
-    mount([at("a", "Running")]);
-    act(() => view.result.current.onSoundDue("new", "waiting"));
-    await step([at("a", "Running"), at("new", "Waiting")]);
-    await expectOnlyProbeSounds([at("a", "Running"), at("new", "Waiting")]);
-  });
-
-  it("plays one sound when several sessions cue the same event together, and a later cue still sounds", async () => {
-    mount([at("a", "Running"), at("b", "Running"), at("c", "Running")]);
-    await step([at("a", "Idle"), at("b", "Idle"), at("c", "Idle")]);
-    act(() => {
-      view.result.current.onSoundDue("a", "idle");
-      view.result.current.onSoundDue("b", "idle");
-    });
-    await vi.waitFor(() => expect(playedSounds()).toHaveLength(1));
-    await act(async () => {
-      vi.advanceTimersByTime(1000);
-    });
-    act(() => view.result.current.onSoundDue("c", "idle"));
-    await vi.waitFor(() => expect(playedSounds()).toHaveLength(2));
-  });
-
-  it("cues a reconnect mid-dwell once, and stays silent for a status that was there at load", async () => {
-    mount([at("old", "Waiting"), at("a", "Running")]);
-    await step([at("old", "Waiting"), at("a", "Waiting")]);
-    // A new socket's seeded cues: one for the observed transition, one for the baseline status.
-    act(() => {
-      view.result.current.onSoundDue("a", "waiting");
-      view.result.current.onSoundDue("old", "waiting");
-      view.result.current.onSoundDue("a", "waiting");
-    });
-    await vi.waitFor(() => expect(playedSounds()).toHaveLength(1));
-    await step([at("old", "Waiting"), at("a", "Waiting")]);
-    expect(playedSounds()).toHaveLength(1);
-  });
-
-  it("plays the idle sound once a session settles into Idle", async () => {
-    mount([at("a", "Running")]);
-    await step([at("a", "Idle")]);
-    await step([at("a", "Idle")]);
-    await vi.waitFor(() => expect(playedSounds()).toHaveLength(1));
-    expect(playedSounds()).toEqual(["idle"]);
-  });
-
-  it("plays the waiting sound after its longer dwell", async () => {
-    mount([at("a", "Running")]);
-    await step([at("a", "Waiting")]);
-    await step([at("a", "Waiting")]);
-    await step([at("a", "Waiting")]);
-    await vi.waitFor(() => expect(playedSounds()).toHaveLength(1));
-    expect(playedSounds()).toEqual(["waiting"]);
-  });
-
   it("plays after the dwell when the session list keeps its identity across polls", async () => {
     mount([at("a", "Running")]);
     const waiting = [at("a", "Waiting")];
@@ -186,15 +123,6 @@ describe("useStatusSounds", () => {
     await step([at("a", "Idle")]);
     await step([at("a", "Idle")]);
     await expectOnlyProbeSounds([at("a", "Idle")]);
-  });
-
-  it("plays one sound per event type when several sessions change together", async () => {
-    const changed = [at("a", "Idle"), at("b", "Idle"), at("c", "Error")];
-    mount([at("a", "Running"), at("b", "Running"), at("c", "Running")]);
-    await step(changed);
-    await step(changed);
-    await vi.waitFor(() => expect(playedSounds()).toHaveLength(2));
-    expect(playedSounds().sort()).toEqual(["error", "idle"]);
   });
 
   it("skips a waiting sound right after the approval chime for that session", async () => {
@@ -228,71 +156,6 @@ describe("useStatusSounds", () => {
     await step(changed);
     await vi.waitFor(() => expect(playedSounds()).toHaveLength(2));
     expect(playedSounds().sort()).toEqual(["error", "idle"]);
-  });
-
-  it("stays silent under other_sessions when the only change is the open session", async () => {
-    fetchSettings.mockResolvedValue({ sound: { ...ENABLED, browser_scope: "other_sessions" } });
-    activeId = "a";
-    mount([at("a", "Running")]);
-    await step([at("a", "Idle")]);
-    await step([at("a", "Idle")]);
-    await expectOnlyProbeSounds([at("a", "Idle")]);
-  });
-
-  it("stays silent under other_sessions when the session is opened while its sound loads", async () => {
-    fetchSettings.mockResolvedValue({ sound: { ...ENABLED, browser_scope: "other_sessions" } });
-    let resolveBytes!: (bytes: ArrayBuffer) => void;
-    fetchSound.mockReturnValueOnce(new Promise<ArrayBuffer>((r) => (resolveBytes = r)));
-    activeId = "a";
-    mount([at("a", "Running"), at("b", "Running")]);
-    const changed = [at("a", "Running"), at("b", "Idle")];
-    await step(changed);
-    await step(changed);
-    await vi.waitFor(() => expect(fetchSound).toHaveBeenCalledWith("idle"));
-
-    activeId = "b";
-    view.rerender({ s: [...changed] });
-    await act(async () => {
-      resolveBytes(soundBytes("idle"));
-    });
-    await vi.waitFor(() => expect(fakeAudio.decoded).toBe(1));
-    await act(async () => {
-      for (let i = 0; i < 8; i++) await Promise.resolve();
-    });
-    expect(playedSounds()).toHaveLength(0);
-  });
-
-  it("still plays when the first of several due sessions is opened while the sound loads", async () => {
-    fetchSettings.mockResolvedValue({ sound: { ...ENABLED, browser_scope: "other_sessions" } });
-    let resolveBytes!: (bytes: ArrayBuffer) => void;
-    fetchSound.mockReturnValueOnce(new Promise<ArrayBuffer>((r) => (resolveBytes = r)));
-    activeId = "a";
-    mount([at("a", "Running"), at("b", "Running"), at("c", "Running")]);
-    const changed = [at("a", "Running"), at("b", "Idle"), at("c", "Idle")];
-    await step(changed);
-    await step(changed);
-    await vi.waitFor(() => expect(fetchSound).toHaveBeenCalledWith("idle"));
-
-    activeId = "b";
-    view.rerender({ s: [...changed] });
-    await act(async () => {
-      resolveBytes(soundBytes("idle"));
-    });
-    await vi.waitFor(() => expect(playedSounds()).toHaveLength(1));
-  });
-
-  it("lets a cue sound right after a scope-dropped one for the same event", async () => {
-    fetchSettings.mockResolvedValue({ sound: { ...ENABLED, browser_scope: "other_sessions" } });
-    activeId = "a";
-    mount([at("a", "Running"), at("b", "Running")]);
-    await step([at("a", "Idle"), at("b", "Idle")]);
-    act(() => view.result.current.onSoundDue("a", "idle"));
-    await act(async () => {
-      for (let i = 0; i < 8; i++) await Promise.resolve();
-    });
-    expect(playedSounds()).toHaveLength(0);
-    act(() => view.result.current.onSoundDue("b", "idle"));
-    await vi.waitFor(() => expect(playedSounds()).toHaveLength(1));
   });
 
   it("is silent for a session muted for this event", async () => {

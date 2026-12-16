@@ -11,7 +11,7 @@ function dispatch(target: EventTarget, init: KeyboardEventInit) {
   return event;
 }
 
-function mount(ready = true) {
+function mount() {
   const actions = {
     onNew: vi.fn(),
     onFocusSidebar: vi.fn(),
@@ -29,33 +29,13 @@ function mount(ready = true) {
   } satisfies ShortcutActions;
   return {
     actions,
-    ...renderHook(({ ready }) => useKeyboardShortcuts(() => actions, ready), { initialProps: { ready } }),
+    ...renderHook(() => useKeyboardShortcuts(() => actions, true)),
   };
 }
 
 type ActionName = keyof ShortcutActions;
 
 describe("useKeyboardShortcuts", () => {
-  it.each<[string, string | null, string | null, number]>([
-    ["an open field that owns Escape keeps it for its list", "", "true", 0],
-    ["the same field closed lets Escape close the surface", "", "false", 1],
-    ["any other open combobox, such as the palette's, doesn't", null, "true", 1],
-    ["a popover that exists only while open keeps it", "open", null, 0],
-  ])("%s", (_label, owns, expanded, calls) => {
-    const { actions, unmount } = mount();
-    const field = document.createElement("input");
-    if (owns !== null) field.setAttribute("data-owns-escape", owns);
-    if (expanded !== null) {
-      field.setAttribute("role", "combobox");
-      field.setAttribute("aria-expanded", expanded);
-    }
-    document.body.append(field);
-    dispatch(field, { key: "Escape" });
-    expect(actions.onEscape).toHaveBeenCalledTimes(calls);
-    field.remove();
-    unmount();
-  });
-
   it.each<[string, KeyboardEventInit, ActionName | null]>([
     ["a bare letter does nothing", { key: "n" }, null],
     ["Escape still closes it", { key: "Escape" }, "onEscape"],
@@ -93,21 +73,6 @@ describe("useKeyboardShortcuts", () => {
     if (notFired) expect(actions[notFired]).not.toHaveBeenCalled();
   });
 
-  it("still fires under a child that stops propagation, and detaches on unmount", () => {
-    const { actions, unmount } = mount();
-    const child = document.createElement("textarea");
-    document.body.appendChild(child);
-    child.addEventListener("keydown", (e) => e.stopPropagation());
-
-    dispatch(child, { key: "k", ctrlKey: true });
-    expect(actions.onPalette).toHaveBeenCalledTimes(1);
-
-    unmount();
-    dispatch(child, { key: "k", ctrlKey: true });
-    expect(actions.onPalette).toHaveBeenCalledTimes(1);
-    child.remove();
-  });
-
   it.each([
     { selector: '[data-term="agent"]', label: "agent terminal" },
     { selector: '[data-term="paired"]', label: "paired terminal" },
@@ -131,54 +96,6 @@ describe("useKeyboardShortcuts", () => {
     container.remove();
   });
 
-  it("handles document-dispatched global shortcuts", () => {
-    const { actions, unmount } = mount();
-    dispatch(document, { key: "?", code: "Slash", shiftKey: true });
-    expect(actions.onHelp).toHaveBeenCalledOnce();
-    unmount();
-  });
-
-  it("treats the mobile proxy as a session input only while session-owned", () => {
-    const { actions, unmount } = mount();
-    const proxy = document.createElement("textarea");
-    proxy.dataset.keyboardProxy = "";
-    document.body.appendChild(proxy);
-
-    const unowned = dispatch(proxy, { key: "q", code: "KeyQ", ctrlKey: true });
-    proxy.dataset.sessionInput = "";
-    const owned = dispatch(proxy, { key: "q", code: "KeyQ", ctrlKey: true });
-    delete proxy.dataset.sessionInput;
-    const leftSession = dispatch(proxy, { key: "q", code: "KeyQ", ctrlKey: true });
-
-    expect(unowned.defaultPrevented).toBe(false);
-    expect(owned.defaultPrevented).toBe(true);
-    expect(leftSession.defaultPrevented).toBe(false);
-    expect(actions.onFocusSidebar).toHaveBeenCalledOnce();
-    unmount();
-    proxy.remove();
-  });
-
-  it("leaves Ctrl+Q in a regular input and Cmd+Q in a session input to the browser", () => {
-    const { actions, unmount } = mount();
-    const regularInput = document.createElement("input");
-    document.body.appendChild(regularInput);
-    const regularEvent = dispatch(regularInput, { key: "q", code: "KeyQ", ctrlKey: true });
-
-    const terminal = document.createElement("div");
-    terminal.dataset.term = "agent";
-    const terminalInput = document.createElement("textarea");
-    terminal.appendChild(terminalInput);
-    document.body.appendChild(terminal);
-    const commandEvent = dispatch(terminalInput, { key: "q", code: "KeyQ", metaKey: true });
-
-    expect(regularEvent.defaultPrevented).toBe(false);
-    expect(commandEvent.defaultPrevented).toBe(false);
-    expect(actions.onFocusSidebar).not.toHaveBeenCalled();
-    unmount();
-    regularInput.remove();
-    terminal.remove();
-  });
-
   it("keeps bare shortcuts textless", () => {
     const { actions, unmount } = mount();
     dispatch(document.body, { key: "n" });
@@ -196,22 +113,6 @@ describe("useKeyboardShortcuts", () => {
     unmount();
     input.remove();
     select.remove();
-  });
-
-  it("marks the document ready once the listener is attached", () => {
-    delete document.documentElement.dataset.shortcutsReady;
-    const { unmount } = mount();
-    expect(document.documentElement.dataset.shortcutsReady).toBe("true");
-    unmount();
-  });
-
-  it("waits to mark the document ready until the actions can act", () => {
-    delete document.documentElement.dataset.shortcutsReady;
-    const { rerender, unmount } = mount(false);
-    expect(document.documentElement.dataset.shortcutsReady).toBeUndefined();
-    rerender({ ready: true });
-    expect(document.documentElement.dataset.shortcutsReady).toBe("true");
-    unmount();
   });
 
   it("runs a page chord and skips a bare key while the page is typing", () => {

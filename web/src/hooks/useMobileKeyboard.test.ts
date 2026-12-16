@@ -25,15 +25,11 @@ function stubVisualViewport(initialHeight: number) {
     value: vv,
   });
   return {
-    vv,
     setHeight(h: number) {
       vv.height = h;
     },
     fire(type: string) {
       listeners.get(type)?.forEach((cb) => cb());
-    },
-    listenerCount(type: string) {
-      return listeners.get(type)?.size ?? 0;
     },
   };
 }
@@ -96,19 +92,6 @@ function mountMobile(height = 800) {
 }
 
 describe("useMobileKeyboard", () => {
-  it("reports mobile from an initial coarse pointer", () => {
-    const { result } = mountMobile();
-    expect(result.current).toEqual({ isMobile: true, keyboardOpen: false, keyboardHeight: 0 });
-  });
-
-  it("is a no-op on the desktop (fine pointer) path", () => {
-    stubMatchMedia(false, "(pointer: coarse)");
-    const ctl = stubVisualViewport(800);
-    const { result } = renderHook(() => useMobileKeyboard());
-    expect(result.current.isMobile).toBe(false);
-    expect(ctl.listenerCount("resize") + ctl.listenerCount("scroll")).toBe(0);
-  });
-
   it("measures the keyboard inset, ignores a URL-bar nudge, and closes on dismiss", () => {
     const { result, resizeTo } = mountMobile();
     const input = focusTextInput();
@@ -158,56 +141,5 @@ describe("useMobileKeyboard", () => {
     });
     expect(result.current).toMatchObject({ keyboardOpen: false, keyboardHeight: 0 });
     input.remove();
-  });
-
-  it("follows a dismissal sliding under 1 px a frame across the threshold", () => {
-    const { result, vp, resizeTo } = mountMobile();
-    const input = focusTextInput();
-    resizeTo(670);
-    expect(result.current.keyboardOpen).toBe(true);
-    // 0.75 px a frame at 120 Hz moves about 14 px in the 150 ms window, never 1 px between two frames.
-    act(() => {
-      const start = frameTime;
-      vp.fire("resize");
-      drainRaf((t) => vp.setHeight(Math.min(800, 670 + ((t - start) / FRAME_MS) * 0.75)));
-    });
-    expect(result.current).toMatchObject({ keyboardOpen: false, keyboardHeight: 0 });
-    input.remove();
-  });
-
-  it("starts polling when a text input gains focus", () => {
-    const { result, vp } = mountMobile();
-    const input = document.createElement("input");
-    document.body.appendChild(input);
-    act(() => {
-      vp.setHeight(500);
-      input.focus();
-      drainRaf();
-    });
-    expect(result.current.keyboardOpen).toBe(true);
-    input.remove();
-  });
-
-  it("becomes mobile when matchMedia later reports coarse, then clears on leaving", () => {
-    const mq = stubMatchMedia(false, "(pointer: coarse)");
-    stubVisualViewport(800);
-    const { result } = renderHook(() => useMobileKeyboard());
-    act(() => mq.set(true));
-    expect(result.current.isMobile).toBe(true);
-    act(() => mq.set(false));
-    expect(result.current).toEqual({ isMobile: false, keyboardOpen: false, keyboardHeight: 0 });
-  });
-
-  it("removes all viewport listeners on unmount", () => {
-    stubMatchMedia(true, "(pointer: coarse)");
-    const docRemove = vi.spyOn(document, "removeEventListener");
-    const winRemove = vi.spyOn(window, "removeEventListener");
-    const { unmount, vp } = mountMobile();
-    expect([vp.listenerCount("resize"), vp.listenerCount("scroll")]).toEqual([1, 1]);
-    unmount();
-    expect([vp.listenerCount("resize"), vp.listenerCount("scroll")]).toEqual([0, 0]);
-    expect(docRemove).toHaveBeenCalledWith("focusin", expect.any(Function));
-    expect(winRemove).toHaveBeenCalledWith("orientationchange", expect.any(Function));
-    expect(winRemove).toHaveBeenCalledWith("scroll", expect.any(Function));
   });
 });

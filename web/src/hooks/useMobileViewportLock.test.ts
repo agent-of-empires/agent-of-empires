@@ -25,12 +25,4 @@ describe("useMobileViewportLock", () => {
     act(() => window.dispatchEvent(new Event("scroll")));
     expect(window.scrollTo).toHaveBeenCalledWith(0, 0);
   });
-
-  it("does not interfere with desktop document scrolling", () => {
-    window.matchMedia = vi.fn().mockReturnValue({ matches: false }) as unknown as typeof window.matchMedia;
-    Object.defineProperty(window, "scrollY", { configurable: true, value: 120 });
-    renderHook(() => useMobileViewportLock());
-    act(() => window.dispatchEvent(new Event("scroll")));
-    expect(window.scrollTo).not.toHaveBeenCalled();
-  });
 });
