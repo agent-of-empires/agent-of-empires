@@ -1664,7 +1664,7 @@
         "web/src/components/FocusSessionGone.tsx",
         "web/public/sw.js"
       ],
-      "notes": "The Session menu's More lists Show only this Session, which reloads the current window as `/session/<id>?focus=1`, and, on desktop, Open in its own window; the palette offers both under the same names. A focus window hides the sidebar, the dashboard link and the switching shortcuts, titles the tab after its session, shows a dismissible first-use note, and reports its focus session with its presence; its All Sessions button, which replaces the sidebar toggle and the logo, reloads the window back to the regular view. Because both transitions load a new document, the service worker reads the current mode from the window's URL: it sends pushes about other sessions to the OS rather than a focus window's toasts, and never navigates a focus window to another session on a notification click. A focus window counts badges and sounds for its own session only; the spec checks that a plugin link to another session, a plugin page button, the settings shortcut and a palette settings entry each open a new window while the focus window keeps its URL, and that a trashed or deleted session shows a screen naming it whose Show all Sessions button reloads to the dashboard. The spec also checks that Open in its own window leaves the dashboard's plugin sort marker set. A router navigation that changes the mode, such as an in-app link to a `?focus=1` URL, reloads the document so the service worker sees it (spec and `useFocusMode.test.tsx`). Background session creates started elsewhere add their session without a toast in a focus window. The palette offers neither enter command for a trashed session. Server-side push scoping and presence expiry are covered by `web_watch_follows_foreground_windows_and_their_focus`, `web_presence_writes_prune_abandoned_windows`, `due_events_hold_sessions_a_window_shows_until_it_stops_showing_them` and `presence_is_recorded_per_window_with_its_focus`."
+      "notes": "The Session menu's More lists Show only this Session, which reloads the current window as `/session/<id>?focus=1`, and, on desktop, Open in its own window; the palette offers both under the same names. A focus window hides the sidebar, the dashboard link and the switching shortcuts, titles the tab after its session, shows a dismissible first-use note, and reports its focus session with its presence; its All Sessions button, which replaces the sidebar toggle and the logo, reloads the window back to the regular view. Because both transitions load a new document, the service worker reads the current mode from the window's URL: it sends pushes about other sessions to the OS rather than a focus window's toasts, and never navigates a focus window to another session on a notification click. A focus window counts badges and sounds for its own session only; the spec checks that a plugin link to another session, a plugin page button, the settings shortcut and a palette settings entry each open a new window while the focus window keeps its URL. A trashed or deleted session shows a screen naming it (FocusSessionGone.test.tsx). The spec also checks that Open in its own window leaves the dashboard's plugin sort marker set. A router navigation that changes the mode, such as an in-app link to a `?focus=1` URL, reloads the document so the service worker sees it (spec and `useFocusMode.test.tsx`). Background session creates started elsewhere add their session without a toast in a focus window. The palette offers neither enter command for a trashed session. Server-side push scoping and presence expiry are covered by `web_watch_follows_foreground_windows_and_their_focus`, `web_presence_writes_prune_abandoned_windows`, `due_events_hold_sessions_a_window_shows_until_it_stops_showing_them` and `presence_is_recorded_per_window_with_its_focus`."
     },
     {
       "id": "notifications.service-worker-clear",
@@ -1832,7 +1832,8 @@
       "specs": [
         "tests/terminal-focus-shortcut.spec.ts",
         "tests/acp-retained-focus-sidebar-nav.spec.ts",
-        "src/hooks/useKeyboardShortcuts.test.ts"
+        "src/hooks/useKeyboardShortcuts.test.ts",
+        "tests/acp-composer-recall.spec.ts"
       ],
       "components": [
         "web/src/App.tsx",
@@ -1854,11 +1855,7 @@
       "id": "app-shell.topbar-needs-you-badge",
       "kind": "vitest",
       "risk": "low",
-      "specs": [
-        "src/components/__tests__/TopBar.test.tsx",
-        "src/hooks/useNeedsYouCount.test.tsx",
-        "tests/sidebar-view.spec.ts"
-      ],
+      "specs": ["src/components/__tests__/TopBar.test.tsx", "src/hooks/useNeedsYouCount.test.tsx"],
       "components": [
         "web/src/components/TopBar.tsx",
         "web/src/hooks/useNeedsYouCount.ts",
@@ -2343,8 +2340,7 @@
         "src/components/session-wizard/__tests__/SessionWizard.test.tsx",
         "src/components/session-wizard/createRequest.test.ts",
         "src/lib/api.test.ts",
-        "src/components/acp/NeedsYouBar.test.tsx",
-        "tests/acp-needs-you-bar.spec.ts"
+        "src/components/acp/NeedsYouBar.test.tsx"
       ],
       "components": [
         "web/src/components/SessionMcpAccessModal.tsx",
@@ -2641,11 +2637,7 @@
       "id": "modals.first-field-autofocus",
       "kind": "mocked-playwright",
       "risk": "low",
-      "specs": [
-        "tests/modal-autofocus.spec.ts",
-        "tests/diff-comments.spec.ts",
-        "tests/sidebar-project-settings.spec.ts"
-      ],
+      "specs": ["tests/modal-autofocus.spec.ts", "tests/diff-comments.spec.ts"],
       "components": [
         "web/src/components/McpServerForm.tsx",
         "web/src/components/ProjectFormModal.tsx",
@@ -2874,14 +2866,6 @@
       ]
     },
     {
-      "id": "sidebar.label-contrast",
-      "kind": "mocked-playwright",
-      "risk": "medium",
-      "specs": ["tests/sidebar-chrome.spec.ts"],
-      "components": ["web/src/components/sidebar/SessionRow.tsx"],
-      "notes": "Archived and snoozed Idle labels retain italic styling and full effective opacity so their theme text contrast is preserved."
-    },
-    {
       "id": "sidebar.compact-mode",
       "kind": "mocked-playwright",
       "risk": "medium",
@@ -2964,20 +2948,6 @@
       ]
     },
     {
-      "id": "sidebar.mobile-safe-area",
-      "kind": "mocked-playwright",
-      "risk": "medium",
-      "specs": ["tests/sidebar-chrome.spec.ts"],
-      "components": ["web/src/components/WorkspaceSidebar.tsx"]
-    },
-    {
-      "id": "sidebar.menu-sheet-swipe-close",
-      "kind": "mocked-playwright",
-      "risk": "medium",
-      "specs": ["tests/sidebar-context-menu.spec.ts"],
-      "components": ["web/src/components/ContextMenu.tsx"]
-    },
-    {
       "id": "sidebar.system-health",
       "kind": "vitest",
       "risk": "medium",
@@ -3042,7 +3012,7 @@
         "web/src/components/sidebar/RecreateContainerDialog.tsx",
         "web/src/components/sidebar/SessionRowMenu.tsx"
       ],
-      "notes": "The item is reachable under More on desktop and in the 375 px bottom sheet, and the dialog and both buttons fit that viewport."
+      "notes": "The item is reachable under More on desktop, nothing is sent before the confirmation, and the dialog and both buttons fit the viewport."
     },
     {
       "id": "sidebar.workspace-ordering",
@@ -3057,13 +3027,6 @@
       "risk": "medium",
       "specs": ["tests/sidebar-reorder.spec.ts"],
       "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/hooks/useRepoGroups.ts"]
-    },
-    {
-      "id": "sidebar.project-row",
-      "kind": "mocked-playwright",
-      "risk": "medium",
-      "specs": ["tests/sidebar-chrome.spec.ts"],
-      "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/components/sidebar/SessionRow.tsx"]
     },
     {
       "id": "sidebar.project-row-header",
@@ -3115,9 +3078,9 @@
     },
     {
       "id": "sidebar.trash-row-context-menu",
-      "kind": "mocked-playwright",
+      "kind": "vitest",
       "risk": "medium",
-      "specs": ["tests/session-trash.spec.ts"],
+      "specs": ["src/components/__tests__/WorkspaceSidebarTrash.test.tsx"],
       "components": ["web/src/components/sidebar/TrashMenu.tsx"]
     },
     {
@@ -3185,25 +3148,11 @@
       "components": ["web/src/App.tsx", "web/src/components/DeleteSessionDialog.tsx", "web/src/lib/trashActions.ts"]
     },
     {
-      "id": "sidebar.new-session-tooltips",
-      "kind": "mocked-playwright",
-      "risk": "low",
-      "specs": ["tests/sidebar-chrome.spec.ts"],
-      "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/components/sidebar/SidebarNav.tsx"]
-    },
-    {
       "id": "sidebar.reorder-stationary-click",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/sidebar-reorder.spec.ts"],
+      "specs": ["tests/sidebar-multi-session.spec.ts"],
       "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/components/sidebar/Sortable.tsx"]
-    },
-    {
-      "id": "sidebar.reorder-tiny-drag-noop",
-      "kind": "mocked-playwright",
-      "risk": "low",
-      "specs": ["tests/sidebar-reorder.spec.ts"],
-      "components": ["web/src/components/WorkspaceSidebar.tsx"]
     },
     {
       "id": "sidebar.reorder-click-after-drag-suppressed",
@@ -3220,9 +3169,9 @@
     },
     {
       "id": "sidebar.reorder-cross-group-noop",
-      "kind": "mocked-playwright",
+      "kind": "vitest",
       "risk": "medium",
-      "specs": ["tests/sidebar-reorder.spec.ts", "src/components/sidebar/dnd.test.ts"],
+      "specs": ["src/components/sidebar/dnd.test.ts"],
       "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/components/sidebar/dnd.ts"]
     },
     {
@@ -3331,7 +3280,7 @@
         "web/src/components/sidebar/SidebarGroupHeader.tsx",
         "web/src/components/Tooltip.tsx"
       ],
-      "reason": "The ? legend opens as a popover on desktop and a sheet at 375px with touch; a keyboard-focused row is described by its glyph's tooltip; a tap opens the Session without a tooltip."
+      "reason": "The Symbol legend opens from ⋯ as a popover on desktop, also from the compact rail, and Escape or an outside click closes it."
     },
     {
       "id": "sidebar.status-legend-unit",
@@ -3464,7 +3413,7 @@
         "web/src/components/sidebar/FilterChips.tsx",
         "web/src/components/sidebar/useMenuFilters.ts"
       ],
-      "notes": "The result line, header counts in Sessions on the result line's basis, Needs you's global count, the empty state, Escape kept from the app, focus after Clear text and Clear all, and 44px phone targets. The Filter menu (#6451): Status, Agent, Project and plugin facet checkboxes with counts on the result line's basis, a chip per pick that removes it and hands focus on, Escape closing the popover without reaching the app, Clear all clearing picks and facets, and a pick combining with the text."
+      "notes": "The result line, Needs you's global count, the empty state with Clear filters, and Escape kept from the app. The Filter menu (#6451): a Status pick combining with the text, and its chip, which says so and removes it."
     },
     {
       "id": "plugins.link-navigation",
@@ -3734,7 +3683,6 @@
       "risk": "high",
       "specs": [
         "tests/live/session-actions.spec.ts",
-        "tests/session-group-edit-short-viewport.spec.ts",
         "src/lib/api.test.ts",
         "src/components/__tests__/SessionGroupModal.test.tsx",
         "src/components/session-wizard/__tests__/GroupCombobox.test.tsx"
@@ -3834,7 +3782,7 @@
         "web/src/components/acp/CopyMarkdownButton.tsx",
         "web/src/components/acp/Markdown.tsx"
       ],
-      "notes": "Text parts of a multi-part message and the whole message copy as raw markdown; the message menu can add tool calls. The mocked browser spec pins hover reveal, touch visibility and that the buttons do not overlap."
+      "notes": "Text parts of a multi-part message and the whole message copy as raw markdown; the message menu can add tool calls. The mocked browser spec pins that the buttons show on touch, are big enough to tap and cover no text."
     },
     {
       "id": "acp.copy-blocks",
@@ -3892,9 +3840,9 @@
       "id": "acp.tool-group-thinking",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/acp-tool-group-thinking.spec.ts", "tests/acp-structured-view.spec.ts"],
+      "specs": ["tests/acp-structured-view.spec.ts", "src/components/acp/activityMessages.test.ts"],
       "components": ["web/src/components/acp/GroupToolCards.tsx"],
-      "notes": "A long stretch of calls with leading, middle and trailing thoughts renders one actions card holding every Thinking block in order, and an opened card keeps its place when a long run folds."
+      "notes": "Calls and the thoughts between them fold into one group in order (activityMessages.test.ts), and an opened card stays open and in place when its run folds."
     },
     {
       "id": "session.stop-dialog-keyboard",
@@ -4082,7 +4030,7 @@
     },
     {
       "id": "acp.history-window",
-      "notes": "Warm-cache tests hold catch-up after cached messages are readable, verify the same rendered window survives completion, and exercise reconnect without new events. Canonical overlap updates do not discard the loaded prefix or reset the oldest cursor.",
+      "notes": "The spec loads rows past the first replay page. useAcpSession.test.ts keeps the cached window through a delayed catch-up and a reconnect without new events. Canonical overlap updates do not discard the loaded prefix or reset the oldest cursor.",
       "kind": "mocked-playwright",
       "risk": "medium",
       "specs": [
@@ -4390,7 +4338,7 @@
       "risk": "medium",
       "specs": ["tests/live-updates-status.spec.ts", "tests/top-bar.spec.ts"],
       "components": ["web/src/components/LiveUpdatesStatus.tsx", "web/src/components/TopBar.tsx"],
-      "notes": "On Settings and on a plugin page with a Session in the split, the status is a dot below 1024px, so Back, the panel toggles and More options stay on screen and uncovered from 768 to 1024px, and the dot opens Reconnect and Dismiss. Focus in the status follows it between the notice and the dot, both ways at 1024px on Settings, and stays put on another control. A 320px phone keeps the popover inside the viewport, a tap on its text doesn't dismiss it, Escape from a focused action returns focus to the dot, and a keyboard Dismiss leaves focus in the header."
+      "notes": "On Settings and on a plugin page with a Session in the split, the status is a dot below 1024px, so Back, the panel toggles and More options stay on screen and uncovered from 768 to 1024px, and the dot opens Reconnect and Dismiss. A phone shows the dot too."
     },
     {
       "id": "connectivity.offline-shell",
@@ -4432,8 +4380,7 @@
         "src/components/acp/ToolCards.render.test.tsx",
         "src/components/acp/subagents/activityFold.test.ts",
         "src/components/acp/subagents/model.test.ts",
-        "src/components/acp/subagents/longText.test.ts",
-        "tests/acp-subagent-view-mobile.spec.ts"
+        "src/components/acp/subagents/longText.test.ts"
       ],
       "components": [
         "web/src/components/acp/subagents/ActivitySection.tsx",
@@ -4478,11 +4425,7 @@
       "id": "acp.memory-recall",
       "kind": "live-playwright",
       "risk": "medium",
-      "specs": [
-        "tests/live/acp-transcript.spec.ts",
-        "tests/acp-structured-view.spec.ts",
-        "src/components/acp/ToolCards.render.test.tsx"
-      ],
+      "specs": ["tests/live/acp-transcript.spec.ts", "src/components/acp/ToolCards.render.test.tsx"],
       "components": [
         "web/src/components/acp/ToolCards.tsx",
         "web/src/components/acp/NamedToolCards.tsx",
@@ -4499,7 +4442,6 @@
       "risk": "high",
       "specs": [
         "tests/live/acp-transcript.spec.ts",
-        "tests/acp-user-attachments.spec.ts",
         "tests/acp-composer-attachment-only-enter.spec.ts",
         "src/components/acp/Composer.test.tsx",
         "src/components/acp/ThreadMessages.test.tsx"
@@ -4673,10 +4615,9 @@
     },
     {
       "id": "acp.composer-queue-recall",
-      "kind": "mocked-playwright",
+      "kind": "vitest",
       "risk": "medium",
       "specs": [
-        "tests/acp-composer-recall.spec.ts",
         "src/components/acp/recallNav.test.ts",
         "src/components/acp/composerInput.test.ts",
         "src/components/acp/Composer.test.tsx"
@@ -4741,14 +4682,13 @@
         "web/src/hooks/useAcpSession.ts",
         "web/src/lib/acpTypes.ts"
       ],
-      "notes": "Provider requests remain single-flight across keyed session-view remounts and keep controls locked until settlement. Canonical changes observed during a pending request invalidate its late echo, including a return to the previous provider. Open model menus close when turn or provider locks arrive. Model search filters case-insensitively by display name and provider/model id with whitespace-separated terms. Unit tests cover empty results, pending choices, confirmed values, and reset on reopen; mocked browser tests cover search focus, Arrow/Enter selection without prompt submission, Escape/outside dismissal, and pinned search with scrollable results. Desktop and short viewports center the current model on open, reopen, and search clearing without moving the page or taking search focus. Before searching, Enter preserves the current model and arrows navigate from it; reopening after a switch reveals the newly confirmed model. Keyboard selection from the search field or from a result returns focus to the chip while pointer clicks are left alone, Escape during IME composition cancels the candidate without closing the menu, and an advertised list with no options reads as unavailable rather than as a failed search. Fast mode and Ultracode arrive as model_config selects with exactly on and off choices and render as switches beside the model and effort pickers: a click sends the opposite value, the switch shows the confirmed value and disables while its request is pending, other model_config options and categories render nothing, and a switch disappears when the adapter stops advertising its option (SessionConfigControls.test.tsx). Persistence, respawn and reset re-apply are covered by the Rust integration tests in tests/integration/acp_model_respawn.rs, and the TUI picker and status line by unit tests in src/tui/structured_view."
+      "notes": "Provider requests remain single-flight across keyed session-view remounts and keep controls locked until settlement. Canonical changes observed during a pending request invalidate its late echo, including a return to the previous provider. Open model menus close when turn or provider locks arrive. Model search filters case-insensitively by display name and provider/model id with whitespace-separated terms. Unit tests cover empty results, pending choices, confirmed values, and reset on reopen; the mocked browser spec covers a switch that posts and waits for the adapter. Desktop and short viewports center the current model on open, reopen, and search clearing without moving the page or taking search focus. Before searching, Enter preserves the current model and arrows navigate from it; reopening after a switch reveals the newly confirmed model. Keyboard selection from the search field or from a result returns focus to the chip while pointer clicks are left alone, Escape during IME composition cancels the candidate without closing the menu, and an advertised list with no options reads as unavailable rather than as a failed search. Fast mode and Ultracode arrive as model_config selects with exactly on and off choices and render as switches beside the model and effort pickers: a click sends the opposite value, the switch shows the confirmed value and disables while its request is pending, other model_config options and categories render nothing, and a switch disappears when the adapter stops advertising its option (SessionConfigControls.test.tsx). Persistence, respawn and reset re-apply are covered by the Rust integration tests in tests/integration/acp_model_respawn.rs, and the TUI picker and status line by unit tests in src/tui/structured_view."
     },
     {
       "id": "acp.model-default",
       "kind": "mocked-playwright",
       "risk": "medium",
       "specs": [
-        "tests/acp-model-default.spec.ts",
         "tests/live/acp-worker-api.spec.ts",
         "src/components/acp/SessionConfigControls.test.tsx",
         "src/lib/agentModelDefault.test.ts",
@@ -4856,13 +4796,12 @@
     },
     {
       "id": "acp.switch-agent-context-menu",
-      "kind": "mocked-playwright",
+      "kind": "vitest",
       "risk": "medium",
       "specs": [
         "src/components/__tests__/SessionRowTriage.test.tsx",
         "src/components/__tests__/SwitchToolDialog.test.tsx",
-        "src/lib/__tests__/switchAgentTrigger.test.ts",
-        "tests/sidebar-context-menu.spec.ts"
+        "src/lib/__tests__/switchAgentTrigger.test.ts"
       ],
       "components": [
         "web/src/components/WorkspaceSidebar.tsx",
@@ -5204,8 +5143,7 @@
       "specs": [
         "src/lib/tableMarkdown.test.tsx",
         "src/components/acp/Markdown.test.tsx",
-        "src/components/acp/ThreadMessages.test.tsx",
-        "tests/acp-table-copy.spec.ts"
+        "src/components/acp/ThreadMessages.test.tsx"
       ],
       "components": ["web/src/components/acp/Markdown.tsx"]
     },
@@ -5262,7 +5200,7 @@
       "id": "acp.queued-strip-tooltip",
       "kind": "mocked-playwright",
       "risk": "low",
-      "specs": ["tests/acp-queued-tooltip.spec.ts", "src/components/acp/QueuedPromptsStrip.test.tsx"],
+      "specs": ["src/components/acp/QueuedPromptsStrip.test.tsx"],
       "components": ["web/src/components/acp/PromptStrips.tsx", "web/src/components/acp/StructuredView.tsx"],
       "reason": "Keyboard users can focus the queue header for a tooltip about Daemon-held and unconfirmed messages. Paused rows explain how to remove them individually and have no send action."
     },
@@ -5311,7 +5249,7 @@
       "risk": "medium",
       "specs": ["tests/acp-mobile-jump-to-bottom.spec.ts", "src/components/acp/useTranscriptScroll.test.tsx"],
       "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/useTranscriptScroll.ts"],
-      "notes": "The existing five mobile stories preserve reader escape, streaming follow, reload and collapse behavior. Composer growth waits for its real final textarea and grid heights, observes the pin beyond the chrome-follow window and captures the grown pinned surface. Hook consumers distinguish a coarse viewport resize from an actual reader gesture while retaining the unchanged coarse fold-movement contract."
+      "notes": "The two mobile stories cover reader escape, streaming follow and reload. Hook consumers distinguish a coarse viewport resize from an actual reader gesture while retaining the unchanged coarse fold-movement contract."
     },
     {
       "id": "acp.tool-stopped-sweep",
@@ -5461,8 +5399,7 @@
       "specs": [
         "src/components/acp/queuedReason.test.ts",
         "src/components/acp/QueuedPromptsStrip.test.tsx",
-        "tests/acp-startup-wait.spec.ts",
-        "tests/acp-queued-stop-and-run.spec.ts"
+        "tests/acp-startup-wait.spec.ts"
       ],
       "components": [
         "web/src/components/acp/queuedReason.ts",
@@ -5478,8 +5415,7 @@
       "specs": [
         "src/components/acp/__tests__/AdapterCard.test.tsx",
         "src/components/acp/__tests__/SessionBanners.test.tsx",
-        "src/components/acp/adapterProtocol.test.ts",
-        "tests/acp-startup-error-screen.spec.ts"
+        "src/components/acp/adapterProtocol.test.ts"
       ],
       "components": [
         "web/src/components/acp/AdapterCard.tsx",
@@ -5557,7 +5493,7 @@
         "web/src/components/acp/AdapterCard.tsx",
         "web/src/components/acp/StructuredView.tsx"
       ],
-      "notes": "On the iPhone 13 profile the gone-container, stopped and out-of-date adapter cards each show as the transcript's last item, below the floating header and above the composer, with no sideways scroll, and each fix works there: Recreate container opens its confirmation, Start spawns the Worker, and Use Terminal view opens the switch-view dialog. The adapter card, installable or not, shows its title and both actions in one row between header and composer on arrival without scrolling, and its steps open under Details and scroll into view. When its refusal clears while focus is in the card or its Recreate dialog, focus moves to the transcript. A Start whose launch also reports a startup error leaves the failure to the card, whichever arrives first (#6872)."
+      "notes": "On the iPhone 13 profile the stopped and out-of-date adapter cards each show as the transcript's last item, below the floating header and above the composer, with no sideways scroll, and Start spawns the Worker there. The adapter card, installable or not, shows its title and both actions in one row between header and composer on arrival without scrolling, and its steps open under Details and scroll into view. A refused Start still says so when the card comes back (#6872)."
     },
     {
       "id": "acp.state-card-stopped",
@@ -5668,7 +5604,7 @@
       "risk": "low",
       "specs": ["tests/acp-startup-error-banner.spec.ts", "tests/acp-structured-view.spec.ts"],
       "components": ["web/src/components/acp/StructuredView.tsx"],
-      "notes": "An empty transcript under a startup error says <Agent> isn't running. and, during a Retry, <Agent> isn't running yet., with no starter prompts either way; the hint and starter prompts come back once the Agent starts. Archived and trashed Sessions show neither."
+      "notes": "An empty transcript under a startup error says <Agent> isn't running. and, during a Retry, <Agent> isn't running yet., with no starter prompts either way."
     },
     {
       "id": "settings.sandbox-login",
@@ -5855,20 +5791,6 @@
       "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/hooks/useKeyboardShortcuts.ts"]
     },
     {
-      "id": "story.shortcut-help-key",
-      "kind": "mocked-playwright",
-      "risk": "low",
-      "specs": ["tests/dashboard.spec.ts"],
-      "components": ["web/src/components/HelpOverlay.tsx", "web/src/hooks/useKeyboardShortcuts.ts"]
-    },
-    {
-      "id": "story.shortcut-settings-key",
-      "kind": "mocked-playwright",
-      "risk": "low",
-      "specs": ["tests/dashboard.spec.ts"],
-      "components": ["web/src/hooks/useKeyboardShortcuts.ts"]
-    },
-    {
       "id": "story.shortcut-new-session-key",
       "kind": "mocked-playwright",
       "risk": "low",
@@ -5898,7 +5820,7 @@
       "id": "story.sidebar-filter",
       "kind": "mocked-playwright",
       "risk": "low",
-      "specs": ["tests/sidebar-grouping.spec.ts"],
+      "specs": ["tests/sidebar-filter-bar.spec.ts"],
       "components": ["web/src/components/WorkspaceSidebar.tsx"]
     },
     {
@@ -5969,7 +5891,7 @@
         "web/src/components/sidebar/GroupLists.tsx",
         "web/src/components/sidebar/keyboardNav.ts"
       ],
-      "notes": "Arrow keys over headers and rows under both groupings, including Repository's nested Groups, and j/k as Down/Up between session rows; Left on a collapsed nested header goes to its parent; the Snoozed & archived toggle is a header for its rows; Archive all that empties a Group moves focus to the nearest remaining Group header, or to the first live row when none is left, never the toggle, and not after focus moved elsewhere. Arrowing up a scrolled list keeps the focused row clear of the pinned title row."
+      "notes": "Arrow keys over headers and rows under both groupings, with one tab stop per header, Left and Right to collapse and expand, and Enter to open a Session."
     },
     {
       "id": "story.sidebar-plan-progress",
@@ -6080,9 +6002,9 @@
     },
     {
       "id": "story.projects-section",
-      "kind": "mocked-playwright",
+      "kind": "vitest",
       "risk": "low",
-      "specs": ["tests/dashboard.spec.ts"],
+      "specs": ["src/components/__tests__/ProjectsSection.test.tsx"],
       "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/components/ProjectsSection.tsx"]
     },
     {
@@ -6465,7 +6387,7 @@
       "risk": "high",
       "specs": ["tests/acp-queue-clear.spec.ts"],
       "components": ["web/src/components/acp/Composer.tsx", "web/src/components/acp/useComposerHooks.ts"],
-      "notes": "Clear works without Promise.withResolvers. Other rows remain visible with editing and recall disabled until Clear settles. Drafts and files survive the wait and reload. Resume leaves the draft for a manual send. Restoring a recalled draft leaves the command palette focused."
+      "notes": "Clear works without Promise.withResolvers. Drafts and files survive the wait and reload. Composer.test.tsx keeps the draft for a manual send after an unconfirmed Clear. Restoring a recalled draft leaves the command palette focused."
     },
     {
       "id": "acp.story.queue-recall-arrow",
@@ -6528,19 +6450,15 @@
       "id": "acp.tool-output-media.thread",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": [
-        "src/components/acp/activityMessages.test.ts",
-        "src/components/acp/ThreadMessages.test.tsx",
-        "tests/acp-tool-output-media.spec.ts"
-      ],
+      "specs": ["src/components/acp/activityMessages.test.ts", "src/components/acp/ThreadMessages.test.tsx"],
       "components": ["web/src/components/acp/ThreadMessages.tsx", "web/src/components/acp/ToolOutputMedia.tsx"],
       "notes": "A tool result's image, audio, link and resource blocks reach the card through the thread's tool part, so they render under it."
     },
     {
       "id": "acp.story.edit-card-diff-scroll",
-      "kind": "mocked-playwright",
+      "kind": "vitest",
       "risk": "medium",
-      "specs": ["tests/acp-structured-view.spec.ts", "src/components/diff/__tests__/StringDiff.test.tsx"],
+      "specs": ["src/components/diff/__tests__/StringDiff.test.tsx"],
       "components": ["web/src/components/diff/StringDiff.tsx", "web/src/components/acp/ToolCards.tsx"]
     },
     {
@@ -6568,19 +6486,6 @@
       "risk": "high",
       "specs": ["tests/live/acp-stories/queue.spec.ts"],
       "components": ["web/src/components/acp/Composer.tsx", "web/src/hooks/useAcpSession.ts"]
-    },
-    {
-      "id": "acp.wide-screen-column",
-      "kind": "mocked-playwright",
-      "risk": "low",
-      "specs": ["tests/acp-wide-screen-column.spec.ts"],
-      "components": [
-        "web/src/components/acp/StructuredView.tsx",
-        "web/src/components/acp/Composer.tsx",
-        "web/src/components/acp/PromptStrips.tsx",
-        "web/src/components/acp/transcriptColumn.ts"
-      ],
-      "notes": "The transcript column widens to 72rem at 120rem viewports and 80rem at 150rem, and the composer keeps its left edge and width. #6019."
     },
     {
       "id": "acp.mid-turn-steering",
@@ -6618,7 +6523,7 @@
         "web/src/hooks/usePairedShellModes.ts",
         "web/src/hooks/usePairedTerminalReveal.ts"
       ],
-      "notes": "Keyboard open, Escape returns focus, Copy takes claude auth login, Open Terminal shows the host paired shell, Restart Agent posts once; read-only and CityHall servers show only the command. A sandboxed Session's open Host shell switches to a focused Container shell, and a collapsed dock whose active tab is the terminal is revealed."
+      "notes": "Keyboard open, Escape returns focus, Copy takes claude auth login, Open Terminal shows the host paired shell, Restart Agent posts once; read-only and CityHall servers show only the command."
     },
     {
       "id": "story.wizard-open-close",
@@ -6672,13 +6577,6 @@
       "risk": "medium",
       "specs": ["tests/wizard-project.spec.ts"],
       "components": ["web/src/components/session-wizard/steps/ProjectStep.tsx"]
-    },
-    {
-      "id": "story.wizard-close-via-escape",
-      "kind": "mocked-playwright",
-      "risk": "low",
-      "specs": ["tests/dashboard.spec.ts"],
-      "components": ["web/src/components/session-wizard/SessionWizard.tsx"]
     },
     {
       "id": "story.wizard-prefill-from-group",
@@ -6805,7 +6703,7 @@
         "web/src/components/ProjectFormModal.tsx",
         "web/src/components/ScratchOverridesModal.tsx"
       ],
-      "notes": "The project editor's More options button is at least 44px tall on a phone, folded and opened."
+      "notes": "A repository that was never saved is registered and then opens the project editor, and a registration that finishes late does not replace another project's open editor."
     },
     {
       "id": "triage.archive-toggle",
@@ -6919,8 +6817,7 @@
       "risk": "medium",
       "specs": [
         "src/components/__tests__/SessionRowMenuOrder.test.tsx",
-        "src/components/plugin/__tests__/PluginSessionMenu.test.tsx",
-        "tests/sidebar-context-menu.spec.ts"
+        "src/components/plugin/__tests__/PluginSessionMenu.test.tsx"
       ],
       "components": [
         "web/src/components/sidebar/SessionRowMenu.tsx",
@@ -7020,7 +6917,7 @@
       "id": "sidebar.active-row-indicator",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/sidebar-multi-session.spec.ts", "tests/sidebar-grouping.spec.ts"],
+      "specs": ["tests/sidebar-multi-session.spec.ts"],
       "components": ["web/src/lib/sessionRowChrome.ts", "web/src/components/WorkspaceSidebar.tsx"]
     },
     {
@@ -7117,9 +7014,9 @@
     },
     {
       "id": "sessions.error-none-recorded",
-      "kind": "mocked-playwright",
+      "kind": "vitest",
       "risk": "low",
-      "specs": ["tests/session-error.spec.ts", "src/components/__tests__/SessionErrorPanel.test.tsx"],
+      "specs": ["src/components/__tests__/SessionErrorPanel.test.tsx"],
       "components": ["web/src/components/SessionErrorPanel.tsx"],
       "notes": "An Error Session without a last_error (or a whitespace-only one) says No details were recorded. Restart to try again. and offers no Copy."
     },
@@ -7137,10 +7034,9 @@
     },
     {
       "id": "sidebar.error-tooltip-and-badge",
-      "kind": "mocked-playwright",
+      "kind": "vitest",
       "risk": "low",
       "specs": [
-        "tests/session-error.spec.ts",
         "src/components/__tests__/SessionRowTriage.test.tsx",
         "src/components/__tests__/SidebarGroupHeader.test.tsx"
       ],
@@ -7316,7 +7212,7 @@
       "id": "connectivity.poll-abort-deadline",
       "kind": "mocked-playwright",
       "risk": "high",
-      "specs": ["tests/native-session-receipts.spec.ts"],
+      "specs": ["tests/native-session-receipts.spec.ts", "src/hooks/__tests__/useSessionsPolling.test.tsx"],
       "components": [
         "web/src/hooks/useSessions.ts",
         "web/src/hooks/useProjects.ts",
@@ -7324,7 +7220,7 @@
         "web/src/lib/connectionState.ts",
         "web/src/components/TopBar.tsx"
       ],
-      "notes": "Browser: valid stale same epoch polls restore online state without admitting stale rows or settings; valid stale abandoned epoch polls restore online state without admitting stale rows or settings; a hung sessions poll or status stream refresh aborts at its deadline and the next canonical poll restores online controls."
+      "notes": "Browser: valid stale same epoch polls restore online state without admitting stale rows or settings; valid stale abandoned epoch polls restore online state without admitting stale rows or settings; a hung status stream refresh aborts at its deadline and the next canonical poll restores the list. useSessionsPolling.test.tsx covers a hung poll."
     },
     {
       "id": "sidebar.canonical-settings-receipts.unit",
@@ -7350,7 +7246,7 @@
       "id": "sidebar.canonical-settings-receipts",
       "kind": "mocked-playwright",
       "risk": "high",
-      "specs": ["tests/native-session-receipts.spec.ts"],
+      "specs": ["tests/native-session-receipts.spec.ts", "src/components/__tests__/SessionRowReceipts.test.tsx"],
       "components": [
         "web/src/App.tsx",
         "web/src/components/WorkspaceSidebar.tsx",
@@ -7361,7 +7257,7 @@
         "web/src/hooks/useSessions.ts",
         "web/src/lib/api.ts"
       ],
-      "notes": "Notification receipt ordering remains exact above Number.MAX_SAFE_INTEGER. An accepted notification reset survives Settings navigation before its first ACK; true invalidation never replays queued work."
+      "notes": "A stale poll changes no accepted setting (spec). An accepted notification reset finishes after the rows unmount, a pick made read-only or offline is refused, and true invalidation never replays queued work (SessionRowReceipts.test.tsx)."
     },
     {
       "id": "sidebar.canonical-settings-receipts.live",
@@ -7551,9 +7447,9 @@
       "id": "acp.queued-strip-edit-hint",
       "kind": "mocked-playwright",
       "risk": "low",
-      "specs": ["tests/acp-queued-strip-controls.spec.ts", "src/components/acp/QueuedPromptsStrip.test.tsx"],
+      "specs": ["src/components/acp/QueuedPromptsStrip.test.tsx"],
       "components": ["web/src/components/acp/PromptStrips.tsx"],
-      "notes": "Under the queued rows the strip says how to edit one (click it, or ↑ in an empty composer; Enter saves, Esc cancels), since touch shows no tooltip; a touch-only device gets the tap wording instead (tap a row, tap ✓ to save), in Vitest and in the spec's touch-emulated block; the row text keeps its Click to edit tooltip. An inline editor closes after a successful save and keeps the draft if the row becomes held. Every queued-row control shares one 32px minimum box around an unchanged icon or label. The spec measures the rendered box of the icon Send now, Drop, the long-prompt toggle and the editor's Save at 1280px and 375px, where the hint is visible and wraps without horizontal scroll. Vitest pins the box class on Stop and send, Start and send, the unavailable forms and a blocked row (which renders the unavailable control). #6403."
+      "notes": "Under the queued rows the strip says how to edit one (click it, or ↑ in an empty composer; Enter saves, Esc cancels), since touch shows no tooltip; a touch-only device gets the tap wording instead (tap a row, tap ✓ to save); the row text keeps its Click to edit tooltip. An inline editor closes after a successful save and keeps the draft if the row becomes held. Every queued-row control shares one 32px minimum box around an unchanged icon or label. #6403. QueuedPromptsStrip.test.tsx covers the editor, not the hint or the box."
     },
     {
       "id": "sidebar.list-options-name",

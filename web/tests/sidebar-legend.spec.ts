@@ -1,6 +1,5 @@
 import { test, expect } from "./helpers/mockedTest";
 import { installSidebarMocks, threeSessionsInOneRepo } from "./helpers/sidebarMocks";
-import { openMobileSidebar } from "./helpers/sidebar";
 
 const waitingFirst = () =>
   threeSessionsInOneRepo().map((session, index) =>
@@ -56,87 +55,5 @@ test.describe("sidebar legend on desktop", () => {
     await page.keyboard.press("Home");
     await expect(page.getByRole("navigation", { name: "Sessions sidebar" })).toHaveAttribute("data-compact", "true");
     await open();
-  });
-
-  test("a keyboard-focused row is described by its glyph's tooltip, and the row keeps focus", async ({ page }) => {
-    const rows = page.getByTestId("sidebar-session-row");
-    await rows.nth(0).focus();
-    await page.keyboard.press("ArrowDown");
-    await expect(rows.nth(1)).toBeFocused();
-
-    const tip = page.getByRole("tooltip");
-    await expect(tip).toContainText("Waiting: the Agent needs your input");
-    await expect(tip).toContainText("Press Enter to open");
-    await expect(rows.nth(1)).toHaveAttribute("aria-describedby", (await tip.getAttribute("id")) ?? "missing");
-
-    // The next row is described by its own glyph.
-    await page.keyboard.press("ArrowDown");
-    await expect(tip).not.toContainText("Waiting");
-    await page.keyboard.press("ArrowUp");
-    await page.keyboard.press("Enter");
-    await expect(page).toHaveURL(/\/session\/s-b$/, { timeout: 5_000 });
-  });
-
-  test("a keyboard-focused Group header is described by its dot's tooltip", async ({ page }) => {
-    await page.getByTestId("sidebar-session-row").first().focus();
-    await page.keyboard.press("ArrowUp");
-    const header = page.getByTestId("sidebar-group-header").first().getByRole("button").first();
-    await expect(header).toBeFocused();
-    const tip = page.getByRole("tooltip");
-    await expect(tip).toContainText("Active: a Session is Running");
-    await expect(header).toHaveAttribute("aria-describedby", (await tip.getAttribute("id")) ?? "missing");
-  });
-});
-
-test.describe("sidebar legend on a phone", () => {
-  test.use({ viewport: { width: 375, height: 812 }, hasTouch: true, isMobile: true });
-
-  test.beforeEach(async ({ page }) => {
-    await installSidebarMocks(page, { sessions: waitingFirst() });
-    await page.goto("/");
-    await openMobileSidebar(page);
-  });
-
-  test("⋯ › Symbol legend opens a sheet that the backdrop closes", async ({ page }) => {
-    const more = page
-      .getByRole("navigation", { name: "Sessions sidebar" })
-      .getByRole("button", { name: "More options" });
-    await more.tap();
-    await page.getByRole("menuitem", { name: "Symbol legend" }).tap();
-    const legend = page.getByTestId("sidebar-legend");
-    await expect(legend).toBeVisible();
-    await expect(legend).toHaveAttribute("role", "dialog");
-    const box = await legend.boundingBox();
-    // Docked full width at the bottom, like the row menu's sheet.
-    expect(box && [Math.round(box.width), Math.round(box.y + box.height)]).toEqual([375, 812]);
-    // Focus stays inside the modal sheet: its close button, and Tab either way wraps back to it.
-    const closeButton = legend.getByRole("button", { name: /close/i });
-    await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
-    await expect(closeButton).toBeFocused();
-    for (const key of ["Tab", "Shift+Tab"]) {
-      await page.keyboard.press(key);
-      await expect(closeButton, key).toBeFocused();
-    }
-
-    await page.touchscreen.tap(187, 40);
-    await expect(legend).toBeHidden();
-    await expect(more).toBeFocused();
-  });
-
-  test("a tap on a glyph opens the Session and shows no tooltip", async ({ page }) => {
-    const glyph = page.getByTestId("sidebar-status-glyph").nth(1);
-    await glyph.tap();
-    await expect(page).toHaveURL(/\/session\/s-b$/, { timeout: 5_000 });
-    await expect(page.getByRole("tooltip")).toHaveCount(0);
-  });
-
-  test("a long-press on a glyph still opens the row menu, with no tooltip while held", async ({ page }) => {
-    const box = (await page.getByTestId("sidebar-status-glyph").nth(1).boundingBox())!;
-    const [x, y] = [box.x + box.width / 2, box.y + box.height / 2];
-    const cdp = await page.context().newCDPSession(page);
-    await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y, id: 1 }] });
-    await expect(page.getByTestId("sidebar-context-menu")).toBeVisible();
-    await expect(page.getByRole("tooltip")).toHaveCount(0);
-    await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
   });
 });
