@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test, { after } from "node:test";
-import { fileKey, perFile, throwIfAborted } from "../src/fileQueue.ts";
+import { serializeMutation, throwIfAborted } from "../src/fileQueue.ts";
 
 const roots: string[] = [];
 
@@ -17,55 +17,33 @@ after(() => {
   for (const root of roots) fs.rmSync(root, { recursive: true, force: true });
 });
 
-test("aliases of one file share a queue key", () => {
-  const dir = tempDir();
-  const file = path.join(dir, "a.txt");
-  fs.writeFileSync(file, "x");
-  const hard = path.join(dir, "hard.txt");
-  fs.linkSync(file, hard);
-  const symlink = path.join(dir, "sym.txt");
-  fs.symlinkSync(file, symlink);
-
-  assert.equal(fileKey(hard), fileKey(file));
-  assert.equal(fileKey(symlink), fileKey(file));
-});
-
-test("a new file keys by its resolved parent directory", () => {
-  const dir = tempDir();
-  const real = path.join(dir, "real");
-  fs.mkdirSync(real);
-  const link = path.join(dir, "link");
-  fs.symlinkSync(real, link);
-
-  assert.equal(
-    fileKey(path.join(link, "new.txt")),
-    fileKey(path.join(real, "new.txt")),
-  );
-});
-
-test("queued tasks for two spellings of one file run in order", async () => {
-  const dir = tempDir();
-  const file = path.join(dir, "a.txt");
-  fs.writeFileSync(file, "x");
-  const alias = path.join(dir, "alias.txt");
-  fs.linkSync(file, alias);
+test("mutations run in order for a host path and its mapped path", async () => {
   const order: string[] = [];
   let release: () => void = () => {};
   const gate = new Promise<void>((resolve) => {
     release = resolve;
   });
+  let started: () => void = () => {};
+  const firstStarted = new Promise<void>((resolve) => {
+    started = resolve;
+  });
 
-  const first = perFile(fileKey(file), async () => {
-    order.push("first-start");
+  const first = serializeMutation(async () => {
+    order.push("host-start");
+    started();
     await gate;
-    order.push("first-end");
+    order.push("host-end");
   });
-  const second = perFile(fileKey(alias), async () => {
-    order.push("second-start");
+  await firstStarted;
+  const second = serializeMutation(async () => {
+    order.push("mapped-start");
   });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(order, ["host-start"]);
   release();
   await Promise.all([first, second]);
-  assert.deepEqual(order, ["first-start", "first-end", "second-start"]);
+  assert.deepEqual(order, ["host-start", "host-end", "mapped-start"]);
 });
 
 test("a cancelled queued task does not touch the file", async () => {
@@ -78,10 +56,10 @@ test("a cancelled queued task does not touch the file", async () => {
     release = resolve;
   });
 
-  const first = perFile(fileKey(file), async () => {
+  const first = serializeMutation(async () => {
     await gate;
   });
-  const cancelled = perFile(fileKey(file), async () => {
+  const cancelled = serializeMutation(async () => {
     throwIfAborted(controller.signal);
     fs.writeFileSync(file, "after");
   });
@@ -90,4 +68,17 @@ test("a cancelled queued task does not touch the file", async () => {
   await first;
   await assert.rejects(cancelled, /cancelled/);
   assert.equal(fs.readFileSync(file, "utf8"), "before");
+});
+
+test("a failed mutation does not block the next one", async () => {
+  await assert.rejects(
+    serializeMutation(async () => {
+      throw new Error("failed");
+    }),
+    /failed/,
+  );
+  assert.equal(
+    await serializeMutation(async () => "next"),
+    "next",
+  );
 });

@@ -25,5 +25,5 @@ root itself, because ACP `fs/read_text_file` would refuse it, so a skill that
 points at its own `references/` files works.
 
 ```sh
-cd acp-worker/aoe-agent && npm test
+cd acp-worker/aoe-agent && npm ci && npm test
 ```

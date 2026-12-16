@@ -209,17 +209,20 @@ function parseScalar(raw: string[]): string | null {
   if (first.startsWith(">") || first.startsWith("|")) {
     const folded = first.startsWith(">");
     const lines = raw.slice(1).map((line) => line.trim());
-    while (lines.length > 0 && lines[lines.length - 1].length === 0) lines.pop();
-    while (lines.length > 0 && lines[0].length === 0) lines.shift();
+    let start = 0;
+    let end = lines.length;
+    while (start < end && lines[start].length === 0) start += 1;
+    while (end > start && lines[end - 1].length === 0) end -= 1;
+    const trimmed = lines.slice(start, end);
     const text = folded
-      ? lines
+      ? trimmed
           .reduce<string[]>((kept, line) => {
             if (line.length > 0) kept.push(line);
             else if (kept.length > 0) kept[kept.length - 1] += "\n";
             return kept;
           }, [])
           .join(" ")
-      : lines.join("\n");
+      : trimmed.join("\n");
     return text.trim().length === 0 ? null : text.trim();
   }
   // A plain value joins its continuation lines with spaces.

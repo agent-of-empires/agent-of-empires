@@ -1,55 +1,24 @@
 /**
- * Per-file serialization for tools that read-modify-write a path.
+ * Serialization for tools that read-modify-write a file.
  *
- * `Edit` reads a whole file and writes it back, so two calls for one file that
- * interleave lose the earlier write. ACP guards each `fs/*` request, not the
- * read-modify-write between them. `Write` takes the same queue: a full write
- * landing between an `Edit`'s read and its write would be overwritten.
+ * `Edit` reads a whole file and writes it back, so two mutations that
+ * interleave can lose the earlier write. Per-path keys cannot cover mapped
+ * sandbox paths (two spellings resolving to one host file) or a path whose
+ * identity changes when a write creates it, so `Write` and `Edit` share one
+ * queue instead.
  */
 
-import * as fs from "node:fs";
-import * as path from "node:path";
+/** The tail of the mutation queue; each task waits for the previous one. */
+let tail: Promise<unknown> = Promise.resolve();
 
-/** One in-flight task per file, keyed by file identity. */
-const fileLocks = new Map<string, Promise<unknown>>();
-
-/**
- * The identity of the file a path names: the same inode when it exists (so
- * symlink, case and hard-link aliases share one queue), else the resolved
- * parent directory plus the basename.
- */
-export function fileKey(file: string): string {
-  const resolved = path.resolve(file);
-  try {
-    const stat = fs.statSync(resolved);
-    if (stat.ino !== 0 || stat.dev !== 0) {
-      return `inode:${stat.dev}:${stat.ino}`;
-    }
-  } catch {
-    // A new file has no inode yet; use its directory identity below.
-  }
-  try {
-    return `path:${path.join(fs.realpathSync(path.dirname(resolved)), path.basename(resolved))}`;
-  } catch {
-    return `path:${resolved}`;
-  }
+/** Run `task` after every earlier mutation has settled. */
+export async function serializeMutation<T>(task: () => Promise<T>): Promise<T> {
+  const current = tail.then(task);
+  tail = current.catch(() => undefined);
+  return current;
 }
 
 /** Stop a queued file operation whose turn is already cancelled. */
 export function throwIfAborted(signal: AbortSignal): void {
   if (signal.aborted) throw new Error("the turn was cancelled");
-}
-
-/**
- * Run `task` after any earlier task for the same key has settled.
- */
-export async function perFile<T>(key: string, task: () => Promise<T>): Promise<T> {
-  const previous = fileLocks.get(key) ?? Promise.resolve();
-  const current = previous.catch(() => undefined).then(task);
-  fileLocks.set(key, current);
-  try {
-    return await current;
-  } finally {
-    if (fileLocks.get(key) === current) fileLocks.delete(key);
-  }
 }

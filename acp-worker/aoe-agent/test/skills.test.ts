@@ -206,7 +206,7 @@ test("keeps blank lines in a literal description and joins a plain multiline one
   fs.mkdirSync(literal, { recursive: true });
   fs.writeFileSync(
     path.join(literal, "SKILL.md"),
-    "---\nname: literal\ndescription: |\n  First paragraph.\n\n  Second paragraph.\n---\nbody\n",
+    "---\nname: literal\ndescription: |\n\n  First paragraph.\n\n  Second paragraph.\n---\nbody\n",
   );
   writeSkill(
     root,

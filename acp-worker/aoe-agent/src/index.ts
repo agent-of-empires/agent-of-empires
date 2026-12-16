@@ -48,7 +48,7 @@ import {
   type StoredMessage,
   type TurnEvent,
 } from "./history.ts";
-import { fileKey, perFile, throwIfAborted } from "./fileQueue.ts";
+import { serializeMutation, throwIfAborted } from "./fileQueue.ts";
 
 interface SessionState {
   pendingPrompt: AbortController | null;
@@ -305,7 +305,8 @@ function buildTools(
   const skills = session.skills;
   return {
     Read: tool({
-      description: "Read a text file from the session's working directory.",
+      description:
+        "Read a text file from the session's working directory or from a skill directory.",
       inputSchema: z.object({
         path: z.string().describe("Absolute path to the file to read."),
       }),
@@ -326,7 +327,7 @@ function buildTools(
         content: z.string().describe("Full text content to write."),
       }),
       execute: ({ path: target, content }) =>
-        perFile(fileKey(target), async () => {
+        serializeMutation(async () => {
           throwIfAborted(signal);
           await call("fs/write_text_file", () =>
             client.request("fs/write_text_file", {
@@ -353,7 +354,7 @@ function buildTools(
           .describe("Replace every occurrence instead of requiring a unique one."),
       }),
       execute: ({ path: target, old_string, new_string, replace_all }) =>
-        perFile(fileKey(target), async () => {
+        serializeMutation(async () => {
           // The read may wait behind another Edit, so check again before
           // touching the disk: a cancelled turn must not change a file.
           throwIfAborted(signal);
