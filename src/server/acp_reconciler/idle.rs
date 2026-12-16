@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::{is_resumable, query_store, resolve_per_profile, AppState};
+use crate::acp::supervisor::Observed;
 use crate::session::Instance;
 
 /// The idle threshold is hours, so the batched activity query runs coarsely.
@@ -266,11 +267,11 @@ pub(super) async fn reap_idle_workers(state: &Arc<AppState>) {
         if idle_secs == 0 {
             continue;
         }
-        // Only a running epoch; the lease and admission count pin the stop to the
+        // Only a running epoch; the lease, admission count and seq pin the stop to the
         // worker and activity observed here.
         if let Some(lease) = state.acp_supervisor.running_lease(&id) {
-            let admissions = lease.admissions();
-            live.push((id, profile, idle_secs, lease, admissions));
+            let seen = (lease.admissions(), state.acp_supervisor.latest_seq(&id));
+            live.push((id, profile, idle_secs, lease, seen));
         }
     }
     if live.is_empty() {
@@ -288,7 +289,7 @@ pub(super) async fn reap_idle_workers(state: &Arc<AppState>) {
         }
     };
     let now_ms = crate::time::Timestamp::now().as_millis();
-    for (id, profile, idle_secs, lease, admissions) in live {
+    for (id, profile, idle_secs, lease, (admissions, latest_seq)) in live {
         // A resume is activity: its prompt is recorded only after the worker is ready.
         let last_ms = latest.get(&id).map(|&ms| ms.max(lease.idle_baseline_ms()));
         if !should_auto_stop(now_ms, last_ms, idle_secs, false) {
@@ -318,9 +319,14 @@ pub(super) async fn reap_idle_workers(state: &Arc<AppState>) {
             tracing::warn!(target: "acp.supervisor", session = %id, "idle-reap persist failed; leaving worker alive");
             continue;
         }
+        let observed = Observed {
+            lease: &lease,
+            admissions,
+            latest_seq: Some(latest_seq),
+        };
         match state
             .acp_supervisor
-            .shutdown_idle(&id, Some((&lease, admissions)))
+            .shutdown_idle(&id, Some(observed))
             .await
         {
             Ok(()) | Err(crate::acp::supervisor::SupervisorError::UnknownSession(_)) => {
@@ -532,6 +538,11 @@ mod tests {
             assert_eq!(sup.worker_state(id).await == before, !reaped, "{worker:?}");
         }
 
+        let seen = |lease, admissions| Observed {
+            lease,
+            admissions,
+            latest_seq: None,
+        };
         // An epoch replaced after the reaper observed it is not stopped.
         let id = "respawned-session";
         let (_home, state, _project) = super::super::test_fixtures::test_state(id);
@@ -540,7 +551,7 @@ mod tests {
         let observed = sup.running_lease(id).unwrap();
         sup.test_respawn_worker(id).await;
         assert!(matches!(
-            sup.shutdown_idle(id, Some((&observed, observed.admissions())))
+            sup.shutdown_idle(id, Some(seen(&observed, observed.admissions())))
                 .await,
             Err(crate::acp::supervisor::SupervisorError::Superseded(_))
         ));
@@ -555,10 +566,60 @@ mod tests {
         let admissions = observed.admissions();
         sup.publish_user_prompt(id, "hello".into()).await;
         assert!(matches!(
-            sup.shutdown_idle(id, Some((&observed, admissions))).await,
+            sup.shutdown_idle(id, Some(seen(&observed, admissions)))
+                .await,
             Err(crate::acp::supervisor::SupervisorError::Superseded(_))
         ));
         assert_eq!(sup.worker_state(id).await, Running);
+    }
+
+    /// The worker looks idle to every probe, then arms a monitor before the stop is claimed.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_wait_armed_after_the_probe_voids_the_idle_stop() {
+        let id = "arming-session";
+        let (_home, state, _project) = super::super::test_fixtures::test_state(id);
+        let app_dir = crate::session::get_app_dir().unwrap();
+        std::fs::write(
+            app_dir.join("config.toml"),
+            "[acp]\nauto_stop_idle_secs = 60\n",
+        )
+        .unwrap();
+        let stale_ms = Timestamp::now().as_millis() - 3_600_000;
+        let done = crate::acp::state::test_support::stopped("end_turn");
+        state
+            .acp_event_store
+            .record_at(id, 1, &done, stale_ms)
+            .unwrap();
+        let sup = &state.acp_supervisor;
+        sup.observe_stored_seq(id, 1);
+        sup.test_insert_worker(id).await;
+        sup.running_lease(id)
+            .unwrap()
+            .test_backdate_idle_baseline(stale_ms);
+
+        // The reaper's first write to the rows comes after its probes, so a reader parks it there.
+        let rows = state.instances.read().await;
+        let reaper = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move { reap_idle_workers(&state).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while state.instances.try_read().is_ok() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the reaper decides to stop the worker");
+        assert!(sup.publish_if_seq(id, &Event::untracked_wait(), 1));
+        drop(rows);
+        reaper.await.unwrap();
+
+        assert_eq!(
+            sup.worker_state(id).await,
+            crate::daemon::AcpWorkerState::Running
+        );
+        assert!(!state.instances.read().await[0].is_idle_dormant());
     }
 
     /// One log: a child running past the root's `Stopped` keeps the row busy and

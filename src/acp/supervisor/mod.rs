@@ -34,7 +34,7 @@ use super::state::{AcpSessionId, Event};
 use crate::daemon::{AcpWorkerStart, AcpWorkerStartKind, AcpWorkerState};
 use crate::session::SandboxInfo;
 use teardown::OrphanStops;
-pub(crate) use teardown::{RetirementResources, RetirementTarget};
+pub(crate) use teardown::{Observed, RetirementResources, RetirementTarget};
 
 pub(crate) use agents::{
     apply_agent_command_override, command_override_for_spawn, Classified, SessionAgent,
