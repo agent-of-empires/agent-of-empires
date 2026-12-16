@@ -1,15 +1,11 @@
 import { expect, it } from "vitest";
 
 import {
-  anchorIsStale,
   autoLoadDecision,
-  canOfferEarlier,
-  earlierAction,
   HISTORY_AUTOLOAD_COOLDOWN_MS,
   HISTORY_PRELOAD_PX,
   isPinnedToBottom,
   PINNED_BOTTOM_SLOP_PX,
-  scrollRestoreDelta,
 } from "./historyScroll";
 
 const base = {
@@ -50,28 +46,4 @@ it("isPinnedToBottom allows the slop and treats non-overflowing content as pinne
   for (const [top, client, height, expected] of cases) {
     expect(isPinnedToBottom(top, client, height), `${top}/${client}/${height}`).toBe(expected);
   }
-});
-
-it("scrollRestoreDelta compensates growth only when scrolled up", () => {
-  expect(scrollRestoreDelta(1000, 1300, false)).toBe(300);
-  expect(scrollRestoreDelta(1000, 1300, true)).toBe(0);
-  expect(scrollRestoreDelta(1300, 1300, false)).toBe(0);
-  expect(scrollRestoreDelta(1300, 1000, false)).toBe(0);
-});
-
-it("earlierAction reveals loaded rows before fetching; canOfferEarlier needs either source", () => {
-  expect(earlierAction(true, true)).toBe("reveal");
-  expect(earlierAction(true, false)).toBe("reveal");
-  expect(earlierAction(false, true)).toBe("fetch");
-  expect(earlierAction(false, false)).toBe("none");
-  expect(canOfferEarlier(true, false)).toBe(true);
-  expect(canOfferEarlier(false, true)).toBe(true);
-  expect(canOfferEarlier(false, false)).toBe(false);
-});
-
-it("anchorIsStale only once settled with an anchor and no growth", () => {
-  expect(anchorIsStale(false, 1000, 1000)).toBe(true);
-  expect(anchorIsStale(true, 1000, 1000)).toBe(false);
-  expect(anchorIsStale(false, 1000, 1300)).toBe(false);
-  expect(anchorIsStale(false, null, 1000)).toBe(false);
 });

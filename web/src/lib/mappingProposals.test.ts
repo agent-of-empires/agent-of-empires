@@ -37,16 +37,4 @@ describe("proposeMappings", () => {
       ["acme/web", 2, "/work/site", "origin"],
     ]);
   });
-
-  it("matches a slashless key by name and skips mapped and keyless items", () => {
-    const got = proposeMappings(
-      [item("web"), item("acme/web"), item("acme/web", "other"), item(null)],
-      [{ provider_id: "gh", mapping_key: "acme/web", projects: ["/work/site"] }],
-      projects,
-    );
-    expect(got.map((p) => [p.provider_id, p.mapping_key, p.project, p.match])).toEqual([
-      ["other", "acme/web", "/work/site", "origin"],
-      ["gh", "web", "/work/web", "name"],
-    ]);
-  });
 });

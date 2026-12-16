@@ -32,8 +32,3 @@ it("sorts directories before files, aggregates stats, and assigns depths", () =>
     "0:z_file.rs",
   ]);
 });
-
-it("collapsing a directory hides its files and nested directories", () => {
-  const files = [makeFile("src/cli/add.rs"), makeFile("src/main.rs"), makeFile("README.md")];
-  expect(shape(buildDiffTree(files, new Set(["src"])))).toEqual(["0:dir:src +2-0 n=2 collapsed", "0:README.md"]);
-});

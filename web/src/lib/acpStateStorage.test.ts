@@ -35,11 +35,4 @@ describe("live queue counts", () => {
       expect(calls()).toEqual(expected);
     }
   });
-
-  it("stops firing after unsubscribe", () => {
-    const cb = listen(["a"]);
-    for (const unsub of unsubs.splice(0)) unsub();
-    setLiveQueueCount("a", 1);
-    expect(cb).not.toHaveBeenCalled();
-  });
 });

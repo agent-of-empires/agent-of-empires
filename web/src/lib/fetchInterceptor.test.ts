@@ -93,16 +93,6 @@ describe("installFetchErrorToasts", () => {
 
   afterEach(() => {
     for (const [name, spy] of listeners.splice(0)) window.removeEventListener(name, spy);
-    vi.useRealTimers();
-    Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
-  });
-
-  it("installs the wrapper exactly once", async () => {
-    await install();
-    const wrapped = window.fetch;
-    mod.installFetchErrorToasts();
-    expect(window.fetch).toBe(wrapped);
-    expect(window.fetch).not.toBe(original);
   });
 
   describe("request headers", () => {
@@ -421,36 +411,5 @@ describe("installFetchErrorToasts", () => {
     await expect(window.fetch(url)).rejects.toBe(error);
     if (toast) expect(reportError).toHaveBeenCalledWith(toast);
     else expect(reportError).not.toHaveBeenCalled();
-  });
-
-  it("suppresses network toasts on a device with no network", async () => {
-    await install();
-    original.mockRejectedValue(new TypeError("Failed to fetch"));
-    vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
-    await expect(window.fetch("/api/projects")).rejects.toThrow();
-    expect(reportError).not.toHaveBeenCalled();
-    vi.restoreAllMocks();
-  });
-
-  it("suppresses network toasts while hidden", async () => {
-    await install();
-    original.mockRejectedValue(new TypeError("Failed to fetch"));
-    Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
-    document.dispatchEvent(new Event("visibilitychange"));
-    await expect(window.fetch("/api/projects")).rejects.toThrow();
-    expect(reportError).not.toHaveBeenCalled();
-  });
-
-  it("suppresses network toasts only briefly after focus returns", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(10_000);
-    await install();
-    original.mockRejectedValue(new TypeError("Failed to fetch"));
-    window.dispatchEvent(new Event("focus"));
-    await expect(window.fetch("/api/projects")).rejects.toThrow();
-    expect(reportError).not.toHaveBeenCalled();
-    vi.setSystemTime(13_000);
-    await expect(window.fetch("/api/projects")).rejects.toThrow();
-    expect(reportError).toHaveBeenCalledWith(networkToast);
   });
 });

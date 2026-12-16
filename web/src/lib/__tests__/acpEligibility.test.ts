@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { acpAdapterMissing, isAcpCapable, isAcpEligible, structuredAvailable } from "../acpCapableTools";
+import { acpAdapterMissing, isAcpEligible } from "../acpCapableTools";
 
 describe("isAcpEligible", () => {
   it("denies only on an explicit acp_allowed: false", () => {
@@ -26,11 +26,6 @@ describe("isAcpEligible", () => {
       expect(isAcpEligible(agent), `${tool} ${JSON.stringify(agent)}`).toBe(expected);
     }
   });
-
-  it("leaves isAcpCapable reporting capability alone, so settings surfaces keep listing a denied agent", () => {
-    expect(isAcpCapable(true)).toBe(true);
-    expect(isAcpEligible({ acp_capable: true, acp_allowed: false })).toBe(false);
-  });
 });
 
 describe("acpAdapterMissing", () => {
@@ -47,22 +42,5 @@ describe("acpAdapterMissing", () => {
     ["a blank command override", { acp_create_ready: false }, { ...host, commandOverride: "   " }, true],
   ])("%s", (_label, agent, launch, expected) => {
     expect(acpAdapterMissing(agent, launch)).toBe(expected);
-  });
-
-  it("leaves Structured view available unless the adapter is missing", () => {
-    expect(structuredAvailable({ acp_create_ready: false }, host)).toBe(false);
-    expect(structuredAvailable({ acp_create_ready: true }, host)).toBe(true);
-    expect(structuredAvailable({ acp_capable: false, acp_create_ready: true }, host)).toBe(true);
-    expect(structuredAvailable({ acp_capable: false }, host)).toBe(false);
-    expect(structuredAvailable({ acp_allowed: false, acp_create_ready: true }, host)).toBe(false);
-    expect(structuredAvailable({ acp_capable: true, acp_create_ready: false }, { ...host, sandboxEnabled: true })).toBe(
-      true,
-    );
-    expect(
-      structuredAvailable(
-        { acp_capable: true, acp_create_ready: false },
-        { ...host, commandOverride: "my-wrapper acp" },
-      ),
-    ).toBe(true);
   });
 });

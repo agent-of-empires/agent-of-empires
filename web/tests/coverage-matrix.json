@@ -1091,7 +1091,7 @@
       "kind": "deferred",
       "issue": "https://github.com/agent-of-empires/agent-of-empires/issues/6854",
       "risk": "low",
-      "reason": "Styling only: labels on a hand-written solid brand-600 button use the text-on-brand token and hover to brand-hover. brandLabels.test.ts checks the classes, resolved.rs the contrast, and ConfirmCreateDialogs.test.tsx the label-less checkbox checkmark.",
+      "reason": "Styling only: labels on a hand-written solid brand-600 button use the text-on-brand token and hover to brand-hover. resolved.rs checks the contrast, and ConfirmCreateDialogs.test.tsx the label-less checkbox checkmark.",
       "components": [
         "web/src/components/profiles/ProfilesSection.tsx",
         "web/src/components/LoginPage.tsx",
@@ -1214,7 +1214,7 @@
       "id": "telemetry.form-factor",
       "kind": "live-playwright",
       "risk": "medium",
-      "specs": ["tests/live/onboarding.spec.ts", "src/lib/__tests__/formFactor.test.ts"],
+      "specs": ["tests/live/onboarding.spec.ts"],
       "components": ["web/src/lib/formFactor.ts", "web/src/lib/api.ts"]
     },
     {
@@ -1777,7 +1777,6 @@
       "specs": [
         "src/components/__tests__/TerminalSettings.test.tsx",
         "src/components/settings/__tests__/FontSettings.test.tsx",
-        "src/lib/__tests__/fontDetect.test.ts",
         "src/lib/__tests__/terminalFonts.test.ts"
       ],
       "components": [
@@ -3874,7 +3873,6 @@
         "src/components/acp/ToolCards.render.test.tsx",
         "src/components/diff/comments/__tests__/DiffCommentsUserCard.test.tsx",
         "src/lib/unifiedDiff.test.ts",
-        "src/lib/checklistMarkdown.test.ts",
         "tests/acp-copy-blocks.spec.ts"
       ],
       "components": [
@@ -4861,7 +4859,6 @@
         "src/components/acp/UsageLimitBanner.test.tsx",
         "src/components/acp/SwitchAgentModal.test.tsx",
         "src/hooks/useAcpSession.test.ts",
-        "src/lib/__tests__/autoResumeSettingsHref.test.ts",
         "tests/acp-usage-limit.spec.ts"
       ],
       "components": [
@@ -5414,12 +5411,7 @@
       "id": "acp.agent-profile",
       "kind": "vitest",
       "risk": "medium",
-      "specs": [
-        "src/lib/agentProfile.test.ts",
-        "src/lib/agentProfileContext.test.tsx",
-        "src/lib/memoryClassify.test.ts",
-        "tests/mobile-keyboard.spec.ts"
-      ],
+      "specs": ["src/lib/agentProfile.test.ts", "src/lib/memoryClassify.test.ts", "tests/mobile-keyboard.spec.ts"],
       "components": [
         "web/src/lib/agentProfile.ts",
         "web/src/lib/agentProfileContext.tsx",

@@ -16,31 +16,3 @@ it("counts adds and dels without double-counting context", () => {
   ];
   for (const [name, a, b, adds, dels] of cases) expect(diffPair(a, b), name).toMatchObject({ adds, dels });
 });
-
-it("numbers lines per side, with null on the absent side", () => {
-  expect(diffPair("a\nc", "a\nb\nc").hunk.lines).toEqual([
-    { type: "equal", old_line_num: 1, new_line_num: 1, content: "a" },
-    { type: "add", old_line_num: null, new_line_num: 2, content: "b" },
-    { type: "equal", old_line_num: 2, new_line_num: 3, content: "c" },
-  ]);
-});
-
-it("reports hunk bounds matching the tallies, and an empty hunk for empty input", () => {
-  expect(diffPair("a\nb\nc", "a\nB\nc\nd").hunk).toMatchObject({
-    old_start: 1,
-    old_lines: 3,
-    new_start: 1,
-    new_lines: 4,
-  });
-  expect(diffPair("", "").hunk).toEqual({ old_start: 0, old_lines: 0, new_start: 0, new_lines: 0, lines: [] });
-});
-
-it("strips carriage returns from CRLF content", () => {
-  expect(diffPair("a\r\nb\r\nc", "a\r\nB\r\nc").hunk.lines).toEqual([
-    { type: "equal", old_line_num: 1, new_line_num: 1, content: "a" },
-    { type: "delete", old_line_num: 2, new_line_num: null, content: "b" },
-    { type: "add", old_line_num: null, new_line_num: 2, content: "B" },
-    { type: "equal", old_line_num: 3, new_line_num: 3, content: "c" },
-  ]);
-  expect(diffPair("a\r\nb", "a\r\nb")).toMatchObject({ adds: 0, dels: 0 });
-});

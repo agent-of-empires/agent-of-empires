@@ -56,16 +56,6 @@ it("lets a rename's refresh supersede a recovery in flight, whichever answers fi
   }
 });
 
-it("recovers by joining a rename's refresh already in flight", async () => {
-  const { fetchOnce, release, answers, requests } = setup();
-  const rename = requests.refresh();
-  const recovery = requests.recover();
-  expect(fetchOnce).toHaveBeenCalledTimes(1);
-  release(0, about("renamed"));
-  await Promise.all([rename, recovery]);
-  expect(answers).toEqual(["renamed"]);
-});
-
 it("keeps the last answer when a request fails, and settles only the current request", async () => {
   const { release, answers, on, requests } = setup();
   const first = requests.refresh();

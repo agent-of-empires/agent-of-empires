@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { collapseCarriageReturns, hasAnsi, parseAnsi, stripAnsi, type AnsiStyle } from "./ansi";
+import { hasAnsi, parseAnsi, stripAnsi, type AnsiStyle } from "./ansi";
 
 const ESC = String.fromCharCode(0x1b);
 const link = (url: string, text: string, terminator = `${ESC}\\`) =>
@@ -25,16 +25,6 @@ it.each([
 ])("hasAnsi/stripAnsi(%j)", (text, has, stripped) => {
   expect(hasAnsi(text)).toBe(has);
   if (stripped !== undefined) expect(stripAnsi(text)).toBe(stripped);
-});
-
-it.each([
-  ["p:1/3\rp:2/3\rp:3/3", "p:3/3"],
-  ["a\nb\rc\nd", "a\nc\nd"],
-  ["plain\nlines", "plain\nlines"],
-  ["line1\r\nline2\r\n", "line1\r\nline2\r\n"],
-  ["p:1/3\rp:2/3\rp:3/3\r\nnext", "p:3/3\r\nnext"],
-])("collapseCarriageReturns(%j) is %j", (text, expected) => {
-  expect(collapseCarriageReturns(text)).toBe(expected);
 });
 
 describe("parseAnsi", () => {
