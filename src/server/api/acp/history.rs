@@ -1524,6 +1524,8 @@ done
             .collect();
         let fold = folded(&retained);
         let (state, id) = state_with_log(&log);
+        let (today, today_id) = state_with_log(&log);
+        set_stored_groupings(&today, "UPDATE acp_events SET transcript_grouping = NULL");
         assert!(
             state
                 .acp_event_store
@@ -1534,8 +1536,15 @@ done
             "the later progress row deletes seq {deleted_seq}"
         );
         for (cursor, limit) in page_requests(head) {
+            let context = format!("{cursor:?} limit {limit:?}");
             let rows = rows_page(&state, &id, cursor, limit).await;
-            assert_follows_fold(&rows, &fold, &format!("{cursor:?} limit {limit:?}"));
+            let expected = rows_page(&today, &today_id, cursor, limit).await;
+            assert_follows_fold(&rows, &fold, &context);
+            assert_eq!(
+                without_grouping(&rows),
+                without_grouping(&expected),
+                "{context}"
+            );
         }
         let (_, shallow) =
             rows_page_and_rows_read(&state, &id, Cursor::Since(shallow_since), Some(1)).await;
