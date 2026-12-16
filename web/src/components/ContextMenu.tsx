@@ -152,6 +152,7 @@ export function ContextMenu({
 export function MenuItem({
   onClick,
   testId,
+  ariaLabel,
   icon,
   indent = false,
   danger = false,
@@ -169,6 +170,8 @@ export function MenuItem({
 }: {
   onClick: (e: MouseEvent<HTMLButtonElement>) => void;
   testId?: string;
+  /** Where the visible text leaves out what an icon shows. */
+  ariaLabel?: string;
   icon?: ReactNode;
   indent?: boolean;
   /** For an item that removes or stops something. */
@@ -200,6 +203,7 @@ export function MenuItem({
       type="button"
       onClick={disabledBy ? undefined : onClick}
       data-testid={testId}
+      aria-label={ariaLabel}
       role={role}
       aria-checked={checked}
       disabled={disabled}

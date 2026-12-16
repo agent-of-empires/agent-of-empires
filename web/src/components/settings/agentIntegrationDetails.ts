@@ -79,6 +79,7 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
     if (launch.oneshot_flag) flags.push(`oneshot ${launch.oneshot_flag}`);
     if (launch.instruction_flag) flags.push(`instruction ${launch.instruction_flag}`);
     if (launch.model_flag) flags.push(`model ${launch.model_flag}`);
+    if (launch.oneshot_flag_takes_prompt) flags.push("oneshot flag takes the prompt");
     if (launch.yolo) {
       flags.push(
         launch.yolo.kind === "flag"

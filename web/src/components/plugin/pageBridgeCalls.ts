@@ -7,7 +7,7 @@ import {
   setSessionArchive,
   trashSession,
 } from "../../lib/api";
-import { BridgeRefusal, type BridgeCall } from "../../lib/pluginBridge";
+import { BridgeRefusal, type BridgeCall, type PageTabs } from "../../lib/pluginBridge";
 import { openExternalHref } from "../../lib/pluginHref";
 import type { SessionMenuRequest } from "./PluginSessionMenu";
 
@@ -18,6 +18,7 @@ export interface PageHost {
   openSession: (id: string, newTab: boolean) => void;
   /** Resolves with the picked page item's id, or null. */
   openMenu: (request: Omit<MenuArgs, "source">) => Promise<string | null>;
+  setTabs: (tabs: PageTabs) => void;
 }
 
 export async function runCall(call: BridgeCall, pluginId: string, host: PageHost): Promise<unknown> {
@@ -49,6 +50,9 @@ export async function runCall(call: BridgeCall, pluginId: string, host: PageHost
       return null;
     case "openUrl":
       return { opened: openExternalHref(call.url) };
+    case "header.tabs":
+      host.setTabs({ tabs: call.tabs, selected: call.selected });
+      return null;
     // Null, not the session row, which is wider than the summary sessions.list hands a page.
     case "session.archive":
       await requireListed(pluginId, call.sessionId);

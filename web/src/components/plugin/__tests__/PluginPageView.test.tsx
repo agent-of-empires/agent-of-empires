@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginPage } from "../../../lib/api";
 import type { ResolvedTheme } from "../../../lib/theme";
@@ -114,9 +114,9 @@ function fakePort() {
   return { port, request };
 }
 
-async function openFrame() {
+async function openFrame(ui: ReactNode = <Host />) {
   h.mint.mockResolvedValue(true);
-  const utils = view();
+  const utils = render(ui);
   const frame = (await screen.findByTestId("plugin-page-frame")) as HTMLIFrameElement;
   const win = frame.contentWindow!;
   // jsdom's MessageEvent rejects foreign ports, so attach the transferred port after construction.
@@ -158,8 +158,8 @@ afterEach(() => {
 
 let headerSlot: HTMLElement;
 
-async function readyFrame() {
-  const opened = await openFrame();
+async function readyFrame(ui?: ReactNode) {
+  const opened = await openFrame(ui);
   const channel = fakePort();
   await opened.send({ aoeBridge: 1, id: "r", method: "ready", params: { nonce: opened.nonce } }, [channel.port]);
   return { ...opened, ...channel };
@@ -418,6 +418,8 @@ describe("PluginPageView", () => {
         bridgeVersion: 1,
         link: null,
         inputBridge: true,
+        headerTabs: true,
+        inlineMedia: true,
       },
     });
     act(() => setResolvedTheme(darkTheme));
@@ -1015,5 +1017,175 @@ describe("PluginPageView", () => {
     expect(action).not.toHaveBeenCalled();
     drag.unmount();
     Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
+  });
+
+  describe("header tabs", () => {
+    const list = [
+      { id: "all", title: "All", icon: "layout-grid", count: 7 },
+      { id: "build", title: "Build desk", icon: "hammer", label: "Build desk, paused" },
+      { id: "manage", title: "Manage desks", icon: "settings-2", iconOnly: true },
+    ];
+    const ask = (tabs: unknown, selected: string | null = "all") => ({
+      aoeBridge: 1,
+      id: "t",
+      method: "header.tabs",
+      params: { tabs, selected },
+    });
+    const reply = (port: ReturnType<typeof fakePort>["port"]) =>
+      port.postMessage.mock.calls.map(([m]) => m).findLast((m) => m.id === "t");
+    const selectedTab = () => screen.getByRole("tab", { selected: true });
+
+    beforeEach(() => {
+      h.pages = [{ ...board, placement: "sidebar" }];
+    });
+
+    it("replace the title on a read-only dashboard, and an empty list brings it back", async () => {
+      const { port, request } = await readyFrame(<Host readOnly />);
+      expect(headerSlot.textContent).toContain("Board");
+      await request(ask(list));
+      expect(reply(port)).toEqual({ aoeBridge: 1, id: "t", result: null });
+      expect(within(headerSlot).getByRole("tablist", { name: "Board" })).toBeTruthy();
+      expect(screen.getAllByRole("tab").map((t) => t.getAttribute("aria-label"))).toEqual([
+        "All",
+        "Build desk, paused",
+        "Manage desks",
+      ]);
+      expect(selectedTab().textContent).toBe("All7");
+      expect(within(headerSlot).queryByTitle("Board")).toBeNull();
+      await request(ask([]));
+      expect(screen.queryByRole("tablist")).toBeNull();
+      expect(within(headerSlot).getByTitle("Board")).toBeTruthy();
+    });
+
+    it("stay as they were after a bad list", async () => {
+      const { port, request } = await readyFrame();
+      await request(ask(list));
+      await request(ask([{ id: "x" }]));
+      expect(reply(port)).toMatchObject({ error: { code: "invalid_params" } });
+      expect(screen.getAllByRole("tab")).toHaveLength(3);
+    });
+
+    it("tell the page of every pick, the selected one's too, and mark it at once", async () => {
+      const { port, request } = await readyFrame();
+      await request(ask(list));
+      fireEvent.click(screen.getByRole("tab", { name: "Build desk, paused" }));
+      expect(selectedTab().getAttribute("aria-label")).toBe("Build desk, paused");
+      fireEvent.click(selectedTab());
+      expect(pushes(port, "tab")).toEqual([{ id: "build" }, { id: "build" }]);
+      expect(h.action).not.toHaveBeenCalled();
+      // The page has the last word.
+      await request(ask(list, "gone"));
+      expect(screen.queryByRole("tab", { selected: true })).toBeNull();
+    });
+
+    it("move with the arrow keys, Home and End, from one tab stop", async () => {
+      const { port, request } = await readyFrame();
+      await request(ask(list));
+      selectedTab().focus();
+      for (const [key, id] of [
+        ["ArrowLeft", "manage"],
+        ["ArrowRight", "all"],
+        ["ArrowRight", "build"],
+        ["End", "manage"],
+        ["Home", "all"],
+      ]) {
+        fireEvent.keyDown(document.activeElement!, { key });
+        expect(pushes(port, "tab").at(-1)).toEqual({ id });
+        expect(document.activeElement).toBe(selectedTab());
+        expect(screen.getAllByRole("tab").filter((t) => t.tabIndex === 0)).toEqual([selectedTab()]);
+      }
+    });
+
+    it("draw a single tab as a heading, and a single tab beside an icon-only one as tabs", async () => {
+      const { request } = await readyFrame();
+      await request(ask([list[0]]));
+      expect(screen.queryByRole("tablist")).toBeNull();
+      expect(within(headerSlot).getByRole("heading", { level: 1 }).textContent).toBe("All7");
+      await request(ask([list[0], list[2]]));
+      expect(screen.getAllByRole("tab")).toHaveLength(2);
+    });
+
+    it("go when the page reloads itself, and an answer to the old channel does not bring them back", async () => {
+      const { frame, request } = await readyFrame();
+      fireEvent.load(frame);
+      await request(ask(list));
+      fireEvent.load(frame);
+      expect(screen.queryByRole("tablist")).toBeNull();
+      expect(within(headerSlot).getByTitle("Board")).toBeTruthy();
+      await request(ask(list));
+      expect(screen.queryByRole("tablist")).toBeNull();
+    });
+
+    it("bring a page hidden by a maximized session back before telling it", async () => {
+      const { port, request } = await readyFrame(<Host initial="s1" />);
+      await request(ask(list));
+      fireEvent.click(screen.getByRole("button", { name: "Maximize session" }));
+      expect(screen.getByRole("button", { name: "Restore split" })).toBeTruthy();
+      fireEvent.click(selectedTab());
+      expect(screen.getByRole("button", { name: "Maximize session" })).toBeTruthy();
+      expect(pushes(port, "tab")).toEqual([{ id: "all" }]);
+    });
+
+    it("keep icon-only tabs in a phone's menu, where a pick puts the tab in the bar", async () => {
+      h.wide = false;
+      const { port, request } = await readyFrame();
+      await request(ask(list));
+      expect(screen.getAllByRole("tab").map((t) => t.getAttribute("aria-label"))).toEqual([
+        "All",
+        "Build desk, paused",
+      ]);
+      fireEvent.click(screen.getByRole("button", { name: "1 more tab" }));
+      fireEvent.click(screen.getByRole("menuitem", { name: "Manage desks" }));
+      expect(screen.queryByRole("menu")).toBeNull();
+      expect(pushes(port, "tab")).toEqual([{ id: "manage" }]);
+      expect(selectedTab().textContent).toBe("Manage desks");
+      expect(document.activeElement).toBe(selectedTab());
+    });
+
+    it.each([
+      { control: "a menu item", role: "menuitem", name: "Manage desks", to: "Manage desks" },
+      { control: "the +N button", role: "button", name: "1 more tab", to: "All" },
+    ])("take the focus of $control that goes once every tab fits", async ({ role, name, to }) => {
+      h.wide = false;
+      const { request, rerender } = await readyFrame();
+      await request(ask(list));
+      fireEvent.click(screen.getByRole("button", { name: "1 more tab" }));
+      screen.getByRole(role, { name }).focus();
+      h.wide = true;
+      rerender(<Host />);
+      expect(screen.queryByRole("button", { name: "1 more tab" })).toBeNull();
+      expect(document.activeElement).toBe(screen.getByRole("tab", { name: to }));
+    });
+
+    it("keep their focus when the bar moves to the page's own row and back, and take none from elsewhere", async () => {
+      h.pages = [board];
+      const { request, rerender, frame } = await readyFrame();
+      await request(ask(list));
+      const move = (wide: boolean) => {
+        h.wide = wide;
+        act(() => setHeaderPageSlot(wide ? headerSlot : null));
+        rerender(<Host />);
+        expect(headerSlot.contains(selectedTab())).toBe(wide);
+      };
+      selectedTab().focus();
+      for (const wide of [false, true]) {
+        move(wide);
+        expect(document.activeElement).toBe(selectedTab());
+      }
+      frame.focus();
+      for (const wide of [false, true]) {
+        move(wide);
+        expect(document.activeElement).toBe(frame);
+      }
+    });
+
+    it("leave focus alone when the page takes them away and asks again", async () => {
+      const { request } = await readyFrame();
+      await request(ask(list));
+      selectedTab().focus();
+      await request(ask([]));
+      await request(ask(list));
+      expect(document.activeElement).toBe(document.body);
+    });
   });
 });

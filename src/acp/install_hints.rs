@@ -58,6 +58,8 @@ pub fn env_allowlist_for(binary: &str) -> &'static [&'static str] {
             "OTARI_BASE_URL",
             // Per-turn model-step budget (`stepBudget.ts`); not a credential.
             "AOE_AGENT_MAX_STEPS",
+            // Skills roots (`skills.ts`); a host path, so sandboxed launches drop it.
+            "AOE_AGENT_SKILLS_DIR",
         ],
         // Verified from codex-acp 1.3.0 (dist, `readApiKeyFromEnv`): it takes
         // CODEX_API_KEY first, then OPENAI_API_KEY.
@@ -184,6 +186,7 @@ mod tests {
                     "OPENAI_API_KEY",
                     "OPENAI_BASE_URL",
                     "AOE_AGENT_MAX_STEPS",
+                    "AOE_AGENT_SKILLS_DIR",
                 ],
             ),
         ];

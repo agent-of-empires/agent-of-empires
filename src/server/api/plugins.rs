@@ -197,7 +197,8 @@ pub async fn serve_plugin_icon(
 /// origin even on a direct visit, not only inside the dashboard's iframe.
 const PLUGIN_PAGE_CSP: &str = "sandbox allow-scripts allow-downloads; default-src 'none'; \
     script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; \
-    connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'";
+    media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'; \
+    frame-ancestors 'self'";
 
 const BRIDGE_SCRIPT_PATH: &str = "/plugin-page-bridge.js";
 
@@ -2655,8 +2656,8 @@ while not (p/'finish').exists():
             (
                 "/page",
                 "sandbox allow-scripts allow-downloads; default-src 'none'; script-src 'unsafe-inline'; \
-                 style-src 'unsafe-inline'; img-src data: blob:; connect-src 'none'; \
-                 form-action 'none'; base-uri 'none'; frame-ancestors 'self'",
+                 style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; \
+                 connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'",
                 "SAMEORIGIN",
             ),
             ("/other", crate::server::access::CSP, "DENY"),

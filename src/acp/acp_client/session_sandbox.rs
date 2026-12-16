@@ -590,7 +590,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn build_sandbox_docker_argv_applies_env_allowlist() {
-        const HOST_ONLY: [&str; 7] = [
+        const HOST_ONLY: [&str; 8] = [
             "CLAUDE_CONFIG_DIR",
             "CODEX_HOME",
             "GOOGLE_APPLICATION_CREDENTIALS",
@@ -598,6 +598,7 @@ mod tests {
             "AWS_SHARED_CREDENTIALS_FILE",
             "AWS_WEB_IDENTITY_TOKEN_FILE",
             "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+            "AOE_AGENT_SKILLS_DIR",
         ];
         let mut env: Vec<(&str, &str)> = HOST_ONLY.iter().map(|k| (*k, "/host/path")).collect();
         env.extend([

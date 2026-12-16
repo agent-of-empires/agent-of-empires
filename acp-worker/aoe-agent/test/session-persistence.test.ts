@@ -92,6 +92,8 @@ test(
         AOE_AGENT_MODEL: "claude-test",
         ANTHROPIC_API_KEY: "isolated-test",
         ANTHROPIC_BASE_URL: providerUrl,
+        // Keep discovery off the user's own skills directory.
+        AOE_AGENT_SKILLS_DIR: join(dir, "skills"),
       };
       delete env.AOE_ARTIFACT_DIR;
       if (artifactDir !== null) env.AOE_ARTIFACT_DIR = artifactDir;
