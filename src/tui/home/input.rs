@@ -8098,13 +8098,24 @@ impl HomeView {
                 return;
             }
             self.session_dialog_target = self.selected_dialog_target();
-            self.permission_response_dialog =
-                Some(crate::tui::dialogs::PermissionResponseDialog::structured(
+            let dialog = match (approval.retry, approval.accepted_decision.as_deref()) {
+                (true, Some(accepted)) => {
+                    crate::tui::dialogs::PermissionResponseDialog::structured_retry(
+                        &title,
+                        &approval.tool_name,
+                        &approval.target,
+                        approval.destructive,
+                        accepted,
+                    )
+                }
+                _ => crate::tui::dialogs::PermissionResponseDialog::structured(
                     &title,
                     &approval.tool_name,
                     &approval.target,
                     approval.destructive,
-                ));
+                ),
+            };
+            self.permission_response_dialog = Some(dialog);
             self.pending_permission_response = Some(PermissionResponseTarget::Structured {
                 session_id: id,
                 nonce: approval.nonce,
@@ -8127,18 +8138,34 @@ impl HomeView {
                         allow_always,
                         ..
                     } => {
+                        let retry = self
+                            .integration_pending_approvals
+                            .get(&id)
+                            .and_then(|approvals| approvals.first())
+                            .filter(|approval| approval.retry)
+                            .and_then(|approval| approval.accepted_decision.as_deref());
                         self.pending_permission_response =
                             Some(PermissionResponseTarget::Integration {
                                 session_id: id,
                                 snapshot,
                             });
-                        self.permission_response_dialog = Some(
-                            crate::tui::dialogs::PermissionResponseDialog::integration(
-                                &title,
-                                &prompt_title,
-                                allow_always,
-                            ),
-                        );
+                        let dialog = match retry {
+                            Some(accepted) => {
+                                crate::tui::dialogs::PermissionResponseDialog::integration_retry(
+                                    &title,
+                                    &prompt_title,
+                                    accepted,
+                                )
+                            }
+                            None => {
+                                crate::tui::dialogs::PermissionResponseDialog::integration(
+                                    &title,
+                                    &prompt_title,
+                                    allow_always,
+                                )
+                            }
+                        };
+                        self.permission_response_dialog = Some(dialog);
                     }
                     prompt @ aoe_plugin_api::agent_integration::AgentIntegrationPrompt::Question {
                         ..

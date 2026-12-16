@@ -299,6 +299,7 @@ impl HomeView {
                 .as_ref()
                 .is_some_and(|config| config.app_state.used_system_health),
             structured_pending_approvals: HashMap::new(),
+            integration_pending_approvals: HashMap::new(),
             structured_approval_poller: crate::tui::approval_poller::StructuredApprovalPoller::new(
             ),
             session_feed: crate::tui::session_feed::SessionFeed::new(),
