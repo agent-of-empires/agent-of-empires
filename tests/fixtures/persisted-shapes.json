@@ -1,5 +1,5 @@
 {
-  "current_version": 81,
+  "current_version": 82,
   "types": {
     "AppStateConfig": {
       "archived_section_collapsed": "boolean",

@@ -11,6 +11,7 @@ pub(crate) mod read_stats;
 mod replay;
 mod search;
 mod transcript_checkpoint;
+pub(crate) mod transcript_grouping;
 mod turns;
 mod wakeups;
 
@@ -234,6 +235,10 @@ impl EventStore {
         )
         .context("create background-agent probe index")?;
         identity::install(&mut conn)?;
+        transcript_grouping::ensure_schema(&conn)?;
+        if max_events_per_session != 0 {
+            transcript_grouping::clear(&conn)?;
+        }
         account_limits::ensure_schema(&conn).context("create account limits table")?;
         checkpoint::ensure_schema(&conn).context("create control checkpoint table")?;
         transcript_checkpoint::ensure_schema(&conn)
@@ -532,6 +537,9 @@ impl EventStore {
             if let Event::WorkflowRunProgress { run_id, .. } = event {
                 replace_run_progress(&tx, &self.schema, session_id, run_id)?;
             }
+            if self.max_events_per_session == 0 {
+                transcript_grouping::record(&tx, session_id, seq, event)?;
+            }
         }
         tx.commit()?;
         self.bump_revision();
@@ -741,6 +749,10 @@ fn replace_run_progress(
     session_id: &str,
     run_id: &str,
 ) -> Result<()> {
+    let stateful = transcript_grouping::stored_states_to_delete(conn, session_id, run_id)?;
+    if conn.is_autocommit() {
+        anyhow::bail!("transaction ended while reading transcript grouping for {session_id}");
+    }
     conn.execute(
         &format!(
             "DELETE FROM {t} WHERE session_id = ?1
@@ -754,7 +766,7 @@ fn replace_run_progress(
         rusqlite::params![session_id, run_id],
     )
     .with_context(|| format!("replace progress of {run_id} for {session_id}"))?;
-    Ok(())
+    transcript_grouping::carry_over_deleted(conn, session_id, &stateful)
 }
 
 /// Deletes every `TurnStarted` past the retention cutoff except the newest,

@@ -2282,6 +2282,39 @@ pub(crate) mod test_support {
         }
     }
 
+    pub(crate) fn tool_started(id: &str) -> Event {
+        Event::ToolCallStarted {
+            tool_call: super::ToolCall {
+                prompt: None,
+                id: id.into(),
+                name: "Bash".into(),
+                kind: "execute".into(),
+                args_preview: "{}".into(),
+                started_at: crate::time::Timestamp::default(),
+                parent_tool_call_id: None,
+                memory_recall: None,
+                diffs: Vec::new(),
+            },
+        }
+    }
+
+    pub(crate) fn form_elicitation(tool_call_id: &str) -> Event {
+        Event::ElicitationRequested {
+            elicitation: crate::acp::elicitations::Elicitation {
+                nonce: crate::acp::approvals::Nonce("e-1".into()),
+                message: "Pick one".into(),
+                title: None,
+                description: None,
+                tool_call_id: Some(tool_call_id.into()),
+                kind: crate::acp::elicitations::ElicitationKind::Form {
+                    questions: Vec::new(),
+                },
+                requested_at: crate::time::Timestamp::default(),
+                resolved: None,
+            },
+        }
+    }
+
     /// Every field of a fold, with `updated_at` (the wall clock of the last
     /// apply) cleared.
     pub(crate) fn comparable(state: &super::AcpState) -> String {
