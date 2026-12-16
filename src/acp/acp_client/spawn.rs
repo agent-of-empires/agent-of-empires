@@ -205,6 +205,7 @@ pub(super) fn is_host_only_path_env(key: &str, declared: &[String]) -> bool {
             key,
             "CLAUDE_CONFIG_DIR"
                 | "CODEX_HOME"
+                | "AOE_AGENT_SKILLS_DIR"
                 | "GOOGLE_APPLICATION_CREDENTIALS"
                 | "AWS_CONFIG_FILE"
                 | "AWS_SHARED_CREDENTIALS_FILE"
@@ -1025,6 +1026,7 @@ mod tests {
             ("AOE_TOKEN", "daemon-secret"),
             ("LD_PRELOAD", "/tmp/evil.so"),
             ("CLAUDE_CONFIG_DIR", "/operator/claude"),
+            ("AOE_AGENT_SKILLS_DIR", "/host/skills"),
         ]);
         let reg = crate::acp::agent_registry::AgentRegistry::with_defaults();
         let mut config = env_test_spawn_config(tmp.path().to_path_buf());
@@ -1049,6 +1051,7 @@ mod tests {
                     ("ANTHROPIC_API_KEY", "sk-anthropic"),
                     ("OPENAI_API_KEY", "sk-openai"),
                     ("GOOGLE_GENERATIVE_AI_API_KEY", "ai-google"),
+                    ("AOE_AGENT_SKILLS_DIR", "/host/skills"),
                 ],
                 &["GEMINI_API_KEY"],
             ),

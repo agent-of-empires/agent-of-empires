@@ -633,6 +633,47 @@ fn send_keys_enter_delay_requires_api_22_and_caps_at_two_seconds() {
 }
 
 #[test]
+fn a_prompt_taking_oneshot_flag_requires_api_48_and_the_flag() {
+    let declaration = "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+                       [agent_integrations.launch]\noneshot_flag = \"-p\"\n\
+                       oneshot_flag_takes_prompt = true\n";
+    let takes_prompt = |manifest: &PluginManifest| {
+        let launch = manifest.agent_integrations[0].launch.as_ref();
+        launch.expect("declared").oneshot_flag_takes_prompt
+    };
+
+    let parsed = parse(48, declaration);
+    assert!(takes_prompt(&parsed));
+    let again = toml::to_string(&parsed).unwrap();
+    assert!(takes_prompt(
+        &PluginManifest::from_toml_str(&again).expect("round-trips")
+    ));
+    let plain = declaration.replace("oneshot_flag_takes_prompt = true\n", "");
+    let plain = parse(43, &plain);
+    assert!(!takes_prompt(&plain));
+    assert!(!toml::to_string(&plain).unwrap().contains("takes_prompt"));
+
+    for (version, declaration, want) in [
+        (
+            47,
+            declaration.to_owned(),
+            "oneshot_flag_takes_prompt requires api_version >= 48",
+        ),
+        (
+            48,
+            declaration.replace("oneshot_flag = \"-p\"\n", ""),
+            "oneshot_flag_takes_prompt requires oneshot_flag",
+        ),
+    ] {
+        let errors = invalid(version, &declaration);
+        assert!(
+            errors.iter().any(|error| error.contains(want)),
+            "{errors:?}"
+        );
+    }
+}
+
+#[test]
 fn ready_markers_require_api_31_and_reject_unusable_text() {
     let declaration = "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
                        [agent_integrations.launch]\n\
@@ -2134,6 +2175,15 @@ fn acp_declaration_rejects_bad_fields() {
             "{to}: {errors:?}"
         );
     }
+}
+
+#[test]
+fn session_transcript_provide_is_gated_on_v47() {
+    let body = "capabilities = [\"session.transcript.provide\"]\n";
+    let errors = invalid(46, body);
+    let want = "the session.transcript.provide capability requires api_version >= 47";
+    assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
+    parse(47, body);
 }
 
 #[test]

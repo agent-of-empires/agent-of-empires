@@ -4,6 +4,7 @@
 import { readFileSync } from "node:fs";
 import { test, expect } from "./helpers/mockedTest";
 import { mockStaticApis, mockSessionShellApis, openPanelsByDefault } from "./helpers/apiMocks";
+import { PLUGIN_PAGE_CSP as PAGE_CSP } from "./helpers/pluginPageCsp";
 import { mockSessionsList, sessionResponse } from "./helpers/sessions";
 import { installTerminalSpies, mockTerminalApis } from "./helpers/terminal-mocks";
 import { lastResizeCols } from "./helpers/liveTerminal";
@@ -20,11 +21,6 @@ const PAGE = {
 };
 
 const WRITE_PAGE = { ...PAGE, capabilities: ["session.read", "session.write"] };
-
-// The daemon's page policy (src/server/api/plugins.rs `PLUGIN_PAGE_CSP`).
-const PAGE_CSP =
-  "sandbox allow-scripts allow-downloads; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; " +
-  "img-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'";
 
 // Reports what the page could reach back to the dashboard.
 const FIXTURE = `<!doctype html><p>board fixture</p><button id="export">Export</button><script>
@@ -82,6 +78,33 @@ const { port1, port2 } = new MessageChannel();
 port1.onmessage = (e) => parent.postMessage({ kind: "other-reply", data: e.data }, "*");
 parent.postMessage({ aoeBridge: 1, id: 1, method: "ready", params: { nonce: location.hash.slice(1) } }, "*", [port2]);
 parent.postMessage({ kind: "other-sent" }, "*");
+</script>`;
+
+// 16 by 16 pixels, 0.6 seconds of VP9.
+const CLIP =
+  "GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAAH2EU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHGTbuMU6uEElTDZ1OsggEXTbuMU6uEHFO7a1OsggHg7AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmoCrXsYMPQkBNgIRMYXZmV0GETGF2ZkSJiECCwAAAAAAAFlSua8yuAQAAAAAAAEPXgQFzxYgAAAAAAAAAAZyBACK1nIN1bmSIgQCGhVZfVlA5g4EBI+ODhAvrwgDglLCBELqBEJqBAlWwiFW3gQJVuIECElTDZ9Rzc9FjwItjxYgAAAAAAAAAAWfInEWjh0VOQ09ERVJEh49MYXZjIGxpYnZweC12cDlnyKFFo4hEVVJBVElPTkSHkzAwOjAwOjAwLjYwMDAwMDAwMAAfQ7Z16+eBAKOsgQAAgIJJg0IAAPAA9gA4JBwYQgAAMHAAAEqn//uQgb///wgIP///+4mHAACjooEAyACGAECS8AElAAAMYAAAAMn//3ZU/////upB///eQACjlIEBkACGAECSnABKwAADIAAATcgAHFO7a5G7j7OBALeK94EB8YIBcPCBAw==";
+
+// Reports whether each source plays, and what the policy refused.
+const VIDEO_FIXTURE = `<!doctype html><p>video fixture</p><script>
+const clip = "data:video/webm;base64,${CLIP}";
+const blob = new Blob([Uint8Array.from(atob(clip.split(",")[1]), (c) => c.charCodeAt(0))], { type: "video/webm" });
+const refused = [];
+document.addEventListener("securitypolicyviolation", (e) => refused.push(e.effectiveDirective + " " + e.blockedURI));
+const play = (src) => new Promise((resolve) => {
+  const v = document.createElement("video");
+  v.muted = v.playsInline = true;
+  v.onended = () => resolve("played " + v.videoWidth + "x" + v.videoHeight);
+  v.onerror = () => resolve("failed");
+  v.src = src;
+  document.body.append(v);
+  v.play().catch(() => {});
+});
+(async () => {
+  const data = await play(clip);
+  const object = await play(URL.createObjectURL(blob));
+  const network = [await play("https://media.example/clip.webm"), await play(new URL("/plugin-clip.webm", location.href).href)];
+  parent.postMessage({ kind: "video", data, object, network, refused }, "*");
+})();
 </script>`;
 
 const theme = (name: string, appearance: "dark" | "light", bg: string) => ({
@@ -433,6 +456,27 @@ test.describe("Plugin pages (#4460)", () => {
     }
   });
 
+  test("the page plays data: and blob: video, and requests none from the network", async ({ page, baseURL }) => {
+    await mockApis(page, [PAGE]);
+    await page.route(`**${PAGE.url}`, (r) =>
+      r.fulfill({ contentType: "text/html", headers: { "content-security-policy": PAGE_CSP }, body: VIDEO_FIXTURE }),
+    );
+    const requested: string[] = [];
+    page.on("request", (r) => {
+      if (/^http.*clip\.webm$/.test(r.url())) requested.push(r.url());
+    });
+    await page.goto("/plugins/acme.kit/board");
+    await expect.poll(() => latestReport(page, "video")).toBeTruthy();
+    expect(await latestReport(page, "video")).toEqual({
+      kind: "video",
+      data: "played 16x16",
+      object: "played 16x16",
+      network: ["failed", "failed"],
+      refused: ["media-src https://media.example/clip.webm", `media-src ${baseURL}/plugin-clip.webm`],
+    });
+    expect(requested).toEqual([]);
+  });
+
   test("the page round-trips every bridge method and follows theme changes without reloading", async ({ page }) => {
     await mockApis(page, [WRITE_PAGE]);
     await page.route(`**${PAGE.url}`, (r) =>
@@ -471,6 +515,8 @@ test.describe("Plugin pages (#4460)", () => {
           bridgeVersion: 1,
           link: null,
           inputBridge: true,
+          headerTabs: true,
+          inlineMedia: true,
         },
       },
       { aoeBridge: 1, event: "theme", data: { appearance: "light", cssVars: { "--color-surface-900": "#ffffff" } } },
