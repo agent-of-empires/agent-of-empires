@@ -359,6 +359,38 @@ mod tests {
         }
     }
 
+    fn steering_capabilities(steering: bool) -> Event {
+        Event::PromptCapabilities {
+            image: false,
+            audio: false,
+            embedded_context: false,
+            load_session: None,
+            steering,
+        }
+    }
+
+    fn clear_stored_states(store: &EventStore) {
+        store
+            .hold_writer()
+            .execute("UPDATE acp_events SET transcript_grouping = NULL", [])
+            .unwrap();
+    }
+
+    fn record_more(store: &EventStore, log: &mut Vec<Event>, more: &[Event]) {
+        for event in more {
+            log.push(event.clone());
+            store.record(SESSION, log.len() as u64, event).unwrap();
+        }
+    }
+
+    fn recorded_seqs(store: &EventStore) -> Vec<u64> {
+        store
+            .replay_from(SESSION, 0)
+            .into_iter()
+            .map(|(seq, _)| seq)
+            .collect()
+    }
+
     fn record_log(store: &EventStore, log: &[Event]) {
         for (seq, event) in (1..).zip(log) {
             store.record(SESSION, seq, event).unwrap();
@@ -444,6 +476,12 @@ mod tests {
             stopped("end_turn"),
             prompt("three"),
             message("z", None),
+            steering_capabilities(true),
+            prompt("four"),
+            message("steered", None),
+            prompt("five"),
+            message("continued", None),
+            stopped("end_turn"),
         ];
         let store = EventStore::temporary_for_test(0).unwrap();
         record_log(&store, &log);
@@ -617,38 +655,196 @@ mod tests {
         assert_eq!(reopened.transcript_grouping_before(SESSION, 3), None);
     }
 
-    #[test]
-    fn a_failed_state_write_leaves_the_event_stored() {
-        let store = EventStore::temporary_for_test(0).unwrap();
-        store.record(SESSION, 1, &prompt("go")).unwrap();
-        let after_prompt = grouping_after(&numbered(&[prompt("go")]), 2);
-        assert_eq!(
-            store.transcript_grouping_before(SESSION, 2),
-            Some(after_prompt.clone())
-        );
+    struct RestartCase {
+        name: &'static str,
+        steering: Option<bool>,
+        turn_ended: bool,
+        stays_unindexed: bool,
+    }
 
+    #[test]
+    fn a_prompt_with_no_state_below_restarts_the_index_unless_a_steering_turn_is_running() {
+        let cases = [
+            RestartCase {
+                name: "steering and a running turn",
+                steering: Some(true),
+                turn_ended: false,
+                stays_unindexed: true,
+            },
+            RestartCase {
+                name: "steering and an ended turn",
+                steering: Some(true),
+                turn_ended: true,
+                stays_unindexed: false,
+            },
+            RestartCase {
+                name: "no steering and a running turn",
+                steering: Some(false),
+                turn_ended: false,
+                stays_unindexed: false,
+            },
+            RestartCase {
+                name: "no capabilities and a running turn",
+                steering: None,
+                turn_ended: false,
+                stays_unindexed: false,
+            },
+        ];
+        for case in cases {
+            let store = EventStore::temporary_for_test(0).unwrap();
+            let mut log: Vec<Event> = case
+                .steering
+                .map(steering_capabilities)
+                .into_iter()
+                .collect();
+            log.extend([prompt("one"), message("a", None)]);
+            if case.turn_ended {
+                log.push(stopped("end_turn"));
+            }
+            record_log(&store, &log);
+            clear_stored_states(&store);
+            assert_eq!(stored_seqs(&store), Vec::<u64>::new(), "{}", case.name);
+
+            record_more(&store, &mut log, &[prompt("two")]);
+            let prompt_seq = log.len() as u64;
+            if case.stays_unindexed {
+                assert_eq!(
+                    stored_seqs(&store),
+                    Vec::<u64>::new(),
+                    "{}: the prompt stays unindexed",
+                    case.name
+                );
+                assert_eq!(
+                    store.transcript_grouping_before(SESSION, prompt_seq + 1),
+                    None,
+                    "{}",
+                    case.name
+                );
+                record_more(
+                    &store,
+                    &mut log,
+                    &[message("b", None), stopped("end_turn"), prompt("three")],
+                );
+            }
+            let restart_seq = log.len() as u64;
+            assert_eq!(
+                stored_seqs(&store),
+                [restart_seq],
+                "{}: the index restarts at the prompt",
+                case.name
+            );
+            assert_eq!(
+                store.transcript_grouping_before(SESSION, restart_seq + 1),
+                Some(grouping_after(&numbered(&log), restart_seq + 1)),
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    fn fail_updates(store: &EventStore, when: &str) {
         store
             .hold_writer()
-            .execute_batch(
+            .execute_batch(&format!(
                 "CREATE TRIGGER fail_grouping_write BEFORE UPDATE OF transcript_grouping ON acp_events
-                 BEGIN SELECT RAISE(ABORT, 'x'); END",
-            )
+                 {when} BEGIN SELECT RAISE(ABORT, 'x'); END"
+            ))
             .unwrap();
+    }
+
+    #[test]
+    fn a_failed_state_write_marks_the_row_unknown_and_a_later_prompt_restarts_the_index() {
+        let store = EventStore::temporary_for_test(0).unwrap();
+        store.record(SESSION, 1, &prompt("go")).unwrap();
+        fail_updates(
+            &store,
+            r#"WHEN NEW.transcript_grouping NOT LIKE '%"g":null%'"#,
+        );
         store
             .record(SESSION, 2, &message("a", Some("m-1")))
             .unwrap();
 
-        let stored: Vec<u64> = store
-            .replay_from(SESSION, 0)
-            .into_iter()
-            .map(|(seq, _)| seq)
-            .collect();
-        assert_eq!(stored, [1, 2]);
+        assert_eq!(recorded_seqs(&store), [1, 2]);
+        assert!(
+            stored_seqs(&store).contains(&2),
+            "{:?}",
+            stored_seqs(&store)
+        );
+        assert_eq!(store.transcript_grouping_before(SESSION, 3), None);
+
+        store
+            .hold_writer()
+            .execute_batch("DROP TRIGGER fail_grouping_write")
+            .unwrap();
+        store.record(SESSION, 3, &prompt("two")).unwrap();
+        let log = [prompt("go"), message("a", Some("m-1")), prompt("two")];
+        assert_eq!(
+            store.transcript_grouping_before(SESSION, 4),
+            Some(grouping_after(&numbered(&log), 4))
+        );
+    }
+
+    #[test]
+    fn an_event_is_not_stored_when_its_state_cannot_be_marked_unknown() {
+        let store = EventStore::temporary_for_test(0).unwrap();
+        store.record(SESSION, 1, &prompt("go")).unwrap();
+        let after_prompt = grouping_after(&numbered(&[prompt("go")]), 2);
+        fail_updates(&store, "");
+
+        let result = store.record(SESSION, 2, &message("a", Some("m-1")));
+
+        assert!(result.is_err(), "the event was recorded without its state");
+        assert_eq!(recorded_seqs(&store), [1]);
         assert_eq!(stored_seqs(&store), [1]);
         assert_eq!(
             store.transcript_grouping_before(SESSION, 3),
             Some(after_prompt)
         );
+    }
+
+    fn store_with_a_stateful_progress_row() -> EventStore {
+        let store = EventStore::temporary_for_test(0).unwrap();
+        record_log(
+            &store,
+            &[prompt("go"), message("x", None), progress("run", 1)],
+        );
+        assert!(
+            stored_seqs(&store).contains(&3),
+            "the progress row must carry a state: {:?}",
+            stored_seqs(&store)
+        );
+        store
+    }
+
+    #[test]
+    fn a_failed_repair_of_a_replaced_progress_row_clears_every_stored_state() {
+        let store = store_with_a_stateful_progress_row();
+        fail_updates(&store, "WHEN NEW.transcript_grouping IS NOT NULL");
+
+        store.record(SESSION, 4, &progress("run", 2)).unwrap();
+
+        assert_eq!(recorded_seqs(&store), [1, 2, 4]);
+        assert_eq!(stored_seqs(&store), Vec::<u64>::new());
+        for lowest in 1..=5 {
+            assert_eq!(
+                store.transcript_grouping_before(SESSION, lowest),
+                None,
+                "lowest {lowest}"
+            );
+        }
+    }
+
+    #[test]
+    fn replacing_a_progress_row_rolls_back_when_the_stored_states_cannot_be_cleared() {
+        let store = store_with_a_stateful_progress_row();
+        let stored_before = stored_seqs(&store);
+        fail_updates(&store, "");
+
+        let result = store.record(SESSION, 4, &progress("run", 2));
+
+        assert!(result.is_err(), "the progress event was recorded");
+        assert_eq!(recorded_seqs(&store), [1, 2, 3]);
+        assert_eq!(stored_seqs(&store), stored_before);
     }
 
     struct DeleteCase {

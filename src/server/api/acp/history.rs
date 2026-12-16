@@ -1286,6 +1286,32 @@ done
             .collect()
     }
 
+    fn empty_output_ids(rows: &[TranscriptRow]) -> Vec<String> {
+        rows.iter()
+            .filter(|r| r.kind == TranscriptRowKind::EmptyOutput)
+            .map(|r| r.id.clone())
+            .collect()
+    }
+
+    fn without_empty_output(rows: &[TranscriptRow]) -> Vec<TranscriptRow> {
+        rows.iter()
+            .filter(|r| r.kind != TranscriptRowKind::EmptyOutput)
+            .cloned()
+            .collect()
+    }
+
+    fn page_seq_range(
+        cursor: Cursor,
+        limit: Option<u64>,
+        len: u64,
+    ) -> std::ops::RangeInclusive<u64> {
+        let limit = limit.unwrap_or(DEFAULT_REPLAY_PAGE as u64);
+        match cursor {
+            Cursor::Since(since) => since + 1..=(since + limit).min(len),
+            Cursor::Before(before) => before.saturating_sub(limit).max(1)..=(before - 1).min(len),
+        }
+    }
+
     fn assert_follows_fold(rows: &[TranscriptRow], fold: &TranscriptModel, context: &str) {
         for row in rows {
             let want = fold
@@ -1396,6 +1422,20 @@ done
                 Stored::Indexed,
             ),
             (
+                "prompt-only turns between answered ones",
+                vec![
+                    prompt("one"),
+                    stopped("end_turn"),
+                    prompt("two"),
+                    agent_message("x", a),
+                    stopped("end_turn"),
+                    prompt("three"),
+                    stopped("end_turn"),
+                    agent_message("y", b),
+                ],
+                Stored::Indexed,
+            ),
+            (
                 "run longer than a lookback batch",
                 long_run,
                 Stored::Indexed,
@@ -1458,10 +1498,20 @@ done
                     Stored::Indexed => {
                         assert_follows_fold(&rows, &fold, &context);
                         assert_eq!(
-                            without_grouping(&rows),
-                            without_grouping(&expected),
+                            without_grouping(&without_empty_output(&rows)),
+                            without_grouping(&without_empty_output(&expected)),
                             "{context}"
                         );
+                        let range = page_seq_range(cursor, limit, len);
+                        let fold_empty_outputs: Vec<String> = empty_output_ids(fold.rows())
+                            .into_iter()
+                            .filter(|id| {
+                                id.strip_prefix("empty-")
+                                    .and_then(|seq| seq.parse::<u64>().ok())
+                                    .is_some_and(|seq| range.contains(&seq))
+                            })
+                            .collect();
+                        assert_eq!(empty_output_ids(&rows), fold_empty_outputs, "{context}");
                     }
                     Stored::Corrupt => {
                         assert_eq!(without_clock(&rows), without_clock(&expected), "{context}")
@@ -1584,27 +1634,107 @@ done
     }
 
     #[tokio::test]
-    async fn a_page_starting_at_stopped_omits_the_empty_output_row_of_a_prompt_only_turn() {
-        let log = numbered(vec![
-            prompt("go"),
-            stopped("end_turn"),
-            agent_message("done", Some("m-1")),
-        ]);
-        let fold = folded(&log);
-        assert!(
-            fold.rows()
+    async fn a_page_starting_at_stopped_shows_the_empty_output_row_when_a_full_fold_does() {
+        let caps = |steering| Event::PromptCapabilities {
+            image: false,
+            audio: false,
+            embedded_context: false,
+            load_session: None,
+            steering,
+        };
+        let cases: Vec<(&str, Vec<Event>, bool)> = vec![
+            (
+                "stopped then an id-bearing chunk",
+                vec![
+                    prompt("go"),
+                    stopped("end_turn"),
+                    agent_message("done", Some("m-1")),
+                ],
+                true,
+            ),
+            (
+                "stopped then an id-less chunk",
+                vec![
+                    prompt("go"),
+                    stopped("end_turn"),
+                    agent_message("done", None),
+                ],
+                true,
+            ),
+            (
+                "stopped with nothing after",
+                vec![prompt("go"), stopped("end_turn")],
+                true,
+            ),
+            (
+                "stopped after a message",
+                vec![
+                    prompt("go"),
+                    agent_message("done", Some("m-1")),
+                    stopped("end_turn"),
+                ],
+                false,
+            ),
+            (
+                "stopped after a steered prompt that kept the output",
+                vec![
+                    prompt("go"),
+                    caps(true),
+                    prompt("again"),
+                    agent_message("done", Some("m-1")),
+                    prompt("steer"),
+                    stopped("end_turn"),
+                ],
+                false,
+            ),
+            (
+                "stopped after a prompt that reset the output",
+                vec![
+                    prompt("go"),
+                    caps(false),
+                    prompt("again"),
+                    agent_message("done", Some("m-1")),
+                    prompt("again"),
+                    stopped("end_turn"),
+                ],
+                true,
+            ),
+        ];
+        for (label, events, expected) in cases {
+            let log = numbered(events);
+            let len = log.len() as u64;
+            let fold = folded(&log);
+            let stopped_seq = log
                 .iter()
-                .any(|r| r.kind == TranscriptRowKind::EmptyOutput),
-            "a fold of the whole log shows the empty output row"
-        );
-        let (state, id) = state_with_log(&log);
-        let rows = rows_page(&state, &id, Cursor::Since(1), None).await;
-        assert_eq!(
-            rows.iter().map(|r| r.kind).collect::<Vec<_>>(),
-            [TranscriptRowKind::Message],
-            "{rows:?}"
-        );
-        assert_follows_fold(&rows, &fold, "page at Stopped");
+                .find(|(_, e)| matches!(e, Event::Stopped { .. }))
+                .map(|(seq, _)| *seq)
+                .expect("a stopped event");
+            let want = if expected {
+                vec![format!("empty-{stopped_seq}")]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(
+                empty_output_ids(fold.rows()),
+                want,
+                "{label}: the fold of the whole log"
+            );
+            let (state, id) = state_with_log(&log);
+            let requests = [Some(1), Some(2), None]
+                .into_iter()
+                .map(|limit| (Cursor::Since(stopped_seq - 1), limit))
+                .chain([(Cursor::Before(stopped_seq + 1), Some(1))]);
+            for (cursor, limit) in requests {
+                let context = format!("{label}: {cursor:?} limit {limit:?}");
+                let rows = rows_page(&state, &id, cursor, limit).await;
+                assert!(
+                    page_seq_range(cursor, limit, len).contains(&stopped_seq),
+                    "{context}"
+                );
+                assert_eq!(empty_output_ids(&rows), want, "{context}");
+                assert_follows_fold(&rows, &fold, &context);
+            }
+        }
     }
 
     #[test]
