@@ -2301,6 +2301,29 @@ export interface QueueAttachmentUpload {
 
 const stringList = (value: unknown) => (Array.isArray(value) ? value : []);
 
+type QueueWriteOutcome = "accepted" | "refused" | "unconfirmed";
+
+async function queueWrite<T>(
+  sessionId: string,
+  init: RequestInit,
+  read: (response: Response) => T | Promise<T> | undefined,
+): Promise<T | "unconfirmed" | "refused"> {
+  try {
+    const response = await fetch(queuePath(sessionId), init);
+    const result = read(response);
+    if (result !== undefined) return await result;
+    if (
+      (response.status >= 400 && response.status < 500 && response.status !== 408) ||
+      (response.status === 500 && response.headers.get("AoE-Error-Code") === "queue_clear_not_saved")
+    ) {
+      return "refused";
+    }
+  } catch {
+    // The request may have reached the Daemon.
+  }
+  return "unconfirmed";
+}
+
 /** Enqueue a prompt server-side (POST /queue). `id` is the client-minted stable
  *  id so a retry returns the existing row or its durable outcome. */
 export async function enqueueServerPrompt(
@@ -2311,31 +2334,38 @@ export async function enqueueServerPrompt(
     originDevice?: string;
     attachments?: QueueAttachmentUpload[];
   },
-): Promise<ServerQueuedPrompt | { id: string; delivered?: true; cleared?: true; delivery_unknown?: true } | null> {
-  return fetchJson(
-    queuePath(sessionId),
-    jsonInit(
-      "POST",
-      {
-        id: prompt.id,
-        text: prompt.text,
-        origin_device: prompt.originDevice,
-        attachments: (prompt.attachments ?? []).map((a) => ({
-          kind: a.kind,
-          mime_type: a.mimeType,
-          data: a.dataB64,
-          name: a.name,
-        })),
-      },
-      { "X-Aoe-Prompt-Origin": "dashboard" },
-    ),
+  signal?: AbortSignal,
+) {
+  const request = jsonInit(
+    "POST",
+    {
+      id: prompt.id,
+      text: prompt.text,
+      origin_device: prompt.originDevice,
+      attachments: (prompt.attachments ?? []).map((a) => ({
+        kind: a.kind,
+        mime_type: a.mimeType,
+        data: a.dataB64,
+        name: a.name,
+      })),
+    },
+    { "X-Aoe-Prompt-Origin": "dashboard" },
+  );
+  request.signal = signal;
+  return queueWrite<ServerQueuedPrompt | { id: string; delivered?: true; cleared?: true; delivery_unknown?: true }>(
+    sessionId,
+    request,
+    (response) => (response.status === 200 ? response.json() : undefined),
   );
 }
 
 /** The session's server queue, ordered by `seq` (GET /queue), or `null` when the request fails or
  *  the body isn't an array, so a failure is never mistaken for an empty queue. */
 export async function listServerQueue(sessionId: string): Promise<ServerQueuedPrompt[] | null> {
-  const rows = await fetchJson<ServerQueuedPrompt[]>(queuePath(sessionId));
+  const rows = await fetchJson<ServerQueuedPrompt[]>(queuePath(sessionId), {
+    cache: "no-store",
+    signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
+  });
   return Array.isArray(rows) ? rows : null;
 }
 
@@ -2360,16 +2390,25 @@ export async function removeServerQueuedPrompt(sessionId: string, promptId: stri
   return fetchOk(queuePath(sessionId, promptId), { method: "DELETE" });
 }
 
-/** Drop the whole server queue for a session (DELETE /queue). */
-export async function clearServerQueue(sessionId: string): Promise<"cleared" | "rejected" | "uncertain"> {
-  try {
-    const res = await fetch(queuePath(sessionId), { method: "DELETE" });
-    if (res.status === 204) return "cleared";
-    if (res.status >= 400 && res.status < 500 && res.status !== 408) return "rejected";
-  } catch {
-    // The request may have reached the daemon.
-  }
-  return "uncertain";
+/** Retry an unconfirmed Clear once with its original scope. */
+export async function clearServerQueue(
+  sessionId: string,
+  ids: readonly string[],
+): Promise<QueueWriteOutcome | "unsupported"> {
+  // Legacy Daemons implement unscoped DELETE on this URL. Never fall back to it.
+  const request = jsonInit("PATCH", { remove_ids: ids });
+  const sendClear = () =>
+    queueWrite<"accepted" | "unsupported">(
+      sessionId,
+      { ...request, signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS) },
+      (response) => {
+        if (response.status === 405) return "unsupported";
+        if (response.status === 204) return "accepted";
+      },
+    );
+  const first = await sendClear();
+  if (first !== "unconfirmed") return first;
+  return (await sendClear()) === "accepted" ? "accepted" : "unconfirmed";
 }
 
 // --- Acp install agent (Tier 2 of #2109) ---

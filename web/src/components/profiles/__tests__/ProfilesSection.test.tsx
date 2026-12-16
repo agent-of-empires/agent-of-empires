@@ -1396,6 +1396,31 @@ describe("ProfilesSection", () => {
     expect(api.getByRole("button", { name: "Rename qa" }), "qa stays selected").toBeTruthy();
   });
 
+  it("deletes another Profile on a wide screen while the first delete is out", async () => {
+    wide();
+    // ops keeps the list on screen once work and qa are gone.
+    const ops = { name: "ops", is_default: false, description: "" };
+    profileList = [...TWO_PROFILES, { name: "qa", is_default: false, description: "" }, ops];
+    const del = hold("/api/profiles/work", "DELETE");
+    const api = await mountAndSelectWork();
+    fireEvent.click(api.getByRole("button", { name: "Delete" }));
+    fireEvent.click(api.getByRole("button", { name: "Delete work" }));
+    await expectBody("/api/profiles/work", "DELETE");
+    fireEvent.click(within(profilesGroup(api)).getByRole("button", { name: "qa" }));
+    await waitFor(() => api.getByRole("button", { name: "Rename qa" }));
+    fireEvent.click(api.getByRole("button", { name: "Delete" }));
+    profileList = [TWO_PROFILES[0], ops];
+    fireEvent.click(api.getByRole("button", { name: "Delete qa" }));
+    await expectBody("/api/profiles/qa", "DELETE");
+    await act(async () => del.release());
+    await waitFor(() => {
+      expect(within(profilesGroup(api)).queryByRole("button", { name: "qa" })).toBeNull();
+      expect(within(profilesGroup(api)).queryByRole("button", { name: /^work/ })).toBeNull();
+    });
+    expect(calls("/api/profiles/work", "DELETE")).toHaveLength(1);
+    expect(api.queryByText(/Couldn't delete/)).toBeNull();
+  });
+
   it("opens a Profile once on a phone when it is tapped twice while a save holds the pick", async () => {
     profileList = [...TWO_PROFILES, { name: "qa", is_default: false, description: "" }];
     let release: () => void = () => {};

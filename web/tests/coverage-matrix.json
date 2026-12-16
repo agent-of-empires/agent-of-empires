@@ -2021,7 +2021,7 @@
         "web/src/components/profiles/refusedDrafts.ts",
         "web/src/components/settings/ProfileSelector.tsx"
       ],
-      "notes": "Saves and Profile actions that finish late: a click right after the Description field shows still saves or waits for its text; a refusal landing after the page came back shows on the field it reaches, unless the user typed since; a deleted Profile's field sends nothing when it goes; the banner a refused description raised clears once Try again saves it; a delete confirmation closes when Back or Forward shows another Profile; an action's navigation is dropped if Back or Forward moved off its entry or the page unmounted meanwhile, though its change still lands, while the page's own navigation, which lands a commit after the state it goes with, doesn't cancel a click made in between; a refusal landing between a field's render and its watch is shown, and a newer one replaces what a field opened with until the user types there, as a newer commit does, so the older text is never resent over it; a newer action on the page cancels an older one's navigation, so a double tap on a phone opens one history entry, a create doesn't open its Profile over one picked meanwhile and a delete doesn't step back off one picked meanwhile; a hidden field kept with older refused text resends nothing once a newer save commits; a save's result counts only while no newer save for that Profile has started, from any mount, and a field mounted later waits on a save still out before a rename or delete goes on; Try again is off while an action has the field locked; a create or rename from the Settings picker lets the page keep refusals for that name again; and Profile names are matched as own keys, so one named constructor is like any other."
+      "notes": "Saves and Profile actions that finish late: a click right after the Description field shows still saves or waits for its text; a refusal landing after the page came back shows on the field it reaches, unless the user typed since; a deleted Profile's field sends nothing when it goes; the banner a refused description raised clears once Try again saves it; a delete confirmation closes when Back or Forward shows another Profile; an action's navigation is dropped if Back or Forward moved off its entry or the page unmounted meanwhile, though its change still lands, while the page's own navigation, which lands a commit after the state it goes with, doesn't cancel a click made in between; a refusal landing between a field's render and its watch is shown, and a newer one replaces what a field opened with until the user types there, as a newer commit does, so the older text is never resent over it; a repeat of an action on the same Profile while it is out is ignored, though another action or Profile still goes; a newer action on the page cancels an older one's navigation, so a double tap on a phone opens one history entry, a create doesn't open its Profile over one picked meanwhile and a delete doesn't step back off one picked meanwhile; a hidden field kept with older refused text resends nothing once a newer save commits; a save's result counts only while no newer save for that Profile has started, from any mount, and a field mounted later waits on a save still out before a rename or delete goes on; Try again is off while an action has the field locked; a create or rename from the Settings picker lets the page keep refusals for that name again; and Profile names are matched as own keys, so one named constructor is like any other."
     },
     {
       "id": "profiles.override",
@@ -5070,6 +5070,17 @@
       "components": ["web/src/components/acp/WrapToggle.tsx"]
     },
     {
+      "id": "acp.tool-payload",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": [
+        "src/lib/toolPayload.test.ts",
+        "src/components/acp/ToolCards.render.test.tsx",
+        "tests/acp-tool-payload.spec.ts"
+      ],
+      "components": ["web/src/components/acp/ToolPayload.tsx", "web/src/lib/toolPayload.ts"]
+    },
+    {
       "id": "acp.tool-run-folding",
       "kind": "mocked-playwright",
       "risk": "medium",
@@ -5143,7 +5154,7 @@
       "kind": "live-playwright",
       "risk": "high",
       "specs": ["tests/live/acp-prompt-idempotency.spec.ts"],
-      "notes": "#6722: A controlled proxy drops the reply after the Daemon accepts. Concurrent retries retain one edited queue row, and replay after drain never readds it. Direct sends and steers reach the fake ACP Agent once per ID, including a direct replay after Daemon restart. Drop and Clear suppress late enqueues across restart, and Send now still promotes the edited row. A malformed or contradictory reset reply or an Agent exit before replying holds the queue across restart. GET /queue marks the held row, Send now and edits are blocked, and dropping the marked row lets the follow-up drain. An explicit Agent refusal with the same numeric code as a runner failure leaves the ID retryable."
+      "notes": "#6722: A controlled proxy drops the reply after the Daemon accepts. Concurrent retries retain one edited queue row, and replay after drain never readds it. Direct sends and steers reach the fake ACP Agent once per ID, including a direct replay after Daemon restart. Drop (including before enqueue) and scoped Clear suppress late enqueues across restart, and Send now still promotes the edited row. A malformed or contradictory reset reply or an Agent exit before replying holds the queue across restart. GET /queue marks the held row, Send now and edits are blocked, and dropping the marked row lets the follow-up drain. An explicit Agent refusal with the same numeric code as a runner failure leaves the ID retryable."
     },
     {
       "id": "acp.queued-strip-tooltip",
@@ -5151,7 +5162,7 @@
       "risk": "low",
       "specs": ["tests/acp-queued-tooltip.spec.ts", "src/components/acp/QueuedPromptsStrip.test.tsx"],
       "components": ["web/src/components/acp/PromptStrips.tsx", "web/src/components/acp/StructuredView.tsx"],
-      "reason": "The queued-messages header is a keyboard-reachable Tooltip trigger, not a title, and says the Daemon holds the queue; a strip with an unconfirmed row says it isn't sent yet."
+      "reason": "Keyboard users can focus the queue header for a tooltip about Daemon-held and unconfirmed messages. Paused rows explain how to remove them individually and have no send action."
     },
     {
       "id": "acp.queue-send-now",
@@ -6341,9 +6352,17 @@
       "id": "acp.story.queue-clear-reconcile",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/hooks/useAcpSession.test.ts"],
-      "components": ["web/src/hooks/useAcpSession.ts"],
-      "notes": "Queue lists reconcile after Clear (#6279). Held rows stay visible until Clear all succeeds. Tests cover both admission paths, independent Session reads and sends, Clear deadlines, retiring old cached retries, and re-listing after manual recovery (#6602)."
+      "specs": ["src/hooks/useAcpSession.test.ts", "src/hooks/acpSession/stateCache.test.ts"],
+      "components": ["web/src/hooks/useAcpSession.ts", "web/src/hooks/acpSession/stateCache.ts"],
+      "notes": "Held rows stay visible until Clear succeeds. Clear includes selected IDs even when the enqueue is stalled or the queue list is unavailable. Only a confirmed Clear cancels the selected upload. On open and after a refused Clear, the dashboard lists remote rows after at most one replay deadline and reconciles again after slow replays finish. Attachment replays get extra upload time. The strip and sidebar count retain unselected rows during Clear. Clear resumes deferred prompts after a refusal or if browser storage cannot save their pause before the write. An unconfirmed Clear retries the same IDs. Its pause prevents replay after reload even if a stale tab's edit extends the draft's lifetime. A same-page reopen can use an already saved or restored pause if storage reads fail. A refused Clear releases only its own pause. Overlapping pauses and done marks continue to block replay in other tabs. A tab that missed a release while disconnected replays on reconnect, and a row paused again before its replay stays eligible for the next release (#7069)."
+    },
+    {
+      "id": "acp.story.queue-clear-visible-rows",
+      "kind": "live-playwright",
+      "risk": "high",
+      "specs": ["tests/live/acp-stories/queue.spec.ts"],
+      "components": ["web/src/components/acp/PromptStrips.tsx", "web/src/hooks/useAcpSession.ts", "web/src/lib/api.ts"],
+      "notes": "The phone queue offers Clear all when expanded and Clear 1 shown when collapsed. The collapsed action sends only the visible row ID and reveals the remaining row while waiting. A delayed Clear and its replay preserve the hidden row, a follow-up submitted after reopening, and the follow-up's attachment bytes. A second tab's delayed replay of a selected ID returns cleared without creating a row. A tab that skipped a paused message retries it without reopening when Clear is refused."
     },
     {
       "id": "acp.story.queue-clear-order",
@@ -6367,7 +6386,7 @@
         "web/src/components/acp/PromptStrips.tsx",
         "web/src/components/acp/StructuredView.tsx"
       ],
-      "notes": "A message sent while an earlier one is unanswered waits as a row in the queued strip, for at most 15 s plus about 5 s per MB of attachments (#6691)."
+      "notes": "A message sent while an earlier one is unanswered waits as a row in the queued strip, for at most 15 s plus about 5 s per MB of attachments (#6691). A hidden follow-up keeps its place without delaying Clear. Selected waiting rows stay cancelled even if the Daemon refuses the request."
     },
     {
       "id": "acp.story.queue-clear-composer",
@@ -6375,7 +6394,7 @@
       "risk": "high",
       "specs": ["tests/acp-queue-clear.spec.ts"],
       "components": ["web/src/components/acp/Composer.tsx", "web/src/components/acp/useComposerHooks.ts"],
-      "notes": "Clear works without Promise.withResolvers. Drafts and files survive the wait and reload. Resume leaves the draft for a manual send. Restoring a recalled draft leaves the command palette focused."
+      "notes": "Clear works without Promise.withResolvers. Other rows remain visible with editing and recall disabled until Clear settles. Drafts and files survive the wait and reload. Resume leaves the draft for a manual send. Restoring a recalled draft leaves the command palette focused."
     },
     {
       "id": "acp.story.queue-recall-arrow",
@@ -6416,7 +6435,8 @@
       "kind": "vitest",
       "risk": "low",
       "specs": ["src/components/acp/QueuedPromptsStrip.test.tsx", "src/components/acp/queuedPromptsLayout.test.ts"],
-      "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/PromptStrips.tsx"]
+      "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/PromptStrips.tsx"],
+      "notes": "When a full Daemon queue and local waiting rows exceed 200 messages, the expanded strip offers Clear first 200 and selects only those IDs. At 200 it still offers Clear all."
     },
     {
       "id": "acp.story.fold-failed-tool-card",
