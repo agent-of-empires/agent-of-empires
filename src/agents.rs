@@ -424,6 +424,8 @@ pub struct AgentDef<'a> {
     pub instruction_flag: Option<&'a str>,
     /// One argv token placed before the prompt; never contains a `{}` placeholder.
     pub oneshot_flag: Option<&'a str>,
+    /// A plugin's declaration that `oneshot_flag` takes the prompt as its value.
+    pub oneshot_flag_takes_prompt: bool,
     pub model_flag: Option<&'a str>,
     pub set_default_command: bool,
     pub detect_status: fn(&str) -> Status,
@@ -621,6 +623,7 @@ const fn agent(
         spans_agent_generations: false,
         instruction_flag: None,
         oneshot_flag: None,
+        oneshot_flag_takes_prompt: false,
         model_flag: None,
         set_default_command: false,
         detect_status: status_detection::detect_hook_only_status,
@@ -1039,10 +1042,11 @@ impl AgentDef<'_> {
         }
     }
 
-    /// Value-binding `-p` (copilot, gemini, kimi, vibe) takes the prompt as its value, so model
-    /// args must trail the prompt.
+    /// Value-binding `-p` (copilot, gemini, kimi, vibe, or as a plugin declares) takes the prompt as its
+    /// value, so model args must trail the prompt.
     pub fn oneshot_flag_binds_prompt(&self) -> bool {
-        matches!(self.name, "copilot" | "gemini" | "kimi" | "vibe")
+        self.oneshot_flag_takes_prompt
+            || matches!(self.name, "copilot" | "gemini" | "kimi" | "vibe")
     }
 
     /// Documented flag naming the agent's own session at launch. Gated by

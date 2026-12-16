@@ -1,0 +1,330 @@
+import { useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+
+import { countText } from "../../lib/countText";
+import type { PageTab, PageTabs as PageTabList } from "../../lib/pluginBridge";
+import { fitTabs, type TabWidth } from "../../lib/tabFit";
+import { DropdownMenu, MenuItem } from "../ContextMenu";
+import { PluginIdentityIcon } from "../settings/PluginIdentityIcon";
+import { useOutsideDismiss } from "../useOutsideDismiss";
+
+// The gaps `faceClass` and the bar draw: inside a tab, and between tabs.
+const GAPS = { wide: { face: 6, tab: 4 }, phone: { face: 4, tab: 0 } };
+const PHONE_TAB_W = 44;
+const MENU_W = 240;
+const MENU_MARGIN = 12;
+
+const COUNT = "shrink-0 font-mono text-[11px] md:text-meta tabular-nums text-text-dim";
+
+/** A phone's title pill, as TopBar draws a Session's. */
+const PILL = "rounded-full float-control";
+
+const faceClass = (compact: boolean) =>
+  `flex items-center justify-center px-2 text-[13px] md:text-body font-medium ${
+    compact ? "h-11 -my-px min-w-11 gap-1 rounded-full" : "h-8 gap-1.5 rounded-md"
+  }`;
+
+/** A tab's count and mark, nothing without either. */
+function Extras({ tab: { count, mark } }: { tab: PageTab }) {
+  return (
+    <>
+      {!!count && <span className={COUNT}>{countText(count)}</span>}
+      {mark && (
+        <PluginIdentityIcon
+          icon={mark.icon}
+          className={`size-3.5 ${mark.tone === "warning" ? "text-status-waiting" : "text-text-dim"}`}
+        />
+      )}
+    </>
+  );
+}
+
+function Face({ tab, titled, titleClass }: { tab: PageTab; titled: boolean; titleClass: string }) {
+  return (
+    <>
+      {tab.icon && <PluginIdentityIcon icon={tab.icon} />}
+      {titled && (
+        <span data-tab-title="" className={`min-w-0 truncate ${titleClass}`}>
+          {tab.title}
+        </span>
+      )}
+      <Extras tab={tab} />
+    </>
+  );
+}
+
+function MoreFace({ tabs }: { tabs: PageTab[] }) {
+  const count = tabs.reduce((sum, t) => sum + (t.count ?? 0), 0);
+  return (
+    <>
+      <span className="shrink-0 tabular-nums">+{tabs.length}</span>
+      {count > 0 && <span className={COUNT}>{countText(count)}</span>}
+    </>
+  );
+}
+
+/** The tabs a plugin page asked for, in place of its title. What does not fit loses its title, then moves into a
+ *  "+N" menu. `compact` is a phone's pill. */
+export function PageTabs({
+  pageTitle,
+  list: { tabs, selected },
+  onPick,
+  compact,
+  focusedRef,
+}: {
+  pageTitle: string;
+  list: PageTabList;
+  onPick: (id: string) => void;
+  compact: boolean;
+  /** The tab whose control has focus, "" for the "+N" button. The caller keeps it, so it outlives a move of the bar. */
+  focusedRef: RefObject<string | null>;
+}) {
+  const gaps = compact ? GAPS.phone : GAPS.wide;
+  const outerRef = useRef<HTMLDivElement>(null);
+  const measureRef = useRef<HTMLDivElement>(null);
+  const tabRefs = useRef(new Map<string, HTMLButtonElement>());
+  // The picked tab takes focus once it is in the bar, which a pick from the menu puts it in.
+  const focusId = useRef<string | null>(null);
+  const [size, setSize] = useState({ avail: Infinity, more: 0, menu: 0, widths: [] as TabWidth[] });
+
+  const heading = tabs.length === 1 && !tabs[0]!.iconOnly;
+  const titleClass = heading ? "max-w-80" : compact ? "max-w-36" : "max-w-48";
+  // A phone keeps icon-only tabs in the menu, except the open one.
+  const inBar = compact ? tabs.filter((t) => !t.iconOnly || t.id === selected) : tabs;
+
+  useLayoutEffect(() => {
+    const outer = outerRef.current;
+    const copies = measureRef.current;
+    if (!outer || !copies) return;
+    const measure = () => {
+      const all = [...copies.children].map((el) => {
+        const full = el.getBoundingClientRect().width;
+        const title = el.querySelector("[data-tab-title]")?.getBoundingClientRect().width;
+        const add = title === undefined ? 0 : title + gaps.face;
+        const short = Math.max(full - add, compact ? PHONE_TAB_W : 0);
+        return { short, title: full - short };
+      });
+      const menu = all.pop()?.short ?? 0;
+      const more = all.pop()?.short ?? 0;
+      const { width } = outer.getBoundingClientRect();
+      // A phone's pill has a 1px edge on each side. Without layout there is nothing to fit.
+      const avail = width > 0 ? width - (compact ? 2 : 0) : Infinity;
+      const next = { avail, more, menu, widths: all };
+      setSize((s) => (JSON.stringify(s) === JSON.stringify(next) ? s : next));
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(outer);
+    ro.observe(copies);
+    return () => ro.disconnect();
+  }, [tabs, compact, gaps]);
+
+  const hidesTitle = (t: PageTab) => !!t.icon && !!t.iconOnly && !compact;
+  const at = inBar.findIndex((t) => t.id === selected);
+  const none: TabWidth = { short: 0, title: 0 };
+  const fit = fitTabs(
+    inBar.map((t) => {
+      const w = size.widths[tabs.indexOf(t)] ?? none;
+      if (hidesTitle(t)) return { short: w.short, title: 0 };
+      return t.icon ? w : { short: w.short + w.title, title: 0 };
+    }),
+    at,
+    size.avail,
+    {
+      gap: gaps.tab,
+      more: size.more,
+      titles: !compact || inBar.length <= 2,
+      menu: inBar.length < tabs.length ? size.menu : 0,
+    },
+  );
+  const shown = inBar.filter((_, i) => fit.shown.has(i));
+  const hidden = tabs.filter((t) => !shown.includes(t));
+  const stop = shown.some((t) => t.id === selected) ? selected : shown[0]?.id;
+
+  useLayoutEffect(() => {
+    // React reports no blur for a focused control it removed, so `focusedRef` still names that one's tab.
+    const lost = document.activeElement === document.body ? focusedRef.current : null;
+    const id = focusId.current ?? lost;
+    focusId.current = null;
+    if (id !== null) (tabRefs.current.get(id) ?? tabRefs.current.get(stop ?? ""))?.focus();
+  });
+  useLayoutEffect(
+    () => () =>
+      // A moved bar mounts again at once and takes the focus. One the page asks for later must not.
+      queueMicrotask(() => {
+        if (document.activeElement === document.body) focusedRef.current = null;
+      }),
+    [focusedRef],
+  );
+
+  const pick = (id: string) => {
+    focusId.current = id;
+    onPick(id);
+  };
+  const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+    const from = shown.findIndex((t) => tabRefs.current.get(t.id) === document.activeElement);
+    const to = { ArrowLeft: from - 1, ArrowRight: from + 1, Home: 0, End: shown.length - 1 }[e.key];
+    if (to === undefined) return;
+    e.preventDefault();
+    pick(shown[(to + shown.length) % shown.length]!.id);
+  };
+
+  let bar: ReactNode;
+  if (heading) {
+    const tab = tabs[0]!;
+    bar = (
+      <h1
+        title={tab.label || tab.title}
+        aria-label={tab.label || undefined}
+        className={`min-w-0 text-text-primary ${faceClass(compact)} ${compact ? PILL : ""}`}
+      >
+        <Face tab={tab} titled titleClass={titleClass} />
+      </h1>
+    );
+  } else {
+    bar = (
+      <div className={`min-w-0 flex items-center ${compact ? `h-11 ${PILL}` : "gap-1"}`}>
+        <div
+          role="tablist"
+          aria-label={pageTitle}
+          onKeyDown={onKeyDown}
+          className={`min-w-0 flex items-center ${compact ? "" : "gap-1"}`}
+        >
+          {shown.map((tab) => {
+            const current = tab.id === selected;
+            return (
+              <button
+                key={tab.id}
+                data-tab={tab.id}
+                ref={(el) => {
+                  if (el) tabRefs.current.set(tab.id, el);
+                  else tabRefs.current.delete(tab.id);
+                }}
+                type="button"
+                role="tab"
+                aria-selected={current}
+                aria-label={tab.label || tab.title}
+                title={tab.label || tab.title}
+                tabIndex={tab.id === stop ? 0 : -1}
+                onClick={() => pick(tab.id)}
+                className={`cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500 ${faceClass(compact)} ${
+                  current ? "min-w-0 text-text-primary" : "shrink-0 text-text-dim hover:text-text-secondary"
+                }`}
+              >
+                <Face
+                  tab={tab}
+                  titled={!tab.icon || (!hidesTitle(tab) && (current || fit.titles))}
+                  titleClass={titleClass}
+                />
+              </button>
+            );
+          })}
+        </div>
+        {hidden.length > 0 && <MoreTabs tabs={hidden} onPick={pick} compact={compact} />}
+      </div>
+    );
+  }
+
+  return (
+    <div
+      ref={outerRef}
+      data-page-tabs=""
+      onFocus={(e) => {
+        focusedRef.current = e.target.closest<HTMLElement>("[data-tab]")?.dataset.tab ?? "";
+      }}
+      onBlur={(e) => {
+        // At the phone breakpoint CSS hides the bar, which blurs it, before the next one is drawn.
+        if (e.target.checkVisibility?.() !== false) focusedRef.current = null;
+      }}
+      className={`relative flex-1 min-w-0 flex ${compact ? "md:hidden in-[header]:justify-center group-has-[[data-live-slow-notice]]/center:hidden" : ""}`}
+    >
+      {bar}
+      {/* Every tab at its full width, to measure; zero-sized so it takes no room and cannot scroll. */}
+      <div aria-hidden="true" className="absolute size-0 overflow-hidden invisible">
+        <div ref={measureRef} className="flex w-max">
+          {tabs.map((tab) => (
+            <span key={tab.id} className={`shrink-0 ${faceClass(compact)}`}>
+              <Face tab={tab} titled titleClass={titleClass} />
+            </span>
+          ))}
+          {/* The "+N" at its widest, then with only the tabs that are always in its menu. */}
+          {[tabs, tabs.filter((t) => !inBar.includes(t))].map((behind, i) => (
+            <span key={i} className={`shrink-0 ${faceClass(compact)}`}>
+              <MoreFace tabs={behind} />
+            </span>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function MoreTabs({ tabs, onPick, compact }: { tabs: PageTab[]; onPick: (id: string) => void; compact: boolean }) {
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  // Where the open menu starts, from the button's left edge.
+  const [left, setLeft] = useState<number | null>(null);
+  const open = left !== null;
+  useOutsideDismiss(open, [buttonRef, menuRef], (e) => {
+    setLeft(null);
+    if (e.type === "keydown") buttonRef.current?.focus();
+  });
+  const count = tabs.reduce((sum, t) => sum + (t.count ?? 0), 0);
+  const label = `${tabs.length} more tab${tabs.length === 1 ? "" : "s"}${count > 0 ? `, ${countText(count)}` : ""}`;
+
+  return (
+    <div className="relative shrink-0">
+      <button
+        ref={buttonRef}
+        type="button"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-label={label}
+        title={label}
+        onClick={(e) => {
+          const x = e.currentTarget.getBoundingClientRect().left;
+          setLeft(open ? null : Math.max(MENU_MARGIN, Math.min(x, window.innerWidth - MENU_W - MENU_MARGIN)) - x);
+        }}
+        className={`cursor-pointer transition-colors text-text-dim hover:text-text-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500 ${faceClass(compact)}`}
+      >
+        <MoreFace tabs={tabs} />
+      </button>
+      {open && (
+        <>
+          {/* Over the page's frame, which would otherwise keep a click outside the menu to itself. */}
+          <div aria-hidden="true" className="fixed inset-0 z-40 pointer-events-auto" onClick={() => setLeft(null)} />
+          <DropdownMenu
+            menuRef={menuRef}
+            label={label}
+            initialFocus="first"
+            style={{ left, width: MENU_W }}
+            className="absolute top-full mt-2 z-50 max-h-[calc(100dvh-7rem)]"
+          >
+            {tabs.map((tab) => (
+              <div key={tab.id} role="none" data-tab={tab.id}>
+                <MenuItem
+                  role="menuitem"
+                  ariaLabel={tab.label || undefined}
+                  icon={tab.icon && <PluginIdentityIcon icon={tab.icon} />}
+                  trailing={
+                    (!!tab.count || tab.mark) && (
+                      <span className="flex items-center gap-1.5">
+                        <Extras tab={tab} />
+                      </span>
+                    )
+                  }
+                  onClick={() => {
+                    setLeft(null);
+                    onPick(tab.id);
+                  }}
+                >
+                  {tab.title}
+                </MenuItem>
+              </div>
+            ))}
+          </DropdownMenu>
+        </>
+      )}
+    </div>
+  );
+}
