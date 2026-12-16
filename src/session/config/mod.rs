@@ -679,8 +679,8 @@ pub struct AcpConfig {
         label = "Stop Idle Structured view Sessions after",
         widget = "number",
         min = 0,
-        advanced,
-        summary = "Stops the Agent to free memory. It starts again when you send a message."
+        web_tab = "idle-and-sleep",
+        summary = "In seconds; 0 never stops them. Stopping frees the Agent's memory, and it starts again when you send a message."
     )]
     pub auto_stop_idle_secs: u32,
     /// Opt-in auto-resume after a provider usage/rate-limit reset. When a
@@ -1066,6 +1066,17 @@ pub struct AppStateConfig {
     /// shape. See `GET`/`PATCH /api/app-state/web-ui-state`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub web_ui_state: std::collections::BTreeMap<String, String>,
+
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setting_notices: Vec<SettingNotice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingNotice {
+    pub key: String,
+    pub from: String,
+    pub to: String,
+    pub version: String,
 }
 
 /// Whether a scratch session (no repo, so never repo-config-overridden) follows the global
@@ -1709,8 +1720,8 @@ pub struct SessionConfig {
         widget = "number",
         min = 0,
         category = "Interaction",
-        advanced,
-        summary = "Ends a Session that has been Idle this long. A Session with a terminal attached is never stopped. Needs the Daemon running."
+        web_tab = "idle-and-sleep",
+        summary = "In seconds; 0 never stops them. A Session with a terminal attached is never stopped. Needs the Daemon running."
     )]
     pub auto_stop_idle_secs: u32,
 
@@ -1728,6 +1739,7 @@ pub struct SessionConfig {
         label = "Keep the computer awake",
         widget = "toggle",
         global_only,
+        web_tab = "idle-and-sleep",
         summary = "While a Session is working or waiting on you, and for a grace time after it goes Idle, the computer won't go to sleep on its own. Needs the Daemon running; macOS and Linux only."
     )]
     pub prevent_sleep_when_active: bool,
@@ -1744,6 +1756,7 @@ pub struct SessionConfig {
         validate = "range:0:240",
         global_only,
         advanced,
+        web_tab = "idle-and-sleep",
         summary = "How long after the last Session goes Idle."
     )]
     pub prevent_sleep_idle_grace_minutes: u32,
@@ -1753,7 +1766,7 @@ pub struct SessionConfig {
     /// (sb on sandboxed rows).
     #[serde(default)]
     #[setting(
-        label = "Label after the title",
+        label = "Label next to the title",
         widget = "select",
         options = "none:None,auto:Auto,profile:Profile,sandbox:Sandbox,branch:Branch",
         summary = "A short tag next to each Session title in the sidebar. Branch shows the worktree's branch; Profile and Sandbox show a short code."
@@ -2293,17 +2306,18 @@ pub enum NarrowLayout {
 /// What to render in the per-row tag slot next to the session title.
 ///
 /// Defaults to `Branch` to preserve worktree branch visibility. Users can pick
-/// `None` to hide the suffix, `Auto` for profile tags in all-profiles view,
+/// `None` to hide the tag, `Auto` for profile tags in all-profiles view,
 /// `Profile`, or `Sandbox`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RowTagMode {
-    /// Never render suffix metadata next to the session title.
+    /// Never render a tag next to the session title.
     None,
-    /// Show the profile short code in all-profiles view, nothing in
+    /// Show the profile tag in all-profiles view, nothing in
     /// filtered views.
     Auto,
-    /// Always render the profile short code (`fb` for `forit-backup`).
+    /// Always render the profile tag: one letter when every profile starts with a
+    /// different one, otherwise a short code (`fb` for `forit-backup`).
     Profile,
     /// Render `sb` on sandboxed sessions, nothing on host sessions.
     Sandbox,
@@ -2487,7 +2501,7 @@ impl SessionConfig {
             return resolved;
         }
         crate::agents::get_agent(tool)
-            .map(|agent| agent.binary.to_string())
+            .map(|agent| agent.resolved_binary().to_string())
             .unwrap_or_default()
     }
 
@@ -3994,9 +4008,20 @@ pub struct SystemdSettings {
         widget = "toggle",
         restart,
         global_only,
-        summary = "Does nothing if systemd isn't available."
+        summary = "Each Session gets its own systemd scope, which the options below apply to. Does nothing if systemd isn't available."
     )]
     pub enabled: bool,
+
+    /// Keep sessions running when the aoe daemon service stops.
+    #[serde(default = "default_true")]
+    #[setting(
+        label = "Keep Sessions running when the Daemon restarts",
+        widget = "toggle",
+        restart,
+        global_only,
+        summary = "When off, a Daemon running as a systemd service stops its Sessions' scopes with it. Needs systemd scopes."
+    )]
+    pub survive_daemon_restart: bool,
 
     /// Slice for the session scopes; must end in `.slice`. `{profile}` and `{session}` expand to the escaped profile name and session id.
     #[serde(default = "default_systemd_slice")]
@@ -4006,19 +4031,10 @@ pub struct SystemdSettings {
         restart,
         validate = "systemd_slice",
         global_only,
+        advanced,
         summary = "Must end in .slice. {profile} becomes the Profile name and {session} the Session's id."
     )]
     pub slice: String,
-
-    /// Keep sessions running when the aoe daemon service stops.
-    #[serde(default = "default_true")]
-    #[setting(
-        label = "Keep Sessions running when the Daemon restarts",
-        widget = "toggle",
-        restart,
-        global_only
-    )]
-    pub survive_daemon_restart: bool,
 
     /// Per-session memory cap (e.g. `4G`, `512M`). Empty means unlimited.
     #[serde(default, skip_serializing_if = "Option::is_none")]

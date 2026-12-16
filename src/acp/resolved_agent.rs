@@ -124,7 +124,7 @@ impl ResolvedAcpAgent {
             .as_ref()
             .map(|compat| DeclaredCompat::from_declared(Some(compat)))
             .transpose()?;
-        let (command, args) = adapter_argv(tool, acp.adapter.as_ref(), bundled);
+        let (command, args) = adapter_argv(tool, acp, bundled);
         let failure_policy = match acp.failure_policy {
             AcpFailurePolicy::NeutralBoot => ProxyFailurePolicy::NeutralBoot,
             AcpFailurePolicy::Refuse => ProxyFailurePolicy::Refuse,
@@ -172,22 +172,27 @@ impl ResolvedAcpAgent {
 
 /// The adapter a proxy wraps: the declared upstream package's binary (its unscoped name, a
 /// bare command the usual lookup resolves), else the built-in adapter being taken over, else
-/// a command named like the tool.
+/// a command named like the tool. Declared `adapter_args` replace that command's arguments.
 fn adapter_argv(
     tool: &str,
-    adapter: Option<&AcpAdapter>,
+    acp: &AcpDeclaration,
     bundled: Option<&AgentSpec>,
 ) -> (String, Vec<String>) {
-    if let Some(adapter) = adapter {
-        let package = adapter.upstream_package.trim();
-        return (
-            package.rsplit('/').next().unwrap_or(package).to_string(),
-            Vec::new(),
-        );
-    }
-    match bundled {
-        Some(spec) => (spec.command.clone(), spec.args.clone()),
-        None => (tool.to_string(), Vec::new()),
+    let (command, args) = match (&acp.adapter, bundled) {
+        (Some(adapter), _) => {
+            let package = adapter.upstream_package.trim();
+            (
+                package.rsplit('/').next().unwrap_or(package).to_string(),
+                Vec::new(),
+            )
+        }
+        (None, Some(spec)) => (spec.command.clone(), spec.args.clone()),
+        (None, None) => (tool.to_string(), Vec::new()),
+    };
+    if acp.adapter_args.is_empty() {
+        (command, args)
+    } else {
+        (command, acp.adapter_args.clone())
     }
 }
 

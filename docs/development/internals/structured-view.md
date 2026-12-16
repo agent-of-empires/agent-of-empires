@@ -286,6 +286,26 @@ Raw event frames still stream for what the daemon does not model (worker lifecyc
 
 The daemon also owns prompt dispatch: `POST /acp/prompt` runs `acp::dispatch::decide` and returns `sent`, `steered`, or `queued`, and the server-owned queue persists follow-ups until its turn-end drain. Cancelling and compacting turns always queue; a dormant worker is sent the prompt so the request wakes it.
 
+`PATCH /api/sessions/{id}/queue` requires a JSON body such as `{"remove_ids":["prompt-id"]}`.
+Send the IDs selected at the time of Clear, including pending messages.
+The Daemon rejects the entire request with `422` if the list contains
+an empty ID or more than 200 entries, counting duplicates. An empty list
+is a no-op. Missing or malformed scopes return a client error.
+A `204` confirms that the Daemon removed matching rows and saved cancellation
+receipts for selected IDs, including those still in transit from another tab.
+Duplicate IDs have no additional effect. Attachment cleanup is best-effort.
+
+A late enqueue cannot restore a cancelled ID even after a restart.
+Single DELETE also cancels an enqueue that has not arrived yet and still
+returns `404`. Both operations preserve existing delivery outcomes.
+See [prompt retries](../../api.md#retrying-a-structured-view-prompt) for replay responses.
+
+A failed write with a completed rollback returns `500` with
+`AoE-Error-Code: queue_clear_not_saved`. A `503` with
+`AoE-Error-Code: outcome_unconfirmed` means the write may have succeeded.
+Always retry with the original IDs. A `405` indicates an older Daemon.
+Never fall back to bulk `DELETE`, which ignores the selection on older Daemons.
+
 ## Retained history consistency
 
 Retained page identity combines the event-store incarnation with the session
@@ -317,7 +337,7 @@ cursor includes the maximum stored signed sequence rather than dropping it.
 
 Transcripts persist in a SQLite event log. The web client mirrors each session's reduced state into `localStorage` (`aoe:acp-state:v1:<sessionId>`, 7-day expiry, full replay past the origin quota) so a reload hydrates instantly and fetches only the seq delta.
 
-Unconfirmed queued prompts without attachments are persisted separately per row under `aoe:acp-pending:v1:<sessionId>:<rowId>` (7-day expiry; attachment rows are excluded to protect origin quota), while confirmed or removed rows write a terminal tombstone under `aoe:acp-pending-done:v1:<sessionId>:<rowId>` before deleting the pending entry. When a tab reloads or opens a session, `withStoredPendingRows` and `adoptPendingRows` merge active pending entries from other tabs and drop any legacy transcript copy that another tab already marked done, so edits never resurrect a confirmed or cancelled prompt. `clearAcpCache` removes all three key families (per session on session delete, and globally on logout).
+Unconfirmed queued prompts without attachments are persisted separately per row under `aoe:acp-pending:v1:<sessionId>:<rowId>` (7-day expiry; attachment rows are excluded to protect origin quota), while confirmed or removed rows write a terminal tombstone under `aoe:acp-pending-done:v1:<sessionId>:<rowId>` before deleting the pending entry. When a tab reloads or opens a session, `withStoredPendingRows` and `adoptPendingRows` merge active pending entries from other tabs and drop any legacy transcript copy that another tab already marked done, so edits never resurrect a confirmed or cancelled prompt. A pending Clear stores its selected draft IDs separately under `aoe:acp-queue-clear:v1:<sessionId>:<attemptId>` to prevent replay across reloads. A refusal releases that attempt. Other open tabs retry messages they skipped once no pause or terminal mark blocks them. `clearAcpCache` removes all four key families (per session on session delete, and globally on logout).
 
 Native ACP HTTP history decodes each existing JSON replay page incrementally, with a fixed-size read buffer and no copy of the entire encoded body. Replay pages and individual events or rows may exceed 16 MiB; the generic daemon response decoder remains size-bounded. The native history decoder retains the 15-second body-read deadline, requires a complete valid document through EOF, and cancels a pending body read if its caller is dropped. Count-based paging and raw/rows cursor metadata are unchanged. This does not change the pre-existing WebSocket message limits.
 
@@ -379,7 +399,9 @@ With `[acp] rate_limit_auto_resume`, the reconciler resumes the same worker once
 
 A worker that exits within ~10s (broken command, missing adapter, failed handshake) logs a `warn` on the `acp.runner` target and counts against a respawn budget: more than 3 spawns in a rolling 60s parks the session, publishes one `AgentStartupError`, and stops auto-respawning. Recovery is a dashboard retry, `aoe acp restart <session>`, or an `aoe serve` restart.
 
-A respawn reuses the stored launch, which can't rebuild a sandbox container. During the respawn backoff the drain asks the runtime whether the container exists; when the runtime says it is gone, the session parks at once with `AgentStartupError` whose `cause` is `{"kind": "container_missing"}`. A runtime error, or no answer within the backoff, lets the respawn go ahead.
+A respawn reuses the stored launch, which can't rebuild a sandbox container. When a sandboxed worker's stream closes, the drain asks the runtime whether the container exists, and the reaper asks too for a worker whose record is gone. `docker rm -f` ends the agent before the container disappears, so both keep asking for up to 500ms, wait up to 3s in all for an answer Docker is holding, and count a container being removed as gone, whether or not the record still exists. A stop or restart asked for skips the question, or voids the answer when it lands during the wait. When the container is gone, the Daemon publishes `AgentStartupError` whose `cause` is `{"kind": "container_missing"}`. In the drain, a container that still exists, a runtime error or no answer leaves the ordinary respawn rules in effect, so a worker whose record is gone still counts as stopped; the reaper tears the worker down either way.
+
+The session then waits while that error is its newest startup error and no `AcpSessionAssigned` follows it, unless its container exists again: before holding a session, the Daemon asks the runtime once, for up to 500ms, and a missing container, a runtime error or no answer keeps it waiting. The reconciler skips it, so queued messages stay queued and a Daemon restart doesn't start it. A user's prompt is queued, and a plugin message is refused with `container_missing`. An explicit start (`POST start`, Retry, `aoe acp restart`) or Recreate container ends the wait.
 
 ## Restart
 
@@ -430,7 +452,7 @@ max_concurrent_workers = 100
 replay_events = 0                 # 0 = unlimited; caps per-session rows (rows of still-open background work are kept) and the client buffer
 node_path = ""
 show_tool_durations = true
-wrap_tool_output = false          # initial line wrap of tool output blocks; each block can toggle
+wrap_tool_output = false          # initial line wrap of tool code and raw blocks, each can toggle; tables and markdown always wrap
 compaction_reminder = false       # opt-in /compact nudge past the threshold
 compaction_reminder_percent = 75  # 1..99
 notice_display = "persistent"     # persistent | timeout | hidden; errors always persist

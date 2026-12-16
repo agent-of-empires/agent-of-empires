@@ -1,13 +1,18 @@
 // @vitest-environment jsdom
 
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginPage } from "../../../lib/api";
 import type { ResolvedTheme } from "../../../lib/theme";
 import { setResolvedTheme } from "../../../lib/theme";
 import { setHeaderPageSlot } from "../../../lib/headerSlot";
 import { useState, type ReactNode } from "react";
+import { MemoryRouter } from "react-router-dom";
 import { PluginPageView } from "../PluginPageView";
+import { TopBar } from "../../TopBar";
+import { feedDrawerSwipe, useDrawerSwipe } from "../../../hooks/useDrawerSwipe";
+import { mayHaveSoftKeyboard } from "../../../lib/editingFocus";
+import { useSplitPaneSession } from "../../../lib/splitPaneSession";
 import type { SessionMenuRequest } from "../PluginSessionMenu";
 
 const h = vi.hoisted(() => ({
@@ -25,10 +30,13 @@ const h = vi.hoisted(() => ({
 }));
 vi.mock("../../../hooks/useIsWideViewport", () => ({ useIsWideViewport: () => h.wide }));
 vi.mock("../../../lib/sessionRoute", () => ({
-  requestOpenSession: (id: string) => h.openSession(id),
+  requestOpenSession: (id: string, path?: string) => h.openSession(id, path),
   openSessionTab: (id: string) => h.openTab(id),
 }));
-vi.mock("../../../lib/pluginUiContext", () => ({ usePluginPages: () => h.pages }));
+vi.mock("../../../lib/pluginUiContext", async (importActual) => ({
+  ...(await importActual<typeof import("../../../lib/pluginUiContext")>()),
+  usePluginPages: () => h.pages,
+}));
 vi.mock("../../../lib/api", () => ({
   mintPluginPageTicket: (url: string) => h.mint(url),
   fetchPluginSessions: (pluginId: string) => h.sessions(pluginId),
@@ -45,6 +53,7 @@ const board: PluginPage = {
   icon: null,
   url: "/api/plugins/acme.kit/pages/board",
   capabilities: ["session.read"],
+  split_view: true,
 };
 
 /** The dashboard's side: it keeps the split pane's selection, as App does in `?session=`. */
@@ -52,12 +61,14 @@ function Host({
   readOnly = false,
   link = null,
   onBack = () => {},
+  initial = null,
 }: {
   readOnly?: boolean;
   link?: string | null;
   onBack?: () => void;
+  initial?: string | null;
 }) {
-  const [selected, setSelected] = useState<string | null>(null);
+  const [selected, setSelected] = useState<string | null>(initial);
   return (
     <PluginPageView
       pluginId="acme.kit"
@@ -183,6 +194,48 @@ describe("PluginPageView", () => {
     expect(root.firstElementChild!.contains(screen.getByTestId("plugin-page-frame"))).toBe(true);
   });
 
+  it("on a wide screen a sidebar page puts its title and split toggle in the header slot", async () => {
+    h.pages = [{ ...board, placement: "sidebar" }];
+    await openFrame();
+    expect(screen.queryByRole("button", { name: "Back" })).toBeNull();
+    expect(screen.queryByTestId("plugin-page-header")).toBeNull();
+    expect(headerSlot.textContent).toContain("Board");
+    expect(headerSlot.contains(screen.getByRole("button", { name: "Split view" }))).toBe(true);
+  });
+
+  it("on a phone a sidebar page draws no back button; the shell heading carries the title", async () => {
+    act(() => setHeaderPageSlot(null));
+    h.wide = false;
+    h.pages = [{ ...board, placement: "sidebar" }];
+    h.mint.mockResolvedValue(true);
+    render(
+      <MemoryRouter>
+        <TopBar
+          activeWorkspace={undefined}
+          activeSession={null}
+          onToggleSidebar={() => {}}
+          onOpenPalette={() => {}}
+          needsYouCount={0}
+          isDevBuild={false}
+          appMenu={[]}
+          onGoDashboard={() => {}}
+          sidebarColumnVisible={false}
+          rightColumnVisible={false}
+          phoneFloating
+          phonePageTitle={board.title}
+        />
+        <Host />
+      </MemoryRouter>,
+    );
+    await screen.findByTestId("plugin-page-frame");
+    expect(screen.queryByRole("button", { name: "Back" })).toBeNull();
+    const heading = screen.getByRole("heading", { level: 1, name: "Board" });
+    expect(heading.className).toContain("float-control");
+    expect(heading.className).toContain("group-has-[[data-live-slow-notice]]/center:hidden");
+    expect(screen.queryByRole("button", { name: "Board" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Split view" })).toBeNull();
+  });
+
   it("on a phone heads the page with a back button and its title, without a split toggle", async () => {
     act(() => setHeaderPageSlot(null));
     h.wide = false;
@@ -200,6 +253,8 @@ describe("PluginPageView", () => {
     h.pages = null;
     view();
     expect(screen.queryByTestId("plugin-page-empty")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Back" })).toBeNull();
+    expect(screen.queryByRole("heading")).toBeNull();
     expect(h.mint).not.toHaveBeenCalled();
   });
 
@@ -319,7 +374,15 @@ describe("PluginPageView", () => {
     expect(port.postMessage).toHaveBeenCalledWith({
       aoeBridge: 1,
       event: "context",
-      data: { readOnly: false, cityhall: false, pluginId: "acme.kit", pageId: "board", bridgeVersion: 1, link: null },
+      data: {
+        readOnly: false,
+        cityhall: false,
+        pluginId: "acme.kit",
+        pageId: "board",
+        bridgeVersion: 1,
+        link: null,
+        inputBridge: true,
+      },
     });
     act(() => setResolvedTheme(darkTheme));
     expect(port.postMessage).toHaveBeenLastCalledWith({
@@ -456,7 +519,7 @@ describe("PluginPageView", () => {
     const { port, request } = await readyFrame();
     expect(pushes(port, "selection")).toEqual([{ sessionId: null }]);
     await request({ aoeBridge: 1, id: 2, method: "openSession", params: { id: "s" } });
-    expect(h.openSession.mock.calls).toEqual([["s"]]);
+    expect(h.openSession.mock.calls).toEqual([["s", "/session/s"]]);
 
     fireEvent.click(screen.getByRole("button", { name: "Split view" }));
     expect(localStorage.getItem("aoe-plugin-page-split:acme.kit/board")).toBe("true");
@@ -478,7 +541,10 @@ describe("PluginPageView", () => {
     expect(frame.parentElement!.className).not.toContain("hidden");
 
     fireEvent.click(screen.getByRole("button", { name: "Open full" }));
-    expect(h.openSession.mock.calls).toEqual([["s"], ["s"]]);
+    expect(h.openSession.mock.calls).toEqual([
+      ["s", "/session/s"],
+      ["s", "/session/s"],
+    ]);
     fireEvent.click(screen.getByRole("button", { name: "Close session" }));
     expect(pushes(port, "selection").at(-1)).toEqual({ sessionId: null });
 
@@ -507,6 +573,48 @@ describe("PluginPageView", () => {
     await request({ aoeBridge: 1, id: 4, method: "openSession", params: { id: "u", newTab: false } });
     expect(screen.getByText("session u")).toBeTruthy();
     expect(h.openTab).toHaveBeenCalledTimes(2);
+  });
+
+  it("publishes only the session the split pane shows, never a pending one it does not show", async () => {
+    const paneSession = renderHook(() => useSplitPaneSession()).result;
+    h.mint.mockResolvedValue(true);
+    localStorage.setItem("aoe-plugin-page-split:acme.kit/board", "true");
+    h.pages = [{ ...board, split_view: undefined }];
+    const plain = render(<Host initial="s" />);
+    await screen.findByTestId("plugin-page-frame");
+    expect(paneSession.current).toBeNull();
+    plain.unmount();
+
+    h.pages = [board];
+    const split = render(<Host initial="s" />);
+    expect(await screen.findByText("session s")).toBeTruthy();
+    expect(paneSession.current).toBe("s");
+    fireEvent.click(screen.getByRole("button", { name: "Close session" }));
+    expect(paneSession.current).toBeNull();
+    split.unmount();
+    expect(paneSession.current).toBeNull();
+  });
+
+  it("gives a page that does not declare split_view no toggle, even with a stored split, and navigates by route", async () => {
+    h.pages = [{ ...board, split_view: undefined }];
+    localStorage.setItem("aoe-plugin-page-split:acme.kit/board", "true");
+    const { port, request } = await readyFrame();
+    expect(screen.queryByRole("button", { name: "Split view" })).toBeNull();
+    expect(headerSlot.childElementCount).toBe(0);
+    await request({ aoeBridge: 1, id: 2, method: "openSession", params: { id: "u/v" } });
+    expect(h.openSession.mock.calls).toEqual([["u/v", "/session/u%2Fv"]]);
+    expect(screen.queryByTestId("plugin-page-split-session")).toBeNull();
+    expect(pushes(port, "selection")).toEqual([{ sessionId: null }]);
+  });
+
+  it("keeps a reloaded split's session while the first poll has not named the page yet", async () => {
+    h.pages = null;
+    h.mint.mockResolvedValue(true);
+    localStorage.setItem("aoe-plugin-page-split:acme.kit/board", "true");
+    const { rerender } = render(<Host initial="s" />);
+    h.pages = [board];
+    rerender(<Host initial="s" />);
+    expect(await screen.findByText("session s")).toBeTruthy();
   });
 
   it("drops the split's session when a narrowed viewport turns the split off", async () => {
@@ -624,5 +732,146 @@ describe("PluginPageView", () => {
     fireEvent.load(frame);
     await act(async () => listed({ sessions: [{ id: "s" }] }));
     expect(h.renderSessionMenu).not.toHaveBeenCalled();
+  });
+
+  it("shifts a sidebar touch into the frame, reports focus, and blurs when the drawer engages", async () => {
+    h.pages = [{ ...board, placement: "sidebar" }];
+    const width = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 400 });
+    const { frame, request, port } = await readyFrame();
+    vi.spyOn(frame, "getBoundingClientRect").mockReturnValue({
+      left: 10,
+      top: 20,
+      width: 300,
+      height: 200,
+      right: 310,
+      bottom: 220,
+      x: 10,
+      y: 20,
+      toJSON: () => ({}),
+    });
+    const onAction = vi.fn();
+    const tracker = renderHook(() =>
+      useDrawerSwipe({ sidebarOpen: false, panelsOpen: false, panelsAvailable: false }, onAction),
+    );
+    await request({
+      aoeBridge: 1,
+      id: 2,
+      method: "input.touch",
+      params: { phase: "start", x: 40, y: 50, time: 0, roomLeft: false, roomRight: false, selection: false },
+    });
+    await request({
+      aoeBridge: 1,
+      id: 3,
+      method: "input.touch",
+      params: { phase: "move", x: 200, y: 50, time: 0, roomLeft: false, roomRight: false, selection: false },
+    });
+    expect(onAction).toHaveBeenCalledWith("open-sidebar");
+    expect(port.postMessage).toHaveBeenCalledWith({ aoeBridge: 1, id: 3, result: null });
+    expect(port.postMessage).toHaveBeenCalledWith({ aoeBridge: 1, event: "blur", data: {} });
+
+    const seen: unknown[] = [];
+    const onKey = (event: Event) => seen.push((event as CustomEvent).detail);
+    window.addEventListener("aoe-page-key", onKey);
+    const key = {
+      aoeBridge: 1,
+      method: "input.key",
+      params: {
+        key: "k",
+        code: "KeyK",
+        meta: false,
+        ctrl: true,
+        alt: false,
+        shift: false,
+        repeat: false,
+        typing: true,
+      },
+    };
+    await request({ ...key, id: 4 });
+    expect(seen).toEqual([]);
+    frame.focus();
+    await request({ ...key, id: 5 });
+    expect(seen[0]).toMatchObject({ key: "k", ctrlKey: true, typing: true });
+    window.removeEventListener("aoe-page-key", onKey);
+
+    port.postMessage.mockClear();
+    await request({ aoeBridge: 1, method: "input.focus", params: { keyboard: false } });
+    expect(mayHaveSoftKeyboard(frame)).toBe(false);
+    await request({ aoeBridge: 1, method: "input.focus", params: { keyboard: true } });
+    expect(mayHaveSoftKeyboard(frame)).toBe(true);
+    await request({ aoeBridge: 1, method: "input.focus", params: { keyboard: "yes" } });
+    expect(port.postMessage).not.toHaveBeenCalled();
+
+    tracker.unmount();
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
+    feedDrawerSwipe({ phase: "end", x: 0, y: 0, time: 0, roomLeft: false, roomRight: false, selection: false });
+  });
+
+  it("a header page swipe does not open or blur, and closing the frame drops a live drag", async () => {
+    const width = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 400 });
+    const header = await readyFrame();
+    const onAction = vi.fn();
+    const tracker = renderHook(() =>
+      useDrawerSwipe({ sidebarOpen: false, panelsOpen: false, panelsAvailable: false }, onAction),
+    );
+    const field = document.createElement("input");
+    document.body.appendChild(field);
+    field.focus();
+    await header.request({
+      aoeBridge: 1,
+      id: 2,
+      method: "input.touch",
+      params: { phase: "start", x: 40, y: 50, time: 0, roomLeft: false, roomRight: false, selection: false },
+    });
+    await header.request({
+      aoeBridge: 1,
+      id: 3,
+      method: "input.touch",
+      params: { phase: "move", x: 200, y: 50, time: 0, roomLeft: false, roomRight: false, selection: false },
+    });
+    expect(onAction).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(field);
+    expect(header.port.postMessage.mock.calls.some(([message]) => message.event === "blur")).toBe(false);
+    field.remove();
+    header.unmount();
+    tracker.unmount();
+
+    h.pages = [{ ...board, placement: "sidebar" }];
+    const sidebar = await readyFrame();
+    const track = vi.fn();
+    const action = vi.fn();
+    const drag = renderHook(() =>
+      useDrawerSwipe({ sidebarOpen: false, panelsOpen: false, panelsAvailable: false }, action, track),
+    );
+    vi.spyOn(sidebar.frame, "getBoundingClientRect").mockReturnValue({
+      left: 10,
+      top: 20,
+      width: 300,
+      height: 200,
+      right: 310,
+      bottom: 220,
+      x: 10,
+      y: 20,
+      toJSON: () => ({}),
+    });
+    await sidebar.request({
+      aoeBridge: 1,
+      id: 2,
+      method: "input.touch",
+      params: { phase: "start", x: 40, y: 40, time: 0, roomLeft: false, roomRight: false, selection: false },
+    });
+    await sidebar.request({
+      aoeBridge: 1,
+      id: 3,
+      method: "input.touch",
+      params: { phase: "move", x: 220, y: 40, time: 0, roomLeft: false, roomRight: false, selection: false },
+    });
+    expect(track).toHaveBeenCalledWith(expect.any(Number), false);
+    sidebar.unmount();
+    expect(track).toHaveBeenCalledWith(null, false);
+    expect(action).not.toHaveBeenCalled();
+    drag.unmount();
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
   });
 });

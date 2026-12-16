@@ -177,11 +177,19 @@ async function checkWorktreesPage(page: Page) {
   const typed = { worktree: { path_template: "~/wt/{repo-name}/{branch}-{session-id}" } };
   await expect.poll(() => patches).toEqual([typed]);
 
+  // Enter keeps the focus, so typing goes on in the same field.
+  await page.keyboard.type("/more");
+  await expect(input).toHaveValue(`${typed.worktree.path_template}/more`);
+  await expect(path).toHaveText("~/wt/my-app/fix-login-1a2b3c4d/more");
+  await page.keyboard.press("Enter");
+  const typedMore = { worktree: { path_template: `${typed.worktree.path_template}/more` } };
+  await expect.poll(() => patches).toEqual([typed, typedMore]);
+
   // A session row on this page saves to the session section.
   await page.getByRole("switch", { name: "Name the worktree folder after the Session title" }).click();
   await expect.poll(() => settings.session.tie_workdir_to_name).toBe(false);
   // Both saves have landed, so one made while typing, with the first text, would show here too.
-  expect(patches).toEqual([typed, { session: { tie_workdir_to_name: false } }]);
+  expect(patches).toEqual([typed, typedMore, { session: { tie_workdir_to_name: false } }]);
 
   await fold.click();
   for (const label of FOLDED) await expect(page.getByText(label, { exact: true })).toBeVisible();

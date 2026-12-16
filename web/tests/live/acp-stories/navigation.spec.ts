@@ -7,6 +7,7 @@ import { test, expect } from "../../helpers/liveTest";
 import { listSessions, resolveAoeBinary, seedSessionViaAoeAdd } from "../../helpers/aoeServe";
 import { composer, startAcpSession, waitForStructuredView } from "../../helpers/acp";
 import { initWorkingRepo } from "../../helpers/gitFixture";
+import { clickSidebarSession } from "../../helpers/sidebar";
 
 const MOD = process.platform === "darwin" ? "Meta" : "Control";
 
@@ -39,6 +40,45 @@ test("desktop: re-selecting the active structured view session refocuses the com
   await row.click();
   await expect(composer(page)).toBeFocused({ timeout: 10_000 });
 });
+
+const ECHO_AGENT = `#!/bin/bash\nwhile IFS= read -r line; do printf 'GOT-%s\\n' "$line"; done\n`;
+
+// #6978: the outgoing Session's terminal is still mounted when the select lands, and must not take its focus.
+for (const persistentTerminals of [false, true]) {
+  test(`desktop: clicking a terminal session in the sidebar focuses its terminal (kept terminals ${persistentTerminals ? "on" : "off"})`, async ({
+    page,
+    spawnServe,
+  }) => {
+    const titles = ["story-click-a", "story-click-b"];
+    const serve = await spawnServe({
+      seedFn: (seed) => {
+        for (const title of titles) seedSessionViaAoeAdd({ title, subdir: title, agentScript: ECHO_AGENT })(seed);
+      },
+    });
+    const sessions = await listSessions(serve.baseUrl);
+    const idOf = (title: string) => sessions.find((s) => s.title === title)!.id;
+    await page.addInitScript((persistent) => {
+      window.localStorage.setItem("aoe-web-settings", JSON.stringify({ persistentTerminals: persistent }));
+    }, persistentTerminals);
+    await page.goto(serve.baseUrl);
+
+    const shown = page.locator('[aria-hidden="false"] [data-term="agent"]');
+    for (const title of [...titles, ...titles]) {
+      await clickSidebarSession(page, title);
+      await expect(page).toHaveURL(new RegExp(`/session/${idOf(title)}$`), { timeout: 10_000 });
+      await expect
+        .poll(() => shown.evaluate((el) => el.contains(document.activeElement)), {
+          timeout: 15_000,
+          message: `${title}'s terminal has focus after one click`,
+        })
+        .toBe(true);
+    }
+
+    await page.keyboard.type("typed-after-click");
+    await page.keyboard.press("Enter");
+    await expect(shown.locator("[data-live-content]")).toContainText("GOT-typed-after-click", { timeout: 15_000 });
+  });
+}
 
 test("command palette switches sessions", async ({ page, spawnServe }) => {
   const serve = await spawnServe({

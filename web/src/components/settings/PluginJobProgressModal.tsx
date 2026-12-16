@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { fetchPluginJob, type PluginJob } from "../../lib/api";
 import { BUTTON_PRIMARY } from "../../lib/surfaces";
@@ -57,7 +57,7 @@ export function PluginJobProgressModal({ jobId, title, onClose }: PluginJobProgr
   const failedError = job?.job.status.state === "failed" ? job.job.status.error : null;
   const close = useCallback(() => onClose(!gone && state === "succeeded"), [onClose, gone, state]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!done) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;

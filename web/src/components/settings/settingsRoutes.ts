@@ -11,8 +11,9 @@ interface RoutePage {
   replaces?: readonly string[];
   /** No content yet: hidden everywhere until its page issue lands. */
   unavailable?: true;
-  /** Applies only where the Daemon runs on Linux: hidden, with its fields, on any other or unknown platform. */
-  linuxOnly?: true;
+  /** Sections on this page that apply only where the Daemon runs on Linux: hidden, with their fields, on any other or
+   *  unknown platform, while the rest of the page shows. */
+  linuxOnlySections?: readonly string[];
 }
 
 /** Every Settings page, grouped and ordered as the sidebar and the phone's section list show them. */
@@ -119,10 +120,10 @@ export const SETTINGS_GROUPS = [
       {
         id: "idle-and-sleep",
         label: "Idle & sleep",
-        blurb: "Keep Sessions running across Daemon restarts.",
-        keywords: ["linux", "service", "systemd"],
+        blurb: "When idle Sessions stop, keeping the computer awake, and keeping Sessions running on Linux.",
+        keywords: ["idle", "sleep", "awake", "auto-stop"],
         replaces: ["systemd"],
-        linuxOnly: true,
+        linuxOnlySections: ["systemd"],
       },
       {
         id: "trash",
@@ -193,23 +194,27 @@ export function settingsPage(id: TabId): SettingsPage {
   return PAGES.find((p) => p.id === id)!;
 }
 
-/** Whether page `id` applies to a Daemon on `platform` (`ServerAbout.platform`). */
-export function pageShownOn(id: TabId, platform: string | undefined): boolean {
+/** Whether page `id` shows `section` to a Daemon on `platform` (`ServerAbout.platform`); an unknown platform is not
+ *  Linux, so a Linux-only section stays hidden until the answer says otherwise. */
+export function sectionShownOn(id: TabId, section: string, platform: string | undefined): boolean {
   const p = settingsPage(id);
-  return !("linuxOnly" in p && p.linuxOnly) || platform === "linux";
+  return !("linuxOnlySections" in p && p.linuxOnlySections?.includes(section)) || platform === "linux";
 }
 
-/** Whether a field applies to a Daemon on `platform`: a field on a page that doesn't apply is left out with it. */
+/** Whether a field applies to a Daemon on `platform`: a field in a section its page hides is left out with it. */
 export function fieldShownOn(
   d: Pick<SettingsFieldDescriptor, "section" | "field" | "web_tab">,
   platform: string | undefined,
 ): boolean {
   const tab = tabOf(d);
-  return tab === undefined || pageShownOn(tab, platform);
+  return tab === undefined || sectionShownOn(tab, d.section, platform);
 }
 
 /** CityHall client mode's short nav, in order. */
 export const CITYHALL_TAB_IDS: readonly TabId[] = ["theme", "trash", "mcp-servers", "usage-data", "plugins"];
+
+/** The `session` fields Idle & sleep groups under Sleep; its other `session` fields are idle ones. */
+export const SLEEP_FIELDS: readonly string[] = ["prevent_sleep_when_active", "prevent_sleep_idle_grace_minutes"];
 
 /** The `session` fields the Trash page renders, and the only ones CityHall surfaces. */
 export const TRASH_FIELDS: readonly string[] = ["delete_to_trash", "confirm_delete", "trash_retention_minutes"];
@@ -238,6 +243,13 @@ export function tabOf(d: Pick<SettingsFieldDescriptor, "section" | "field" | "we
   if (fromWebTab) return fromWebTab;
   if (d.section === "session" && TRASH_FIELDS.includes(d.field)) return "trash";
   return d.section.startsWith("plugin:") ? "plugins" : SECTION_TO_TAB[d.section];
+}
+
+/** Pages that render a field a Profile can override, in nav order: Settings shows the Profile picker on each, and a
+ *  Profile's view links to each. */
+export function profileScopedPages(schema: readonly SettingsFieldDescriptor[]): TabId[] {
+  const tabs = new Set(schema.filter((d) => d.profile_overridable && d.web_write.policy !== "local_only").map(tabOf));
+  return PAGES.map((p) => p.id).filter((id) => tabs.has(id));
 }
 
 /** Names of `section` fields rendered on `tab`. */

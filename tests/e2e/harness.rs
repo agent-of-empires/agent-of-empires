@@ -979,22 +979,26 @@ last_seen_version = "{}"
         self.spawn(&[]);
     }
 
-    /// `env` arguments pinning autostart and daemon discovery in the pane. A
-    /// running tmux server keeps the environment of the client that started
-    /// it, so the policy goes on the command line: `set_env` values win and
-    /// everything else is unset. `env` needs every `-u` before the first
-    /// assignment.
+    /// `env` arguments pinning autostart, daemon discovery and the serve port
+    /// in the pane. A running tmux server keeps the environment of the client
+    /// that started it, so the policy goes on the command line: `set_env`
+    /// values win and everything else is unset. `env` needs every `-u` before
+    /// the first assignment.
     fn pane_env_policy(&self) -> String {
-        let (set, unset): (Vec<_>, Vec<_>) =
-            ["AOE_NO_AUTOSTART", "AOE_DAEMON_URL", "AOE_DAEMON_TOKEN"]
-                .into_iter()
-                .map(|name| {
-                    (
-                        name,
-                        self.extra_env.iter().rev().find(|(key, _)| key == name),
-                    )
-                })
-                .partition(|(_, value)| value.is_some());
+        let (set, unset): (Vec<_>, Vec<_>) = [
+            "AOE_NO_AUTOSTART",
+            "AOE_DAEMON_URL",
+            "AOE_DAEMON_TOKEN",
+            "AOE_SERVE_PORT",
+        ]
+        .into_iter()
+        .map(|name| {
+            (
+                name,
+                self.extra_env.iter().rev().find(|(key, _)| key == name),
+            )
+        })
+        .partition(|(_, value)| value.is_some());
         let unset = unset.into_iter().map(|(name, _)| format!("-u {name}"));
         let set = set.into_iter().map(|(name, value)| {
             let value = value

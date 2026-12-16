@@ -1,38 +1,30 @@
 //! `aoe serve` command -- start a web dashboard for remote session access
 
+use crate::server::exposure_auth::{
+    host_is_localhost, validate_auth_combination, validate_remote_passphrase, AuthMode,
+};
 use anyhow::{bail, Context, Result};
+use clap::builder::{EnumValueParser, TypedValueParser};
 use clap::{Args, ValueEnum};
 use std::future::Future;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-/// How the dashboard authenticates HTTP/WS requests.
-///
-/// `Token` is the historical default: a random URL token gates every
-/// request. `Passphrase` drops the token gate but keeps the passphrase
-/// login wall as the sole human gate (useful behind a reverse proxy
-/// where pasting a token URL on mobile is too high friction).
-/// `None` disables both, equivalent to legacy `--no-auth`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, ValueEnum)]
 #[value(rename_all = "lowercase")]
-#[serde(rename_all = "lowercase")]
-pub enum AuthMode {
+enum AuthModeArg {
     Token,
     Passphrase,
     None,
 }
 
-impl AuthMode {
-    /// CLI string form, matching what `--auth=<MODE>` accepts. The
-    /// match arms are kept in lockstep with clap's `value(rename_all =
-    /// "lowercase")` derive by the `auth_mode_cli_str_matches_clap`
-    /// unit test, which round-trips each string through `ValueEnum`.
-    pub(crate) fn as_cli_str(self) -> &'static str {
-        match self {
-            AuthMode::Token => "token",
-            AuthMode::Passphrase => "passphrase",
-            AuthMode::None => "none",
+impl From<AuthModeArg> for AuthMode {
+    fn from(value: AuthModeArg) -> Self {
+        match value {
+            AuthModeArg::Token => Self::Token,
+            AuthModeArg::Passphrase => Self::Passphrase,
+            AuthModeArg::None => Self::None,
         }
     }
 }
@@ -58,7 +50,11 @@ pub struct ServeArgs {
     /// `passphrase` (no token URL, passphrase login wall only),
     /// or `none` (no auth at all, requires --behind-proxy or --tailnet).
     /// Mutually exclusive with --no-auth (which aliases --auth=none).
-    #[arg(long, value_enum, conflicts_with = "no_auth")]
+    #[arg(
+        long,
+        value_parser = EnumValueParser::<AuthModeArg>::new().map(AuthMode::from),
+        conflicts_with = "no_auth",
+    )]
     pub auth: Option<AuthMode>,
 
     /// Disable authentication (requires --behind-proxy or --tailnet).
@@ -399,14 +395,6 @@ fn resolve_serve_port(
         .with_context(|| format!("Invalid AOE_SERVE_PORT {raw:?}: expected 1-65535"))
 }
 
-/// Pure check used by both the CLI validator and its unit tests.
-fn host_is_localhost(host: &str) -> bool {
-    host == "localhost"
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
-}
-
 /// Resolve the effective `AuthMode` from the two CLI surfaces
 /// (`--auth=<mode>` and the legacy `--no-auth` alias). Clap's
 /// `conflicts_with` already rejects passing both, so the
@@ -418,94 +406,6 @@ fn resolve_auth_mode(auth: Option<AuthMode>, no_auth: bool) -> AuthMode {
         (None, false) => AuthMode::Token,
         (Some(_), true) => unreachable!("clap conflicts_with prevents this"),
     }
-}
-
-fn validate_remote_passphrase(passphrase: Option<&str>) -> Result<()> {
-    let Some(passphrase) = passphrase.filter(|p| !p.trim().is_empty()) else {
-        bail!("Remote exposure (`--remote` or `[serve] remote`) requires a non-empty --passphrase, --passphrase-stdin, or AOE_SERVE_PASSPHRASE");
-    };
-    if let Some(length) = crate::server::login::short_passphrase_length(passphrase) {
-        bail!(
-            "Remote exposure (`--remote` or `[serve] remote`) needs a passphrase of at least {} characters, got {length}. \
-             If your shell expanded or split it, single-quote it \
-             (`--passphrase '$X%G&TEST.demo'` or `AOE_SERVE_PASSPHRASE='...'`), \
-             or read it from a file with --passphrase-stdin. \
-             `--restart` and `--rollback` reuse the recorded passphrase: \
-             run `aoe serve --stop`, then start again with a longer one.",
-            crate::server::login::MIN_PASSPHRASE_LENGTH
-        );
-    }
-    Ok(())
-}
-
-/// Reject mode + flag combinations that the daemon refuses to start
-/// with. Pure for unit testing; produces the same `anyhow::Error`
-/// shape as the inline guards used to.
-fn validate_auth_combination(
-    auth_mode: AuthMode,
-    has_passphrase: bool,
-    is_localhost: bool,
-    behind_proxy: bool,
-    remote: bool,
-    host: &str,
-) -> Result<()> {
-    // --auth=passphrase needs a passphrase: passphrase is the sole
-    // human gate, an empty wall means no auth at all.
-    if matches!(auth_mode, AuthMode::Passphrase) && !has_passphrase {
-        bail!(
-            "--auth=passphrase requires --passphrase <VALUE>, --passphrase-stdin, or AOE_SERVE_PASSPHRASE.\n\
-             Without a passphrase there is no gate. Use --auth=none if that is intended."
-        );
-    }
-
-    // --auth=none silently discarding a provided passphrase is the
-    // legacy misleading behavior of `--no-auth --passphrase`; reject
-    // explicitly so the user picks the mode they actually want.
-    if matches!(auth_mode, AuthMode::None) && has_passphrase {
-        bail!("--auth=none does not honor --passphrase; use --auth=passphrase instead.");
-    }
-
-    // Reduced-auth modes on a non-loopback bind require a proxy that
-    // terminates TLS.
-    if matches!(auth_mode, AuthMode::None | AuthMode::Passphrase) && !is_localhost && !behind_proxy
-    {
-        bail!(
-            "Refusing to start with --auth={} on {}.\n\
-             Reduced-auth modes on a non-loopback bind require --behind-proxy or --tailnet,\n\
-             which signal that a proxy (an upstream reverse proxy or Tailscale\n\
-             Serve) terminates TLS in front of aoe.",
-            auth_mode.as_cli_str(),
-            host
-        );
-    }
-
-    // Block reduced-auth with --remote: --remote auto-spawns a public
-    // ingress and mandates token + passphrase. Collapsing the token
-    // away (or dropping auth entirely) on a publicly-reachable tunnel
-    // is never the intent.
-    if matches!(auth_mode, AuthMode::None | AuthMode::Passphrase) && remote {
-        bail!(
-            "Refusing to start with --auth={} in remote mode.\n\
-             --remote exposes the dashboard to the public internet and requires\n\
-             both token auth and a passphrase. If you have an external reverse\n\
-             proxy, use --behind-proxy instead of --remote.",
-            auth_mode.as_cli_str()
-        );
-    }
-
-    // A TCP loopback peer may be a sandbox container or another local user,
-    // so only an operator-declared proxy can vouch for unauthenticated callers.
-    if matches!(auth_mode, AuthMode::None) && !behind_proxy {
-        bail!(
-            "Refusing to start with --auth=none without --behind-proxy or --tailnet.\n\
-             Any process that can reach the TCP port, including sandbox containers\n\
-             on Docker Desktop, OrbStack or Podman machine, would get full control.\n\
-             Use the default token auth or --auth=passphrase. CLI access over the\n\
-             owner-only Unix socket needs no token."
-        );
-    }
-
-    Ok(())
 }
 
 /// A daemon behind an external reverse proxy (`--behind-proxy`, no `--remote`)
@@ -904,6 +804,10 @@ pub(crate) const SERVE_LAUNCH_SCHEMA: u32 = 4;
 const SERVE_INSTANCE_ENV: &str = "AOE_SERVE_INSTANCE_ID";
 
 impl ServeLaunch {
+    pub(crate) fn uses_token_auth(&self) -> bool {
+        self.auth_mode == AuthMode::Token
+    }
+
     /// Rebuild the `ServeArgs` needed to relaunch this daemon. The
     /// effective auth mode is replayed via `--auth`; clap's `--no-auth`
     /// alias is not needed since `--auth=none` covers it. The passphrase
@@ -1788,7 +1692,6 @@ async fn validate_launch_args(profile: &str, args: &ServeArgs) -> Result<AuthMod
         validate_auth_combination(
             auth_mode,
             args.passphrase.is_some(),
-            host_is_localhost(&args.host),
             args.behind_proxy || args.tailnet,
             args.remote,
             &args.host,
@@ -2377,7 +2280,7 @@ fn daemon_child_args(args: &ServeArgs, profile: &str) -> Vec<String> {
         push(&["--no-auth"]);
     }
     if let Some(mode) = args.auth {
-        push(&["--auth", mode.as_cli_str()]);
+        push(&["--auth", mode.as_str()]);
     }
     if args.behind_proxy {
         push(&["--behind-proxy"]);
@@ -3223,7 +3126,6 @@ async fn stop_daemon_locked(
             && !process.exited()?,
         "Daemon incarnation changed during authorization; preserving serve state"
     );
-    let lifetime_owned = transaction.try_lifetime()?.is_none();
     tracing::info!(target: "serve.shutdown", pid, "sending SIGTERM to daemon");
     process.signal(nix::libc::SIGTERM)?;
     let term_deadline = std::time::Instant::now() + std::time::Duration::from_secs(7);
@@ -3245,12 +3147,11 @@ async fn stop_daemon_locked(
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
-    if lifetime_owned {
-        anyhow::ensure!(
-            transaction.try_lifetime()?.is_some(),
-            "Daemon retained lifetime ownership after physical exit; preserving serve state"
-        );
-    }
+    // The proven-exited Daemon released its lease. Hold it here so the state is deleted only
+    // while nothing else owns the namespace.
+    let _lifetime = transaction.try_lifetime()?.context(
+        "Daemon exited, but another process holds the serve lifetime lease; preserving serve state",
+    )?;
     clear_serve_state(pid);
     if announce {
         println!("Stopped aoe serve daemon (PID {})", pid);
@@ -3954,36 +3855,29 @@ mod tests {
     #[test]
     fn validate_token_mode_loopback_ok() {
         assert!(
-            validate_auth_combination(AuthMode::Token, false, true, false, false, "127.0.0.1")
-                .is_ok()
+            validate_auth_combination(AuthMode::Token, false, false, false, "127.0.0.1").is_ok()
         );
     }
 
     #[test]
     fn validate_passphrase_without_passphrase_fails() {
-        let err =
-            validate_auth_combination(AuthMode::Passphrase, false, true, false, false, "127.0.0.1")
-                .unwrap_err();
+        let err = validate_auth_combination(AuthMode::Passphrase, false, false, false, "127.0.0.1")
+            .unwrap_err();
         assert!(err.to_string().contains("--auth=passphrase requires"));
     }
 
     #[test]
     fn validate_passphrase_with_passphrase_loopback_ok() {
-        assert!(validate_auth_combination(
-            AuthMode::Passphrase,
-            true,
-            true,
-            false,
-            false,
-            "127.0.0.1"
-        )
-        .is_ok());
+        assert!(
+            validate_auth_combination(AuthMode::Passphrase, true, false, false, "127.0.0.1")
+                .is_ok()
+        );
     }
 
     #[test]
     fn validate_none_with_passphrase_rejected() {
-        let err = validate_auth_combination(AuthMode::None, true, true, false, false, "127.0.0.1")
-            .unwrap_err();
+        let err =
+            validate_auth_combination(AuthMode::None, true, false, false, "127.0.0.1").unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("--auth=none does not honor --passphrase"));
         assert!(msg.contains("--auth=passphrase"));
@@ -3991,29 +3885,22 @@ mod tests {
 
     #[test]
     fn validate_passphrase_non_loopback_needs_behind_proxy() {
-        let err =
-            validate_auth_combination(AuthMode::Passphrase, true, false, false, false, "0.0.0.0")
-                .unwrap_err();
+        let err = validate_auth_combination(AuthMode::Passphrase, true, false, false, "0.0.0.0")
+            .unwrap_err();
         assert!(err.to_string().contains("--behind-proxy"));
     }
 
     #[test]
     fn validate_passphrase_non_loopback_with_behind_proxy_ok() {
-        assert!(validate_auth_combination(
-            AuthMode::Passphrase,
-            true,
-            false,
-            true,
-            false,
-            "0.0.0.0"
-        )
-        .is_ok());
+        assert!(
+            validate_auth_combination(AuthMode::Passphrase, true, true, false, "0.0.0.0").is_ok()
+        );
     }
 
     #[test]
     fn validate_none_non_loopback_needs_behind_proxy() {
-        let err = validate_auth_combination(AuthMode::None, false, false, false, false, "0.0.0.0")
-            .unwrap_err();
+        let err =
+            validate_auth_combination(AuthMode::None, false, false, false, "0.0.0.0").unwrap_err();
         assert!(err.to_string().contains("--behind-proxy"));
     }
 
@@ -4022,21 +3909,24 @@ mod tests {
         // A loopback peer is not proof of a host process: Docker Desktop,
         // OrbStack and Podman machine forward container traffic to host
         // 127.0.0.1, so TCP no-auth would hand owner authority to sandboxes.
-        let err = validate_auth_combination(AuthMode::None, false, true, false, false, "127.0.0.1")
+        let err = validate_auth_combination(AuthMode::None, false, false, false, "127.0.0.1")
             .unwrap_err();
         assert!(err.to_string().contains("--behind-proxy"));
-        assert!(
-            validate_auth_combination(AuthMode::None, false, true, true, false, "127.0.0.1")
-                .is_ok()
-        );
+        assert!(validate_auth_combination(AuthMode::None, false, true, false, "127.0.0.1").is_ok());
     }
 
     #[test]
-    fn validate_passphrase_with_remote_rejected() {
-        let err =
-            validate_auth_combination(AuthMode::Passphrase, true, true, false, true, "127.0.0.1")
-                .unwrap_err();
-        assert!(err.to_string().contains("in remote mode"));
+    fn validate_passphrase_with_remote_preserves_refusal_order() {
+        for (has_passphrase, host, refusal) in [
+            (false, "0.0.0.0", "--auth=passphrase requires"),
+            (true, "0.0.0.0", "--auth=passphrase on 0.0.0.0"),
+            (true, "127.0.0.1", "--auth=passphrase in remote mode"),
+        ] {
+            let err =
+                validate_auth_combination(AuthMode::Passphrase, has_passphrase, false, true, host)
+                    .unwrap_err();
+            assert!(err.to_string().contains(refusal), "{err}");
+        }
     }
 
     #[test]
@@ -4080,8 +3970,8 @@ mod tests {
 
     #[test]
     fn validate_none_with_remote_rejected() {
-        let err = validate_auth_combination(AuthMode::None, false, true, false, true, "127.0.0.1")
-            .unwrap_err();
+        let err =
+            validate_auth_combination(AuthMode::None, false, false, true, "127.0.0.1").unwrap_err();
         assert!(err.to_string().contains("in remote mode"));
     }
 
@@ -4090,45 +3980,87 @@ mod tests {
         // --remote requires token + passphrase; the passphrase requirement
         // is enforced separately. Token + remote alone is the existing
         // valid combination and must keep passing.
+        assert!(validate_auth_combination(AuthMode::Token, true, false, true, "127.0.0.1").is_ok());
+    }
+
+    #[test]
+    fn auth_arguments_round_trip_through_daemon_child() {
+        use clap::Parser;
+
+        let Err(help) = crate::cli::Cli::try_parse_from(["aoe", "serve", "--help"]) else {
+            panic!("expected serve help");
+        };
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
         assert!(
-            validate_auth_combination(AuthMode::Token, true, true, false, true, "127.0.0.1")
-                .is_ok()
+            help.to_string()
+                .contains("[possible values: token, passphrase, none]"),
+            "{help}"
         );
-    }
 
-    #[test]
-    fn auth_mode_cli_str_matches_clap() {
-        // Drift guard: `as_cli_str()` and clap's `value(rename_all =
-        // "lowercase")` derive must agree. If someone renames a variant
-        // or changes the rename_all rule without updating the match,
-        // this round-trip fails. Catches the silent split where
-        // `--auth=passphrase` parses but the daemon respawn emits
-        // `--auth Passphrase`.
-        for variant in <AuthMode as ValueEnum>::value_variants() {
-            let cli_str = variant.as_cli_str();
-            let parsed = AuthMode::from_str(cli_str, true).unwrap_or_else(|_| {
-                panic!("clap rejects as_cli_str() output {:?}", cli_str);
-            });
-            assert_eq!(parsed, *variant);
-            let pv = variant
-                .to_possible_value()
-                .expect("non-skipped variant has a PossibleValue");
-            assert_eq!(pv.get_name(), cli_str);
+        for (options, expected) in [
+            (&[][..], AuthMode::Token),
+            (&["--no-auth"], AuthMode::None),
+            (&["--auth=token"], AuthMode::Token),
+            (&["--auth=passphrase"], AuthMode::Passphrase),
+            (&["--auth=none"], AuthMode::None),
+        ] {
+            let argv = ["aoe", "serve"].into_iter().chain(options.iter().copied());
+            let Some(crate::cli::Commands::Serve(args)) =
+                crate::cli::Cli::try_parse_from(argv).unwrap().command
+            else {
+                panic!("expected serve for {options:?}");
+            };
+            assert_eq!(resolve_auth_mode(args.auth, args.no_auth), expected);
+
+            let argv = std::iter::once("aoe".to_owned()).chain(daemon_child_args(&args, ""));
+            let Some(crate::cli::Commands::Serve(child)) =
+                crate::cli::Cli::try_parse_from(argv).unwrap().command
+            else {
+                panic!("expected daemon child for {options:?}");
+            };
+            assert_eq!((child.auth, child.no_auth), (args.auth, args.no_auth));
+        }
+
+        for (options, expected) in [
+            (
+                &["--auth=none", "--no-auth"][..],
+                clap::error::ErrorKind::ArgumentConflict,
+            ),
+            (&["--auth=TOKEN"], clap::error::ErrorKind::InvalidValue),
+        ] {
+            let argv = ["aoe", "serve"].into_iter().chain(options.iter().copied());
+            let Err(error) = crate::cli::Cli::try_parse_from(argv) else {
+                panic!("accepted {options:?}");
+            };
+            assert_eq!(error.kind(), expected, "{options:?}");
         }
     }
 
     #[test]
-    fn auth_mode_serde_matches_cli_str() {
-        // serve.launch persists the auth mode as JSON; the serde
-        // representation must match clap's `--auth=<mode>` spelling so a
-        // restart replays the same flag. Guards the serde `rename_all`
-        // against drift from `as_cli_str()`.
-        for variant in <AuthMode as ValueEnum>::value_variants() {
-            let json = serde_json::to_string(variant).expect("serialize AuthMode");
-            assert_eq!(json, format!("\"{}\"", variant.as_cli_str()));
-            let back: AuthMode = serde_json::from_str(&json).expect("deserialize AuthMode");
-            assert_eq!(back, *variant);
+    #[serial_test::serial]
+    fn serve_launch_round_trips_auth_mode() -> Result<()> {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let mut launch = sample_launch();
+        let file = launch_file("serve.launch")?;
+
+        for (mode, spelling) in [
+            (AuthMode::Token, "token"),
+            (AuthMode::Passphrase, "passphrase"),
+            (AuthMode::None, "none"),
+        ] {
+            launch.auth_mode = mode;
+            launch.has_passphrase = mode == AuthMode::Passphrase;
+            write_serve_launch(&launch)?;
+            let raw = file.read()?.context("missing serve.launch")?;
+            let record: serde_json::Value = serde_json::from_str(&raw)?;
+            assert_eq!(record["auth_mode"], spelling);
+
+            let restored = read_serve_launch()?;
+            assert_eq!(restored, launch);
+            assert_eq!(restored.to_serve_args(None).auth, Some(mode));
         }
+
+        Ok(())
     }
 
     #[test]

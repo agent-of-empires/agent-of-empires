@@ -148,6 +148,14 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             patch(api::update_session_mcp_access).layer(read_only.clone()),
         )
         .route(
+            "/api/sessions/{id}/access-request",
+            post(api::resolve_access_request).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/{id}/mcp-links/{peer}",
+            delete(api::remove_session_link).layer(read_only.clone()),
+        )
+        .route(
             "/api/sessions/{id}/diff/files",
             get(api::session_diff_files),
         )
@@ -773,7 +781,7 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/sessions/{id}/queue",
             post(api::queue_enqueue)
                 .get(api::queue_list)
-                .delete(api::queue_clear)
+                .patch(api::queue_clear)
                 .layer(read_only.clone()),
         )
         .route(

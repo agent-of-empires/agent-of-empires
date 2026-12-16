@@ -21,11 +21,38 @@ impl Instance {
         self.pane_dead_observed = prior.pane_dead_observed;
         self.agent_pane = std::mem::take(&mut prior.agent_pane);
         self.auxiliary = std::mem::take(&mut prior.auxiliary);
-        self.inherit_process_runtime(prior);
+        self.capture_poller.adopt_reload(
+            &prior.capture_poller,
+            prior.held(),
+            Held::new(&self.tool, self.active_execution.as_ref()),
+            Unserved::Stop,
+        );
+        self.inherit_process_fields(prior);
+    }
+
+    /// A tmux status refresh is not a new launch: keep compatible repair pacing.
+    pub(crate) fn inherit_process_runtime_from_reload(&mut self, prior: Self) {
+        self.capture_poller.adopt_reload(
+            &prior.capture_poller,
+            prior.held(),
+            Held::new(&self.tool, self.active_execution.as_ref()),
+            Unserved::Stop,
+        );
+        self.inherit_process_fields(prior);
     }
 
     /// Keep launch-owned process state without replacing a fresh status observation.
     pub(crate) fn inherit_process_runtime(&mut self, prior: Self) {
+        self.capture_poller.adopt_relaunch(
+            &prior.capture_poller,
+            prior.held(),
+            prior.last_start_time != self.last_start_time,
+            Held::new(&self.tool, self.active_execution.as_ref()),
+        );
+        self.inherit_process_fields(prior);
+    }
+
+    fn inherit_process_fields(&mut self, prior: Self) {
         // An error that could not be written to disk survives the reload that
         // re-reads the row without it, for the same turn of the same launch.
         if self.lifecycle_generation == prior.lifecycle_generation {
@@ -41,7 +68,6 @@ impl Instance {
         }
         self.inherit_acp_load_capability(&prior);
         self.last_start_time = prior.last_start_time;
-        self.capture_poller = prior.capture_poller;
         self.retroactive_capture_excludes = prior.retroactive_capture_excludes;
         self.force_fresh_next_launch = prior.force_fresh_next_launch;
         // Launch-scoped: the launch sets these after its merge, and a launch that ran clears
@@ -183,6 +209,8 @@ impl Instance {
         self.last_error_check = previous.last_error_check;
         self.last_start_time = previous.last_start_time;
         self.plugin_revival_pending = previous.plugin_revival_pending;
+        self.first_turn_handoff = previous.first_turn_handoff.clone();
+        self.first_turn_handoff_baseline = None;
         self.capture_poller.adopt_reload(
             &previous.capture_poller,
             previous.held(),
@@ -647,6 +675,23 @@ mod tests {
         assert_eq!(live.sandbox_launch, None);
     }
 
+    /// A reload or a committed profile move keeps the first-turn handoff claim.
+    #[test]
+    fn reload_and_profile_move_preserve_first_turn_handoff() {
+        let mut previous = inst();
+        previous.arm_first_turn_handoff("turn");
+        previous.mark_first_turn_delivered();
+        let handoff = previous.first_turn_handoff.clone();
+
+        let mut reloaded = inst();
+        reloaded.merge_runtime_from_reload(&previous);
+        assert_eq!(reloaded.first_turn_handoff, handoff);
+
+        let mut moved = inst();
+        moved.merge_runtime_for_profile_move(&previous);
+        assert_eq!(moved.first_turn_handoff, handoff);
+    }
+
     /// An error that never reached disk survives a reload of the same turn of
     /// the same launch, legacy turns included, and marks no other turn.
     #[test]
@@ -744,6 +789,63 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .stop();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn empty_launch_adoption_preserves_canonical_poller_and_next_observation() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut canonical = Instance::new("canonical-poller", "/tmp/test");
+        canonical.tool = "claude".into();
+        canonical.source_profile = "compatible-canonical-poller".into();
+        let storage = crate::session::Storage::new_unwatched(&canonical.source_profile).unwrap();
+        storage
+            .update(|rows, _| {
+                rows.push(canonical.clone());
+                Ok(())
+            })
+            .unwrap();
+        let launched = canonical.clone();
+        let poller = running_poller(
+            &canonical.id,
+            &canonical.tool,
+            canonical.active_execution.clone(),
+        );
+        canonical.capture_poller.set_handle(Some(poller.clone()));
+        canonical.inherit_process_runtime(launched);
+        assert!(
+            canonical
+                .capture_poller
+                .handle()
+                .is_some_and(|held| Arc::ptr_eq(held, &poller)),
+            "an empty launch slot must not discard a compatible canonical watcher"
+        );
+        let sid = "11111111-2222-4333-8444-555555555555";
+        poller
+            .lock()
+            .unwrap()
+            .inject_test_update(&canonical.id, sid);
+        let observed = canonical
+            .capture_poller
+            .handle()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .latest_observation()
+            .unwrap();
+        assert_eq!(observed.1.sid, sid);
+        crate::session::sync::capture_launched_session_id_blocking(
+            &mut canonical,
+            &crate::file_watch::FileWatchService::noop(),
+            std::time::Duration::ZERO,
+            false,
+        );
+        assert_eq!(canonical.agent_session_id.as_deref(), Some(sid));
+        assert_eq!(
+            storage.load().unwrap()[0].agent_session_id.as_deref(),
+            Some(sid),
+            "the retained canonical watcher must persist its next observation",
+        );
     }
 
     #[test]

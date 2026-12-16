@@ -12,12 +12,16 @@ use super::{tool_error, McpServer};
 use crate::session::Instance;
 
 /// Tools a scoped caller may use. `suggest_session` is left out: it is not tied to a session.
-const SCOPED_TOOLS: [&str; 10] = [
+const SCOPED_TOOLS: [&str; 14] = [
     "whoami",
     "list_sessions",
     "create_session",
     "send",
     "set_mcp_access",
+    "request_access",
+    "request_link",
+    "request_adopt",
+    "find_session",
     "send_to_parent",
     "read_output",
     "wait_for",
@@ -81,7 +85,7 @@ impl McpServer {
     pub(super) async fn may_set_access(&self, caller: &str, id: &str, level: McpAccess) -> bool {
         let reach = self.reach_of(caller).await;
         let instances = self.state.instances.read().await;
-        reach.reaches(&instances, id) && !level.is_inherit() && reach.level.covers(level)
+        reach.governs(&instances, id) && !level.is_inherit() && reach.level.covers(level)
     }
 
     /// The refusal for a scoped `caller`'s `request`, or `None` once the request is confined:
@@ -149,7 +153,7 @@ impl McpServer {
             "set_mcp_access" => {
                 match id_arg(args, "session_id") {
                     Ok(None) => return None,
-                    Ok(Some(id)) if reach.reaches(&instances, &id) => {}
+                    Ok(Some(id)) if reach.governs(&instances, &id) => {}
                     _ => {
                         return out_of_scope(
                             "`session_id` is outside what this session's access level reaches, whether or not it exists.",
