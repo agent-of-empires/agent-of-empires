@@ -7,12 +7,15 @@ use super::detect::{
 };
 use super::utils::strip_ansi;
 
-/// Whether a native definition actually reads the pane. A bundled launch fallback
-/// whose detector is the hook-only default reads no pane-derived status.
-fn has_builtin_pane_detector(agent: &crate::agents::AgentDef) -> bool {
+/// Whether a native definition actually reads the pane. Hook-only and native-only
+/// defaults report no pane-derived status.
+pub(crate) fn has_builtin_pane_detector(agent: &crate::agents::AgentDef) -> bool {
     !std::ptr::fn_addr_eq(
         agent.detect_status,
         detect_hook_only_status as fn(&str) -> Status,
+    ) && !std::ptr::fn_addr_eq(
+        agent.detect_status,
+        detect_native_only_status as fn(&str) -> Status,
     )
 }
 
@@ -34,13 +37,16 @@ pub fn detect_status_from_content_in(profile: &str, content: &str, tool: &str) -
     if let Some(agent) = native.filter(|agent| has_builtin_pane_detector(agent)) {
         return (agent.detect_status)(&clean);
     }
-    // A plugin-declared agent, or a launch-only fallback without a pane adapter,
-    // reads through its declared rules while no custom command of that name
-    // replaces the program they describe.
+    // A plugin-declared agent, or a native-only tool whose rules a plugin supplies,
+    // reads through its declared rules while no custom command of that name replaces
+    // the program they describe.
     if detector_applies(profile, tool) {
         return super::detect::declared_detection(tool, &clean)
             .and_then(|detection| detection.status)
             .unwrap_or(Status::Idle);
+    }
+    if let Some(agent) = native {
+        return (agent.detect_status)(&clean);
     }
     Status::Idle
 }
@@ -174,7 +180,6 @@ macro_rules! manifest_detectors {
 // Stable `fn` pointers for the agent registry.
 manifest_detectors! {
     detect_claude_status => "claude",
-    detect_opencode_status => "opencode",
     detect_vibe_status => "vibe",
     detect_codex_status => "codex",
     detect_cursor_status => "cursor",
@@ -631,42 +636,6 @@ enter to select · esc to cancel"],
     3. Auto-generate KEK in DB
 
   Enter to select · ↑/↓ to navigate · n to add notes · Tab to switch questions · Esc to cancel",
-            ],
-        );
-        assert_all(
-            detect_opencode_status,
-            Status::Running,
-            &[
-                "Processing your request\nesc to interrupt",
-                "Working... esc interrupt",
-                "Generating ⠋",
-                "Loading ⠹",
-            ],
-        );
-        assert_all(
-            detect_opencode_status,
-            Status::Waiting,
-            &[
-                "allow this action? [y/n]",
-                "continue? (y/n)",
-                "△ Permission required\n  Allow once   Allow always   Reject",
-                "task complete.\n>",
-                "ready for input\n> ",
-                "done! what else can i help with?\n>",
-                "Select:\n❯ 1. Option A\n  2. Option B",
-                "Task complete! What else can I help with?\n>",
-                "Ready\n>>",
-            ],
-        );
-        assert_all(
-            detect_opencode_status,
-            Status::Idle,
-            &[
-                "some random output",
-                "file saved successfully",
-                "The approved plan remains:",
-                "the config will allow overrides",
-                "No permission required to run the tests.",
             ],
         );
         assert_all(
@@ -1265,16 +1234,6 @@ path: /workspace/secrets.env
             (
                 "claude",
                 "\x1b[38;5;174m✶\x1b[39m \x1b[38;5;180mWorking…\x1b[38;5;174m \x1b[38;5;246m(4s · ↓\x1b[39m \x1b[38;5;246m88 tokens)\x1b[39m\n\x1b[39m  \x1b[38;5;246mesc\x1b[39m \x1b[38;5;246mto\x1b[39m \x1b[38;5;246minterrupt\x1b[39m",
-                Status::Running,
-            ),
-            (
-                "opencode",
-                "\x1b[38;2;39;62;94m⬝⬝⬝⬝⬝⬝⬝⬝\x1b[0m  \x1b[38;2;238;238;238mesc \x1b[38;2;128;128;128minterrupt\x1b[0m",
-                Status::Running,
-            ),
-            (
-                "opencode",
-                "\x1b[38;2;255;255;255m⠋\x1b[0m generating",
                 Status::Running,
             ),
             ("unknown_tool", "Processing ⠋", Status::Idle),
@@ -3274,14 +3233,47 @@ Final prose line.\n";
     }
 
     #[test]
-    fn named_profile_and_direct_ansi_entrypoints_keep_their_boundaries() {
-        for (profile, tool, pane, expected) in [
-            ("unknown-tool-without-rules", "unknown_tool", "Processing ⠋", Status::Idle),
-            ("ansi-dispatch-without-rules", "opencode", "\x1b[38;2;39;62;94m⬝⬝⬝⬝⬝⬝⬝⬝\x1b[0m  \x1b[38;2;238;238;238mesc \x1b[38;2;128;128;128minterrupt\x1b[0m", Status::Running),
-            ("ansi-dispatch-without-rules", "opencode", "\x1b[38;2;255;255;255m⠋\x1b[0m generating", Status::Running),
-        ] {
-            assert_eq!(detect_status_from_content_in(profile, pane, tool), expected);
+    #[serial_test::serial(hook_base)]
+    fn declared_rules_reach_opencode_without_a_native_report() {
+        use crate::tmux::detect::DeclaredRule;
+        let _app = crate::session::test_support::isolate_app_dir();
+        struct RestoreDeclared(Option<Vec<(String, Vec<DeclaredRule>)>>);
+        impl Drop for RestoreDeclared {
+            fn drop(&mut self) {
+                if let Some(previous) = self.0.take() {
+                    crate::tmux::detect::install_declared_pane_rules(previous);
+                }
+            }
         }
+        let _restore = RestoreDeclared(Some(crate::tmux::detect::declared_pane_rules()));
+        assert_eq!(
+            detect_status_from_content_in("pane-rules-test", "esc to interrupt", "opencode"),
+            Status::Unknown
+        );
+        crate::tmux::detect::install_declared_pane_rules(vec![(
+            "opencode".to_string(),
+            vec![DeclaredRule {
+                status: Status::Running,
+                contains: Some("esc to interrupt".to_string()),
+                regex: None,
+            }],
+        )]);
+        assert_eq!(
+            detect_status_from_content_in("pane-rules-test", "esc to interrupt", "opencode"),
+            Status::Running
+        );
+    }
+
+    #[test]
+    fn named_profile_and_direct_ansi_entrypoints_keep_their_boundaries() {
+        assert_eq!(
+            detect_status_from_content_in(
+                "unknown-tool-without-rules",
+                "Processing ⠋",
+                "unknown_tool"
+            ),
+            Status::Idle
+        );
         let pane = "\x1b[38;5;174m✶\x1b[39m \x1b[38;5;180mWorking…\x1b[38;5;174m \x1b[38;5;246m(4s · ↓\x1b[39m \x1b[38;5;246m88 tokens)\x1b[39m\n\x1b[39m  \x1b[38;5;246mesc\x1b[39m \x1b[38;5;246mto\x1b[39m \x1b[38;5;246minterrupt\x1b[39m";
         assert_eq!(detect_claude_status(pane), Status::Running);
     }

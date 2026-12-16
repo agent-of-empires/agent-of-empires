@@ -144,7 +144,7 @@ pub(super) fn resolve_detected_status(
                 Status::Unknown
             }
         }
-        Status::Idle | Status::Running if is_dead => Status::Error,
+        Status::Idle | Status::Running | Status::Unknown if is_dead => Status::Error,
         Status::Idle | Status::Waiting if is_shell_stale => {
             resolve_shell_stale_status(pane_content, tool)
         }
@@ -361,6 +361,7 @@ mod tests {
             (Status::Idle, true, false, false, "", Status::Error),
             (Status::Idle, true, true, true, "", Status::Error),
             (Status::Running, true, false, false, "", Status::Error),
+            (Status::Unknown, true, false, false, "", Status::Error),
             (Status::Running, false, false, false, "", Status::Running),
             // A wrapped agent still rendering its TUI keeps Idle so status hooks fire.
             (Status::Idle, false, true, true, "$ ", Status::Unknown),
