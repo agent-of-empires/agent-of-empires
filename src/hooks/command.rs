@@ -244,16 +244,38 @@ fn hook_command_session_id_host(field: HookIdentityField, publisher: Option<&str
     )
 }
 
-/// A second `AOE_AGENT_BIN` ancestor marks a nested agent, whose id must not
-/// replace the pane's; with no launch pid in the container the walk runs to root.
+/// A second ancestor of the pane's agent marks a nested one, whose id must not replace the pane's;
+/// with no launch pid in the container the walk runs to root. An ancestor is that agent by any name
+/// its binary has had, by `AOE_AGENT_PROGRAM` as on the host, or by the file the launch resolved
+/// (`AOE_AGENT_EXE`), which can be named otherwise: Claude's native install runs as its version.
 fn hook_command_session_id_sandbox(
     base: &str,
     field: HookIdentityField,
     publisher: Option<&str>,
 ) -> String {
-    let publisher_guard = publisher.map_or_else(String::new, |name| {
-        format!("[ -z \"${{AOE_AGENT_BIN:-}}\" ] || [ \"$AOE_AGENT_BIN\" = {name} ] || exit 0; ")
+    let family = publisher.map_or_else(Vec::new, |name| {
+        std::iter::once(name)
+            .chain(crate::agents::retired_binaries(name).iter().copied())
+            .collect()
     });
+    let any_of = |value: &str| {
+        family
+            .iter()
+            .map(|name| format!(" || [ \"{value}\" = {name} ]"))
+            .collect::<String>()
+    };
+    let publisher_guard = if family.is_empty() {
+        String::new()
+    } else {
+        let names = any_of("$AOE_AGENT_BIN");
+        format!("[ -z \"${{AOE_AGENT_BIN:-}}\" ]{names} || exit 0; ")
+    };
+    // The guard above leaves only panes of this family, so its names need no look at the pane's.
+    let family_names = if family.len() > 1 {
+        any_of("$A")
+    } else {
+        String::new()
+    };
     let selector = match field {
         HookIdentityField::SessionId => {
             r#"if (.session_id|type)=="string" then .session_id else empty end"#
@@ -278,7 +300,7 @@ fn hook_command_session_id_sandbox(
          A=$(tr \"\\0\" \"\\n\" < /proc/$P/cmdline 2>/dev/null | head -n 1); \
          A=\"${{A##*/}}\"; \
          X=; [ -z \"$E\" ] || {{ X=$(readlink /proc/$P/exe 2>/dev/null); X=\"${{X% (deleted)}}\"; }}; \
-         {{ {{ [ -n \"$B\" ] && [ \"$A\" = \"$B\" ]; }} || {{ [ -n \"$Q\" ] && [ \"$A\" = \"$Q\" ]; }} || {{ [ -n \"$E\" ] && [ \"$X\" = \"$E\" ]; }}; }} && N=$((N + 1)); \
+         {{ {{ [ -n \"$B\" ] && [ \"$A\" = \"$B\" ]; }}{family_names} || {{ [ -n \"$Q\" ] && [ \"$A\" = \"$Q\" ]; }} || {{ [ -n \"$E\" ] && [ \"$X\" = \"$E\" ]; }}; }} && N=$((N + 1)); \
          P=$(sed -n \"s/^PPid:[[:space:]]*//p\" /proc/$P/status 2>/dev/null); \
          done; \
          [ \"$N\" -le 1 ] || exit 0; \
@@ -967,34 +989,34 @@ mod tests {
             return;
         }
         let tmp = TempDir::new().unwrap();
-        let agent = tmp.path().join("aoe-fake-agent");
-        let fallback = tmp.path().join("aoe-fake-fallback");
-        let wrapper = tmp.path().join("aoe-fake-wrapper");
-        let real_exe = tmp.path().join("cursor-real");
-        let cursor_link = tmp.path().join("cursor-agent");
-        std::os::unix::fs::symlink("/bin/sh", &agent).unwrap();
-        std::os::unix::fs::symlink("/bin/sh", &fallback).unwrap();
-        std::os::unix::fs::symlink("/bin/sh", &wrapper).unwrap();
-        let sh_target = std::fs::canonicalize("/bin/sh").unwrap();
-        std::fs::copy(&sh_target, &real_exe).unwrap();
-        std::fs::set_permissions(&real_exe, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::os::unix::fs::symlink(&real_exe, &cursor_link).unwrap();
-        let real_exe_canonical = std::fs::canonicalize(&real_exe).unwrap();
-        let real_exe_str = real_exe_canonical.to_str().unwrap();
-        let hook = hook_command_session_id_sandbox(
-            tmp.path().to_str().unwrap(),
-            HookIdentityField::SessionId,
-            None,
-        );
+        let link = |name: &str, to: &Path| {
+            let path = tmp.path().join(name);
+            std::os::unix::fs::symlink(to, &path).unwrap();
+            path
+        };
+        let sh = Path::new("/bin/sh");
+        let agent = link("aoe-fake-agent", sh);
+        let fallback = link("aoe-fake-fallback", sh);
+        let wrapper = link("aoe-fake-wrapper", sh);
+        let cursor = link("cursor-agent", sh);
+        let retired = link("agent", sh);
+        // Claude's native install: `claude` links to a file named for its version.
+        let version = tmp.path().join("2.1.347");
+        std::fs::copy(std::fs::canonicalize(sh).unwrap(), &version).unwrap();
+        let version = std::fs::canonicalize(&version).unwrap();
+        let claude = link("claude", &version);
         let payload = r#"{"session_id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}"#;
-        for (id, outer, agent_bin, agent_program, agent_exe, script, writes) in [
+        let own = r#"eval "$HOOK"; true"#;
+        let nested = r#""$NESTED" -c 'eval "$HOOK"; true'; true"#;
+        for (id, outer, bin, program, exe, publisher, inner, writes) in [
             (
                 "pane_agent",
                 &agent,
                 "aoe-fake-agent",
                 None,
                 None,
-                r#"eval "$HOOK"; true"#,
+                None,
+                None,
                 true,
             ),
             (
@@ -1003,8 +1025,19 @@ mod tests {
                 "aoe-fake-agent",
                 None,
                 None,
-                r#""$AGENT" -c 'eval "$HOOK"; true'; true"#,
+                None,
+                Some(&agent),
                 false,
+            ),
+            (
+                "wrapped_agent",
+                &wrapper,
+                "aoe-fake-agent",
+                None,
+                None,
+                None,
+                Some(&agent),
+                true,
             ),
             (
                 "pane_fallback_program",
@@ -1012,7 +1045,8 @@ mod tests {
                 "aoe-fake-agent",
                 Some("aoe-fake-fallback"),
                 None,
-                r#"eval "$HOOK"; true"#,
+                None,
+                None,
                 true,
             ),
             (
@@ -1021,7 +1055,8 @@ mod tests {
                 "aoe-fake-agent",
                 Some("aoe-fake-fallback"),
                 None,
-                r#""$FALLBACK" -c 'eval "$HOOK"; true'; true"#,
+                None,
+                Some(&fallback),
                 false,
             ),
             (
@@ -1030,7 +1065,8 @@ mod tests {
                 "aoe-fake-agent",
                 Some("aoe-fake-fallback"),
                 None,
-                r#""$FALLBACK" -c 'eval "$HOOK"; true'; true"#,
+                None,
+                Some(&fallback),
                 false,
             ),
             (
@@ -1039,68 +1075,99 @@ mod tests {
                 "aoe-fake-agent",
                 Some("aoe-fake-fallback"),
                 None,
-                r#""$AGENT" -c 'eval "$HOOK"; true'; true"#,
+                None,
+                Some(&agent),
                 false,
             ),
             (
-                "pane_symlink_target_exe",
-                &cursor_link,
-                "agent",
-                Some("cursor-agent"),
-                Some(real_exe_str),
-                r#"eval "$HOOK"; true"#,
+                "version_pane",
+                &version,
+                "claude",
+                None,
+                Some(&version),
+                Some("claude"),
+                None,
                 true,
             ),
             (
-                "nested_different_argv0_same_exe",
-                &cursor_link,
-                "agent",
-                Some("cursor-agent"),
-                Some(real_exe_str),
-                r#""$REAL_EXE" -c 'eval "$HOOK"; true'; true"#,
+                "version_nested",
+                &version,
+                "claude",
+                None,
+                Some(&version),
+                Some("claude"),
+                Some(&claude),
                 false,
             ),
             (
-                "nested_real_exe_then_symlink",
-                &real_exe,
-                "agent",
-                Some("cursor-agent"),
-                Some(real_exe_str),
-                r#""$CURSOR_LINK" -c 'eval "$HOOK"; true'; true"#,
+                "version_twice",
+                &version,
+                "claude",
+                None,
+                Some(&version),
+                Some("claude"),
+                Some(&version),
                 false,
             ),
             (
-                "native_wrapper_with_foreground_agent",
-                &wrapper,
-                "aoe-fake-agent",
+                "cursor_pane",
+                &cursor,
+                "cursor-agent",
                 None,
                 None,
-                r#""$AGENT" -c 'eval "$HOOK"; true'; true"#,
+                Some("cursor-agent"),
+                None,
                 true,
             ),
             (
-                "native_wrapper_with_nested_agent",
-                &wrapper,
-                "aoe-fake-agent",
+                "retired_in_cursor",
+                &cursor,
+                "cursor-agent",
                 None,
                 None,
-                r#""$AGENT" -c '"$AGENT" -c "eval \"\$HOOK\"; true"; true'; true"#,
+                Some("cursor-agent"),
+                Some(&retired),
+                false,
+            ),
+            (
+                "retired_pane",
+                &retired,
+                "agent",
+                None,
+                None,
+                Some("cursor-agent"),
+                None,
+                true,
+            ),
+            (
+                "cursor_in_retired",
+                &retired,
+                "agent",
+                None,
+                None,
+                Some("cursor-agent"),
+                Some(&cursor),
                 false,
             ),
         ] {
+            let hook = hook_command_session_id_sandbox(
+                tmp.path().to_str().unwrap(),
+                HookIdentityField::SessionId,
+                publisher,
+            );
+            let script = if inner.is_some() { nested } else { own };
             run_hook(outer, script, id, payload, |c| {
-                c.env("AGENT", &agent)
-                    .env("FALLBACK", &fallback)
-                    .env("REAL_EXE", &real_exe)
-                    .env("CURSOR_LINK", &cursor_link)
-                    .env("HOOK", &hook)
-                    .env("AOE_AGENT_BIN", agent_bin)
+                c.env("HOOK", &hook)
+                    .env("AOE_AGENT_BIN", bin)
                     .env_remove("AOE_AGENT_PROGRAM")
                     .env_remove("AOE_AGENT_EXE");
-                if let Some(program) = agent_program {
+                if let Some(program) = program {
                     c.env("AOE_AGENT_PROGRAM", program);
                 }
-                if let Some(exe) = agent_exe {
+                if let Some(inner) = inner {
+                    c.env("NESTED", inner);
+                }
+                if let Some(exe) = exe {
                     c.env("AOE_AGENT_EXE", exe);
                 }
             });
@@ -1114,7 +1181,8 @@ mod tests {
 
     /// Claude's Bash tool running `codex exec` (or Codex running `claude -p`) fires the nested
     /// agent's identity hook with the pane's inherited `AOE_*` environment. A publisher that names
-    /// its agent must only write from that agent's pane.
+    /// its agent must only write from that agent's pane, including one an earlier release launched
+    /// under a retired name.
     #[test]
     fn sandbox_session_id_command_skips_a_different_agents_publisher() {
         if !jq_available() {
@@ -1125,6 +1193,13 @@ mod tests {
         for (id, publisher, pane_agent, writes) in [
             ("same_agent", Some("codex"), Some("codex"), true),
             ("nested_other_agent", Some("codex"), Some("claude"), false),
+            (
+                "retired_name_pane",
+                Some("cursor-agent"),
+                Some("agent"),
+                true,
+            ),
+            ("grok_agent_pane", Some("grok"), Some("agent"), false),
             ("pane_without_agent_bin", Some("codex"), None, true),
             ("unnamed_publisher", None, Some("claude"), true),
         ] {
