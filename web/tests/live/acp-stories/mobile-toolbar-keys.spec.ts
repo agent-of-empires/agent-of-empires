@@ -103,20 +103,29 @@ while True:
     return segment;
   };
 
-  await test.step("Ctrl then Enter consumes the modifier without requesting keyboard focus", async () => {
+  await test.step("Ctrl then Enter consumes the modifier and leaves a closed keyboard closed", async () => {
     await expect(input).not.toBeFocused();
     await ctrl.click();
+    await expect(ctrl).toHaveAttribute("aria-pressed", "true");
     await page.getByRole("button", { name: "Enter", exact: true }).click();
-    const latched = await ctrl.getAttribute("aria-pressed");
+    await expect(ctrl).toHaveAttribute("aria-pressed", "false");
+    expect(await received()).toEqual(Buffer.from("\r"));
     await expect(input).not.toBeFocused();
-    expect(await page.evaluate(() => document.activeElement instanceof HTMLTextAreaElement)).toBe(false);
+  });
+  await test.step("Ctrl then Enter consumes the modifier while the keyboard is open", async () => {
     await page
       .getByRole("button", { name: "Type in terminal. Opens the keyboard; keys go straight to story-mobile-keys" })
       .click();
     await expect(input).toBeFocused();
+    await expect(ctrl).toBeVisible();
+    await ctrl.click();
+    await expect(ctrl).toHaveAttribute("aria-pressed", "true");
+    await expect(input).toBeFocused();
+    await page.getByRole("button", { name: "Enter", exact: true }).click();
+    await expect(ctrl).toHaveAttribute("aria-pressed", "false");
+    await expect(input).toBeFocused();
     await page.keyboard.type("c");
     expect(await received()).toEqual(Buffer.from("\rc"));
-    expect(latched).toBe("false");
   });
   await test.step("focused typing stays literal after toolbar keys", async () => {
     for (const latch of [false, true]) {

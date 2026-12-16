@@ -559,6 +559,7 @@ mod tests {
         assert!(supports_strip_types(PINNED_NODE_VERSION));
     }
 
+    #[cfg(unix)]
     #[test]
     #[serial_test::serial]
     fn resolve_prefers_env_var_and_reports_no_node() {
@@ -570,11 +571,10 @@ mod tests {
                 Err(NodeError::NoNode(_))
             ));
         }
-        let Some(p) = which("node") else {
-            crate::test_require::skip_or_fail("node not on PATH");
-            return;
-        };
-        let _env = crate::session::test_support::EnvGuard::set(&[("AOE_ACP_NODE", &p)]);
+        // Not the host's node: on a loaded machine it can miss the probe's deadline.
+        let node = temp.path().join("env/node");
+        fake_node(&node, &format!("v{PINNED_NODE_VERSION}"));
+        let _env = crate::session::test_support::EnvGuard::set(&[("AOE_ACP_NODE", &node)]);
         let resolved = resolve("", temp.path()).expect("env var resolves");
         assert!(matches!(resolved.source, NodeSource::Env));
     }

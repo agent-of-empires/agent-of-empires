@@ -1546,11 +1546,11 @@ describe("sendPrompt outcomes", () => {
     await waitFor(() => {
       expect(lists()).toBeGreaterThan(listed);
       expect(result.current.state.queuedPrompts).toMatchObject([{ id: rows[0]!.id, text: "/clear", held: true }]);
-      expect(result.current.state.lastError).toMatch(/could not confirm delivery/i);
+      expect(result.current.state.interactionError?.message).toMatch(/could not confirm delivery/i);
     });
     act(() => result.current.removeQueuedPrompt(rows[0]!.id));
     expect(result.current.state.queuedPrompts).toMatchObject([{ id: rows[0]!.id, held: true }]);
-    await waitFor(() => expect(result.current.state.lastError).toMatch(/could not remove/i));
+    await waitFor(() => expect(result.current.state.interactionError?.message).toMatch(/could not remove/i));
   });
 
   it.each([204, 403, 500])("keeps the held row visible until Clear all settles with %i", async (status) => {
@@ -1615,9 +1615,9 @@ describe("sendPrompt outcomes", () => {
     expect(posts("/queue").map((call) => JSON.parse(call.body!))).toMatchObject([{ id, text: "same content" }]);
     expect(result.current.state.queuedPrompts).toEqual([]);
     if (outcome === "delivery_unknown") {
-      expect(result.current.state.lastError).toMatch(/could not confirm delivery/i);
+      expect(result.current.state.interactionError?.message).toMatch(/could not confirm delivery/i);
     } else {
-      expect(result.current.state.lastError).toBeNull();
+      expect(result.current.state.interactionError).toBeNull();
     }
 
     await act(() => result.current.sendPrompt("same content"));
@@ -1662,7 +1662,7 @@ describe("sendPrompt outcomes", () => {
       await flushAsync();
       expect(calls.filter((c) => c.method === "PATCH")).toHaveLength(0);
       expect(posts("/acp/prompt")).toHaveLength(0);
-      expect(result.current.state.lastError).toBe("session is archived; unarchive it first");
+      expect(result.current.state.interactionError?.message).toBe("session is archived; unarchive it first");
     });
 
     it("does not call wake endpoints for a live session", async () => {
@@ -1683,7 +1683,7 @@ describe("sendPrompt outcomes", () => {
       await flushAsync();
       expect(posts("/acp/prompt")).toHaveLength(0);
       expect(result.current.state.queuedPrompts).toHaveLength(0);
-      expect(result.current.state.lastError).toMatch(/wake/i);
+      expect(result.current.state.interactionError?.message).toMatch(/wake/i);
     });
   });
 
@@ -1786,7 +1786,7 @@ describe("sendPrompt outcomes", () => {
     await act(() => result.current.sendPrompt("no room at the inn"));
     await flushAsync();
     expect(posts("/queue")).toHaveLength(0);
-    expect(result.current.state.lastError).toMatch(/capacity/i);
+    expect(result.current.state.interactionError?.message).toMatch(/capacity/i);
   });
 
   // A newer stop refused the prompt's start: a non-retryable 409, so the prompt is rejected with
@@ -1808,7 +1808,7 @@ describe("sendPrompt outcomes", () => {
     await act(() => result.current.sendPrompt("too late"));
     await flushAsync();
     expect(posts("/queue")).toHaveLength(0);
-    expect(result.current.state.lastError).toMatch(/409.*stop_fenced/);
+    expect(result.current.state.interactionError?.message).toMatch(/stop_fenced/);
   });
 
   // Both park kinds are sendable at `dispatch::decide`, and a still-limited spawn answers 503
@@ -2348,7 +2348,9 @@ describe("server queue", () => {
       await finish();
     }
     expect(textsOnServer()).toEqual(row.onServer);
-    expect(hook.result.current.state.lastError).toEqual(row.error && expect.stringContaining(row.error));
+    expect(hook.result.current.state.interactionError?.message ?? null).toEqual(
+      row.error && expect.stringContaining(row.error),
+    );
   });
 
   it("holds the next prompt until the earlier one's /queue fallback commits", async () => {
@@ -2385,7 +2387,7 @@ describe("server queue", () => {
       await waitFor(() => expect(waitingTexts(hook)).toEqual(["second"]));
       await act(async () => wake.resolve(null));
       await waitFor(() => expect(promptTexts()).toEqual(["second"]));
-      expect(hook.result.current.state.lastError).toContain("Could not wake this session");
+      expect(hook.result.current.state.interactionError?.message).toContain("Could not wake this session");
     } finally {
       await act(async () => {
         wake.resolve(null);
@@ -2608,7 +2610,7 @@ describe("server queue", () => {
       await waitFor(() => expect(promptTexts()).toEqual(["first", "second"]));
       expect(posts("/queue")).toEqual([]);
       if (failure) {
-        await waitFor(() => expect(reopened.result.current.state.lastError).toContain(String(failure)));
+        await waitFor(() => expect(reopened.result.current.state.interactionError?.message).toContain(String(failure)));
       } else {
         expect(textsOnServer()).toEqual(["first", "second"]);
       }
@@ -2732,7 +2734,7 @@ describe("server queue", () => {
       expect(reopened.result.current.state).toMatchObject({
         optimisticRows: [],
         turnActive: true,
-        lastError: replay.error,
+        interactionError: replay.error === null ? null : { message: replay.error },
       });
     } finally {
       await finish();
@@ -4007,7 +4009,7 @@ describe("server queue", () => {
       act(() => {
         void result.current.editQueuedPrompt(id, "replacement");
       });
-      await waitFor(() => expect(result.current.state.lastError).toMatch(/could not save/i));
+      await waitFor(() => expect(result.current.state.interactionError?.message).toMatch(/could not save/i));
       expect(result.current.state.queuedPrompts[0]).toMatchObject({ text: "replacement", pendingEdit: true });
     } finally {
       post.resolve();
@@ -4052,7 +4054,7 @@ describe("server queue", () => {
       expect(hook.result.current.state.queuedPrompts).toMatchObject(
         status === 404 ? [] : [{ id: "reset", text: "/clear" }],
       );
-      expect(hook.result.current.state.lastError).toBe(message);
+      expect(hook.result.current.state.interactionError?.message).toBe(message);
     });
   });
 
@@ -4077,7 +4079,7 @@ describe("server queue", () => {
       const hook = await openSession(sessionId);
       await waitFor(() => expect(calls.some((call) => call.method === "PATCH")).toBe(true));
       await waitFor(() => expect(hook.result.current.state.queuedPrompts).toEqual([]));
-      expect(hook.result.current.state.lastError).toBeNull();
+      expect(hook.result.current.state.interactionError).toBeNull();
       return;
     }
 
@@ -4271,6 +4273,7 @@ describe("server queue", () => {
       expect(posts("/queue")).toHaveLength(0);
       expect(result.current.state.queuedPrompts.map((q) => q.id)).not.toContain("r1");
       expect(result.current.state.lastError).toBeNull();
+      expect(result.current.state.interactionError).toBeNull();
     });
   });
 });
@@ -4316,7 +4319,8 @@ describe("retryRejectedPrompt (#5662)", () => {
   it("does not resend without an attachment it cannot reload", async () => {
     const result = await rejectedThenRetry("look at this", () => new Response("gone", { status: 404 }));
     expect(posts("/acp/prompt")).toHaveLength(0);
-    expect(result.current.state.lastError).toMatch(/attachments/);
+    expect(result.current.state.interactionError?.message).toMatch(/attachments/);
+    expect(result.current.state.lastError).toBeNull();
   });
 });
 
@@ -4332,10 +4336,27 @@ describe("resolveApproval outcomes", () => {
     ],
   ])("rejects and reports %s so the card can retry", async (_label, respond, error) => {
     installAcpFakes(({ url }) => (url.includes("/acp/approvals/") ? respond() : undefined));
+    cacheSet("sess-approve", {
+      ...emptyAcpState(),
+      pendingApprovals: [
+        {
+          nonce: "n-1",
+          destructive: false,
+          requested_at: "2026-01-01T00:00:00Z",
+          tool_call: {
+            id: "pending-tool",
+            name: "Bash",
+            kind: "execute",
+            args_preview: "{}",
+            started_at: "2026-01-01T00:00:00Z",
+          },
+        },
+      ],
+    });
     const { result } = render("sess-approve");
     await flushAsync();
     await act(() => expect(result.current.resolveApproval("n-1", "Allow")).rejects.toThrow());
-    expect(result.current.state.lastError).toMatch(error);
+    expect(result.current.state.interactionError?.message).toMatch(error);
   });
 
   it.each([
@@ -4348,7 +4369,7 @@ describe("resolveApproval outcomes", () => {
     await act(() => result.current.resolveApproval("n-1", "Allow", "opt-1"));
     const [post] = posts("/api/sessions/sess-approve/acp/approvals/n-1");
     expect(JSON.parse(post!.body!)).toEqual({ decision: "Allow", option_id: "opt-1" });
-    expect(result.current.state.lastError).toBeFalsy();
+    expect(result.current.state.interactionError).toBeNull();
   });
 });
 
@@ -4376,7 +4397,7 @@ describe("setConfigOption", () => {
     await flushAsync();
     await act(() => result.current.setConfigOption("model", "claude-sonnet-4-6"));
     expect(result.current.state.pendingConfigOption).toBeNull();
-    expect(result.current.state.lastError).toMatch(error);
+    expect(result.current.state.interactionError?.message).toMatch(error);
   });
 
   it("is a no-op without a session", async () => {

@@ -3,7 +3,14 @@
 import { renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { drawerSwipeAction, useDrawerSwipe, type DrawerSwipeState, type SwipeDirection } from "./useDrawerSwipe";
+import {
+  drawerSwipeAction,
+  feedDrawerSwipe,
+  subscribeDrawerEngage,
+  useDrawerSwipe,
+  type DrawerSwipeState,
+  type SwipeDirection,
+} from "./useDrawerSwipe";
 
 const ORIGINAL_WIDTH = window.innerWidth;
 
@@ -216,5 +223,130 @@ describe("useDrawerSwipe", () => {
     swipe([100, 100], [250, 100]);
     expect(blurSpy).toHaveBeenCalledTimes(1);
     input.remove();
+  });
+
+  it("a forwarded sample opens, follows, yields to scroll room, and dies in the edge strip", () => {
+    const onAction = vi.fn();
+    const onTrack = vi.fn();
+    const engage = vi.fn();
+    const stop = subscribeDrawerEngage(engage);
+    const { unmount } = renderHook(() => useDrawerSwipe(CLOSED, onAction, onTrack));
+    const sample = (phase: "start" | "move" | "end", x: number, roomRight = false) =>
+      feedDrawerSwipe({ phase, x, y: 100, time: 0, roomLeft: false, roomRight, selection: false });
+
+    sample("start", 8);
+    sample("move", 200);
+    expect(onAction).not.toHaveBeenCalled();
+
+    sample("start", 150, true);
+    sample("move", 300, true);
+    sample("end", 300, true);
+    expect(onAction).not.toHaveBeenCalled();
+
+    sample("start", 150);
+    sample("move", 210);
+    sample("move", 300);
+    sample("end", 300);
+    expect(onTrack).toHaveBeenCalled();
+    expect(onAction).toHaveBeenCalledWith("open-sidebar");
+    expect(engage).toHaveBeenCalled();
+    stop();
+    unmount();
+    feedDrawerSwipe({ phase: "start", x: 150, y: 100, time: 0, roomLeft: false, roomRight: false, selection: false });
+    feedDrawerSwipe({ phase: "move", x: 300, y: 100, time: 0, roomLeft: false, roomRight: false, selection: false });
+    expect(onAction).toHaveBeenCalledOnce();
+  });
+
+  it("a new accepted touch settles the drag it replaces", () => {
+    const onAction = vi.fn();
+    const onTrack = vi.fn();
+    renderHook(() => useDrawerSwipe(CLOSED, onAction, onTrack));
+    dispatchTouch("touchstart", [[150, 100]]);
+    dispatchTouch("touchmove", [[320, 100]]);
+    expect(onAction).not.toHaveBeenCalled();
+    dispatchTouch("touchstart", [[200, 100]]);
+    expect(onTrack).toHaveBeenCalledWith(null, false);
+    expect(onAction).toHaveBeenCalledWith("open-sidebar");
+  });
+
+  it("a cancel snaps a live drag back without the action, but a page cannot cancel a native drag", () => {
+    const onAction = vi.fn();
+    const onTrack = vi.fn();
+    renderHook(() => useDrawerSwipe(CLOSED, onAction, onTrack));
+    const page = (phase: "start" | "move" | "cancel", x: number) =>
+      feedDrawerSwipe({ phase, x, y: 100, time: 0, roomLeft: false, roomRight: false, selection: false });
+
+    page("start", 150);
+    page("move", 320);
+    page("cancel", 0);
+    expect(onTrack).toHaveBeenLastCalledWith(null, false);
+
+    swipe([150, 100], [320, 100]);
+    page("cancel", 0);
+    expect(onTrack).toHaveBeenLastCalledWith(170, false);
+    dispatchTouch("touchcancel", []);
+    expect(onTrack).toHaveBeenLastCalledWith(null, false);
+    expect(onAction).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, number[], string | null]>([
+    ["slow", [0, 100, 200], null],
+    ["quick", [0, 10, 15], "open-sidebar"],
+  ])("judges a %s forwarded drag by when it happened, not by when its samples arrived", (_label, times, action) => {
+    const onAction = vi.fn();
+    renderHook(() => useDrawerSwipe(CLOSED, onAction, vi.fn()));
+    const feed = (phase: "start" | "move" | "end", x: number, time: number) =>
+      feedDrawerSwipe({ phase, x, y: 100, time, roomLeft: false, roomRight: false, selection: false });
+    feed("start", 150, times[0]!);
+    feed("move", 170, times[1]!);
+    feed("move", 180, times[2]!);
+    feed("end", 180, times[2]!);
+    if (action) expect(onAction).toHaveBeenCalledExactlyOnceWith(action);
+    else expect(onAction).not.toHaveBeenCalled();
+  });
+
+  it("reads scroll room on an accepted start and not again on the moves", () => {
+    const el = horizontalScroller(20);
+    const style = window.getComputedStyle.bind(window);
+    let calls = 0;
+    vi.spyOn(window, "getComputedStyle").mockImplementation((node) => {
+      calls += 1;
+      return style(node);
+    });
+    setWidth(1024);
+    const desktop = mount();
+    dispatchTouch("touchstart", [[150, 100]], el);
+    dispatchTouch("touchmove", [[300, 100]], el);
+    dispatchTouch("touchmove", [[400, 100]], el);
+    expect(calls).toBe(0);
+    desktop.unmount();
+
+    setWidth(400);
+    calls = 0;
+    const phone = mount();
+    dispatchTouch("touchstart", [[150, 100]], el);
+    const afterStart = calls;
+    expect(afterStart).toBeGreaterThan(0);
+    dispatchTouch("touchmove", [[220, 100]], el);
+    dispatchTouch("touchmove", [[300, 100]], el);
+    dispatchTouch("touchmove", [[380, 100]], el);
+    expect(calls).toBe(afterStart);
+    phone.unmount();
+    el.remove();
+  });
+
+  it("settles when touchend is delivered to a removed target", () => {
+    const el = document.createElement("div");
+    document.body.appendChild(el);
+    const onAction = vi.fn();
+    const onTrack = vi.fn();
+    renderHook(() => useDrawerSwipe(CLOSED, onAction, onTrack));
+    dispatchTouch("touchstart", [[150, 100]], el);
+    dispatchTouch("touchmove", [[320, 100]], el);
+    expect(onTrack).toHaveBeenCalledWith(expect.any(Number), false);
+    el.remove();
+    dispatchTouch("touchend", [], el);
+    expect(onTrack).toHaveBeenCalledWith(null, false);
+    expect(onAction).toHaveBeenCalledWith("open-sidebar");
   });
 });

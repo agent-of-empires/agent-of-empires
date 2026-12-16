@@ -3,6 +3,7 @@
 // links. Mirrors the backend `is_allowed_href` in src/util.rs.
 
 import { requestNavigate, requestOpenSession } from "./sessionRoute";
+import { reportOpenLink } from "./toastBus";
 
 const HTTP_RE = /^https?:\/\//i;
 
@@ -73,6 +74,19 @@ function decodeSessionId(raw: string): string | null {
   } catch {
     return null;
   }
+}
+
+/** Opens an external `url` in a new tab cut off from the dashboard, or offers a
+ *  click-to-open toast for it when the browser blocks the tab. True when the tab opened. */
+export function openExternalHref(url: string): boolean {
+  // Not `noopener`: with it window.open returns null even when the tab opens, hiding a blocked tab.
+  const tab = window.open(url, "_blank");
+  if (!tab) {
+    reportOpenLink("Open link", url);
+    return false;
+  }
+  tab.opener = null;
+  return true;
 }
 
 /** An opaque page deep-link value, mirroring the backend `deep_link_value_ok`. */
