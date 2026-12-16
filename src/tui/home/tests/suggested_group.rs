@@ -1347,6 +1347,29 @@ fn open_in_source_is_offered_for_a_session_started_from_a_suggestion() {
 #[test]
 #[serial]
 fn open_in_source_is_offered_for_plugin_row_status_links() {
+    let loaded = |id: &str, name: &str| {
+        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(&format!(
+            "id = \"{id}\"\nname = \"{name}\"\nversion = \"1.0.0\"\napi_version = 1\ncapabilities = [\"browser_open\"]\n"
+        ))
+        .unwrap();
+        crate::plugin::registry::LoadedPlugin {
+            manifest,
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        }
+    };
+    let mut no_open = loaded("no-open", "No Open");
+    no_open.manifest.capabilities.clear();
+    let _registry = crate::plugin::install_test_registry(vec![
+        loaded("gh", "GitHub"),
+        loaded("linear", "Linear"),
+        no_open,
+    ]);
     let mut env = create_test_env_with_sessions(1);
     let id = env.view.instances().next().expect("fixture row").id.clone();
     env.view.selected_session = Some(id.clone());
@@ -1358,7 +1381,9 @@ fn open_in_source_is_offered_for_plugin_row_status_links() {
             {"plugin_id":"gh","slot":"row-badge","id":"pr","session_id": id,
              "payload":{"items":[{"text":"⇄","href":"https://example.test/pr/42","tooltip":"PR #42"}]}},
             {"plugin_id":"linear","slot":"row-column","id":"issue","session_id": id,
-             "payload":{"text":"In Progress","href":"https://example.test/issue/7","tooltip":"ENG-7"}}
+             "payload":{"text":"In Progress","href":"https://example.test/issue/7","tooltip":"ENG-7"}},
+            {"plugin_id":"no-open","slot":"row-badge","id":"secret","session_id": id,
+             "payload":{"text":"x","href":"https://example.test/no-open"}}
         ],
         "notifications": []
     }))
@@ -1372,7 +1397,7 @@ fn open_in_source_is_offered_for_plugin_row_status_links() {
         crate::tui::dialogs::PaletteAction::OpenLink(ref url)
             if url == "https://example.test/pr/42"
     ));
-    assert_eq!(commands[1].title, "Open in linear: ENG-7");
+    assert_eq!(commands[1].title, "Open in Linear: ENG-7");
     assert!(matches!(
         commands[1].payload,
         crate::tui::dialogs::PaletteAction::OpenLink(ref url)

@@ -354,7 +354,7 @@ Capabilities gate plugin resource access and host interactions. They are prompte
 | `clipboard.read` | Reading the clipboard. |
 | `clipboard.write` | Writing the clipboard. |
 | `notifications` | Posting desktop / TUI notifications. |
-| `browser_open` | Opening a URL in the user's browser from a command `action`, the worker method [`ui.open_url`](#opening-a-url), or a page's [`openUrl`](#page-bridge) (`api_version >= 45`). |
+| `browser_open` | Opening a URL in the user's browser from a command `action`, the worker method [`ui.open_url`](#opening-a-url), a page's [`openUrl`](#page-bridge) (`api_version >= 45`), or a row status link from the TUI session menu or command palette. |
 | `composer.read` | Reading a click-scoped snapshot of the active ACP composer draft from a `composer-action`. |
 | `composer.write` | Publishing a host-validated draft edit from a `composer-action` UI-state payload. |
 | `acp.capabilities.read` | Discovering available agents and their advertised models/modes via `acp.capabilities.get` (`api_version >= 9`). |
@@ -1069,7 +1069,7 @@ A worker with `browser_open` can call `ui.open_url` with `{ "url", "title"?, "se
 
 `status-bar`, `header-start`, `detail-badge` and `composer-status` also take an integer `order`, default 0, lowest first; ties keep plugin id then entry id order. In the terminal UI they render as text and tone in the status line, `header-start` first; icons, tooltips and links are web only. `composer-status` has no terminal rendering.
 
-`row-badge` items on terminal session rows render items with `text` or `tooltip`, using `tooltip` when `text` is absent. With no `items` list, the top-level `row-badge` uses `tooltip` as a fallback label for missing `text`. `row-column` takes `{ text, tone?, tooltip?, href?, sort_value?, filter_values? }`. In the web dashboard an `href` makes the text a link; the TUI shows text and opens links carried by `row-badge` and `row-column` entries from the session row menu and command palette as **Open in <provider>**. The status strip is right-aligned. In the local session list, it appears before the activity age when enabled, and its bounded lane considers one item per plugin before considering a second item from any plugin. Items may be truncated or omitted when space runs out.
+`row-badge` items on terminal session rows render items with `text` or `tooltip`, using `tooltip` when `text` is absent. With no `items` list, the top-level `row-badge` uses `tooltip` as a fallback label for missing `text`. `row-column` takes `{ text, tone?, tooltip?, href?, sort_value?, filter_values? }`. In the web dashboard an `href` makes the text a link; in the TUI, an active plugin with the `browser_open` capability offers links carried by its `row-badge` and `row-column` entries from the session row menu and command palette as **Open in <provider>**. The status strip is right-aligned. In the local session list, it appears before the activity age when enabled, and its bounded lane considers one item per plugin before considering a second item from any plugin. Items may be truncated or omitted when space runs out.
 
 For a row badge or its individual items, set `presentation` to `"glyph"` when the TUI `text` is a glyph. The default is `"text"`; both values are accepted explicitly. A glyph uses one separator cell and text uses two. Tooltip fallback always uses text spacing. The `icon` field is web-only and does not determine terminal spacing. In remote home, the gap between the status strip and project path remains two cells.
 

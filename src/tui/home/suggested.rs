@@ -200,8 +200,17 @@ impl HomeView {
                 });
             }
         }
+        let registry = crate::plugin::registry();
         for link in crate::tui::plugin_ui::session_row_links(&self.plugin_ui.snapshot, &inst.id) {
-            if !seen.insert(link.url.clone()) {
+            let can_open = registry.get(&link.plugin_id).is_some_and(|plugin| {
+                plugin.active()
+                    && plugin
+                        .manifest
+                        .capabilities
+                        .iter()
+                        .any(|capability| capability.as_str() == "browser_open")
+            });
+            if !can_open || !seen.insert(link.url.clone()) {
                 continue;
             }
             links.push(SessionSourceLink {

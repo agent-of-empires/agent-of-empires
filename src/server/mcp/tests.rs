@@ -3272,6 +3272,10 @@ async fn scoped_credential_is_confined_to_its_own_session_tree() {
         json!(false),
         "{own_replay}"
     );
+    assert!(
+        own_replay["structuredContent"]["session"]["suggestion"].is_null(),
+        "a replayed descendant hides its suggestion source: {own_replay}"
+    );
 
     let adopted = call("create_session", json!({"path": "/repo", "tool": "claude"})).await;
     assert_ne!(

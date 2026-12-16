@@ -323,7 +323,7 @@ impl McpServer {
             },
         )
         .await;
-        let (session, fresh) = success_body(response).await.map_err(|e| *e)?;
+        let (mut session, fresh) = success_body(response).await.map_err(|e| *e)?;
         // A retried key answers with the session it created, which for a confined caller must
         // still be in its tree; the check before the create cannot see a concurrent create.
         if !fresh {
@@ -334,6 +334,9 @@ impl McpServer {
                         "out_of_scope",
                         "`idempotency_key` belongs to a session outside this tree.",
                     ));
+                }
+                if reach.level != crate::session::config::McpAccess::Full && session.id != caller {
+                    session.suggestion = None;
                 }
             }
         }
