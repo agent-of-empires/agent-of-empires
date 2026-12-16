@@ -1,4 +1,4 @@
-//! Migration v081: give every stored auto start switch the option to count its
+//! Migration v082: give every stored auto start switch the option to count its
 //! Sessions toward the per-Project in-flight limit until they are archived or
 //! trashed. Earlier builds only counted Sessions that were running or waiting
 //! to start, so existing switches keep that default.
@@ -39,7 +39,7 @@ fn run_in(app_dir: &std::path::Path) -> Result<()> {
          ADD COLUMN retained INTEGER NOT NULL DEFAULT 0;",
     )?;
     info!(
-        target: "migrations.v081",
+        target: "migrations.v082",
         count = count_switches(&conn)?,
         "added the retained option to auto start switch(es)"
     );
