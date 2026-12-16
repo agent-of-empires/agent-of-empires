@@ -99,10 +99,10 @@ pub(crate) use instance::DestinationContainerDeferred;
 pub(crate) use instance::FirstTurnHandoff;
 pub use instance::LastError;
 pub use instance::{
-    compose_initial_prompt, initial_prompt_title_text, AuxiliaryObservation, AuxiliaryTarget,
-    ConversationBinding, ConversationProvenance, DetectionState, DirectoryIdentity,
-    EnsureReadyError, EnsureReadyOutcome, ExecutionBinding, ExecutionLocation, Instance,
-    LaunchIndeterminateCause, LaunchSidOutcome, LegacyToolAdoption, LegacyToolIdentity,
+    compose_initial_prompt, initial_prompt_title_text, sandbox_login_command, AuxiliaryObservation,
+    AuxiliaryTarget, ConversationBinding, ConversationProvenance, DetectionState,
+    DirectoryIdentity, EnsureReadyError, EnsureReadyOutcome, ExecutionBinding, ExecutionLocation,
+    Instance, LaunchIndeterminateCause, LaunchSidOutcome, LegacyToolAdoption, LegacyToolIdentity,
     LegacyToolObservation, LifecycleOperation, LifecycleReservation, LifecycleReservationError,
     ManagedResumeCause, PaneObservation, PanePresence, PendingInitialTurn, PluginCreateIdempotency,
     PollerStart, SandboxInfo, SandboxLoginRequired, SandboxLoginUnsupported, SessionBucket,
