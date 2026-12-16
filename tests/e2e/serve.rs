@@ -4848,40 +4848,53 @@ fn hold_lock_across_daemon_exit(lock: &str) -> HeldLock {
     }
 }
 
-/// When a different process keeps the lease, the stop must say so and keep the state.
+/// A held lease refuses both commands. A held `serve.lock` refuses only the restart, whose new
+/// Daemon needs it; a stop has nothing left to protect and clears the state.
 #[test]
 #[parallel]
-fn stop_and_restart_refuse_state_while_another_process_holds_the_lifetime_lease() {
-    for action in ["--stop", "--restart"] {
-        let held = hold_lock_across_daemon_exit("daemon/lifetime.lock");
+fn stop_and_restart_judge_a_lock_held_past_the_deadline() {
+    let lease = "another process holds the serve lifetime lease";
+    for (lock, action, refusal) in [
+        ("daemon/lifetime.lock", "--stop", Some(lease)),
+        ("daemon/lifetime.lock", "--restart", Some(lease)),
+        (
+            "serve.lock",
+            "--restart",
+            Some("another process holds serve.lock"),
+        ),
+        ("serve.lock", "--stop", None),
+    ] {
+        let held = hold_lock_across_daemon_exit(lock);
         let state = || {
-            [daemon_pid_path, daemon_launch_path]
-                .map(|path| std::fs::read(path(&held.target)).expect("serve state is preserved"))
+            [daemon_pid_path, daemon_launch_path].map(|path| std::fs::read(path(&held.target)).ok())
         };
         let before = state();
+        assert!(before.iter().all(Option::is_some), "{lock} {action}");
+        let Some(refusal) = refusal else {
+            held.target.run_cli_ok(&["serve", action]);
+            assert!(!pid_alive(held.daemon as i32), "{lock} {action}");
+            assert_eq!(state(), [None, None], "{lock} {action}");
+            continue;
+        };
         let stderr = held.target.run_cli_err(&["serve", action]);
-        assert!(
-            stderr.contains("another process holds the serve lifetime lease"),
-            "the refusal must name the real holder, not the exited Daemon: {stderr}"
-        );
-        assert_eq!(
-            state(),
-            before,
-            "{action}: a foreign lease holder must keep the state in place"
-        );
+        assert!(stderr.contains(refusal), "{lock} {action}: {stderr}");
+        assert_eq!(state(), before, "{lock} {action} must keep the state");
         assert!(
             !pid_alive(held.daemon as i32),
-            "the authorized Daemon must still have been stopped"
+            "{lock} {action}: the authorized Daemon must still have been stopped"
         );
         if action == "--restart" {
             assert!(
                 stderr.contains("AoE is stopped") && stderr.contains("`aoe serve --rollback`"),
-                "{stderr}"
+                "{lock}: {stderr}"
             );
             drop(held.lock);
             held.target.run_cli_ok(&["serve", "--rollback"]);
             let successor = daemon_pid(&held.target).expect("rolled back Daemon PID");
-            assert!(successor != held.daemon && pid_alive(successor as i32));
+            assert!(
+                successor != held.daemon && pid_alive(successor as i32),
+                "{lock}"
+            );
         }
     }
 }

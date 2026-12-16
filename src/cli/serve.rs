@@ -789,7 +789,7 @@ pub async fn lock_for_startup(
             if announce {
                 println!("Replacing the background aoe daemon (PID {pid}) with the web dashboard");
             }
-            stop_daemon_locked(&transaction, false).await?;
+            stop_daemon_locked(&transaction, AfterStop::Replacement, false).await?;
         }
         DaemonStatus::Unverified => {
             bail!("Cannot verify the existing daemon; refusing replacement")
@@ -1086,7 +1086,7 @@ async fn rollback_daemon() -> Result<()> {
     match daemon_status() {
         DaemonStatus::Verified(pid) => {
             managed_launch(pid)?;
-            stop_daemon_locked(&transaction, true).await?;
+            stop_daemon_locked(&transaction, AfterStop::Replacement, true).await?;
         }
         DaemonStatus::Unverified => bail!("Cannot verify the existing daemon; refusing rollback"),
         DaemonStatus::Absent => {}
@@ -2853,7 +2853,7 @@ async fn replay_managed_launch(
     tracing::info!(target: "serve.lifecycle", old_pid = pid, "restarting daemon");
     let replaced = async {
         stage("Stopping the old Daemon");
-        stop_daemon_locked(&transaction, announce).await?;
+        stop_daemon_locked(&transaction, AfterStop::Replacement, announce).await?;
         stage("Applying data migrations");
         let reporter = progress
             .clone()
@@ -3036,7 +3036,7 @@ impl TuiControlLease {
         if self.target.process.is_none() {
             return Ok(());
         }
-        stop_daemon_locked(&self.transaction, false).await
+        stop_daemon_locked(&self.transaction, AfterStop::Nothing, false).await
     }
 
     async fn restart(self, args: ServeArgs) -> Result<ServeLaunch> {
@@ -3183,7 +3183,14 @@ fn bail_foreign_pid(pid: i32) -> Result<()> {
 #[tracing::instrument(target = "serve.shutdown", skip_all)]
 pub(crate) async fn stop_daemon() -> Result<()> {
     let transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
-    stop_daemon_locked(&transaction, true).await
+    stop_daemon_locked(&transaction, AfterStop::Nothing, true).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AfterStop {
+    Nothing,
+    /// A new Daemon, which cannot start while `serve.lock` is held.
+    Replacement,
 }
 
 /// How long a lock may outlive the observed exit of the Daemon that held it.
@@ -3191,9 +3198,11 @@ const LOCK_RELEASE_GRACE: std::time::Duration = std::time::Duration::from_secs(5
 
 /// The lifetime lease of a Daemon that exited, or `None` while another process keeps it.
 /// macOS hides an exiting process before it closes its files, the lowest descriptor last, so the
-/// lease and then the `serve.lock` a replacement needs can still be held for a moment.
+/// lease and then `serve.lock` can still be held for a moment. A `serve.lock` held past the
+/// deadline refuses only a replacement: the lease alone proves that the state has no owner.
 async fn lifetime_after_exit(
     transaction: &crate::daemon::lifecycle::Transaction,
+    next: AfterStop,
 ) -> Result<Option<crate::daemon::lifecycle::Lifetime>> {
     let deadline = std::time::Instant::now() + LOCK_RELEASE_GRACE;
     let mut lifetime = None;
@@ -3210,6 +3219,10 @@ async fn lifetime_after_exit(
             return Ok(lifetime);
         };
         if std::time::Instant::now() >= deadline {
+            anyhow::ensure!(
+                lifetime.is_none() || next == AfterStop::Nothing,
+                "Daemon exited, but another process holds serve.lock; preserving serve state"
+            );
             return Ok(lifetime);
         }
         if reported.replace(held) != Some(held) {
@@ -3221,6 +3234,7 @@ async fn lifetime_after_exit(
 
 async fn stop_daemon_locked(
     transaction: &crate::daemon::lifecycle::Transaction,
+    next: AfterStop,
     announce: bool,
 ) -> Result<()> {
     let path = pid_file_path()?;
@@ -3319,7 +3333,7 @@ async fn stop_daemon_locked(
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     // Held so the state is deleted only while nothing else owns the namespace.
-    let _lifetime = lifetime_after_exit(transaction).await?.context(
+    let _lifetime = lifetime_after_exit(transaction, next).await?.context(
         "Daemon exited, but another process holds the serve lifetime lease; preserving serve state",
     )?;
     clear_serve_state(pid);
