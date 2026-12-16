@@ -4187,11 +4187,8 @@ oneshot_flag = "-p"
             crate::tmux::DetectionPlan::for_manifest(&instance.source_profile, "helper", "helper")
                 .expect("the declaration gives its agent a detector");
         assert_eq!(
-            plan.detect(
-                "working (3s)",
-                &crate::tmux::Observation::new("", None)
-            )
-            .status,
+            plan.detect("working (3s)", &crate::tmux::Observation::new("", None))
+                .status,
             Some(crate::session::Status::Running)
         );
     }
