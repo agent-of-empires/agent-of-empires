@@ -685,6 +685,16 @@ const requestCases: RequestCase[] = [
     { body: { method: "m", params: {}, session_id: null }, respond: json({}), result: { baselineRevision: null } },
   ],
   [
+    "POST /api/plugins/p/provider-calls/picture.get",
+    () => api.callPluginWorker("p", "picture.get", { id: 7 }),
+    { body: { id: 7 }, respond: json({ data: "AA==" }), result: { ok: true, result: { data: "AA==" } } },
+  ],
+  [
+    "POST /api/plugins/p/provider-calls/picture.get",
+    () => api.callPluginWorker("p", "picture.get", {}),
+    { body: {}, respond: json(null), result: { ok: true, result: null } },
+  ],
+  [
     "POST /api/plugins/acme.cron/settings/options/resolve",
     () => api.resolvePluginOptions("acme.cron", "acp_agents", ["x"]),
     {
@@ -989,6 +999,7 @@ const failureCases: [string, () => Promise<unknown>, unknown][] = [
   ["attachSessionProject", () => api.attachSessionProject("s1", "p", { epoch: "boot" }), { ok: false }],
   ["resolveMcpConflict", () => api.resolveMcpConflict("n", "a", "aoe", "fp"), "error"],
   ["invokePluginAction", () => api.invokePluginAction("p", "m"), null],
+  ["callPluginWorker", () => api.callPluginWorker("p", "picture", {}), { ok: false }],
   ["resolvePluginOptions", () => api.resolvePluginOptions("p", "s", []), []],
   ["fetchSound", () => api.fetchSound("idle"), null],
   ["fetchProfileAgents", () => api.fetchProfileAgents("work"), null],
@@ -1004,6 +1015,13 @@ describe("failure fallbacks", () => {
     offline();
     expect(await call()).toEqual(fallback);
   });
+});
+
+it("callPluginWorker keeps the Daemon's reason for a refused or failed call", async () => {
+  fetchSpy.mockResolvedValueOnce(
+    new Response(JSON.stringify({ error: "provider_timeout", message: "timed out" }), { status: 504 }),
+  );
+  expect(await api.callPluginWorker("p", "picture", {})).toEqual({ ok: false, message: "timed out" });
 });
 
 describe("queue Clear receipts", () => {

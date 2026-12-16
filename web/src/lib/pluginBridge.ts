@@ -10,6 +10,7 @@ export type BridgeErrorCode =
   | "capability_denied"
   | "read_only"
   | "cityhall_mode"
+  | "busy"
   | "failed";
 
 export type BridgeId = string | number;
@@ -26,6 +27,7 @@ export type BridgeCall =
   | { method: "sessions.list" }
   | { method: "plugins.uiState" }
   | { method: "action"; action: string; params: Record<string, unknown>; sessionId?: string }
+  | { method: "request"; name: string; params: Record<string, unknown> }
   | { method: "openSession"; sessionId: string; newTab: boolean }
   | { method: "openUrl"; url: string }
   | ({ method: "header.tabs" } & PageTabs)
@@ -168,6 +170,15 @@ const externalWebUrl = (v: unknown, origin: string): string | null => {
   }
 };
 
+/** The manifest's rule for a `provider_calls` name. The name becomes a URL segment, which `..` would climb out of. */
+const isCallName = (v: unknown): v is string =>
+  typeof v === "string" && /^[a-z0-9_.-]+$/.test(v) && v !== "." && v !== "..";
+
+const parseWorkerRequest: Parse = ({ name, params }) =>
+  isCallName(name) && (params === undefined || isRecord(params))
+    ? { method: "request", name, params: params ?? {} }
+    : null;
+
 const parseOpenUrl: Parse = ({ url }, { origin }) => {
   const href = externalWebUrl(url, origin);
   return href ? { method: "openUrl", url: href } : null;
@@ -193,6 +204,8 @@ const METHODS = new Map<string, { capabilities?: string[]; mutates?: boolean; pa
       },
     },
   ],
+  // `mutates`, since the host cannot tell whether a worker's method changes something.
+  ["request", { mutates: true, parse: parseWorkerRequest }],
   [
     "openSession",
     {
