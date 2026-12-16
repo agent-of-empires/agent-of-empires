@@ -2390,9 +2390,9 @@ impl PluginManifest {
             if let Some(launch) = integration.launch.as_ref() {
                 if launch.oneshot_flag_takes_prompt {
                     check(
-                        self.api_version >= 44,
+                        self.api_version >= 45,
                         format!(
-                            "agent_integrations[{i}].launch.oneshot_flag_takes_prompt requires api_version >= 44"
+                            "agent_integrations[{i}].launch.oneshot_flag_takes_prompt requires api_version >= 45"
                         ),
                     );
                     check(

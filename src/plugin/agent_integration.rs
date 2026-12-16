@@ -2507,7 +2507,7 @@ deny = [{ kind = "literal", value = "n" }]
 id = "acme.oneshot"
 name = "Oneshot"
 version = "1.0.0"
-api_version = 44
+api_version = 45
 [[agent_integrations]]
 tool = "example-helper"
 command = "example-helper"

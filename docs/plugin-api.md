@@ -8,7 +8,7 @@ A manifest carries two independent version axes.
 
 | Key | Meaning |
 |---|---|
-| `api_version` | The manifest *schema* version. The current schema is `44`. The host rejects a manifest whose `api_version` is newer than it supports. |
+| `api_version` | The manifest *schema* version. The current schema is `45`. The host rejects a manifest whose `api_version` is newer than it supports. |
 | `aoe_version` | A semver requirement on the *host app* version, e.g. `">=1.11.0, <2.0.0"`. The host refuses to install, and skips loading, a plugin whose requirement excludes the running version. Optional; requires `api_version >= 4`. |
 
 Each key below notes the `api_version` it needs. Target the newest schema your plugin uses, and set `aoe_version` to the host range you have tested.
@@ -21,7 +21,7 @@ Schema 44 adds the page input hints `input.touch`, `input.key`, and `input.focus
 id = "dev.example.my-plugin"
 name = "My Plugin"
 version = "0.1.0"
-api_version = 44
+api_version = 45
 aoe_version = ">=1.11.0, <2.0.0"
 description = "What the plugin does."
 capabilities = ["runtime.worker"]
@@ -32,7 +32,7 @@ capabilities = ["runtime.worker"]
 | `id` | string | yes | Plugin id (see [Plugin id](#plugin-id)). Namespaces config, events, and action names. |
 | `name` | string | yes | Human-readable display name. |
 | `version` | string | yes | Semantic version of the plugin. |
-| `api_version` | integer | yes | Manifest schema version, `1` to `44`. |
+| `api_version` | integer | yes | Manifest schema version, `1` to `45`. |
 | `description` | string | no | Shown in plugin listings. Defaults to empty. |
 | `aoe_version` | string | no | Host-app semver requirement. Requires `api_version >= 4`. |
 | `capabilities` | array of string | no | Runtime grants the worker needs (see [Capabilities](#capabilities)). A manifest with `[runtime]` must declare `runtime.worker`. Static contributions need none; provider-native agent status and replies require `session.integration`. |
@@ -82,7 +82,7 @@ These declarations require API 21 and a host that implements them. API 20 hosts 
 
 Launch flags, instruction templates, environment values, install hints, ready markers, and literal reply keys reject control and Unicode format characters.
 
-The example gathers every launch extension into one entry, so its minimum is `api_version >= 44`. A manifest that omits the newest keys needs correspondingly less, as the list below notes for each.
+The example gathers every launch extension into one entry, so its minimum is `api_version >= 45`. A manifest that omits the newest keys needs correspondingly less, as the list below notes for each.
 
 ```toml
 capabilities = ["session.integration"]
@@ -135,7 +135,7 @@ deny = [{ kind = "literal", value = "n" }]
 
 The example's `detection` requires `session.integration` in the manifest's capabilities. Every declaration type, `session_id` included, requires a nonblank `command`: the plugin must contribute the tool it captures for, because only the plugin that owns a tool may attribute an id to a session using it.
 
-- `launch.aliases` are unique lowercase agent ids, distinct from the tool. `oneshot_flag` and `model_flag` are single shell-safe flags. `oneshot_flag_takes_prompt = true` says the one-shot flag takes the prompt as its value, so the host runs `<command> -p PROMPT --model MODEL`; without it the prompt comes last. It requires `api_version >= 44` and an `oneshot_flag`. `instruction_flag` has one `{}` placeholder, as a whole argument or after `=`, and otherwise contains shell-safe words.
+- `launch.aliases` are unique lowercase agent ids, distinct from the tool. `oneshot_flag` and `model_flag` are single shell-safe flags. `oneshot_flag_takes_prompt = true` says the one-shot flag takes the prompt as its value, so the host runs `<command> -p PROMPT --model MODEL`; without it the prompt comes last. It requires `api_version >= 45` and an `oneshot_flag`. `instruction_flag` has one `{}` placeholder, as a whole argument or after `=`, and otherwise contains shell-safe words.
 - `launch.send_keys_enter_delay_ms` is the pause, in milliseconds, that the host leaves between typing a message into the agent's pane and sending Enter. Some agents read a fast burst as a paste and drop the Enter, which leaves the message as an unsent draft that looks like a running session. It requires `api_version >= 22` and is capped at 2000. An agent that declares nothing falls back to the host's built-in pause for its tool.
 - `launch.blocked_markers` is the same kind of value with the opposite meaning: at most 16 case-insensitive substrings, each at most 128 characters, and any one of them on screen refuses the prompt whatever the ready markers say. It exists because a ready marker can only say the input box is drawn, never that the box is what takes input: an agent that draws a question modal, an account limit or a first-run dialog over that box still satisfies its ready marker, and would receive a prompt it cannot act on. The plugin already knows that chrome, so the host applies it before the marker check on the two paths that type into a pane: a session's initial prompt is refused and its turn fails with `agent_blocked`, and a `sessions.message.send` to a terminal session (the CLI, MCP and dashboard send) is refused with the same code instead of being typed. Text a person types straight into the pane from the TUI is not checked, and a structured (ACP) session has no pane to capture, so no marker applies to it. It requires `api_version >= 36`. A blank marker, or one holding a control or Unicode format character, is rejected in either list. Declare the modal captions rather than short fragments: the check reads the visible screen, so text such as `(y/n)`, which a parked session can legitimately show, would refuse every prompt instead of the one blocked state.
 - `launch.ready_markers` is an optional list of at most 16 case-insensitive substrings of the agent's pane, each at most 128 characters; any one of them on screen means the input box is up, so the host may type a prompt into a running session. It requires `api_version >= 31` and has the same semantics as a built-in agent's markers. An agent that declares none gets a fixed 5-second startup allowance before its first prompt is typed, because stable output cannot tell an input box from a dialog. A `sessions.message.send` still waits on the host's markerless readiness instead: two captures over 20 bytes that match, which a running agent usually reaches.
