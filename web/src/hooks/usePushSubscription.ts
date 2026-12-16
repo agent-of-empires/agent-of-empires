@@ -191,7 +191,9 @@ async function refresh() {
     ) {
       const post = postPush("subscribe", subscribeBody(sub)).catch(() => null);
       registration = Promise.all([registration, post]);
-      if ((await post)?.ok) next = "healthy";
+      // Re-posting only restores the server binding; it does not fix a browser key mismatch
+      // or a permanent delivery failure, so those health states must survive a successful POST.
+      if ((await post)?.ok && (next === "server-forgot" || next === "healthy")) next = "healthy";
     }
     if (perm === "denied") publish(gen, { health: next, state: { kind: "denied" } });
     else publish(gen, { health: next, state: perm === "granted" && sub ? { kind: "enabled" } : { kind: "off" } });

@@ -17,6 +17,7 @@ use crate::time::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::RwLock;
 
 use super::push_send::PUSH_TTL_SECS;
@@ -273,12 +274,7 @@ impl VapidKeypair {
 
         // Atomic: write to tmp, fsync, rename.
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, &body)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-        }
+        write_private_file(&tmp, &body)?;
         std::fs::rename(&tmp, path)?;
         Ok(())
     }
@@ -321,6 +317,11 @@ pub struct Subscription {
 pub struct SubscriptionStore {
     path: PathBuf,
     subs: RwLock<HashMap<String, Subscription>>,
+    /// Strictly increases for every registration, including one that reuses an endpoint after
+    /// its earlier row was removed, so an in-flight GC cannot delete the replacement.
+    next_generation: AtomicU64,
+    /// Set while an in-memory removal has not reached disk, so a later cleanup retries the save.
+    pending_persist: AtomicBool,
     /// Held from the snapshot through the rename, so a save that read the map before another
     /// writer's change cannot land after that writer's save.
     persist_lock: tokio::sync::Mutex<()>,
@@ -356,6 +357,41 @@ pub fn login_binding(login: &str) -> String {
         .collect()
 }
 
+/// Short, stable name for the bearer token that authorized one subscription.
+pub fn owner_binding(owner: &[u8; 32]) -> String {
+    owner[..16].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Create or truncate `target` with private permissions before any sensitive bytes are written.
+fn write_private_file(target: &Path, body: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(target)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        file.set_len(0)?;
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(target)?;
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+    }
+    Ok(())
+}
+
 impl SubscriptionStore {
     pub fn load_or_empty(path: PathBuf) -> Self {
         let subs = match std::fs::read_to_string(&path) {
@@ -364,9 +400,16 @@ impl SubscriptionStore {
                 .unwrap_or_default(),
             Err(_) => HashMap::new(),
         };
+        let next_generation = subs
+            .values()
+            .map(|s| s.generation.saturating_add(1))
+            .max()
+            .unwrap_or(0);
         Self {
             path,
             subs: RwLock::new(subs),
+            next_generation: AtomicU64::new(next_generation),
+            pending_persist: AtomicBool::new(false),
             persist_lock: Default::default(),
             delivery: Default::default(),
         }
@@ -418,7 +461,7 @@ impl SubscriptionStore {
     }
 
     /// Drop the subscriptions of the login sessions in `sessions`.
-    pub async fn drop_login_sessions(&self, sessions: &[String]) -> usize {
+    pub async fn drop_login_sessions(&self, sessions: &[String]) -> anyhow::Result<usize> {
         let dropped = {
             let mut guard = self.subs.write().await;
             let dropped: Vec<String> = guard
@@ -436,12 +479,10 @@ impl SubscriptionStore {
             self.forget_deliveries(&dropped);
             dropped
         };
-        if !dropped.is_empty() {
-            if let Err(error) = self.persist().await {
-                tracing::warn!(target: "push", error = %error, "could not persist dropped subscriptions");
-            }
+        if !dropped.is_empty() || self.pending_persist.load(Ordering::SeqCst) {
+            self.persist().await?;
         }
-        dropped.len()
+        Ok(dropped.len())
     }
 
     pub async fn for_owner(&self, owner: &[u8; 32]) -> Vec<Subscription> {
@@ -454,16 +495,19 @@ impl SubscriptionStore {
             .collect()
     }
 
-    pub async fn upsert(&self, mut sub: Subscription) -> anyhow::Result<()> {
-        {
+    pub async fn upsert(&self, mut sub: Subscription) -> anyhow::Result<u64> {
+        let generation = {
             let mut guard = self.subs.write().await;
+            sub.generation = self.next_generation.fetch_add(1, Ordering::SeqCst);
+            let generation = sub.generation;
             if let Some(existing) = guard.get(&sub.endpoint) {
-                sub.generation = existing.generation.saturating_add(1);
                 sub.created_at = existing.created_at;
             }
             guard.insert(sub.endpoint.clone(), sub);
-        }
-        self.persist().await
+            generation
+        };
+        self.persist().await?;
+        Ok(generation)
     }
 
     pub async fn remove_if_owner(&self, endpoint: &str, owner: &[u8; 32]) -> anyhow::Result<bool> {
@@ -541,13 +585,10 @@ impl SubscriptionStore {
         let all: Vec<Subscription> = self.subs.read().await.values().cloned().collect();
         let body = serde_json::to_string_pretty(&all)?;
         let tmp = self.path.with_extension("json.tmp");
-        tokio::fs::write(&tmp, &body).await?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).await?;
-        }
+        self.pending_persist.store(true, Ordering::SeqCst);
+        write_private_file(&tmp, &body)?;
         tokio::fs::rename(&tmp, &self.path).await?;
+        self.pending_persist.store(false, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -576,6 +617,9 @@ pub struct PushState {
 /// validate this for reachability in practice. We use the project's
 /// public URL so providers that do care have somewhere real to reach.
 pub const VAPID_SUBJECT: &str = "https://github.com/agent-of-empires/agent-of-empires";
+
+/// Persisted subscription store file inside the app directory.
+pub const SUBSCRIPTIONS_FILE: &str = "push.subscriptions.json";
 
 /// A response button a notification offers, so it can be handled without opening the
 /// dashboard.
@@ -617,6 +661,10 @@ pub enum ActionPayload {
         /// one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         login: Option<String>,
+        /// An [`owner_binding`] of the token that authorized the subscription. A retired token's
+        /// button must not resolve when the same endpoint registers under a replacement token.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<String>,
         exp: i64,
     },
     Answer {
@@ -628,6 +676,9 @@ pub enum ActionPayload {
         /// A [`login_binding`] of the login that minted the button.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         login: Option<String>,
+        /// An [`owner_binding`] of the token that authorized the subscription.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<String>,
         exp: i64,
     },
 }
@@ -648,6 +699,12 @@ impl ActionPayload {
     pub fn login(&self) -> Option<&str> {
         match self {
             Self::Approval { login, .. } | Self::Answer { login, .. } => login.as_deref(),
+        }
+    }
+
+    pub fn owner(&self) -> Option<&str> {
+        match self {
+            Self::Approval { owner, .. } | Self::Answer { owner, .. } => owner.as_deref(),
         }
     }
 }
@@ -726,7 +783,7 @@ impl PushState {
 
     pub fn init(app_dir: &Path) -> anyhow::Result<Self> {
         let vapid = VapidKeypair::load_or_generate(&app_dir.join("push.vapid.json"))?;
-        let store = SubscriptionStore::load_or_empty(app_dir.join("push.subscriptions.json"));
+        let store = SubscriptionStore::load_or_empty(app_dir.join(SUBSCRIPTIONS_FILE));
         Ok(Self {
             vapid,
             store,
@@ -1159,7 +1216,8 @@ async fn fire_due_pushes(
             continue;
         }
 
-        let subs = push.store.snapshot().await;
+        let subs =
+            live_subscriptions(&push, &app_state.login_manager, push.store.snapshot().await).await;
         if subs.is_empty() {
             continue;
         }
@@ -1251,7 +1309,7 @@ pub async fn fire_wake_fired_push(
         return;
     }
 
-    let subs = push.store.snapshot().await;
+    let subs = live_subscriptions(&push, &state.login_manager, push.store.snapshot().await).await;
     if subs.is_empty() {
         return;
     }
@@ -1369,7 +1427,7 @@ pub async fn fire_sandbox_login_push(
         tracing::debug!(target: "push.sandbox_login", session = %session_id, "suppressed: web dashboard is active");
         return;
     }
-    let subs = push.store.snapshot().await;
+    let subs = live_subscriptions(&push, &state.login_manager, push.store.snapshot().await).await;
     if subs.is_empty() {
         return;
     }
@@ -1413,6 +1471,34 @@ pub async fn fire_sandbox_login_push(
                 deliver(&push, &client, &sub, &payload, PUSH_TTL_SECS).await;
             });
     }
+}
+
+/// Drop subscriptions whose login is gone before any sender can use them. An unbound row is
+/// stale on a passphrase daemon, and a binding is stale when its session is no longer live.
+/// Without a passphrase no login sessions are loaded, so bindings are ignored.
+pub(crate) async fn live_subscriptions(
+    push: &PushState,
+    login: &super::login::LoginManager,
+    subs: Vec<Subscription>,
+) -> Vec<Subscription> {
+    if !login.is_enabled() {
+        return subs;
+    }
+    let mut live = Vec::with_capacity(subs.len());
+    for sub in subs {
+        let stale = match sub.login_session.as_deref() {
+            Some(session) => !login.session_live(session).await,
+            None => true,
+        };
+        if stale {
+            if let Err(error) = push.store.gc_stale(&sub.endpoint, sub.generation).await {
+                tracing::warn!(target: "push", error = %error, "prune stale subscription");
+            }
+        } else {
+            live.push(sub);
+        }
+    }
+    live
 }
 
 /// Build an absolute URL for a push payload by joining the
@@ -1547,6 +1633,7 @@ pub struct StatusQuery {
 pub async fn get_status(
     State(state): State<Arc<AppState>>,
     auth: Option<Extension<AuthenticatedTokenHash>>,
+    session: Option<Extension<super::auth::AuthenticatedBrowserSession>>,
     axum::extract::Query(query): axum::extract::Query<StatusQuery>,
 ) -> Json<serde_json::Value> {
     let Some(push) = state.push.as_ref() else {
@@ -1560,8 +1647,16 @@ pub async fn get_status(
         "login_required": state.login_manager.is_enabled(),
     });
     if let Some(endpoint) = query.endpoint.filter(|e| !e.is_empty()) {
-        body["subscription"] =
-            subscription_status(push, &endpoint, auth.map(|a| a.0 .0), &state.login_manager).await;
+        body["subscription"] = subscription_status(
+            push,
+            &endpoint,
+            auth.map(|a| a.0 .0),
+            session
+                .as_ref()
+                .map(|Extension(session)| session.0.as_str()),
+            &state.login_manager,
+        )
+        .await;
     }
     Json(body)
 }
@@ -1570,16 +1665,18 @@ async fn subscription_status(
     push: &PushState,
     endpoint: &str,
     owner: Option<[u8; 32]>,
+    current_login: Option<&str>,
     login: &super::login::LoginManager,
 ) -> serde_json::Value {
     let sub = push.store.get(endpoint).await;
     let delivery = push.store.delivery(endpoint).unwrap_or_default();
-    // A binding whose login expired without a logout is dead: the next push would prune the
-    // row, so report it as needing registration and let the dashboard rebind it first. A
-    // daemon without a passphrase has nothing to rebind to, so a stored binding is not stale.
+    // A binding whose login expired without a logout is dead, and one bound to a different
+    // live login belongs to an earlier browser sign-in. Report both as needing registration so
+    // the dashboard rebinds the row to the login it holds now. Without a passphrase there is
+    // nothing to rebind to, so a stored binding is not stale.
     let session_bound = !login.is_enabled()
         || match sub.as_ref().and_then(|s| s.login_session.as_deref()) {
-            Some(id) => login.session_live(id).await,
+            Some(id) => login.session_live(id).await && current_login == Some(id),
             None => false,
         };
     serde_json::json!({
@@ -1670,6 +1767,15 @@ pub async fn subscribe(
     // The endpoint path is a capability; only its host may be logged.
     let endpoint_host = endpoint_url.host_str().unwrap_or_default().to_string();
 
+    let _gate = state.push_login_gate.lock().await;
+    let login_session = session.map(|Extension(session)| session.0);
+    if let Some(login_session) = login_session.as_deref() {
+        if state.login_manager.is_enabled()
+            && !state.login_manager.session_live(login_session).await
+        {
+            return Err(StatusCode::UNAUTHORIZED.into_response());
+        }
+    }
     let sub = Subscription {
         endpoint: body.endpoint,
         p256dh: body.keys.p256dh,
@@ -1679,7 +1785,7 @@ pub async fn subscribe(
         created_at: Timestamp::now(),
         generation: 0,
         origin,
-        login_session: session.map(|Extension(session)| session.0),
+        login_session,
     };
     push.store
         .upsert(sub)
@@ -1865,6 +1971,12 @@ pub async fn action(
     if payload.login() != bound_login.as_deref() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    // A capability also belongs to the token that authorized its subscription: a replacement
+    // token that reuses the same endpoint must not revive a button minted under the retired one.
+    let bound_owner = owner_binding(&subscription.owner_token_hash);
+    if payload.owner() != Some(bound_owner.as_str()) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     // A passphrase daemon accepts a button only from a device bound to a live login. A row
     // stored before that binding existed is unbound, not exempt, until it re-registers.
     // Without a passphrase a row an earlier run left bound still works: nothing gates it.
@@ -1984,6 +2096,7 @@ mod tests {
             decision: ApprovalDecisionWire::Allow,
             option_id: Some("opt".into()),
             login: None,
+            owner: Some(owner_binding(&[0u8; 32])),
             exp: Timestamp::now().as_unix_secs() + 60,
         }
     }
@@ -1997,6 +2110,7 @@ mod tests {
                 device,
                 decision,
                 option_id,
+                owner,
                 exp,
                 ..
             } => ActionPayload::Approval {
@@ -2006,6 +2120,7 @@ mod tests {
                 decision,
                 option_id,
                 login,
+                owner,
                 exp,
             },
             ActionPayload::Answer {
@@ -2014,6 +2129,7 @@ mod tests {
                 device,
                 field,
                 value,
+                owner,
                 exp,
                 ..
             } => ActionPayload::Answer {
@@ -2023,6 +2139,7 @@ mod tests {
                 field,
                 value,
                 login,
+                owner,
                 exp,
             },
         }
@@ -2036,6 +2153,7 @@ mod tests {
             field: "question_0".into(),
             value: "Yes".into(),
             login: None,
+            owner: Some(owner_binding(&[0u8; 32])),
             exp,
         }
     }
@@ -2134,7 +2252,14 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(state.store.drop_login_sessions(&["s-a".into()]).await, 1);
+        assert_eq!(
+            state
+                .store
+                .drop_login_sessions(&["s-a".into()])
+                .await
+                .unwrap(),
+            1
+        );
         let left: Vec<String> = state
             .store
             .snapshot()
@@ -2156,7 +2281,14 @@ mod tests {
 
         // Sign out everywhere names the sessions it cleared, and keeps an unbound row: a
         // login that registered while it ran must not lose its subscription.
-        assert_eq!(state.store.drop_login_sessions(&["s-b".into()]).await, 1);
+        assert_eq!(
+            state
+                .store
+                .drop_login_sessions(&["s-b".into()])
+                .await
+                .unwrap(),
+            1
+        );
         let left = state.store.snapshot().await;
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].endpoint, "https://p/c");
@@ -2185,6 +2317,47 @@ mod tests {
         .await
         .into_response()
         .status()
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn subscribe_refuses_a_session_that_logout_already_ended() {
+        use axum::response::IntoResponse;
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let dir = tempfile::tempdir().unwrap();
+        let state = action_state(dir.path(), |state| {
+            state.login_manager = Arc::new(crate::server::login::LoginManager::new(Some("pass")));
+        });
+        let result = subscribe(
+            State(state.clone()),
+            super::super::peer::ConnectionPeer::Tcp("127.0.0.1:1".parse().unwrap()),
+            Some(Extension(AuthenticatedTokenHash([0u8; 32]))),
+            Some(Extension(super::super::auth::AuthenticatedBrowserSession(
+                "gone-session".into(),
+            ))),
+            HeaderMap::new(),
+            Ok(Json(SubscribeBody {
+                endpoint: "https://example.com/push".into(),
+                keys: SubscribeKeys {
+                    p256dh: "pk".into(),
+                    auth: "auth".into(),
+                },
+            })),
+        )
+        .await;
+        assert_eq!(
+            result.unwrap_err().into_response().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(state
+            .push
+            .clone()
+            .unwrap()
+            .store
+            .snapshot()
+            .await
+            .is_empty());
     }
 
     #[tokio::test]
@@ -2279,8 +2452,30 @@ mod tests {
             .await
             .unwrap();
         let token = push
-            .sign_action(&approval_payload(&device_id("https://p/a")))
+            .sign_action(&payload_minted_for(
+                approval_payload(&device_id("https://p/a")),
+                Some("gone-session"),
+            ))
             .unwrap();
+        assert_eq!(post_action(state, &token).await, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn action_refuses_a_capability_from_a_retired_token() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let dir = tempfile::tempdir().unwrap();
+        let state = action_state(dir.path(), |_| {});
+        let push = state.push.clone().unwrap();
+        let mut replaced = subscription("https://p/a", None);
+        replaced.owner_token_hash = [2u8; 32];
+        push.store.upsert(replaced).await.unwrap();
+        let mut payload = approval_payload(&device_id("https://p/a"));
+        if let ActionPayload::Approval { owner, .. } = &mut payload {
+            *owner = Some(owner_binding(&[1u8; 32]));
+        }
+        let token = push.sign_action(&payload).unwrap();
         assert_eq!(post_action(state, &token).await, StatusCode::UNAUTHORIZED);
     }
 
@@ -2350,12 +2545,25 @@ mod tests {
         // The row is bound to a login that is not live, so the next push would prune it and
         // the dashboard has to register again first.
         let gated = crate::server::login::LoginManager::new(Some("pass"));
-        let status = subscription_status(&push, "https://p/a", None, &gated).await;
+        let status = subscription_status(&push, "https://p/a", None, None, &gated).await;
         assert_eq!(status["session_bound"], false);
+
+        // A live binding to another login is not this browser's binding.
+        let live = gated
+            .create_session(&[0xAB; 32], "203.0.113.7", "agent")
+            .await;
+        push.store
+            .upsert(subscription("https://p/a", Some(&live)))
+            .await
+            .unwrap();
+        let status = subscription_status(&push, "https://p/a", None, Some("other"), &gated).await;
+        assert_eq!(status["session_bound"], false);
+        let status = subscription_status(&push, "https://p/a", None, Some(&live), &gated).await;
+        assert_eq!(status["session_bound"], true);
 
         // Without a passphrase there is nothing to rebind to, and the row still gets pushes.
         let open = crate::server::login::LoginManager::new(None);
-        let status = subscription_status(&push, "https://p/a", None, &open).await;
+        let status = subscription_status(&push, "https://p/a", None, None, &open).await;
         assert_eq!(status["session_bound"], true);
     }
 
@@ -2510,6 +2718,14 @@ mod tests {
         assert_eq!(store.snapshot().await.len(), 1);
         assert!(store.gc_stale(&sub.endpoint, 1).await.unwrap());
         assert_eq!(store.snapshot().await.len(), 0);
+
+        // A row reinserted after removal gets a fresh generation, so a GC observing the old
+        // row cannot delete the replacement.
+        store.upsert(sub.clone()).await.unwrap();
+        let all = store.snapshot().await;
+        assert_eq!(all[0].generation, 2);
+        assert!(!store.gc_stale(&sub.endpoint, 1).await.unwrap());
+        assert_eq!(store.snapshot().await.len(), 1);
     }
 
     #[test]
@@ -2628,12 +2844,16 @@ mod tests {
             store.record_delivery(endpoint, SendOutcome::Failed);
         }
 
+        let dead_generation = store.get("https://p/dead").await.unwrap().generation;
         assert!(store
             .remove_if_owner("https://p/unsub", &[1u8; 32])
             .await
             .unwrap());
         assert_eq!(store.retain_owners(&[[1u8; 32]]).await.unwrap(), 1);
-        assert!(store.gc_stale("https://p/dead", 0).await.unwrap());
+        assert!(store
+            .gc_stale("https://p/dead", dead_generation)
+            .await
+            .unwrap());
 
         assert_eq!(store.delivery("https://p/unsub"), None);
         assert_eq!(store.delivery("https://p/rotated"), None);

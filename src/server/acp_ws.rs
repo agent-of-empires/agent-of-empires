@@ -1178,7 +1178,6 @@ fn approval_actions(
     use crate::acp::approvals::ApprovalOptionKind;
     use crate::acp::protocol::ApprovalDecisionWire;
     if state.cityhall_mode
-        || approval.destructive
         || approval.choice
         || approval.plan.is_some()
         || approval.options.is_empty()
@@ -1221,7 +1220,9 @@ fn approval_actions(
         .filter_map(|(action, title, decision, option)| {
             let option = option?;
             // Denying needs no preview, but allowing must show everything it approves.
-            if decision == ApprovalDecisionWire::Allow && !body_shows_target {
+            if decision == ApprovalDecisionWire::Allow
+                && (approval.destructive || !body_shows_target)
+            {
                 return None;
             }
             let token = push.sign_action(&ActionPayload::Approval {
@@ -1231,6 +1232,7 @@ fn approval_actions(
                 decision,
                 option_id: Some(option.option_id.clone()),
                 login: sub.login_session.as_deref().map(login_binding),
+                owner: Some(super::push::owner_binding(&sub.owner_token_hash)),
                 exp,
             })?;
             // A token this long would make the whole push too big for the service to accept.
@@ -1306,15 +1308,33 @@ fn question_body(elicitation: &crate::acp::elicitations::Elicitation) -> (String
         return (message, false);
     };
     let mut full = collapse_whitespace(&elicitation.message);
-    for part in [question.title.as_deref(), question.description.as_deref()]
-        .into_iter()
-        .flatten()
-    {
+    let mut append = |part: &str| {
         let part = collapse_whitespace(part);
         if part.is_empty() || full.contains(&part) {
-            continue;
+            return;
         }
         full = format!("{full}: {part}");
+    };
+    for part in [
+        elicitation.title.as_deref(),
+        elicitation.description.as_deref(),
+        question.title.as_deref(),
+        question.description.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        append(part);
+    }
+    // Option descriptions and previews can carry the reply being authorized, so they must
+    // be shown in the body before its buttons can answer for them.
+    for option in &question.options {
+        if let Some(part) = option.description.as_deref() {
+            append(part);
+        }
+        if let Some(part) = option.preview.as_deref() {
+            append(part);
+        }
     }
     let snippet = push_body_snippet(&full);
     let complete = snippet == full;
@@ -1370,13 +1390,27 @@ fn question_actions(
         return Vec::new();
     };
     let exp = crate::time::Timestamp::now().as_unix_secs() + ACTION_TOKEN_TTL_SECS;
-    let actions: Vec<PushAction> = question
+    let candidates: Vec<(usize, &crate::acp::elicitations::ElicitationOption, String)> = question
         .options
         .iter()
         .enumerate()
         // The resolver reads an empty value as a missing answer.
         .filter(|(_, option)| !option.value.trim().is_empty())
-        .filter_map(|(index, option)| {
+        .map(|(index, option)| (index, option, action_title(&option.label)))
+        .collect();
+    // Two buttons a truncation made identical are worse than none: the reader cannot tell
+    // which answer they are sending. Check ambiguity before an oversized token can hide one.
+    let mut titles: Vec<&str> = candidates
+        .iter()
+        .map(|(_, _, title)| title.as_str())
+        .collect();
+    titles.sort_unstable();
+    if titles.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Vec::new();
+    }
+    candidates
+        .into_iter()
+        .filter_map(|(index, option, title)| {
             let token = push.sign_action(&ActionPayload::Answer {
                 session: session_id.to_string(),
                 nonce: elicitation.nonce.0.clone(),
@@ -1384,6 +1418,7 @@ fn question_actions(
                 field: question.field_key.clone(),
                 value: option.value.clone(),
                 login: sub.login_session.as_deref().map(login_binding),
+                owner: Some(super::push::owner_binding(&sub.owner_token_hash)),
                 exp,
             })?;
             // A token this long would make the whole push too big for the service to accept.
@@ -1392,19 +1427,11 @@ fn question_actions(
             }
             Some(PushAction {
                 action: format!("answer-{index}"),
-                title: action_title(&option.label),
+                title,
                 token,
             })
         })
-        .collect();
-    // Two buttons a truncation made identical are worse than none: the reader cannot tell
-    // which answer they are sending.
-    let mut titles: Vec<&str> = actions.iter().map(|a| a.title.as_str()).collect();
-    titles.sort_unstable();
-    if titles.windows(2).any(|pair| pair[0] == pair[1]) {
-        return Vec::new();
-    }
-    actions
+        .collect()
 }
 
 /// The optional `question_N_custom` free-text box the form parser pairs with `question_N`.
@@ -1505,7 +1532,9 @@ where
         return;
     }
     let path = format!("/sessions/{session_id}/acp");
-    let subs = push.store.snapshot().await;
+    let subs =
+        super::push::live_subscriptions(push, &state.login_manager, push.store.snapshot().await)
+            .await;
     if subs.is_empty() {
         return;
     }
@@ -1525,22 +1554,6 @@ where
     };
     for sub in subs {
         if silent && !super::push::accepts_silent_push(&sub) {
-            continue;
-        }
-        // A device whose login session was revoked keeps its stored subscription only until
-        // the revoke path drops it, and one whose session expired without a logout never gets
-        // dropped, so prune it here rather than skip it on every push. Without a passphrase
-        // no login sessions are loaded, so a stored binding proves nothing and is ignored.
-        let stale = match sub.login_session.as_deref() {
-            Some(session) if state.login_manager.is_enabled() => {
-                !state.login_manager.session_live(session).await
-            }
-            _ => false,
-        };
-        if stale {
-            if let Err(error) = push.store.gc_stale(&sub.endpoint, sub.generation).await {
-                warn!(target: "acp.push", "prune expired subscription: {error}");
-            }
             continue;
         }
         let Some(url) = super::push::build_push_url(&sub, &path) else {
@@ -4494,6 +4507,7 @@ mod tests {
     #[test]
     fn approval_allow_means_allow_once_even_when_the_agent_lists_always_first() {
         let dir = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir();
         let state = action_test_state(dir.path(), |_| {});
         let sub = subscription("https://p/a");
         // gemini-mcp order: a permanent server grant comes before the one-shot option.
@@ -4531,6 +4545,7 @@ mod tests {
     #[test]
     fn approval_buttons_need_a_one_shot_option() {
         let dir = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir();
         let state = action_test_state(dir.path(), |_| {});
         let sub = subscription("https://p/a");
         let always_only = approval(vec![option("always", ApprovalOptionKind::AllowAlways)]);
@@ -4543,13 +4558,25 @@ mod tests {
     #[test]
     fn guarded_approvals_keep_only_tap_to_open() {
         let dir = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir();
         let state = action_test_state(dir.path(), |_| {});
         let sub = subscription("https://p/a");
         let once = option("once", ApprovalOptionKind::AllowOnce);
 
-        let mut destructive = approval(vec![once.clone()]);
+        let mut destructive = approval(vec![
+            once.clone(),
+            option("cancel", ApprovalOptionKind::RejectOnce),
+        ]);
         destructive.destructive = true;
-        assert!(approval_actions(&state, "s1", &destructive, &sub, true).is_empty());
+        let actions = approval_actions(&state, "s1", &destructive, &sub, true);
+        assert_eq!(
+            actions
+                .iter()
+                .map(|a| a.action.as_str())
+                .collect::<Vec<_>>(),
+            vec!["deny"],
+            "a destructive approval keeps Deny and drops Allow"
+        );
 
         // An option list that is really a set of answers is not an allow/deny.
         let answers = approval(vec![
@@ -4571,6 +4598,7 @@ mod tests {
     #[test]
     fn approval_allows_only_what_the_body_names_in_full() {
         let dir = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir();
         let state = action_test_state(dir.path(), |_| {});
         let sub = subscription("https://p/a");
         let buttons = || {
@@ -4613,6 +4641,7 @@ mod tests {
     #[test]
     fn cityhall_sessions_get_no_approval_buttons() {
         let dir = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir();
         let state = action_test_state(dir.path(), |state| state.cityhall_mode = true);
         let approval = approval(vec![option("once", ApprovalOptionKind::AllowOnce)]);
         assert!(
@@ -4658,6 +4687,7 @@ mod tests {
     #[test]
     fn approval_keeps_only_tap_to_open_when_the_preview_omits_part_of_the_command() {
         let dir = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir();
         let state = action_test_state(dir.path(), |_| {});
         let sub = subscription("https://p/a");
         let once = option("once", ApprovalOptionKind::AllowOnce);
@@ -4743,6 +4773,7 @@ mod tests {
     #[test]
     fn a_url_elicitation_gets_no_answer_buttons() {
         let dir = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir();
         let state = action_test_state(dir.path(), |_| {});
         let mut url = elicitation(Vec::new());
         url.kind = ElicitationKind::Url {
@@ -4757,6 +4788,7 @@ mod tests {
     #[test]
     fn action_tokens_name_the_login_by_binding_not_by_its_cookie_value() {
         let dir = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir();
         let state = action_test_state(dir.path(), |state| {
             state.login_manager = Arc::new(crate::server::login::LoginManager::new(Some("pass")));
         });
@@ -4791,6 +4823,7 @@ mod tests {
     #[test]
     fn question_buttons_ignore_the_paired_custom_box() {
         let dir = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir();
         let state = action_test_state(dir.path(), |_| {});
         // AskUserQuestion pairs every selectable question with an optional free-text box.
         let mut companion = question("question_0_custom", ElicitationFieldKind::FreeText, &[]);
@@ -4827,6 +4860,7 @@ mod tests {
     #[test]
     fn question_buttons_keep_only_one_or_two_answer_forms() {
         let dir = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir();
         let state = action_test_state(dir.path(), |_| {});
         let sub = subscription("https://p/a");
 
@@ -4855,6 +4889,7 @@ mod tests {
     #[test]
     fn question_buttons_are_dropped_when_their_labels_collide() {
         let dir = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir();
         let state = action_test_state(dir.path(), |_| {});
         let shared = "Deploy the current release to the ";
         let form = elicitation(vec![question(
@@ -4872,8 +4907,33 @@ mod tests {
     }
 
     #[test]
+    fn question_buttons_drop_colliding_labels_even_with_an_oversized_option() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = action_test_state(dir.path(), |_| {});
+        let shared = "Deploy the current release to the ";
+        let mut form = elicitation(vec![question(
+            "question_0",
+            ElicitationFieldKind::SingleSelect,
+            &[
+                &format!("{shared}staging cluster"),
+                &format!("{shared}production cluster"),
+            ],
+        )]);
+        if let ElicitationKind::Form { questions } = &mut form.kind {
+            questions[0].options[1].value = "x".repeat(2_000);
+        }
+        // The oversized option would drop its token, but the remaining button would still
+        // show a title that could mean either answer.
+        assert!(
+            question_actions(&state, "s1", &form, &subscription("https://p/a"), true).is_empty()
+        );
+    }
+
+    #[test]
     fn question_buttons_drop_an_option_too_large_to_push() {
         let dir = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir();
         let state = action_test_state(dir.path(), |_| {});
         let huge = "x".repeat(2_000);
         let form = elicitation(vec![question(
@@ -4897,6 +4957,7 @@ mod tests {
     #[test]
     fn question_buttons_skip_an_answer_with_no_value() {
         let dir = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir();
         let state = action_test_state(dir.path(), |_| {});
         let mut form = elicitation(vec![question(
             "question_0",
@@ -4923,6 +4984,7 @@ mod tests {
     #[test]
     fn a_required_custom_box_is_a_question_of_its_own() {
         let dir = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir();
         let state = action_test_state(dir.path(), |_| {});
         let mut companion = question("question_0_custom", ElicitationFieldKind::FreeText, &[]);
         companion.required = true;
@@ -4943,6 +5005,7 @@ mod tests {
     #[tokio::test]
     async fn a_push_prunes_a_subscription_whose_login_session_expired() {
         let dir = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir();
         let state = action_test_state(dir.path(), |state| {
             state.login_manager = Arc::new(crate::server::login::LoginManager::new(Some("pass")));
         });
@@ -4966,8 +5029,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_push_prunes_an_unbound_legacy_row_when_login_is_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = action_test_state(dir.path(), |state| {
+            state.login_manager = Arc::new(crate::server::login::LoginManager::new(Some("pass")));
+        });
+        let push = state.push.clone().unwrap();
+        push.store
+            .upsert(subscription("https://p/a"))
+            .await
+            .unwrap();
+        let form = elicitation(vec![question(
+            "question_0",
+            ElicitationFieldKind::SingleSelect,
+            &["Yes", "No"],
+        )]);
+        trigger_question_push(&state, "s1", &form, 1).await;
+        assert!(push
+            .store
+            .for_device(&crate::server::push::device_id("https://p/a"))
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
     async fn a_push_keeps_a_bound_row_after_the_passphrase_is_dropped() {
         let dir = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir();
         let state = action_test_state(dir.path(), |_| {});
         let push = state.push.clone().unwrap();
         let mut sub = subscription("https://p/a");
@@ -5020,8 +5109,38 @@ mod tests {
     }
 
     #[test]
+    fn question_body_shows_form_context_and_option_content_before_allowing_buttons() {
+        let mut form = elicitation(vec![question(
+            "question_0",
+            ElicitationFieldKind::SingleSelect,
+            &["A", "B"],
+        )]);
+        form.title = Some("Production release".into());
+        form.description = Some("This starts the production release now".into());
+        if let ElicitationKind::Form { questions } = &mut form.kind {
+            questions[0].options[0].description = Some("Send first reply".into());
+            questions[0].options[1].preview = Some("Send second reply".into());
+        }
+        let (body, complete) = question_body(&form);
+        assert!(complete);
+        for expected in [
+            "Production release",
+            "This starts the production release now",
+            "Send first reply",
+            "Send second reply",
+        ] {
+            assert!(body.contains(expected), "missing {expected}: {body}");
+        }
+
+        // A form description that pushes the body past the lock-screen limit drops the buttons.
+        form.description = Some("detail ".repeat(100));
+        assert!(!question_body(&form).1);
+    }
+
+    #[test]
     fn a_passphrase_daemon_gives_no_buttons_to_an_unbound_subscription() {
         let dir = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir();
         let state = action_test_state(dir.path(), |state| {
             state.login_manager = Arc::new(crate::server::login::LoginManager::new(Some("pass")));
         });
