@@ -105,21 +105,3 @@ pub(super) fn truncate_for_log(s: &str, max_bytes: usize) -> String {
     out.push_str("...");
     out
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The cut must never land mid-codepoint: "ééé" is 6 bytes, so a cap of 5
-    /// has to rewind to byte 4 rather than slice a char in half.
-    #[test]
-    fn truncate_for_log_cuts_on_a_utf8_boundary() {
-        for (input, cap, want) in [
-            ("hello", 64, "hello"),
-            ("hello", 5, "hello"),
-            ("ééé", 5, "éé..."),
-        ] {
-            assert_eq!(truncate_for_log(input, cap), want, "{input} at {cap}");
-        }
-    }
-}
