@@ -383,7 +383,7 @@ export function SingleRowMenuItems({
               <span className="min-w-0 flex-1 truncate">Open in {model.sourceLink.provider} ↗</span>
             </a>
           ),
-          recordLinks.map((link) => {
+          ...recordLinks.map((link) => {
             const linkProps = pluginLinkProps(link.url);
             return (
               <a
