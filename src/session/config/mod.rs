@@ -3120,7 +3120,7 @@ pub struct ThemeConfig {
         label = "Theme",
         widget = "custom:theme-name",
         global_only,
-        summary = "Used by the Web dashboard and the terminal app. Applies to every Profile."
+        summary = "Used by the Web dashboard and the terminal app."
     )]
     pub name: String,
     /// Truecolor (24-bit RGB) or palette (xterm-256). Use palette if your
@@ -3129,7 +3129,8 @@ pub struct ThemeConfig {
     #[setting(
         label = "Terminal colors",
         widget = "select",
-        options = "truecolor:truecolor,palette:palette",
+        options = "truecolor:Full color,palette:256 colors",
+        tui_only,
         global_only,
         summary = "Full color works in most terminals. Use 256 colors if yours can't show full color, which can happen in older terminals or over some remote connections."
     )]
@@ -3144,6 +3145,8 @@ pub struct ThemeConfig {
         label = "Highlight Sessions that just finished",
         widget = "number",
         min = 0,
+        tui_only,
+        web_tab = "layout",
         summary = "In the terminal app, newly Idle Sessions keep a soft highlight and a breathing icon for the set time, and w jumps to them."
     )]
     pub idle_decay_minutes: u64,
