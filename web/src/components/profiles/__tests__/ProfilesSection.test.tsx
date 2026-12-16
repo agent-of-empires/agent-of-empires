@@ -1460,6 +1460,38 @@ describe("ProfilesSection", () => {
     ).toBeNull();
   });
 
+  it("selects from the list shown when a delete's own list read is overtaken by a rename's", async () => {
+    wide();
+    const qa = { name: "qa", is_default: false, description: "" };
+    profileList = [...TWO_PROFILES, qa];
+    const api = mount();
+    const group = await api.findByRole("group", { name: "Profiles" });
+    await waitFor(() => api.getByRole("button", { name: "Rename main" }));
+    const rename = hold("/api/profiles/main/rename", "PATCH");
+    fireEvent.click(api.getByRole("button", { name: "Rename main" }));
+    const input = api.getByLabelText("Profile name");
+    fireEvent.change(input, { target: { value: "home" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await expectBody("/api/profiles/main/rename", "PATCH", { new_name: "home" });
+    const reads = holdListReads();
+    await selectWork(api);
+    fireEvent.click(api.getByRole("button", { name: "Delete" }));
+    profileList = [TWO_PROFILES[0], qa];
+    fireEvent.click(api.getByRole("button", { name: "Delete work" }));
+    await waitFor(() => expect(reads).toHaveLength(1));
+    // The rename lands and its newer read shows home; the delete's older read, naming main, answers last.
+    profileList = [{ name: "home", is_default: true }, qa];
+    await act(async () => rename.release());
+    await waitFor(() => expect(reads).toHaveLength(2));
+    await act(async () => reads[1]!.answer());
+    await waitFor(() => within(group).getByRole("button", { name: /^home/ }));
+    await act(async () => reads[0]!.answer());
+    await waitFor(() =>
+      expect(within(group).getByRole("button", { name: /^home/ }).getAttribute("aria-current")).toBe("true"),
+    );
+    expect(api.getByRole("button", { name: "Rename home" })).toBeTruthy();
+  });
+
   it("keeps a newer Create's form and error when an older Create succeeds after it", async () => {
     let created: () => void = () => {};
     const others = fetchSpy.getMockImplementation()!;
@@ -1527,6 +1559,79 @@ describe("ProfilesSection", () => {
     expect(calls("/api/profiles", "POST")).toHaveLength(3);
     expect(shown.has("Couldn't create main.")).toBe(true);
     expect(shown.has("Couldn't create clients.")).toBe(false);
+  });
+
+  // Holds each named Create, and the rename of work, until the row answers it.
+  function holdNameRequests() {
+    const answer = new Map<string, (ok: boolean) => void>();
+    const others = fetchSpy.getMockImplementation()!;
+    fetchSpy.mockImplementation((input, init) => {
+      const url = String(input);
+      const key =
+        url === "/api/profiles" && init?.method === "POST"
+          ? (JSON.parse(init.body as string) as { name: string }).name
+          : url === "/api/profiles/work/rename" && init?.method === "PATCH"
+            ? "rename"
+            : null;
+      if (key === null) return others(input, init);
+      return new Promise((resolve) =>
+        answer.set(key, (ok) => resolve(ok ? jsonResponse({ ok: true }) : jsonResponse({ error: "boom" }, 500))),
+      );
+    });
+    return (key: string, ok: boolean) => act(async () => answer.get(key)!(ok));
+  }
+  const createNamed = async (api: Awaited<ReturnType<typeof mountAndSelectWork>>, name: string) => {
+    fireEvent.change(api.getByLabelText("New Profile name"), { target: { value: name } });
+    fireEvent.click(api.getByRole("button", { name: "Create" }));
+    await waitFor(() =>
+      expect(calls("/api/profiles", "POST").map(([, init]) => JSON.parse(init!.body as string).name)).toContain(name),
+    );
+  };
+
+  it("shows an older Create's failure once a newer Create has succeeded", async () => {
+    const answer = holdNameRequests();
+    const api = await mountAndSelectWork();
+    fireEvent.click(api.getByRole("button", { name: "New Profile" }));
+    await createNamed(api, "clients");
+    await createNamed(api, "beta");
+    profileList = [...TWO_PROFILES, { name: "beta", is_default: false, description: "" }];
+    await answer("beta", true);
+    await waitFor(() => expect(api.queryByLabelText("New Profile name")).toBeNull());
+    await answer("clients", false);
+    await waitFor(() => api.getByText("Couldn't create clients."));
+  });
+
+  it("shows a rename's failure once a newer Create has succeeded", async () => {
+    const answer = holdNameRequests();
+    const api = await mountAndSelectWork();
+    fireEvent.click(api.getByRole("button", { name: "Rename work" }));
+    const input = api.getByLabelText("Profile name");
+    fireEvent.change(input, { target: { value: "clients" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await expectBody("/api/profiles/work/rename", "PATCH", { new_name: "clients" });
+    fireEvent.click(api.getByRole("button", { name: "New Profile" }));
+    await createNamed(api, "beta");
+    profileList = [...TWO_PROFILES, { name: "beta", is_default: false, description: "" }];
+    await answer("beta", true);
+    await waitFor(() => expect(api.queryByLabelText("New Profile name")).toBeNull());
+    await answer("rename", false);
+    await waitFor(() => api.getByText("Couldn't rename work."));
+  });
+
+  // Which way an older failure goes while the newer one is out is pinned in lateFailure.test.ts; this row shows a
+  // parked one reaching the banner once the newer Create closes its form.
+  it("shows an older Create's failure once the newer Create still out succeeds", async () => {
+    const answer = holdNameRequests();
+    const api = await mountAndSelectWork();
+    fireEvent.click(api.getByRole("button", { name: "New Profile" }));
+    await createNamed(api, "clients");
+    await createNamed(api, "beta");
+    await answer("clients", false);
+    expect(api.getByLabelText("New Profile name")).toBeTruthy();
+    profileList = [...TWO_PROFILES, { name: "beta", is_default: false, description: "" }];
+    await answer("beta", true);
+    await waitFor(() => api.getByText("Couldn't create clients."));
+    expect(api.queryByLabelText("New Profile name")).toBeNull();
   });
 
   it("closes the form when a Create sent twice while it is out succeeds", async () => {

@@ -25,6 +25,7 @@ import {
   INPUT,
 } from "../../lib/surfaces";
 import { HooksReadOnlyPanel } from "./HooksReadOnlyPanel";
+import { lateFailure } from "./lateFailure";
 import { ProfileDescriptionField, type DraftState } from "./ProfileDescriptionField";
 import { forgetDeletedProfile, profileNamed, useRefusedDrafts } from "./refusedDrafts";
 import { McpToggles } from "../McpToggles";
@@ -209,13 +210,22 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs, editTabsError =
     });
   };
 
-  // Each action's list read is numbered, and one answered after a newer read was asked for is dropped: it would bring
-  // back what the newer action removed. The first load and its Try again come before any action, so they aren't.
-  const listReads = useRef(0);
+  // An action's list read answered after a newer read was asked for is dropped: it would bring back what the newer
+  // action removed. Its caller gets the list that applies instead, so a selection made from it names a Profile shown.
+  // The first load and its Try again come before any action, so they aren't counted.
+  const newestRead = useRef<Promise<ProfileInfo[]> | null>(null);
   const readProfiles = async () => {
-    const read = ++listReads.current;
-    const list = await fetchProfiles();
-    if (read === listReads.current) setProfiles(list);
+    const read: Promise<ProfileInfo[]> = fetchProfiles().then((list) => {
+      if (newestRead.current === read) setProfiles(list);
+      return list;
+    });
+    newestRead.current = read;
+    let applied = read;
+    let list = await applied;
+    while (newestRead.current !== null && newestRead.current !== applied) {
+      applied = newestRead.current;
+      list = await applied;
+    }
     return list;
   };
   const reload = async () => void (await readProfiles());
@@ -275,12 +285,25 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs, editTabsError =
   }, []);
 
   const openInput = (input: NameInput) => {
+    parkedFailure.current = null;
     setNameInput(input);
     setConfirmingDelete(null);
     setError(null);
   };
 
   const submission = useRef(0);
+  const newestFailed = useRef(false);
+  // An older submission's failure waits while the newer one's form is up, and shows once that form closes without an
+  // error of its own; a newer failure replaces it.
+  const parkedFailure = useRef<string | null>(null);
+  const formOpen = useRef(false);
+  useLayoutEffect(() => {
+    formOpen.current = nameInput !== null;
+    if (nameInput === null && parkedFailure.current !== null) {
+      setError(parkedFailure.current);
+      parkedFailure.current = null;
+    }
+  }, [nameInput]);
   const closeInput = () => {
     setNameInput(null);
     setError(null);
@@ -294,13 +317,24 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs, editTabsError =
     const invalid = validateProfileName(trimmed);
     if (invalid) return setError(invalid);
     await once(from !== null ? `rename:${from}` : `create:${trimmed}`, () => {
-      // A submission that finishes after a newer one leaves the form, and its error, to that one. Only an accepted
-      // submission counts, so an ignored repeat doesn't take the form from the one still out.
+      // A submission that finishes after a newer one leaves the form to that one. Only an accepted submission counts,
+      // so an ignored repeat doesn't take the form from the one still out.
       const mine = ++submission.current;
+      newestFailed.current = false;
       return leave(from !== null ? `${refusedSave(from)}wasn't renamed.` : stillOpen(), async (here) => {
         if (!(await (from !== null ? renameProfile(from, trimmed) : createProfile(trimmed)))) {
-          if (submission.current === mine)
-            setError(from !== null ? `Couldn't rename ${from}.` : `Couldn't create ${trimmed}.`);
+          const failure = from !== null ? `Couldn't rename ${from}.` : `Couldn't create ${trimmed}.`;
+          const outcome = lateFailure({
+            newest: submission.current === mine,
+            newestFailed: newestFailed.current,
+            formOpen: formOpen.current,
+          });
+          if (submission.current === mine) {
+            newestFailed.current = true;
+            parkedFailure.current = null;
+          }
+          if (outcome === "show") setError(failure);
+          else if (outcome === "park") parkedFailure.current = failure;
           return;
         }
         profileNamed(trimmed);
