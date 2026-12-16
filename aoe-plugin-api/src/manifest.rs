@@ -2453,6 +2453,20 @@ impl PluginManifest {
                 );
             }
             if let Some(launch) = integration.launch.as_ref() {
+                if launch.oneshot_flag_takes_prompt {
+                    check(
+                        self.api_version >= 48,
+                        format!(
+                            "agent_integrations[{i}].launch.oneshot_flag_takes_prompt requires api_version >= 48"
+                        ),
+                    );
+                    check(
+                        launch.oneshot_flag.is_some(),
+                        format!(
+                            "agent_integrations[{i}].launch.oneshot_flag_takes_prompt requires oneshot_flag"
+                        ),
+                    );
+                }
                 check(
                     launch.ready_markers.is_empty() || self.api_version >= 31,
                     format!(

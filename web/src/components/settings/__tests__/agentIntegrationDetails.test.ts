@@ -36,6 +36,7 @@ describe("agentIntegrationDetails", () => {
           launch: {
             aliases: ["alias"],
             oneshot_flag: "-p",
+            oneshot_flag_takes_prompt: true,
             instruction_flag: "--prompt={}",
             model_flag: "--model",
             yolo: { kind: "env", key: "AUTO", value: "1" },
@@ -57,7 +58,7 @@ describe("agentIntegrationDetails", () => {
         "/tmp/aoe-hooks",
       ),
     ).toEqual([
-      "launch flags: oneshot -p; instruction --prompt={}; model --model; yolo AUTO=1",
+      "launch flags: oneshot -p; instruction --prompt={}; model --model; oneshot flag takes the prompt; yolo AUTO=1",
       "enter delay: 150 ms",
       "sandbox environment: HOME_DIR=/tmp\\u{1b}[2J",
       'launch environment: ID_FILE="{instance_dir}/session_id"',

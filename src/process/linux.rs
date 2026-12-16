@@ -2834,7 +2834,9 @@ impl ProcessHandle {
         let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
         if raw < 0 {
             let error = std::io::Error::last_os_error();
-            if process_disappeared(&error) {
+            // Before Linux 6.16, EINVAL here (valid PID, no flags) means the process was reaped
+            // while its PID still names a group or session with live members.
+            if process_disappeared(&error) || error.raw_os_error() == Some(libc::EINVAL) {
                 return Ok(None);
             }
             return Err(error).context("opening owned process handle");
@@ -3584,6 +3586,49 @@ mod tests {
                 gone
             );
         }
+    }
+
+    #[test]
+    fn a_reaped_tool_root_does_not_block_settling_a_helper_in_its_group() {
+        use std::io::BufRead as _;
+        use std::os::unix::process::CommandExt as _;
+        struct Helper(super::super::CapturedProcess);
+        impl Drop for Helper {
+            fn drop(&mut self) {
+                let _ = self.0.signal(libc::SIGKILL);
+            }
+        }
+
+        let mut root = Command::new("sh")
+            .args(["-c", "sleep 60 & echo $!; read release"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(root.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let pid: u32 = line.trim().parse().unwrap();
+        let birth = super::super::process_birth_identity(pid).unwrap().unwrap();
+        let helper = Helper(
+            super::super::CapturedProcess::capture(pid, &birth)
+                .unwrap()
+                .unwrap(),
+        );
+        let receipt = super::super::CapturedProcessTree::capture(root.id())
+            .unwrap()
+            .receipt()
+            .clone();
+        drop(root.stdin.take());
+        root.wait().unwrap();
+        assert_eq!(process_group_id(pid).unwrap(), Some(root.id()));
+
+        let tree = super::super::CapturedProcessTree::resume(receipt, root.id()).unwrap();
+        assert!(!helper.0.exited().unwrap());
+        tree.settle(std::time::Duration::ZERO).unwrap();
+        assert!(helper.0.exited().unwrap());
     }
 
     #[test]
