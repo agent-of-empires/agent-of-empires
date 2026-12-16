@@ -47,6 +47,14 @@ const SCHEMA = [
     global,
   ),
   row("systemd", "slice", "Slice", { kind: "text" }, { ...global, advanced: true }),
+  row(
+    "systemd",
+    "memory_max",
+    "Memory limit per Session",
+    { kind: "optional_text" },
+    { ...global, advanced: true, validation: { rule: "memory_limit" } },
+  ),
+  row("systemd", "tasks_max", "Limit processes per Session", number, { ...global, advanced: true }),
 ];
 const MOVED = [
   "Stop Idle Terminal view Sessions after",
@@ -166,7 +174,7 @@ describe("Idle & sleep", () => {
     expect(screen.queryAllByTestId("settings-search-hit-systemd-enabled")).toHaveLength(systemdHits);
   });
 
-  it("saves each idle row to its own section, and the Structured view one refreshes what the composer reads", async () => {
+  it("saves each idle and sleep row to its own section, and the Structured view one refreshes what the composer reads", async () => {
     const { onServerAboutRefresh } = renderTab("idle-and-sleep", "macos");
     await screen.findByText("Stop Idle Terminal view Sessions after");
     commit(spin("Stop Idle Terminal view Sessions after"), "1800");
@@ -185,6 +193,38 @@ describe("Idle & sleep", () => {
         "main",
       ),
     );
+    // Off Linux, Sleep's is the page's only Advanced fold.
+    fireEvent.click(screen.getByRole("button", { name: /Advanced/ }));
+    commit(spin("Let the computer sleep after"), "15");
+    await waitFor(() =>
+      expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith(
+        { session: { prevent_sleep_idle_grace_minutes: 15 } },
+        "main",
+      ),
+    );
+  });
+
+  it("saves each Keep Sessions running row, the slice and limits included, to systemd for a Linux Daemon", async () => {
+    renderTab("idle-and-sleep", "linux");
+    const section = await screen.findByTestId("settings-keep-sessions-running");
+    fireEvent.click(within(section).getByRole("switch", { name: "Run Sessions in systemd scopes" }));
+    await waitFor(() =>
+      expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith({ systemd: { enabled: false } }, "main"),
+    );
+    fireEvent.click(within(section).getByRole("button", { name: /Advanced/ }));
+    const text = (name: string) => within(section).getByRole("textbox", { name }) as HTMLInputElement;
+    for (const [input, value, patch] of [
+      [() => text("Slice"), "aoe-{profile}.slice", { slice: "aoe-{profile}.slice" }],
+      [() => text("Memory limit per Session"), "4G", { memory_max: "4G" }],
+      [
+        () => within(section).getByRole("spinbutton", { name: "Limit processes per Session" }) as HTMLInputElement,
+        "512",
+        { tasks_max: 512 },
+      ],
+    ] as const) {
+      commit(input(), value);
+      await waitFor(() => expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith({ systemd: patch }, "main"));
+    }
   });
 
   it("leaves the moved rows off Defaults, which keeps its other Session and Structured view rows", async () => {

@@ -7435,7 +7435,7 @@
       "risk": "medium",
       "specs": ["src/components/__tests__/SettingsView.idleSleep.test.tsx"],
       "components": ["web/src/components/SettingsView.tsx", "web/src/components/settings/settingsRoutes.ts"],
-      "notes": "Idle & sleep draws Idle (Stop Idle Terminal view and Structured view Sessions after), Sleep (Keep the computer awake, with Let the computer sleep after under Advanced) and, for a Linux Daemon, Keep Sessions running (systemd scopes, keep running across Daemon restarts, then the slice and limits under Advanced). The page shows the Profile picker. Each row saves to its own section, and the Structured view row refreshes what the composer reads. Defaults no longer shows the four moved rows. #6422."
+      "notes": "Idle & sleep draws Idle (Stop Idle Terminal view and Structured view Sessions after), Sleep (Keep the computer awake, with Let the computer sleep after under Advanced) and, for a Linux Daemon, Keep Sessions running (systemd scopes, keep running across Daemon restarts, then the slice and limits under Advanced). The page shows the Profile picker. Each row saves to its own section: the idle pair, the awake toggle and the sleep grace, and for Linux the systemd toggle, the slice and both limits. The Structured view row refreshes what the composer reads. Defaults no longer shows the four moved rows. #6422."
     },
     {
       "id": "settings.search-empty-state",

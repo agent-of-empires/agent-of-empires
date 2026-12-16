@@ -476,11 +476,12 @@ test("runtime logging overrides persist and clearing one preserves the other", a
 });
 
 test("systemd settings save machine-wide and refuse an invalid slice", async ({ serve, page }) => {
-  // Idle & sleep, which holds the systemd section, shows only for a Linux Daemon; elsewhere the page isn't offered.
+  // Idle & sleep shows on every platform; only its Keep Sessions running section, which holds systemd, needs Linux.
   if ((await getJson(`${serve.baseUrl}/api/about`)).platform !== "linux") {
     await page.goto(`${serve.baseUrl}/settings/idle-and-sleep`);
-    await expect(page.getByRole("heading", { level: 2 })).toBeVisible();
-    await expect(page.getByRole("heading", { name: "Idle & sleep", level: 2 })).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: "Idle & sleep", level: 2 })).toBeVisible();
+    await expect(page.getByRole("spinbutton", { name: "Stop Idle Terminal view Sessions after" })).toBeVisible();
+    await expect(page.getByTestId("settings-keep-sessions-running")).toHaveCount(0);
     await expect(page.getByRole("textbox", { name: "Slice", exact: true })).toHaveCount(0);
     return;
   }
