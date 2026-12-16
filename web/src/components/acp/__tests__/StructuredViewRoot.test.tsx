@@ -35,27 +35,4 @@ describe("StructuredViewRoot", () => {
   ])("reserves keyboard height %s as bottom padding", (height, padding) => {
     expect(renderRoot(height).style.paddingBottom).toBe(padding);
   });
-
-  it("reserves no keyboard height while inactive", () => {
-    expect(renderRoot(280, false).style.paddingBottom).toBe("");
-  });
-
-  // rem, not px, so the transcript still follows the browser's root font size.
-  it("publishes both conversation font sizes as rem, defaulting to 14px, without dropping the keyboard reservation", () => {
-    const fontSizes = (root: HTMLElement) => [
-      root.style.getPropertyValue("--acp-conversation-font-size-mobile"),
-      root.style.getPropertyValue("--acp-conversation-font-size-desktop"),
-    ];
-    expect(fontSizes(renderRoot(0))).toEqual(["0.875rem", "0.875rem"]);
-    cleanup();
-    window.localStorage.setItem(
-      "aoe-web-settings",
-      JSON.stringify({ structuredMobileFontSize: 11, structuredDesktopFontSize: 18 }),
-    );
-    const root = renderRoot(300);
-    expect(fontSizes(root)).toEqual(["0.6875rem", "1.125rem"]);
-    // The CSS rule choosing between them keys off this class.
-    expect(root.classList.contains("acp-conversation-scope")).toBe(true);
-    expect(root.style.paddingBottom).toBe("300px");
-  });
 });

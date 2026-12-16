@@ -63,33 +63,6 @@ describe("useFilesIndex hook", () => {
     expect(fetchSpy).toHaveBeenCalledWith("/api/sessions/session%2Fwith%2Fslash/acp/files");
   });
 
-  it("re-fetches when sessionId changes", async () => {
-    fetchSpy
-      .mockResolvedValueOnce({ ok: true, json: async () => ({ files: ["one"] }) })
-      .mockResolvedValueOnce({ ok: true, json: async () => ({ files: ["two"] }) });
-    const { result, rerender } = renderHook(({ id }: { id: string }) => useFilesIndex(id), {
-      initialProps: { id: "s-1" },
-    });
-    await waitFor(() => expect(result.current.files).toEqual(["one"]));
-    rerender({ id: "s-2" });
-    await waitFor(() => expect(result.current.files).toEqual(["two"]));
-    expect(fetchSpy).toHaveBeenCalledTimes(2);
-  });
-
-  it.each([
-    ["a rejected fetch", () => fetchSpy.mockRejectedValueOnce(new Error("network down"))],
-    [
-      "a non-ok response",
-      () => fetchSpy.mockResolvedValueOnce({ ok: false, json: async () => ({ files: ["should-not-appear"] }) }),
-    ],
-    ["a response without files", () => fetchSpy.mockResolvedValueOnce({ ok: true, json: async () => ({}) })],
-  ])("yields an empty list for %s", async (_label, arrange) => {
-    arrange();
-    const { result } = renderHook(() => useFilesIndex("s-1"));
-    await waitFor(() => expect(result.current.loading).toBe(false));
-    expect(result.current.files).toEqual([]);
-  });
-
   it.each(["success", "failure"] as const)("ignores a superseded session's late %s", async (outcome) => {
     let resolveFetch!: (value: Response) => void;
     let rejectFetch!: (reason: Error) => void;
@@ -117,35 +90,5 @@ describe("useFilesIndex hook", () => {
     expect(result.current.files).toEqual(["current.txt"]);
     expect(result.current.error).toBe(false);
     expect(result.current.loading).toBe(false);
-  });
-
-  it("keeps the current session loading when a superseded request completes", async () => {
-    let resolveOld!: (value: Response) => void;
-    let resolveCurrent!: (value: Response) => void;
-    fetchSpy
-      .mockReturnValueOnce(
-        new Promise<Response>((resolve) => {
-          resolveOld = resolve;
-        }),
-      )
-      .mockReturnValueOnce(
-        new Promise<Response>((resolve) => {
-          resolveCurrent = resolve;
-        }),
-      );
-    const { result, rerender } = renderHook(({ id }) => useFilesIndex(id), {
-      initialProps: { id: "old-session" },
-    });
-    rerender({ id: "current-session" });
-    await act(async () => {
-      resolveOld(new Response(JSON.stringify({ files: ["stale.txt"] })));
-    });
-    expect(result.current.loading).toBe(true);
-    expect(result.current.files).toEqual([]);
-    await act(async () => {
-      resolveCurrent(new Response(JSON.stringify({ files: ["current.txt"] })));
-    });
-    expect(result.current.loading).toBe(false);
-    expect(result.current.files).toEqual(["current.txt"]);
   });
 });

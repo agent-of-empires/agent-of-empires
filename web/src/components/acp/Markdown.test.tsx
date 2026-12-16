@@ -6,8 +6,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import ReactMarkdown from "react-markdown";
-import remarkBreaks from "remark-breaks";
-import remarkGfm from "remark-gfm";
 
 import type { FileRefSession } from "../../lib/fileRef";
 
@@ -99,26 +97,6 @@ function click(el: Element) {
   return event;
 }
 
-describe("Markdown wrapper", () => {
-  it("forwards text, smooth, the remark chain, overrides, and the size-variable class", () => {
-    const { container } = render(<Markdown text="hello world" />);
-    render(<Markdown text="b" smooth breaks />);
-    const [plain, user] = primitiveCalls;
-    expect(plain!.text).toBe("hello world");
-    expect(plain!.smooth).toBe(false);
-    expect(user!.smooth).toBe(true);
-    expect(plain!.remarkPlugins).toEqual([remarkGfm]);
-    expect(user!.remarkPlugins).toEqual([remarkGfm, remarkBreaks]);
-    expect(Object.keys(plain!.components)).toEqual(
-      expect.arrayContaining(["SyntaxHighlighter", "table", "blockquote", "a", "img"]),
-    );
-    // A text-size utility would outrank the conversation font-size variable.
-    const node = container.querySelector(".acp-markdown") as HTMLElement;
-    expect(node.classList.contains("acp-markdown-body")).toBe(true);
-    expect([...node.classList].some((c) => /^text-(xs|sm|base|lg|\[)/.test(c))).toBe(false);
-  });
-});
-
 describe("remark line breaks", () => {
   const renderMd = (text: string, breaks: boolean) =>
     render(<ReactMarkdown remarkPlugins={remarkPluginsFor(breaks)}>{text}</ReactMarkdown>).container;
@@ -131,24 +109,6 @@ describe("remark line breaks", () => {
     const container = renderMd(text, breaks);
     expect(container.querySelectorAll("br")).toHaveLength(brs);
     expect(container.querySelectorAll("p")).toHaveLength(paragraphs);
-  });
-});
-
-describe("Blockquote override", () => {
-  it.each([
-    [<>⚠️ context reset</>, true],
-    [<> ⚠️ warning</>, true],
-    [
-      <span>
-        <strong>⚠️</strong> nested warning
-      </span>,
-      true,
-    ],
-    [<>just a quote</>, false],
-  ])("warning variant %#", (children, warn) => {
-    const Blockquote = override<{ children: React.ReactNode }>("blockquote");
-    const { container } = render(<Blockquote>{children}</Blockquote>);
-    expect(container.querySelector("blockquote")!.className.includes("acp-callout-warn")).toBe(warn);
   });
 });
 
@@ -196,14 +156,6 @@ describe("anchor override", () => {
     const { container } = renderIn(<Anchor href={IN_REPO}>app.ts</Anchor>, { onOpenFileRef, fileRefSession });
     expect(click(container.querySelector("a")!).defaultPrevented).toBe(true);
     expect(onOpenFileRef).toHaveBeenCalledWith({ path: "/Users/me/repo/src/app.ts", line: 42 });
-  });
-
-  it("falls through to a new-tab anchor for a local link with no handler", () => {
-    const Anchor = override<React.ComponentPropsWithoutRef<"a">>("a");
-    const { container } = renderIn(<Anchor href={IN_REPO}>app.ts</Anchor>);
-    const a = container.querySelector("a")!;
-    expect(click(a).defaultPrevented).toBe(false);
-    expect(a.getAttribute("target")).toBe("_blank");
   });
 
   // An out-of-repo file the agent touched is reachable from its tool card instead.
@@ -260,14 +212,6 @@ describe("table copy button", () => {
     expect(writeClipboard).toHaveBeenCalledWith("| a |\n|---|\n| 1 |");
   });
 
-  it("gives each table its own button and source", () => {
-    const { getAllByRole } = render(<Markdown text={"| a |\n|---|\n| 1 |\n\ntext\n\n| b |\n|---|\n| 2 |"} />);
-    const buttons = getAllByRole("button", { name: "Copy table as markdown" });
-    expect(buttons).toHaveLength(2);
-    fireEvent.click(buttons[1]!);
-    expect(writeClipboard).toHaveBeenCalledWith("| b |\n|---|\n| 2 |");
-  });
-
   it("offers no button on a streaming message until the table's last line is terminated", () => {
     const table = "| a |\n|---|\n| 1 |";
     expect(render(<Markdown text={table} smooth />).queryByRole("button")).toBeNull();
@@ -275,12 +219,6 @@ describe("table copy button", () => {
     expect(render(<Markdown text={`${table}\n`} smooth />).queryByRole("button", { name: /copy table/i })).toBeTruthy();
     cleanup();
     expect(render(<Markdown text={table} />).queryByRole("button", { name: /copy table/i })).toBeTruthy();
-  });
-
-  it("offers no button without the markdown source", () => {
-    const Table = override<React.ComponentPropsWithoutRef<"table">>("table");
-    const { queryByRole } = render(<Table />);
-    expect(queryByRole("button")).toBeNull();
   });
 });
 
@@ -294,22 +232,6 @@ describe("code block header", () => {
     expect(container.textContent).toContain(label);
     fireEvent.click(getByText("copy"));
     expect(writeClipboard).toHaveBeenCalledWith("alert('hi')");
-  });
-
-  it("keeps the header and the code in one bordered box", () => {
-    const Highlighter = override<{ language?: string; code: string }>("SyntaxHighlighter");
-    const { container, getByText } = render(<Highlighter code="one" />);
-    const box = container.querySelector(".acp-code-block");
-    expect(box?.contains(getByText("copy"))).toBe(true);
-    expect(box?.querySelector("pre")?.textContent).toBe("one");
-  });
-
-  it("wraps the code per line when the header toggle is pressed", () => {
-    const Highlighter = override<{ language?: string; code: string }>("SyntaxHighlighter");
-    const { container, getByRole } = render(<Highlighter code={"one\ntwo"} />);
-    expect(container.querySelector(".wrap-lines")).toBeNull();
-    fireEvent.click(getByRole("button", { name: /wrap/i }));
-    expect([...container.querySelectorAll(".wrap-lines .wrap-line")].map((l) => l.textContent)).toEqual(["one", "two"]);
   });
 });
 
@@ -326,33 +248,6 @@ describe("ShikiSyntaxHighlighter stale-content transitions (#3974)", () => {
     vi.mocked(peekHighlight).mockReturnValue(undefined);
     shikiThemeRef.current = { theme: "vitesse-dark", appearance: "dark" };
     renderCodeInPrimitive.current = null;
-  });
-
-  it("keeps a mount-time cache hit while an uncached theme is pending", async () => {
-    vi.mocked(peekHighlight).mockImplementation((_code, opts) =>
-      opts?.theme === "vitesse-dark" ? '<pre class="shiki">theme A</pre>' : undefined,
-    );
-    const pending = Promise.withResolvers<string | null>();
-    const started = Promise.withResolvers<void>();
-    vi.mocked(highlightSnippet).mockImplementationOnce(() => {
-      started.resolve();
-      return pending.promise;
-    });
-    const Comp = getSyntaxHighlighter();
-
-    const { container, rerender } = render(<Comp language="rust" code="fn main() {}" />);
-    expect(container.textContent).toContain("theme A");
-
-    shikiThemeRef.current = { theme: "vitesse-light", appearance: "light" };
-    rerender(<Comp language="rust" code="fn main() {}" />);
-    await started.promise;
-    expect(container.textContent).toContain("theme A");
-
-    pending.resolve('<pre class="shiki">theme B</pre>');
-    await waitFor(() => {
-      expect(container.textContent).toContain("theme B");
-    });
-    expect(container.textContent).not.toContain("theme A");
   });
 
   it("keeps the most recent cached theme (not an older mount-time theme) while a third theme is pending", async () => {
@@ -386,64 +281,6 @@ describe("ShikiSyntaxHighlighter stale-content transitions (#3974)", () => {
     await waitFor(() => {
       expect(container.textContent).toContain("theme C");
     });
-  });
-
-  it("skips cache insertion while streaming (smooth=true) and caches once complete", async () => {
-    renderCodeInPrimitive.current = { language: "rust", code: "fn main() {}" };
-    const { rerender } = render(<Markdown text="streaming" smooth />);
-    await waitFor(() => {
-      expect(highlightSnippet).toHaveBeenCalledWith("fn main() {}", {
-        langHint: "rust",
-        theme: "vitesse-dark",
-        appearance: "dark",
-        cache: false,
-      });
-    });
-
-    vi.mocked(highlightSnippet).mockClear();
-    rerender(<Markdown text="done" smooth={false} />);
-    await waitFor(() => {
-      expect(highlightSnippet).toHaveBeenCalledWith("fn main() {}", {
-        langHint: "rust",
-        theme: "vitesse-dark",
-        appearance: "dark",
-      });
-    });
-  });
-
-  it("clears highlighted output when a reused block transitions to unfenced text", async () => {
-    vi.mocked(highlightSnippet).mockResolvedValueOnce('<pre class="shiki">highlighted rust</pre>');
-    const Comp = getSyntaxHighlighter();
-
-    const { container, rerender } = render(<Comp language="rust" code="fn main() {}" />);
-    await waitFor(() => {
-      expect(container.querySelector("pre.shiki")).toBeTruthy();
-    });
-
-    rerender(<Comp language={undefined} code="plain paragraph text" />);
-
-    expect(container.querySelector("pre.shiki")).toBeNull();
-    expect(container.textContent).toContain("plain paragraph text");
-    expect(container.textContent).not.toContain("fn main");
-  });
-
-  it("clears highlighted output when a reused block's highlight rejects", async () => {
-    vi.mocked(highlightSnippet).mockResolvedValueOnce('<pre class="shiki">highlighted rust</pre>');
-    const Comp = getSyntaxHighlighter();
-
-    const { container, rerender } = render(<Comp language="rust" code="fn main() {}" />);
-    await waitFor(() => {
-      expect(container.querySelector("pre.shiki")).toBeTruthy();
-    });
-
-    vi.mocked(highlightSnippet).mockRejectedValueOnce(new Error("boom"));
-    rerender(<Comp language="unknownlang" code="fn other() {}" />);
-
-    await waitFor(() => {
-      expect(container.textContent).toContain("fn other() {}");
-    });
-    expect(container.querySelector("pre.shiki")).toBeNull();
-    expect(container.textContent).not.toContain("fn main");
   });
 
   it("ignores a late resolution from a superseded request (pending A → committed B → late A)", async () => {

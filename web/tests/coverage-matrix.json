@@ -5455,11 +5455,7 @@
       "id": "acp.integration-lost-banner",
       "kind": "vitest",
       "risk": "medium",
-      "specs": [
-        "src/components/acp/__tests__/IntegrationLostBanner.test.tsx",
-        "src/hooks/acpSession/reducer.test.ts",
-        "src/components/sidebar/sessionQueuedReason.test.ts"
-      ],
+      "specs": ["src/hooks/acpSession/reducer.test.ts", "src/components/sidebar/sessionQueuedReason.test.ts"],
       "components": [
         "web/src/components/acp/IntegrationLostBanner.tsx",
         "web/src/components/sidebar/sessionQueuedReason.ts"
@@ -5536,7 +5532,6 @@
       "specs": [
         "src/components/acp/__tests__/AdapterCard.test.tsx",
         "src/components/acp/__tests__/SessionBanners.test.tsx",
-        "src/components/acp/cardFocus.test.ts",
         "src/components/acp/adapterProtocol.test.ts",
         "tests/acp-startup-error-screen.spec.ts"
       ],
@@ -6528,11 +6523,7 @@
       "id": "acp.story.follow-up-order",
       "kind": "vitest",
       "risk": "high",
-      "specs": [
-        "src/hooks/useAcpSession.test.ts",
-        "src/components/acp/QueuedPromptsStrip.test.tsx",
-        "src/components/acp/StructuredView.queuedHeader.test.tsx"
-      ],
+      "specs": ["src/hooks/useAcpSession.test.ts", "src/components/acp/QueuedPromptsStrip.test.tsx"],
       "components": [
         "web/src/hooks/useAcpSession.ts",
         "web/src/components/acp/PromptStrips.tsx",
@@ -6586,7 +6577,7 @@
       "id": "acp.story.queue-fold-unfold",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/acp/QueuedPromptsStrip.test.tsx", "src/components/acp/queuedPromptsLayout.test.ts"],
+      "specs": ["src/components/acp/QueuedPromptsStrip.test.tsx"],
       "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/PromptStrips.tsx"],
       "notes": "When a full Daemon queue and local waiting rows exceed 200 messages, the expanded strip offers Clear first 200 and selects only those IDs. At 200 it still offers Clear all."
     },

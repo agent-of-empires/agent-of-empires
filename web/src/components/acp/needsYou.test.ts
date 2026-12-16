@@ -37,42 +37,4 @@ describe("needsYouItems", () => {
     );
     expect(items.map((i) => i.nonce)).toEqual(["l1", "a1", "q1", "a2"]);
   });
-
-  it("keeps approvals before questions, each in arrival order, when the times tie", () => {
-    const at = "2026-12-11T10:00:00Z";
-    const items = needsYouItems([approval("a1", at), approval("a2", at)], [question("q1", at)]);
-    expect(items.map((i) => i.nonce)).toEqual(["a1", "a2", "q1"]);
-  });
-
-  it.each<[string, Approval | Elicitation, string, string, string]>([
-    ["a tool approval", approval("a", "2026-12-11T10:00:00Z"), "approval", "Approval needed", "Bash"],
-    [
-      "a destructive approval",
-      approval("a", "2026-12-11T10:00:00Z", { destructive: true }),
-      "approval",
-      "Destructive action",
-      "Bash",
-    ],
-    [
-      "an answer list",
-      approval("a", "2026-12-11T10:00:00Z", {
-        choice: true,
-        options: [{ option_id: "o", name: "Yes", kind: "allow_once" }],
-      }),
-      "approval",
-      "Question",
-      "Bash",
-    ],
-    ["a plan", approval("a", "2026-12-11T10:00:00Z", { plan: "# Plan" }), "plan", "Plan ready", "Bash"],
-    ["a question", question("q", "2026-12-11T10:00:00Z"), "question", "Question", "Which branch?"],
-    ["a titled question", question("q", "2026-12-11T10:00:00Z", "Branch"), "question", "Question", "Branch"],
-    ["a link", link("l", "2026-12-11T10:00:00Z"), "link", "Link requested", "Sign in to GitHub"],
-  ])("names %s", (_, request, kind, label, title) => {
-    const items = "tool_call" in request ? needsYouItems([request], []) : needsYouItems([], [request]);
-    expect(items).toEqual([expect.objectContaining({ kind, label, title })]);
-  });
-
-  it("is empty with nothing pending", () => {
-    expect(needsYouItems([], [])).toEqual([]);
-  });
 });

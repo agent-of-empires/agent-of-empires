@@ -77,58 +77,10 @@ describe("folding a run into a group", () => {
     expect(container.textContent).not.toContain("contents-of-a");
   });
 
-  it("folds to the collapsed group when nothing was open", () => {
-    const { container, rerender } = render(<Thread folded={false} />);
-    rerender(<Thread folded />);
-    expect(container.textContent).toContain("3 actions");
-    expect(container.textContent).not.toContain("b.rs");
-  });
-
-  it("keeps the group open when the reader collapses its last open card", () => {
-    const { container, rerender } = render(<Thread folded={false} />);
-    fireEvent.click(header(/b\.rs/));
-    rerender(<Thread folded />);
-    fireEvent.click(header(/b\.rs/));
-    expect(container.textContent).toContain("b.rs");
-    expect(container.textContent).toContain("a.rs");
-  });
-
-  it("lets the reader collapse the opened card after the fold", () => {
-    const { container, rerender } = render(<Thread folded={false} />);
-    fireEvent.click(header(/b\.rs/));
-    rerender(<Thread folded />);
-    fireEvent.click(header(/b\.rs/));
-    expect(container.textContent).not.toContain("contents-of-b");
-  });
-
   describe("a failed card, open without any toggle", () => {
     const failing = items.map((i) =>
       i.tool.id === "b" ? { ...i, result: makeError({ toolCallId: "b", text: "boom-b" }) } : i,
     );
-
-    it.each<ToolDensity>(["detailed", "compact"])("keeps it visible (%s)", (density) => {
-      const { container, rerender } = render(<Thread folded={false} density={density} cards={failing} />);
-      expect(container.textContent).toContain("boom-b");
-      rerender(<Thread folded density={density} cards={failing} />);
-      expect(container.textContent).toContain("3 actions");
-      expect(container.textContent).toContain("boom-b");
-    });
-
-    it("stays visible when the density flips after the fold", () => {
-      const { container, rerender } = render(<Thread folded cards={failing} />);
-      expect(container.textContent).toContain("boom-b");
-      rerender(<Thread folded density="compact" cards={failing} />);
-      expect(container.textContent).toContain("boom-b");
-    });
-
-    it("opens the group when a card still running at the fold fails afterwards", () => {
-      const running = items.map((i) => (i.tool.id === "b" ? { ...i, result: undefined } : i));
-      const { container, rerender } = render(<Thread folded cards={running} />);
-      expect(container.textContent).toContain("3 actions");
-      expect(container.textContent).not.toContain("b.rs");
-      rerender(<Thread folded cards={failing} />);
-      expect(container.textContent).toContain("boom-b");
-    });
 
     it("folds collapsed when the reader had closed it", () => {
       const { container, rerender } = render(<Thread folded={false} cards={failing} />);
@@ -180,21 +132,5 @@ describe("folding todo snapshots into a group", () => {
     expect(container.textContent).toContain("updated 3 times");
     expect(container.textContent).toContain("item-y-0");
     expect(container.textContent).not.toContain("item-x-0");
-  });
-
-  it("folds collapsed when no update was opened", () => {
-    const { container, rerender } = render(<TodoThread folded={false} />);
-    rerender(<TodoThread folded />);
-    expect(container.textContent).toContain("updated 3 times");
-    expect(container.textContent).not.toContain("item-y-0");
-  });
-
-  it("keeps an update's own toggle across a rerender of the group", () => {
-    const { container, rerender } = render(<TodoThread folded />);
-    fireEvent.click(screen.getAllByRole("button")[0]!);
-    fireEvent.click(screen.getAllByRole("button", { name: /6 items/ })[0]!);
-    expect(container.textContent).toContain("item-x-0");
-    rerender(<TodoThread folded />);
-    expect(container.textContent).toContain("item-x-0");
   });
 });

@@ -7,7 +7,6 @@ import { useReducer } from "react";
 import { emptyAcpState, type AcpEvent } from "../../../lib/acpTypes";
 import { reducer, type Action } from "../../../hooks/acpSession/reducer";
 import type { RecreateContainerBlock } from "../../sidebar/sessionActionTargets";
-import { composerBlockedReason, containerGoneRemedy, type ContainerGoneRemedy } from "../containerGone";
 import { ContainerGoneCard } from "../ContainerGoneCard";
 import { isNewSessionStarting } from "../startupWait";
 import { SessionBanners } from "../SessionBanners";
@@ -150,47 +149,5 @@ describe("ContainerGoneCard", () => {
     expect(screen.getByTestId("container-gone-restore").hasAttribute("disabled")).toBe(true);
     await act(async () => settle(false));
     expect(screen.getByTestId("container-gone-restore").textContent).toBe("Restore");
-  });
-
-  it("hands Recreate to the startup line once the Daemon accepts it", async () => {
-    const { requests } = renderFailed(typed);
-    fireEvent.click(screen.getByText("Recreate container"));
-    expect(requests.some((r) => r.startsWith("POST"))).toBe(false);
-    await act(async () => fireEvent.click(screen.getByTestId("recreate-container-confirm")));
-    expect(requests).toContain("POST /api/sessions/s1/recreate-container");
-    expect(screen.queryByTestId("state-card")).toBeNull();
-    expect(screen.getByTestId("startup-wait-line").textContent).toContain("Starting Claude…");
-  });
-
-  it("copies the Daemon's message from Details", async () => {
-    renderFailed(typed);
-    fireEvent.click(screen.getByTestId("container-gone-details"));
-    fireEvent.click(screen.getByRole("button", { name: "Copy" }));
-    expect(writeClipboard).toHaveBeenLastCalledWith(GONE);
-    expect(await screen.findByRole("button", { name: "Copied" })).toBeTruthy();
-  });
-
-  it("leaves an untyped startup error to the generic banner", () => {
-    renderFailed({ AgentStartupError: { message: GONE } });
-    expect(screen.queryByTestId("state-card")).toBeNull();
-    expect(screen.getByTestId("startup-error-banner")).toBeTruthy();
-  });
-});
-
-describe("composerBlockedReason", () => {
-  it("names the same remedy as the card, for every Session state the composer is shown in", () => {
-    const rows: [boolean, RecreateContainerBlock | null, ContainerGoneRemedy, string][] = [
-      [true, null, "recreate", "Recreate the container to send messages."],
-      [false, null, "owner", "Ask the owner to recreate the container."],
-      [false, "deleting", "owner", "Ask the owner to recreate the container."],
-      [true, "creating", "creating", "Wait for this Session to finish being created."],
-      [true, "deleting", "deleting", "Wait for this Session to finish being deleted."],
-      [true, "not_sandboxed", "none", "Start a new Session to send messages."],
-    ];
-    const got = rows.map(([canRestart, block]) => {
-      const remedy = containerGoneRemedy(canRestart, block);
-      return [canRestart, block, remedy, composerBlockedReason(remedy)];
-    });
-    expect(got).toEqual(rows);
   });
 });

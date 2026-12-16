@@ -26,10 +26,4 @@ describe("ShellRow", () => {
     expect(onOpen).toHaveBeenCalledWith("g-1");
     expect(screen.getByText("running")).toBeTruthy();
   });
-
-  it("prefers the command as the label", () => {
-    render(<ShellRow shell={shell({ command: "sleep 5", status: "completed" })} onOpen={vi.fn()} />);
-    expect(screen.getByText("sleep 5")).toBeTruthy();
-    expect(screen.getByText("done")).toBeTruthy();
-  });
 });

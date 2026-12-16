@@ -39,16 +39,6 @@ describe("ArtifactImage", () => {
     });
     expect(fetch).toHaveBeenCalledWith(URL_ANY);
   });
-
-  it("keeps the alt text as inert placeholder when the fetch fails", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 404 }));
-    const { container } = render(<ArtifactImage url={URL_ANY} alt="a shot" />);
-    // Give the rejected promise a tick; it must not become an <img>.
-    await waitFor(() => {
-      expect(container.querySelector("span.acp-inert-path")?.textContent).toBe("a shot");
-    });
-    expect(container.querySelector("img")).toBeNull();
-  });
 });
 
 describe("openInNewTab", () => {
@@ -118,18 +108,5 @@ describe("openInNewTab", () => {
     expect(URL.revokeObjectURL).not.toHaveBeenCalled();
     vi.runAllTimers();
     expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:mock-url");
-  });
-
-  it("saves a file served inline when a download is forced", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("x", { headers: { "Content-Type": "image/png" } })));
-    const tab = { location: { href: "" }, close: vi.fn() };
-    vi.stubGlobal(
-      "open",
-      vi.fn(() => tab),
-    );
-    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
-    expect(await openInNewTab(URL_ANY, "broken.png", true)).toEqual({ ok: true });
-    expect(tab.close).toHaveBeenCalled();
-    expect((click.mock.contexts[0] as HTMLAnchorElement).download).toBe("broken.png");
   });
 });

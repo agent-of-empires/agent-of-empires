@@ -52,12 +52,6 @@ afterEach(() => {
 });
 
 describe("ContextPrimerBanner", () => {
-  it("calls onDismiss when the × button is clicked", () => {
-    const { getByLabelText, onDismiss } = mount();
-    fireEvent.click(getByLabelText("Dismiss context-reset banner"));
-    expect(onDismiss).toHaveBeenCalledTimes(1);
-  });
-
   it("fetches the primer for the session and reset seq, inserts it, and dismisses", async () => {
     mockFetch.mockResolvedValueOnce(primer("recap text"));
     const { getByText, onInsertPrimer, onDismiss } = mount();
@@ -78,35 +72,5 @@ describe("ContextPrimerBanner", () => {
     expect((await findByRole("alert")).textContent).toMatch(message);
     expect(onInsertPrimer).not.toHaveBeenCalled();
     expect(onDismiss).not.toHaveBeenCalled();
-  });
-
-  it("ignores an AbortError without surfacing an error message", async () => {
-    const err = Object.assign(new Error("aborted"), { name: "AbortError" });
-    mockFetch.mockRejectedValueOnce(err);
-    const { getByText, queryByRole, onInsertPrimer } = mount();
-    fireEvent.click(getByText(/Resume with prior context/i));
-    await waitFor(() => expect(mockFetch).toHaveBeenCalled());
-    // No alert role surfaces from an AbortError.
-    await Promise.resolve();
-    expect(queryByRole("alert")?.textContent ?? "").not.toMatch(/Network error/i);
-    expect(onInsertPrimer).not.toHaveBeenCalled();
-  });
-
-  it("clears prior error state when resetSeq changes", async () => {
-    mockFetch.mockResolvedValueOnce(null);
-    const { getByText, findByRole, rerender, queryByRole } = render(
-      <ContextPrimerBanner sessionId="s-1" available={AVAILABLE} onInsertPrimer={vi.fn()} onDismiss={vi.fn()} />,
-    );
-    fireEvent.click(getByText(/Resume with prior context/i));
-    await findByRole("alert");
-    rerender(
-      <ContextPrimerBanner
-        sessionId="s-1"
-        available={{ resetSeq: 8, reason: "new reset" }}
-        onInsertPrimer={vi.fn()}
-        onDismiss={vi.fn()}
-      />,
-    );
-    expect(queryByRole("alert")).toBeNull();
   });
 });

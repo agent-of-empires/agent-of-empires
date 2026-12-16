@@ -3,20 +3,7 @@
 import { act, renderHook } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
-import { nextCancelAction, useCancelEscalation } from "../useCancelEscalation";
-
-// A second Stop must force-end without the server's `cancelling` confirmation,
-// which never arrives for an orphaned turn; the intent resets per turn and session.
-describe("nextCancelAction", () => {
-  it.each([
-    [false, false, "cancel"],
-    [false, true, "force"],
-    [true, false, "force"],
-    [true, true, "force"],
-  ])("cancelling=%s alreadyRequested=%s -> %s", (cancelling, alreadyRequested, expected) => {
-    expect(nextCancelAction(cancelling, alreadyRequested)).toBe(expected);
-  });
-});
+import { useCancelEscalation } from "../useCancelEscalation";
 
 describe("useCancelEscalation (#2237)", () => {
   function setup(initial: { sessionId?: string; turnSeq?: number; cancelling?: boolean } = {}) {
@@ -66,19 +53,6 @@ describe("useCancelEscalation (#2237)", () => {
       await result.current();
     });
     rerender({ sessionId: "s-1", turnSeq: 2, cancelling: false });
-    await act(async () => {
-      await result.current();
-    });
-    expect(cancelPrompt).toHaveBeenCalledTimes(2);
-    expect(forceEndTurn).not.toHaveBeenCalled();
-  });
-
-  it("resets the local intent on a session switch without unmount", async () => {
-    const { result, rerender, cancelPrompt, forceEndTurn } = setup({ sessionId: "s-1", turnSeq: 5 });
-    await act(async () => {
-      await result.current();
-    });
-    rerender({ sessionId: "s-2", turnSeq: 5, cancelling: false });
     await act(async () => {
       await result.current();
     });

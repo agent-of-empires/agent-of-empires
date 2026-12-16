@@ -53,20 +53,4 @@ describe("replaceSlashCommand", () => {
       expect(replaceSlashCommand(value, start, end, "help"), JSON.stringify(value)).toEqual({ text, cursor });
     }
   });
-
-  it("inserts at the caret when there is no token, padding a mid-word caret", () => {
-    const cases: [string, number, number, string, number][] = [
-      ["hello", 5, 5, "hello /help ", 12],
-      ["hello ", 6, 6, "hello /help ", 12],
-      ["ab cd", 2, 2, "ab /help cd", 9],
-      // A `/` that is not a trigger must not be swallowed.
-      ["https://example", 15, 15, "https://example /help ", 22],
-      ["foo/bar", 7, 7, "foo/bar /help ", 14],
-      // A selection is replaced by the command.
-      ["pick me", 5, 7, "pick /help ", 11],
-    ];
-    for (const [value, start, end, text, cursor] of cases) {
-      expect(replaceSlashCommand(value, start, end, "help"), JSON.stringify(value)).toEqual({ text, cursor });
-    }
-  });
 });

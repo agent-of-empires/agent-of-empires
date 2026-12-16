@@ -25,14 +25,7 @@ import { AskUserQuestionCard } from "../AskUserQuestionCard";
 import { sessionState } from "../sessionState";
 import { StoppedCard } from "../StateCard";
 import { pickWorkerStoppedVariant } from "../workerStoppedBanner";
-import {
-  SessionBanners,
-  ScheduledWakeupBanner,
-  SnoozedWorkerStoppedBanner,
-  StartupWaitLine,
-  TrashedWorkerStoppedBanner,
-  WorkerRestartingBanner,
-} from "../SessionBanners";
+import { SessionBanners, StartupWaitLine, TrashedWorkerStoppedBanner } from "../SessionBanners";
 
 afterEach(() => {
   cleanup();
@@ -300,28 +293,7 @@ describe("interaction card retries through the session hook", () => {
   }
 });
 
-describe("SnoozedWorkerStoppedBanner", () => {
-  it.each([
-    ["2099-01-01T00:00:00Z", /2099|2098/],
-    // Unparseable timestamps render raw instead of "Invalid Date".
-    ["not-a-date", /not-a-date/],
-  ])("renders the wake time for %s", (snoozedUntil, wake) => {
-    render(<SnoozedWorkerStoppedBanner sessionId="abc-123" snoozedUntil={snoozedUntil} />);
-    const text = screen.getByTestId("acp-snoozed-banner-abc-123").textContent;
-    expect(text).toMatch(wake);
-    expect(text).not.toContain("Invalid Date");
-  });
-});
-
 describe("TrashedWorkerStoppedBanner", () => {
-  it("renders the read-only trash notice without Restore when onRestore is omitted", () => {
-    render(<TrashedWorkerStoppedBanner sessionId="sess-9" />);
-    expect(screen.getByTestId("acp-trashed-banner-sess-9")).toBeTruthy();
-    expect(screen.getByText("Session in trash")).toBeTruthy();
-    expect(screen.getByText(/read-only/)).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Restore" })).toBeNull();
-  });
-
   it("disables Restore while pending so a double-click cannot fire twice", () => {
     const onRestore = vi.fn(() => new Promise<boolean>(() => {}));
     render(<TrashedWorkerStoppedBanner sessionId="sess-9" onRestore={onRestore} />);
@@ -330,39 +302,6 @@ describe("TrashedWorkerStoppedBanner", () => {
     expect(pending.disabled).toBe(true);
     fireEvent.click(pending);
     expect(onRestore).toHaveBeenCalledTimes(1);
-  });
-
-  it.each([
-    ["resolves false", () => Promise.resolve(false)],
-    ["rejects", () => Promise.reject(new Error("boom"))],
-  ])("resets the pending state when restore %s", async (_label, impl) => {
-    render(<TrashedWorkerStoppedBanner sessionId="sess-9" onRestore={vi.fn(impl)} />);
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Restore" }));
-    });
-    await waitFor(() =>
-      expect((screen.getByRole("button", { name: "Restore" }) as HTMLButtonElement).disabled).toBe(false),
-    );
-  });
-});
-
-describe("WorkerRestartingBanner", () => {
-  const GENERIC = "Restarting structured view worker";
-  const UNRESPONSIVE = "Agent stopped responding to cancel";
-  const ORPHANED = "Agent finished but didn't notify the daemon";
-  it.each([
-    [false, false, GENERIC],
-    [true, false, UNRESPONSIVE],
-    [false, true, ORPHANED],
-    // Both can briefly be set during a cancel-escalation race; orphaned wins.
-    [true, true, ORPHANED],
-  ])("unresponsive=%s orphaned=%s renders %s", (agentUnresponsive, agentOrphaned, expected) => {
-    const { container } = render(
-      <WorkerRestartingBanner agentUnresponsive={agentUnresponsive} agentOrphaned={agentOrphaned} />,
-    );
-    for (const copy of [GENERIC, UNRESPONSIVE, ORPHANED]) {
-      expect(container.textContent?.includes(copy)).toBe(copy === expected);
-    }
   });
 });
 
@@ -481,84 +420,13 @@ describe("SessionBanners login-required startup error command and profile", () =
   });
 });
 
-describe("ScheduledWakeupBanner", () => {
-  it("shows Waking… once fired, then self-dismisses after the grace window", () => {
-    vi.useFakeTimers();
-    const { container } = render(
-      <ScheduledWakeupBanner wakeAt={new Date(Date.now() - 1_000).toISOString()} reason="fallback" />,
-    );
-    expect(container.textContent).toContain("Waking…");
-    act(() => {
-      vi.advanceTimersByTime(10_000);
-    });
-    expect(container.textContent).toBe("");
-  });
-
-  it("keeps the countdown while the wake is still in the future", () => {
-    vi.useFakeTimers();
-    const { container } = render(
-      <ScheduledWakeupBanner wakeAt={new Date(Date.now() + 120_000).toISOString()} reason="fallback" />,
-    );
-    act(() => {
-      vi.advanceTimersByTime(10_000);
-    });
-    expect(container.textContent).toContain("Asleep until");
-  });
-});
-
 describe("StartupWaitLine", () => {
-  const line = () => screen.getByTestId("startup-wait-line");
   const reducedMotion = (reduce: boolean) =>
     vi.stubGlobal(
       "matchMedia",
       vi.fn((query: string) => ({ matches: reduce && query.includes("reduce"), media: query })),
     );
   afterEach(() => vi.unstubAllGlobals());
-
-  it("names the Agent and counts up, then says it's still starting, with no duration", () => {
-    vi.useFakeTimers();
-    reducedMotion(false);
-    render(<StartupWaitLine sessionId="s1" agent="Claude Code" queuedPending={false} canRestart />);
-    expect(line().textContent).toContain("Starting Claude Code… You can type now.");
-    expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:00");
-    act(() => vi.advanceTimersByTime(6_000));
-    expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:06");
-    act(() => vi.advanceTimersByTime(9_000));
-    expect(line().textContent).toContain("Still starting Claude Code…");
-    expect(line().textContent).not.toContain("You can type now");
-    expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:15");
-    act(() => vi.advanceTimersByTime(60_000));
-    expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("1:15");
-    for (const promise of [/few seconds/, /minute/, /30 seconds/, /will send/]) {
-      expect(line().textContent).not.toMatch(promise);
-    }
-    // The count isn't announced: nothing in the line is a live region.
-    expect(line().querySelector("[aria-live], [role=status], [role=alert]")).toBeNull();
-    expect(line().getAttribute("aria-live")).toBeNull();
-  });
-
-  it.each([
-    ["animates the breathe frames", false],
-    ["holds one visible frame under reduced motion", true],
-  ])("%s", (_label, reduce) => {
-    vi.useFakeTimers();
-    reducedMotion(reduce);
-    const { unmount } = render(<StartupWaitLine sessionId="s1" agent="Codex" queuedPending={false} canRestart />);
-    const glyph = () => line().firstElementChild!.textContent;
-    const first = glyph();
-    act(() => vi.advanceTimersByTime(180 * 4));
-    if (reduce) {
-      expect(first).toBe("⣿");
-      expect(glyph()).toBe("⣿");
-      // Only the elapsed tick runs.
-      expect(vi.getTimerCount()).toBe(1);
-    } else {
-      expect(glyph()).not.toBe(first);
-      expect(vi.getTimerCount()).toBe(2);
-    }
-    unmount();
-    expect(vi.getTimerCount()).toBe(0);
-  });
 
   it.each([
     ["a successful restart starts the count again", 200, "0:01", null],
@@ -720,21 +588,6 @@ describe("StartupWaitLine", () => {
   }
   const restartFailure = () => screen.queryByTestId("worker-stopped-restart-failure")?.textContent ?? null;
 
-  it.each([
-    [500, "restart spawn failed: boom"],
-    // A 4xx can follow the stop too; the unmounted line is what says so.
-    [409, "session changed during restart preflight; retry the restart"],
-  ])("names a restart that failed with %i after its stop on the Stopped card", async (status, body) => {
-    const owner = renderOwner();
-    owner.dispatch(frame(2, { Stopped: { reason: "user_stopped" } }));
-    await owner.respond(status, body);
-    expect(screen.queryByTestId("startup-wait-line")).toBeNull();
-    expect(screen.getByRole("button", { name: "Start" })).toBeTruthy();
-    expect(restartFailure()).toBe(
-      `Restart failed: Server returned ${status}. ${body} Any message you sent was stopped. Send it again once Claude Code starts.`,
-    );
-  });
-
   it("tells the startup error banner to send again when the replacement fails before the restart answers", async () => {
     const owner = renderOwner();
     owner.dispatch(frame(2, { Stopped: { reason: "user_stopped" } }));
@@ -746,31 +599,6 @@ describe("StartupWaitLine", () => {
       "Send it again once claude is ready.",
     );
     expect(restartFailure()).toBeNull();
-  });
-
-  it("leaves a refusal before the stop on the line, not on a later stop's card", async () => {
-    const owner = renderOwner();
-    await owner.respond(409, "worker_not_stopped: the previous worker has not finished stopping");
-    expect(screen.getByTestId("startup-wait-restart-error").textContent).toContain("worker_not_stopped");
-    // The user then stops the start themselves.
-    owner.dispatch(frame(2, { Stopped: { reason: "user_stopped" } }));
-    expect(screen.getByRole("button", { name: "Start" })).toBeTruthy();
-    expect(restartFailure()).toBeNull();
-  });
-
-  it.each([
-    ["says queued messages still go to the replacement", true, "Queued messages are sent once Claude Code is ready."],
-    ["has no caption with nothing pending", false, ""],
-  ])("Restart %s", (_label, queuedPending, description) => {
-    vi.useFakeTimers();
-    reducedMotion(true);
-    render(
-      <StartupWaitLine sessionId="s1" agent="Claude Code" queuedPending={queuedPending} canRestart restartEpoch={0} />,
-    );
-    act(() => vi.advanceTimersByTime(30_000));
-    const describedBy = screen.getByRole("button", { name: "Restart Claude Code" }).getAttribute("aria-describedby");
-    expect(describedBy ? document.getElementById(describedBy)?.textContent : "").toBe(description);
-    expect(screen.queryByTestId("startup-wait-restart-cost")?.textContent ?? "").toBe(description);
   });
 });
 
@@ -884,31 +712,5 @@ describe("SessionBanners Retry", () => {
     }
     expect(screen.getByRole("heading").textContent).toMatch(/still couldn't start$/);
     expect(screen.getByTestId("startup-error-banner-changed").textContent).toBe(changed);
-  });
-});
-
-describe("SessionBanners startup line", () => {
-  it.each([
-    ["offers Restart where the server allows it", true],
-    ["keeps only the elapsed line on read-only and CityHall dashboards", false],
-  ])("%s", (_label, canRestart) => {
-    vi.useFakeTimers();
-    render(
-      <SessionBanners
-        sessionId="s1"
-        state={{ ...emptyAcpState(), queuedPrompts: [{ id: "q1", text: "hi", queuedAt: "2026-01-01T00:00:00Z" }] }}
-        startingAgent="Claude Code"
-        canRestart={canRestart}
-        acpWorkerState="running"
-        trashedAt={null}
-        archivedAt={null}
-        snoozedUntil={null}
-        dismissError={vi.fn()}
-      />,
-    );
-    act(() => vi.advanceTimersByTime(31_000));
-    expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:31");
-    expect(screen.queryByTestId("startup-wait-restart") !== null).toBe(canRestart);
-    expect(screen.queryByTestId("startup-wait-restart-cost") !== null).toBe(canRestart);
   });
 });

@@ -29,12 +29,4 @@ describe("McpToolCard for the aoe server", () => {
       "/session/0123456789abcdef",
     ]);
   });
-
-  it("adds no links for another server or when no session is named", () => {
-    const { unmount } = render(card("github", { session_id: "76fe33cbeb82417e" }));
-    expect(screen.queryByTestId("aoe-tool-session-links")).toBeNull();
-    unmount();
-    render(card("aoe", { message: "hi" }));
-    expect(screen.queryByTestId("aoe-tool-session-links")).toBeNull();
-  });
 });

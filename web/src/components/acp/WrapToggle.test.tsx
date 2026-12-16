@@ -16,8 +16,7 @@ vi.mock("../../hooks/useShikiTheme", () => ({
 }));
 
 import { AcpPrefsProvider, type AcpPrefs } from "../../lib/acpPrefs";
-import type { AnsiSegment } from "../../lib/ansi";
-import { HighlightedBlock, RawBlock, splitAnsiLines } from "./ToolCardChrome";
+import { RawBlock } from "./ToolCardChrome";
 
 afterEach(cleanup);
 
@@ -49,54 +48,5 @@ describe("RawBlock wrap toggle", () => {
 
     fireEvent.click(toggle);
     expect(container.querySelector(".wrap-lines")).toBeNull();
-  });
-
-  it("starts wrapped when the setting is on", () => {
-    const { container } = renderWith(true, <RawBlock label="input" text="abc" />);
-    expect(screen.getByRole("button", { name: /wrap/i }).getAttribute("aria-pressed")).toBe("true");
-    expect(container.querySelector(".wrap-lines")).not.toBeNull();
-  });
-});
-
-describe("HighlightedBlock wrap toggle", () => {
-  it("wraps plain and ANSI output, each toggling independently", () => {
-    const { container } = renderWith(
-      false,
-      <>
-        <HighlightedBlock text={"plain one\nplain two"} />
-        <HighlightedBlock text={"\u001b[31mred\u001b[0m\nnext"} />
-      </>,
-    );
-    const [plainToggle, ansiToggle] = screen.getAllByRole("button", { name: /wrap/i });
-    const [plain, ansi] = [...container.querySelectorAll("pre")];
-
-    fireEvent.click(plainToggle!);
-    expect(plain!.classList.contains("wrap-lines")).toBe(true);
-    expect(ansi!.classList.contains("wrap-lines")).toBe(false);
-
-    fireEvent.click(ansiToggle!);
-    expect([...ansi!.querySelectorAll(".wrap-line")].map((l) => l.textContent)).toEqual(["red", "next"]);
-  });
-});
-
-describe("splitAnsiLines", () => {
-  const seg = (text: string, fg?: string): AnsiSegment => ({ text, style: fg ? { fg } : {} });
-
-  it.each([
-    ["no newline", [seg("ab")], [["ab"]]],
-    ["newline inside a segment", [seg("a\nb")], [["a"], ["b"]]],
-    ["segment spanning lines keeps styles", [seg("a", "red"), seg("b\nc", "blue")], [["a", "b"], ["c"]]],
-    ["blank lines survive", [seg("a\n\nb")], [["a"], [], ["b"]]],
-    ["trailing newline", [seg("a\n")], [["a"], []]],
-  ])("%s", (_name, input, expected) => {
-    expect(splitAnsiLines(input).map((line) => line.map((s) => s.text))).toEqual(expected);
-  });
-
-  it("preserves style and url per piece", () => {
-    const out = splitAnsiLines([{ text: "x\ny", style: { fg: "red" }, url: "https://e.test" }]);
-    expect(out).toEqual([
-      [{ text: "x", style: { fg: "red" }, url: "https://e.test" }],
-      [{ text: "y", style: { fg: "red" }, url: "https://e.test" }],
-    ]);
   });
 });

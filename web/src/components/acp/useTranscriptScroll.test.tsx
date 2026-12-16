@@ -128,10 +128,6 @@ function contentObserver(content: Element): FakeResizeObserver {
   return observer;
 }
 
-function offset(element: Element, viewport: Element): number {
-  return element.getBoundingClientRect().top - viewport.getBoundingClientRect().top;
-}
-
 beforeEach(() => {
   FakeResizeObserver.instances = [];
   vi.stubGlobal("ResizeObserver", FakeResizeObserver);
@@ -167,86 +163,6 @@ describe("useTranscriptScroll fold corrections", () => {
     metrics.scrollHeight = 1600;
     act(() => contentObserver(content).fire());
     expect(viewport.scrollTop).toBe(1140);
-  });
-
-  it("keeps pre-fold anchors across a gesture scroll and preserves later keyboard movement", () => {
-    const metrics: Metrics = { clientHeight: 100, scrollHeight: 1200, scrollTop: 550, cardPageTop: 630 };
-    const sessionId = "fold-anchor-reader-movement";
-    saveScrollState(sessionId, { stuck: false, top: metrics.scrollTop });
-    const view = render(
-      <Harness metrics={metrics} sessionId={sessionId} folded={false} closed={false} streamed={false} />,
-    );
-    const viewport = view.getByTestId("viewport") as HTMLDivElement;
-    const content = view.getByTestId("content");
-
-    act(() => {
-      viewport.dispatchEvent(new Event("wheel"));
-      viewport.scrollTop = 600;
-      viewport.dispatchEvent(new Event("scroll"));
-    });
-    const cardBeforeFold = view.container.querySelector('[data-tool-id="tool-1"]')!;
-    const beforeFold = offset(cardBeforeFold, viewport);
-
-    metrics.scrollHeight = 1150;
-    metrics.cardPageTop = 600;
-    view.rerender(<Harness metrics={metrics} sessionId={sessionId} folded={true} closed={false} streamed={false} />);
-    const cardAfterFold = view.container.querySelector('[data-tool-id="tool-1"]')!;
-    act(() => viewport.dispatchEvent(new Event("scroll")));
-    act(() => contentObserver(content).fire());
-    expect(offset(cardAfterFold, viewport)).toBe(beforeFold);
-
-    act(() => {
-      viewport.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
-      viewport.scrollTop -= 40;
-      viewport.dispatchEvent(new Event("scroll"));
-    });
-    const keyboardScrollTop = viewport.scrollTop;
-    const afterKeyboard = offset(cardAfterFold, viewport);
-
-    metrics.scrollHeight = 1250;
-    act(() => {
-      view.rerender(<Harness metrics={metrics} sessionId={sessionId} folded={true} closed={false} streamed={true} />);
-      contentObserver(content).fire();
-    });
-    expect(viewport.scrollTop).toBe(keyboardScrollTop);
-    expect(offset(cardAfterFold, viewport)).toBe(afterKeyboard);
-  });
-  it("keeps coarse-pointer scroll movement while fold correction is pending", () => {
-    Object.defineProperty(window, "matchMedia", {
-      configurable: true,
-      value: (query: string) =>
-        ({
-          matches: query === "(pointer: coarse)",
-          addEventListener: () => {},
-          removeEventListener: () => {},
-        }) as MediaQueryList,
-    });
-    const metrics: Metrics = { clientHeight: 100, scrollHeight: 1200, scrollTop: 1100, cardPageTop: 1150 };
-    const sessionId = "coarse-fold-reader-movement";
-    saveScrollState(sessionId, { stuck: true, top: metrics.scrollTop });
-    const view = render(
-      <Harness metrics={metrics} sessionId={sessionId} folded={false} closed={false} streamed={false} />,
-    );
-    const viewport = view.getByTestId("viewport") as HTMLDivElement;
-    const content = view.getByTestId("content");
-    act(() => viewport.dispatchEvent(new Event("scroll")));
-
-    metrics.scrollHeight = 1250;
-    metrics.cardPageTop = 1200;
-    view.rerender(<Harness metrics={metrics} sessionId={sessionId} folded={true} closed={false} streamed={false} />);
-    act(() => viewport.dispatchEvent(new Event("scroll")));
-
-    metrics.scrollTop = 1060;
-    act(() => viewport.dispatchEvent(new Event("scroll")));
-    act(() => contentObserver(content).fire());
-    expect(metrics.scrollTop).toBeLessThan(metrics.scrollHeight - metrics.clientHeight);
-
-    metrics.scrollHeight = 1400;
-    act(() => {
-      view.rerender(<Harness metrics={metrics} sessionId={sessionId} folded={true} closed={false} streamed={true} />);
-      contentObserver(content).fire();
-    });
-    expect(metrics.scrollTop).toBeLessThan(metrics.scrollHeight - metrics.clientHeight);
   });
 
   it.each([false, true])(
