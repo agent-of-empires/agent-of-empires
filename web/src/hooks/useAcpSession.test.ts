@@ -1589,6 +1589,46 @@ describe("sendPrompt outcomes", () => {
     unmount();
   });
 
+  // A failed send's banner goes on dismiss or the next send and stays across a leave and reopen; its labelled row stays.
+  describe.each([
+    ["a 500", 500, { unconfirmed: true }],
+    ["a 400", 400, { notSent: true }],
+  ] as const)("after a send refused with %s", (_label, status, label) => {
+    it.each([
+      { after: "dismiss", outcome: "clears its error", errorKept: false },
+      { after: "next send", outcome: "clears its error", errorKept: false },
+      { after: "leave and reopen", outcome: "keeps its error", errorKept: true },
+    ] as const)("$after $outcome and keeps its labelled row", async ({ after, errorKept }) => {
+      const id = `s-failed-send-${status}-${after.replaceAll(" ", "-")}`;
+      calls = installAcpFakes(({ url, body }) => {
+        if (!url.includes("/acp/prompt")) return undefined;
+        if (JSON.parse(body!).text === "hello") return new Response("boom", { status });
+        return json({ disposition: "sent" }, 202);
+      });
+      let hook = await openSession(id);
+      let outcome: PromptSendOutcome | undefined;
+      await act(async () => {
+        outcome = await hook.result.current.sendPrompt("hello");
+      });
+      const rowId = outcome && "rowId" in outcome ? outcome.rowId! : "";
+      if (outcome?.kind === "unsent") act(() => hook.result.current.markPromptNotSent(rowId));
+      const error = hook.result.current.state.interactionError?.message;
+      expect(error).toContain(String(status));
+      if (after === "dismiss") act(() => hook.result.current.dismissError());
+      if (after === "next send") await act(async () => void (await hook.result.current.sendPrompt("next")));
+      if (after === "leave and reopen") {
+        hook.unmount();
+        hook = await openSession(id);
+      }
+      expect(hook.result.current.state.interactionError?.message ?? null).toBe(errorKept ? error : null);
+      expect(hook.result.current.state.optimisticRows.find((r) => r.id === rowId)).toMatchObject({
+        text: "hello",
+        ...label,
+      });
+      hook.unmount();
+    });
+  });
+
   it("keeps a queued reset visible when a fresh submission replays an uncertain handoff", async () => {
     const reply = Promise.withResolvers<Response>();
     const rows: ServerQueuedPrompt[] = [];
