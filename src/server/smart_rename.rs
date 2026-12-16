@@ -294,9 +294,9 @@ pub(crate) async fn apply_auto_title(
         profiles: vec![profile.to_owned()],
     };
     let locked = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        let storage = crate::session::storage::Storage::open(&profile_owned, file_watch)?;
+        let storage = crate::session::Storage::open(&profile_owned, file_watch)?;
         let identity = crate::session::acquire_session_identity_lock()?;
-        let title = crate::session::storage::acquire_session_title_lock(&id_owned)?;
+        let title = crate::session::acquire_session_title_lock(&id_owned)?;
         let lifecycle = storage.acquire_instance_lifecycle_lock(&id_owned)?;
         Ok((storage, identity, title, lifecycle, id_owned))
     })
@@ -455,7 +455,7 @@ mod tests {
     #[serial_test::serial]
     async fn auto_title_publishes_its_complete_committed_profile() {
         let _guard = crate::session::test_support::isolate_app_dir();
-        let storage = crate::session::storage::Storage::new_unwatched("default").unwrap();
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
         let mut target = crate::session::Instance::new("Franks", "/tmp/title-target");
         target.source_profile = "default".into();
         let target_id = target.id.clone();
@@ -519,7 +519,7 @@ mod tests {
     #[serial_test::serial]
     async fn apply_auto_title_skips_duplicates_and_force_overwrites_manual_titles() {
         let _guard = crate::session::test_support::isolate_app_dir();
-        let storage = crate::session::storage::Storage::new_unwatched("default").expect("storage");
+        let storage = crate::session::Storage::new_unwatched("default").expect("storage");
         let mut target = crate::session::Instance::new("Franks", "/tmp/shared/");
         target.source_profile = "default".to_string();
         let target_id = target.id.clone();
