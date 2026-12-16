@@ -1496,6 +1496,59 @@ path: /workspace/secrets.env
         }
     }
 
+    fn claude_parked(status_slot: &str) -> String {
+        let rule = "─".repeat(60);
+        format!(
+            "● Earlier prose.\n\n{status_slot}\n\n{rule}\n❯ \n{rule}\n  \
+             ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents\n"
+        )
+    }
+
+    /// #6910: long after the last hook write, with the title a host session keeps while it works,
+    /// the spinner line is the only evidence of work.
+    #[test]
+    fn claude_task_labelled_spinner_is_running_without_a_busy_title() {
+        let detect = |slot: &str| {
+            detect_via_manifest(
+                "claude",
+                &claude_parked(slot),
+                "✳ Brief.md task in /aoe/artifacts",
+                hook(Status::Running, secs(60)),
+            )
+        };
+        for label in [
+            "Clauding",
+            "Reviewing the status rules",
+            "fix #6910: hold it",
+        ] {
+            for counter in [
+                "1m 14s · ↓ 7.7k tokens · thinking with high effort",
+                "1m 18s · ↓ 8.6k tokens · still thinking with high effort",
+                "1m 19s · ↓ 8.1k tokens · thought for 4s",
+                "1m 3s · ↓ 2.1k tokens · deep in thought",
+                "1h 2m 3s · ↑ 431 tokens · wording (not seen yet)",
+                "1m 23s · ↓ 8.5k tokens",
+                "1m 3s ·\n↓ 2.1k tokens · still\nthinking",
+            ] {
+                let slot = format!("✽ {label}… ({counter})");
+                assert_eq!(detect(&slot), Status::Running, "{slot}");
+            }
+        }
+        for finished in [
+            "✻ Worked for 21m 25s",
+            "✻ Worked for 21m 25s · done 1:08 PM",
+            "✻ Worked for 21m 25s · ↓ 9.5k tokens · thought for 4s",
+            "✻ Worked for 21m 25s (21m 25s · ↓ 9.5k tokens · thought for 4s)",
+        ] {
+            assert_eq!(detect(finished), Status::Idle, "{finished}");
+        }
+        // Not a spinner line: a quoted one has text before the glyph.
+        assert!(!claude_rule_matches(
+            "labelled_spinner",
+            "912a running | ✽ Reviewing the rules… (1m 3s · ↓ 2.1k tokens · thinking)"
+        ));
+    }
+
     /// Pane shape against the hook's last word, for Claude Code.
     #[test]
     fn claude_hook_reconciliation_table() {
