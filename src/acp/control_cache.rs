@@ -12,7 +12,7 @@ use crate::session::Status;
 pub const CHECKPOINT_INTERVAL: u64 = 1000;
 
 /// A session's folded control state and how far it has been folded.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct ControlFold {
     pub state: AcpState,
     /// Highest seq folded in.
@@ -22,6 +22,22 @@ pub(crate) struct ControlFold {
     checkpoint_due: bool,
     /// Starts before the contiguous replay tail require live confirmation.
     pub replay_boundary: Option<u64>,
+    /// False when the log read failed, so the empty fold is not mistaken for a
+    /// log with no events.
+    read_ok: bool,
+}
+
+impl Default for ControlFold {
+    fn default() -> Self {
+        Self {
+            state: AcpState::default(),
+            last_seq: 0,
+            checkpointed_seq: 0,
+            checkpoint_due: false,
+            replay_boundary: None,
+            read_ok: true,
+        }
+    }
 }
 
 /// A checkpoint to persist, taken under the session's lock.
@@ -221,16 +237,40 @@ impl ControlStateCache {
         lock(&self.marks).remove(session_id);
     }
 
-    /// Hydrate once per session and keep the replay boundary on cache hits.
+    /// Test-only shorthand for the common case: the fold, without the read verdict.
+    #[cfg(test)]
     pub(crate) fn get_or_hydrate(
         &self,
         session_id: &str,
         hydrate: impl FnOnce(&CheckpointGate) -> ControlFold,
     ) -> (AcpState, Option<u64>) {
+        let (fold, replay_boundary, _) = self.get_or_hydrate_checked(session_id, hydrate);
+        (fold.state, replay_boundary)
+    }
+
+    /// Hydrate once per session and keep the replay boundary on cache hits, but
+    /// report whether the log read succeeded. A failed read is not cached, so the next call retries instead
+    /// of answering from a fold that never saw the session's events.
+    pub(crate) fn get_or_hydrate_checked(
+        &self,
+        session_id: &str,
+        hydrate: impl FnOnce(&CheckpointGate) -> ControlFold,
+    ) -> (ControlFold, Option<u64>, bool) {
         let slot = self.slot(session_id);
         let mut guard = lock(&slot.fold);
-        let cached = guard.get_or_insert_with(|| hydrate(&slot.gate));
-        (cached.state.clone(), cached.replay_boundary)
+        let cached = match guard.as_ref() {
+            Some(cached) => cached.clone(),
+            None => {
+                let fold = hydrate(&slot.gate);
+                if fold.read_ok {
+                    *guard = Some(fold.clone());
+                }
+                fold
+            }
+        };
+        let replay_boundary = cached.replay_boundary;
+        let read_ok = cached.read_ok;
+        (cached, replay_boundary, read_ok)
     }
 
     /// The session's control state and the last seq folded into it, from its
@@ -348,6 +388,9 @@ struct ColdFold {
     replay_boundary: Option<u64>,
     at_mark: Option<Status>,
     write: bool,
+    /// False when the read failed, so the empty fold is not mistaken for a log
+    /// with no events.
+    read_ok: bool,
 }
 
 /// [`try_fold_cold`], folding nothing when the log read fails.
@@ -367,6 +410,7 @@ fn fold_cold(
             replay_boundary: None,
             at_mark: None,
             write: false,
+            read_ok: false,
         }
     })
 }
@@ -481,6 +525,7 @@ fn fold_pages(
         replay_boundary,
         at_mark,
         write,
+        read_ok: true,
     })
 }
 
@@ -497,6 +542,7 @@ fn checkpoint_cold(
         at_mark,
         write,
         replay_boundary,
+        read_ok,
     } = cold;
     let mut checkpointed = since;
     if write {
@@ -521,6 +567,7 @@ fn checkpoint_cold(
             checkpointed_seq: checkpointed,
             checkpoint_due: false,
             replay_boundary,
+            read_ok,
         },
         at_mark,
     )
@@ -672,7 +719,43 @@ mod tests {
         );
         store.test_set_unavailable(false);
         assert_eq!(fold.last_seq, 0, "nothing was read");
+        assert!(
+            !fold.read_ok,
+            "a failed read must not report as an empty log"
+        );
         assert_eq!(store.load_checkpoint("s-1").unwrap().last_seq, 1);
+    }
+
+    /// A failed hydrate is not cached, so a reader that needs a verdict sees the
+    /// request once the store recovers instead of an empty fold forever.
+    #[test]
+    fn a_failed_hydrate_is_not_cached() {
+        let store = EventStore::temporary_for_test(0).unwrap();
+        let claude = || AgentName("claude".into());
+        store.record("s-1", 1, &approval()).unwrap();
+        let cache = ControlStateCache::new();
+        let hydrate_once = || {
+            cache.get_or_hydrate_checked("s-1", |gate| {
+                hydrate(&store, "s-1", claude(), None, None, gate).0
+            })
+        };
+
+        store.test_set_unavailable(true);
+        let (failed, _, read_ok) = hydrate_once();
+        assert!(!read_ok, "the failed read is reported");
+        assert!(
+            failed.state.pending_approvals.is_empty(),
+            "nothing was folded"
+        );
+
+        store.test_set_unavailable(false);
+        let (state, _, read_ok) = hydrate_once();
+        assert!(read_ok, "the retry reads the log");
+        assert_eq!(
+            state.state.pending_approvals.len(),
+            1,
+            "the unanswered approval is still pending"
+        );
     }
 
     /// A prune-invalidated checkpoint whose prefix read fails is not replaced
