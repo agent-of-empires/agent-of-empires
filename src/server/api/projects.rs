@@ -844,24 +844,15 @@ fn resolve_project_tool(
         .filter(|(_, command)| !command.trim().is_empty())
         .map(|(name, _)| name.as_str());
     let registry = crate::plugin::registry();
-    if let Some(name) = crate::plugin::agent_integration::resolve_declared_tool(
-        &registry,
-        tool,
-        custom_agents.clone(),
-    ) {
-        return Ok(name);
-    }
-    if let Some(agent) = crate::plugin::agent_integration::resolve_remote_held_tool(
-        &registry,
-        tool,
-        custom_agents.clone(),
-    ) {
-        return Err(crate::plugin::agent_integration::remote_held_reason(&agent));
-    }
-    Err(super::sessions::unknown_agent_message(
-        &format!("Unknown tool: {tool}"),
-        custom_agents,
-    ))
+    crate::plugin::agent_integration::resolve_declared_tool(&registry, tool, custom_agents.clone())
+        .map_err(|held| {
+            held.unwrap_or_else(|| {
+                super::sessions::unknown_agent_message(
+                    &format!("Unknown tool: {tool}"),
+                    custom_agents,
+                )
+            })
+        })
 }
 
 #[tracing::instrument(target = "http.api.projects", skip_all)]
@@ -2163,35 +2154,49 @@ aliases = ["helper-alias"]
         }
     }
 
+    /// The hold is the cause only for the agent the name would mean without it.
     #[tokio::test]
     #[serial_test::serial]
     async fn patch_names_the_remote_hold_on_a_dev_plugin_default_tool() {
         let _reload = crate::plugin::ReloadRegistryOnDrop;
         let fx = ToolFixture::new().await;
         fx.add("demo");
-        crate::session::test_support::install_agent_plugin(
-            "agent-of-empires.zzgrok",
-            "id = \"agent-of-empires.zzgrok\"\nname = \"Z\"\nversion = \"0.1.0\"\n\
-             api_version = 19\n[[agent_integrations]]\ntool = \"zzgrok\"\ncommand = \"zzgrok\"\n",
-        );
-        let _remote = crate::plugin::RemoteExposureGuard::new();
-        let (code, body) = fx
-            .patch(
+        crate::session::test_support::install_overlapping_agent_plugins();
+        let patch = |tool: &'static str| {
+            fx.patch(
                 "demo",
                 Some("test"),
                 None,
-                json!({"overrides": {"default_tool": "zzgrok"}}),
+                json!({"overrides": {"default_tool": tool}}),
             )
-            .await;
+        };
+        {
+            let _remote = crate::plugin::RemoteExposureGuard::new();
+            for (tool, prefix) in [
+                (
+                    "zzgrok-cli",
+                    "zzgrok-cli comes from dev plugin agent-of-empires.zzgrok,",
+                ),
+                (
+                    "zzgrok",
+                    "zzgrok-cli comes from dev plugin agent-of-empires.zzgrok,",
+                ),
+                ("zzshared", "Unknown tool: zzshared\n"),
+            ] {
+                let (code, body) = patch(tool).await;
+                assert_eq!(code, StatusCode::BAD_REQUEST, "{tool}: {body}");
+                assert!(
+                    body["message"].as_str().unwrap().starts_with(prefix),
+                    "{tool}: {body}"
+                );
+            }
+            assert_eq!(fx.stored_tool("demo"), None);
+        }
+        let (code, body) = patch("zzshared").await;
         assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
-        assert!(
-            body["message"]
-                .as_str()
-                .unwrap()
-                .starts_with("zzgrok comes from dev plugin agent-of-empires.zzgrok"),
-            "{body}"
-        );
-        assert_eq!(fx.stored_tool("demo"), None);
+        let (code, body) = patch("zzgrok-cli").await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(fx.stored_tool("demo").as_deref(), Some("zzgrok-cli"));
     }
 
     #[tokio::test]

@@ -13458,17 +13458,7 @@ async fn create_rejects_hook_env_without_sandbox() {
 async fn create_names_the_remote_hold_on_a_dev_plugin_agent() {
     let _reload = crate::plugin::ReloadRegistryOnDrop;
     let _home = crate::session::test_support::isolate_app_dir();
-    crate::session::test_support::install_agent_plugin(
-        "agent-of-empires.zzgrok",
-        "id = \"agent-of-empires.zzgrok\"\nname = \"Z\"\nversion = \"0.1.0\"\n\
-         api_version = 19\n[[agent_integrations]]\ntool = \"zzgrok-cli\"\ncommand = \"zzgrok\"\n",
-    );
-    // A second held agent whose command is the first one's tool name.
-    crate::session::test_support::install_agent_plugin(
-        "agent-of-empires.zzother",
-        "id = \"agent-of-empires.zzother\"\nname = \"O\"\nversion = \"0.1.0\"\n\
-         api_version = 19\n[[agent_integrations]]\ntool = \"zzother\"\ncommand = \"zzgrok-cli\"\n",
-    );
+    crate::session::test_support::install_overlapping_agent_plugins();
     let state = crate::server::test_support::build_test_app_state_impl(
         Vec::new(),
         Vec::new(),
@@ -13486,6 +13476,7 @@ async fn create_names_the_remote_hold_on_a_dev_plugin_agent() {
             "zzgrok-cli comes from dev plugin agent-of-empires.zzgrok",
         ),
         ("zzgrok", "Unknown agent 'zzgrok'"),
+        ("zzshared", "Unknown agent 'zzshared'"),
     ] {
         let (status, body) = post_create(
             &state,

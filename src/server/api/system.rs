@@ -4322,8 +4322,7 @@ mod tests {
     }
 
     /// A held dev plugin adds no row for a name an active plugin or the restored Claude
-    /// fallback still provides, so that row keeps its label and availability. Lifting the hold
-    /// would make an active plugin's tool collide, so no caller is told to restart for it.
+    /// fallback still provides, so that row keeps its label and availability.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_held_dev_plugin_agent_leaves_an_available_row_alone() {
@@ -4390,13 +4389,14 @@ mod tests {
                 .collect();
             assert_eq!(rows, [(kind, label)], "{name}");
         }
-        let registry = crate::plugin::registry();
-        assert!(crate::plugin::agent_integration::resolve_remote_held_tool(
-            &registry,
-            "zzgrok",
-            std::iter::empty()
-        )
-        .is_none());
+        assert_eq!(
+            crate::plugin::agent_integration::resolve_declared_tool(
+                &crate::plugin::registry(),
+                "zzgrok",
+                std::iter::empty()
+            ),
+            Ok("zzgrok".to_string())
+        );
     }
 
     #[test]
