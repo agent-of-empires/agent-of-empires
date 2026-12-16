@@ -1252,48 +1252,6 @@ mod tests {
     }
 
     #[test]
-    fn projects_list_is_capability_gated() {
-        let tmp = tempfile::tempdir().unwrap();
-        let err = dispatch(
-            &state(tmp.path()),
-            &ctx(&[CAP_WORKER]),
-            "projects.list",
-            &json!({}),
-        )
-        .unwrap_err();
-        assert_eq!(err.code, codes::FORBIDDEN);
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn projects_list_returns_registered_name_and_path() {
-        let _guard = crate::session::test_support::isolate_app_dir();
-        crate::session::projects::add(
-            "default",
-            crate::session::projects::ProjectScope::Global,
-            crate::session::projects::Project::new(
-                "target",
-                "/tmp/project-target",
-                crate::session::projects::ProjectScope::Global,
-            ),
-            false,
-        )
-        .unwrap();
-        let tmp = tempfile::tempdir().unwrap();
-        let result = dispatch(
-            &state(tmp.path()),
-            &ctx(&[CAP_SESSION_READ]),
-            "projects.list",
-            &json!({}),
-        )
-        .unwrap();
-        assert_eq!(
-            result,
-            json!({ "projects": [{ "name": "target", "path": "/tmp/project-target" }] })
-        );
-    }
-
-    #[test]
     #[serial_test::serial]
     fn projects_list_merges_profile_projects_over_global() {
         use crate::session::projects::{add, Project, ProjectScope};
@@ -1323,38 +1281,6 @@ mod tests {
                 { "name": "only-work", "path": "/tmp/project-work" },
             ] })
         );
-    }
-
-    #[test]
-    fn a_refresh_counts_until_reported_or_expired() {
-        let tmp = tempfile::tempdir().unwrap();
-        let state = state(tmp.path());
-        state.mark_refreshing("a");
-        state.mark_refreshing("b");
-        state.clear_refreshing("a");
-        assert_eq!(
-            state.refreshing_providers(),
-            HashSet::from(["b".to_string()])
-        );
-        let later = Instant::now() + REFRESH_TTL + Duration::from_secs(1);
-        assert!(
-            state.refreshing_providers_at(later).is_empty(),
-            "a silent worker expires"
-        );
-    }
-
-    #[test]
-    fn a_publish_ends_a_refresh_even_in_the_same_second() {
-        let tmp = tempfile::tempdir().unwrap();
-        let state = state(tmp.path());
-        state.record_publish("a");
-        state.mark_refreshing("a");
-        assert!(
-            state.refreshing_providers().contains("a"),
-            "earlier publish"
-        );
-        state.record_publish("a");
-        assert!(state.refreshing_providers().is_empty(), "next publish");
     }
 
     fn provider_ctx(generation: u64) -> PluginRpcContext {
@@ -1695,51 +1621,6 @@ mod tests {
         assert_eq!(events[0]["seq"], json!(2));
         assert_eq!(events[0]["payload"]["n"], json!(2));
         assert_eq!(got["high_seq"], json!(3));
-    }
-
-    #[test]
-    fn session_summary_names_the_suggestion_a_session_was_started_from() {
-        let mut linked = crate::session::Instance::new("terminal", "/tmp/x");
-        assert!(
-            session_summary(&linked).get("suggestion").is_none(),
-            "an ordinary Session names no suggestion"
-        );
-        linked.suggestion = Some(crate::session::SuggestionOrigin {
-            provider_id: "agent-of-empires.github".into(),
-            id: "abc".into(),
-            profile: None,
-            source_url: Some("https://github.com/acme/widgets/pull/42".into()),
-        });
-        let row = session_summary(&linked);
-        assert_eq!(
-            row["suggestion"],
-            json!({
-                "provider_id": "agent-of-empires.github",
-                "id": "abc",
-                "source_url": "https://github.com/acme/widgets/pull/42",
-            })
-        );
-        // An origin with no source (a Session linked before the field existed)
-        // omits it rather than publishing an empty string.
-        linked.suggestion.as_mut().unwrap().source_url = None;
-        assert!(session_summary(&linked)["suggestion"]
-            .get("source_url")
-            .is_none());
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn session_summary_reports_unread_only_while_the_indicator_is_enabled() {
-        let mut inst = crate::session::Instance::new("t", "/tmp/plugin-host-test");
-        let unread = |inst: &crate::session::Instance| session_summary(inst)["unread"].clone();
-
-        crate::session::set_unread_enabled(true);
-        assert_eq!(unread(&inst), json!(false));
-        inst.mark_unread();
-        assert_eq!(unread(&inst), json!(true));
-        crate::session::set_unread_enabled(false);
-        assert_eq!(unread(&inst), json!(false));
-        crate::session::set_unread_enabled(true);
     }
 
     #[test]

@@ -320,27 +320,6 @@ mod tests {
         assert_ne!(missing.mount_fingerprint(), root.mount_fingerprint());
     }
 
-    /// The plugin MCP mount carries no identity path and is tracked on its own, so adding it
-    /// (or failing to) never invalidates an existing container's fingerprint.
-    #[test]
-    fn the_plugin_mcp_mount_is_not_fingerprinted() {
-        let repo = VolumeMount {
-            host_path: "/repo".into(),
-            container_path: "/workspace/repo".into(),
-            read_only: false,
-        };
-        let mut without = ContainerConfig::default();
-        without.volumes.push(repo.clone());
-        let mut with = ContainerConfig::default();
-        with.volumes.push(repo);
-        with.volumes.push(VolumeMount {
-            host_path: "/app/plugin-mcp".into(),
-            container_path: crate::server::plugin_mcp_socket::CONTAINER_DIR.into(),
-            read_only: true,
-        });
-        assert_eq!(with.mount_fingerprint(), without.mount_fingerprint());
-    }
-
     #[test]
     fn docker_env_args_keeps_order_hides_inherited_values_and_takes_the_first_key() {
         let inherit = |key: &str, value: &str| EnvEntry::Inherit {

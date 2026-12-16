@@ -200,7 +200,6 @@ impl<'a> DefinitionData<'a> {
 mod tests {
     use super::*;
 
-    /// Mirrors the built-in Claude table in `src/agents.rs`.
     const CLAUDE_SHAPED_HOOKS: &str = r#"
 [agent_integrations.hooks]
 settings_rel_path = ".claude/settings.json"
