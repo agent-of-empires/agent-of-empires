@@ -448,7 +448,7 @@ pub fn parse_trust_pointer(pointer: &str) -> Option<Vec<&str>> {
 pub struct AgentSessionIdDeclaration {
     /// Worker RPC that will return `{ session_id, generation }` per poll.
     pub method: String,
-    /// Worker RPC that will return the launch wrapper and the tmux env it publishes.
+    /// Reserved: accepted and validated, never called by a launch (ADR 0008).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_method: Option<String>,
     /// Deadline for one future call. A timeout means no capture for that poll.
@@ -494,11 +494,6 @@ pub struct AgentLaunchDeclaration {
     /// validation at install, and one whose value no launch can resolve refuses
     /// that launch. `container_env` is applied after this one, so in a sandbox
     /// it wins a shared key.
-    ///
-    /// Validated but not applied by this host version: hosts that predate the
-    /// field reject the manifest at this `api_version`, and one that accepts it
-    /// renders nothing yet, so a plugin must not rely on it until a host release
-    /// says it applies `launch.env`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -974,15 +969,15 @@ fn unknown_launch_variable(name: &str, template: &str) -> String {
     )
 }
 
-/// Whether `template` names only [`LAUNCH_ENV_VARIABLES`], for manifest
-/// validation. A manifest carrying any other name is rejected at install rather
-/// than left for a launch to resolve.
-pub fn validate_launch_template(template: &str) -> Result<(), String> {
+/// Calls `visit` with each literal run and each `{name}` of `template`, in order.
+/// A name outside [`LAUNCH_ENV_VARIABLES`] or an unclosed `{` is an error.
+fn walk_launch_template(
+    template: &str,
+    mut visit: impl FnMut(Result<&str, &str>) -> Result<(), String>,
+) -> Result<(), String> {
     let mut rest = template;
-    loop {
-        let Some(open) = rest.find('{') else {
-            return Ok(());
-        };
+    while let Some(open) = rest.find('{') {
+        visit(Ok(&rest[..open]))?;
         let after_open = &rest[open + 1..];
         let Some(close) = after_open.find('}') else {
             return Err(format!("unclosed `{{` in launch template {template:?}"));
@@ -991,13 +986,42 @@ pub fn validate_launch_template(template: &str) -> Result<(), String> {
         if !LAUNCH_ENV_VARIABLES.contains(&name) {
             return Err(unknown_launch_variable(name, template));
         }
+        visit(Err(name))?;
         rest = &after_open[close + 1..];
     }
+    visit(Ok(rest))
+}
+
+/// Whether `template` names only [`LAUNCH_ENV_VARIABLES`], for manifest
+/// validation. A manifest carrying any other name is rejected at install rather
+/// than left for a launch to resolve.
+pub fn validate_launch_template(template: &str) -> Result<(), String> {
+    walk_launch_template(template, |_| Ok(()))
+}
+
+/// Expands `template` with the value `resolve` returns for each name. A name
+/// `resolve` has no value for fails the render, so a launch is refused rather
+/// than started with the placeholder text.
+pub fn render_launch_template(
+    template: &str,
+    resolve: impl Fn(&str) -> Option<String>,
+) -> Result<String, String> {
+    let mut out = String::new();
+    walk_launch_template(template, |piece| {
+        match piece {
+            Ok(text) => out.push_str(text),
+            Err(name) => out.push_str(&resolve(name).ok_or_else(|| {
+                format!("launch template variable {name:?} cannot be resolved for this launch")
+            })?),
+        }
+        Ok(())
+    })?;
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{direct_launch_words, launch_prefix};
+    use super::{direct_launch_words, launch_prefix, render_launch_template};
 
     #[test]
     fn launch_prefix_stops_at_the_executable() {
@@ -1078,5 +1102,27 @@ mod tests {
         ] {
             assert_eq!(direct_launch_words(command), None, "{command}");
         }
+    }
+
+    #[test]
+    fn launch_template_renders_known_names_and_refuses_the_rest() {
+        let resolve = |name: &str| (name != "instance_dir").then(|| format!("<{name}>"));
+        assert_eq!(
+            render_launch_template("{cwd}:{home}/{instance_id}-{launch_id}{{", resolve),
+            Err(
+                "unclosed `{` in launch template \"{cwd}:{home}/{instance_id}-{launch_id}{{\""
+                    .into()
+            )
+        );
+        assert_eq!(
+            render_launch_template("{cwd}:{home}/{instance_id}-{launch_id} x", resolve).as_deref(),
+            Ok("<cwd>:<home>/<instance_id>-<launch_id> x")
+        );
+        assert!(render_launch_template("{instance_dir}", resolve)
+            .unwrap_err()
+            .contains("cannot be resolved"));
+        assert!(render_launch_template("{other}", resolve)
+            .unwrap_err()
+            .contains("unknown launch template variable"));
     }
 }
