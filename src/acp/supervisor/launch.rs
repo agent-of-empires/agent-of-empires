@@ -497,19 +497,22 @@ impl<S: BroadcastSink> Supervisor<S> {
             spawn_config: Box::new(config),
         };
         // A neutral boot runs the adapter without the plugin's proxy, so it runs core's fields.
-        let execution = if degraded.is_some() {
+        let mut execution = if degraded.is_some() {
             resolved.profile.execution.clone()
         } else {
             resolved.execution
         };
+        // Recorded before the install, so a reattach after a daemon restart restores it. A
+        // record without it restores core's, so the worker runs core's too.
+        if !persist_pin(session_id, lease.epoch(), &execution).await {
+            execution = resolved.profile.execution.clone();
+        }
         // An explicit persisted mode wins over the yolo bool.
         let spawn_mode = req.acp_mode_id.clone().or_else(|| {
             req.yolo_mode
                 .then(|| execution.yolo_mode_id.clone())
                 .flatten()
         });
-        // Recorded before the install, so a reattach after a daemon restart restores it.
-        persist_pin(session_id, lease.epoch(), &execution).await;
         let pinned = super::Classified {
             agent: req.agent.clone(),
             execution,
@@ -2351,22 +2354,25 @@ pub(super) fn set_spawn_model(config: &mut SpawnConfig, model: Option<String>) {
     config.default_model = model;
 }
 
-/// Record the pinned execution on the runner of `generation`, so a reattach restores it. A
-/// failure leaves the record without one, and a reattach then runs core's execution.
+/// Record the pinned execution on the runner of `generation`, so a reattach restores it. False
+/// when the record did not take it: a reattach then runs core's execution, so the caller pins
+/// core's in memory too.
 pub(super) async fn persist_pin(
     session_id: &str,
     generation: u64,
     execution: &crate::acp::agent_profiles::Execution,
-) {
+) -> bool {
     let (id, execution) = (session_id.to_string(), execution.clone());
     let written = tokio::task::spawn_blocking(move || {
         worker_registry::pin_execution(&id, generation, &execution)
     })
     .await;
-    if !matches!(written, Ok(Ok(true))) {
+    let ok = matches!(written, Ok(Ok(true)));
+    if !ok {
         warn!(target: "acp.supervisor", session = %session_id, ?written,
             "the runner record did not take the pinned execution");
     }
+    ok
 }
 
 /// The pin a runner's record carries, else core's execution for its agent under the session's
