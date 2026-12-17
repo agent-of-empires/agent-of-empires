@@ -49,7 +49,7 @@ If the repo has no linked Project, **Start in… ▾** replaces Start. Picking a
 
 ### Start several at once
 
-Tick the checkbox on each row (or **Select all shown**), then **Start N** in the bar that appears. Items start one after another with their own presets. A failure stays on its row and the rest continue; a toast counts what started, what waits for a hooks review and what failed. Review dialogs open one at a time as usual.
+Tick the checkbox on each row (or **Select all shown**), then **Start N** in the bar that appears. Up to four items start at once, each with its own presets. A failure stays on its row and the rest continue; a toast counts what started, what waits for a hooks review and what failed. Review dialogs open one at a time as usual.
 
 ### Auto start
 
@@ -136,7 +136,7 @@ Strict mode moves the letters by Home's rule: a bare letter takes Shift, and a S
 | Enter | Enter | Start with the preset. On a started item it opens the session |
 | `e` | `E` | Start with changes: opens the New session dialog prefilled from the kind's preset and the final prompt |
 | `N` | `Ctrl+N` | Another session for the item that does not take its link, so a started item can have more than one |
-| Space | Space | Mark or unmark the item. Enter then starts every marked item one after another; a failure does not stop the rest, and one needing a hooks review stays on its row |
+| Space | Space | Mark or unmark the item. Enter then starts every marked item, up to four at once; a failure does not stop the rest, and one needing a hooks review stays on its row |
 | `a` | `A` | Turn auto start on or off for the item's kind. Turning it on asks first, and starts with the default caps (3 per refresh, 3 in flight per Project); change them in the dashboard |
 | `z` | `Z` | Dismiss until its trigger changes, or restore |
 | `X` | `Ctrl+F` | Dismiss forever, through later triggers. Press it, then Enter to confirm |

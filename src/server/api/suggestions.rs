@@ -937,7 +937,7 @@ pub(super) async fn response_json(
     (status, serde_json::from_slice(&bytes).unwrap_or_default())
 }
 
-/// Starts each item as `start_suggestion` would, one after another, without
+/// Starts each item as `start_suggestion` would, up to four at once with results in request order, without
 /// approving any hooks. The answer is 200 with each item's own status and body,
 /// so a failure or a hooks review in one never stops the rest.
 pub async fn start_suggestions(
