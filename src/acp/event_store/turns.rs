@@ -175,6 +175,16 @@ const LATEST_SUBAGENTS_SQL: &str = "SELECT event_json FROM (
        ORDER BY g.first DESC LIMIT 5)
      ORDER BY first ASC";
 
+/// The latest snapshot of one subagent, after the last `AgentSwitched`.
+const LOGGED_SUBAGENT_SQL: &str = "SELECT event_json FROM acp_events
+     WHERE session_id = ?1
+       AND discriminant = 'SubagentUpdated'
+       AND json_extract(event_json, '$.SubagentUpdated.subagent.session_id') = ?2
+       AND seq > COALESCE((SELECT MAX(seq) FROM acp_events
+                           WHERE session_id = ?1
+                             AND discriminant = 'AgentSwitched'), 0)
+     ORDER BY seq DESC LIMIT 1";
+
 /// How many subagents the session has announced since the last `AgentSwitched`.
 const SUBAGENT_COUNT_SQL: &str = "SELECT COUNT(DISTINCT
             json_extract(event_json, '$.SubagentUpdated.subagent.session_id'))
@@ -568,6 +578,52 @@ impl EventStore {
         )
         .unwrap_or(0);
         (newest, total as usize)
+    }
+
+    /// Whether folding `incoming` over the child's logged snapshot changes
+    /// nothing: the carry-over of the link, model and background flag
+    /// matches `AcpState::apply_subagent`, and `cancel_capable` only matters
+    /// while the child is working.
+    pub fn subagent_update_is_redundant(
+        &self,
+        session_id: &str,
+        incoming: &SubagentRecord,
+    ) -> bool {
+        use rusqlite::OptionalExtension;
+        let json = logged(
+            self.conn()
+                .query_row(
+                    LOGGED_SUBAGENT_SQL,
+                    params![session_id, incoming.session_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional(),
+            "subagent_update_is_redundant",
+            session_id,
+        )
+        .flatten();
+        let Some(Event::SubagentUpdated {
+            subagent: logged, ..
+        }) = json.and_then(|json| decode_logged(&json, session_id, "subagent_update_is_redundant"))
+        else {
+            return false;
+        };
+        let folded = SubagentRecord {
+            parent_tool_call_id: incoming
+                .parent_tool_call_id
+                .clone()
+                .or_else(|| logged.parent_tool_call_id.clone()),
+            model: incoming.model.clone().or_else(|| logged.model.clone()),
+            background: incoming.background || logged.background,
+            cancel_capable: incoming.cancel_capable || !incoming.state.is_active(),
+            runs: logged.runs,
+            ..incoming.clone()
+        };
+        let logged = SubagentRecord {
+            cancel_capable: logged.cancel_capable || !logged.state.is_active(),
+            ..logged
+        };
+        folded == logged
     }
 
     /// `None` when the query failed.
@@ -1338,6 +1394,38 @@ mod tests {
         let got: Vec<_> = latest.iter().map(|c| c.session_id.as_str()).collect();
         assert_eq!((got, total), (vec!["b", "c", "d", "e", "f"], 6));
         assert_eq!(latest[0].state, SubagentState::Idle);
+    }
+
+    /// A second `session/load` re-announces each child bare and clamped; only a
+    /// change to the logged snapshot is worth a row.
+    #[test]
+    fn a_replayed_subagent_already_logged_is_redundant() {
+        use crate::acp::state::SubagentState;
+        let (_tmp, store) = open_store(1000);
+        let record = |state, stop: Option<&str>, linked: bool, cancel| SubagentRecord {
+            session_id: "a".into(),
+            parent_session_id: "root".into(),
+            parent_tool_call_id: linked.then(|| "msg-1".to_string()),
+            title: None,
+            description: None,
+            state,
+            stop_reason: stop.map(str::to_owned),
+            error: None,
+            cancel_capable: cancel,
+            model: None,
+            background: false,
+            runs: 0,
+        };
+        let replay = record(SubagentState::Idle, Some("cancelled"), false, false);
+        assert!(!store.subagent_update_is_redundant("s", &replay));
+        let running = record(SubagentState::Running, None, true, true);
+        let at = crate::time::Timestamp::now();
+        let logged = |r: SubagentRecord| Event::SubagentUpdated { subagent: r, at };
+        record_from(&store, "s", 1, [logged(running)]);
+        assert!(!store.subagent_update_is_redundant("s", &replay));
+        let stopped = record(SubagentState::Idle, Some("cancelled"), true, false);
+        record_from(&store, "s", 2, [logged(stopped)]);
+        assert!(store.subagent_update_is_redundant("s", &replay));
     }
 
     /// An agent-initiated turn (a Monitor or background finish waking the

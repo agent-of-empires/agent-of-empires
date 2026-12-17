@@ -116,6 +116,10 @@ pub trait BroadcastSink: Send + Sync + 'static {
     fn open_subagents(&self, _session_id: &str) -> Vec<SubagentRecord> {
         Vec::new()
     }
+    /// Whether `record` would change nothing in the child's logged snapshot.
+    fn subagent_update_is_redundant(&self, _session_id: &str, _record: &SubagentRecord) -> bool {
+        false
+    }
     /// The same rows, carrying `output_file` so `Supervisor::attach` can
     /// resume tailing a sub-agent that survived a daemon restart.
     fn unresolved_background_agent_launches(
@@ -601,6 +605,11 @@ impl BroadcastSink for ChannelSink {
 
     fn open_subagents(&self, session_id: &str) -> Vec<SubagentRecord> {
         self.flushed_store().open_subagents(session_id)
+    }
+
+    fn subagent_update_is_redundant(&self, session_id: &str, record: &SubagentRecord) -> bool {
+        self.flushed_store()
+            .subagent_update_is_redundant(session_id, record)
     }
 
     fn unresolved_background_agent_launches(
