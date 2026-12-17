@@ -932,7 +932,10 @@ fn project_dir_lock(key: std::path::PathBuf) -> Arc<tokio::sync::Mutex<()>> {
         std::collections::HashMap<std::path::PathBuf, Arc<tokio::sync::Mutex<()>>>,
     >;
     static LOCKS: std::sync::OnceLock<Locks> = std::sync::OnceLock::new();
-    let mut locks = LOCKS.get_or_init(Default::default).lock().unwrap();
+    let mut locks = LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     locks.retain(|_, lock| Arc::strong_count(lock) > 1);
     locks.entry(key).or_default().clone()
 }

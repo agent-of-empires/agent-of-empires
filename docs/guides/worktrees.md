@@ -128,6 +128,8 @@ remotes, SSH failures and timeouts surface as `git fetch <remote> <branch>
 failed for <repo>: <stderr>`. If a usable ref remains, creation can continue
 from it, although it may be stale. An explicit base with no usable ref fails
 with `BranchNotFound`. Multi-repo workspaces report each failed repo.
+Creates for the same repo and branch share one successful fetch for 15 seconds,
+so a push made just before a new session may not be in its base yet.
 
 ## File Locations
 
