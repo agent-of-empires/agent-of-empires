@@ -975,8 +975,9 @@ async fn restart(session: &str) -> Result<()> {
     Ok(())
 }
 
-use crate::acp::client::{require_daemon, HttpClient, HttpError, WsMessage, REPLAY_PAGE_SIZE};
+use crate::acp::client::{HttpClient, HttpError, WsMessage, REPLAY_PAGE_SIZE};
 use crate::acp::protocol::ApprovalDecisionWire;
+use crate::cli::daemon_start::require_daemon;
 
 async fn history(
     session: &str,

@@ -5,6 +5,7 @@ pub mod acp_history;
 pub mod add;
 pub mod agents;
 pub mod cityhall;
+pub mod daemon_start;
 pub mod definition;
 pub mod extract_session_id;
 pub mod graft;
@@ -70,7 +71,7 @@ use anyhow::Result;
 
 /// A client for the Daemon, auto-started when none runs (ADR 0004).
 pub(crate) async fn daemon_client() -> Result<crate::acp::client::HttpClient> {
-    let endpoint = crate::acp::client::require_daemon().await?;
+    let endpoint = crate::cli::daemon_start::require_daemon().await?;
     Ok(crate::acp::client::HttpClient::new(endpoint)?)
 }
 
@@ -82,7 +83,7 @@ pub(crate) async fn runtime_write(
     path: &str,
     body: Option<serde_json::Value>,
 ) -> Result<serde_json::Value> {
-    let endpoint = crate::acp::client::daemon_manager::require_config_daemon().await?;
+    let endpoint = crate::cli::daemon_start::require_config_daemon().await?;
     let client = crate::acp::client::HttpClient::new(endpoint)?;
     // Its client carries the passphrase session, which a bare endpoint's does not.
     let info = client.daemon_client().await?.runtime_info().await?;

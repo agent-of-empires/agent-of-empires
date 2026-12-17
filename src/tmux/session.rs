@@ -12,12 +12,12 @@ use super::{
     utils::{append_session_setup_args, is_pane_dead, is_pane_running_shell, PANE_ENV_FILE_PREFIX},
     SessionExistence, SESSION_PREFIX,
 };
-use crate::cli::truncate_id;
 use crate::daemon::AgentPaneIdentity;
 use crate::process;
 use crate::session::environment::shell_escape_script_word;
 use crate::session::Status;
 use crate::util::now_ms;
+use crate::util::truncate_id;
 
 pub struct Session {
     name: String,
