@@ -378,6 +378,9 @@
         "auto_open_terminal_pane": "boolean",
         "mobile_key_bar": "string",
         "notifications_enabled": "boolean",
+        "notify_muted_plugins": [
+          "string"
+        ],
         "notify_on_error": "boolean",
         "notify_on_idle": "boolean",
         "notify_on_waiting": "boolean",

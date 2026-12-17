@@ -129,7 +129,7 @@ pub async fn spawn_acp(
                 &SupervisorError::spawn_cancelled(id.clone()),
             );
         }
-        exclusion = crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &id, true) => {
+        exclusion = crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, true) => {
             match exclusion {
                 Ok(exclusion) => exclusion,
                 Err(_) => return session_not_found(),
@@ -186,7 +186,7 @@ pub async fn spawn_acp(
     let ensured = match preparation_fault(&id) {
         Some(fault) => Err(fault),
         None => {
-            crate::acp::sandbox::ensure_container_for_session_with_request_env(
+            crate::server::acp_sandbox::ensure_container_for_session_with_request_env(
                 native.clone(),
                 instance.clone(),
                 exclusion,
@@ -312,7 +312,7 @@ pub async fn spawn_acp(
                     &SupervisorError::spawn_cancelled(id.clone()),
                 );
             }
-            exclusion = crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &id, true) => exclusion,
+            exclusion = crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, true) => exclusion,
         };
         if let Ok(mut exclusion) = exclusion {
             if spawn_request.cancellation().is_cancelled() {
@@ -605,7 +605,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
                 &crate::acp::supervisor::SupervisorError::spawn_cancelled(id.clone()),
             );
         }
-        exclusion = crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &id, true) => {
+        exclusion = crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, true) => {
             match exclusion {
                 Ok(exclusion) => exclusion,
                 Err(_) => return session_not_found(),
@@ -668,7 +668,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     let ensured = match preparation_fault(&id) {
         Some(fault) => Err(fault),
         None => {
-            crate::acp::sandbox::ensure_container_for_session(
+            crate::server::acp_sandbox::ensure_container_for_session(
                 native.clone(),
                 instance.clone(),
                 exclusion,
@@ -1042,8 +1042,9 @@ async fn complete_agent_switch(
     target: &str,
     model: Option<&str>,
     launch_epoch: u64,
-) -> anyhow::Result<crate::acp::sandbox::LaunchExclusion> {
-    let exclusion = crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), id, true).await?;
+) -> anyhow::Result<crate::server::acp_sandbox::LaunchExclusion> {
+    let exclusion =
+        crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), id, true).await?;
     anyhow::ensure!(
         state
             .acp_supervisor
@@ -1059,8 +1060,8 @@ async fn persist_agent_switch(
     id: &str,
     target: &str,
     model: Option<&str>,
-    exclusion: crate::acp::sandbox::LaunchExclusion,
-) -> anyhow::Result<crate::acp::sandbox::LaunchExclusion> {
+    exclusion: crate::server::acp_sandbox::LaunchExclusion,
+) -> anyhow::Result<crate::server::acp_sandbox::LaunchExclusion> {
     use crate::session::SessionStore;
     let id = id.to_owned();
     let target = target.to_owned();
@@ -1110,11 +1111,16 @@ pub async fn switch_acp_agent(
         Ok(request) => request,
         Err(error) => return supervisor_error_response("agent switch failed", &error),
     };
-    let exclusion =
-        match crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &id, true).await {
-            Ok(exclusion) => exclusion,
-            Err(_) => return session_not_found(),
-        };
+    let exclusion = match crate::server::acp_sandbox::LaunchExclusion::acquire(
+        state.clone(),
+        &id,
+        true,
+    )
+    .await
+    {
+        Ok(exclusion) => exclusion,
+        Err(_) => return session_not_found(),
+    };
     // Custom agents are profile-specific, so the instance is needed to validate.
     let Some(instance) = find_instance(&state, &id).await else {
         return session_not_found();
@@ -1143,7 +1149,7 @@ pub async fn switch_acp_agent(
     // again, on the same target. It resolves a `before_start` hook the cheap decision cannot
     // see, once per session (the resolution is the session's, not this copy's), so the
     // launch below reuses it.
-    let exclusion = match crate::acp::sandbox::admit_sandbox_launch(
+    let exclusion = match crate::server::acp_sandbox::admit_sandbox_launch(
         native.clone(),
         instance.clone(),
         exclusion,
@@ -1178,7 +1184,7 @@ pub async fn switch_acp_agent(
     // Admitted on the allowlist of `target`, the agent this launch runs: the stored agent
     // changes only after the spawn, in `persist_agent_switch`.
     let (sandbox_info, exclusion) =
-        match crate::acp::sandbox::ensure_container_for_session_with_request_env(
+        match crate::server::acp_sandbox::ensure_container_for_session_with_request_env(
             native.clone(),
             instance.clone(),
             exclusion,
@@ -1286,8 +1292,8 @@ async fn persist_provider_switch(
     store: Arc<crate::server::session_store::NativeSessionStore>,
     expected: &crate::session::Instance,
     provider: &str,
-    exclusion: crate::acp::sandbox::LaunchExclusion,
-) -> anyhow::Result<crate::acp::sandbox::LaunchExclusion> {
+    exclusion: crate::server::acp_sandbox::LaunchExclusion,
+) -> anyhow::Result<crate::server::acp_sandbox::LaunchExclusion> {
     use crate::session::SessionStore;
     let expected = expected.clone();
     let provider = provider.to_owned();
@@ -1358,11 +1364,16 @@ pub async fn switch_acp_provider(
         Ok(request) => request,
         Err(error) => return supervisor_error_response("provider switch failed", &error),
     };
-    let exclusion =
-        match crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &id, true).await {
-            Ok(exclusion) => exclusion,
-            Err(_) => return session_not_found(),
-        };
+    let exclusion = match crate::server::acp_sandbox::LaunchExclusion::acquire(
+        state.clone(),
+        &id,
+        true,
+    )
+    .await
+    {
+        Ok(exclusion) => exclusion,
+        Err(_) => return session_not_found(),
+    };
     // Held from the first read through the respawn, as `spawn_acp` takes it:
     // between the shutdown and the persisted pick the reconciler would
     // otherwise resume the worker off the old row, and win.
@@ -1475,7 +1486,7 @@ pub async fn switch_acp_provider(
         Ok(store) => store,
         Err(response) => return response,
     };
-    let (sandbox_info, exclusion) = match crate::acp::sandbox::ensure_container_for_session(
+    let (sandbox_info, exclusion) = match crate::server::acp_sandbox::ensure_container_for_session(
         native.clone(),
         updated.clone(),
         exclusion,
@@ -2245,9 +2256,10 @@ mod tests {
             .try_begin_restart_with_reason(&row.id)
             .await
             .unwrap();
-        let exclusion = crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &row.id, true)
-            .await
-            .unwrap();
+        let exclusion =
+            crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &row.id, true)
+                .await
+                .unwrap();
         let resumed = crate::server::api::sessions::resume_structured_stop(&state, stopped)
             .await
             .unwrap_or_else(|response| panic!("resume failed: {}", response.status()));
@@ -3893,7 +3905,7 @@ mod tests {
                 .unwrap();
             let expected = find_instance(&state, &id).await.unwrap();
             let exclusion =
-                crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &id, false)
+                crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, false)
                     .await
                     .unwrap();
             let (native, exclusion) = launch_store_for(&state, &expected, exclusion)
@@ -3967,9 +3979,10 @@ mod tests {
 
             crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
             let launch_row = find_instance(&state, &id).await.unwrap();
-            let exclusion = crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &id, true)
-                .await
-                .unwrap();
+            let exclusion =
+                crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, true)
+                    .await
+                    .unwrap();
             let (native, exclusion) = launch_store_for(&state, &launch_row, exclusion)
                 .await
                 .unwrap();
@@ -4012,9 +4025,10 @@ mod tests {
             support::seed_instances_on_disk_for_test("default", vec![instance.clone()]);
             let state = support::build_test_app_state(vec![instance.clone()]);
             support::refresh_canonical_metadata_for_test(&state).await;
-            let exclusion = crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &id, true)
-                .await
-                .unwrap();
+            let exclusion =
+                crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, true)
+                    .await
+                    .unwrap();
             let (native, exclusion) = launch_store_for(&state, &instance, exclusion)
                 .await
                 .unwrap();
@@ -4194,9 +4208,10 @@ mod tests {
 
             crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
             let expected = find_instance(&state, &id).await.unwrap();
-            let exclusion = crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &id, true)
-                .await
-                .unwrap();
+            let exclusion =
+                crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, true)
+                    .await
+                    .unwrap();
             let (native, exclusion) = launch_store_for(&state, &expected, exclusion)
                 .await
                 .unwrap();
@@ -4247,9 +4262,10 @@ mod tests {
             .load(std::sync::atomic::Ordering::SeqCst);
         let stale = crate::server::test_support::load_instances_from_disk_for_test(profile);
         let expected = find_instance(&state, &id).await.unwrap();
-        let exclusion = crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &id, true)
-            .await
-            .unwrap();
+        let exclusion =
+            crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, true)
+                .await
+                .unwrap();
         let (native, exclusion) = launch_store_for(&state, &expected, exclusion)
             .await
             .unwrap();
@@ -4490,13 +4506,14 @@ mod tests {
         let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
 
-        let exclusion = crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &id, true)
-            .await
-            .unwrap();
+        let exclusion =
+            crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, true)
+                .await
+                .unwrap();
         let Ok((native, exclusion)) = launch_store_for(&state, &inst, exclusion).await else {
             panic!("the launch store opens for a seeded row");
         };
-        let err = match crate::acp::sandbox::ensure_container_for_session(
+        let err = match crate::server::acp_sandbox::ensure_container_for_session(
             native,
             inst.clone(),
             exclusion,

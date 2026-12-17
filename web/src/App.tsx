@@ -722,7 +722,7 @@ function AppContent({
   const sidebarPluginPage = openPluginPage?.placement === "sidebar";
   // Settings, suggestions, and header plugin pages take the full width. A sidebar page keeps the session shell.
   const fullPageView = showSettings || (pluginPageMatch !== null && !sidebarPluginPage) || suggestionsMatch !== null;
-  const pluginPageActions = useMemo(() => buildPluginPageActions(pluginPages ?? []), [pluginPages]);
+  const pluginPageActions = useMemo(() => buildPluginPageActions(pluginPages), [pluginPages]);
   const suggestionsAction = useMemo<CommandAction>(
     () => ({
       id: "page:suggestions",
@@ -2504,6 +2504,7 @@ function AppContent({
             sessionId={activeSessionId}
             readOnly={caps.readOnly || !!activeSession?.trashed_at || !!activeSession?.archived_at}
             focus={agentFocus}
+            agentProfile={activeSession?.agent_profile}
           />
         );
       }

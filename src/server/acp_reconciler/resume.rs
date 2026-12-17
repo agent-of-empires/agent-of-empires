@@ -461,9 +461,10 @@ async fn build_spawn_request(
     origin: LaunchOrigin,
 ) -> Result<SpawnRequest, PrepFailure> {
     let state = service.native_state().map_err(|_| PrepFailure::Raced)?;
-    let exclusion = crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &target.id, false)
-        .await
-        .map_err(|_| PrepFailure::Raced)?;
+    let exclusion =
+        crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &target.id, false)
+            .await
+            .map_err(|_| PrepFailure::Raced)?;
     let supervisor = &service.acp_supervisor;
 
     // Re-read under the session lock, for two reasons. A worktree rename holds
@@ -532,7 +533,7 @@ async fn build_spawn_request(
     )
     .await
     .map_err(|_| PrepFailure::Raced)?;
-    let (sandbox_info, _exclusion) = match crate::acp::sandbox::ensure_container_for_session(
+    let (sandbox_info, _exclusion) = match crate::server::acp_sandbox::ensure_container_for_session(
         native.clone(),
         instance,
         exclusion,

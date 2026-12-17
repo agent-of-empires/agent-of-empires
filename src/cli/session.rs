@@ -15,7 +15,8 @@ use crate::session::rename_transaction::{
     WorktreeChange,
 };
 use crate::session::{
-    acquire_session_identity_lock, GroupTree, Instance, ResumeIntent, StartOutcome, Status, Storage,
+    acquire_session_identity_lock, is_terminated, GroupTree, Instance, ResumeIntent, StartOutcome,
+    Status, Storage,
 };
 
 #[derive(Subcommand)]
@@ -1573,24 +1574,6 @@ fn wait_decision(
     } else {
         WaitDecision::Continue
     }
-}
-
-/// Confirmed absence only: a gone pane's latch, unless tmux now reports the session present. An
-/// unreachable tmux server leaves a plain `Error`, and a launch that holds the reservation has not
-/// created its pane yet.
-pub(crate) fn is_terminated(
-    status: Status,
-    last_error: &crate::session::LastError,
-    launching: bool,
-    existence: crate::tmux::SessionExistence,
-) -> bool {
-    !launching
-        && (status == Status::Stopped
-            || (status == Status::Error
-                && existence != crate::tmux::SessionExistence::Present
-                && crate::session::reports_tmux_session_gone(last_error))
-            // A capture that loses a vanishing pane reads as Idle, so recheck the pane itself.
-            || existence == crate::tmux::SessionExistence::Absent)
 }
 
 fn confirmed_terminated(inst: &Instance) -> bool {

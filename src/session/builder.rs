@@ -1608,7 +1608,7 @@ pub mod structured {
         if !is_bare_command(command) {
             let path = std::path::Path::new(command);
             if command.contains("${aoe_data_dir}") || path.is_absolute() {
-                return crate::cli::acp::command_present(command);
+                return crate::acp::command_lookup::command_present(command);
             }
             // Spawned from the project, so a relative path resolves there; a launch
             // directory that doesn't exist yet may still gain it.

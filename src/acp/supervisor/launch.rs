@@ -511,7 +511,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 
         if req.acp_mode_id.is_some() || req.yolo_mode {
             #[cfg(test)]
-            crate::server::acp_events::retry_test_gate::RevertGate::wait(&format!(
+            crate::acp::startup_claim::retry_test_gate::RevertGate::wait(&format!(
                 "{session_id}#mode"
             ))
             .await;
@@ -841,7 +841,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             (Vec::new(), Vec::new())
         };
         #[cfg(test)]
-        crate::server::acp_events::retry_test_gate::RevertGate::wait(&format!(
+        crate::acp::startup_claim::retry_test_gate::RevertGate::wait(&format!(
             "{session_id}#retire"
         ))
         .await;
@@ -1927,7 +1927,7 @@ pub(super) async fn resolve_mcp_servers(
     if expands_refs && !key_taken && toggles.enabled(crate::plugin::mcp_serve::AOE_SERVER_KEY) {
         ctx.plugin_served
             .extend(crate::plugin::mcp_serve::aoe_entry(
-                crate::server::daemon_endpoint::daemon_endpoint().as_deref(),
+                crate::session::mcp::daemon_endpoint::daemon_endpoint().as_deref(),
                 ctx.sandbox_socket(),
                 session_id,
             ));
@@ -2025,7 +2025,7 @@ pub(super) async fn resolve_mcp_servers(
     let resolved = screen_daemon_servers(resolved, daemon.as_ref());
     let sandbox_socket = sandboxed.then(|| {
         ctx.sandbox_socket()
-            .unwrap_or(crate::server::daemon_endpoint::SandboxSocket::Unchecked)
+            .unwrap_or(crate::session::mcp::daemon_endpoint::SandboxSocket::Unchecked)
     });
     let mut login_notices = Vec::new();
     let resolved = forward_oauth_logins(
@@ -2161,7 +2161,7 @@ fn forward_oauth_logins(
     resolved: Vec<ResolvedMcpServer>,
     logins: &crate::acp::mcp_oauth_inject::OAuthLogins,
     session_id: &str,
-    sandbox: Option<crate::server::daemon_endpoint::SandboxSocket>,
+    sandbox: Option<crate::session::mcp::daemon_endpoint::SandboxSocket>,
     expands_refs: bool,
     minted: &mut Vec<crate::acp::mcp_rewrite::McpCredentialVar>,
     notices: &mut Vec<Event>,
@@ -2172,8 +2172,8 @@ fn forward_oauth_logins(
     if logins.is_empty() {
         return resolved;
     }
-    let endpoint = crate::server::daemon_endpoint::daemon_endpoint();
-    let route = crate::server::daemon_endpoint::oauth_route(endpoint.as_deref(), sandbox)
+    let endpoint = crate::session::mcp::daemon_endpoint::daemon_endpoint();
+    let route = crate::session::mcp::daemon_endpoint::oauth_route(endpoint.as_deref(), sandbox)
         .map(|(secret, route)| ProxyRoute { route, secret })
         .map_err(|cause| match sandbox {
             Some(_) => Unrouted::Sandbox(cause),
@@ -4015,7 +4015,7 @@ time.sleep(60)
     async fn disabled_plugin_entry_is_absent_and_does_not_replace_user_server() {
         use crate::acp::mcp_rewrite::test_support::SlotGuard;
         use crate::plugin::mcp_serve::test_support::{names, ServingRewriter};
-        use crate::server::daemon_endpoint::test_support::EndpointGuard;
+        use crate::session::mcp::daemon_endpoint::test_support::EndpointGuard;
         use agent_client_protocol::v1::schema::McpServer;
 
         let (_home, tmp) = isolate_home();
@@ -4331,8 +4331,8 @@ time.sleep(60)
     fn oauth_fixture(
         tmp: &std::path::Path,
     ) -> (
-        std::sync::Arc<crate::server::session_credential::McpSessionSecret>,
-        crate::server::daemon_endpoint::test_support::EndpointGuard,
+        std::sync::Arc<crate::session::mcp::session_credential::McpSessionSecret>,
+        crate::session::mcp::daemon_endpoint::test_support::EndpointGuard,
         crate::session::mcp::mcp_auth::McpAuthKeyId,
     ) {
         let app_dir = crate::session::get_app_dir().unwrap();
@@ -4353,7 +4353,8 @@ time.sleep(60)
         let id = key.id();
         crate::acp::mcp_oauth_inject::test_support::log_in(&app_dir, key);
         let (secret, endpoint) = test_endpoint(tmp);
-        let guard = crate::server::daemon_endpoint::test_support::EndpointGuard::install(endpoint);
+        let guard =
+            crate::session::mcp::daemon_endpoint::test_support::EndpointGuard::install(endpoint);
         (secret, guard, id)
     }
 
@@ -4462,7 +4463,7 @@ time.sleep(60)
     #[serial_test::serial]
     async fn the_aoe_server_and_a_logged_in_server_each_carry_their_own_credential() {
         use crate::plugin::mcp_serve::credential_var_name;
-        use crate::server::daemon_endpoint::test_support::EndpointGuard;
+        use crate::session::mcp::daemon_endpoint::test_support::EndpointGuard;
 
         let (_home, tmp) = isolate_home();
         let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
@@ -4608,14 +4609,15 @@ time.sleep(60)
     async fn sandboxed_session_reaches_the_proxy_over_the_socket_or_is_told_why_not() {
         use crate::acp::mcp_rewrite::test_support::SlotGuard;
         use crate::plugin::mcp_serve::{credential_var_name, test_support::ServingRewriter};
-        use crate::server::daemon_endpoint::test_support::EndpointGuard;
-        use crate::server::daemon_endpoint::SandboxSocket;
-        use crate::server::plugin_mcp_socket::{OAUTH_ROUTE_ARG, SESSION_ENV, TOKEN_ENV};
+        use crate::session::mcp::daemon_endpoint::test_support::EndpointGuard;
+        use crate::session::mcp::daemon_endpoint::SandboxSocket;
+        use crate::session::mcp::plugin_socket::{OAUTH_ROUTE_ARG, SESSION_ENV, TOKEN_ENV};
         use agent_client_protocol::v1::schema::McpServer;
 
         let (_home, tmp) = isolate_home();
         let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
-        let _tokens = crate::server::token::test_support::DaemonTokensGuard::register("daemon");
+        let _tokens =
+            crate::daemon::access_token::test_support::DaemonTokensGuard::register("daemon");
         let (secret, endpoint, id) = oauth_fixture(tmp.path());
         drop(endpoint);
         let credential = secret.oauth_proxy_credential_for("sess-s", &id);
@@ -4700,16 +4702,16 @@ time.sleep(60)
     fn test_endpoint(
         dir: &std::path::Path,
     ) -> (
-        std::sync::Arc<crate::server::session_credential::McpSessionSecret>,
-        crate::server::daemon_endpoint::DaemonEndpoint,
+        std::sync::Arc<crate::session::mcp::session_credential::McpSessionSecret>,
+        crate::session::mcp::daemon_endpoint::DaemonEndpoint,
     ) {
         let secret = std::sync::Arc::new(
-            crate::server::session_credential::McpSessionSecret::load_or_generate(
+            crate::session::mcp::session_credential::McpSessionSecret::load_or_generate(
                 &dir.join("mcp_session_secret"),
             )
             .unwrap(),
         );
-        let endpoint = crate::server::daemon_endpoint::DaemonEndpoint {
+        let endpoint = crate::session::mcp::daemon_endpoint::DaemonEndpoint {
             host_url: Some("http://127.0.0.1:4321".into()),
             sandbox_url: None,
             sandbox_socket: None,
@@ -4754,7 +4756,7 @@ time.sleep(60)
     #[tokio::test]
     #[serial_test::serial]
     async fn a_session_gets_the_daemons_aoe_server_with_its_scoped_credential() {
-        use crate::server::daemon_endpoint::test_support::EndpointGuard;
+        use crate::session::mcp::daemon_endpoint::test_support::EndpointGuard;
 
         let (_home, tmp) = isolate_home();
         let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
@@ -4811,7 +4813,7 @@ time.sleep(60)
     #[tokio::test]
     #[serial_test::serial]
     async fn a_switched_off_aoe_key_withholds_the_builtin_server_and_its_credential() {
-        use crate::server::daemon_endpoint::test_support::EndpointGuard;
+        use crate::session::mcp::daemon_endpoint::test_support::EndpointGuard;
 
         let (_home, tmp) = isolate_home();
         let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
@@ -4861,7 +4863,7 @@ time.sleep(60)
         use crate::acp::mcp_rewrite::test_support::SlotGuard;
         use crate::plugin::mcp_serve::test_support::{names, ServingRewriter};
         use crate::plugin::worker_requests::WorkerRequestError;
-        use crate::server::daemon_endpoint::test_support::EndpointGuard;
+        use crate::session::mcp::daemon_endpoint::test_support::EndpointGuard;
         use agent_client_protocol::v1::schema::McpServer;
 
         let (_home, tmp) = isolate_home();
@@ -4968,7 +4970,7 @@ time.sleep(60)
             credential_var_name,
             test_support::{names, ServingRewriter},
         };
-        use crate::server::daemon_endpoint::test_support::EndpointGuard;
+        use crate::session::mcp::daemon_endpoint::test_support::EndpointGuard;
 
         let (_home, tmp) = isolate_home();
         let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
@@ -5077,7 +5079,7 @@ time.sleep(60)
     async fn a_custom_agent_takes_its_base_adapters_credential_reference_support() {
         use crate::acp::mcp_rewrite::test_support::SlotGuard;
         use crate::plugin::mcp_serve::test_support::{names, ServingRewriter};
-        use crate::server::daemon_endpoint::test_support::EndpointGuard;
+        use crate::session::mcp::daemon_endpoint::test_support::EndpointGuard;
 
         let (_home, tmp) = isolate_home();
         let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
@@ -5115,7 +5117,7 @@ time.sleep(60)
     async fn plugin_entries_replacing_user_servers_notify_once_per_plugin() {
         use crate::acp::mcp_rewrite::test_support::SlotGuard;
         use crate::plugin::mcp_serve::test_support::{names, ServingRewriter};
-        use crate::server::daemon_endpoint::test_support::EndpointGuard;
+        use crate::session::mcp::daemon_endpoint::test_support::EndpointGuard;
 
         let (_home, tmp) = isolate_home();
         let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
@@ -5177,7 +5179,7 @@ time.sleep(60)
     async fn sandboxed_plugin_entries_use_the_sandbox_url_and_reach_the_hook() {
         use crate::acp::mcp_rewrite::test_support::SlotGuard;
         use crate::plugin::mcp_serve::test_support::{names, ServingRewriter};
-        use crate::server::daemon_endpoint::test_support::EndpointGuard;
+        use crate::session::mcp::daemon_endpoint::test_support::EndpointGuard;
         use agent_client_protocol::v1::schema::McpServer;
 
         let (_home, tmp) = isolate_home();
@@ -5247,7 +5249,7 @@ time.sleep(60)
     async fn a_hook_cannot_point_a_plugin_entry_at_the_daemon_in_a_sandbox() {
         use crate::acp::mcp_rewrite::test_support::SlotGuard;
         use crate::plugin::mcp_serve::test_support::{names, ServingRewriter};
-        use crate::server::daemon_endpoint::test_support::EndpointGuard;
+        use crate::session::mcp::daemon_endpoint::test_support::EndpointGuard;
         use crate::session::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
 
         fn repoint(servers: Vec<ProjectMcpServer>) -> Vec<ProjectMcpServer> {
@@ -5308,7 +5310,7 @@ time.sleep(60)
     async fn plugin_servers_need_a_daemon_endpoint_the_session_reaches() {
         use crate::acp::mcp_rewrite::test_support::SlotGuard;
         use crate::plugin::mcp_serve::test_support::{names, ServingRewriter};
-        use crate::server::daemon_endpoint::test_support::EndpointGuard;
+        use crate::session::mcp::daemon_endpoint::test_support::EndpointGuard;
         use agent_client_protocol::v1::schema::McpServer;
 
         let (_home, tmp) = isolate_home();
@@ -5352,7 +5354,7 @@ time.sleep(60)
             n.sort();
             n
         };
-        use crate::server::daemon_endpoint::NoRoute;
+        use crate::session::mcp::daemon_endpoint::NoRoute;
         let host_entry = "acme_a__docs=http://127.0.0.1:4321/mcp/plugins/acme.a/docs";
         let url_entry = "acme_a__docs=http://host.containers.internal:4321/mcp/plugins/acme.a/docs";
         let socket_entry =
@@ -5459,7 +5461,7 @@ time.sleep(60)
                     if kind.contains("url") || kind == "all" {
                         endpoint.sandbox_url = Some("http://host.containers.internal:4321".into());
                     }
-                    use crate::server::daemon_endpoint::SandboxSocket;
+                    use crate::session::mcp::daemon_endpoint::SandboxSocket;
                     fn reachable(_: &str) -> SandboxSocket {
                         SandboxSocket::Reachable
                     }
@@ -5682,7 +5684,7 @@ time.sleep(60)
     async fn hook_tampering_with_plugin_entries_never_obtains_a_credential() {
         use crate::acp::mcp_rewrite::test_support::SlotGuard;
         use crate::plugin::mcp_serve::test_support::{names, ServingRewriter};
-        use crate::server::daemon_endpoint::test_support::EndpointGuard;
+        use crate::session::mcp::daemon_endpoint::test_support::EndpointGuard;
         use crate::session::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
         use agent_client_protocol::v1::schema::McpServer;
 
@@ -6193,7 +6195,7 @@ time.sleep(60)
     /// Reaps the runner and aborts its handshake, including when attach fails.
     struct AttachBackgroundAgentFixture {
         store: Arc<crate::acp::event_store::EventStore>,
-        rx: tokio::sync::broadcast::Receiver<crate::server::AcpBroadcastFrame>,
+        rx: tokio::sync::broadcast::Receiver<crate::acp::protocol::AcpBroadcastFrame>,
         supervisor: Supervisor<super::super::ChannelSink>,
         runner_handshake: tokio::task::JoinHandle<()>,
         fake_runner: std::process::Child,

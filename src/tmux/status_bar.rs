@@ -3,7 +3,7 @@
 use anyhow::Result;
 use ratatui::style::Color;
 
-use crate::tui::styles::Theme;
+use crate::theme::Theme;
 
 /// Information about a sandboxed session for status bar display.
 pub struct SandboxDisplay {
@@ -170,7 +170,7 @@ pub fn apply_all_tmux_options(
     profile: &str,
 ) {
     use crate::session::config::{resolve_tmux_setting, TmuxSetting, TmuxSettingAction};
-    use crate::tui::styles::load_theme;
+    use crate::theme::load_theme;
 
     let config = crate::tmux::tmux_option_config(profile);
 
@@ -284,7 +284,7 @@ fn get_session_option(session_name: &str, option: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::styles::{builtin_theme_names, load_theme};
+    use crate::theme::{builtin_theme_names, load_theme};
 
     #[test]
     fn test_color_to_tmux_rgb() {
