@@ -55,6 +55,12 @@ jobs:
           set -euo pipefail
           python3 scripts/check-no-nul-in-source.py --self-test
           python3 scripts/check-no-nul-in-source.py
+      # #4504: core becomes its own crate once it stops using server, tui and cli.
+      - name: Check core gains no reference to server, tui or cli
+        run: |
+          set -euo pipefail
+          python3 scripts/check-core-references.py --self-test
+          python3 scripts/check-core-references.py
       # Self-tests for scripts other workflows rely on.
       - run: node --test .github/scripts/cancel-obsolete-queue-runs.test.cjs .github/scripts/macos-gate.test.cjs .github/scripts/macos-runner.test.cjs .github/scripts/change-gate.test.cjs .github/scripts/self-merge-guard.test.cjs
       - run: scripts/verify-shared-target.sh --self-test
