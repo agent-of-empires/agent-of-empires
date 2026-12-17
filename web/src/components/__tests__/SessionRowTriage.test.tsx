@@ -28,12 +28,12 @@ afterEach(() => {
 
 describe("SessionRow subagents", () => {
   it("lists the newest subagents as display-only rows with their state", () => {
-    const subagents = Array.from({ length: 6 }, (_, i) => ({
-      id: `c${i}`,
-      title: `Child ${i}`,
-      state: i === 5 ? ("running" as const) : ("idle" as const),
+    const subagents = Array.from({ length: 5 }, (_, i) => ({
+      id: `c${i + 1}`,
+      title: `Child ${i + 1}`,
+      state: i === 4 ? ("running" as const) : ("idle" as const),
     }));
-    renderRow(ws({ subagents }));
+    renderRow(ws({ subagents, subagents_total: 6 }));
     const rows = screen.getAllByTestId("sidebar-subagent-row");
     expect(rows.map((r) => r.textContent)).toEqual([
       "○Child 1, idle",

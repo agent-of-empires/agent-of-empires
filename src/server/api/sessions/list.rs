@@ -115,9 +115,9 @@ pub(crate) async fn project_sessions(
                 }));
             }
             if structured_live {
-                session.subagents = state
-                    .acp_event_store
-                    .latest_subagents(&inst.id)
+                let (newest, total) = state.acp_event_store.latest_subagents(&inst.id);
+                session.subagents_total = total;
+                session.subagents = newest
                     .into_iter()
                     .map(|child| SubagentSummary {
                         title: child
@@ -1528,6 +1528,7 @@ mod workspace_ordering_tests {
             monitor_active: false,
             monitor_description: None,
             subagents: Vec::new(),
+            subagents_total: 0,
             urgent: false,
             pinned_at: None,
             archived_at: None,

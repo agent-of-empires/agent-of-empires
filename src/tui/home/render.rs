@@ -26,14 +26,11 @@ use crate::tui::components::{
 use crate::tui::responsive;
 use crate::tui::styles::{has_min_contrast, Theme};
 
-const MAX_SUBAGENT_ROWS: usize = 5;
-
-/// The newest subagents to list (the roster is oldest first) and how many are left out.
+/// The subagents to list (the daemon sends the newest, oldest first) and how many are left out.
 fn subagent_window(
-    subagents: &[crate::daemon::SubagentSummary],
+    (subagents, total): &(Vec<crate::daemon::SubagentSummary>, usize),
 ) -> (&[crate::daemon::SubagentSummary], usize) {
-    let hidden = subagents.len().saturating_sub(MAX_SUBAGENT_ROWS);
-    (&subagents[hidden..], hidden)
+    (subagents, total.saturating_sub(subagents.len()))
 }
 
 /// Derive a frame offset from a session's creation timestamp so that
@@ -2087,7 +2084,7 @@ impl HomeView {
             .collect()
     }
 
-    /// The newest subagents under a session row, then "+N earlier". Display-only.
+    /// The subagents under a session row, then "+N earlier". Display-only.
     fn subagent_lines(
         &self,
         id: &str,

@@ -158,6 +158,8 @@ export interface SessionResponse {
   monitor_description?: string;
   /** The structured Session's subagents, oldest first; absent when none. */
   subagents?: SubagentSummary[];
+  /** How many subagents the Session has announced; `subagents` lists the newest. */
+  subagents_total?: number;
   /** One-line explanation when a lifecycle action took a non-default path,
    *  e.g. a start that fell back to a fresh conversation because the stored
    *  one could not be resumed. Present only on the start/ensure responses

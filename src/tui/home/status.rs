@@ -1056,10 +1056,12 @@ impl HomeView {
             || row.subagents.is_empty()
         {
             changed |= self.structured_subagents.remove(&row.id).is_some();
-        } else if self.structured_subagents.get(&row.id) != Some(&row.subagents) {
-            self.structured_subagents
-                .insert(row.id.clone(), row.subagents.clone());
-            changed = true;
+        } else {
+            let entry = (row.subagents.clone(), row.subagents_total);
+            if self.structured_subagents.get(&row.id) != Some(&entry) {
+                self.structured_subagents.insert(row.id.clone(), entry);
+                changed = true;
+            }
         }
         changed
     }

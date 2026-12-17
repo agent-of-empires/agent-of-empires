@@ -285,16 +285,14 @@ function PlanProgressMini({ summary }: { summary: NonNullable<SessionResponse["p
   );
 }
 
-const MAX_SUBAGENT_ROWS = 5;
 const SUBAGENT_GLYPH = { running: "●", requires_action: "!", idle: "○", unknown: "·" } as const;
 
 /** The newest subagents as display-only rows; the Session row stays the only control. */
-function SubagentRows({ subagents }: { subagents: SubagentSummary[] }) {
-  const shown = subagents.slice(-MAX_SUBAGENT_ROWS);
-  const hidden = subagents.length - shown.length;
+function SubagentRows({ subagents, total }: { subagents: SubagentSummary[]; total: number }) {
+  const hidden = Math.max(0, total - subagents.length);
   return (
     <div className="mt-0.5 ml-3 border-l border-surface-700/50 pl-2" data-testid="sidebar-subagent-rows">
-      {shown.map((child) => (
+      {subagents.map((child) => (
         <span
           key={child.id}
           data-testid="sidebar-subagent-row"
@@ -324,7 +322,9 @@ export function RowSubRows({ first }: { first: SessionResponse | undefined }) {
     <>
       <PluginRowLine sessionId={first.id} />
       {showPlan && <PlanProgressMini summary={plan} />}
-      {first.subagents && first.subagents.length > 0 && <SubagentRows subagents={first.subagents} />}
+      {first.subagents && first.subagents.length > 0 && (
+        <SubagentRows subagents={first.subagents} total={first.subagents_total ?? first.subagents.length} />
+      )}
       {(first.workspace_repos?.length ?? 0) > 1 && (
         <span
           className="mt-0.5 flex flex-wrap gap-1 text-[10px] md:text-meta font-mono text-text-secondary"

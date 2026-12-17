@@ -159,19 +159,31 @@ const OPEN_SUBAGENTS_SQL: &str = "SELECT latest.event_json
            IN ('running', 'requires_action')
      ORDER BY latest.seq ASC";
 
-/// Each subagent's latest snapshot, ordered by its first announcement, after
-/// the last `AgentSwitched`.
-const LATEST_SUBAGENTS_SQL: &str = "SELECT e.event_json
-     FROM (SELECT MIN(seq) AS first, MAX(seq) AS last
-           FROM acp_events
-           WHERE session_id = ?1
-             AND discriminant = 'SubagentUpdated'
-             AND seq > COALESCE((SELECT MAX(seq) FROM acp_events
-                                 WHERE session_id = ?1
-                                   AND discriminant = 'AgentSwitched'), 0)
-           GROUP BY json_extract(event_json, '$.SubagentUpdated.subagent.session_id')) AS g
-     JOIN acp_events e ON e.session_id = ?1 AND e.seq = g.last
-     ORDER BY g.first ASC";
+/// The newest five subagents' latest snapshots, ordered by first announcement
+/// (oldest first), after the last `AgentSwitched`.
+const LATEST_SUBAGENTS_SQL: &str = "SELECT event_json FROM (
+       SELECT e.event_json AS event_json, g.first AS first
+       FROM (SELECT MIN(seq) AS first, MAX(seq) AS last
+             FROM acp_events
+             WHERE session_id = ?1
+               AND discriminant = 'SubagentUpdated'
+               AND seq > COALESCE((SELECT MAX(seq) FROM acp_events
+                                   WHERE session_id = ?1
+                                     AND discriminant = 'AgentSwitched'), 0)
+             GROUP BY json_extract(event_json, '$.SubagentUpdated.subagent.session_id')) AS g
+       JOIN acp_events e ON e.session_id = ?1 AND e.seq = g.last
+       ORDER BY g.first DESC LIMIT 5)
+     ORDER BY first ASC";
+
+/// How many subagents the session has announced since the last `AgentSwitched`.
+const SUBAGENT_COUNT_SQL: &str = "SELECT COUNT(DISTINCT
+            json_extract(event_json, '$.SubagentUpdated.subagent.session_id'))
+     FROM acp_events
+     WHERE session_id = ?1
+       AND discriminant = 'SubagentUpdated'
+       AND seq > COALESCE((SELECT MAX(seq) FROM acp_events
+                           WHERE session_id = ?1
+                             AND discriminant = 'AgentSwitched'), 0)";
 
 /// The agents of workflow run `run_id` the log has launched, and those of
 /// them it has completed.
@@ -534,22 +546,28 @@ impl EventStore {
         .collect()
     }
 
-    /// Every subagent's latest snapshot, for the session list.
-    pub fn latest_subagents(&self, session_id: &str) -> Vec<SubagentRecord> {
-        query_strings(
-            &self.conn(),
-            LATEST_SUBAGENTS_SQL,
-            "latest_subagents",
+    /// The newest five subagents' latest snapshots, oldest first, and how many
+    /// the session has announced, for the session list.
+    pub fn latest_subagents(&self, session_id: &str) -> (Vec<SubagentRecord>, usize) {
+        let conn = self.conn();
+        let newest = query_strings(&conn, LATEST_SUBAGENTS_SQL, "latest_subagents", session_id)
+            .iter()
+            .filter_map(
+                |json| match decode_logged(json, session_id, "latest_subagents")? {
+                    Event::SubagentUpdated { subagent, .. } => Some(subagent),
+                    _ => None,
+                },
+            )
+            .collect();
+        let total = logged(
+            conn.query_row(SUBAGENT_COUNT_SQL, params![session_id], |row| {
+                row.get::<_, i64>(0)
+            }),
+            "subagent_count",
             session_id,
         )
-        .iter()
-        .filter_map(
-            |json| match decode_logged(json, session_id, "latest_subagents")? {
-                Event::SubagentUpdated { subagent, .. } => Some(subagent),
-                _ => None,
-            },
-        )
-        .collect()
+        .unwrap_or(0);
+        (newest, total as usize)
     }
 
     /// `None` when the query failed.
@@ -1289,7 +1307,8 @@ mod tests {
         }
     }
 
-    /// A later update to the oldest child does not move it after newer ones.
+    /// A later update to an older child does not move it after newer ones, and
+    /// only the newest five come back with the total.
     #[test]
     fn latest_subagents_stay_in_announcement_order() {
         use crate::acp::state::SubagentState;
@@ -1313,11 +1332,11 @@ mod tests {
         };
         let ids = ["a", "b", "c", "d", "e", "f"];
         let announced = ids.iter().map(|id| child(id, SubagentState::Running));
-        let events = announced.chain([child("a", SubagentState::Idle)]);
+        let events = announced.chain([child("b", SubagentState::Idle)]);
         record_from(&store, "s", 1, events);
-        let latest = store.latest_subagents("s");
+        let (latest, total) = store.latest_subagents("s");
         let got: Vec<_> = latest.iter().map(|c| c.session_id.as_str()).collect();
-        assert_eq!(got, ids);
+        assert_eq!((got, total), (vec!["b", "c", "d", "e", "f"], 6));
         assert_eq!(latest[0].state, SubagentState::Idle);
     }
 
