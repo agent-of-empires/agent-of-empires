@@ -344,6 +344,11 @@ describe("updates", () => {
     await waitFor(() => expect(api.applyPluginUpdate).toHaveBeenCalledWith("example.plugin", "treeC||community"));
     await screen.findByTestId("plugin-job-modal");
   });
+
+  it("surfaces a preview error inline", async () => {
+    await openReview({ kind: "error", message: "no published release" });
+    expect(await screen.findByText("no published release")).toBeTruthy();
+  });
 });
 
 describe("marketplace", () => {

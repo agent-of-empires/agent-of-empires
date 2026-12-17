@@ -562,3 +562,37 @@ describe("background agents from reduced_state (#6787)", () => {
     ]);
   });
 });
+
+describe("context-window latch (upstream claude-agent-acp #596)", () => {
+  const modelIs = (current_value: string): AcpEvent => ({
+    ConfigOptionsUpdated: {
+      options: [
+        {
+          id: "model",
+          name: "Model",
+          category: "model",
+          current_value,
+          options: [],
+        },
+      ],
+    },
+  });
+
+  it("keeps the largest window through a 200k downgrade", () => {
+    const state = fold(emptyAcpState(), usage(10_000, undefined, 200_000), usage(20_000, undefined, 1_000_000));
+    expect(fold(state, usage(30_000, undefined, 200_000)).sessionUsage).toMatchObject({
+      size: 1_000_000,
+      used: 30_000,
+    });
+  });
+
+  it.each<[string, AcpEvent[]]>([
+    ["a context boundary", ["SessionCleared"]],
+    ["a model change", [modelIs("haiku")]],
+  ])("resets on %s", (_name, boundary) => {
+    let state = fold(emptyAcpState(), modelIs("sonnet"), usage(20_000, undefined, 1_000_000), ...boundary);
+    expect(state.sessionUsage).toBeNull();
+    state = fold(state, usage(5_000, undefined, 200_000));
+    expect(state.sessionUsage?.size).toBe(200_000);
+  });
+});

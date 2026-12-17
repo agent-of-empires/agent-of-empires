@@ -123,6 +123,20 @@ describe("first-run hint", () => {
     expect(screen.queryByTestId("suggestions-hint")).toBeNull();
     expect(api.discoverPlugins).not.toHaveBeenCalled();
   });
+
+  it("shows a banner when discovery fails and recovers on retry", async () => {
+    api.discoverPlugins.mockResolvedValueOnce({
+      kind: "error",
+      message:
+        "GitHub API rate limit exceeded.\nWait for the limit to reset (see the X-RateLimit-Reset header) and retry.",
+    });
+    renderHint();
+    const banner = await screen.findByTestId("suggestions-hint-error");
+    expect(banner.textContent).toContain("GitHub is rate limiting requests. Try again in a few minutes.");
+    expect(banner.textContent).not.toContain("X-RateLimit");
+    fireEvent.click(screen.getByText("Try again"));
+    expect(await screen.findByTestId("suggestions-hint")).toBeTruthy();
+  });
 });
 
 describe("setup sheet", () => {
@@ -215,5 +229,22 @@ describe("setup sheet", () => {
     expect(await screen.findByTestId("suggestions-setup-show", {}, { timeout: 4000 })).toBeTruthy();
     expect(api.updateSuggestionPrefs).toHaveBeenCalledTimes(1);
     expect(api.updateSuggestionPrefs).toHaveBeenCalledWith({ provider_enabled: { github: true } });
+  });
+
+  it("says when turning the installed provider on fails, and Retry tries again", async () => {
+    await openSheet();
+    await approveInstall();
+    api.updateSuggestionPrefs.mockResolvedValue({ ok: false, error: "read-only", stale: false });
+    api.fetchSuggestions.mockResolvedValue(snapshot([provider({ status: "pending", enabled: false })]));
+    fireEvent.click(await screen.findByText("close-job"));
+
+    expect((await screen.findByTestId("suggestions-setup-enable-error")).textContent).toBe(
+      "Couldn't turn on GitHub: read-only",
+    );
+    expect(screen.queryByTestId("suggestions-setup-waiting")).toBeNull();
+    api.updateSuggestionPrefs.mockResolvedValue({ ok: true, data: undefined });
+    fireEvent.click(screen.getByTestId("suggestions-setup-retry"));
+    await waitFor(() => expect(screen.queryByTestId("suggestions-setup-enable-error")).toBeNull());
+    expect(api.updateSuggestionPrefs).toHaveBeenCalledTimes(2);
   });
 });

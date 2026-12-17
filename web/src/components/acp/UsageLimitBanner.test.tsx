@@ -187,6 +187,19 @@ describe("UsageLimitSection", () => {
     return { onPrefill, switched, limit, failover };
   }
 
+  it("offers Try again for a later limit after an earlier retry succeeded", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, text: async () => "" }));
+    const { limit } = mountSection();
+    const resume = () => screen.getByTestId("usage-limit-resume") as HTMLButtonElement;
+    fireEvent.click(resume());
+    await waitFor(() => expect(resume().textContent).toBe("Resume requested"));
+    limit(null);
+    // Another park with no reported reset is a new incident.
+    limit(LIMITED);
+    expect(resume().textContent).toBe("Try again");
+    expect(resume().disabled).toBe(false);
+  });
+
   it.each([
     ["limited", LIMITED, "usage-limit-failover"],
     ["not limited", null, "switch-account-status"],

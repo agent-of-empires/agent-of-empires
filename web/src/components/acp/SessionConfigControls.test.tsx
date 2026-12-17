@@ -223,4 +223,13 @@ describe("model default", () => {
       ),
     );
   });
+
+  it("is reached with the arrow keys", async () => {
+    await mountWithDefault({ model: null, pinned: false });
+    // Up from the current model wraps to the last item, the default row, and Down wraps back.
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "ArrowUp" });
+    expect(document.activeElement).toBe(item());
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "ArrowDown" });
+    expect(document.activeElement).toBe(screen.getByRole("menuitem", { name: /Claude Opus 4.7/ }));
+  });
 });

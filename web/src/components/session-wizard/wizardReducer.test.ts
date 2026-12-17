@@ -135,6 +135,23 @@ describe("acp.structured_view_agents", () => {
   });
 });
 
+describe("leaving an import under structured_view off", () => {
+  // An import deliberately holds structured while the toggle is hidden; ending it must not leak that.
+  it.each([
+    ["another project", set("path", "/other")],
+    ["Scratch", set("scratch", true)],
+  ])("clears the structured choice when moving to %s", (_, edit) => {
+    const importing = makeState({
+      importAcpSessionId: "abc",
+      useStructuredView: true,
+      structuredViewOffered: false,
+    });
+    const next = reducer(importing, edit);
+    expect(next.data.importAcpSessionId).toBe("");
+    expect(next.data.useStructuredView).toBe(false);
+  });
+});
+
 describe("SET_FIELD mutual exclusion", () => {
   it("switching agent drops the previous agent's seeded model and effort", () => {
     const seeded = makeState({ tool: "pi", agentModel: "p/m", agentEffort: "high" });
@@ -306,5 +323,17 @@ describe("SEED_PROJECT_OVERRIDES agent", () => {
     );
     expect(seeded.data).toMatchObject({ tool: "claude", agentModel: "opus", agentEffort: "high" });
     expect(reducer(seeded, seed("codex")).data).toMatchObject({ agentModel: "", agentEffort: "" });
+  });
+
+  it("drops the project's agent when leaving it for scratch", () => {
+    const project = run(makeState({ path: "/repo" }), defaults({ tool: "claude" }), seed("codex"));
+    expect(project.data.tool).toBe("codex");
+    expect(reducer(project, set("scratch", true)).data).toMatchObject({
+      projectToolOverride: undefined,
+      tool: "claude",
+    });
+    // A hand-picked agent is not the project's to drop.
+    const picked = reducer(project, set("tool", "opencode"));
+    expect(reducer(picked, set("scratch", true)).data.tool).toBe("opencode");
   });
 });

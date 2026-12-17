@@ -101,6 +101,27 @@ describe("QueuedPromptsStrip", () => {
     expect(screen.getAllByTestId("queued-send-now")).toHaveLength(1);
   });
 
+  it("bounds expanded Clear when a full Daemon queue has a local backlog", () => {
+    const saved = Array.from({ length: 100 }, (_, i) => mk(`saved-${i}`, "saved"));
+    const waiting = Array.from({ length: 101 }, (_, i) => ({
+      ...mk(`waiting-${i}`, "waiting"),
+      pending: true,
+      waiting: true,
+    }));
+    const rows = [...saved, ...waiting];
+    const onClear = vi.fn();
+    const { setRows } = renderWithProfile("claude", rows, { onClear });
+    fireEvent.click(screen.getByText("Show 199 more"));
+    fireEvent.click(screen.getByText("Clear first 200"));
+    const first = rows.slice(0, 200);
+    expect(onClear).toHaveBeenCalledExactlyOnceWith(first.map((q) => q.id));
+
+    onClear.mockClear();
+    setRows(first);
+    fireEvent.click(screen.getByText("Clear all"));
+    expect(onClear).toHaveBeenCalledExactlyOnceWith(first.map((q) => q.id));
+  });
+
   // A message row and a solo command row side by side, as the Daemon would queue them.
   it.each<[string, QueuedReason["action"], QueuedReason["soloAction"], [string, string], [string, string]]>([
     [

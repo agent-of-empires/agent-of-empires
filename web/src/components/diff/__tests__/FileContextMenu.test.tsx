@@ -65,6 +65,18 @@ describe("FileContextMenu", () => {
     expect(toast.error).not.toHaveBeenCalled();
   });
 
+  it.each([
+    [true, "info", "Copied src/app/foo.rs"],
+    [false, "error", "Couldn't copy path to clipboard"],
+  ] as const)("falls back to execCommand in an insecure context (succeeds=%s)", async (ok, kind, message) => {
+    const { execCommand, toast } = stubClipboard(false, ok);
+    openMenu();
+    await clickCopy();
+    expect(execCommand).toHaveBeenCalledWith("copy");
+    expect(toast[kind]).toHaveBeenCalledWith(message);
+    expect(toast[kind === "info" ? "error" : "info"]).not.toHaveBeenCalled();
+  });
+
   it("opens the file's URL in a new tab", async () => {
     const tab = stubTab();
     const png = new Response("png", { headers: { "Content-Type": "image/png" } });

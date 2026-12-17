@@ -267,6 +267,26 @@ describe("ApprovalCard option lists", () => {
       });
       expect(onResolve).toHaveBeenCalledExactlyOnceWith("Allow", "logs");
     });
+
+    it("answers from the keyboard with the held option, and an early release cancels", () => {
+      const onResolve = destructive();
+      const logs = option("Delete only logs");
+      fireEvent.keyDown(logs, { key: " " });
+      act(() => {
+        vi.advanceTimersByTime(400);
+      });
+      expect(fill(logs)).toBeCloseTo(0.49, 1);
+      fireEvent.keyUp(logs, { key: " " });
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(onResolve).not.toHaveBeenCalled();
+      fireEvent.keyDown(logs, { key: "Enter" });
+      act(() => {
+        vi.advanceTimersByTime(800);
+      });
+      expect(onResolve).toHaveBeenCalledExactlyOnceWith("Allow", "logs");
+    });
   });
 });
 

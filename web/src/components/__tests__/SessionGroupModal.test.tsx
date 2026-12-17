@@ -73,4 +73,18 @@ describe("SessionGroupModal", () => {
     fireEvent.change(input, { target: { value: "again" } });
     expect(errorText()).toBeUndefined();
   });
+
+  it("closes without saving via Cancel, Escape, and the backdrop but not the panel", () => {
+    const { cancelBtn, input, onClose, onSave } = setup();
+    fireEvent.click(cancelBtn);
+    // The first Escape closes the open list, the second the dialog.
+    fireEvent.keyDown(input, { key: "Escape" });
+    fireEvent.keyDown(input, { key: "Escape" });
+    const backdrop = screen.getByTestId("session-group-modal");
+    fireEvent.click(backdrop.firstElementChild!);
+    expect(onClose).toHaveBeenCalledTimes(2);
+    fireEvent.click(backdrop);
+    expect(onClose).toHaveBeenCalledTimes(3);
+    expect(onSave).not.toHaveBeenCalled();
+  });
 });

@@ -40,4 +40,14 @@ describe("MobileRightPanelPicker", () => {
     fireEvent.click(row);
     expect(onPickShell).toHaveBeenCalledWith(shell);
   });
+
+  it("closes on backdrop click and on Escape only", () => {
+    const { onClose } = setup();
+    fireEvent.keyDown(window, { key: "Enter" });
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByTestId("mobile-right-panel-picker-backdrop"));
+    expect(onClose).toHaveBeenCalledTimes(2);
+  });
 });

@@ -140,6 +140,18 @@ describe("SwitchViewDialog to terminal", () => {
     });
   });
 
+  it("shows the check failure in the dialog when the plan changed and the new check fails", async () => {
+    const { confirm, onSwitched } = await setupTerminal();
+    await waitFor(() => expect(confirm.disabled).toBe(false));
+    fetchSpy.mockResolvedValueOnce(new Response("", { status: 409, headers: { "AoE-Error-Code": "plan_changed" } }));
+    fetchSpy.mockResolvedValueOnce(new Response("Session is gone", { status: 409 }));
+    fireEvent.click(confirm);
+    expect((await screen.findByRole("alert")).textContent).toContain("Session is gone");
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(confirm.disabled).toBe(true);
+    expect(onSwitched).not.toHaveBeenCalled();
+  });
+
   it("stays open and shows the server message when the switch fails, then allows a retry", async () => {
     const { confirm, onSwitched, onCancel } = await setupTerminal();
     await waitFor(() => expect(confirm.disabled).toBe(false));

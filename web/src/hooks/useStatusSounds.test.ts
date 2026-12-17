@@ -82,6 +82,17 @@ describe("useStatusSounds", () => {
     await expectOnlyProbeSounds([at("a", "Waiting")], ["waiting"]);
   });
 
+  it("replays a cue that arrived before the refreshed list, without waiting for another poll", async () => {
+    mount([at("a", "Running")]);
+    // The reconnect snapshot is still in flight, so the list still shows the stale status.
+    act(() => view.result.current.onSoundDue("a", "idle"));
+    await step([at("a", "Idle")]);
+    await vi.waitFor(() => expect(playedSounds()).toHaveLength(1));
+    await step([at("a", "Idle")]);
+    await step([at("a", "Idle")]);
+    await expectOnlyProbeSounds([at("a", "Idle")], ["idle"]);
+  });
+
   it("plays after the dwell when the session list keeps its identity across polls", async () => {
     mount([at("a", "Running")]);
     const waiting = [at("a", "Waiting")];

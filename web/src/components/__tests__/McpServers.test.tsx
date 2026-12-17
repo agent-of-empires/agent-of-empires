@@ -83,6 +83,16 @@ describe("McpServers conflict resolution", () => {
       await waitFor(() => expect(screen.queryByLabelText("resolve fs")).toBeNull());
     },
   );
+
+  it.each([
+    ["stale", /already resolved by another surface/],
+    ["error", /Could not resolve "fs"/],
+  ] as [McpResolveResult, RegExp][])("a %s result shows its notice", async (result, notice) => {
+    resolveMcpConflict.mockResolvedValue(result);
+    const dialog = await openConflictModal();
+    fireEvent.click(within(dialog).getByText("Keep AoE version"));
+    expect(await screen.findByText(notice)).toBeTruthy();
+  });
 });
 
 describe("McpServers keep / drop", () => {

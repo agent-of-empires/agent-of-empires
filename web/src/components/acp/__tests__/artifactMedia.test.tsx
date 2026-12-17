@@ -46,6 +46,16 @@ describe("openInNewTab", () => {
     expect(tab.close).not.toHaveBeenCalled();
   });
 
+  it("closes the pre-opened tab when the fetch fails", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 500 }));
+    const tab = { location: { href: "" }, close: vi.fn() };
+    const open = vi.fn(() => tab);
+    vi.stubGlobal("open", open);
+    await openInNewTab(URL_ANY);
+    expect(tab.close).toHaveBeenCalled();
+    expect(tab.location.href).toBe("");
+  });
+
   it.each([
     ["the given name", "report.html", "report.html"],
     ["the URL's file name", undefined, "status page.html"],
