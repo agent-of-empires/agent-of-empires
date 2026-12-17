@@ -3,15 +3,16 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
-import type { PluginPage } from "../../../lib/api";
+import type { PluginPage, PluginUiEntry } from "../../../lib/api";
 import { PluginPageDrawerRows, PluginPageSidebarRows } from "../PluginPageButtons";
 import { TopBarPluginStrip } from "../TopBarPluginStrip";
 
 const h = vi.hoisted(() => ({
   pages: null as PluginPage[] | null,
+  entries: [] as PluginUiEntry[],
   navigate: vi.fn(),
 }));
-vi.mock("../../../lib/pluginUiContext", () => ({ usePluginPages: () => h.pages, usePluginUiEntries: () => [] }));
+vi.mock("../../../lib/pluginUiContext", () => ({ usePluginPages: () => h.pages, usePluginUiEntries: () => h.entries }));
 vi.mock("../../../lib/sessionRoute", () => ({ requestNavigate: (path: string) => h.navigate(path) }));
 
 const page = (id: string, title: string, placement?: PluginPage["placement"]): PluginPage => ({
@@ -24,7 +25,10 @@ const page = (id: string, title: string, placement?: PluginPage["placement"]): P
   placement,
 });
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  h.entries = [];
+});
 
 it("renders one button per page, marks the open one, and navigates on click", () => {
   h.pages = [page("board", "Board"), page("stats", "Stats")];
@@ -104,4 +108,28 @@ it("lists only sidebar pages as sidebar rows, icon only on the compact rail, and
   expect(compact.textContent).toBe("");
   expect(compact.getAttribute("aria-current")).toBe("page");
   window.history.pushState({}, "", "/");
+});
+
+it("ends a sidebar or drawer row with its count as an accent pill, the count in the row's name", () => {
+  const desk = page("desk", "Desk", "sidebar");
+  h.pages = [desk];
+  h.entries = [
+    { plugin_id: "acme.kit", id: "desk", slot: "page", payload: { aoe: { count: 120, label: "120 waiting" } } },
+  ];
+  render(
+    <>
+      <PluginPageSidebarRows compact={false} rowClass="row" />
+      <PluginPageDrawerRows />
+    </>,
+  );
+  const rows = screen.getAllByRole("button", { name: "Desk, 120 waiting" });
+  expect(rows).toHaveLength(2);
+  for (const row of rows) {
+    const pill = within(row).getByTestId("plugin-page-count");
+    expect(pill.textContent).toBe("99+");
+    expect(pill.getAttribute("aria-hidden")).toBe("true");
+    expect(pill.className).toContain("rounded-full");
+    expect(pill.className).toContain("bg-brand-600");
+    expect(pill.className).toContain("text-text-on-brand");
+  }
 });
