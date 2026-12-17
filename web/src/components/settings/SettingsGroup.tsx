@@ -18,8 +18,8 @@ export function SettingsGroup({
 }: {
   title: string;
   description?: ReactNode;
-  /** Set when every open row of the section needs a restart: the id of the heading's tag, which the rows leave off
-   *  and are described by. */
+  /** Set when most open rows of the section need a restart: the id of the heading's tag, which those rows leave off
+   *  and are described by; the rest say "Applies now". */
   restartId?: string;
   testId?: string;
   children: ReactNode;

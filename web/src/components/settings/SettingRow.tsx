@@ -39,8 +39,8 @@ export function SettingRow({
   group?: boolean;
   /** A line under the summary that describes the control too, such as a preview of its value. */
   note?: ReactNode;
-  /** The id of the "Needs restart" tag on the section or page heading above; a row that needs a restart is
-   *  described by it instead of showing its own. */
+  /** The id of the "Needs restart" tag on the section heading above; a row that needs a restart is described by
+   *  it instead of showing its own, and one that doesn't says "Applies now". */
   restartAbove?: string;
   children: (row: RowLabel) => ReactNode;
 }) {
