@@ -397,7 +397,6 @@ pub fn command_name(command: &Commands) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::telemetry::CLI_COMMAND_NAMES;
     use clap::Parser;
 
     #[test]

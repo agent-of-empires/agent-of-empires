@@ -1529,7 +1529,6 @@ pub async fn delete_suggestion_mapping(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aoe_plugin_api::{SuggestionSource, SuggestionsSpec};
 
     #[test]
     fn a_worktree_preset_creates_its_branch() {
