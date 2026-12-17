@@ -24,6 +24,7 @@ import { reportError } from "../lib/toastBus";
 import type { SessionResponse } from "../lib/types";
 import { cacheGet, cacheSet, loadPersistedState } from "./acpSession/stateCache";
 import { ACP_DIAL_TIMEOUT_MS, ACP_MAX_RETRIES, ACP_WS_STALE_MS, acpRetryDelayMs } from "./acpSession/useAcpConnection";
+import { RESUME_HIDDEN_MIN_MS } from "./domEvents";
 import {
   FakeWebSocket,
   flushAsync,
@@ -67,6 +68,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  Reflect.deleteProperty(document, "visibilityState");
   vi.useRealTimers();
   vi.unstubAllGlobals();
   clearAcpCache();
@@ -180,6 +182,44 @@ describe("reconnect (#1130)", () => {
     await act(() => vi.advanceTimersByTimeAsync(acpRetryDelayMs(1)));
     await flushAsync();
     expect(sockets).toHaveLength(2);
+  });
+
+  it.each([
+    ["OPEN", true],
+    ["CONNECTING", false],
+  ])("redials a socket still %s when the page returns from a long hide", async (_state, openFirst) => {
+    if (openFirst) await openSession("sess-resume-open");
+    else {
+      render("sess-resume-connecting");
+      await flushAsync();
+    }
+    const before = sockets.length;
+    const first = lastSocket();
+    act(() => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+      document.dispatchEvent(new Event("visibilitychange"));
+      vi.advanceTimersByTime(RESUME_HIDDEN_MIN_MS);
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await flushAsync();
+    expect(first.readyState).toBe(FakeWebSocket.CLOSED);
+    expect(sockets.length).toBe(before + 1);
+  });
+
+  it("keeps an OPEN socket through a short hide", async () => {
+    await openSession("sess-resume-short");
+    const first = lastSocket();
+    act(() => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+      document.dispatchEvent(new Event("visibilitychange"));
+      vi.advanceTimersByTime(RESUME_HIDDEN_MIN_MS - 1);
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await flushAsync();
+    expect(first.readyState).toBe(FakeWebSocket.OPEN);
+    expect(sockets).toHaveLength(1);
   });
 
   it("does not show a stale retry count while redialing after resume", async () => {

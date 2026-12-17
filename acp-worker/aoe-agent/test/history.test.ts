@@ -127,6 +127,37 @@ test("elides the output of older tool steps and keeps the recent ones", () => {
   );
 });
 
+test("elides old tool output after a legacy text assistant message", () => {
+  const tool = (id: string, body: string) => ({
+    role: "tool",
+    content: [
+      {
+        type: "tool-result" as const,
+        toolCallId: id,
+        toolName: "Read",
+        output: { type: "json" as const, value: { content: body } },
+      },
+    ],
+  });
+  const bounded = elideOldToolOutput(
+    [
+      { role: "assistant", content: "legacy" },
+      tool("old", "x"),
+      tool("recent", "y"),
+    ],
+    1,
+  );
+  assert.deepEqual(bounded[0], { role: "assistant", content: "legacy" });
+  assert.deepEqual(
+    (bounded[1].content as { output: { value: unknown } }[])[0].output.value,
+    { elided: "[elided]" },
+  );
+  assert.deepEqual(
+    (bounded[2].content as { output: { value: unknown } }[])[0].output.value,
+    { content: "y" },
+  );
+});
+
 test("drops a call the SDK marked invalid", () => {
   const messages = turnMessages([
     {
