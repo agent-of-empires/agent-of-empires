@@ -591,7 +591,7 @@ impl EventStore {
     }
 
     /// Whether folding `incoming` over the child's logged snapshot changes
-    /// nothing: the carry-over of the link, model and background flag
+    /// nothing: the carry-over of the link and background flag
     /// matches `AcpState::apply_subagent`, and `cancel_capable` only matters
     /// while the child is working.
     pub fn subagent_update_is_redundant(
@@ -623,7 +623,6 @@ impl EventStore {
                 .parent_tool_call_id
                 .clone()
                 .or_else(|| logged.parent_tool_call_id.clone()),
-            model: incoming.model.clone().or_else(|| logged.model.clone()),
             background: incoming.background || logged.background,
             cancel_capable: incoming.cancel_capable || !incoming.state.is_active(),
             runs: logged.runs,

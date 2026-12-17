@@ -1855,11 +1855,10 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
     const { at } = event.SubagentUpdated;
     const i = next.subagents.findIndex((s) => s.session_id === event.SubagentUpdated.subagent.session_id);
     const prev = next.subagents[i];
-    // A replay announces a known child without the link, model and background flag the log holds.
+    // A replay announces a known child without the link and background flag the log holds.
     const subagent: SubagentRecord = {
       ...event.SubagentUpdated.subagent,
       parent_tool_call_id: event.SubagentUpdated.subagent.parent_tool_call_id ?? prev?.parent_tool_call_id,
-      model: event.SubagentUpdated.subagent.model ?? prev?.model,
       background: event.SubagentUpdated.subagent.background || prev?.background,
     };
     const parent = subagent.parent_tool_call_id;

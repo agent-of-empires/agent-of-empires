@@ -2118,8 +2118,8 @@ impl AcpState {
     /// belongs to, so it replaces the transcript tailer's heuristics and,
     /// unlike them, may reopen an idle agent that was messaged again.
     fn apply_subagent(&mut self, mut subagent: SubagentRecord, at: Timestamp) {
-        // A replay on a new connection announces a child without the link,
-        // model and background flag the log already holds.
+        // A replay on a new connection announces a child without the link and
+        // background flag the log already holds.
         if let Some(existing) = self
             .subagents
             .iter()
@@ -2128,7 +2128,6 @@ impl AcpState {
             subagent.parent_tool_call_id = subagent
                 .parent_tool_call_id
                 .or_else(|| existing.parent_tool_call_id.clone());
-            subagent.model = subagent.model.or_else(|| existing.model.clone());
             subagent.background |= existing.background;
         }
         if let Some(tool_call_id) = subagent.parent_tool_call_id.as_deref() {
