@@ -947,6 +947,17 @@ fn validate_config_dir_var(
              launch.container_env key whose value is a normalized absolute directory"
         ),
     );
+    check(
+        !integration
+            .launch
+            .as_ref()
+            .is_some_and(|launch| launch.env.contains_key(var)),
+        format!(
+            "agent_integrations[{i}].{table}.config_dir_env_var must not also be a launch.env \
+             key; launch.env would move the directory the host writes hooks, trust and \
+             extension files under"
+        ),
+    );
 }
 
 fn profile_list_ok(values: &[String], text_ok: impl Fn(&str) -> bool) -> bool {

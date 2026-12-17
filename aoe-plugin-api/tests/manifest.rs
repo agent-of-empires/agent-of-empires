@@ -261,6 +261,19 @@ fn agent_launch_env_accepts_only_declared_template_variables() {
             "{env:?}: {errors:?}"
         );
     }
+    // launch.env would move the directory the host's hook writers resolve.
+    let errors = invalid(
+        40,
+        &agent(&format!(
+            "{HOOKS}[agent_integrations.launch.env]\nEXAMPLE_CONFIG_DIR = \"{{home}}/x\"\n"
+        )),
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("must not also be a launch.env key")),
+        "{errors:?}"
+    );
     // The key is part of schema 40, so a 39 manifest carrying it is rejected.
     assert!(!invalid(39, &manifest("STORE = \"{cwd}\"\n")).is_empty());
 
