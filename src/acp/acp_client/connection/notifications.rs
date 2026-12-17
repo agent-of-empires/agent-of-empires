@@ -466,21 +466,23 @@ impl Shared {
                 .mark_delivered(&notification.session_id, update);
         }
         let suppressing = self.suppress_history_replay.load(Ordering::Relaxed);
-        // Children the load replays died with the old adapter: only their
-        // roster rows are rebuilt. Once the load has replied, the adapter's
-        // subagent updates are live.
+        // Until the first prompt, subagent updates only rebuild the roster. A
+        // child the load replays died with the old adapter, so it is clamped
+        // until the load replies.
         if suppressing {
-            if matches!(notification.update, SessionUpdate::SubagentUpdate(_)) {
-                if self.aoe.is_loading_history() {
-                    if let (SessionUpdate::SubagentUpdate(update), true) =
-                        (notification.update, announced)
-                    {
-                        self.handle_replayed_subagent_update(notification.session_id, update)
-                            .await;
-                    }
-                    return;
+            if let SessionUpdate::SubagentUpdate(update) = notification.update {
+                if announced {
+                    let replaying = self.aoe.is_loading_history();
+                    self.handle_replayed_subagent_update(
+                        notification.session_id,
+                        update,
+                        replaying,
+                    )
+                    .await;
                 }
-            } else if from_child
+                return;
+            }
+            if from_child
                 || matches!(
                     notification.update,
                     SessionUpdate::SessionMessage(_) | SessionUpdate::SessionMessageChunk(_)

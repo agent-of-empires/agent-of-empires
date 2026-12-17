@@ -196,21 +196,35 @@ impl Shared {
         self.finish_background_report(&child).await;
     }
 
-    /// A child the load replayed died with the old adapter: it rebuilds the
-    /// roster row but arms no watchdog, cannot be cancelled, and never reads
-    /// as running. The adapter's post-load state replaces it.
+    /// Until the first prompt a subagent update only rebuilds the roster row:
+    /// no watchdog, turn or background report. With `replaying`, the load's
+    /// children died with the old adapter, so a row never reads as running or
+    /// cancellable, and one without a state is not published.
     pub(super) async fn handle_replayed_subagent_update(
         &self,
         parent: SessionId,
         update: SubagentUpdate,
+        replaying: bool,
     ) {
+        if replaying
+            && !matches!(
+                update.state,
+                MaybeUndefined::Value(
+                    StateUpdate::Running(_) | StateUpdate::RequiresAction(_) | StateUpdate::Idle(_)
+                )
+            )
+        {
+            return;
+        }
         let child = update.session_id.clone();
         self.publish_subagent(&parent, &child, |record| {
             merge_update(record, &parent, update);
-            record.cancel_capable = false;
-            if record.state.is_active() {
-                record.state = SubagentState::Idle;
-                record.stop_reason = Some("cancelled".into());
+            if replaying {
+                record.cancel_capable = false;
+                if record.state.is_active() {
+                    record.state = SubagentState::Idle;
+                    record.stop_reason = Some("cancelled".into());
+                }
             }
         })
         .await;
@@ -614,6 +628,10 @@ mod tests {
         for frame in [
             serde_json::to_value(announce("root", "running")).unwrap(),
             delegation("tool-1", "child", "find the bug"),
+            serde_json::json!({
+                "sessionId": "root",
+                "update": { "sessionUpdate": "subagent_update", "sessionId": "child" },
+            }),
             serde_json::json!({
                 "sessionId": "child",
                 "update": { "sessionUpdate": "tool_call", "toolCallId": "child-tool",
