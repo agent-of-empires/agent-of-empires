@@ -1040,5 +1040,13 @@ mod tests {
             2,
             "a failure didn't drop the client"
         );
+
+        assert!(!source.dismiss("").await);
+        source.source_with(locate).await;
+        assert_eq!(
+            located.load(Ordering::SeqCst),
+            3,
+            "a failed dismiss didn't drop the client"
+        );
     }
 }
