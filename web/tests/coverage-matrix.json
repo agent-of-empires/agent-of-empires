@@ -2842,6 +2842,18 @@
       ]
     },
     {
+      "id": "sidebar.child-sessions",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": ["src/lib/__tests__/nestChildRows.test.ts", "src/components/__tests__/WorkspaceSidebarView.test.tsx"],
+      "components": [
+        "web/src/lib/sidebarGroups.ts",
+        "web/src/components/sidebar/GroupLists.tsx",
+        "web/src/components/sidebar/filterGroups.ts"
+      ],
+      "notes": "A child Session sits indented under its parent at every level, under either grouping; it is top level when pinned or when its parent is not shown under the same header."
+    },
+    {
       "id": "sidebar.label-contrast",
       "kind": "mocked-playwright",
       "risk": "medium",

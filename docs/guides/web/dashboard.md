@@ -111,6 +111,8 @@ Each project header shows the project icon next to its name and, while collapsed
 
 **+ New group…** ends the Group by list, below a divider, under either grouping. It asks for a name (`/` nests it) and at least one Session of one profile, with the open Session checked, and creates the Group with those Sessions in it, so no Group starts empty.
 
+A child session (`aoe add -P <parent>`) sits indented under its parent, at any depth, under either grouping and every sort; children of one parent follow the current sort. It is listed at the top level instead while it is pinned, or while its parent is under another header, filtered out, snoozed, archived or trashed.
+
 Collapse state is tracked per grouping and is not shared with the TUI.
 
 **Sort by**:

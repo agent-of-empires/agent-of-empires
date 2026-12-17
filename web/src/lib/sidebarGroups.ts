@@ -1,6 +1,14 @@
 import type { ProjectInfo, RepoGroup, SessionResponse, Workspace, WorkspaceStatus } from "./types";
 import { isSessionActive } from "./session";
-import { compareNames, descending, headerTimeMs, workspaceIsListed, type HeaderTimeSort } from "./sidebarSort";
+import {
+  compareNames,
+  descending,
+  headerTimeMs,
+  workspaceIsListed,
+  workspaceIsPinned,
+  workspaceIsSunk,
+  type HeaderTimeSort,
+} from "./sidebarSort";
 import { MULTI_REPO_GROUP_ID, SCRATCH_GROUP_ID } from "../hooks/useRepoGroups";
 
 // Bucket for sessions with no `group_path`; also a localStorage collapse key.
@@ -16,6 +24,37 @@ export interface SidebarGroupCapabilities {
 export interface SidebarWorkspaceView {
   key: string;
   workspace: Workspace;
+  /** Levels below a parent Session shown in the same list; absent for a top-level row. */
+  depth?: number;
+}
+
+/** Moves each child Session's row right under its parent's, keeping `views`' order among siblings. A row whose parent
+ *  is not shown in this list stays top level, as does a pinned one, which floats to the top. */
+export function nestChildRows(views: SidebarWorkspaceView[]): SidebarWorkspaceView[] {
+  const bySession = new Map<string, SidebarWorkspaceView>();
+  for (const v of views) {
+    if (!workspaceIsSunk(v.workspace)) for (const s of v.workspace.sessions) bySession.set(s.id, v);
+  }
+  const children = new Map<SidebarWorkspaceView, SidebarWorkspaceView[]>();
+  const roots: SidebarWorkspaceView[] = [];
+  for (const v of views) {
+    const parentId = v.workspace.sessions[0]?.parent_session_id;
+    const parent = parentId ? bySession.get(parentId) : undefined;
+    if (!parent || parent === v || workspaceIsSunk(v.workspace) || workspaceIsPinned(v.workspace)) roots.push(v);
+    else children.set(parent, [...(children.get(parent) ?? []), v]);
+  }
+  const out: SidebarWorkspaceView[] = [];
+  const placed = new Set<SidebarWorkspaceView>();
+  const place = (v: SidebarWorkspaceView, depth: number) => {
+    if (placed.has(v)) return;
+    placed.add(v);
+    out.push((v.depth ?? 0) === depth ? v : { ...v, depth });
+    for (const child of children.get(v) ?? []) place(child, depth + 1);
+  };
+  for (const v of roots) place(v, 0);
+  // Only a parent cycle leaves rows unplaced; list them rather than drop them.
+  for (const v of views) place(v, 0);
+  return out;
 }
 
 export interface SidebarGroup {
@@ -199,7 +238,7 @@ export function buildSessionGroups(
       kind: "sessionGroup",
       displayName: groupDisplayName(gp),
       remoteOwnerKey: null,
-      workspaces: views,
+      workspaces: nestChildRows(views),
       status: hasActive ? "active" : "idle",
       collapsed: opts.isCollapsed(id, gp),
       capabilities: { create: "generic" },

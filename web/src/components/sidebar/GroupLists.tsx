@@ -196,13 +196,19 @@ function SortableRows({ ctx, group, drag }: { ctx: ListContext; group: SidebarGr
   return (
     <SortableContext items={live.map((v) => v.key)} strategy={verticalListSortingStrategy}>
       {live.map((v) => (
-        <SortableSessionRow
+        <div
           key={v.key}
-          {...ctx.rowProps(v)}
-          onCreateSession={ctx.onCreateSession}
-          // Pinned rows float to the top of their group, so dragging them is meaningless.
-          dragDisabled={drag.rowsDisabled || workspaceIsPinned(v.workspace)}
-        />
+          data-depth={v.depth}
+          className={v.depth ? "border-l border-surface-700" : undefined}
+          style={v.depth ? { marginLeft: `${Math.min(v.depth, 4) * 18}px` } : undefined}
+        >
+          <SortableSessionRow
+            {...ctx.rowProps(v)}
+            onCreateSession={ctx.onCreateSession}
+            // Pinned rows float to the top of their group, so dragging them is meaningless.
+            dragDisabled={drag.rowsDisabled || workspaceIsPinned(v.workspace)}
+          />
+        </div>
       ))}
     </SortableContext>
   );
