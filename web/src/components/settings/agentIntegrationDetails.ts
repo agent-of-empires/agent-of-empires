@@ -68,6 +68,17 @@ function profileDetails(profile: PluginAgentProfile): string[] {
     const quoted = labels.map((label) => JSON.stringify(label)).join(", ");
     details.push(`profile free-text options (highlighted by ${JSON.stringify(selected)}): ${quoted}`);
   }
+  const onOff = (on: boolean) => (on ? "on" : "off");
+  const execution = [
+    profile.clear_aliases?.length ? `clear aliases ${profile.clear_aliases.join(", ")}` : null,
+    profile.compact_aliases?.length ? `compact aliases ${profile.compact_aliases.join(", ")}` : null,
+    profile.clear_requires_driven_reset != null ? `driven reset ${onOff(profile.clear_requires_driven_reset)}` : null,
+    profile.yolo_mode_id != null ? `YOLO mode id ${displayAgentText(profile.yolo_mode_id)}` : null,
+    profile.legacy_mode_fallback != null ? `legacy mode fallback ${onOff(profile.legacy_mode_fallback)}` : null,
+  ].filter((part) => part !== null);
+  if (execution.length > 0) {
+    details.push(`profile execution (applies only to a featured or core plugin): ${execution.join("; ")}`);
+  }
   return details;
 }
 
