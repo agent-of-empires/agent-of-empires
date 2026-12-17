@@ -310,9 +310,9 @@ agent_detect_as = { offline-probe = "omp" }"#,
         "exit touched the unrelated window"
     );
 
-    // The status comes from the first pane. Wait until the other pane's is published, so
-    // that the next error can only come from the agent back in front.
-    h.wait_for_absent(&format!("✕ {TITLE}"), Duration::from_secs(10));
+    // The status comes from the first pane. Wait until the Daemon has read the other one,
+    // so that the next error can only come from the agent back in front.
+    wait_for_persisted_status(&h, TITLE, "unknown");
     tmux_ok(&["swap-window", "-d", "-s", agent, "-t", other]);
     tmux_ok(&["select-window", "-t", agent]);
     wait_for_persisted_status(&h, TITLE, "error");
