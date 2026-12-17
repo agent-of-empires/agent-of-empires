@@ -1225,7 +1225,7 @@ describe("sendPrompt outcomes", () => {
       return undefined;
     });
     const { result } = await openSession("sess-held-reset-replay");
-    let sending = Promise.resolve();
+    let sending: ReturnType<typeof result.current.sendPrompt> = Promise.resolve({ kind: "refused", message: "" });
     act(() => {
       sending = result.current.sendPrompt("/clear");
     });
@@ -1235,13 +1235,16 @@ describe("sendPrompt outcomes", () => {
       expect(result.current.state.queuedPrompts).toMatchObject([{ id: rows[0]!.id, text: "/clear" }]);
     });
     await flushAsync();
+    let outcome: Awaited<typeof sending> | undefined;
     const lists = () => calls.filter((call) => call.method === "GET" && call.url.endsWith("/queue")).length;
     const listed = lists();
     rows[0]!.held = true;
     await act(async () => {
       reply.resolve(json({ disposition: "replayed", outcome: "delivery_unknown" }, 202));
-      await sending;
+      outcome = await sending;
     });
+    expect(outcome).toMatchObject({ kind: "uncertain" });
+    expect(result.current.state.optimisticRows).toMatchObject([{ text: "/clear", unconfirmed: true }]);
     await waitFor(() => {
       expect(lists()).toBeGreaterThan(listed);
       expect(result.current.state.queuedPrompts).toMatchObject([{ id: rows[0]!.id, text: "/clear", held: true }]);

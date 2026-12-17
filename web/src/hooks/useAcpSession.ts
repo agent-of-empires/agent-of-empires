@@ -66,6 +66,8 @@ type PromptSendResult =
   | { kind: "queued_gone" }
   /** A replayed receipt recorded a removal, so this prompt never runs and its row never lands. */
   | { kind: "cleared" }
+  /** A replayed receipt says delivery is unknown: the row stays labelled Not confirmed. */
+  | { kind: "unconfirmed"; message: string; reason: string }
   /** No answer after the same-id retry, or a 5xx: the Daemon may have admitted it. `message` is the strip's error,
    *  `reason` the shorter one a labelled row shows; the caller raises whichever applies. */
   | { kind: "retryable_failure"; message: string | null; reason: string }
@@ -876,24 +878,19 @@ export function useAcpSession(
             refreshQueue();
             return { kind: "queued", queuedId: promptId, submissionId: promptId };
           }
-          dispatchQueueAction(sessionId, { kind: "rollback_optimistic_prompt", id: promptId });
-          const unconfirmed = body.outcome === "delivery_unknown";
-          if (unconfirmed) {
-            dispatchQueueAction(sessionId, {
-              kind: "error",
-              message: "The Daemon could not confirm delivery of this prompt.",
-            });
+          if (body.outcome === "delivery_unknown") {
+            const message = "The Daemon could not confirm delivery of this prompt.";
+            dispatchQueueAction(sessionId, { kind: "error", message });
+            refreshQueue();
+            return { kind: "unconfirmed", message, reason: "The Daemon could not confirm delivery" };
           }
+          dispatchQueueAction(sessionId, { kind: "rollback_optimistic_prompt", id: promptId });
           if (body.outcome === "cleared") {
             // The recorded receipt says the row was removed, so no turn follows.
             refreshQueue();
             return { kind: "cleared" };
           }
-          if (unconfirmed) {
-            refreshQueue();
-          } else {
-            dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id: promptId });
-          }
+          dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id: promptId });
         }
         return { kind: "dispatched" };
       } catch (e) {
@@ -947,7 +944,7 @@ export function useAcpSession(
           };
           return;
         }
-        if (result.kind === "retryable_failure") {
+        if (result.kind === "retryable_failure" || result.kind === "unconfirmed") {
           dispatchQueueAction(sessionId, {
             kind: "mark_prompt_unconfirmed",
             id: promptId,
@@ -1237,7 +1234,9 @@ export function useAcpSession(
         dispatch({ kind: "dequeue_prompt", id: prompt.id });
         const result = await dispatchPromptNow(prompt.id, prompt.text, prompt.attachments, prompt.id);
         // The daemon keeps the row until it accepts the send.
-        if (result.kind === "queued") {
+        if (result.kind === "unconfirmed") {
+          dispatch({ kind: "rollback_optimistic_prompt", id: prompt.id });
+        } else if (result.kind === "queued") {
           showServerQueued(sid, result.queuedId, prompt.text, prompt.attachments, result.submissionId);
         } else if (
           result.kind === "retryable_failure" ||
