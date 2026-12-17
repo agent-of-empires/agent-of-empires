@@ -11,12 +11,14 @@ import {
 import { requestComposerPrefill } from "../../lib/composerPrefill";
 import type { PluginUiEntry } from "../../lib/api";
 import type { PromptAttachmentInput, QueuedPrompt } from "../../lib/acpTypes";
+import { buildSkillIndex, type SkillIndex } from "../../lib/skillProvenance";
 import { Composer } from "./Composer";
 
-const { entriesRef } = vi.hoisted(() => ({
+const { skillIndexRef, entriesRef } = vi.hoisted(() => ({
+  skillIndexRef: { current: { labelsByKey: new Map<string, Set<string>>() } as SkillIndex },
   entriesRef: { current: [] as PluginUiEntry[] },
 }));
-vi.mock("../../hooks/useSkillIndex", () => ({ useSkillIndex: () => ({ labelsByKey: new Map() }) }));
+vi.mock("../../hooks/useSkillIndex", () => ({ useSkillIndex: () => skillIndexRef.current }));
 vi.mock("../../lib/pluginUiContext", () => ({
   usePluginUiEntries: () => entriesRef.current,
   usePluginUiPoke: () => vi.fn(),
@@ -76,6 +78,7 @@ function mount(props: Parameters<typeof Harness>[0] = {}) {
 beforeEach(() => {
   window.localStorage.clear();
   entriesRef.current = [];
+  skillIndexRef.current = { labelsByKey: new Map() };
   // jsdom has no matchMedia; never matching selects the desktop path.
   vi.stubGlobal(
     "matchMedia",
@@ -326,6 +329,34 @@ describe("slash command popover", () => {
     expect(textarea().value).toBe("/address-pr-comments ");
     expect(selectionChanges, "jsdom now resyncs the caret; this test no longer reproduces #3418").toBe(0);
     expect(option(/address-pr-comments/)).toHaveLength(0);
+  });
+
+  it("badges a skill-backed command and leaves a plain one unbadged", async () => {
+    skillIndexRef.current = buildSkillIndex({
+      roots: [
+        { id: "claude-user", label: "Claude", relativePath: ".claude/skills", consumers: ["claude"], legacy: false },
+      ],
+      skills: [
+        {
+          directory: "aoe-review",
+          name: "aoe-review",
+          description: "",
+          provenance: { kind: "external", root: "claude-user" },
+          provenanceLabel: "external:claude-user",
+          writable: false,
+        },
+      ],
+    });
+    const { textarea } = mount({
+      availableCommands: [
+        { name: "aoe-review", description: "Run the review skill", accepts_input: false },
+        COMMANDS[1]!,
+      ],
+    });
+    fireEvent.change(textarea(), { target: { value: "/" } });
+    await waitFor(() => expect(option(/\/aoe-review/)).toHaveLength(1));
+    expect(option(/\/aoe-review/)[0]!.textContent).toContain("Claude");
+    expect(option(/\/help/)[0]!.textContent).not.toContain("Claude");
   });
 });
 

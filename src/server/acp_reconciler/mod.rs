@@ -1126,13 +1126,18 @@ mod tests {
                 false,
             ),
             ("clear", vec![task.clone()], "/clear", false),
+            ("late-status", vec![prompt("go")], "follow up", false),
         ] {
             let mut inst = Instance::new(name, "/tmp/aoe-queue-background");
             inst.id = name.into();
             inst.view = View::Structured;
             inst.agent_name = Some("claude".into());
-            // The display stays busy even after the foreground turn ends.
-            inst.status = Status::Running;
+            // The display stays busy after the foreground turn ends, or lags behind its start (#3618).
+            inst.status = if name == "late-status" {
+                Status::Idle
+            } else {
+                Status::Running
+            };
             let state = crate::server::test_support::build_native_test_app_state(vec![inst]).await;
             let commands = state
                 .acp_supervisor

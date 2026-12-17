@@ -13,13 +13,19 @@ import {
   type ThreadMessageLike,
 } from "@assistant-ui/react";
 
+import { parseJsonObject } from "../../lib/acpArgs";
 import { writeClipboard } from "../../lib/clipboard";
 import * as openInNewTabModule from "../../lib/openInNewTab";
 import type { ActivityRow, ToolCall } from "../../lib/acpTypes";
-import { activityToThreadMessages } from "./activityMessages";
+import { activityToThreadMessages, SUBAGENT_TASK_NAME, TODO_GROUP_NAME, TOOL_GROUP_NAME } from "./activityMessages";
 import { AssistantMessage, UserMessage } from "./ThreadMessages";
 
 vi.mock("../../lib/clipboard", () => ({ writeClipboard: vi.fn().mockResolvedValue(true) }));
+
+vi.mock("../../lib/acpArgs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../lib/acpArgs")>();
+  return { ...actual, parseJsonObject: vi.fn(actual.parseJsonObject) };
+});
 
 const ATTACHMENT_URL = "/api/sessions/s1/acp/attachments/att1";
 
@@ -181,6 +187,55 @@ describe("AssistantMessage thinking", () => {
     expect(details!.textContent).toContain("PINEAPPLE-7");
     const reply = screen.getByText("Done.");
     expect(details!.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+});
+
+describe("AssistantMessage group parts", () => {
+  const at = "2026-05-12T00:00:00Z";
+  const start = (id: string, tool: Partial<ToolCall> = {}): ActivityRow => ({
+    id: `start-${id}`,
+    kind: "tool_start",
+    text: "Read",
+    at,
+    toolCallId: id,
+    tool: { id, name: "Read", kind: "read", args_preview: "{}", started_at: at, ...tool },
+  });
+  const todo = (id: string) =>
+    start(id, { name: "TodoWrite", kind: "think", args_preview: JSON.stringify({ todos: [] }) });
+  const task = start("task-1", { name: "Task", kind: "think", args_preview: '{"description":"go"}' });
+  const child = (id: string) => start(id, { parent_tool_call_id: "task-1" });
+
+  it.each<[string, string, ActivityRow[]]>([
+    ["tool group", TOOL_GROUP_NAME, [start("t1"), start("t2"), start("t3")]],
+    ["todo group", TODO_GROUP_NAME, [todo("td1"), todo("td2"), todo("td3")]],
+    ["subagent", SUBAGENT_TASK_NAME, [task, child("c1"), child("c2")]],
+    [
+      "async subagent",
+      SUBAGENT_TASK_NAME,
+      [
+        task,
+        { id: "done-task-1", kind: "tool_complete", text: "launched", at, toolCallId: "task-1", asyncSubagent: true },
+      ],
+    ],
+  ])("does not re-parse an unchanged %s payload when the message re-renders", (_label, toolName, tools) => {
+    const messages = (reply: string) =>
+      activityToThreadMessages(
+        [{ id: "u1", kind: "user_prompt", text: "go", at }, ...tools, { id: "m1", kind: "message", text: reply, at }],
+        false,
+      );
+    const groupArgs = messages("a")
+      .flatMap((m) => m.content as { toolName?: string; argsText?: string }[])
+      .find((p) => p.toolName === toolName)?.argsText;
+    expect(groupArgs).toBeTruthy();
+    const groupParses = () => vi.mocked(parseJsonObject).mock.calls.filter(([s]) => s === groupArgs).length;
+
+    const { rerender, getByText } = render(<Harness messages={messages("a")} />);
+    const afterMount = groupParses();
+    expect(afterMount).toBeGreaterThan(0);
+    // A streaming reply grows the text part while the group's payload stays the same.
+    rerender(<Harness messages={messages("a longer reply")} />);
+    getByText("a longer reply");
+    expect(groupParses()).toBe(afterMount);
   });
 });
 

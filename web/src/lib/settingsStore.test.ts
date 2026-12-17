@@ -80,6 +80,22 @@ describe("settings store", () => {
     await waitFor(() => expect(listOf(hook)).toEqual(["a", "b"]));
   });
 
+  it("refetches when a GET was overtaken by a save that has since committed", async () => {
+    const hook = await seed("main", ["a", "b", "c"]);
+    // A mount-time GET still in flight when the user edits; the TUI changed the list meanwhile.
+    const stale = deferred<Record<string, unknown>>();
+    vi.mocked(fetchSettings)
+      .mockReturnValueOnce(stale.promise)
+      .mockResolvedValueOnce(plugins(["x", "b"]));
+    loadSettings("main");
+    await act(async () => {
+      await saveField("main", "web", "flag", true, async () => "committed");
+    });
+    await act(async () => stale.resolve(plugins(["a", "b", "c"])));
+
+    await waitFor(() => expect(listOf(hook)).toEqual(["x", "b"]));
+  });
+
   it("resends an edit that never landed, then leaves it unresolved on screen with a persistent error", async () => {
     const hook = await seed("main", ["a", "b"]);
     vi.mocked(fetchSettings).mockResolvedValue(plugins(["a", "b"]));
@@ -197,6 +213,27 @@ describe("settings store", () => {
     });
     expect(shown()).toEqual(muted(["acme.desks"]));
   });
+
+  it("settles overlapping rejected global edits back to the server value, one mirror at a time", async () => {
+    const b = await seedPluginProfile("B", ["a", "b", "c"]);
+    await seedPluginProfile("A", ["a", "b", "c"]);
+    vi.mocked(fetchSettings).mockResolvedValue(pluginSettings(["a", "b", "c"]));
+    const first = deferred<SaveOutcome>();
+    const second = deferred<SaveOutcome>();
+    await act(async () => {
+      void saveField("A", "plugin:x", "list", ["b", "c"], () => first.promise);
+      void saveField("A", "plugin:x", "list", ["c"], () => second.promise);
+    });
+    expect(pluginList(b)).toEqual(["c"]);
+
+    // The first rejection does not own B's mirror any more, so the second edit still shows.
+    await act(async () => first.resolve("rejected"));
+    await waitFor(() => expect(fetchSettings).toHaveBeenCalledTimes(3));
+    expect(pluginList(b)).toEqual(["c"]);
+
+    await act(async () => second.resolve("rejected"));
+    await waitFor(() => expect(pluginList(b)).toEqual(["a", "b", "c"]));
+  });
   it("does not resend another profile's older unconfirmed edit over a newer global one", async () => {
     const b = await seedPluginProfile("B", ["a", "b", "c"]);
     await seedPluginProfile("A", ["a", "b", "c"]);
@@ -239,5 +276,30 @@ describe("settings store", () => {
     await act(async () => unrelated.resolve("committed"));
     await waitFor(() => expect(pluginList(b)).toEqual(["c"]));
     expect(sendX).not.toHaveBeenCalled();
+  });
+
+  it("drops a GET already in flight for a profile when another profile's global edit is mirrored", async () => {
+    vi.mocked(fetchSettings).mockResolvedValueOnce(pluginSettings(["a", "b", "c"]));
+    loadSettings("B");
+    const b = renderHook(() => useProfileSettings("B"));
+    await waitFor(() => expect(pluginList(b)).toEqual(["a", "b", "c"]));
+    vi.mocked(fetchSettings).mockResolvedValueOnce(pluginSettings(["a", "b", "c"]));
+    loadSettings("A");
+    const a = renderHook(() => useProfileSettings("A"));
+    await waitFor(() => expect(pluginList(a)).toEqual(["a", "b", "c"]));
+
+    // B's GET is out, and B itself never saves, before A's edit is mirrored into it.
+    const stale = deferred<Record<string, unknown>>();
+    vi.mocked(fetchSettings)
+      .mockReturnValueOnce(stale.promise)
+      .mockResolvedValue(pluginSettings(["b", "c"]));
+    loadSettings("B");
+    const held = deferred<SaveOutcome>();
+    void saveField("A", "plugin:x", "list", ["b", "c"], () => held.promise);
+    const before = vi.mocked(fetchSettings).mock.calls.length;
+    await act(async () => stale.resolve(pluginSettings(["a", "b", "c"])));
+
+    await waitFor(() => expect(pluginList(b)).toEqual(["b", "c"]));
+    expect(vi.mocked(fetchSettings).mock.calls.length).toBeGreaterThan(before);
   });
 });

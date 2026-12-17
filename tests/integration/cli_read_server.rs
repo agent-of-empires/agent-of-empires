@@ -209,6 +209,75 @@ async fn the_route_shares_the_daemon_credential_gate() {
     }
 }
 
+/// A served read still reports unknown configuration through the shared preflight.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_served_read_still_runs_the_shared_preflight() {
+    use agent_of_empires::session::APP_DIR_NAME_XDG;
+
+    let base = TempAppDir::new();
+    let home = std::path::PathBuf::from(base._dir.path());
+    let xdg = home.join(".config");
+    let app_dir = xdg.join(APP_DIR_NAME_XDG);
+    std::fs::create_dir_all(&app_dir).expect("app dir");
+    std::fs::write(
+        app_dir.join("config.toml"),
+        // Disable update checks while exercising unknown-key diagnostics.
+        "not_a_real_key = 3\n\n[updates]\nupdate_check_mode = \"off\"\n",
+    )
+    .expect("config");
+
+    let state =
+        build_test_app_state_with_policy(Vec::new(), hosts(), Vec::new(), Some(TOKEN.to_string()));
+    let address = serve(state).await;
+
+    // Keep the in-process HTTP task schedulable while the child runs.
+    let served = tokio::task::spawn_blocking({
+        let (home, xdg) = (home.clone(), xdg.clone());
+        move || run_cli(&home, &xdg, address, &["profile"])
+    })
+    .await
+    .expect("the command task joins");
+
+    assert_eq!(served.exit, 0, "served read failed: {}", served.stderr);
+    assert!(
+        served.stderr.contains("not_a_real_key"),
+        "a served read must still report an unrecognized config key: {:?}",
+        served.stderr
+    );
+}
+
+struct CliRun {
+    exit: i32,
+    stderr: String,
+}
+
+/// Run the CLI against the owned endpoint and child configuration root.
+fn run_cli(
+    home: &std::path::Path,
+    xdg: &std::path::Path,
+    address: SocketAddr,
+    args: &[&str],
+) -> CliRun {
+    let output = Command::new(env!("CARGO_BIN_EXE_aoe"))
+        .current_dir(home)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", xdg)
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("AOE_DAEMON_TOKEN", TOKEN)
+        .env_remove("AOE_DAEMON_URL")
+        .env_remove("DO_NOT_TRACK")
+        .env_remove("AGENT_OF_EMPIRES_PROFILE")
+        .arg(format!("--daemon-url=http://{address}"))
+        .args(args)
+        .output()
+        .expect("the aoe binary runs");
+    CliRun {
+        exit: output.status.code().expect("normal child exit"),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial]

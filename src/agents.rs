@@ -1892,6 +1892,23 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
+    fn canonical_agent_name_matches_whole_names_and_aliases_ignoring_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        for (input, expected) in [
+            ("claude", Some("claude")),
+            ("open-code", Some("opencode")),
+            ("Claude", Some("claude")),
+            ("claude-code", None),
+            ("", None),
+        ] {
+            assert_eq!(canonical_agent_name(input), expected, "{input:?}");
+        }
+    }
+
+    #[test]
     fn terminal_tool_for_acp_agent_maps_only_built_in_terminal_tools() {
         for (agent, tool) in [
             ("claude", Some("claude")),
@@ -1935,6 +1952,71 @@ mod tests {
                 YoloMode::EitherGeneration { legacy, current }.always_on(),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn registry_invariants() {
+        // OMP left this table, so its checks stay out.
+        for agent in native_agents().filter(|agent| agent.name != "omp") {
+            let name = agent.name;
+            assert!(
+                !(agent.hook_config.is_some() && agent.sidecar_hooks.is_some()),
+                "{name} declares both hook_config and sidecar_hooks"
+            );
+            if agent.launch_subcommand.is_some() {
+                assert!(
+                    !matches!(
+                        agent.session_support.map(|support| support.resume),
+                        Some(ResumeStrategy::Subcommand(_))
+                    ),
+                    "{name}: a resume subcommand would land before the launch subcommand"
+                );
+            }
+
+            let mut oneshot_tokens: Vec<&str> = agent.oneshot_flag.into_iter().collect();
+            oneshot_tokens.extend(agent.oneshot_model_flag());
+            oneshot_tokens.extend(agent.oneshot_cheap_model());
+            oneshot_tokens.extend(agent.oneshot_extra_args());
+            oneshot_tokens.extend(agent.oneshot_trailing_args());
+            for token in oneshot_tokens {
+                assert_eq!(token.split_whitespace().count(), 1, "{name}: {token:?}");
+                assert_eq!(token, token.trim(), "{name}: {token:?}");
+                assert!(!token.contains("{}"), "{name}: {token:?}");
+            }
+
+            assert_eq!(
+                agent.oneshot_flag.is_some(),
+                agent.oneshot_model_flag().is_some(),
+                "{name}: a model flag exists exactly for one-shot agents"
+            );
+            if agent.oneshot_flag_binds_prompt() {
+                assert!(agent.oneshot_extra_args().is_empty(), "{name}");
+            }
+            if agent.oneshot_flag == Some("-p") && !matches!(name, "claude" | "prime-agent") {
+                assert!(agent.oneshot_flag_binds_prompt(), "{name}");
+            }
+            assert_eq!(agent.oneshot_cheap_model().is_some(), name == "claude");
+
+            let expected = match agent.name {
+                "claude" | "codex" => Some(HookIdentityField::SessionId),
+                "cursor" => Some(HookIdentityField::ConversationIdOrSessionId),
+                "hermes" => Some(HookIdentityField::HermesForegroundSessionId),
+                _ => None,
+            };
+            let hook_fields = agent
+                .hook_config
+                .iter()
+                .flat_map(|config| config.events.iter().filter_map(|e| e.identity_field));
+            let sidecar_fields = agent
+                .sidecar_hooks
+                .iter()
+                .flat_map(|config| config.events.iter().filter_map(|e| e.identity_field));
+            let fields: Vec<_> = hook_fields.chain(sidecar_fields).collect();
+            assert_eq!(!fields.is_empty(), expected.is_some(), "{}", agent.name);
+            if let Some(expected) = expected {
+                assert!(fields.iter().all(|f| *f == expected), "{}", agent.name);
+            }
         }
     }
 

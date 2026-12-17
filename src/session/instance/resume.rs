@@ -1396,6 +1396,7 @@ impl Instance {
 mod tests {
     use super::*;
 
+    use crate::session::instance::launch_command::build_resume_flags;
     use crate::session::instance::test_helpers::seed_claude_transcript;
     use serial_test::serial;
     use tempfile::tempdir;
@@ -2069,6 +2070,75 @@ mod tests {
                 .stores,
             vec![destination.canonicalize().unwrap()]
         );
+    }
+
+    #[test]
+    fn resume_and_capture_capabilities_control_each_path() {
+        let sid = "11111111-1111-1111-1111-111111111111";
+        let cases = [
+            ("cursor", true, true),
+            ("qwen", false, false),
+            ("kiro", false, false),
+            ("copilot", true, false),
+            ("vibe", true, false),
+            ("claude", true, true),
+            ("opencode", true, false),
+        ];
+
+        for (tool, resume_supported, poller_supported) in cases {
+            let mut inst = Instance::new("resume-contract", "/tmp/test");
+            inst.tool = tool.to_string();
+            inst.agent_session_id = Some(sid.to_string());
+            inst.resume_intent = ResumeIntent::Use(sid.to_string());
+
+            assert_eq!(
+                inst.supports_native_resume(),
+                resume_supported,
+                "{tool}: resume-probe decision"
+            );
+            assert_eq!(
+                inst.supports_session_poller(),
+                poller_supported,
+                "{tool}: poller capability"
+            );
+            assert_eq!(
+                crate::session::recovery::is_recovery_candidate(&inst),
+                resume_supported,
+                "{tool}: startup recovery eligibility"
+            );
+
+            let mut command = crate::agents::get_agent(tool)
+                .unwrap()
+                .launch_base_command();
+            let base_command = command.clone();
+            let resumed = inst.apply_session_flags(
+                &mut command,
+                inst.resolved_agent(),
+                None,
+                &super::execution::AgentLaunchContext::host(
+                    inst.resolved_agent(),
+                    inst.default_selector_agent()
+                        .and_then(|agent| inst.host_agent_command(agent, None))
+                        .as_ref(),
+                ),
+                &mut inst.conversation_state(),
+            );
+            if resume_supported {
+                assert!(resumed.unwrap(), "{tool}: launch resume decision");
+                assert_ne!(command, base_command, "{tool}: resume selector missing");
+            } else {
+                assert!(
+                    resumed.is_err(),
+                    "{tool}: an explicit unsupported resume must fail"
+                );
+                assert_eq!(command, base_command, "{tool}: rejected command changed");
+            }
+            assert_eq!(
+                build_resume_flags(crate::agents::get_agent(tool), sid, true).is_empty(),
+                !resume_supported,
+                "{tool}: direct resume flags"
+            );
+        }
     }
 
     #[test]

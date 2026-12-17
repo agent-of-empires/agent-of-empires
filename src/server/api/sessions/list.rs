@@ -1412,6 +1412,141 @@ mod workspace_ordering_tests {
         isolate_app_dir_at(temp)
     }
 
+    fn mock_response(id: &str, project_path: &str, branch: Option<&str>) -> SessionResponse {
+        SessionResponse {
+            agent_pane: Default::default(),
+            auxiliary: Vec::new(),
+            acp_provider: None,
+            id: id.to_string(),
+            idempotency_key: None,
+            title: id.to_string(),
+            project_path: project_path.to_string(),
+            artifact_dir: String::new(),
+            agent_session_id: None,
+            parent_session_id: None,
+            group_path: String::new(),
+            tool: "claude".to_string(),
+            detect_as: String::new(),
+            agent_mode: None,
+            command: String::new(),
+            extra_args: String::new(),
+            status: "Idle".to_string(),
+            lifecycle_reservation: None,
+            lifecycle_generation: 0,
+            dormant: false,
+            idle_dormant_since: None,
+            initial_prompt_error: None,
+            initial_prompt_error_code: None,
+            pane_dead_observed: false,
+            yolo_mode: false,
+            sort_index: None,
+            created_at: "2025-01-01T00:00:00Z".to_string(),
+            last_accessed_at: None,
+            idle_entered_at: None,
+            last_idle_at: None,
+            last_error: None,
+            last_error_evidence: None,
+            branch: branch.map(str::to_string),
+            main_repo_path: None,
+            base_branch: None,
+            base_branch_override: None,
+            diff_base_generation: 0,
+            worktree_created_at: None,
+            is_sandboxed: false,
+            mcp_access: aoe_daemon_client::McpAccess::Inherit,
+            mcp_links: Vec::new(),
+            access_request: None,
+            sandbox_container_name: None,
+            outside_repository: false,
+            scratch: false,
+            created_without_setup: false,
+            has_managed_worktree: false,
+            has_cleanable_worktree: false,
+            has_worktree: false,
+            tie_workdir_to_name: false,
+            smart_rename: crate::session::smart_rename::SmartRenameState::Inactive,
+            default_name: false,
+            has_terminal: false,
+            profile: "default".to_string(),
+            cleanup_defaults: CleanupDefaults {
+                delete_worktree: false,
+                delete_branch: false,
+                delete_sandbox: false,
+                delete_to_trash: true,
+            },
+            trashed_at: None,
+            trash_lifecycle_id: None,
+            failed_purge_forced: None,
+            remote_owner: None,
+            remote_owner_key: None,
+            notify_on_waiting: None,
+            notify_on_idle: None,
+            notify_on_error: None,
+            view: crate::session::View::Terminal,
+            pending_approvals: Vec::new(),
+            acp_worker_state: crate::daemon::AcpWorkerState::Absent,
+            acp_worker_start: None,
+            context_resume: Some(ContextResumeAvailability::Unavailable {
+                reason: ContextResumeUnavailableReason::NoTarget,
+            }),
+            rate_limit: None,
+            rate_limit_auto_resume: None,
+            rate_limit_failover_to: None,
+            queued_count: 0,
+            queue_reason: None,
+            acp_capable: false,
+            acp_session_id: None,
+            import_pending: false,
+            acp_agent: None,
+            acp_can_fork: false,
+            structured_view_off: false,
+            keeps_context: false,
+            agent_profile: Default::default(),
+            claude_fullscreen: false,
+            workspace_repos: Vec::new(),
+            workspace_dir: None,
+            workspace_branch: None,
+            workspace_created_at: None,
+            workspace_cleanup_on_delete: None,
+            warnings: Vec::new(),
+            plan_summary: None,
+            next_wakeup_at: None,
+            next_wakeup_reason: None,
+            monitor_active: false,
+            monitor_description: None,
+            urgent: false,
+            pinned_at: None,
+            archived_at: None,
+            ignored_at: None,
+            snoozed_until: None,
+            unread: false,
+        }
+    }
+
+    #[test]
+    fn workspace_id_keys_on_repo_and_branch() {
+        let mut worktree = mock_response("s1", "/tmp/worktree", Some("main"));
+        worktree.main_repo_path = Some("/tmp/repo".to_string());
+        for (response, expected) in [
+            (
+                mock_response("s1", "/tmp/repo", Some("feature/x")),
+                "/tmp/repo::feature/x",
+            ),
+            (
+                mock_response("abc123", "/tmp/repo", None),
+                "/tmp/repo::__session__::abc123",
+            ),
+            // Matches the client's `normalizePath`, which strips trailing slashes.
+            (
+                mock_response("s1", "/tmp/repo/", Some("main")),
+                "/tmp/repo::main",
+            ),
+            (worktree, "/tmp/repo::main"),
+        ] {
+            assert_eq!(workspace_id_for_session(&response), expected);
+        }
+    }
+
     #[tokio::test]
     #[serial]
     async fn listing_uses_canonical_rows_and_order_without_persisting() -> anyhow::Result<()> {
