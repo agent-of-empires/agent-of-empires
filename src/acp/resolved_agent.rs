@@ -16,6 +16,29 @@ pub enum AcpAgentSource {
     Plugin { plugin_id: String },
 }
 
+/// How far the host trusts an ACP agent: core's own row, a featured plugin's (reviewed through
+/// the pinned index), or any other plugin. A reserved namespace alone is not a review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Provenance {
+    Builtin,
+    Featured,
+    Unverified,
+}
+
+impl Provenance {
+    /// A compiled-in plugin ships with core, so it counts as core's own.
+    pub(crate) fn of_plugin(validation: crate::plugin::registry::ValidationState) -> Self {
+        use crate::plugin::registry::ValidationState;
+        match validation {
+            ValidationState::Builtin => Self::Builtin,
+            ValidationState::Featured => Self::Featured,
+            ValidationState::Community | ValidationState::Local | ValidationState::Dev => {
+                Self::Unverified
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedAcpAgent {
     pub id: String,
@@ -24,6 +47,8 @@ pub struct ResolvedAcpAgent {
     /// The tool whose structured sessions spawn this agent; `None` for an agent no tool names.
     pub paired_tool: Option<String>,
     pub source: AcpAgentSource,
+    /// Unverified until the registry sets it from the plugin's validation.
+    pub provenance: Provenance,
     /// The adapter's launch argv (`command` plus `args`, never run through a shell), its
     /// description and env allowlist, as the spawn path reads them. For a plugin agent the
     /// proxy is not here: it is `proxy`.
@@ -63,6 +88,7 @@ impl ResolvedAcpAgent {
             display_name: display_name.unwrap_or(id).into(),
             paired_tool: paired_tool.map(str::to_string),
             source: AcpAgentSource::Builtin,
+            provenance: Provenance::Builtin,
             spec: AgentSpec {
                 command: command.into(),
                 args: args.iter().map(|a| a.to_string()).collect(),
@@ -93,6 +119,7 @@ impl ResolvedAcpAgent {
         bundled.source = AcpAgentSource::Plugin {
             plugin_id: plugin_id.to_string(),
         };
+        bundled.provenance = Provenance::Unverified;
         bundled.failure_policy = ProxyFailurePolicy::Refuse;
         bundled.unavailable = Some(format!(
             "plugin `{plugin_id}` takes over `{}` and cannot launch ({error})",
@@ -137,6 +164,7 @@ impl ResolvedAcpAgent {
             source: AcpAgentSource::Plugin {
                 plugin_id: plugin_id.to_string(),
             },
+            provenance: Provenance::Unverified,
             spec: AgentSpec {
                 command,
                 args,
