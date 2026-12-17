@@ -7636,7 +7636,8 @@ sandbox = "pane_scoped"
     }
 
     /// A takeover that declares its Claude mount gets it at the native path,
-    /// beside the hook directory its provider reports into (#6060).
+    /// beside the hook directory its provider reports into (#6060). Its declared
+    /// `copy_files` decide what later launches refresh.
     #[test]
     #[serial_test::serial]
     fn a_claude_takeover_mounts_its_declared_row_and_its_hook_directory() {
@@ -7654,28 +7655,36 @@ sandbox = "pane_scoped"
         let project = TempDir::new().unwrap();
         git2::Repository::init(project.path()).unwrap();
         let id = "claude-takeover-mount";
-        let config = build_container_config(
-            project.path().to_str().unwrap(),
-            &SandboxInfo {
-                provider: None,
-                enabled: true,
-                container_id: None,
-                image: "test:latest".to_string(),
-                container_name: "test-container".to_string(),
-                extra_env: None,
-                custom_instruction: None,
-                before_start_env: Vec::new(),
-                before_start_hook_env: Vec::new(),
-                container_workdir: None,
-                workspace_root_identity: None,
-            },
-            ContainerAgentSelection::new("claude", Some("claude-next")),
-            SandboxYolo::default(),
-            id,
-            None,
-            "",
-        )
-        .unwrap();
+        let host = home.path().join(".claude");
+        fs::create_dir_all(&host).unwrap();
+        for name in ["settings.json", "CLAUDE.md"] {
+            fs::write(host.join(name), "first").unwrap();
+        }
+        let build = || {
+            build_container_config(
+                project.path().to_str().unwrap(),
+                &SandboxInfo {
+                    provider: None,
+                    enabled: true,
+                    container_id: None,
+                    image: "test:latest".to_string(),
+                    container_name: "test-container".to_string(),
+                    extra_env: None,
+                    custom_instruction: None,
+                    before_start_env: Vec::new(),
+                    before_start_hook_env: Vec::new(),
+                    container_workdir: None,
+                    workspace_root_identity: None,
+                },
+                ContainerAgentSelection::new("claude", Some("claude-next")),
+                SandboxYolo::default(),
+                id,
+                None,
+                "",
+            )
+            .unwrap()
+        };
+        let config = build();
         let store = sandbox_dir_for(&agent_config_mounts()[0], home.path(), Some(id)).unwrap();
         let mounted = |host: &Path, target: &str| {
             config.volumes.iter().any(|volume| {
@@ -7686,6 +7695,14 @@ sandbox = "pane_scoped"
         assert!(mounted(&store, "/root/.claude"), "{:?}", config.volumes);
         let hooks = format!("{}/{id}", crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER);
         assert!(mounted(&hook_tmp.path().join("aoe-hooks").join(id), &hooks));
+
+        for name in ["settings.json", "CLAUDE.md"] {
+            fs::write(host.join(name), "new").unwrap();
+        }
+        build();
+        let read = |name: &str| fs::read_to_string(store.join(name)).unwrap_or_default();
+        assert_eq!(read("settings.json"), "new", "a declared file is refreshed");
+        assert_ne!(read("CLAUDE.md"), "new", "an undeclared file is not");
     }
 
     /// A stored command keeps the execution and store owner its tool's own
