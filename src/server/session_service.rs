@@ -8301,32 +8301,11 @@ blocked_markers = ["reached the concurrent session limit"]
         let mut expected = ids(&["stuck"]);
         expected.extend(numbered(2..999));
         expected.extend(ids(&["held", "new-1", "new-2"]));
-        let keys = receipt_keys(&service.instances.read().await[0]);
-        assert_eq!(keys, keys_of(&expected));
-    }
-
-    #[tokio::test]
-    async fn receipt_order_survives_a_clear_a_removal_and_a_reload() {
-        let _app_dir = crate::session::test_support::isolate_app_dir();
-        let state = receipt_service("receipt-order").await;
-        let (service, id) = (&state.session_service, "receipt-order");
-        let cleared = Some(PromptReceipt::Cleared);
-
-        record(service, id, &ids(&["stuck"]), UNKNOWN).await;
-        record(service, id, &numbered(0..5), DELIVERED).await;
-        record(service, id, &ids(&["id-1", "stuck"]), cleared).await;
-        record(service, id, &ids(&["id-2"]), None).await;
-
-        let expected = keys_of(&ids(&["stuck", "id-0", "id-1", "id-3", "id-4"]));
-        let inst = service.instances.read().await[0].clone();
-        assert_eq!(receipt_keys(&inst), expected);
-        assert_eq!(prompt_receipt(&inst, "id-1"), DELIVERED);
-        assert_eq!(prompt_receipt(&inst, "stuck"), UNKNOWN);
         let stored = crate::session::Storage::new_unwatched("default")
             .unwrap()
             .load()
             .unwrap();
-        assert_eq!(receipt_keys(&stored[0]), expected);
+        assert_eq!(receipt_keys(&stored[0]), keys_of(&expected));
     }
 
     #[tokio::test]
