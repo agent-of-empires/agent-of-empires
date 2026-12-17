@@ -2879,5 +2879,4 @@ fn tui_send_refuses_a_shelved_live_pane() {
 
 // The archive lifecycle-lock invariant this file used to pin here now lives on the daemon
 // side, which owns the archive write: `sessions::tests::archive_persists_under_the_lifecycle_lock`
-// and `sessions::tests::group_archive_gates_each_member_on_its_own_lifecycle_lock`
 // (`src/server/api/sessions/tests.rs`).
