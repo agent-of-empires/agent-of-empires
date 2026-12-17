@@ -3,12 +3,16 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
-import type { PluginPage } from "../../../lib/api";
+import type { PluginPage, PluginUiEntry } from "../../../lib/api";
 import { PluginPageDrawerRows, PluginPageSidebarRows } from "../PluginPageButtons";
 import { TopBarPluginStrip } from "../TopBarPluginStrip";
 
-const h = vi.hoisted(() => ({ pages: null as PluginPage[] | null, navigate: vi.fn() }));
-vi.mock("../../../lib/pluginUiContext", () => ({ usePluginPages: () => h.pages, usePluginUiEntries: () => [] }));
+const h = vi.hoisted(() => ({
+  pages: null as PluginPage[] | null,
+  entries: [] as PluginUiEntry[],
+  navigate: vi.fn(),
+}));
+vi.mock("../../../lib/pluginUiContext", () => ({ usePluginPages: () => h.pages, usePluginUiEntries: () => h.entries }));
 vi.mock("../../../lib/sessionRoute", () => ({ requestNavigate: (path: string) => h.navigate(path) }));
 
 const page = (id: string, title: string, placement?: PluginPage["placement"]): PluginPage => ({
@@ -21,7 +25,10 @@ const page = (id: string, title: string, placement?: PluginPage["placement"]): P
   placement,
 });
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  h.entries = [];
+});
 
 it("renders one button per page, marks the open one, and navigates on click", () => {
   h.pages = [page("board", "Board"), page("stats", "Stats")];
@@ -67,6 +74,39 @@ it("keeps sidebar pages out of the header while the sidebar shows them, and list
 
   render(<PluginPageDrawerRows />);
   expect(screen.getAllByRole("button").map((r) => r.textContent)).toEqual(["Board", "Stats", "Old"]);
+});
+
+it("leaves a page whose setting is off out of the header, the sidebar and the drawer", () => {
+  const off = (p: PluginPage): PluginPage => ({ ...p, hidden: true });
+  const lists = () => {
+    const { container, unmount } = render(
+      <MemoryRouter>
+        <div data-list="header">
+          <TopBarPluginStrip floating={false} sidebarVisible={false} />
+        </div>
+        <div data-list="sidebar">
+          <PluginPageSidebarRows compact={false} rowClass="row" />
+        </div>
+        <div data-list="drawer">
+          <PluginPageDrawerRows />
+        </div>
+      </MemoryRouter>,
+    );
+    const names = [...container.querySelectorAll<HTMLElement>("[data-list]")].map((list) =>
+      within(list)
+        .queryAllByRole("button")
+        .map((b) => b.getAttribute("aria-label") ?? b.textContent),
+    );
+    unmount();
+    return names;
+  };
+  const board = page("board", "Board");
+  const stats = page("stats", "Stats", "sidebar");
+  const desk = page("desk", "Desk", "sidebar");
+  h.pages = [off(board), off(stats), desk];
+  expect(lists()).toEqual([["Desk"], ["Desk"], ["Desk"]]);
+  h.pages = [board, { ...stats, hidden: false }, off(desk)];
+  expect(lists()).toEqual([["Board", "Stats"], ["Stats"], ["Board", "Stats"]]);
 });
 
 it("lists only sidebar pages as sidebar rows, icon only on the compact rail, and navigates on click", () => {
@@ -197,4 +237,30 @@ it("keeps focus on the open sidebar row, and moves it when the sidebar hides and
   expect(document.activeElement).toBe(screen.getByRole("button", { name: "Stats" }));
   view.unmount();
   window.history.pushState({}, "", "/");
+});
+
+it("shows a closed page's own count wherever the page is listed, and names it with the label", () => {
+  h.pages = [page("desks", "Desks", "sidebar")];
+  const show = (aoe: unknown) => {
+    h.entries = [{ plugin_id: "acme.kit", slot: "page", id: "desks", payload: { aoe } }];
+    render(
+      <MemoryRouter>
+        <PluginPageSidebarRows compact={false} rowClass="row" />
+        <PluginPageSidebarRows compact rowClass="row" />
+        <PluginPageDrawerRows />
+        <TopBarPluginStrip floating={false} sidebarVisible={false} />
+      </MemoryRouter>,
+    );
+    const names = screen.getAllByRole("button").map((b) => b.getAttribute("aria-label") ?? b.textContent);
+    const counts = screen.queryAllByTestId("plugin-page-count").map((c) => c.textContent);
+    cleanup();
+    expect(new Set(names).size).toBe(1);
+    return [names[0], counts];
+  };
+  expect(show({ count: 7, label: "7 need you" })).toEqual(["Desks, 7 need you", ["7", "7", "7", "7"]]);
+  expect(show({ count: 120 })).toEqual(["Desks, 120", Array(4).fill("99+")]);
+  expect(show({ count: 7, label: 7 })).toEqual(["Desks, 7", Array(4).fill("7")]);
+  for (const aoe of [undefined, "7", [7], { count: 0 }, { count: -1 }, { count: 1.5 }, { count: "7" }]) {
+    expect(show(aoe)).toEqual(["Desks", []]);
+  }
 });

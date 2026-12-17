@@ -205,6 +205,7 @@ pub(super) fn is_host_only_path_env(key: &str, declared: &[String]) -> bool {
             key,
             "CLAUDE_CONFIG_DIR"
                 | "CODEX_HOME"
+                | "AOE_AGENT_SKILLS_DIR"
                 | "GOOGLE_APPLICATION_CREDENTIALS"
                 | "AWS_CONFIG_FILE"
                 | "AWS_SHARED_CREDENTIALS_FILE"
@@ -342,16 +343,27 @@ fn effective_env_value(cmd: &std::process::Command, key: &str) -> Option<String>
 }
 
 /// `dirs` first, then `path`, dropping any already present.
+/// `dirs` first, moved ahead of any later copy, so they win the lookup.
 pub(super) fn prepend_path_dirs(path: &std::ffi::OsStr, dirs: &[PathBuf]) -> std::ffi::OsString {
-    let existing: Vec<PathBuf> = std::env::split_paths(path).collect();
     let mut chain: Vec<PathBuf> = Vec::new();
-    for dir in dirs {
-        if !existing.contains(dir) && !chain.contains(dir) {
-            chain.push(dir.clone());
+    for dir in dirs.iter().cloned().chain(std::env::split_paths(path)) {
+        if !chain.contains(&dir) {
+            chain.push(dir);
         }
     }
-    chain.extend(existing);
     std::env::join_paths(&chain).unwrap_or_else(|_| path.to_os_string())
+}
+
+/// Prepend `dirs` to each configured `PATH`, which replaces the Daemon's in the child.
+pub(super) fn prepend_to_configured_path(environment: &mut [(String, String)], dirs: &[PathBuf]) {
+    if dirs.is_empty() {
+        return;
+    }
+    for (_, value) in environment.iter_mut().filter(|(key, _)| key == "PATH") {
+        *value = prepend_path_dirs(std::ffi::OsStr::new(value.as_str()), dirs)
+            .to_string_lossy()
+            .into_owned();
+    }
 }
 
 fn apply_stdio_env(
@@ -374,7 +386,9 @@ fn apply_stdio_env(
             warn!(target: "acp", key = %key, reason, "rejecting configured host environment key");
             continue;
         }
-        cmd.env(key, value);
+        let mut pair = [(key.clone(), value.clone())];
+        prepend_to_configured_path(&mut pair, extra_path_dirs);
+        cmd.env(key, &pair[0].1);
         keys.host.push(key.clone());
     }
     apply_claude_store_route(cmd.as_std_mut(), config);
@@ -534,6 +548,7 @@ pub(super) fn spawn_subprocess(
         tokio::process::Child,
         Option<crate::session::ExecutionBinding>,
         Option<crate::process::prime::PrimeCleanupGuard>,
+        Option<std::fs::File>,
     ),
     AcpError,
 > {
@@ -547,6 +562,14 @@ pub(super) fn spawn_subprocess(
             r.prepend_paths.clone(),
         ),
         Err(Unresolved::NotBare) => (config.spec.command.clone(), Vec::new()),
+        // A pinned adapter runs only from aoe's copy, never a same-named one on PATH.
+        Err(reason @ (Unresolved::NotInstalled | Unresolved::NodeTooOld)) => {
+            return Err(AcpError::unresolved_adapter_spawn_error(
+                &std::io::Error::from(std::io::ErrorKind::NotFound),
+                config,
+                reason,
+            ));
+        }
         Err(error) => {
             debug!(
                 target: "acp.protocol.spawn",
@@ -556,6 +579,18 @@ pub(super) fn spawn_subprocess(
             );
             (config.spec.command.clone(), Vec::new())
         }
+    };
+
+    // Keeps another aoe sharing the app dir from removing this version while it runs.
+    let adapter_lease = match &app_dir {
+        Some(dir) => crate::acp::adapters::hold_version_lease(
+            dir,
+            &std::iter::once(spawn_command.clone())
+                .chain(config.spec.args.iter().cloned())
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|e| AcpError::Spawn(format!("lease the adapter version: {e}")))?,
+        None => None,
     };
 
     let mut cmd = tokio::process::Command::new(&spawn_command);
@@ -647,7 +682,50 @@ pub(super) fn spawn_subprocess(
         child,
         native_store,
         prime_runtime.map(|runtime| crate::process::prime::PrimeCleanupGuard(Some(runtime), None)),
+        adapter_lease,
     ))
+}
+
+/// An in-process adapter's version lease, released only once the adapter has exited:
+/// dropping it kills the child and lets the lease go after the child is reaped.
+pub(super) struct AdapterLease {
+    lease: Option<std::fs::File>,
+    child: std::sync::Arc<tokio::sync::Mutex<tokio::process::Child>>,
+}
+
+impl AdapterLease {
+    pub(super) fn hold(
+        lease: Option<std::fs::File>,
+        child: &std::sync::Arc<tokio::sync::Mutex<tokio::process::Child>>,
+    ) -> Option<Self> {
+        Some(Self {
+            lease: Some(lease?),
+            child: child.clone(),
+        })
+    }
+}
+
+impl Drop for AdapterLease {
+    fn drop(&mut self) {
+        let Some(lease) = self.lease.take() else {
+            return;
+        };
+        let child = self.child.clone();
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move {
+                    let _ = child.lock().await.kill().await;
+                    drop(lease);
+                });
+            }
+            Err(_) => {
+                if let Ok(mut child) = child.try_lock() {
+                    let _ = child.start_kill();
+                }
+                drop(lease);
+            }
+        }
+    }
 }
 
 /// An undrained stderr pipe fills and blocks the agent, which looks like a
@@ -815,6 +893,20 @@ mod tests {
         assert!(inherited_host_env_pairs(&config).is_empty());
     }
 
+    /// The resolved Node and adapter dirs lead a configured PATH too, ahead of a later copy.
+    #[test]
+    fn stdio_env_keeps_the_resolved_dirs_first_on_a_configured_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = env_test_spawn_config(tmp.path().to_path_buf());
+        config.host_environment = vec![("PATH".into(), "/node20/bin:/managed/node/bin".into())];
+        let mut cmd = tokio::process::Command::new("/bin/true");
+        apply_stdio_env(&mut cmd, &config, &[PathBuf::from("/managed/node/bin")]);
+        assert_eq!(
+            effective_env_value(cmd.as_std(), "PATH").as_deref(),
+            Some("/managed/node/bin:/node20/bin")
+        );
+    }
+
     /// The minted MCP credentials land in the in-process agent's environment last.
     #[test]
     fn stdio_env_applies_mcp_credentials_last() {
@@ -934,6 +1026,7 @@ mod tests {
             ("AOE_TOKEN", "daemon-secret"),
             ("LD_PRELOAD", "/tmp/evil.so"),
             ("CLAUDE_CONFIG_DIR", "/operator/claude"),
+            ("AOE_AGENT_SKILLS_DIR", "/host/skills"),
         ]);
         let reg = crate::acp::agent_registry::AgentRegistry::with_defaults();
         let mut config = env_test_spawn_config(tmp.path().to_path_buf());
@@ -958,6 +1051,7 @@ mod tests {
                     ("ANTHROPIC_API_KEY", "sk-anthropic"),
                     ("OPENAI_API_KEY", "sk-openai"),
                     ("GOOGLE_GENERATIVE_AI_API_KEY", "ai-google"),
+                    ("AOE_AGENT_SKILLS_DIR", "/host/skills"),
                 ],
                 &["GEMINI_API_KEY"],
             ),

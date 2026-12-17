@@ -2076,6 +2076,16 @@ fn remove_external(id: &str) -> Result<()> {
     // recorded, first so an interruption cannot lose it. The daemon clears the
     // rows once no worker of this plugin runs, now or at its next start.
     persist_suggestions_cleanup(id, true)?;
+    // The extension runs inside the agent, so it must not outlive the plugin
+    // that owns it. A file the user changed is kept and reported.
+    match super::companion_extension::uninstall_plugin(id) {
+        Ok(outcome) => {
+            for path in &outcome.kept {
+                tracing::warn!(target: "plugin.install", plugin = id, path, "kept a companion extension file the user changed");
+            }
+        }
+        Err(error) => bail!("the companion extension of {id} could not be removed: {error}; the plugin is still installed"),
+    }
     let dir = super::plugins_dir()?.join(id);
     remove_owned_tree(&dir).with_context(|| format!("removing {}", dir.display()))?;
     update_config(|config| config.plugins.remove(id))?;
@@ -3208,7 +3218,7 @@ mod tests {
                 port: 0,
                 core_only: true,
                 read_acquisition: false,
-                auth_mode: crate::server::exposure_auth::AuthMode::None,
+                auth_mode: crate::daemon::serve_launch::AuthMode::None,
                 read_only: false,
                 remote: false,
                 tunnel_name: None,
@@ -4883,6 +4893,7 @@ mod tests {
             deep_link: false,
             placement: None,
             split_view: false,
+            visible_when: None,
             lazy: false,
         }
     }

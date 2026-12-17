@@ -633,6 +633,7 @@ fn custom_value_from_json(id: &str, current: &Value) -> FieldValue {
             };
             FieldValue::Text(text)
         }
+        "plugin-notifications" => FieldValue::List(json_to_list(current)),
         // logging-targets expands into per-target rows during build.
         _ => FieldValue::Text(String::new()),
     }
@@ -714,6 +715,7 @@ fn custom_value_to_json(id: &str, value: &FieldValue) -> Value {
         ("theme-name", FieldValue::Select { selected, options }) => {
             json!(options.get(*selected).cloned().unwrap_or_default())
         }
+        ("plugin-notifications", FieldValue::List(items)) => json!(items),
         ("default-tool", FieldValue::Select { selected, options }) => {
             // Persist from the rendered `options`, so a registry change between
             // render and save cannot shift the pick.
@@ -1849,6 +1851,14 @@ mod tests {
             custom_value_to_json("default-tool", &value),
             json!("claude")
         );
+    }
+
+    #[test]
+    fn silenced_plugins_edit_as_a_list_of_ids() {
+        let ids = json!(["acme.desks", "acme.build"]);
+        let value = custom_value_from_json("plugin-notifications", &ids);
+        assert!(matches!(&value, FieldValue::List(items) if items.len() == 2));
+        assert_eq!(custom_value_to_json("plugin-notifications", &value), ids);
     }
 
     #[test]

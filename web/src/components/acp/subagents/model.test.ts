@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 
 import type { ActivityRow, BackgroundAgent, SubagentRecord, ToolCall } from "../../../lib/acpTypes";
+import type { AgentProfile } from "../../../lib/agentProfile";
+import { CLAUDE_PROFILE } from "../../../lib/__tests__/agentProfileFixtures";
 import type { ToolCardProps } from "../ToolCardChrome";
 import { fromBackground, fromInline, taskPrompt } from "./model";
 
@@ -117,6 +119,13 @@ describe("fromInline activity rows", () => {
       [cmd, null, "execute"],
       ["Playwright Browser navigate", "https://x", "mcp"],
     ]);
+  });
+
+  it("labels a server: tool titled call as MCP only under a profile declaring that separator", () => {
+    const calls = [{ tool: child("a", "aoe: send", { session_id: "x" }) }];
+    const name = (profile?: AgentProfile) => fromInline(launch, undefined, calls, undefined, profile).tools[0]!.name;
+    expect(name(CLAUDE_PROFILE)).toBe("Aoe Send");
+    expect(name()).toBe("aoe: send");
   });
 
   it("ends a foreground card the turn stopped, at the stop time, with its open calls stopped", () => {

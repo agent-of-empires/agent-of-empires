@@ -20,7 +20,7 @@ pub async fn probe_agent(agent: &str) -> anyhow::Result<bool> {
         return Ok(false);
     };
     // Absent adapter would just ENOENT at exec; skip the spawn entirely.
-    if !crate::cli::acp::command_present(&spec.command) {
+    if !crate::acp::command_lookup::command_present(&spec.command) {
         return Ok(false);
     }
     if spec.command.contains("${aoe_data_dir}") {
@@ -73,6 +73,14 @@ pub async fn probe_agent(agent: &str) -> anyhow::Result<bool> {
         mcp_credentials: Default::default(),
         base_host_environment: Vec::new(),
     };
+
+    // A blind probe never downloads: pinned adapters install at a Session's first start.
+    if crate::acp::acp_client::adapter_needing_setup(&config)
+        .await
+        .is_some()
+    {
+        return Ok(false);
+    }
 
     // Probe-scoped id so it never collides with a real structured-view worker.
     let session_id = AcpSessionId(format!("__probe__{agent}"));

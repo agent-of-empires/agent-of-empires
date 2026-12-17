@@ -128,7 +128,11 @@ test("a retained plan modal in a covered session ignores Escape meant for the ac
   await page.getByRole("button", { name: "View plan" }).click();
   await expect(page.getByTestId("plan-modal")).toHaveCount(1);
 
-  await pressShortcut(page, "a");
+  await pressShortcut(page, "ControlOrMeta+k");
+  await page
+    .getByRole("dialog", { name: /command palette/i })
+    .getByRole("option", { name: /plan-b/ })
+    .click();
   await expect(page).toHaveURL(/\/session\/sess-b$/);
   await expect(page.getByTestId("plan-modal")).toBeHidden();
   await page.getByRole("button", { name: "View plan" }).click();

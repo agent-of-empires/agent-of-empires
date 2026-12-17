@@ -849,6 +849,7 @@ pub(crate) async fn start_server(
                                 message_keys,
                                 profile: profile.to_string(),
                                 cityhall_mode,
+                                acp_events_tx: acp_events_tx.clone(),
                             }))
                         }
                         Err(e) => {
@@ -900,11 +901,6 @@ pub(crate) async fn start_server(
         .unwrap_or(0);
     let socket_path = crate::daemon::host_transport::local_socket_path()?;
     let (unix_listener, _socket_lease) = super::peer::bind_private(&socket_path).await?;
-
-    {
-        let instances = instances.read().await;
-        crate::acp::version_probe::warn_for_structured_sessions(&instances, !is_daemon).await;
-    }
 
     let mut remote_serve_url: Option<Arc<RemoteServeUrl>> = None;
     let tunnel_handle = if remote || tailnet {
@@ -1515,6 +1511,7 @@ pub(crate) async fn start_server(
 
     push::spawn_consumer(state.clone()).await;
     push::spawn_login_required_consumer(state.clone(), login_notices).await;
+    super::plugin_push::spawn_consumer(state.clone());
     {
         let profile = state.served_profile().clone();
         let scopes = login_helper_scopes(&state).await;

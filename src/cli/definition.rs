@@ -349,46 +349,6 @@ struct ServeCli {
     args: ServeArgs,
 }
 
-pub const CLI_COMMAND_NAMES: &[&str] = &[
-    "add",
-    "agents",
-    "init",
-    "setup",
-    "list",
-    "ps",
-    "logs",
-    "log_level",
-    "remove",
-    "send",
-    "suggest",
-    "status",
-    "killall",
-    "daemon",
-    "session",
-    "group",
-    "plugin",
-    "profile",
-    "project",
-    "sandbox",
-    "worktree",
-    "tmux",
-    "sounds",
-    "theme",
-    "settings",
-    "cityhall",
-    "telemetry",
-    "mcp",
-    "skill",
-    "hooks",
-    "serve",
-    "url",
-    "acp",
-    "uninstall",
-    "update",
-    "migrate",
-    "completion",
-];
-
 pub fn command_name(command: &Commands) -> Option<&'static str> {
     Some(match command {
         Commands::Add(_) => "add",
@@ -437,6 +397,7 @@ pub fn command_name(command: &Commands) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::telemetry::CLI_COMMAND_NAMES;
     use clap::Parser;
 
     #[test]

@@ -19,24 +19,7 @@ use std::path::{Path, PathBuf};
 use tokio::sync::RwLock;
 
 use super::push_send::PUSH_TTL_SECS;
-
-/// Committed status transitions consumed by push, callbacks and plugin workers.
-#[derive(Clone, Debug, PartialEq)]
-pub struct StatusChange {
-    pub instance_id: String,
-    pub instance_title: String,
-    /// The session's effective profile when the change was published, so an async consumer can
-    /// still scope it after the row is gone.
-    pub effective_profile: String,
-    pub old: Status,
-    pub new: Status,
-    pub at: Timestamp,
-    /// Puts back the status a failed Retry's `Starting` replaced, rather than reporting a new one.
-    pub restores_prior: bool,
-    /// Corrects a status persisted before this daemon booted rather than reporting a live move,
-    /// so push, callbacks and sound cues skip it.
-    pub boot_seed: bool,
-}
+pub use crate::session::status_change::StatusChange;
 
 /// Publish once after the authoritative status commit; unchanged rows emit nothing.
 pub fn publish_status_change(
@@ -111,19 +94,6 @@ pub fn publish_new_failure(
             boot_seed: false,
         },
     );
-}
-
-impl StatusChange {
-    /// Only [`publish_new_failure`] sends a change that moves nothing; it is for push alone.
-    pub fn rearms_error(&self) -> bool {
-        self.old == self.new
-    }
-
-    /// An Idle entered from Stopped (a resume) or Starting (a launch reaching its prompt, or a
-    /// cancelled Retry's rollback) ended no turn, so it is no idle cue.
-    pub fn resumes_a_stop(&self) -> bool {
-        self.new == Status::Idle && matches!(self.old, Status::Stopped | Status::Starting)
-    }
 }
 
 /// Logs then broadcasts; the log must not depend on a subscriber existing.
@@ -349,6 +319,9 @@ impl SubscriptionStore {
     }
 
     pub fn record_delivery(&self, endpoint: &str, outcome: super::push_send::SendOutcome) {
+        if outcome == super::push_send::SendOutcome::TooLarge {
+            return; // the device takes the next, smaller message
+        }
         let mut map = self.delivery.lock().unwrap_or_else(|e| e.into_inner());
         let rec = map.entry(endpoint.to_string()).or_default();
         let now = Timestamp::now();
@@ -1232,7 +1205,7 @@ pub fn accepts_silent_push(sub: &Subscription) -> bool {
 }
 
 /// Send one push, record its outcome, and drop the subscription when the push service
-/// says it can never be delivered.
+/// says it can never be delivered. Skips a device removed since the caller read the list.
 pub async fn deliver<T: Serialize>(
     push: &PushState,
     client: &reqwest::Client,
@@ -1240,6 +1213,9 @@ pub async fn deliver<T: Serialize>(
     payload: &T,
     ttl_secs: u32,
 ) -> super::push_send::SendOutcome {
+    if push.store.get(&sub.endpoint).await.is_none() {
+        return super::push_send::SendOutcome::Gone;
+    }
     let outcome = super::push_send::send_one(client, push, sub, payload, ttl_secs).await;
     tracing::debug!(target: "push", status = outcome.as_str(), "push delivered");
     push.store.record_delivery(&sub.endpoint, outcome);
@@ -1576,7 +1552,7 @@ pub async fn test(
         delivered: u32::from(delivered),
         failed: u32::from(matches!(
             outcome,
-            SendOutcome::Rejected | SendOutcome::Failed
+            SendOutcome::TooLarge | SendOutcome::Rejected | SendOutcome::Failed
         )),
         gone: u32::from(outcome.is_dead()),
         reason: (!delivered).then(|| outcome.as_str()),
@@ -1775,7 +1751,7 @@ mod tests {
     }
 
     /// A later success does not erase the last failure, so the client can compare the
-    /// two timestamps; a failure keeps the most recent reason.
+    /// two timestamps; a failure keeps the most recent reason. Too large a message is neither.
     #[test]
     fn delivery_record_tracks_latest_success_and_failure() {
         use super::super::push_send::SendOutcome;
@@ -1786,6 +1762,7 @@ mod tests {
 
         store.record_delivery(ep, SendOutcome::Failed);
         store.record_delivery(ep, SendOutcome::KeyMismatch);
+        store.record_delivery(ep, SendOutcome::TooLarge);
         let rec = store.delivery(ep).unwrap();
         assert_eq!(rec.last_failure, Some("key-mismatch"));
         assert!(rec.last_success_at.is_none() && rec.last_failure_at.is_some());
@@ -1840,7 +1817,8 @@ mod tests {
     async fn delivery_records_drop_with_removed_subscriptions_but_outlive_gc() {
         use crate::server::push_send::SendOutcome;
         let tmp = tempfile::tempdir().unwrap();
-        let store = SubscriptionStore::load_or_empty(tmp.path().join("push.subscriptions.json"));
+        let push = PushState::init(tmp.path()).unwrap();
+        let store = &push.store;
         let sub = |endpoint: &str, owner: u8| Subscription {
             endpoint: endpoint.into(),
             p256dh: "pk".into(),
@@ -1866,6 +1844,11 @@ mod tests {
             .unwrap());
         assert_eq!(store.retain_owners(&[[1u8; 32]]).await.unwrap(), 1);
         assert!(store.gc_stale("https://p/dead", 0).await.unwrap());
+
+        // A send that waited while its device was removed; the key is no key, so it can't go out.
+        let client = super::super::push_send::build_client().unwrap();
+        let late = deliver(&push, &client, &sub("https://p/unsub", 1), &"x", 60).await;
+        assert_eq!(late, SendOutcome::Gone);
 
         assert_eq!(store.delivery("https://p/unsub"), None);
         assert_eq!(store.delivery("https://p/rotated"), None);

@@ -94,7 +94,7 @@ fn adapter_launch_pairs(
         return (host, true);
     };
     let env = crate::session::environment::collect_environment(&config.sandbox, sandbox);
-    let env = crate::acp::sandbox::effective_launch_env(agent, &config.session, &env, &[]);
+    let env = crate::acp::launch_env::effective_launch_env(agent, &config.session, &env, &[]);
     let pairs = env
         .iter()
         .map(|entry| (entry.key().to_string(), entry.value().to_string()))
@@ -3137,7 +3137,7 @@ mod tests {
             let login = &state.session_service.sandbox_login;
             let mut notices = login.subscribe();
             let exclusion =
-                crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &id, false)
+                crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, false)
                     .await
                     .unwrap();
             let (native, _exclusion) =

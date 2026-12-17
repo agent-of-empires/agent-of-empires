@@ -354,6 +354,17 @@ describe("ToolCard expanded bodies", () => {
       ["_aoe_title"],
     ],
     [
+      "question input cut at the preview cap",
+      makeToolCall({
+        name: "Status: ready",
+        args_preview: args({ _aoe_question: "Status: ready", _aoe_title: "Status: ready", note: "kept" }),
+      }),
+      makeCompletion({ text: "answered" }),
+      { toolKey: "claude" },
+      ["kept"],
+      ["_aoe_question"],
+    ],
+    [
       "memory frontmatter",
       makeToolCall({ kind: "read", args_preview: args({ path: `${MEMORY_DIR}/feedback_x.md` }) }),
       makeCompletion({ text: "---\nname: feedback x\ntype: feedback\ndescription: a note\n---\nbody text here" }),

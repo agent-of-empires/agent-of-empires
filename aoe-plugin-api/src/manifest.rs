@@ -667,9 +667,12 @@ pub struct UiContribution {
     /// `page` only: where the dashboard lists the page, and how the open page is framed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<PagePlacement>,
-    /// `page` only: the page can show the session it opens in a pane below itself.
+    /// `page` only: the page can show the session it opens in a split pane.
     #[serde(default, skip_serializing_if = "is_false")]
     pub split_view: bool,
+    /// `page` only: the plugin's own `bool` setting that, while off, keeps the page out of the dashboard's lists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_when: Option<String>,
     /// `pane` only: the worker pushes a stub and renders the content on `ui.pane.render`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub lazy: bool,
@@ -1140,8 +1143,8 @@ fn validate_agent_profile(
     check: &mut impl FnMut(bool, String),
 ) {
     use crate::agent_integration::{
-        AGENT_FREE_TEXT_LABELS_MAX, AGENT_FREE_TEXT_SELECTED_MAX, AGENT_PROFILE_LIST_MAX,
-        AGENT_PROFILE_REGEX_MAX, AGENT_PROFILE_STRING_MAX,
+        AGENT_FREE_TEXT_LABELS_MAX, AGENT_FREE_TEXT_SELECTED_MAX, AGENT_MCP_TITLE_SEPARATOR_MAX,
+        AGENT_PROFILE_LIST_MAX, AGENT_PROFILE_REGEX_MAX, AGENT_PROFILE_STRING_MAX,
     };
     const AGENT_PROFILE_REGEX_QUANTIFIER_MAX: usize = 2;
     let cards = &profile.card_aliases;
@@ -1168,6 +1171,23 @@ fn validate_agent_profile(
             format!(
                 "agent_integrations[{i}].profile.{field} must hold at most {AGENT_PROFILE_LIST_MAX} \
                  unique, nonempty printable strings of at most {AGENT_PROFILE_STRING_MAX} bytes"
+            ),
+        );
+    }
+    if let Some(separator) = &profile.mcp_title_separator {
+        let len = separator.chars().count();
+        check(
+            (1..=AGENT_MCP_TITLE_SEPARATOR_MAX).contains(&len)
+                && separator.chars().all(|c| {
+                    declaration_character_ok(c)
+                        && !c.is_alphanumeric()
+                        && !matches!(c, '_' | '-' | '.')
+                })
+                && !separator.chars().all(char::is_whitespace),
+            format!(
+                "agent_integrations[{i}].profile.mcp_title_separator must be \
+                 1..={AGENT_MCP_TITLE_SEPARATOR_MAX} printable characters, not all whitespace, \
+                 with no letter, digit, `_`, `-` or `.`"
             ),
         );
     }
@@ -1557,6 +1577,62 @@ fn validate_acp_declaration(
     }
 }
 
+/// A companion extension names readable files under its own config directory,
+/// and nothing outside it.
+fn validate_agent_extension(
+    i: usize,
+    extension: &crate::agent_integration::AgentExtensionDeclaration,
+    check: &mut impl FnMut(bool, String),
+) {
+    use crate::agent_integration::{AGENT_EXTENSION_FILES_MAX, AGENT_EXTENSION_PATH_MAX};
+    check(
+        declaration_rel_path_ok(&extension.config_dir)
+            && extension.config_dir.len() <= AGENT_EXTENSION_PATH_MAX,
+        format!(
+            "agent_integrations[{i}].extension.config_dir must be a relative directory inside the home directory"
+        ),
+    );
+    if let Some(var) = &extension.config_dir_env_var {
+        check(
+            declaration_config_dir_var_ok(var),
+            format!(
+                "agent_integrations[{i}].extension.config_dir_env_var must be an environment variable name that relocates a directory"
+            ),
+        );
+    }
+    check(
+        (1..=AGENT_EXTENSION_FILES_MAX).contains(&extension.files.len()),
+        format!(
+            "agent_integrations[{i}].extension.files must declare 1 to {AGENT_EXTENSION_FILES_MAX} files"
+        ),
+    );
+    for (j, file) in extension.files.iter().enumerate() {
+        for (field, path) in [("source", &file.source), ("target", &file.target)] {
+            check(
+                declaration_rel_path_ok(path) && path.len() <= AGENT_EXTENSION_PATH_MAX,
+                format!(
+                    "agent_integrations[{i}].extension.files[{j}].{field} must be a relative path with no `.` or `..` segment"
+                ),
+            );
+        }
+        let nested = |outer: &str, inner: &str| {
+            inner
+                .strip_prefix(outer)
+                .is_some_and(|rest| rest.starts_with('/'))
+        };
+        check(
+            !extension.files[..j].iter().any(|earlier| {
+                earlier.target.eq_ignore_ascii_case(&file.target)
+                    || nested(&earlier.target, &file.target)
+                    || nested(&file.target, &earlier.target)
+            }),
+            format!(
+                "agent_integrations[{i}].extension.files[{j}].target must be unique and must not contain or alias another target"
+            ),
+        );
+    }
+}
+
 fn validate_agent_declaration(
     i: usize,
     integration: &crate::agent_integration::AgentIntegrationContribution,
@@ -1602,6 +1678,7 @@ fn validate_agent_declaration(
         && integration.session_id.is_none()
         && integration.hooks.is_none()
         && integration.trust.is_none()
+        && integration.extension.is_none()
     {
         return;
     }
@@ -1617,6 +1694,9 @@ fn validate_agent_declaration(
     }
     if let Some(trust) = &integration.trust {
         validate_agent_trust(i, trust, integration, check);
+    }
+    if let Some(extension) = &integration.extension {
+        validate_agent_extension(i, extension, check);
     }
     if integration.hooks.is_some() && integration.trust.is_some() {
         check(
@@ -2268,7 +2348,8 @@ impl PluginManifest {
                         && integration.reply_fallback.is_none()
                         && integration.session_id.is_none()
                         && integration.hooks.is_none()
-                        && integration.trust.is_none()),
+                        && integration.trust.is_none()
+                        && integration.extension.is_none()),
                 format!("agent_integrations[{i}] declarations require api_version >= 21"),
             );
             check(
@@ -2324,6 +2405,10 @@ impl PluginManifest {
                 self.api_version >= 39 || !pane_rules,
                 format!("agent_integrations[{i}].detection.pane requires api_version >= 39"),
             );
+            check(
+                self.api_version >= 46 || integration.extension.is_none(),
+                format!("agent_integrations[{i}].extension requires api_version >= 46"),
+            );
             if let Some(profile) = &integration.profile {
                 check(
                     integration.command.is_some(),
@@ -2337,6 +2422,12 @@ impl PluginManifest {
                     self.api_version >= 38 || profile.free_text_options.is_none(),
                     format!(
                         "agent_integrations[{i}].profile.free_text_options requires api_version >= 38"
+                    ),
+                );
+                check(
+                    self.api_version >= 49 || profile.mcp_title_separator.is_none(),
+                    format!(
+                        "agent_integrations[{i}].profile.mcp_title_separator requires api_version >= 49"
                     ),
                 );
                 validate_agent_profile(i, profile, &mut check);
@@ -2388,6 +2479,20 @@ impl PluginManifest {
                 );
             }
             if let Some(launch) = integration.launch.as_ref() {
+                if launch.oneshot_flag_takes_prompt {
+                    check(
+                        self.api_version >= 48,
+                        format!(
+                            "agent_integrations[{i}].launch.oneshot_flag_takes_prompt requires api_version >= 48"
+                        ),
+                    );
+                    check(
+                        launch.oneshot_flag.is_some(),
+                        format!(
+                            "agent_integrations[{i}].launch.oneshot_flag_takes_prompt requires oneshot_flag"
+                        ),
+                    );
+                }
                 check(
                     launch.ready_markers.is_empty() || self.api_version >= 31,
                     format!(
@@ -2644,6 +2749,15 @@ impl PluginManifest {
                 "the session.transcript.read capability requires api_version >= 32".into(),
             );
         }
+        if self.api_version < 47 {
+            check(
+                !self
+                    .capabilities
+                    .iter()
+                    .any(|c| c.as_str() == "session.transcript.provide"),
+                "the session.transcript.provide capability requires api_version >= 47".into(),
+            );
+        }
         if self.api_version < 20 {
             check(
                 self.ui.iter().all(|u| !u.deep_link),
@@ -2654,6 +2768,12 @@ impl PluginManifest {
             check(
                 self.ui.iter().all(|u| !u.split_view),
                 "split_view requires api_version >= 43".into(),
+            );
+        }
+        if self.api_version < 50 {
+            check(
+                self.ui.iter().all(|u| u.visible_when.is_none()),
+                "visible_when requires api_version >= 50".into(),
             );
         }
         if let Some(suggestions) = &self.suggestions {
@@ -2820,9 +2940,10 @@ impl PluginManifest {
                         && u.entry.is_none()
                         && !u.deep_link
                         && u.placement.is_none()
-                        && !u.split_view,
+                        && !u.split_view
+                        && u.visible_when.is_none(),
                     format!(
-                        "ui[{i}]: title, icon, entry, deep_link, placement and split_view are only valid on a page slot"
+                        "ui[{i}]: title, icon, entry, deep_link, placement, split_view and visible_when are only valid on a page slot"
                     ),
                 );
                 continue;
@@ -2831,6 +2952,16 @@ impl PluginManifest {
                 self.api_version >= 41 || u.placement != Some(PagePlacement::Sidebar),
                 format!("ui[{i}].placement = \"sidebar\" requires api_version >= 41"),
             );
+            if let Some(key) = &u.visible_when {
+                check(
+                    self.settings
+                        .iter()
+                        .filter(|s| &s.key == key)
+                        .map(|s| s.value_type)
+                        .eq([SettingType::Bool]),
+                    format!("ui[{i}].visible_when {key:?} must name a bool setting this plugin declares once"),
+                );
+            }
             // The id is a URL path segment of the page route.
             check(
                 u.id.bytes()
@@ -3569,6 +3700,51 @@ mod tests {
                 "split_view on another slot",
                 format!("{HEAD}43\n\n[[ui]]\nslot = \"card\"\nid = \"c\"\nsplit_view = true\n"),
                 "only valid on a page slot",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn page_visible_when_names_a_declared_bool_setting() {
+        const SETTINGS: &str = "\n[[settings]]\nkey = \"desk\"\ntype = \"bool\"\n\n\
+            [[settings]]\nkey = \"size\"\ntype = \"integer\"\n";
+        let ui = |api: u32, slot: &str, key: &str| {
+            let page = if slot == "page" {
+                "title = \"B\"\nentry = \"x.html\"\n"
+            } else {
+                ""
+            };
+            format!(
+                "{HEAD}{api}\n\n[[ui]]\nslot = \"{slot}\"\nid = \"b\"\n{page}visible_when = \"{key}\"\n{SETTINGS}"
+            )
+        };
+        let m = PluginManifest::from_toml_str(&ui(50, "page", "desk")).expect("parses");
+        assert_eq!(m.ui[0].visible_when.as_deref(), Some("desk"));
+        rejects(&[
+            (
+                "visible_when before api_version 50",
+                ui(49, "page", "desk"),
+                "visible_when requires api_version >= 50",
+            ),
+            (
+                "visible_when on another slot",
+                ui(50, "card", "desk"),
+                "only valid on a page slot",
+            ),
+            (
+                "an undeclared setting",
+                ui(50, "page", "nope"),
+                "visible_when \"nope\" must name a bool setting",
+            ),
+            (
+                "a setting of another type",
+                ui(50, "page", "size"),
+                "visible_when \"size\" must name a bool setting",
+            ),
+            (
+                "a setting declared twice",
+                ui(50, "page", "desk") + "\n[[settings]]\nkey = \"desk\"\ntype = \"string\"\n",
+                "visible_when \"desk\" must name a bool setting",
             ),
         ]);
     }

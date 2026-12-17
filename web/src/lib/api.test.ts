@@ -184,12 +184,12 @@ const requestCases: RequestCase[] = [
     () => api.markVolumeIgnoresGlobsAcknowledged(),
     { result: true },
   ],
-  ["POST /api/profiles", () => api.createProfile("work"), { body: { name: "work" }, result: true }],
+  ["POST /api/profiles", () => api.createProfile("work"), { body: { name: "work" }, result: { ok: true } }],
   ["DELETE /api/profiles/my%20work", () => api.deleteProfile("my work"), { result: true }],
   [
     "PATCH /api/profiles/old/rename",
     () => api.renameProfile("old", "new"),
-    { body: { new_name: "new" }, result: true },
+    { body: { new_name: "new" }, result: { ok: true } },
   ],
   ["PATCH /api/default-profile", () => api.setDefaultProfile("work"), { body: { name: "work" }, result: true }],
   [
@@ -685,6 +685,16 @@ const requestCases: RequestCase[] = [
     { body: { method: "m", params: {}, session_id: null }, respond: json({}), result: { baselineRevision: null } },
   ],
   [
+    "POST /api/plugins/p/provider-calls/picture.get",
+    () => api.callPluginWorker("p", "picture.get", { id: 7 }),
+    { body: { id: 7 }, respond: json({ data: "AA==" }), result: { ok: true, result: { data: "AA==" } } },
+  ],
+  [
+    "POST /api/plugins/p/provider-calls/picture.get",
+    () => api.callPluginWorker("p", "picture.get", {}),
+    { body: {}, respond: json(null), result: { ok: true, result: null } },
+  ],
+  [
     "POST /api/plugins/acme.cron/settings/options/resolve",
     () => api.resolvePluginOptions("acme.cron", "acp_agents", ["x"]),
     {
@@ -989,6 +999,7 @@ const failureCases: [string, () => Promise<unknown>, unknown][] = [
   ["attachSessionProject", () => api.attachSessionProject("s1", "p", { epoch: "boot" }), { ok: false }],
   ["resolveMcpConflict", () => api.resolveMcpConflict("n", "a", "aoe", "fp"), "error"],
   ["invokePluginAction", () => api.invokePluginAction("p", "m"), null],
+  ["callPluginWorker", () => api.callPluginWorker("p", "picture", {}), { ok: false }],
   ["resolvePluginOptions", () => api.resolvePluginOptions("p", "s", []), []],
   ["fetchSound", () => api.fetchSound("idle"), null],
   ["fetchProfileAgents", () => api.fetchProfileAgents("work"), null],
@@ -1004,6 +1015,36 @@ describe("failure fallbacks", () => {
     offline();
     expect(await call()).toEqual(fallback);
   });
+});
+
+it("callPluginWorker keeps the Daemon's reason for a refused or failed call", async () => {
+  fetchSpy.mockResolvedValueOnce(
+    new Response(JSON.stringify({ error: "provider_timeout", message: "timed out" }), { status: 504 }),
+  );
+  expect(await api.callPluginWorker("p", "picture", {})).toEqual({ ok: false, message: "timed out" });
+});
+
+it("callPluginWorker gives up on a reply whose body stalls, later than any declared call may run", async () => {
+  const deadline = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+  let reading = () => {};
+  const read = new Promise<void>((resolve) => (reading = resolve));
+  fetchSpy.mockImplementationOnce(async (_url, init) => {
+    const body = new ReadableStream({
+      start: (c) => init?.signal?.addEventListener("abort", () => c.error(init.signal?.reason)),
+      pull: () => reading(),
+    });
+    return new Response(body);
+  });
+  try {
+    const call = api.callPluginWorker("p", "picture", {});
+    await read;
+    deadline.abort();
+    expect(await call).toEqual({ ok: false });
+    expect(timeout.mock.calls[0]![0]).toBeGreaterThan(60_000);
+  } finally {
+    timeout.mockRestore();
+  }
 });
 
 describe("queue Clear receipts", () => {
@@ -1534,40 +1575,6 @@ describe("installAcpAgent", () => {
   ])("throws on %s", async (_name, response, message) => {
     fetchSpy.mockResolvedValueOnce(response);
     await expect(api.installAcpAgent("s-1")).rejects.toThrow(message);
-  });
-});
-
-describe("installAgentAdapter", () => {
-  it.each([
-    ["success", json({ agent: "claude", adapter: "claude-agent-acp" }), null],
-    [
-      "passphrase",
-      json({ error: "elevation_required" }, 403),
-      { message: "Confirm your passphrase, then install again.", retry: true },
-    ],
-    ["refusal", json({ error: "not_installable", message: "Can't." }, 400), { message: "Can't.", retry: false }],
-    ["silent refusal", new Response("", { status: 500 }), { message: "Server returned 500", retry: false }],
-    [
-      "failed npm run",
-      json({ error: "install_failed", message: "npm ci failed." }, 500),
-      { message: "npm ci failed.", retry: true },
-    ],
-    ["proxy timeout", new Response("", { status: 524 }), { message: "Server returned 524", retry: true }],
-    // The code decides, so the form offers the command to run by hand.
-    [
-      "failed Node download",
-      json({ error: "node_download_failed", message: "Couldn't download Node: fetch." }, 502),
-      { message: "Couldn't download Node: fetch.", retry: false },
-    ],
-    [
-      "stalled download or npm run",
-      json({ error: "install_timeout", message: "`npm ci` did not finish within 180s." }, 504),
-      { message: "`npm ci` did not finish within 180s.", retry: true },
-    ],
-  ])("maps %s", async (_name, response, expected) => {
-    fetchSpy.mockResolvedValueOnce(response);
-    expect(await api.installAgentAdapter("my agent")).toEqual(expected);
-    expect(lastCall()).toMatchObject({ url: "/api/acp/agents/my%20agent/install", init: { method: "POST" } });
   });
 });
 
@@ -2236,6 +2243,31 @@ it.each([
   [undefined, false],
 ])("isDebugBuild(%o) is %s", (about, expected) => {
   expect(api.isDebugBuild(about as ServerAbout | null | undefined)).toBe(expected);
+});
+
+it("an extension answer the Daemon never confirms counts as failed", { timeout: 1000 }, async () => {
+  const stalls = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(stalls.signal);
+  try {
+    fetchSpy.mockImplementation(
+      (_, init) =>
+        new Promise((_resolve, reject) => init?.signal?.addEventListener("abort", () => reject(new Error("timeout")))),
+    );
+    const answer = api.decideAgentExtension({
+      plugin_id: "acme.omp",
+      plugin_version: "1.0.0",
+      tool: "claude",
+      profile: "",
+      path: "/tmp/proj",
+      targets: [],
+      action: "skip",
+    });
+    expect(timeout).toHaveBeenCalledWith(api.WRITE_RECEIPT_DEADLINE_MS);
+    stalls.abort();
+    expect(await answer).toMatchObject({ ok: false });
+  } finally {
+    timeout.mockRestore();
+  }
 });
 
 describe("profile settings write guard", () => {

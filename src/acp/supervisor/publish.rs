@@ -57,31 +57,31 @@ impl<S: BroadcastSink> Supervisor<S> {
         session_id: &str,
         message: String,
         cause: Option<StartupCause>,
-        claim: crate::server::acp_events::StartupErrorClaim<'_>,
+        claim: crate::acp::startup_claim::StartupErrorClaim<'_>,
     ) -> Option<Persisted> {
         let event = Event::AgentStartupError { message, cause };
         #[cfg(test)]
         super::sink::blocking_io(|| {
-            crate::server::acp_events::retry_test_gate::BlockingGate::wait(&format!(
+            crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
                 "{session_id}#fetch"
             ))
         });
         let counter = super::session_seq(&self.next_seqs, session_id);
         super::sink::blocking_io(|| {
             #[cfg(test)]
-            crate::server::acp_events::retry_test_gate::BlockingGate::wait(&format!(
+            crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
                 "{session_id}#counter"
             ));
             let mut last = super::lock_recover(&counter.next);
             let owned = claim.owned()?;
             #[cfg(test)]
-            crate::server::acp_events::retry_test_gate::BlockingGate::wait(&format!(
+            crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
                 "{session_id}#allocate"
             ));
             let seq = counter.allocate(&mut last);
             drop(owned);
             #[cfg(test)]
-            crate::server::acp_events::retry_test_gate::BlockingGate::wait(&format!(
+            crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
                 "{session_id}#queue"
             ));
             Some(
@@ -679,6 +679,7 @@ mod tests {
         assert_eq!(
             *cause,
             Some(StartupCause::SandboxLoginRequired {
+                tool: Some("claude".to_string()),
                 command: Some("my claude".to_string()),
                 profile: Some("work".to_string()),
             })
@@ -687,7 +688,7 @@ mod tests {
         let wire = serde_json::to_value(&frames[1].2).unwrap();
         assert_eq!(
             wire["AgentStartupError"]["cause"],
-            serde_json::json!({ "kind": "sandbox_login_required" }),
+            serde_json::json!({ "kind": "sandbox_login_required", "tool": "claude" }),
             "{wire}"
         );
     }

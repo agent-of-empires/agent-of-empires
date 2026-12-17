@@ -22,8 +22,6 @@ function baseArgs(overrides: Partial<Args> = {}): Args {
     onNewSession: vi.fn(),
     onNewScratch: vi.fn(),
     onSelectSession: vi.fn(),
-    onJumpToAttention: vi.fn(),
-    hasAttentionSession: false,
     onSessionStateAction: vi.fn(),
     onToggleDiff: vi.fn(),
     onOpenSettings: vi.fn(),
@@ -46,7 +44,6 @@ describe("useCommandActions focus mode", () => {
     "action:new-session",
     "action:new-scratch-session",
     "action:go-dashboard",
-    "action:jump-attention",
     "action:toggle-sidebar",
     "session:b",
   ];
@@ -57,7 +54,6 @@ describe("useCommandActions focus mode", () => {
     const actions = actionsFor({
       sessions,
       activeSessionId: "a",
-      hasAttentionSession: true,
       onEnterFocusMode,
       onOpenFocusWindow,
     });
@@ -97,7 +93,6 @@ describe("useCommandActions focus mode", () => {
     const actions = actionsFor({
       sessions,
       activeSessionId: "a",
-      hasAttentionSession: true,
       focusMode: true,
       onExitFocusMode,
     });
@@ -112,7 +107,7 @@ describe("useCommandActions focus mode", () => {
   });
 });
 
-describe("useCommandActions creation and attention commands", () => {
+describe("useCommandActions creation commands", () => {
   it("offers New scratch session right after New session, dispatching onNewScratch", () => {
     const onNewScratch = vi.fn();
     const actions = actionsFor({ onNewScratch });
@@ -130,15 +125,6 @@ describe("useCommandActions creation and attention commands", () => {
     const ids = actionsFor({ readOnly: true }).map((a) => a.id);
     expect(ids).not.toContain("action:new-session");
     expect(ids).not.toContain("action:new-scratch-session");
-  });
-
-  it("offers jump-to-attention only when something needs attention", () => {
-    expect(find(actionsFor(), "action:jump-attention")).toBeUndefined();
-    const onJumpToAttention = vi.fn();
-    const jump = find(actionsFor({ hasAttentionSession: true, onJumpToAttention }), "action:jump-attention")!;
-    expect(jump).toMatchObject({ title: "Go to next attention session", group: "Actions", shortcut: "a" });
-    jump.perform();
-    expect(onJumpToAttention).toHaveBeenCalledTimes(1);
   });
 });
 

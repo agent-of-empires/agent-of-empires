@@ -178,7 +178,7 @@ fn live_extra_terminals(
 ) -> Vec<crate::session::AuxiliaryTarget> {
     use crate::session::AuxiliaryTarget;
     use crate::tmux::SessionKind;
-    let tail = format!("_{}_t", crate::cli::truncate_id(id, 8));
+    let tail = format!("_{}_t", crate::util::truncate_id(id, 8));
     let mut targets: Vec<_> = panes
         .iter()
         .filter_map(|(name, pane)| {
@@ -836,6 +836,9 @@ pub(crate) async fn ensure_native_container_terminal(
             },
             lifecycle_generation: identity.0,
             profile: identity.1,
+            agent_process_confirmed: false,
+            agent_pane_id: None,
+            agent_pane_identity: None,
         };
         let publication = handle.block_on(worker_state.publication.write());
         let mut rows = handle.block_on(worker_state.instances.write());

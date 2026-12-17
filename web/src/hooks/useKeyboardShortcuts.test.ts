@@ -15,7 +15,6 @@ function mount(ready = true) {
   const actions = {
     onNew: vi.fn(),
     onFocusSidebar: vi.fn(),
-    onJumpToAttention: vi.fn(),
     onNewScratch: vi.fn(),
     onDiff: vi.fn(),
     onEscape: vi.fn(),
@@ -126,7 +125,6 @@ describe("useKeyboardShortcuts", () => {
 
     expect(event.defaultPrevented).toBe(true);
     expect(actions.onFocusSidebar).toHaveBeenCalledOnce();
-    expect(actions.onJumpToAttention).not.toHaveBeenCalled();
     unmount();
     container.remove();
   });

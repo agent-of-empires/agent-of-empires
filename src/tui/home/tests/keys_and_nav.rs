@@ -2163,3 +2163,79 @@ fn setting_notice_hides_while_live_send_captures_and_keys_do_not_dismiss_it_then
     env.view.handle_key(key(KeyCode::Char('.')), None);
     assert!(pending_notice_keys().is_empty());
 }
+
+/// An answer sent for a companion extension must not create the session after
+/// the form that was waiting for it is gone.
+#[test]
+#[serial]
+fn esc_in_the_form_during_an_extension_install_creates_no_session() {
+    let mut env = create_test_env_empty();
+    env.view.open_new_session_dialog();
+    let (tx, rx) = std::sync::mpsc::channel();
+    env.view.pending_extension_decision = Some(crate::tui::home::PendingExtensionDecision {
+        result: rx,
+        display_name: "OMP".to_string(),
+        is_update: false,
+        installed: true,
+        data: NewSessionData {
+            path: "/nonexistent/project-for-the-extension-decision".to_string(),
+            tool: "omp".to_string(),
+            ..NewSessionData::default()
+        },
+    });
+
+    env.view.handle_key(key(KeyCode::Esc), None);
+    assert!(env.view.new_dialog.is_none());
+    assert!(
+        env.view.pending_extension_decision.is_none(),
+        "Escape drops the sent answer as it drops a pending offer request"
+    );
+
+    assert!(
+        tx.send(Ok(())).is_err(),
+        "the answer has no receiver left to continue the creation"
+    );
+    env.view.tick_dialog();
+    assert!(
+        env.view.info_dialog.is_none() && env.view.pending_creation.is_none(),
+        "the cancelled answer must not create a session"
+    );
+}
+
+/// A second Enter while the answer is saved must not ask for another offer, which
+/// would open over the created session and create a second one.
+#[test]
+#[serial]
+fn enter_in_the_form_while_an_extension_answer_is_saved_submits_nothing() {
+    for (saving, submits) in [(true, false), (false, true)] {
+        let mut env = create_test_env_empty();
+        crate::session::config::update_config(|config| {
+            config.acp.structured_view = crate::session::config::StructuredView::Off;
+        })
+        .unwrap();
+        crate::session::config::update_app_state(|state| {
+            state.has_acknowledged_agent_hooks = true;
+        })
+        .unwrap();
+        env.view.open_new_session_dialog();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        env.view.pending_extension_decision =
+            saving.then(|| crate::tui::home::PendingExtensionDecision {
+                result: rx,
+                display_name: "OMP".to_string(),
+                is_update: false,
+                installed: true,
+                data: NewSessionData::default(),
+            });
+
+        env.view.handle_key(key(KeyCode::Enter), None);
+
+        assert_eq!(
+            env.view.pending_extension_offer.is_some(),
+            submits,
+            "saving {saving}"
+        );
+        assert_eq!(env.view.pending_extension_decision.is_some(), saving);
+        assert!(env.view.new_dialog.is_some(), "the form stays");
+    }
+}

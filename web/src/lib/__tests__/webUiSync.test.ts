@@ -100,6 +100,15 @@ describe("hydrateWebUiStateFromServer", () => {
     expect(patchWebUiState).not.toHaveBeenCalled();
   });
 
+  it("takes only synced keys from the server, so it cannot switch on this device's input trace", async () => {
+    getWebUiState.mockResolvedValue({ "aoe-live-debug": "true", "aoe-acp-last-tool": "claude" });
+
+    await hydrateWebUiStateFromServer();
+
+    expect(localStorage.getItem("aoe-acp-last-tool")).toBe("claude");
+    expect(localStorage.getItem("aoe-live-debug")).toBeNull();
+  });
+
   it("leaves the local cache untouched when the fetch fails", async () => {
     localStorage.setItem("aoe-sidebar-sunk-expanded", "0");
     getWebUiState.mockResolvedValue(null);

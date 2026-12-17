@@ -49,6 +49,7 @@ import {
 } from "../lib/settingsIntros";
 import { PluginSettingsSections } from "./settings/PluginSettingsSections";
 import { LogsSettings } from "./settings/LogsSettings";
+import { LiveDebugSetting } from "./settings/LiveDebugSetting";
 import { SuggestionsSettings } from "./settings/SuggestionsSettings";
 import type { PresetFocus } from "./settings/SuggestionPresetEditor";
 import { useSuggestionsSnapshot } from "./settings/useSuggestionsSnapshot";
@@ -492,11 +493,12 @@ export function SettingsView({
   const sendSave = useCallback(
     (section: string, field: string, value: unknown): Promise<boolean> => {
       if (!selectedProfile) return Promise.resolve(false);
-      const patch = { [section]: { [field]: value } };
       // CityHall denies the general save at its boundary; its curated trash
       // toggles are profile overrides with their own narrow endpoint.
-      const send = () =>
-        cityhall ? updateProfileSettings(selectedProfile, patch) : updateSettings(patch, selectedProfile);
+      const send = (toSave: unknown) => {
+        const patch = { [section]: { [field]: toSave } };
+        return cityhall ? updateProfileSettings(selectedProfile, patch) : updateSettings(patch, selectedProfile);
+      };
       // The login row re-reads once the credential mode is on the server: when the save commits, or when a fetch confirms an uncertain one.
       const credential = section === "sandbox" && field === "shared_credential";
       const reread = () => setCredentialSaves((n) => n + 1);
@@ -937,7 +939,7 @@ export function SettingsView({
               <div>
                 <h4 className={CAPTION}>Server defaults</h4>
                 <p className="px-1 -mt-1 text-[13px] md:text-body text-text-secondary">
-                  Which session events send a push notification, for every browser.
+                  What sends a push notification, for every browser.
                 </p>
               </div>
               {settings && (
@@ -1216,6 +1218,12 @@ export function SettingsView({
             >
               {renderTabContent()}
             </fieldset>
+            {/* Saved on this device, so it works offline too. */}
+            {activeTab === "logs" && (
+              <div className="pt-6">
+                <LiveDebugSetting />
+              </div>
+            )}
           </div>
         </div>
       </div>

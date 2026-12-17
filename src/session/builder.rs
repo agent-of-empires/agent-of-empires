@@ -1471,6 +1471,11 @@ pub mod structured {
         {
             return Ok(());
         }
+        if let Some(reason) = pinned_block(&command, config, host_environment) {
+            return Err(StructuredChoiceError::AdapterMissing(format!(
+                "{reason}. Or turn Structured off for a terminal session."
+            )));
+        }
         let hint = crate::acp::install_hints::install_hint_for(&command)
             .unwrap_or("install via your package manager and retry");
         Err(StructuredChoiceError::AdapterMissing(format!(
@@ -1528,23 +1533,6 @@ pub mod structured {
         Ok(spec.command)
     }
 
-    /// The adapter command a create with `agent` and no command override launches, for an
-    /// install offer that must fix the same binary the create checks.
-    pub fn launched_adapter_command(
-        agent: &str,
-        config: &crate::session::Config,
-    ) -> Option<String> {
-        let choice = StructuredChoice {
-            tool: agent,
-            agent_name: None,
-            command_override: "",
-            sandboxed: false,
-            project_path: None,
-            preparation_hooks: &|| false,
-        };
-        launched_adapter(&choice, agent, config).ok()
-    }
-
     /// Whether `agent` is ACP-capable and its adapter passes the create check, for the agent
     /// list. No launch directory is searched, so relative PATH entries pass and the list is
     /// never stricter than a create. `preparation_hooks` is the create's hook question.
@@ -1589,6 +1577,23 @@ pub mod structured {
         )
     }
 
+    /// Why a pinned adapter can't start here, `None` for one that can or isn't pinned.
+    fn pinned_block(
+        command: &str,
+        config: &crate::session::Config,
+        host_environment: &[(String, String)],
+    ) -> Option<String> {
+        crate::acp::adapters::is_bundled(command).then_some(())?;
+        // As at spawn: an inherited CLI override counts, and the configured pairs win.
+        let mut environment = crate::session::environment::inherited_host_env_for(config);
+        environment.extend_from_slice(host_environment);
+        crate::acp::adapters::pinned_launch_block(
+            command,
+            &environment,
+            config.acp.auto_install_adapters,
+        )
+    }
+
     fn adapter_reachable_with(
         command: &str,
         project_path: Option<&std::path::Path>,
@@ -1603,12 +1608,15 @@ pub mod structured {
         if !is_bare_command(command) {
             let path = std::path::Path::new(command);
             if command.contains("${aoe_data_dir}") || path.is_absolute() {
-                return crate::cli::acp::command_present(command);
+                return crate::acp::command_lookup::command_present(command);
             }
             // Spawned from the project, so a relative path resolves there; a launch
             // directory that doesn't exist yet may still gain it.
             return command.contains("${")
                 || project_path.is_none_or(|cwd| !cwd.is_dir() || cwd.join(path).exists());
+        }
+        if crate::acp::adapters::is_bundled(command) {
+            return pinned_block(command, config, host_environment).is_none();
         }
         let app_dir = crate::session::get_app_dir().ok();
         if resolve_agent_command(command, app_dir.as_deref()).is_ok() {
@@ -2279,6 +2287,35 @@ mod tests {
                     "{label}: asked about hooks for a reachable adapter"
                 );
             }
+        }
+    }
+
+    /// A CLI override the Daemon passes on counts for a pinned adapter's create check, as
+    /// at spawn; one it doesn't pass on doesn't.
+    #[test]
+    #[serial_test::serial]
+    fn an_inherited_agent_cli_override_passes_the_structured_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let empty = tmp.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        let _home = crate::session::test_support::isolate_home(tmp.path())
+            .and_set("PATH", &empty)
+            .and_set("CODEX_PATH", tmp.path().join("codex"));
+        let _unset = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR"]);
+        let _fixed = crate::acp::acp_client::skip_fixed_search_dirs();
+        let choice = structured::StructuredChoice {
+            tool: "codex",
+            agent_name: None,
+            command_override: "",
+            sandboxed: false,
+            project_path: Some(tmp.path()),
+            preparation_hooks: &|| false,
+        };
+        for inherit in [true, false] {
+            let mut config = crate::session::Config::default();
+            config.session.inherit_host_environment = inherit;
+            let got = structured::validate_structured_choice_with(&choice, &config, &[], None);
+            assert_eq!(got.is_ok(), inherit, "inherit {inherit}: {got:?}");
         }
     }
 
@@ -3446,6 +3483,50 @@ mod tests {
             .unwrap();
         assert_eq!(sandbox.before_start_hook_env, ["TOKEN", "H=2"]);
         assert_eq!(sandbox.extra_env, Some(vec!["A=1".to_string()]));
+    }
+
+    /// The host's `agent` is Cursor's, the image's is Grok's, and one setting serves both.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_sandbox_created_after_v081_still_runs_the_images_agent() {
+        let home = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take("default");
+        let _bin = crate::session::test_support::install_login_shell_path_command(
+            home.path(),
+            "docker",
+            "#!/bin/sh\nexit 0\n",
+        );
+        let bin = home.path().join("bin");
+        std::fs::copy(bin.join("docker"), bin.join("cursor-agent")).unwrap();
+        std::os::unix::fs::symlink("cursor-agent", bin.join("agent")).unwrap();
+        let app = crate::session::get_app_dir().unwrap();
+        std::fs::write(
+            app.join("config.toml"),
+            "[session.custom_agents]\ngrok-work = \"agent\"\n\
+             [sandbox]\ncontainer_runtime = \"docker\"\ndefault_image = \"grok:latest\"\n",
+        )
+        .unwrap();
+        std::fs::write(app.join(".schema_version"), "80").unwrap();
+        crate::migrations::run_migrations().unwrap();
+
+        let project = tempfile::tempdir().unwrap();
+        for image in ["", "other-grok:1"] {
+            let mut params = custom_agent_params(project.path(), "grok-work");
+            params.sandbox = true;
+            params.sandbox_image = image.into();
+            let built = build_instance(params, &[], &[], "default")
+                .unwrap()
+                .instance;
+            assert_eq!(built.command, "agent", "{image:?}");
+            let want = if image.is_empty() {
+                "grok:latest"
+            } else {
+                image
+            };
+            assert_eq!(built.sandbox_info.unwrap().image, want);
+        }
     }
 
     #[test]

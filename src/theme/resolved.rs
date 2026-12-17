@@ -555,7 +555,7 @@ mod tests {
     use std::{collections::BTreeSet, fs, path::Path};
 
     use super::*;
-    use crate::tui::styles::builtin_theme_names;
+    use crate::theme::builtin_theme_names;
 
     #[test]
     fn resolve_builtins_and_fallback() {

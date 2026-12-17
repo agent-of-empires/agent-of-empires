@@ -104,7 +104,8 @@ async function applyServerState(): Promise<void> {
     return;
   }
 
+  // The server keeps whatever key it is sent, so a device-only setting must be refused here too.
   for (const [key, value] of Object.entries(server)) {
-    rawSet(key, value);
+    if (isSyncedKey(key)) rawSet(key, value);
   }
 }

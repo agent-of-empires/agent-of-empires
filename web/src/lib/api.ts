@@ -20,6 +20,8 @@ import type {
   CreateProgress,
   CreateStage,
   CreateSessionRequest,
+  AgentExtensionDecision,
+  AgentExtensionOffer,
   McpAccessChoice,
   CreationTrustFingerprint,
   ImportableSession,
@@ -1008,6 +1010,7 @@ export interface PluginAgentKey {
 export interface PluginAgentLaunch {
   aliases?: string[];
   oneshot_flag?: string;
+  oneshot_flag_takes_prompt?: boolean;
   instruction_flag?: string;
   model_flag?: string;
   yolo?: { kind: "flag"; flag: string } | { kind: "always" } | { kind: "env"; key: string; value: string };
@@ -1040,6 +1043,7 @@ export interface PluginAgentProfile {
   skills?: boolean;
   subagent_tool_names?: string[];
   mcp_prefixes?: string[];
+  mcp_title_separator?: string | null;
   card_aliases?: Partial<Record<"execute" | "read" | "edit" | "delete" | "search" | "fetch" | "think", string[]>>;
   special_titles?: Partial<Record<"skill_names" | "schedule_names" | "harness_names" | "workflow_names", string[]>>;
   memory_path_regex?: string | null;
@@ -1355,8 +1359,10 @@ export interface PluginPage {
   deep_link?: boolean;
   /** Where a wide screen lists the page. Absent on older daemons, which list every page in the header. */
   placement?: "header" | "sidebar";
-  /** The page offers split view, showing the session it opens below itself. Absent on older daemons. */
+  /** The page's `openSession` opens a split view with that session. Absent on older daemons. */
   split_view?: boolean;
+  /** The page's `visible_when` setting is off: no list shows it, and its URL still opens it. Absent on older daemons. */
+  hidden?: boolean;
 }
 
 export interface PluginUiState {
@@ -1449,6 +1455,28 @@ export async function invokePluginAction(
     return { baselineRevision: typeof revision === "number" ? revision : null };
   } catch {
     return null;
+  }
+}
+
+/** A declared call may run for 60 s; the rest is for moving up to 16 MiB each way. */
+const PLUGIN_WORKER_CALL_TIMEOUT_MS = 180_000;
+
+/** Calls a worker method the plugin's manifest lists in `provider_calls` and returns its reply. A failure carries
+ *  the Daemon's reason, or none when the Daemon gave no readable answer. */
+export async function callPluginWorker(
+  pluginId: string,
+  name: string,
+  params: Record<string, unknown>,
+): Promise<{ ok: true; result: unknown } | { ok: false; message?: string }> {
+  try {
+    const res = await fetch(`/api/plugins/${encodeURIComponent(pluginId)}/provider-calls/${encodeURIComponent(name)}`, {
+      ...jsonInit("POST", params),
+      signal: AbortSignal.timeout(PLUGIN_WORKER_CALL_TIMEOUT_MS),
+    });
+    if (res.ok) return { ok: true, result: await res.json() };
+    return { ok: false, message: stringField((await res.json()) as Payload | null, "message") };
+  } catch {
+    return { ok: false };
   }
 }
 
@@ -1648,12 +1676,22 @@ export async function markVolumeIgnoresGlobsAcknowledged(): Promise<boolean> {
 
 // --- Profile management ---
 
-export async function createProfile(name: string): Promise<boolean> {
+/** A Profile Create or rename: taken, or why not, as the Daemon said it (trimmed), its bare status, or no answer. */
+export type ProfileWrite = { ok: true } | { ok: false; message?: string; status?: number };
+
+async function profileWrite(url: string, init: RequestInit): Promise<ProfileWrite> {
   try {
-    return await fetchOk("/api/profiles", jsonInit("POST", { name }));
+    const reply = await send(url, init);
+    if (reply.ok) return { ok: true };
+    const message = stringField(reply.payload, "message")?.trim().slice(0, 200);
+    return { ok: false, message: message || undefined, status: reply.status };
   } catch {
-    return false;
+    return { ok: false };
   }
+}
+
+export function createProfile(name: string): Promise<ProfileWrite> {
+  return profileWrite("/api/profiles", jsonInit("POST", { name }));
 }
 
 export async function deleteProfile(name: string): Promise<boolean> {
@@ -1664,12 +1702,8 @@ export async function deleteProfile(name: string): Promise<boolean> {
   }
 }
 
-export async function renameProfile(name: string, newName: string): Promise<boolean> {
-  try {
-    return await fetchOk(`/api/profiles/${encodeURIComponent(name)}/rename`, jsonInit("PATCH", { new_name: newName }));
-  } catch {
-    return false;
-  }
+export function renameProfile(name: string, newName: string): Promise<ProfileWrite> {
+  return profileWrite(`/api/profiles/${encodeURIComponent(name)}/rename`, jsonInit("PATCH", { new_name: newName }));
 }
 
 export function setDefaultProfile(name: string): Promise<boolean> {
@@ -2448,36 +2482,6 @@ export async function installAcpAgent(sessionId: string): Promise<InstallAgentRe
   return payload as unknown as InstallAgentResponse;
 }
 
-/** Why an adapter install didn't finish; `retry` once the user can try again as is. */
-export interface InstallAdapterFailure {
-  message: string;
-  retry: boolean;
-}
-
-/**
- * Install an Agent's pinned ACP adapter into aoe's data dir. Resolves to null once installed. On
- * `elevation_required` the passphrase prompt opens and the failure asks for a retry.
- */
-export async function installAgentAdapter(agent: string): Promise<InstallAdapterFailure | null> {
-  try {
-    const { ok, status, payload } = await send(`/api/acp/agents/${encodeURIComponent(agent)}/install`, {
-      method: "POST",
-    });
-    if (ok) return null;
-    const code = stringField(payload, "error");
-    if (code === "elevation_required") return { message: "Confirm your passphrase, then install again.", retry: true };
-    // A failed npm run or a timeout may be transient, and a proxy (no error code) can time out
-    // a long install that then finishes; trying again is cheap once the adapter is current.
-    const retry =
-      code === "install_failed" ||
-      code === "install_timeout" ||
-      (!code && (status === 502 || status === 504 || status === 524));
-    return { message: rawMessage(payload) || `Server returned ${status}`, retry };
-  } catch {
-    return { message: "Couldn't reach the server.", retry: true };
-  }
-}
-
 /** How to install a session's ACP adapter, from `GET /acp/install-info`. */
 export interface AgentInstallInfo {
   agent: string;
@@ -2487,10 +2491,22 @@ export interface AgentInstallInfo {
   /** Whether `install-agent` would accept a request now. */
   install_allowed: boolean;
   /** Why it wouldn't: read-only and CityHall dashboards also can't respawn. */
-  install_blocked: "read_only" | "cityhall" | "setting_off" | "container_not_running" | null;
+  install_blocked:
+    | "read_only"
+    | "cityhall"
+    | "setting_off"
+    | "container_not_running"
+    | "managed"
+    | "auto_install_off"
+    | "prebuilt"
+    | null;
   sandboxed: boolean;
   /** `<runtime> exec <container> npm install -g <pkg>` for a sandboxed npm adapter. */
   container_install_command: string | null;
+  /** How AoE supplies this Session's pinned adapter, whatever this dashboard may do; null for others. */
+  managed_by: "managed" | "auto_install_off" | "prebuilt" | null;
+  /** How to install AoE's copy of a pinned adapter while automatic installs are off. */
+  doctor_command: string | null;
 }
 
 export function fetchAgentInstallInfo(sessionId: string): Promise<AgentInstallInfo | null> {
@@ -2884,6 +2900,45 @@ export async function reviewCreationTrust(
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : String(e) };
   }
+}
+
+/** The companion extension the Daemon offers the tool, if any. A failed read is no offer. */
+export async function fetchAgentExtensionOffer(query: {
+  tool: string;
+  profile: string;
+  path: string;
+  sandbox: boolean;
+}): Promise<{ ok: boolean; offer: AgentExtensionOffer | null; message?: string }> {
+  try {
+    const params = new URLSearchParams({
+      tool: query.tool,
+      profile: query.profile,
+      path: query.path,
+      sandbox: String(query.sandbox),
+    });
+    const reply = await send(`/api/plugins/agent-extensions/offer?${params.toString()}`, {
+      headers: ACCEPT_JSON,
+    });
+    if (!reply.ok || !reply.payload) {
+      return { ok: false, offer: null, message: stringField(reply.payload, "message") };
+    }
+    const offer = reply.payload.offer as AgentExtensionOffer | null | undefined;
+    return { ok: true, offer: offer ?? null };
+  } catch (e) {
+    return { ok: false, offer: null, message: networkError(e) };
+  }
+}
+
+/** Record the user's companion extension answer with the Daemon. */
+export async function decideAgentExtension(
+  decision: AgentExtensionDecision,
+): Promise<{ ok: boolean; code?: string; message?: string }> {
+  // The create waits on this answer, so one that never comes must count as failed.
+  const result = await okWithMessage("/api/plugins/agent-extensions/decision", {
+    ...jsonInit("POST", decision),
+    signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
+  });
+  return { ok: result.ok, code: result.code, message: result.message };
 }
 
 // The Daemon's create stages; anything else from the wire is no stage.

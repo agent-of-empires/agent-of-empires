@@ -14,17 +14,6 @@ use super::principal::Principal;
 use super::AppState;
 use crate::session::mcp::mcp_auth::McpAuthKeyId;
 
-/// Constant-time string comparison to prevent timing attacks on token values.
-pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.bytes()
-        .zip(b.bytes())
-        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
-        == 0
-}
-
 /// Build a Set-Cookie header value with optional Secure flag for HTTPS tunnels.
 fn build_cookie(token: &str, secure: bool, max_age_secs: u64) -> String {
     let mut cookie = format!(
@@ -292,15 +281,6 @@ fn requires_elevation(method: &axum::http::Method, path: &str) -> bool {
 
     // Lets aoe write into agents' own settings files.
     if path == "/api/hooks/approve" && method == Method::POST {
-        return true;
-    }
-
-    // Installs an Agent's ACP adapter, running npm on the host.
-    if method == Method::POST
-        && path
-            .strip_prefix("/api/acp/agents/")
-            .is_some_and(|rest| rest.ends_with("/install"))
-    {
         return true;
     }
 
@@ -1294,23 +1274,6 @@ mod tests {
     }
 
     #[test]
-    fn constant_time_eq_compares_whole_strings() {
-        for (a, b) in [("abc123", "abc123"), ("", "")] {
-            assert!(constant_time_eq(a, b), "{a:?} == {b:?}");
-        }
-        for (a, b) in [
-            ("abc123", "abc124"),
-            ("abc123", "xyz789"),
-            ("short", "longer_string"),
-            ("abc", "ab"),
-            ("", "x"),
-            ("x", ""),
-        ] {
-            assert!(!constant_time_eq(a, b), "{a:?} != {b:?}");
-        }
-    }
-
-    #[test]
     fn elevation_requires_owner_authority_or_an_elevated_session() {
         for (enabled, owner, elevated, expected) in [
             (false, false, None, true),
@@ -1704,7 +1667,6 @@ mod tests {
                 "/api/profiles/work/acp-defaults/claude/model",
             ),
             (Method::PATCH, "/api/sessions/abc123/mcp-access"),
-            (Method::POST, "/api/acp/agents/claude/install"),
             (Method::POST, "/api/login/logout-all"),
             (Method::DELETE, "/api/login/sessions/abc123"),
             (Method::POST, "/api/passkeys/register/start"),

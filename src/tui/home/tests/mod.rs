@@ -707,7 +707,7 @@ fn create_test_env_with_group_sessions() -> TestEnv {
 /// Build a flat list of one Running and one Waiting session in the given mode.
 /// Returns the env plus the flat index of each so callers can park the cursor.
 /// Statuses are seeded in storage before construction so `instances` and
-/// what `get_instance`/`jump_to_next_waiting` read agree.
+/// what `get_instance` reads agree.
 fn env_running_then_waiting() -> (TestEnv, usize, usize) {
     use crate::session::config::GroupByMode;
     use crate::session::Status;
@@ -757,57 +757,6 @@ fn env_running_then_waiting() -> (TestEnv, usize, usize) {
         .find(|&i| status_at(&env, i) == Some(Status::Waiting))
         .expect("a Waiting session row");
     (env, running, waiting)
-}
-
-fn env_running_then_idle() -> (TestEnv, usize, usize) {
-    use crate::session::config::GroupByMode;
-    use crate::session::Status;
-
-    let temp = TempDir::new().unwrap();
-    let _guard = setup_test_home(&temp);
-    let storage = Storage::new_unwatched("test").unwrap();
-
-    let mut running = Instance::new("running", "/tmp/running");
-    running.status = Status::Running;
-    let mut idle = Instance::new("idle", "/tmp/idle");
-    idle.status = Status::Idle;
-    let instances = vec![running, idle];
-    storage
-        .update(|i, g| {
-            *i = instances.to_vec();
-            *g = GroupTree::new_with_groups(&instances, &[]).get_all_groups();
-            Ok(())
-        })
-        .unwrap();
-
-    let tools = AvailableTools::with_tools(&["claude"]);
-    let mut view = HomeView::new_for_test(
-        Some("test".to_string()),
-        tools,
-        crate::file_watch::FileWatchService::noop(),
-    )
-    .unwrap();
-    view.strict_hotkeys = false;
-    view.group_by = GroupByMode::Group;
-    view.flat_items = view.build_flat_items();
-    view.update_selected();
-    let env = TestEnv {
-        view,
-        _guard,
-        _temp: temp,
-    };
-
-    let status_at = |env: &TestEnv, idx: usize| match env.view.flat_items.get(idx) {
-        Some(Item::Session { id, .. }) => env.view.get_instance(id).map(|i| i.status),
-        _ => None,
-    };
-    let running = (0..env.view.flat_items.len())
-        .find(|&i| status_at(&env, i) == Some(Status::Running))
-        .expect("a Running session row");
-    let idle = (0..env.view.flat_items.len())
-        .find(|&i| status_at(&env, i) == Some(Status::Idle))
-        .expect("an Idle session row");
-    (env, running, idle)
 }
 
 /// Flatten a rendered row into its plain text, dropping styling.

@@ -3,6 +3,7 @@
 // rendered by the sidebar.
 
 import { useRef, useState } from "react";
+import { ArrowUpRight } from "lucide-react";
 
 import { invokePluginAction, type PluginUiEntry } from "../../lib/api";
 import { usePluginUiEntries, usePluginUiPoke } from "../../lib/pluginUiContext";
@@ -25,7 +26,7 @@ import { PluginPaneBody } from "./PluginPane";
 // A plugin's tone tints the card, so it keeps CARD's shape and edge without its fill.
 const TONED_CARD = "rounded-xl max-md:rounded-2xl border border-surface-700/50 shadow-md px-4 py-3";
 import { BadgeChip, BadgeItems, Spinner } from "./SlotChrome";
-import { objectList, renderIcon } from "./slotPayload";
+import { objectList, pluginLinkProps, renderIcon, safeHref } from "./slotPayload";
 
 export interface ComposerActionSnapshot {
   text: string;
@@ -118,6 +119,8 @@ export function PluginCards() {
   );
 }
 
+const HOME_PANE_TITLE = "border-b border-surface-700/40 px-4 py-2.5 font-semibold text-sm text-text-primary";
+
 /** Host-wide panes on the overview, sharing the session pane renderer. */
 export function PluginHomePanes() {
   const entries = globalEntries(usePluginUiEntries(), "home-pane");
@@ -126,13 +129,19 @@ export function PluginHomePanes() {
     <div className="mt-4 flex w-full max-w-2xl flex-col gap-3" data-testid="plugin-home-panes">
       {entries.map((e) => {
         const title = payloadStr(e, "title");
+        const safe = safeHref(payloadStr(e, "href"));
         return (
           <div key={entryKey(e)} className={`${CARD} !px-0 overflow-hidden`} data-plugin-id={e.plugin_id}>
-            {title && (
-              <div className="border-b border-surface-700/40 px-4 py-2.5 font-semibold text-sm text-text-primary">
-                {title}
-              </div>
+            {title && safe && (
+              <a
+                {...pluginLinkProps(safe)}
+                className={`${HOME_PANE_TITLE} flex items-center gap-2 hover:bg-surface-700/40 focus-visible:!-outline-offset-2`}
+              >
+                <span className="min-w-0 wrap-anywhere">{title}</span>
+                <ArrowUpRight className="size-3.5 shrink-0 text-text-dim" aria-hidden />
+              </a>
             )}
+            {title && !safe && <div className={HOME_PANE_TITLE}>{title}</div>}
             <PluginPaneBody entry={e} titleInChrome />
           </div>
         );

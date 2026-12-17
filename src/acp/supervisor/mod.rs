@@ -305,6 +305,8 @@ pub struct Supervisor<S: BroadcastSink> {
     next_stop_request_id: AtomicU64,
     process_control: Arc<dyn ProcessControl>,
     launcher: Launcher,
+    /// Off under a test launcher, which spawns no real adapter.
+    installs_adapters: bool,
     native_admission_required: bool,
     /// Agents whose first spawn finished; until then spawns serialize on a
     /// per-agent lock so a lazy adapter install is not raced.
@@ -640,6 +642,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             next_stop_request_id: AtomicU64::new(1),
             process_control: Arc::new(SystemProcessControl::default()),
             launcher: Arc::new(|config, session_id| Box::pin(AcpClient::spawn(config, session_id))),
+            installs_adapters: true,
             native_admission_required: false,
             warmed_up_agents: Arc::default(),
             agent_warmup_locks: Arc::default(),
@@ -808,6 +811,50 @@ impl<S: BroadcastSink> Supervisor<S> {
                     .map(|(id, seq)| (id, Arc::new(SeqCounter::starting_at(seq)))),
             );
         }
+    }
+
+    /// Raise a session's counter to at least `seq`, for a write that reached the store without
+    /// going through this supervisor. Takes the allocator's own lock and never lowers it, so a
+    /// provider append cannot rewind a seq a worker already allocated or allocate the same one
+    /// twice.
+    pub(crate) fn observe_stored_seq(&self, session_id: &str, seq: u64) {
+        let counter = session_seq(&self.next_seqs, session_id);
+        let mut last = lock_recover(&counter.next);
+        if *last < seq {
+            *last = seq;
+            counter
+                .last
+                .store(seq, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Reserve `len` seqs for a block that does not come from the worker, and run `write` under
+    /// the session's allocator so no worker publish can take a seq inside the block. `write`
+    /// reports whether it stored the block; a block that was not written gives its seqs back,
+    /// so a refused duplicate leaves no gap. `write` must not allocate a seq for this session.
+    pub(crate) fn append_block<T>(
+        &self,
+        session_id: &str,
+        len: usize,
+        write: impl FnOnce(u64) -> (T, bool),
+    ) -> T {
+        let counter = session_seq(&self.next_seqs, session_id);
+        sink::blocking_io(|| {
+            let mut last = lock_recover(&counter.next);
+            let first = last.saturating_add(1);
+            *last = first.saturating_add(u64::try_from(len).unwrap_or(0).saturating_sub(1));
+            counter
+                .last
+                .store(*last, std::sync::atomic::Ordering::Release);
+            let (result, written) = write(first);
+            if !written {
+                *last = first.saturating_sub(1);
+                counter
+                    .last
+                    .store(*last, std::sync::atomic::Ordering::Release);
+            }
+            result
+        })
     }
 
     /// The last seq allocated for the session, 0 before any. Never waits on a publish in

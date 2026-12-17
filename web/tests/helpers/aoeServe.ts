@@ -590,6 +590,8 @@ export async function spawnAoeServe(opts: SpawnOptions): Promise<ServeHandle> {
     // read their config and data from. See `isolatedEnv.ts`.
     ...isolateEnv(process.env, { home, xdgConfig: xdg, xdgData, tmp, tmuxTmp }),
     PATH: `${shimBin}:${process.env.PATH ?? ""}`,
+    // aoe runs its pinned adapters only from its own install or this prebuilt dir.
+    AOE_ACP_ADAPTERS_DIR: shimBin,
     // Debug-only: a contended runner under coverage can take over 10s to bind its socket.
     AOE_ACP_RUNNER_SOCKET_TIMEOUT_MS: "60000",
     // Teardown revokes the registry lease and waits for this runner-owned watchdog.

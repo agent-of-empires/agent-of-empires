@@ -732,6 +732,20 @@ pub struct AcpConfig {
     )]
     pub allow_agent_install: bool,
 
+    /// Install or refresh aoe's pinned copy of an ACP adapter (with Node, when
+    /// none fits) the first time a Session needs it. Off for an offline or
+    /// air-gapped host, where `aoe acp doctor --fix` installs it instead.
+    #[serde(default = "default_true")]
+    #[setting(
+        label = "Install Agent adapters automatically",
+        widget = "toggle",
+        web = "local_only:downloads and runs npm on the host as the daemon user",
+        global_only,
+        advanced,
+        summary = "Set up the adapter an Agent needs the first time a Session starts it."
+    )]
+    pub auto_install_adapters: bool,
+
     /// Per-agent structured-view startup defaults, keyed by agent name
     /// (`{"<agent>": {"model": "...", "effort": "...", "mode": "...",
     /// "effort_by_model": {"<model>": "..."}}}`). `model` is forwarded at spawn;
@@ -796,6 +810,7 @@ impl Default for AcpConfig {
             rate_limit_failover: false,
             rate_limit_failover_accounts: Vec::new(),
             allow_agent_install: false,
+            auto_install_adapters: true,
             acp_defaults: HashMap::new(),
         }
     }
@@ -2471,7 +2486,7 @@ impl SessionConfig {
             return resolved;
         }
         crate::agents::get_agent(tool)
-            .map(|agent| agent.resolved_binary().to_string())
+            .map(|agent| agent.binary.to_string())
             .unwrap_or_default()
     }
 
@@ -2743,6 +2758,17 @@ pub struct WebConfig {
     )]
     pub notify_wait_for_response_secs: u64,
 
+    /// Ids of plugins that may not send push notifications to the user's devices. Their messages
+    /// in AoE itself still show.
+    #[serde(default)]
+    #[setting(
+        label = "Notifications from plugins",
+        widget = "custom:plugin-notifications",
+        global_only,
+        summary = "Turn a plugin off to silence it on your devices. Its messages in the dashboard still show."
+    )]
+    pub notify_muted_plugins: Vec<String>,
+
     /// Show the diff pane when a Session opens whose pane layout the user has
     /// not changed in this browser.
     #[serde(default)]
@@ -2813,6 +2839,7 @@ impl Default for WebConfig {
             notify_on_error: true,
             notify_on_wake_fire: true,
             notify_wait_for_response_secs: default_attention_wait_secs(),
+            notify_muted_plugins: Vec::new(),
             auto_open_diff_pane: false,
             auto_open_terminal_pane: false,
             auto_open_plugin_panes: false,
@@ -3137,9 +3164,8 @@ pub struct ThemeConfig {
     pub color_mode: ColorMode,
     /// Off by default (0). Set a positive value to opt in: a freshly-stopped
     /// Idle session keeps a fresh-idle tint and an animated breathe icon for
-    /// this many minutes before snapping back to the static look, and is
-    /// treated as actionable by the `w` keybind. The time-since-stop column
-    /// is the separate "Show Session age" setting.
+    /// this many minutes before snapping back to the static look. The
+    /// time-since-stop column is the separate "Show Session age" setting.
     #[serde(default = "default_idle_decay_minutes")]
     #[setting(
         label = "Highlight Sessions that just finished",
@@ -3147,7 +3173,7 @@ pub struct ThemeConfig {
         min = 0,
         tui_only,
         web_tab = "layout",
-        summary = "In the terminal app, newly Idle Sessions keep a soft highlight and a breathing icon for the set time, and w jumps to them."
+        summary = "In the terminal app, newly Idle Sessions keep a soft highlight and a breathing icon for the set time."
     )]
     pub idle_decay_minutes: u64,
 }

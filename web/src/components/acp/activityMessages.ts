@@ -5,7 +5,7 @@
 
 import type { ThreadMessageLike } from "@assistant-ui/react";
 
-import { hasTodoArrayArgsText, parseJsonObject } from "../../lib/acpArgs";
+import { hasTodoArrayArgsText, leadingQuestion, parseJsonObject } from "../../lib/acpArgs";
 import { lastClearIndex } from "../../lib/acpHistoryWindow";
 import type { ActivityRow, ToolCall, ToolOutputBlock } from "../../lib/acpTypes";
 import { type AgentProfile, DEFAULT_AGENT_PROFILE } from "../../lib/agentProfile";
@@ -250,7 +250,11 @@ class AssistantBuilder {
 
   /** assistant-ui parts carry no timestamps or titles, so they travel as namespaced args. */
   appendToolCall(tool: ToolCall, isChild = false) {
-    const argsObj = parseJsonObject(tool.args_preview, true) ?? {};
+    const parsed = parseJsonObject(tool.args_preview, true);
+    const argsObj = parsed ?? {};
+    // A cut preview is dropped here, so its leading question, which titles a question call, travels on.
+    const question = parsed ? null : leadingQuestion(tool.args_preview);
+    if (question) argsObj._aoe_question = question;
     if (tool.name) argsObj._aoe_title = tool.name;
     if (tool.started_at) argsObj._aoe_started_at = tool.started_at;
     if (tool.parent_tool_call_id) argsObj._aoe_parent_tool_call_id = tool.parent_tool_call_id;

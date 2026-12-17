@@ -328,9 +328,8 @@ pub struct ResolvedHookEvent {
     pub status: Option<HookStatus>,
     pub identity_field: Option<HookIdentityField>,
     pub waiting_tools: Vec<String>,
-    /// Binary of the agent whose config declares this event. The identity publisher carries it
-    /// so a nested agent of another kind cannot publish into the pane's sidecar, and Claude's
-    /// status writers use it to bind to the pane's `session_id`.
+    /// Binary of the agent whose config declares this event. The hooks carry it so they write only
+    /// in that agent's pane, and Claude's status writers also bind to the pane's `session_id`.
     pub publisher: Option<String>,
 }
 
@@ -409,11 +408,12 @@ pub struct AgentDef<'a> {
     /// How copy names the agent; `name` is the tool id.
     pub display_name: &'a str,
     pub binary: &'a str,
-    /// Alternative executable names accepted when `binary` is not installed.
-    pub fallback_binaries: &'a [&'a str],
     /// Must not be combined with `ResumeStrategy::Subcommand`, which inserts after the binary.
     pub launch_subcommand: Option<&'a str>,
     pub aliases: &'a [&'a str],
+    /// Executable names an earlier release launched this agent as. They identify only a process
+    /// or pane that release started, never detection or a new launch.
+    pub retired_binaries: &'a [&'a str],
     pub detection: DetectionMethod<'a>,
     pub yolo: Option<YoloMode<'a>>,
     /// Set when this agent's `yolo` and `fork_strategy` each declare a legacy
@@ -423,6 +423,8 @@ pub struct AgentDef<'a> {
     pub instruction_flag: Option<&'a str>,
     /// One argv token placed before the prompt; never contains a `{}` placeholder.
     pub oneshot_flag: Option<&'a str>,
+    /// A plugin's declaration that `oneshot_flag` takes the prompt as its value.
+    pub oneshot_flag_takes_prompt: bool,
     pub model_flag: Option<&'a str>,
     pub set_default_command: bool,
     pub detect_status: fn(&str) -> Status,
@@ -612,14 +614,15 @@ const fn agent(
         name,
         display_name: name,
         binary,
-        fallback_binaries: &[],
         launch_subcommand: None,
         aliases: &[],
+        retired_binaries: &[],
         detection: DetectionMethod::Which(binary),
         yolo: None,
         spans_agent_generations: false,
         instruction_flag: None,
         oneshot_flag: None,
+        oneshot_flag_takes_prompt: false,
         model_flag: None,
         set_default_command: false,
         detect_status: status_detection::detect_hook_only_status,
@@ -751,7 +754,6 @@ pub static AGENTS: &[AgentDef<'static>] = &[
         ..agent("gemini", "gemini", "npm install -g @google/gemini-cli")
     },
     AgentDef {
-        fallback_binaries: &["cursor-agent"],
         aliases: &["agent"],
         yolo: Some(YoloMode::CliFlag("--yolo")),
         detect_status: status_detection::detect_cursor_status,
@@ -775,7 +777,9 @@ pub static AGENTS: &[AgentDef<'static>] = &[
             SessionCaptureContext::PaneScoped,
         ),
         display_name: "Cursor",
-        ..agent("cursor", "agent", "see https://docs.cursor.com/cli")
+        // Not `agent`, which Grok Build's installer can take over.
+        retired_binaries: &["agent"],
+        ..agent("cursor", "cursor-agent", "see https://docs.cursor.com/cli")
     },
     AgentDef {
         oneshot_flag: Some("-p"),
@@ -964,7 +968,7 @@ pub static AGENTS: &[AgentDef<'static>] = &[
     },
 ];
 
-impl<'a> AgentDef<'a> {
+impl AgentDef<'_> {
     /// Whether a fork can run in this context. A host-only fork needs a host
     /// parent, and a `ValueFlag` fork leaves the child id to the agent, so it
     /// needs a capture context that can read it.
@@ -1037,10 +1041,11 @@ impl<'a> AgentDef<'a> {
         }
     }
 
-    /// Value-binding `-p` (copilot, gemini, kimi, vibe) takes the prompt as its value, so model
-    /// args must trail the prompt.
+    /// Value-binding `-p` (copilot, gemini, kimi, vibe, or as a plugin declares) takes the prompt as its
+    /// value, so model args must trail the prompt.
     pub fn oneshot_flag_binds_prompt(&self) -> bool {
-        matches!(self.name, "copilot" | "gemini" | "kimi" | "vibe")
+        self.oneshot_flag_takes_prompt
+            || matches!(self.name, "copilot" | "gemini" | "kimi" | "vibe")
     }
 
     /// Documented flag naming the agent's own session at launch. Gated by
@@ -1098,51 +1103,10 @@ impl<'a> AgentDef<'a> {
         agent_help_advertises(command, flag).then_some(flag)
     }
 
-    /// Primary binary followed by any fallback executable names.
-    pub fn candidate_binaries(&self) -> impl Iterator<Item = &'a str> + '_ {
-        std::iter::once(self.binary).chain(self.fallback_binaries.iter().copied())
-    }
-
-    /// Whether `program` matches the agent's primary binary or any fallback binary.
-    pub fn matches_binary(&self, program: &str) -> bool {
-        self.candidate_binaries().any(|bin| bin == program)
-    }
-
-    /// Executable name to launch on the host: prefers `binary`, falls back to
-    /// the first entry in `fallback_binaries` found on `PATH` or discovered by
-    /// the login-shell probe, or `binary` if none resolve.
-    pub fn resolved_binary(&self) -> &'a str {
-        if self.fallback_binaries.is_empty() || which::which(self.binary).is_ok() {
-            return self.binary;
-        }
-        if let Some(found) = self
-            .fallback_binaries
-            .iter()
-            .copied()
-            .find(|bin| which::which(bin).is_ok())
-        {
-            return found;
-        }
-        if let Some(discovered) = crate::tmux::discovered_agent_binary(self.name) {
-            if let Some(candidate) = self.candidate_binaries().find(|bin| *bin == discovered) {
-                return candidate;
-            }
-        }
-        self.binary
-    }
-
-    pub fn primary_launch_base_command(&self) -> String {
+    pub fn launch_base_command(&self) -> String {
         match self.launch_subcommand {
             Some(sub) => format!("{} {}", self.binary, sub),
             None => self.binary.to_string(),
-        }
-    }
-
-    pub fn launch_base_command(&self) -> String {
-        let binary = self.resolved_binary();
-        match self.launch_subcommand {
-            Some(sub) => format!("{} {}", binary, sub),
-            None => binary.to_string(),
         }
     }
 }
@@ -1589,14 +1553,35 @@ pub(crate) fn native_definition(name: &str) -> Option<&'static AgentDef<'static>
     native_agents().find(|agent| agent.name == name)
 }
 
+/// The names earlier releases launched the native agent whose binary is `binary` as.
+pub(crate) fn retired_binaries(binary: &str) -> &'static [&'static str] {
+    native_agents()
+        .find(|agent| agent.binary == binary)
+        .map_or(&[], |agent| agent.retired_binaries)
+}
+
+/// Every name the native agent launched as `binary` runs as: its binary and its retired names, whichever
+/// of them `binary` is. A name no agent retired stands alone.
+pub(crate) fn binary_family(binary: &str) -> Vec<&str> {
+    native_agents()
+        .find(|agent| agent.binary == binary || agent.retired_binaries.contains(&binary))
+        .map_or_else(
+            || vec![binary],
+            |agent| {
+                std::iter::once(agent.binary)
+                    .chain(agent.retired_binaries.iter().copied())
+                    .collect()
+            },
+        )
+}
+
 /// The native definition a stored command runs, even while a declaration hides it.
 pub(crate) fn execution_definition(
     tool: &str,
     command: &str,
 ) -> Option<&'static AgentDef<'static>> {
-    get_agent(tool).or_else(|| {
-        native_definition(tool).filter(|a| command.is_empty() || a.matches_binary(command))
-    })
+    get_agent(tool)
+        .or_else(|| native_definition(tool).filter(|a| command.is_empty() || command == a.binary))
 }
 
 pub(crate) fn registry_lifecycle(name: &str) -> AgentLifecycle {
@@ -2755,7 +2740,6 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
             ("kimi-code", Some("kimi")),
             ("", Some("claude")),
             ("agent", Some("cursor")),
-            ("cursor-agent", Some("cursor")),
             // Longest token wins: prime-agent contains cursor's "agent" alias.
             ("prime-agent --mode acp", Some("prime-agent")),
             ("unknown-tool", None),
@@ -2763,71 +2747,6 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
         for (cmd, expected) in cases {
             assert_eq!(resolve_tool_name(cmd), expected, "{cmd:?}");
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
-    fn cursor_resolves_fallback_binary_when_only_cursor_agent_is_on_path() {
-        if crate::tmux::tests::run_probe_test_in_subprocess() {
-            return;
-        }
-        use std::os::unix::fs::PermissionsExt;
-        let temp = tempfile::tempdir().unwrap();
-        let bin = temp.path().join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let _env = crate::session::test_support::EnvGuard::set(&[("PATH", bin.as_path())]);
-        let cursor = get_agent("cursor").unwrap();
-
-        // Neither installed: defaults to the primary binary.
-        assert_eq!(cursor.resolved_binary(), "agent");
-        assert_eq!(cursor.launch_base_command(), "agent");
-        assert!(cursor.matches_binary("agent"));
-        assert!(cursor.matches_binary("cursor-agent"));
-        assert!(!cursor.matches_binary("claude"));
-
-        // Only `cursor-agent` installed: resolves and launches `cursor-agent`.
-        let cursor_agent = bin.join("cursor-agent");
-        std::fs::write(&cursor_agent, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&cursor_agent, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(cursor.resolved_binary(), "cursor-agent");
-        assert_eq!(cursor.launch_base_command(), "cursor-agent");
-
-        let mut instance = crate::session::Instance::new("cursor-fallback", "/tmp");
-        instance.tool = "cursor".to_string();
-        assert_eq!(instance.get_tool_command(), "cursor-agent");
-        instance.command = "cursor-agent".to_string();
-        assert!(!instance.has_command_override());
-
-        // Sandboxed launches must not adopt the host's fallback binary.
-        let mut sandboxed = crate::session::Instance::new("cursor-sandbox", "/tmp");
-        sandboxed.tool = "cursor".to_string();
-        sandboxed.sandbox_info = Some(crate::session::SandboxInfo {
-            enabled: true,
-            container_id: None,
-            image: "example:latest".to_string(),
-            container_name: "aoe-test".to_string(),
-            extra_env: None,
-            custom_instruction: None,
-            container_workdir: None,
-            before_start_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            provider: None,
-            workspace_root_identity: None,
-        });
-        assert_eq!(sandboxed.get_tool_command(), "agent");
-
-        // Both installed: primary `agent` takes precedence.
-        let agent_bin = bin.join("agent");
-        std::fs::write(&agent_bin, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&agent_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(cursor.resolved_binary(), "agent");
-        assert_eq!(cursor.launch_base_command(), "agent");
-
-        // Only `agent` installed: resolves to `agent`.
-        std::fs::remove_file(&cursor_agent).unwrap();
-        assert_eq!(cursor.resolved_binary(), "agent");
-        assert_eq!(cursor.launch_base_command(), "agent");
     }
 
     #[test]

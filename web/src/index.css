@@ -181,7 +181,7 @@
   --color-status-dormant: #b38742;
 
   /* Extended semantic tokens populated by the resolved theme
-     projection (see src/tui/styles/resolved.rs). These build-time
+     projection (see src/theme/resolved.rs). These build-time
      defaults match the `zinc` builtin theme so cold-load paint
      matches the post-fetch paint when no localStorage cache exists. */
   --color-selection: #404040;
@@ -200,7 +200,7 @@
   --color-diff-header: #0d9488;
 
   /* Terminal cold-load defaults, the `zinc` builtin's projection in
-     src/tui/styles/resolved.rs; the resolved theme overrides them. */
+     src/theme/resolved.rs; the resolved theme overrides them. */
   --term-bg: #1f1f1f;
   --term-fg: #e5e5e5;
   --term-cursor: #f59e0b;

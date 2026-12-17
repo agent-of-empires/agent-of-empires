@@ -168,8 +168,14 @@ pub async fn acp_enable(
     }
 
     let agent_name = pick_agent(&state, &instance, instance.agent_name.as_deref()).await;
-    if let Err(resp) =
-        commit_structured_view(&state, &mut instance, selected_binding.as_ref(), namespace).await
+    if let Err(resp) = commit_structured_view(
+        &state,
+        &mut instance,
+        &agent_name,
+        selected_binding.as_ref(),
+        namespace,
+    )
+    .await
     {
         return resp;
     }
@@ -184,10 +190,33 @@ pub async fn acp_enable(
     view_response(&state, id, View::Structured).await
 }
 
-/// Commit the structured view and publish its authoritative status once.
+/// The terminal conversation the first structured start must load, and whether its transcript was
+/// seen. `None` when it is known to be missing.
+fn carried_conversation(
+    row: &Instance,
+    acp_agent: &str,
+    sid: Option<&str>,
+) -> Option<(String, bool)> {
+    let on_disk = row.claude_transcript_on_disk(sid?);
+    let seed = resolve_structured_seed(
+        &row.execution_identity_name(acp_agent),
+        acp_agent,
+        row.acp_session_id.as_deref(),
+        sid,
+        row.import_pending == Some(true),
+        on_disk != Some(false),
+    );
+    seed.stored_acp_session_id
+        .filter(|_| seed.import_terminal)
+        .map(|sid| (sid, on_disk == Some(true)))
+}
+
+/// Commit the structured view and publish its authoritative status once. The row becomes
+/// visible to the reconciler here, so it already names the conversation to load.
 async fn commit_structured_view(
     state: &Arc<AppState>,
     instance: &mut Instance,
+    agent_name: &str,
     selected_binding: Option<&crate::session::ConversationBinding>,
     namespace: tokio::sync::OwnedRwLockReadGuard<()>,
 ) -> Result<(), Response> {
@@ -195,6 +224,7 @@ async fn commit_structured_view(
     let profile = instance.source_profile.clone();
     let commit_state = state.clone();
     let binding_for_transition = selected_binding.cloned();
+    let acp_agent = agent_name.to_owned();
     let transition = tokio::task::spawn_blocking(move || -> anyhow::Result<u64> {
         let _namespace = namespace;
         use crate::session::SessionStore;
@@ -227,6 +257,14 @@ async fn commit_structured_view(
         // Still the terminal row here, so this stops the pane's scope; the
         // worker spawns after the transition, under a fresh unit name.
         inst_for_transition.release_scope()?;
+        let carried = carried_conversation(
+            &inst_for_transition,
+            &acp_agent,
+            binding_for_transition
+                .as_ref()
+                .map(|binding| binding.session_id.as_str())
+                .or(current.agent_session_id.as_deref()),
+        );
         (&storage as &dyn crate::session::SessionStore).update(|all, _groups| {
             let Some(slot) = all
                 .iter_mut()
@@ -246,6 +284,14 @@ async fn commit_structured_view(
             if let Some(binding) = &binding_for_transition {
                 slot.agent_session_id = Some(binding.session_id.clone());
                 slot.agent_session_binding = Some(binding.clone());
+            }
+            if let Some((sid, seen)) = carried.filter(|(sid, _)| {
+                slot.acp_session_id.is_none() && slot.agent_session_id.as_ref() == Some(sid)
+            }) {
+                slot.acp_session_id = Some(sid);
+                // A failed import fails every start. One that may have no transcript is a plain
+                // resume, which falls back to a new conversation.
+                slot.import_pending = seen.then_some(true);
             }
             // Structured status is event-driven and the tmux poller skips
             // structured rows, so a Running/Waiting status would never settle.
@@ -301,7 +347,7 @@ fn spawn_enabled_worker(
     let work = state.runtime.work.clone();
     work.spawn("server.acp_enable", async move {
         let exclusion =
-            match crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &session_id, false)
+            match crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &session_id, false)
                 .await
             {
                 Ok(exclusion) => exclusion,
@@ -365,13 +411,13 @@ enum EnableFailure {
 
 /// Built from the live row under the transition lock, since a provider switch
 /// may commit while the enable waits. `None` once the session left the
-/// structured view.
+/// structured view, or when its agent already runs or starts.
 async fn deferred_enable_request(
     state: &Arc<AppState>,
     expected: &Instance,
     agent_name: String,
     selected_conversation: Option<(String, crate::session::ExecutionBinding)>,
-    exclusion: crate::acp::sandbox::LaunchExclusion,
+    exclusion: crate::server::acp_sandbox::LaunchExclusion,
 ) -> Option<Result<(SpawnRequest, crate::acp::supervisor::ResumeReservation), EnableFailure>> {
     let session_id = expected.id.as_str();
     let instance = find_instance(state, session_id).await.filter(|row| {
@@ -388,25 +434,17 @@ async fn deferred_enable_request(
         .map(|(sid, _)| sid.as_str())
         .or(instance.agent_session_id.as_deref());
     let transcript_present = instance.is_sandboxed()
-        || resume_sid
-            .map(|sid| {
-                !crate::session::capture::claude_host_transcript_confirmed_absent(
-                    &instance.project_path,
-                    sid,
-                    &instance.resolved_host_environment(),
-                    claude_store_pin
-                        .as_ref()
-                        .map(|pin| pin.store.as_path())
-                        .or(instance
-                            .declared_agent_config_dir_for(&instance.tool)
-                            .as_deref()),
-                )
-            })
-            .unwrap_or(false);
+        || resume_sid.is_some_and(|sid| instance.claude_transcript_on_disk(sid) != Some(false));
+    // The switch records an unseen conversation without the import marker. This one attempt still
+    // imports it, for its history.
+    let stored = instance
+        .acp_session_id
+        .as_deref()
+        .filter(|id| instance.import_pending == Some(true) || Some(*id) != resume_sid);
     let seed = resolve_structured_seed(
         &instance.execution_identity_name(&agent_name),
         &agent_name,
-        instance.acp_session_id.as_deref(),
+        stored,
         resume_sid,
         instance.import_pending == Some(true),
         transcript_present,
@@ -420,7 +458,7 @@ async fn deferred_enable_request(
             }))
         }
     };
-    let (sandbox_info, exclusion) = match crate::acp::sandbox::ensure_container_for_session(
+    let (sandbox_info, exclusion) = match crate::server::acp_sandbox::ensure_container_for_session(
         native.clone(),
         instance.clone(),
         exclusion,
@@ -455,6 +493,8 @@ async fn deferred_enable_request(
         .await
     {
         Ok(reservation) => reservation,
+        // The reconciler started it first, from the same row.
+        Err(SupervisorError::AlreadyRunning(_)) => return None,
         Err(error) => {
             return Some(Err(EnableFailure::Other {
                 message: error.to_string(),
@@ -925,14 +965,20 @@ async fn agent_terminal_plan(
             TerminalPlan::StartsFresh(NoConversationYet)
         });
     };
-    match state
+    let latest = state
         .acp_event_store
-        .handoff_context_event(id, 0, source_event_seq)?
-    {
+        .handoff_context_event(id, 0, source_event_seq)?;
+    // A view switch records the Terminal conversation before any worker has loaded it, so
+    // Terminal can still resume it. Without the marker, only a sandbox's single store makes
+    // that safe: on a host, the id may belong to another store.
+    let unloaded = resumes_earlier
+        && matches!(instance.conversation_target(), Some((target, _, false)) if target == sid)
+        && (instance.import_pending == Some(true) || (instance.is_sandboxed() && latest.is_none()));
+    match latest {
         Some((_, crate::acp::Event::AcpSessionAssigned { acp_session_id }))
             if acp_session_id == sid => {}
-        Some(_) => return Ok(TerminalPlan::Blocked(ContextUnconfirmed)),
-        None => {}
+        Some(_) if !unloaded => return Ok(TerminalPlan::Blocked(ContextUnconfirmed)),
+        _ => {}
     }
     let worker = state.acp_supervisor.native_handoff_store(id, sid).await;
     let native_store = match instance.terminal_keep_context_state(worker.as_ref()) {
@@ -944,6 +990,7 @@ async fn agent_terminal_plan(
     };
     Ok(match native_store {
         Some(native_store) => TerminalPlan::Continues { native_store },
+        None if unloaded => TerminalPlan::ResumesEarlier,
         None if instance.is_sandboxed() => TerminalPlan::StartsFresh(Sandboxed),
         None => TerminalPlan::StartsFresh(ConversationNotBound),
     })
@@ -1705,21 +1752,26 @@ async fn terminal_handoff_request(
                 }
             }
             drop(exclusion);
-            let launch =
-                match crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &id, true).await
-                {
-                    Ok(launch) => launch,
-                    Err(error) if error.is::<crate::session::SessionGone>() => {
-                        return session_not_found()
-                    }
-                    Err(error) => return switch_unavailable(&error, SWITCH_UNAVAILABLE),
-                };
+            let launch = match crate::server::acp_sandbox::LaunchExclusion::acquire(
+                state.clone(),
+                &id,
+                true,
+            )
+            .await
+            {
+                Ok(launch) => launch,
+                Err(error) if error.is::<crate::session::SessionGone>() => {
+                    return session_not_found()
+                }
+                Err(error) => return switch_unavailable(&error, SWITCH_UNAVAILABLE),
+            };
             let (store, launch) = match launch_store_for(&state, &launching, launch).await {
                 Ok(opened) => opened,
                 Err(response) => return response,
             };
             let attesting = attest_after_container.then(|| launching.clone());
-            match crate::acp::sandbox::ensure_container_for_session(store, launching, launch).await
+            match crate::server::acp_sandbox::ensure_container_for_session(store, launching, launch)
+                .await
             {
                 Ok((info, launch)) => {
                     // Under the launch exclusion, against the workdir the build pinned.
@@ -5006,7 +5058,8 @@ mod tests {
             crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
             let mut working = row.clone();
             let namespace = state.profile_namespace.clone().read_owned().await;
-            let result = commit_structured_view(&state, &mut working, None, namespace).await;
+            let result =
+                commit_structured_view(&state, &mut working, "claude", None, namespace).await;
             let storage = crate::session::Storage::open_unwatched("default").unwrap();
             if case != "fresh" {
                 assert!(result.is_err(), "{case}");
@@ -5024,7 +5077,7 @@ mod tests {
             assert!(!working.is_idle_dormant());
             assert_eq!(working.lifecycle_generation, row.lifecycle_generation + 1);
             let exclusion =
-                crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &row.id, true)
+                crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &row.id, true)
                     .await
                     .unwrap();
             let (request, reservation) =
@@ -5050,7 +5103,7 @@ mod tests {
             let stopped = storage.load().unwrap().remove(0);
             assert!(stopped.lifecycle_generation > working.lifecycle_generation);
             let exclusion =
-                crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &row.id, true)
+                crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &row.id, true)
                     .await
                     .unwrap();
             assert!(
@@ -5142,7 +5195,7 @@ mod tests {
         let login = &state.session_service.sandbox_login;
         let mut notices = login.subscribe();
         let exclusion =
-            crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &inst.id, true)
+            crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &inst.id, true)
                 .await
                 .unwrap();
 
@@ -5198,7 +5251,7 @@ mod tests {
         let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
         let exclusion =
-            crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &inst.id, true)
+            crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &inst.id, true)
                 .await
                 .unwrap();
 
@@ -5279,6 +5332,218 @@ mod tests {
         );
     }
 
+    const SWITCHED_SID: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+
+    /// A Claude Session in Terminal view holding `SWITCHED_SID`, its transcript on disk when
+    /// `transcript`.
+    fn terminal_claude_conversation(home: &std::path::Path, transcript: bool) -> Instance {
+        let project = home.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let project = project.canonicalize().unwrap();
+        let project = project.to_str().unwrap();
+        if transcript {
+            let dir = home
+                .join(".claude/projects")
+                .join(crate::session::capture::encode_claude_project_path(project));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("{SWITCHED_SID}.jsonl")), b"{}\n").unwrap();
+        }
+        let mut row = structured_claude_row("switch", project, None);
+        row.view = View::Terminal;
+        row.agent_session_id = Some(SWITCHED_SID.into());
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        row
+    }
+
+    /// Claude's `projects` becomes a file, so a lookup fails without saying "missing". Unlike a
+    /// permission, this also stops root.
+    fn make_transcripts_unreadable(home: &std::path::Path) {
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::write(home.join(".claude/projects"), b"").unwrap();
+    }
+
+    /// The conversation each launch loads, and whether it replays the history.
+    type Launches = Arc<std::sync::Mutex<Vec<(Option<String>, bool)>>>;
+
+    async fn state_recording_launches(row: Instance) -> (Arc<AppState>, Launches) {
+        let launches = Launches::default();
+        let seen = launches.clone();
+        let succeed = crate::server::test_support::succeeding_launcher();
+        let state = crate::server::test_support::build_test_app_state_with_launcher(
+            vec![row],
+            Arc::new(move |config, id| {
+                seen.lock().unwrap().push((
+                    config.stored_acp_session_id.clone(),
+                    config.seed_history_replay,
+                ));
+                succeed(config, id)
+            }),
+        );
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        (state, launches)
+    }
+
+    /// One reconciler tick, which returns once the launches it started have ended.
+    async fn reconciler_tick(state: &Arc<AppState>) {
+        let now = Some(std::time::Instant::now());
+        crate::server::acp_reconciler::reconcile_acp_workers(
+            state,
+            &mut Default::default(),
+            &mut crate::server::acp_reconciler::ReapCadence {
+                idle: now,
+                rate_limit: now,
+                terminal_repair: now,
+            },
+            &mut Default::default(),
+            &mut Default::default(),
+            &mut Default::default(),
+            &mut Default::default(),
+        )
+        .await;
+    }
+
+    async fn commit_switch(state: &Arc<AppState>, row: &Instance) -> Instance {
+        let mut working = row.clone();
+        let namespace = state.profile_namespace.clone().read_owned().await;
+        assert!(
+            commit_structured_view(state, &mut working, "claude", None, namespace)
+                .await
+                .is_ok()
+        );
+        working
+    }
+
+    /// The reconciler can start a switched Session before its enable does, or after a Daemon
+    /// restart that the enable did not survive.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_reconciler_start_after_a_switch_loads_the_terminal_conversation() {
+        for (case, transcript, restarted, expected) in [
+            ("before the enable", true, false, (Some(SWITCHED_SID), true)),
+            ("daemon restart", true, true, (Some(SWITCHED_SID), true)),
+            ("never prompted", false, false, (None, false)),
+            // Not an import, so a load that fails starts a new conversation.
+            ("unreadable", false, false, (Some(SWITCHED_SID), false)),
+        ] {
+            let home = crate::session::test_support::isolate_app_dir();
+            let _ambient = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+            let row = terminal_claude_conversation(home.path(), transcript);
+            if case == "unreadable" {
+                make_transcripts_unreadable(home.path());
+            }
+            let (mut state, mut launches) = state_recording_launches(row.clone()).await;
+            commit_switch(&state, &row).await;
+            if restarted {
+                let mut stored = crate::session::Storage::open_unwatched("default")
+                    .unwrap()
+                    .load()
+                    .unwrap()
+                    .remove(0);
+                stored.source_profile = "default".into();
+                (state, launches) = state_recording_launches(stored).await;
+            }
+
+            reconciler_tick(&state).await;
+
+            let launches = launches.lock().unwrap();
+            let launches: Vec<_> = launches
+                .iter()
+                .map(|(sid, replay)| (sid.as_deref(), *replay))
+                .collect();
+            assert_eq!(launches, [expected], "{case}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_enable_imports_a_conversation_whose_transcript_it_cannot_read() {
+        let home = crate::session::test_support::isolate_app_dir();
+        let _ambient = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+        let row = terminal_claude_conversation(home.path(), false);
+        make_transcripts_unreadable(home.path());
+        let (state, launches) = state_recording_launches(row.clone()).await;
+        let switched = commit_switch(&state, &row).await;
+
+        spawn_enabled_worker(state.clone(), switched, "claude".into(), None);
+        state.runtime.work.drain().await;
+
+        assert_eq!(
+            *launches.lock().unwrap(),
+            [(Some(SWITCHED_SID.to_string()), true)]
+        );
+    }
+
+    /// A sandbox whose store the host can't resolve yet says nothing about the transcript.
+    #[test]
+    #[serial_test::serial]
+    fn a_sandboxed_conversation_the_host_cannot_look_up_is_carried_unseen() {
+        let home = crate::session::test_support::isolate_app_dir();
+        let mut row = terminal_claude_conversation(home.path(), false);
+        crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
+        row.sandbox_store_generation = 0;
+
+        assert_eq!(
+            carried_conversation(&row, "claude", Some(SWITCHED_SID)),
+            Some((SWITCHED_SID.to_string(), false))
+        );
+    }
+
+    /// The start that lost to the reconciler has nothing to report: the agent runs.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_enable_that_finds_the_agent_running_reports_no_error() {
+        let home = crate::session::test_support::isolate_app_dir();
+        let _ambient = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+        let row = terminal_claude_conversation(home.path(), true);
+        let (state, launches) = state_recording_launches(row.clone()).await;
+        let switched = commit_switch(&state, &row).await;
+        reconciler_tick(&state).await;
+        assert!(state.acp_supervisor.is_running(&row.id).await);
+
+        spawn_enabled_worker(state.clone(), switched, "claude".into(), None);
+        state.runtime.work.drain().await;
+
+        assert_eq!(launches.lock().unwrap().len(), 1);
+        assert_eq!(startup_errors(&state, &row.id), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_second_click_on_the_switch_starts_nothing() {
+        let home = crate::session::test_support::isolate_app_dir();
+        let _ambient = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+        let row = terminal_claude_conversation(home.path(), true);
+        let (state, launches) = state_recording_launches(row.clone()).await;
+        let click = || acp_enable(State(state.clone()), Path(row.id.clone()));
+
+        let (first, second) = tokio::join!(click(), click());
+        assert_eq!(first.into_response().status(), StatusCode::OK);
+        assert_eq!(second.into_response().status(), StatusCode::OK);
+        state.runtime.work.drain().await;
+        let one_start = [(Some(SWITCHED_SID.to_string()), true)];
+        assert_eq!(*launches.lock().unwrap(), one_start, "two clicks");
+
+        // The tick reaps a worker that has no registry record, and the fake launch writes none.
+        let _runner =
+            crate::acp::supervisor::test_support::save_agent_record(&row.id, "claude", true);
+        reconciler_tick(&state).await;
+        assert_eq!(*launches.lock().unwrap(), one_start, "next tick");
+        assert_eq!(startup_errors(&state, &row.id), Vec::<String>::new());
+    }
+
+    fn startup_errors(state: &AppState, id: &str) -> Vec<String> {
+        state.acp_supervisor.flush_events();
+        state
+            .acp_event_store
+            .replay_from(id, 0)
+            .into_iter()
+            .filter_map(|(_, event)| match event {
+                crate::acp::Event::AgentStartupError { message, .. } => Some(message),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The terminal-to-ACP switch settles the live slot to Idle itself. A plugin that last heard
     /// Running would never learn the session went Idle unless the switch publishes the move.
     #[tokio::test]
@@ -5296,7 +5561,7 @@ mod tests {
 
         let namespace = state.profile_namespace.clone().read_owned().await;
         assert!(
-            commit_structured_view(&state, &mut working, None, namespace)
+            commit_structured_view(&state, &mut working, "claude", None, namespace)
                 .await
                 .is_ok()
         );
@@ -6034,6 +6299,83 @@ mod tests {
         Ok(())
     }
 
+    /// A view switch records the Terminal conversation before a worker loads it. If none does,
+    /// the switch back must still find it, although the sandbox's store proves nothing here.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_sandboxed_conversation_no_worker_loaded_switches_back() -> anyhow::Result<()> {
+        let home = crate::session::test_support::isolate_app_dir();
+        let (_runtime, _calls) =
+            crate::session::test_support::failing_container_runtime(home.path());
+        let project = tempfile::tempdir()?;
+        // (case, import marker, last assigned id, switches back)
+        let cases = [
+            ("seen", Some(true), None, true),
+            ("unseen", None, None, true),
+            ("earlier visit", Some(true), Some(SWITCHED_SID), true),
+            ("earlier conversation", Some(true), Some("sid-other"), true),
+            ("loaded", None, Some(SWITCHED_SID), false),
+        ];
+        let rows: Vec<Instance> = cases
+            .iter()
+            .map(|(case, import, _, _)| {
+                let mut row = structured_claude_row(
+                    case,
+                    project.path().to_str().unwrap(),
+                    Some(SWITCHED_SID),
+                );
+                crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
+                row.agent_session_id = Some(SWITCHED_SID.into());
+                row.import_pending = *import;
+                // Owes no launch, so the switch needs no container.
+                row.archived_at = Some(crate::time::Timestamp::now());
+                row
+            })
+            .collect();
+        crate::server::test_support::seed_instances_on_disk_for_test("default", rows.clone());
+        let state = crate::server::test_support::build_native_test_app_state(rows.clone()).await;
+
+        for (row, (case, _, assigned, switches)) in rows.iter().zip(cases) {
+            if let Some(sid) = assigned {
+                state.acp_event_store.record(
+                    &row.id,
+                    1,
+                    &crate::acp::Event::AcpSessionAssigned {
+                        acp_session_id: sid.into(),
+                    },
+                )?;
+            }
+            let checked = acp_terminal_check(State(state.clone()), Path(row.id.clone())).await;
+            let (_, checked) = response_json(checked).await?;
+            let response = acp_disable(
+                State(state.clone()),
+                Path(row.id.clone()),
+                axum::body::Bytes::new(),
+            )
+            .await
+            .into_response();
+            let (status, body) = response_json(response).await?;
+            let stored = crate::session::Storage::open_unwatched("default")?
+                .load()?
+                .into_iter()
+                .find(|r| r.id == row.id)
+                .unwrap();
+            assert_eq!(stored.agent_session_id.as_deref(), Some(SWITCHED_SID));
+            if switches {
+                assert_eq!(checked["reason"], "earlier_conversation", "{case}");
+                assert_eq!(status, StatusCode::OK, "{case}: {body}");
+                assert_eq!(stored.view, View::Terminal, "{case}");
+                assert_eq!(stored.acp_session_id, None, "{case}");
+            } else {
+                assert_eq!(checked["reason"], "sandboxed", "{case}");
+                assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
+                assert_eq!(stored.view, View::Structured, "{case}");
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
@@ -6056,12 +6398,14 @@ mod tests {
         launching.terminal_destination_preflight = true;
         launching.rebind_for_terminal_launch()?;
         let launch =
-            crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &row.id, true).await?;
+            crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &row.id, true)
+                .await?;
         let (store, launch) = launch_store_for(&state, &launching, launch)
             .await
             .map_err(|_| anyhow::anyhow!("launch store"))?;
         let Err(error) =
-            crate::acp::sandbox::ensure_container_for_session(store, launching, launch).await
+            crate::server::acp_sandbox::ensure_container_for_session(store, launching, launch)
+                .await
         else {
             panic!("the container cannot start");
         };
@@ -6105,12 +6449,14 @@ mod tests {
             launching.rebind_for_terminal_launch()?;
             launching.terminal_destination_preflight = true;
             let launch =
-                crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &row.id, true).await?;
+                crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &row.id, true)
+                    .await?;
             let (store, launch) = launch_store_for(&state, &launching, launch)
                 .await
                 .map_err(|_| anyhow::anyhow!("launch store"))?;
             let Err(error) =
-                crate::acp::sandbox::ensure_container_for_session(store, launching, launch).await
+                crate::server::acp_sandbox::ensure_container_for_session(store, launching, launch)
+                    .await
             else {
                 panic!("running {running}: the fake runtime creates nothing");
             };
@@ -8056,7 +8402,11 @@ mod tests {
         let unbound = realistic("fresh unbound", "sid-unbound");
         let bind = |mut row: Instance, sid: &str| {
             row.resume_intent = ResumeIntent::Use(sid.into());
-            row.resume_binding = Some(asserted_claude_binding(sid, path));
+            let mut binding = asserted_claude_binding(sid, path);
+            // The launch installs its hooks in the bound store. It must be writable: without
+            // them the launch keeps the `Use` intent.
+            binding.execution.as_mut().unwrap().stores = vec![home.join("bound-store")];
+            row.resume_binding = Some(binding);
             row
         };
         let bound = bind(realistic("fresh bound", "sid-bound"), "sid-bound");

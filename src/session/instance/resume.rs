@@ -3476,6 +3476,140 @@ mod tests {
         assert_eq!(row.launch_executable.as_deref(), Some(recorded.as_path()));
     }
 
+    /// Both a fresh launch and a bound restart must start Cursor by its own name after an upgrade from
+    /// the release that ran it as `agent`.
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn an_upgraded_custom_cursor_agent_launches_and_resumes_cursor() {
+        const PROFILE: &str = "cursor-upgrade";
+        const SID: &str = "11111111-2222-3333-4444-555555555555";
+        const COMPANY: &str = "[session.custom_agents]\ncursor = \"company-cursor\"\n";
+        for (tool, command, args, global, in_profile) in [
+            (
+                "cursor",
+                "agent --model x",
+                &["--model", "x"][..],
+                "",
+                false,
+            ),
+            (
+                "cursor",
+                "agent --model x",
+                &["--model", "x"],
+                COMPANY,
+                true,
+            ),
+            ("cursor-work", "agent", &[], "", false),
+            (
+                "cursor-work",
+                "agent --model x",
+                &["--model", "x"],
+                "",
+                true,
+            ),
+        ] {
+            let temp = tempdir().unwrap();
+            let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+            let _env = isolate_resume_environment(temp.path());
+            let app = crate::session::get_app_dir().unwrap();
+            let project = temp.path().join("project");
+            std::fs::create_dir(&project).unwrap();
+            let record = temp.path().join("launched");
+            let _bin = crate::session::test_support::install_login_shell_path_command(
+                temp.path(),
+                "cursor-agent",
+                &format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"${{0##*/}}\" \"$@\" > {0}.part\nmv {0}.part {0}\nexec sleep 60\n",
+                    shell_escape(&record.to_string_lossy()),
+                ),
+            );
+            // `agent` is another program by now, as after Grok's installer.
+            std::fs::copy(
+                temp.path().join("bin/cursor-agent"),
+                temp.path().join("bin/agent"),
+            )
+            .unwrap();
+
+            let storage = crate::session::storage::Storage::new_unwatched(PROFILE).unwrap();
+            let entry = format!("[session.custom_agents]\n{tool} = \"{command}\"\n");
+            let profile_dir = crate::session::get_profile_dir(PROFILE).unwrap();
+            let (global, profile) = if in_profile {
+                (global, entry.as_str())
+            } else {
+                (entry.as_str(), "")
+            };
+            std::fs::write(app.join("config.toml"), global).unwrap();
+            std::fs::write(profile_dir.join("config.toml"), profile).unwrap();
+            let mut bound = Instance::new("cursor-bound", project.to_str().unwrap());
+            bound.tool = tool.into();
+            bound.source_profile = PROFILE.into();
+            bound.command = "cursor-agent".into();
+            let binding = bound.asserted_resume_binding(SID, None).unwrap();
+            bound.set_agent_conversation(Some(SID.into()), Some(binding), None);
+            bound.command = command.into();
+            storage
+                .update(|rows, _| {
+                    rows.push(bound.clone());
+                    Ok(())
+                })
+                .unwrap();
+            std::fs::write(app.join(".schema_version"), "80").unwrap();
+            crate::migrations::run_migrations().unwrap();
+
+            let bound = storage.load().unwrap().remove(0);
+            let config = crate::session::config::profile_config::resolve_config(PROFILE).unwrap();
+            let mut fresh = Instance::new("cursor-fresh", project.to_str().unwrap());
+            fresh.tool = tool.into();
+            fresh.source_profile = PROFILE.into();
+            crate::session::builder::apply_agent_launch_config(
+                &mut fresh,
+                &config.session,
+                "",
+                "",
+                None,
+            );
+            storage
+                .update(|rows, _| {
+                    rows.push(fresh.clone());
+                    Ok(())
+                })
+                .unwrap();
+            for (mut inst, resumes) in [(fresh, false), (bound, true)] {
+                let label = format!("{tool} {command:?} in_profile={in_profile} resumes={resumes}");
+                let name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
+                let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(name);
+                let _ = std::fs::remove_file(&record);
+                inst.start_with_resume_fallback(None, true, ResumeAttemptPolicy::Allow)
+                    .unwrap_or_else(|error| panic!("{label}: {error:#}"));
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                let launched = loop {
+                    if let Ok(launched) = std::fs::read_to_string(&record) {
+                        break launched;
+                    }
+                    assert!(std::time::Instant::now() < deadline, "{label}: no launch");
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                };
+                let launched: Vec<_> = launched.lines().collect();
+                // Another key's setting keeps `agent`, so a new session of it is not managed as Cursor.
+                let managed = tool == "cursor" || resumes;
+                let program = if managed { "cursor-agent" } else { "agent" };
+                assert_eq!(launched[0], program, "{label}");
+                assert!(launched[1..].starts_with(args), "{label}: {launched:?}");
+                assert_eq!(
+                    launched.windows(2).any(|pair| pair == ["--resume", SID]),
+                    resumes,
+                    "{label}: {launched:?}"
+                );
+                assert_eq!(
+                    inst.execution_agent().map(|agent| agent.name).ok(),
+                    managed.then_some("cursor"),
+                    "{label}"
+                );
+            }
+        }
+    }
+
     #[test]
     #[serial]
     fn start_with_resume_fallback_uses_launch_sid_for_probe_decision() {
@@ -3920,7 +4054,7 @@ mod tests {
             crate::agents::HookStatus::Running,
             &[],
             crate::hooks::HookInstallTarget::Host,
-            true,
+            Some("claude"),
         );
         std::fs::write(&command, &status_command).unwrap();
         let mode = root.path().join("producer-mode");
@@ -4287,10 +4421,16 @@ exec sleep 60
                     "the same public ensure must revive a newly observed exclusive corpse: {result:?}");
                 assert_ne!(only_pane_id(&name), old.identity.pane_id);
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                while !argv.exists() {
+                // The fake agent may write its arguments one line at a time.
+                while !std::fs::read_to_string(&argv)
+                    .unwrap_or_default()
+                    .lines()
+                    .any(|line| line == SID)
+                {
                     assert!(
                         std::time::Instant::now() < deadline,
-                        "the resumed real Agent did not start"
+                        "the resumed real Agent did not start with {SID}: {:?}",
+                        std::fs::read_to_string(&argv)
                     );
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
@@ -4478,7 +4618,8 @@ exec sleep 60
         let _path = crate::session::test_support::path_prepended(&bin);
         let result = instance.start_with_size_opts(None, true);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !births.exists() {
+        // The shell creates the file before printf writes to it.
+        while std::fs::read(&births).unwrap_or_default().is_empty() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the real Native program did not start: {result:?}"
@@ -4517,7 +4658,7 @@ exec sleep 60
                 cause: LaunchIndeterminateCause::OwnershipUnproven,
             }
         ));
-        assert!(stored.lock_for_input().is_err());
+        assert!(stored.lock_for_input(None).is_err());
         assert_eq!(std::fs::read(&births).unwrap(), b"x");
     }
 

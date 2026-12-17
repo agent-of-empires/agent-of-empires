@@ -269,7 +269,7 @@ describe("useDrawerSwipe", () => {
     expect(onAction).toHaveBeenCalledWith("open-sidebar");
   });
 
-  it("a cancel snaps a live drag back without the action, but a page cannot cancel a native drag", () => {
+  it("a cancel snaps a live drag back without the action, and neither a page nor the window ends the other's drag", () => {
     const onAction = vi.fn();
     const onTrack = vi.fn();
     renderHook(() => useDrawerSwipe(CLOSED, onAction, onTrack));
@@ -278,6 +278,8 @@ describe("useDrawerSwipe", () => {
 
     page("start", 150);
     page("move", 320);
+    dispatchTouch("touchend", []);
+    expect(onTrack).toHaveBeenLastCalledWith(170, false);
     page("cancel", 0);
     expect(onTrack).toHaveBeenLastCalledWith(null, false);
 
