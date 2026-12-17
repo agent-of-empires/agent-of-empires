@@ -49,7 +49,7 @@ pub struct Execution {
     /// May fall back to Claude's mode taxonomy when the agent advertises no modes.
     pub legacy_mode_fallback: bool,
     /// The worker was launched through the agent's own valid `agent_acp_cmd`. Not sent to
-    /// clients; it decides whether [`live_execution`] reads the configured reset alias.
+    /// clients; it decides whether `live_execution` reads the configured reset alias.
     pub own_command: bool,
 }
 
