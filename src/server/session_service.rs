@@ -6850,6 +6850,51 @@ blocked_markers = ["reached the concurrent session limit"]
         assert!(!crate::tmux::utils::strip_ansi(&pane_text(&pane)).contains("hello"));
     }
 
+    /// The failure write holds the reload gate through persistence, so a
+    /// reload cannot sample the old disk row and overwrite the error.
+    #[tokio::test]
+    async fn a_failure_write_excludes_reload_until_persisted() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let waited = terminal_turn_instance("sess-gate", "term-gate", "turn");
+        crate::server::test_support::seed_instances_on_disk_for_test(
+            &waited.source_profile,
+            vec![waited.clone()],
+        );
+        let service = crate::server::test_support::build_test_app_state(vec![waited.clone()])
+            .session_service
+            .clone();
+
+        let reload = service.disk_reload_guard().await;
+        let mut failing = Box::pin(service.fail_pending_initial_turn(
+            &waited,
+            "turn",
+            "wait failed".to_string(),
+            None,
+        ));
+        let blocked =
+            tokio::time::timeout(std::time::Duration::from_millis(200), &mut failing).await;
+        assert!(blocked.is_err(), "the write must wait for the reload");
+        assert!(pending_turn(&service, "sess-gate")
+            .await
+            .unwrap()
+            .error
+            .is_none());
+
+        drop(reload);
+        failing.await;
+        let error = Some("wait failed".to_string());
+        assert_eq!(
+            pending_turn(&service, "sess-gate").await.unwrap().error,
+            error
+        );
+        assert_eq!(
+            disk_turn(&waited.source_profile, "sess-gate")
+                .unwrap()
+                .error,
+            error
+        );
+    }
+
     /// A user message supersedes an undelivered initial turn: the drain that
     /// was waiting never types it after the message.
     #[tokio::test]

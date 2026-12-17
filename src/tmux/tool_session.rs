@@ -1281,6 +1281,55 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn old_tmux_only_retirement_receipt_is_not_overwritten_or_recaptured() {
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let _home = crate::session::test_support::isolate_app_dir();
+        super::super::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
+        let unique = TmuxTestSession::new("old_receipt");
+        let name = ToolSession::generate_name(ID, unique.name(), "probe");
+        let _guard = TmuxTestSession::from_name(&name);
+        let tool = ToolSession { name };
+        tool.create_with_size("/tmp", "sleep 600", None, "default", ID, "probe")
+            .unwrap();
+        let panes = crate::tmux::batch_pane_metadata().unwrap();
+        let identity =
+            ToolSession::legacy_identity(panes.get(tool.session_name()).unwrap()).unwrap();
+        let proof = crate::process::CapturedProcessTree::capture(
+            identity.pane_pid.expect("live tool fixture"),
+        )
+        .unwrap();
+        let receipt = serde_json::to_string(&ToolStopReceipt {
+            name: tool.name.clone(),
+            identity: identity.clone(),
+            owner: serde_json::to_string(&(ID, "probe")).unwrap(),
+            tree: proof.receipt().clone(),
+        })
+        .unwrap();
+        assert!(crate::tmux::tmux_command()
+            .args([
+                "set-option",
+                "-t",
+                &identity.session_id,
+                "@aoe_tool_stop",
+                &receipt,
+            ])
+            .status()
+            .unwrap()
+            .success());
+        assert!(tool.kill_verified(ID, "probe", &identity, None).is_err());
+        assert!(!proof.all_exited().unwrap());
+        assert_eq!(
+            crate::tmux::test_helpers::pane_field(&identity.pane_id, "#{@aoe_tool_stop}"),
+            receipt
+        );
+        assert!(!ToolSession::has_pending_retirement(ID, "probe").unwrap());
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn legacy_adoption_and_verified_stop_fence_replacement_owner_and_pane_races() {
         use crate::tmux::test_helpers::{pane_field, wait_for_pane_command};
         if !tmux_available() {

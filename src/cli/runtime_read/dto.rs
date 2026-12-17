@@ -1328,4 +1328,58 @@ mod tests {
             Err(HelloParseError::ProtocolVersion)
         ));
     }
+
+    #[test]
+    fn stored_custom_tools_and_git_labels_do_not_poison_a_session() {
+        let mut session = session_with_repos(vec![WorkspaceRepo {
+            base_branch_override: None,
+            diff_base_generation: 0,
+            name: "repo".into(),
+            source_path: "/repo".into(),
+            branch: "feature\u{202e}review".into(),
+        }]);
+        session.tool = "custom\tagent".into();
+        session.has_worktree_info = true;
+        session.has_managed_worktree = true;
+        session.worktree = Some(WorktreeRead {
+            branch: "feature\u{202e}review".into(),
+            main_repo_path: "/repo/".into(),
+            managed_by_aoe: true,
+            base_branch: Some("base\u{2066}review".into()),
+        });
+        assert_eq!(validate_session(&session), Ok(()));
+        session.has_managed_worktree = false;
+        assert_eq!(validate_session(&session), Err("schema_invalid"));
+    }
+
+    fn session_with_repos(repos: Vec<WorkspaceRepo>) -> SessionRead {
+        SessionRead {
+            base_branch_override: None,
+            diff_base_generation: 0,
+            id: "a".into(),
+            title: "A".into(),
+            project_path: "/repo".into(),
+            group_path: String::new(),
+            tool: "tool".into(),
+            command: String::new(),
+            profile: "main".into(),
+            status: WireStatus::Idle,
+            state: WireState::Live,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            last_accessed_at: None,
+            idle_entered_at: None,
+            last_error: None,
+            archived_at: None,
+            ignored_at: None,
+            trashed_at: None,
+            active_snoozed_until: None,
+            pinned_at: None,
+            agent_session_id: None,
+            parent_session_id: None,
+            has_worktree_info: false,
+            has_managed_worktree: false,
+            worktree: None,
+            workspace_repos: repos,
+        }
+    }
 }

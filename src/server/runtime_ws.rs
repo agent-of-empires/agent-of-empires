@@ -1176,6 +1176,21 @@ mod tests {
         snapshot
     }
 
+    async fn native_session_ids(state: &Arc<AppState>) -> Vec<String> {
+        let response = super::super::api::list_sessions(
+            axum::extract::State(state.clone()),
+            axum::extract::Query(crate::daemon::ListSessionsQuery { state: None }),
+            axum::http::HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let envelope: crate::daemon::SessionsEnvelope = serde_json::from_slice(&body).unwrap();
+        envelope.sessions.into_iter().map(|row| row.id).collect()
+    }
+
     fn cached_data_healthy(
         snapshot: &crate::cli::runtime_read::dto::SnapshotData,
         profile: &str,
@@ -2005,6 +2020,230 @@ mod tests {
                 ("z", Some("x")),
             ]
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn physical_alias_stores_are_cached_once_and_reload_acceptance_controls_readiness() {
+        use super::super::reload::reload_state_instances_from_disk;
+        use super::super::state::StatusSource;
+        use std::sync::atomic::Ordering;
+        let home = TempHome::new();
+        let canonical = Storage::new_unwatched("main").unwrap();
+        canonical
+            .update(|rows, _| {
+                *rows = vec![named("local", "main")];
+                Ok(())
+            })
+            .unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        let root = home.app_dir().join("profiles");
+        std::os::unix::fs::symlink(root.join("main"), root.join("inside")).unwrap();
+        for name in ["remote-a", "remote-b"] {
+            std::os::unix::fs::symlink(external.path(), root.join(name)).unwrap();
+        }
+        std::os::unix::fs::symlink(empty.path(), root.join("empty")).unwrap();
+        std::os::unix::fs::symlink(external.path().join("absent"), root.join("broken")).unwrap();
+        std::fs::write(external.path().join("file"), b"x").unwrap();
+        std::os::unix::fs::symlink(external.path().join("file"), root.join("not-directory"))
+            .unwrap();
+        let remote = Storage::open_reference("remote-a").unwrap();
+        remote
+            .update(|rows, _| {
+                *rows = vec![named("outside", "remote-a")];
+                Ok(())
+            })
+            .unwrap();
+        std::fs::write(
+            home.app_dir().join("config.toml"),
+            "default_profile = \"remote-b\"\n",
+        )
+        .unwrap();
+        let state = super::super::test_support::build_test_app_state(Vec::new());
+        let (loaded, loaded_metadata) =
+            crate::server::reload::load_profiles_for_reload(&state.file_watch);
+        assert_eq!(
+            loaded
+                .instances
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            ["local"]
+        );
+        assert_eq!(
+            loaded
+                .cache
+                .alias_only_instances
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            ["outside"]
+        );
+        reload_state_instances_from_disk(
+            &state,
+            loaded,
+            vec![],
+            StatusSource::DiskOnly,
+            0,
+            loaded_metadata,
+            Default::default(),
+        )
+        .await;
+        let snapshot = cached_snapshot(&state).await;
+        assert_eq!(snapshot.default_profile.as_deref(), Some("remote-b"));
+        assert_eq!(
+            snapshot
+                .profiles
+                .iter()
+                .map(|profile| (profile.name.as_str(), profile.listed))
+                .collect::<Vec<_>>(),
+            [("empty", false), ("main", true), ("remote-a", false)]
+        );
+        assert_eq!(snapshot.profiles[1].aliases, ["inside"]);
+        assert_eq!(snapshot.profiles[2].aliases, ["remote-b"]);
+        assert!(cached_data_healthy(&snapshot, "empty"));
+        assert_eq!(
+            state
+                .instances
+                .read()
+                .await
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            ["local"]
+        );
+        assert_eq!(native_session_ids(&state).await, ["local"]);
+        std::fs::write(external.path().join("sessions.json"), b"[]").unwrap();
+        assert_eq!(
+            cached_snapshot(&state)
+                .await
+                .sessions
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            ["local", "outside"]
+        );
+        std::fs::remove_file(root.join("remote-a")).unwrap();
+        std::fs::write(
+            external.path().join("groups.json"),
+            br#"[{"name":"current","path":"current"}]"#,
+        )
+        .unwrap();
+        let renamed = cached_snapshot(&state).await;
+        assert_eq!(
+            renamed
+                .sessions
+                .iter()
+                .find(|row| row.id == "outside")
+                .unwrap()
+                .profile,
+            "remote-b"
+        );
+        let profile = renamed
+            .profiles
+            .iter()
+            .find(|profile| profile.name == "remote-b")
+            .unwrap();
+        assert_eq!(profile.groups[0].path, "current");
+        assert!(cached_data_healthy(&renamed, "remote-b"));
+        let replacement = tempfile::tempdir().unwrap();
+        std::fs::write(
+            replacement.path().join("sessions.json"),
+            serde_json::to_vec(&vec![named("replacement", "remote-b")]).unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_file(root.join("remote-b")).unwrap();
+        std::os::unix::fs::symlink(replacement.path(), root.join("remote-b")).unwrap();
+        let retargeted = cached_snapshot(&state).await;
+        assert!(!cached_data_healthy(&retargeted, "remote-b"));
+        assert!(retargeted.sessions.iter().any(|row| row.id == "outside"));
+        let (loaded, loaded_metadata) =
+            crate::server::reload::load_profiles_for_reload(&state.file_watch);
+        state.mutation_epoch.store(1, Ordering::SeqCst);
+        reload_state_instances_from_disk(
+            &state,
+            loaded,
+            vec![],
+            StatusSource::DiskOnly,
+            0,
+            loaded_metadata,
+            Default::default(),
+        )
+        .await;
+        assert!(!cached_data_healthy(
+            &cached_snapshot(&state).await,
+            "remote-b"
+        ));
+        async {
+            let (loaded, metadata) =
+                crate::server::reload::load_profiles_for_reload(&state.file_watch);
+            reload_state_instances_from_disk(
+                &state,
+                loaded,
+                vec![],
+                StatusSource::DiskOnly,
+                1,
+                metadata,
+                Default::default(),
+            )
+            .await
+        }
+        .await;
+        let accepted = cached_snapshot(&state).await;
+        assert!(cached_data_healthy(&accepted, "remote-b"));
+        assert_eq!(
+            accepted
+                .sessions
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            ["local", "replacement"]
+        );
+        std::fs::write(replacement.path().join("sessions.json"), b"not json").unwrap();
+        async {
+            let (loaded, metadata) =
+                crate::server::reload::load_profiles_for_reload(&state.file_watch);
+            reload_state_instances_from_disk(
+                &state,
+                loaded,
+                vec![],
+                StatusSource::DiskOnly,
+                1,
+                metadata,
+                Default::default(),
+            )
+            .await
+        }
+        .await;
+        assert!(!cached_data_healthy(
+            &cached_snapshot(&state).await,
+            "remote-b"
+        ));
+        std::fs::write(replacement.path().join("sessions.json"), b"[]").unwrap();
+        assert!(!cached_data_healthy(
+            &cached_snapshot(&state).await,
+            "remote-b"
+        ));
+        async {
+            let (loaded, metadata) =
+                crate::server::reload::load_profiles_for_reload(&state.file_watch);
+            reload_state_instances_from_disk(
+                &state,
+                loaded,
+                vec![],
+                StatusSource::DiskOnly,
+                1,
+                metadata,
+                Default::default(),
+            )
+            .await
+        }
+        .await;
+        assert!(cached_data_healthy(
+            &cached_snapshot(&state).await,
+            "remote-b"
+        ));
     }
 
     async fn socket_pair() -> (ReadSocket, tokio_tungstenite::WebSocketStream<UnixStream>) {

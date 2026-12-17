@@ -201,6 +201,34 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
+    #[test]
+    fn image_tags_follow_the_release_version() {
+        for (version, exact, minor) in [
+            ("1.19.0", "1.19.0", Some("1.19")),
+            // A prerelease tag is published as is, and no floating tag stands in for it.
+            ("1.19.1-rc.1", "1.19.1-rc.1", None),
+            ("1.19.1-rc.1+g57db0613b036", "1.19.1-rc.1", None),
+            // Nightly images are published as `:nightly` only.
+            ("1.19.1-nightly.20261120", "nightly", None),
+            ("1.19.0+g57db0613b036-dirty", "1.19.0", Some("1.19")),
+            ("0.10.0", "0.10.0", Some("0.10")),
+            ("", "latest", None),
+            ("1.19", "latest", None),
+            ("1.19.0.1", "latest", None),
+            ("v1.19.0", "latest", None),
+            ("1..0", "latest", None),
+        ] {
+            let images = images_for_version(version);
+            let repo = "ghcr.io/agent-of-empires/aoe-sandbox";
+            assert_eq!(images.exact, format!("{repo}:{exact}"), "{version:?}");
+            assert_eq!(
+                images.minor,
+                minor.map(|minor| format!("{repo}:{minor}")),
+                "{version:?}"
+            );
+        }
+    }
+
     /// Images present locally, images the registry serves, and every call made.
     struct FakeSource {
         local: &'static [&'static str],

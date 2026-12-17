@@ -904,6 +904,19 @@ mod tests {
         }
     }
 
+    /// A rewrite-only worker that never implemented the method offers nothing, silently.
+    #[tokio::test]
+    async fn method_not_found_offers_nothing_without_notification() {
+        let caller = FakeCaller::with(vec![
+            ("acme.a", Err(WorkerRequestError::MethodNotFound)),
+            ("acme.b", Err(WorkerRequestError::Rejected)),
+        ]);
+        let ms = [manifest("acme.a", true), manifest("acme.b", true)];
+        let out = run(&caller, &ms, CALLBACK_TIMEOUT).await;
+        assert!(out.is_empty());
+        assert_eq!(*caller.failures.lock().unwrap(), ["acme.b"]);
+    }
+
     #[tokio::test]
     async fn one_failing_plugin_does_not_affect_another() {
         let caller = FakeCaller::with(vec![

@@ -1817,6 +1817,33 @@ contains = "working"
         assert!(inst.last_error_evidence.is_none());
     }
 
+    /// A row whose launch is still reserved by another process reads Starting, not a missing pane.
+    #[test]
+    #[serial_test::serial]
+    fn reserved_launch_without_a_pane_reads_starting() {
+        let _cache = force_session_absent();
+        let now = Timestamp::now();
+        for (op, at, want) in [
+            (LifecycleOperation::Launch, now, Status::Starting),
+            (
+                LifecycleOperation::Launch,
+                now - Instance::LIFECYCLE_RESERVATION_TTL,
+                Status::Error,
+            ),
+            (LifecycleOperation::Stop, now, Status::Error),
+        ] {
+            let mut inst = Instance::new("reserved", "/tmp/reserved");
+            inst.status = Status::Starting;
+            inst.lifecycle_reservation = Some(LifecycleReservation {
+                op,
+                generation: inst.lifecycle_generation,
+                at,
+            });
+            inst.update_status_with_metadata(None, None);
+            assert_eq!(inst.status, want, "{op:?} at {at}");
+        }
+    }
+
     /// A passive poll re-anchors `idle_entered_at` only on a transition from a live baseline and
     /// never writes the user-gesture `last_accessed_at` (#2690, #3465).
     #[test]

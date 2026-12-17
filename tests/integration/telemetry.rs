@@ -4,6 +4,7 @@
 use agent_of_empires::session::{update_config, Instance};
 use agent_of_empires::telemetry::usage_signals;
 use agent_of_empires::telemetry::{self, Surface, UsageSnapshot};
+use agent_of_empires::update::{ReleasesBehind, UpdateStatus};
 use serial_test::serial;
 use std::time::Duration;
 
@@ -272,6 +273,56 @@ fn unreachable_endpoint_never_blocks() {
     );
 
     unsafe { std::env::remove_var("AOE_TELEMETRY_ENDPOINT") };
+}
+
+/// #1887: events carry the data-schema version and coarse version-health
+/// buckets derived from the cached update check. With no cache the staleness is
+/// Unknown (never a false "current"), and the cached version string itself
+/// never reaches the wire.
+#[test]
+#[serial]
+fn version_health_reports_coarse_buckets_only() {
+    let _tmp = opted_in();
+    let event = telemetry::build_process_start(Surface::Cli).expect("event built when opted in");
+    assert_eq!(
+        event.data_schema_version,
+        agent_of_empires::migrations::current_schema_version()
+    );
+    assert_eq!(event.update_status, UpdateStatus::Unknown);
+    assert_eq!(event.update_releases_behind, ReleasesBehind::Unknown);
+
+    // Two cached releases newer than any plausible build.
+    let secret_latest = "9999.1234.5678";
+    write_update_cache(secret_latest, &[secret_latest, "9998.0.0"]);
+    let snapshot = build_snapshot(Surface::Serve, &[]);
+    assert_eq!(snapshot.update_status, UpdateStatus::MajorBehind);
+    assert_eq!(
+        snapshot.update_releases_behind,
+        ReleasesBehind::SeveralBehind
+    );
+    let event = telemetry::build_process_start(Surface::Cli).expect("event built when opted in");
+    assert_eq!(event.update_status, UpdateStatus::MajorBehind);
+    assert_eq!(event.update_releases_behind, ReleasesBehind::SeveralBehind);
+
+    for serialized in [
+        serde_json::to_string(&snapshot).expect("serialize snapshot"),
+        serde_json::to_string(&event).expect("serialize process_start"),
+    ] {
+        assert!(
+            !serialized.contains(secret_latest) && !serialized.contains("1234.5678"),
+            "the cached version leaked into the payload: {serialized}"
+        );
+        assert!(
+            serialized.contains("major_behind"),
+            "only the coarse bucket leaves the client: {serialized}"
+        );
+    }
+
+    write_update_cache("9999.0.0", &["9999.0.0"]);
+    assert_eq!(
+        build_snapshot(Surface::Serve, &[]).update_releases_behind,
+        ReleasesBehind::OneBehind
+    );
 }
 
 /// A settings save that turns telemetry on goes through the consent writer, so it replaces

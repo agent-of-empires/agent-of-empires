@@ -2,13 +2,13 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use agent_of_empires::mcp_oauth::{self, Discovery, OAuthError, Pkce};
+use agent_of_empires::mcp_oauth::{self, Discovery, OAuthError, OAuthHttp, Pkce};
 use agent_of_empires::server::mcp_auth::{
     CallbackInput, LoginError, LoginManager, LoginNotifier, LoginStarted, RedirectMode, TokenError,
 };
 use agent_of_empires::session::mcp::mcp_auth::{McpAuthKey, McpAuthKeyId};
 use agent_of_empires::session::mcp::mcp_auth_store::{
-    AuthServerMetadata, ClientRegistration, McpAuthStore, StoredLogin,
+    AuthServerMetadata, ClientRegistration, McpAuthStore, StoredLogin, TokenSet,
 };
 use agent_of_empires::session::mcp::mcp_model::McpProvenance;
 use reqwest::header;

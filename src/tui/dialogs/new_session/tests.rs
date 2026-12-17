@@ -1688,6 +1688,30 @@ fn structured_fork_without_a_structured_capable_agent_is_refused() {
         .is_some_and(|m| m.contains("structured view")));
 }
 
+#[test]
+fn only_a_title_the_user_typed_is_marked_typed() {
+    let mut dialog = single_tool_dialog();
+    assert!(!submitted(dialog.build_submit_result()).title_typed);
+
+    focus(&mut dialog, |f| f.title);
+    type_str(&mut dialog, "night shift");
+    let data = submitted(dialog.build_submit_result());
+    assert_eq!(data.title, "night shift");
+    assert!(data.title_typed);
+
+    let mut fork = single_tool_dialog();
+    fork.set_title("plan (fork)".to_string());
+    assert!(
+        !submitted(fork.build_submit_result()).title_typed,
+        "a suggested title left as it is"
+    );
+    focus(&mut fork, |f| f.title);
+    type_str(&mut fork, " b");
+    let data = submitted(fork.build_submit_result());
+    assert_eq!(data.title, "plan (fork) b");
+    assert!(data.title_typed, "an edited suggestion is typed");
+}
+
 /// A session on `tool`, sandboxed and in yolo as asked.
 fn source_session(tool: &str, sandboxed: bool, yolo: bool) -> Instance {
     let mut inst = Instance::new("source", TEST_PATH);

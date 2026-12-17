@@ -146,6 +146,98 @@ fn persist_tips_outcome_merges_seen_sets_disabled_and_updates_badge() {
     assert_eq!(env.view.tips_unseen, 0);
 }
 
+/// Full and compact Tips badges keep hover and click targets separate from shortcuts.
+#[test]
+#[serial]
+fn footer_tips_badge_renders_hovers_and_opens_overlay() {
+    let mut env = create_test_env_with_sessions(1);
+    pin_tmux_attach();
+    // A healthy runtime, so the R entry carries the Web dashboard rather than a Daemon limit.
+    let _runtime = env.view.session_feed.terminal_driver_for_test();
+    earn_tip(&mut env);
+    let n = env.view.tips_unseen;
+    assert!(n > 0);
+    let badge = format!("{n} tips");
+
+    // Wide: the badge and even a low-priority hint (Diff) both fit.
+    let wide = render_home_to_string(&mut env.view, 200, 40);
+    assert!(wide.contains(&badge), "badge shows when wide\n{wide}");
+    assert!(
+        wide.contains("Diff"),
+        "low-priority hint present when wide\n{wide}"
+    );
+    let rect = env
+        .view
+        .tips_badge_rect
+        .expect("badge rect should be captured when shown");
+
+    assert!(!env.view.tips_badge_hovered);
+    assert!(env.view.handle_hover(rect.x, rect.y));
+    assert!(env.view.tips_badge_hovered);
+    assert!(env.view.handle_hover(0, 0));
+    assert!(!env.view.tips_badge_hovered);
+
+    assert!(env.view.tips_dialog.is_none());
+    assert!(env.view.handle_tips_badge_click(rect.x, rect.y));
+    assert!(
+        env.view.tips_dialog.is_some(),
+        "clicking the badge opens the tips overlay"
+    );
+    env.view.tips_dialog = None;
+
+    // Compact Tips use their painted icon width beside the critical Enter action, at the
+    // right edge of a footer too narrow for anything else.
+    let thin = render_home_to_string(&mut env.view, 12, 40);
+    assert!(thin.contains('\u{1f4a1}'), "compact badge survives\n{thin}");
+    let compact = env.view.tips_badge_rect.expect("compact badge hit area");
+    assert_eq!(
+        compact.width,
+        unicode_width::UnicodeWidthStr::width("\u{1f4a1}") as u16
+    );
+    let enter = env
+        .view
+        .footer_buttons
+        .iter()
+        .find(|(key, _)| key.code == KeyCode::Enter)
+        .expect("critical Enter remains available")
+        .1;
+    assert!(enter.right() <= compact.x, "the badge never covers Enter");
+    assert_eq!(compact.right(), 12);
+    assert!(env
+        .view
+        .footer_button_at(enter.right() - 1, compact.y)
+        .is_some());
+    assert_eq!(env.view.footer_button_at(compact.x, compact.y), None);
+    assert!(!env.view.handle_tips_badge_click(compact.x - 1, compact.y));
+    assert!(!env.view.handle_tips_badge_click(compact.right(), compact.y));
+    assert!(!env.view.handle_tips_badge_click(rect.x, rect.y));
+    assert!(env.view.handle_hover(compact.right() - 1, compact.y));
+    assert!(env.view.tips_badge_hovered);
+    assert!(env.view.handle_hover(compact.right(), compact.y));
+    assert!(!env.view.tips_badge_hovered);
+    assert!(env
+        .view
+        .handle_tips_badge_click(compact.right() - 1, compact.y));
+    assert!(env.view.tips_dialog.is_some());
+    env.view.tips_dialog = None;
+    assert!(
+        !thin.contains("Diff"),
+        "low-priority hints drop to make room for the badge\n{thin}"
+    );
+    render_home_to_string(&mut env.view, 12 - compact.width, 40);
+    assert!(env.view.tips_badge_rect.is_none());
+    assert!(!env.view.handle_tips_badge_click(compact.x, compact.y));
+
+    env.view.tips_unseen = 0;
+    let hidden = render_home_to_string(&mut env.view, 200, 40);
+    assert!(
+        !hidden.contains("tips"),
+        "no badge when nothing is unseen\n{hidden}"
+    );
+    assert!(env.view.tips_badge_rect.is_none());
+    assert!(!env.view.handle_tips_badge_click(compact.x, compact.y));
+}
+
 #[test]
 #[serial]
 fn test_reload_does_not_snap_cursor_after_enter() {

@@ -1302,6 +1302,26 @@ async fn daemon_trash_restore_purge_preserves_collisions_and_allows_retry() {
     updates.close(None).await.unwrap();
 }
 
+/// Core-only runtime leaves Web idle; promotion requires explicit TUI reconnect.
+#[test]
+#[parallel]
+fn tui_footer_web_entry_tracks_core_to_web_promotion() {
+    require_tmux!();
+    let what = if cfg!(feature = "web") { "Web" } else { "API" };
+    let mut h = TuiTestHarness::new("serve_footer_entry");
+    h.stop_daemon_on_drop();
+    h.spawn_tui();
+    h.wait_for(" aoe ");
+    h.wait_for(&format!("R {what}"));
+    assert!(!h.capture_screen().contains(&format!("R \u{25CF} {what}")));
+
+    h.start_daemon();
+    h.wait_for("Not responding");
+    h.send_keys("r");
+    h.wait_for_absent("Not responding", Duration::from_secs(10));
+    h.wait_for(&format!("R \u{25CF} {what}"));
+}
+
 /// A served dashboard puts a `web ↗` link on the sidebar header; a click opens the URL
 /// `aoe serve` wrote, token and all, though the screen never shows the token. A build
 /// without the dashboard bundle serves only the API and shows no link.

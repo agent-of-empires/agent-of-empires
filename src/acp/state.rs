@@ -3582,6 +3582,78 @@ mod tests {
         );
     }
 
+    #[test]
+    fn workflow_runs_keep_their_end_after_their_task() {
+        let workflow = |id: &str, call: &str| Event::BackgroundTaskStarted {
+            task_id: id.into(),
+            tool_call_id: Some(call.into()),
+            description: Some("drafts".into()),
+            workflow: Some(WorkflowLaunch {
+                run_id: "wf_1".into(),
+                name: "drafts".into(),
+                summary: None,
+                transcript_dir: "/home/u/.claude/wf".into(),
+            }),
+            started_at: None,
+        };
+        let runs = |s: &AcpState| {
+            s.workflow_runs
+                .iter()
+                .map(|run| {
+                    (
+                        run.tool_call_id.clone(),
+                        run.finished,
+                        run.ended_at.map(|at| at.to_rfc3339()),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let ended_at = Timestamp::parse_rfc3339("2026-10-30T10:01:00Z").ok();
+        let mut s = applied([workflow("wfx", "toolu_a"), workflow("wfy", "toolu_b")]);
+        assert_eq!(
+            runs(&s),
+            [
+                ("toolu_a".into(), false, None),
+                ("toolu_b".into(), false, None)
+            ]
+        );
+        for event in [
+            Event::BackgroundTaskStarted {
+                task_id: "wfx".into(),
+                tool_call_id: Some("toolu_bash".into()),
+                description: Some("sleep".into()),
+                workflow: None,
+                started_at: None,
+            },
+            Event::BackgroundTaskFinished {
+                task_id: "wfy".into(),
+                status: None,
+                exit_code: None,
+                ended_at,
+            },
+            // The command reusing `wfx` ends; the replaced run keeps no time.
+            Event::BackgroundTaskFinished {
+                task_id: "wfx".into(),
+                status: None,
+                exit_code: None,
+                ended_at,
+            },
+        ] {
+            s.apply_event(s.last_seq.saturating_add(1), event).unwrap();
+        }
+        assert_eq!(
+            runs(&s),
+            [
+                ("toolu_a".into(), true, None),
+                (
+                    "toolu_b".into(),
+                    true,
+                    Some("2026-10-30T10:01:00+00:00".into())
+                ),
+            ]
+        );
+    }
+
     /// #4001: `turn_active` gates prompt dispatch and the queue drain, not
     /// just display, so `Stopped` clears it even while a sub-agent the turn
     /// spawned runs on. The busy display signal is the pair of flags.

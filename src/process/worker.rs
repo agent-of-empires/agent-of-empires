@@ -414,6 +414,35 @@ mod tests {
         }
     }
 
+    /// The path builders are parameterized by an arbitrary base dir, not a
+    /// hardcoded ACP one: this is what makes them reusable by the plugin
+    /// host. Prove they compose against a non-ACP directory and reject bad
+    /// ids regardless of dir.
+    #[test]
+    fn path_builders_use_arbitrary_dir_and_validate() {
+        let dir = Path::new("/var/lib/example-workers");
+        assert_eq!(
+            record_path(dir, "abc").unwrap(),
+            PathBuf::from("/var/lib/example-workers/abc.json")
+        );
+        assert_eq!(
+            socket_path(dir, "abc").unwrap(),
+            PathBuf::from("/var/lib/example-workers/abc.sock")
+        );
+        assert_eq!(
+            log_path(dir, "abc").unwrap(),
+            PathBuf::from("/var/lib/example-workers/abc.log")
+        );
+        assert_eq!(
+            restart_marker_path(dir, "abc").unwrap(),
+            PathBuf::from("/var/lib/example-workers/abc.restart")
+        );
+        assert!(record_path(dir, "../escape").is_err());
+        assert!(socket_path(dir, "foo/bar").is_err());
+        assert!(log_path(dir, "").is_err());
+        assert!(restart_marker_path(dir, ".hidden").is_err());
+    }
+
     #[test]
     fn ensure_dir_creates_owner_only() {
         let tmp = TempDir::new().unwrap();

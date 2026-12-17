@@ -1436,6 +1436,27 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 mod tests {
     use super::*;
 
+    #[test]
+    fn data_file_stamp_requires_a_fresh_readable_open() {
+        if nix::unistd::geteuid().is_root() {
+            return; // Root bypasses the permissions exercised below.
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("sessions.json");
+        std::fs::write(&path, b"not parsed by a stamp").unwrap();
+        let resolved = ResolvedDataFile::open(&path).unwrap();
+        assert!(resolved.stamp().unwrap().is_some());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o0)).unwrap();
+        let result = resolved.stamp();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            result.is_err(),
+            "a stat-only lookup bypasses close-to-open revalidation"
+        );
+        assert!(resolved.stamp().unwrap().is_some());
+    }
+
     /// The old file is replaced only while untouched; a writer on either
     /// inode, or an interrupted earlier replace, never costs a version.
     #[cfg(unix)]
