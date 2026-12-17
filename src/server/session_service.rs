@@ -5265,15 +5265,18 @@ mod tests {
             .test_insert_worker_cmd_recording(id)
             .await;
         let _live = save_agent_record(id, "bridge", true);
-        let pin = crate::acp::agent_profiles::resolve("bridge")
+        let mut pin = crate::acp::agent_profiles::resolve("bridge")
             .execution
             .clone();
+        pin.compact_aliases = vec!["/squash".into()];
         service.acp_supervisor.test_pin(id, "bridge", pin).await;
         assert!(!service.is_solo_command(id, "/new").await);
         declare_custom_reset("/new");
         assert!(service.is_solo_command(id, "/new").await);
         let classified = service.agent_profile(id, Some("/new")).await.unwrap();
         assert!(classified.execution.drives_reset("/new"));
+        // The pinned compact alias survives the overlay.
+        assert!(classified.execution.is_compact_command("/squash"));
         let executed = service
             .acp_supervisor
             .execution_for_session(id, "/new")
