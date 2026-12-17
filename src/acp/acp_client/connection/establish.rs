@@ -686,6 +686,7 @@ impl Session {
                         let _guard = ingress.fence.write().await;
                         ingress.finish(None)?;
                     }
+                    self.shared.discard_replayed_subagents();
                     self.shared
                         .suppress_history_replay
                         .store(false, Ordering::Relaxed);

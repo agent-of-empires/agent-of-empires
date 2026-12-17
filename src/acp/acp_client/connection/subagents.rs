@@ -245,6 +245,20 @@ impl Shared {
         }
     }
 
+    /// A failed load leaves no conversation for its replayed children.
+    pub(super) fn discard_replayed_subagents(&self) {
+        let replayed = std::mem::take(
+            &mut *self
+                .replayed_children
+                .lock()
+                .expect("replayed children mutex poisoned"),
+        );
+        let mut subagents = self.subagents.lock().expect("subagents mutex poisoned");
+        for id in replayed {
+            subagents.remove(&id);
+        }
+    }
+
     /// Publish each replayed child once, in order. A child that is still
     /// working died with the old adapter, so it is never running or cancellable.
     pub(super) async fn publish_replayed_subagents(&self) {
@@ -739,6 +753,28 @@ mod tests {
         }
         route_only(&ingress, subagent_state("new", "running")).await;
         assert!(ingress.child_route(&"child".to_string().into()).is_none());
+    }
+
+    /// A failed load drops the children it replayed: none can block a reset or
+    /// be expired into the new conversation's log.
+    #[tokio::test]
+    async fn a_failed_load_discards_its_replayed_children() {
+        let (ingress, shared, events) = harness();
+        shared
+            .suppress_history_replay
+            .store(true, Ordering::Relaxed);
+        shared.aoe.set_loading_history(true);
+        feed(
+            &ingress,
+            &shared,
+            serde_json::to_value(announce("root", "running")).unwrap(),
+        )
+        .await;
+        assert!(shared.has_active_subagent());
+        shared.discard_replayed_subagents();
+        shared.publish_replayed_subagents().await;
+        assert!(!shared.has_active_subagent());
+        assert!(drain_all(shared, events).await.is_empty());
     }
 
     /// A background launch's acknowledgement is not the child's answer: the
