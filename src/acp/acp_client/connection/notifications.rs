@@ -112,6 +112,9 @@ pub(super) struct Shared {
     pub(super) tool_context_cache: ToolContextCache,
     /// Merged snapshot per subagent session; see `subagents.rs`.
     pub(super) subagents: std::sync::Mutex<HashMap<String, SubagentRecord>>,
+    /// Children the load replayed, in order, merged into `subagents` and
+    /// published once when the load replies.
+    pub(super) replayed_children: std::sync::Mutex<Vec<String>>,
     /// Background children whose card waits for their final answer; see
     /// `subagents.rs`.
     pub(super) background_reports: std::sync::Mutex<HashMap<String, BackgroundReport>>,
@@ -186,6 +189,7 @@ impl Shared {
             compaction: Default::default(),
             tool_context_cache: Arc::new(std::sync::Mutex::new(ToolCallContextCache::default())),
             subagents: Default::default(),
+            replayed_children: Default::default(),
             background_reports: Default::default(),
             subagent_activity_at: AtomicI64::new(0),
             subagent_seen: Default::default(),
@@ -462,19 +466,12 @@ impl Shared {
                 .mark_delivered(&notification.session_id, update);
         }
         let suppressing = self.suppress_history_replay.load(Ordering::Relaxed);
-        // Until the first prompt, subagent updates only rebuild the roster. A
-        // child the load replays died with the old adapter, so it is clamped
-        // until the load replies.
+        // Until the first prompt, subagent updates only rebuild the roster.
         if suppressing {
             if let SessionUpdate::SubagentUpdate(update) = notification.update {
                 if announced {
-                    let replaying = self.aoe.is_loading_history();
-                    self.handle_replayed_subagent_update(
-                        notification.session_id,
-                        update,
-                        replaying,
-                    )
-                    .await;
+                    self.handle_suppressed_subagent_update(notification.session_id, update)
+                        .await;
                 }
                 return;
             }

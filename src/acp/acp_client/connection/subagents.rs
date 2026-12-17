@@ -8,7 +8,7 @@ use agent_client_protocol::v1::schema::{
     ContentBlock, SessionId, SessionMessage, SessionUpdate, StateUpdate, SubagentUpdate,
 };
 
-use super::notifications::Shared;
+use super::notifications::{now_ms, Shared};
 use crate::acp::acp_client::config_options::map_acp_config_option;
 use crate::acp::acp_client::lifecycle::ASYNC_AGENT_LAUNCHED;
 use crate::acp::acp_client::session_identity::Delegation;
@@ -138,6 +138,38 @@ impl Shared {
             .any(|record| record.state.is_active())
     }
 
+    /// Merge `edit` into the child's snapshot, creating it if new.
+    fn merge_subagent(
+        &self,
+        parent: &SessionId,
+        child: &SessionId,
+        edit: impl FnOnce(&mut SubagentRecord),
+    ) -> SubagentRecord {
+        let mut subagents = self.subagents.lock().expect("subagents mutex poisoned");
+        let record = subagents
+            .entry(child.0.to_string())
+            .or_insert_with(|| SubagentRecord {
+                session_id: child.0.to_string(),
+                parent_session_id: parent.0.to_string(),
+                parent_tool_call_id: None,
+                title: None,
+                description: None,
+                state: SubagentState::default(),
+                stop_reason: None,
+                error: None,
+                cancel_capable: false,
+                model: None,
+                background: false,
+                runs: 0,
+            });
+        record.cancel_capable = self
+            .ingress
+            .child_route(child)
+            .is_some_and(|route| route.cancel_capable);
+        edit(record);
+        record.clone()
+    }
+
     /// Merge `edit` into the child's snapshot and publish the result.
     async fn publish_subagent(
         &self,
@@ -145,31 +177,7 @@ impl Shared {
         child: &SessionId,
         edit: impl FnOnce(&mut SubagentRecord),
     ) {
-        let record = {
-            let mut subagents = self.subagents.lock().expect("subagents mutex poisoned");
-            let record = subagents
-                .entry(child.0.to_string())
-                .or_insert_with(|| SubagentRecord {
-                    session_id: child.0.to_string(),
-                    parent_session_id: parent.0.to_string(),
-                    parent_tool_call_id: None,
-                    title: None,
-                    description: None,
-                    state: SubagentState::default(),
-                    stop_reason: None,
-                    error: None,
-                    cancel_capable: false,
-                    model: None,
-                    background: false,
-                    runs: 0,
-                });
-            record.cancel_capable = self
-                .ingress
-                .child_route(child)
-                .is_some_and(|route| route.cancel_capable);
-            edit(record);
-            record.clone()
-        };
+        let record = self.merge_subagent(parent, child, edit);
         self.emit(Event::SubagentUpdated {
             subagent: record,
             at: crate::time::Timestamp::now(),
@@ -196,38 +204,75 @@ impl Shared {
         self.finish_background_report(&child).await;
     }
 
-    /// Until the first prompt a subagent update only rebuilds the roster row:
-    /// no watchdog, turn or background report. With `replaying`, the load's
-    /// children died with the old adapter, so a row never reads as running or
-    /// cancellable, and one without a state is not published.
-    pub(super) async fn handle_replayed_subagent_update(
+    /// Until the first prompt a subagent update only rebuilds the roster: no
+    /// watchdog, turn or background report. While the load replays, each
+    /// child's updates merge silently, and a frame without a state is ignored.
+    /// After the load replies the adapter's own state is published as sent.
+    pub(super) async fn handle_suppressed_subagent_update(
         &self,
         parent: SessionId,
         update: SubagentUpdate,
-        replaying: bool,
     ) {
-        if replaying
-            && !matches!(
-                update.state,
-                MaybeUndefined::Value(
-                    StateUpdate::Running(_) | StateUpdate::RequiresAction(_) | StateUpdate::Idle(_)
-                )
-            )
-        {
+        let child = update.session_id.clone();
+        if !self.aoe.is_loading_history() {
+            self.subagent_seen
+                .lock()
+                .expect("subagent seen mutex poisoned")
+                .insert(child.0.to_string(), now_ms());
+            self.publish_subagent(&parent, &child, |record| {
+                merge_update(record, &parent, update);
+            })
+            .await;
             return;
         }
-        let child = update.session_id.clone();
-        self.publish_subagent(&parent, &child, |record| {
+        if !matches!(
+            update.state,
+            MaybeUndefined::Value(
+                StateUpdate::Running(_) | StateUpdate::RequiresAction(_) | StateUpdate::Idle(_)
+            )
+        ) {
+            return;
+        }
+        self.merge_subagent(&parent, &child, |record| {
             merge_update(record, &parent, update);
-            if replaying {
+        });
+        let mut replayed = self
+            .replayed_children
+            .lock()
+            .expect("replayed children mutex poisoned");
+        if !replayed.contains(&child.0.to_string()) {
+            replayed.push(child.0.to_string());
+        }
+    }
+
+    /// Publish each replayed child once, in order. A child that is still
+    /// working died with the old adapter, so it is never running or cancellable.
+    pub(super) async fn publish_replayed_subagents(&self) {
+        let replayed = std::mem::take(
+            &mut *self
+                .replayed_children
+                .lock()
+                .expect("replayed children mutex poisoned"),
+        );
+        for id in replayed {
+            let subagent = {
+                let mut subagents = self.subagents.lock().expect("subagents mutex poisoned");
+                let Some(record) = subagents.get_mut(&id) else {
+                    continue;
+                };
                 record.cancel_capable = false;
                 if record.state.is_active() {
                     record.state = SubagentState::Idle;
                     record.stop_reason = Some("cancelled".into());
                 }
-            }
-        })
-        .await;
+                record.clone()
+            };
+            self.emit(Event::SubagentUpdated {
+                subagent,
+                at: crate::time::Timestamp::now(),
+            })
+            .await;
+        }
     }
 
     /// An idle background child's answer, or its error, completes its card.
@@ -600,9 +645,9 @@ mod tests {
         all
     }
 
-    /// A `session/load` replays every past child. Its children died with the
-    /// old adapter, so the replay rebuilds their roster rows, never as running
-    /// or cancellable, and arms nothing.
+    /// A `session/load` replays every past child. Each is published once, when
+    /// the load replies: a finished child as it ended, one still working
+    /// clamped to cancelled. Nothing is armed, and a later child stays live.
     #[tokio::test]
     async fn load_replay_restores_children_without_running_state() {
         let ingress = Arc::new(SessionIngress::new(Some("root".to_string().into())));
@@ -642,9 +687,15 @@ mod tests {
                 "update": { "sessionUpdate": "subagent_update", "sessionId": "child",
                             "state": { "state": "idle", "stopReason": "end_turn" } },
             }),
+            serde_json::json!({
+                "sessionId": "root",
+                "update": { "sessionUpdate": "subagent_update", "sessionId": "c2",
+                            "state": { "state": "running" } },
+            }),
         ] {
             feed(&ingress, &shared, frame).await;
         }
+        shared.publish_replayed_subagents().await;
 
         assert!(ingress.child_route(&"child".to_string().into()).is_some());
         assert!(!shared.has_active_subagent());
@@ -661,6 +712,7 @@ mod tests {
             }),
         )
         .await;
+        shared.expire_silent_subagents(now_ms()).await;
         let events = drain_all(shared, events).await;
         let rows: Vec<_> = events
             .iter()
@@ -676,8 +728,8 @@ mod tests {
         assert_eq!(
             rows,
             [
-                (SubagentState::Idle, Some("cancelled"), false),
                 (SubagentState::Idle, Some("end_turn"), false),
+                (SubagentState::Idle, Some("cancelled"), false),
                 (SubagentState::Running, None, true),
             ]
         );

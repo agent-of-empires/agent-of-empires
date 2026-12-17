@@ -651,6 +651,7 @@ impl Session {
                     );
                     self.channels =
                         SessionChannels::new(resp.modes.as_ref(), resp.config_options.as_deref());
+                    self.shared.publish_replayed_subagents().await;
                     self.shared.pre_assignment.mark_assigned();
                     self.shared
                         .emit(Event::AcpSessionAssigned {

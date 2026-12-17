@@ -297,15 +297,6 @@ impl<S: BroadcastSink> Drain<S> {
         lease: &Lease,
         event: &mut Event,
     ) -> Result<Option<Persisted>, ()> {
-        // A `session/load` replays every past child; the log already holds them.
-        if let Event::SubagentUpdated { subagent, .. } = event {
-            if self
-                .sink
-                .subagent_update_is_redundant(&self.session_id, subagent)
-            {
-                return Ok(None);
-            }
-        }
         self.with_drain_writes(lease, 1, true, |workers, enqueue| {
             if let Some(handle) = workers.get_mut(&self.session_id) {
                 match event {
@@ -505,6 +496,15 @@ impl<S: BroadcastSink> Drain<S> {
                         }
                         return (end, rate_limit_write);
                     }
+                }
+            }
+            // The load's restored children precede the assignment; the log may already hold them.
+            if let (false, Event::SubagentUpdated { subagent, .. }) = (established, &event) {
+                if self
+                    .sink
+                    .subagent_update_is_redundant(&self.session_id, subagent)
+                {
+                    continue;
                 }
             }
             match self.publish_owned(lease, &mut event).await {

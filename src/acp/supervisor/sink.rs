@@ -117,6 +117,7 @@ pub trait BroadcastSink: Send + Sync + 'static {
         Vec::new()
     }
     /// Whether `record` would change nothing in the child's logged snapshot.
+    /// A plain read: a stale one only costs a redundant row.
     fn subagent_update_is_redundant(&self, _session_id: &str, _record: &SubagentRecord) -> bool {
         false
     }
@@ -608,7 +609,7 @@ impl BroadcastSink for ChannelSink {
     }
 
     fn subagent_update_is_redundant(&self, session_id: &str, record: &SubagentRecord) -> bool {
-        self.flushed_store()
+        self.store()
             .subagent_update_is_redundant(session_id, record)
     }
 
