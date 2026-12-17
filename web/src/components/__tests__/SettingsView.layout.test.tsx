@@ -31,7 +31,16 @@ const SYSTEMD = [
 const TMUX_SOCKET = row("tmux", "socket_name", "Socket name", { ...restart, widget: { kind: "text" } });
 const TMUX_MOUSE = row("tmux", "mouse", "Mouse");
 
+// Notifications' Server defaults: the push rows need a restart, the plugin row applies at once.
+const NOTIFY = [
+  row("web", "notify_on_waiting", "A Session needs you", restart),
+  row("web", "notify_on_error", "A Session hits an error", restart),
+  row("web", "notify_muted_plugins", "Notifications from plugins"),
+];
+
 let schema: unknown[] = [];
+// Browser push needs a service worker; this file only checks the schema sections under it.
+vi.mock("../NotificationSettings", () => ({ NotificationSettings: () => null }));
 vi.mock("../../lib/api", () => ({
   fetchDevices: vi.fn(() => Promise.resolve(null)),
   fetchThemes: vi.fn(() => Promise.resolve([])),
@@ -90,6 +99,18 @@ describe("Settings layout", () => {
       within(screen.getByRole("heading", { level: 3, name: /Keep Sessions running/ })).queryByText("Needs restart"),
     ).toBeNull();
     expect(within(rowOf("Run Sessions in systemd scopes")).getByText("Needs restart")).toBeTruthy();
+  });
+
+  it("says Needs restart once on Server defaults and Applies now on the plugin row", async () => {
+    schema = NOTIFY;
+    renderTab("notifications");
+    await screen.findByText("A Session needs you");
+    const heading = screen.getByRole("heading", { level: 3, name: /Server defaults/ });
+    expect(within(heading).getByText("Needs restart")).toBeTruthy();
+    expect(screen.getAllByText("Needs restart")).toHaveLength(1);
+    expect(within(rowOf("A Session needs you")).queryByText("Needs restart")).toBeNull();
+    expect(within(rowOf("Notifications from plugins")).getByText("Applies now")).toBeTruthy();
+    expect(screen.getAllByText("Applies now")).toHaveLength(1);
   });
 
   it.each([

@@ -40,6 +40,11 @@ describe("settingTags with restartAbove", () => {
     const d = descriptor({ section: "acp", field: "f", label: "L", restart: true, web_only: true });
     expect(settingTags(d, true)).toEqual(["Web dashboard only", "Structured view only"]);
   });
+  it("says Applies now on a row that doesn't need a restart", () => {
+    const d = descriptor({ section: "web", field: "f", label: "L", restart: false, web_only: true });
+    expect(settingTags(d, true)).toEqual(["Applies now", "Web dashboard only"]);
+    expect(settingTags(d)).toEqual(["Web dashboard only"]);
+  });
 });
 
 describe("restartForAll", () => {
@@ -52,5 +57,12 @@ describe("restartForAll", () => {
     ["no open rows", [f("b", { restart: true, tui_only: true })], false],
   ])("%s", (_, fields, want) => {
     expect(restartForAll(fields)).toBe(want);
+  });
+  it.each([
+    ["the open row that doesn't is named", ["b"], true],
+    ["a different row is named", ["c"], false],
+    ["only the named row is open", ["a", "b"], false],
+  ])("appliesNow: %s", (_, appliesNow, want) => {
+    expect(restartForAll([f("a", { restart: true }), f("b")], appliesNow)).toBe(want);
   });
 });

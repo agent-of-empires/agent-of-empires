@@ -32,7 +32,7 @@ interface Props {
   hideFields?: readonly string[];
   /** A line under a text field's summary, drawn from the text as typed, that also describes the field. */
   notes?: Partial<Record<string, (typed: string) => ReactNode>>;
-  /** The heading above says "Needs restart" for every open row, so those rows leave it off. */
+  /** The heading above says "Needs restart", so open rows leave it off; one that applies at once says "Applies now". */
   restartAbove?: boolean;
 }
 

@@ -611,7 +611,8 @@ export function SettingsView({
       return <div className="text-sm text-text-secondary">Loading settings...</div>;
     }
 
-    // A schema section under its own heading. The heading carries "Needs restart" when every open row needs it.
+    // A schema section under its own heading. The heading carries "Needs restart" when every open row needs it, apart
+    // from any named in `appliesNow`.
     const titled = ({
       title,
       description,
@@ -621,6 +622,7 @@ export function SettingsView({
       hideFields,
       advancedSubtitle,
       testId,
+      appliesNow,
       loaded = true,
       guard = null,
     }: {
@@ -632,12 +634,14 @@ export function SettingsView({
       hideFields?: readonly string[];
       advancedSubtitle?: string;
       testId?: string;
+      /** Open rows that apply at once: the heading can still say "Needs restart", and they say "Applies now". */
+      appliesNow?: readonly string[];
       /** False while the settings load: the heading shows, the rows wait. */
       loaded?: boolean;
       /** The schema's loading or error notice, shown in place of the rows. */
       guard?: ReactNode;
     }) => {
-      const restart = !guard && restartForAll(visibleFields(schema, section, onlyFields, hideFields));
+      const restart = !guard && restartForAll(visibleFields(schema, section, onlyFields, hideFields), appliesNow);
       return (
         <SettingsGroup title={title} description={description} restart={restart} testId={testId}>
           {guard ??
@@ -1001,6 +1005,7 @@ export function SettingsView({
               section: "web",
               values: web,
               hideFields: [...fieldsOnTab(schema, "web", "layout"), ...fieldsOnTab(schema, "web", "web-terminal")],
+              appliesNow: ["notify_muted_plugins"],
               loaded: !!settings,
             })}
             {titled({ title: "Sounds", section: "sound", values: settings?.sound ?? {}, loaded: !!settings })}
