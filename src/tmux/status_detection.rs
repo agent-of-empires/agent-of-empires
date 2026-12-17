@@ -2918,6 +2918,12 @@ Allow once
                 "folder_trust_prompt",
                 Status::Waiting,
             ),
+            // A stale menu above the live one: the live heading decides.
+            (
+                format!("{CLAUDE_LOGIN_SETUP}\n\u{276f} /login\n{box_}\n{CLAUDE_LOGIN_SETUP}"),
+                "setup_screen",
+                Status::Waiting,
+            ),
             // The submitted command stays at column 0 above its menu.
             (
                 format!("\u{276f} /login\n{box_}\n{CLAUDE_LOGIN_SETUP}"),
