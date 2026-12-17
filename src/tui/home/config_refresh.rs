@@ -68,7 +68,9 @@ impl HomeView {
         self.maybe_export_watcher_refresh_count(new_count);
         let profile = self.config_profile();
         let config = crate::session::resolve_config(&profile)?;
-        crate::plugin::sync_registry_with_global_config()?;
+        // The Daemon owns plugin policy: link authority is marked beside
+        // `plugin_name` in UI state, not re-derived here by swapping the
+        // TUI's registry (which also reinstalls pane detection rules).
         self.apply_config_to_state(config, ConfigRefreshOrigin::Watcher);
         Ok(())
     }

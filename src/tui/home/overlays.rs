@@ -374,7 +374,9 @@ impl HomeView {
                 crate::tui::clipboard::copy_to_clipboard(url);
                 format!("{e}; copied {url}")
             }
-            Err(e) => format!("{e}"),
+            // Record links intentionally never copy to clipboard; show the URL
+            // so it is still reachable when opening fails (e.g. over SSH).
+            Err(e) => format!("{e}; {url}"),
         };
         self.flash_status(status);
     }

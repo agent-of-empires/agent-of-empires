@@ -191,16 +191,17 @@ export function sessionRecordLinks(entries: PluginUiEntry[], sessionId: string |
   for (const entry of entries) {
     if (entry.session_id !== sessionId || (entry.slot !== "row-badge" && entry.slot !== "row-column")) continue;
     const items = Array.isArray(entry.payload.items) ? entry.payload.items : null;
-    let hasItemLink = false;
     if (items) {
       for (const raw of items) {
         if (!raw || typeof raw !== "object") continue;
         const item = raw as Record<string, unknown>;
-        if (typeof item.href === "string" && isAllowedHref(item.href)) hasItemLink = true;
         push(entry, item.href, item.tooltip ?? item.text);
       }
     }
-    if (!hasItemLink) push(entry, entry.payload.href, entry.payload.tooltip ?? entry.payload.text);
+    // Only fall back to the top-level `href` when there is no `items` array at
+    // all. When `items` is present (including `[]`), it replaces the top-level
+    // fields per the Plugin API contract.
+    if (items === null) push(entry, entry.payload.href, entry.payload.tooltip ?? entry.payload.text);
   }
   return out;
 }

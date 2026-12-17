@@ -236,11 +236,14 @@ impl HomeView {
 
     /// Whether `url` is still an associated-record link of the selected
     /// Session, published by `plugin_id` when that names a plugin.
+    /// The snapshot `revision` is intentionally not checked: every plugin
+    /// republish bumps it, so a valid link must not be refused just because
+    /// the menu was open while the publisher refreshed.
     pub(super) fn source_link_is_current(
         &self,
         url: &str,
         plugin_id: Option<&str>,
-        revision: Option<u64>,
+        _revision: Option<u64>,
     ) -> bool {
         let Some(id) = self.selected_session.as_deref() else {
             return false;
@@ -248,11 +251,9 @@ impl HomeView {
         let Some(inst) = self.get_instance(id) else {
             return false;
         };
-        self.session_source_links(inst).iter().any(|link| {
-            link.url == url
-                && link.plugin_id.as_deref() == plugin_id
-                && (plugin_id.is_none() || link.revision == revision)
-        })
+        self.session_source_links(inst)
+            .iter()
+            .any(|link| link.url == url && link.plugin_id.as_deref() == plugin_id)
     }
 
     /// Display name for a plugin's row status links, sanitized for one line.
@@ -268,7 +269,7 @@ impl HomeView {
             .unwrap_or(fallback)
     }
 
-    /// "Open in <provider>" palette commands for the selected Session's
+    /// \"Open in <provider>\" palette commands for the selected Session's
     /// associated records.
     pub(super) fn selected_session_source_commands(&self) -> Vec<PaletteCommand> {
         let Some(id) = self.selected_session.as_deref() else {
@@ -305,7 +306,7 @@ impl HomeView {
             .collect()
     }
 
-    /// "Open in <provider>" for a suggestion, when its `source_url` is openable.
+    /// \"Open in <provider>\" for a suggestion, when its `source_url` is openable.
     pub(super) fn open_source_command(&self, key: &(String, String)) -> Option<PaletteCommand> {
         let (provider, url) = self.suggestions_feed.source_link(key)?;
         Some(PaletteCommand {
