@@ -112,7 +112,7 @@ describe("LiveTerminalView agent focus on a sidebar select", () => {
 
   it("focuses a kept hidden terminal once it is shown", async () => {
     const outgoing = makeSession({ id: "outgoing" });
-    const picked = makeSession({ id: "picked" });
+    let picked = makeSession({ id: "picked", archived_at: "2026-12-17T09:00:00Z" });
     const stack = (selected: string) => (
       <>
         {[outgoing, picked].map((session) => (
@@ -127,6 +127,11 @@ describe("LiveTerminalView agent focus on a sidebar select", () => {
     const input = (id: string) => within(screen.getByTestId(id)).getByLabelText("Live terminal input");
 
     act(() => requestSessionInputFocus(picked, false));
+    expect(document.activeElement).toBe(document.body);
+
+    // #7250: an update that re-runs the ensure while hidden must not spend the request.
+    picked = { ...picked, archived_at: null };
+    rerender(stack(outgoing.id));
     expect(document.activeElement).toBe(document.body);
 
     rerender(stack(picked.id));
