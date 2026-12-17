@@ -610,6 +610,17 @@ pub(super) mod tests {
                     FetchOutcome::TimedOut
                 })
             });
+            // map + leader + follower: the follower holds the flight before the leader ends.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !matches!(lock(slots).get(&key("main")),
+                Some(FetchSlot::InFlight(flight)) if Arc::strong_count(flight) >= 3)
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "follower never joined the flight"
+                );
+                std::thread::yield_now();
+            }
             release_tx.send(()).unwrap();
             assert_eq!(leader.join().unwrap(), FetchOutcome::Ok);
             assert_eq!(follower.join().unwrap(), FetchOutcome::Ok);
