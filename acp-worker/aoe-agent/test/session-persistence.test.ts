@@ -23,6 +23,7 @@ test(
   async () => {
     const dir = await mkdtemp(join(tmpdir(), "aoe-rpc-"));
     const captures: unknown[] = [];
+    let failNext = false;
     let releaseOld = () => {};
     let oldStarted = () => {};
     const oldRequest = new Promise<void>((resolve) => {
@@ -38,6 +39,42 @@ test(
         .object({ messages: z.array(z.unknown()) })
         .parse(JSON.parse(raw));
       captures.push(body.messages);
+      if (failNext) {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        const events = [
+          {
+            type: "message_start",
+            message: {
+              id: "msg_test",
+              type: "message",
+              role: "assistant",
+              model: "claude-test",
+              content: [],
+              stop_reason: null,
+              stop_sequence: null,
+              usage: { input_tokens: 1, output_tokens: 0 },
+            },
+          },
+          {
+            type: "content_block_start",
+            index: 0,
+            content_block: { type: "text", text: "" },
+          },
+          {
+            type: "content_block_delta",
+            index: 0,
+            delta: { type: "text_delta", text: "saved-progress" },
+          },
+          {
+            type: "error",
+            error: { type: "api_error", message: "boom" },
+          },
+        ];
+        for (const event of events)
+          res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+        res.end();
+        return;
+      }
       if (raw.includes("held-A")) {
         oldStarted();
         await oldResponse;
@@ -241,6 +278,27 @@ test(
       assert.ok(
         providerText().includes("after-blocked-clear"),
         "the previously loaded session stays usable",
+      );
+      await w.stop();
+
+      w = worker();
+      await w.init();
+      await w.load(a);
+      failNext = true;
+      await assert.rejects(w.prompt(a, "fail-mid-turn"));
+      failNext = false;
+      await w.stop();
+      w = worker();
+      await w.init();
+      await w.load(a);
+      await w.prompt(a, "after-failure");
+      assert.ok(
+        providerText().includes("saved-progress"),
+        "a resume after an errored turn keeps its streamed text",
+      );
+      assert.ok(
+        providerText().includes("fail-mid-turn"),
+        "a resume after an errored turn keeps its prompt",
       );
       await w.stop();
 

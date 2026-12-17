@@ -4,6 +4,7 @@ import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  appendHistory,
   appendTurn,
   createTranscript,
   loadTranscript,
@@ -73,6 +74,35 @@ test("drops a trailing lone user record (torn write)", () =>
     assert.deepEqual(await loadTranscript(dir, ID), [
       { role: "user", content: "q1" },
       { role: "assistant", content: "a1" },
+    ]);
+  }));
+
+test("round-trips tool history and drops an unanswered trailing call", () =>
+  inTmpDir(async (dir) => {
+    await createTranscript(dir, ID);
+    const assistant = {
+      role: "assistant" as const,
+      content: [
+        { type: "tool-call" as const, toolCallId: "c1", toolName: "Read", input: { path: "a.ts" } },
+      ],
+    };
+    const tool = {
+      role: "tool" as const,
+      content: [
+        {
+          type: "tool-result" as const,
+          toolCallId: "c1",
+          toolName: "Read",
+          output: { type: "json" as const, value: { content: "body" } },
+        },
+      ],
+    };
+    await appendHistory(dir, ID, [{ role: "user", content: "read it" }, assistant, tool]);
+    await appendHistory(dir, ID, [{ role: "user", content: "again" }, assistant]);
+    assert.deepEqual(await loadTranscript(dir, ID), [
+      { role: "user", content: "read it" },
+      assistant,
+      tool,
     ]);
   }));
 

@@ -26,7 +26,7 @@ import {
   type StoppedBy,
 } from "ai";
 import { z } from "zod";
-import { appendTurn, createTranscript, loadTranscript } from "./transcript.ts";
+import { appendHistory, createTranscript, loadTranscript } from "./transcript.ts";
 import { toolCallMeta } from "./aoeMeta.ts";
 import { classifyKind } from "./toolKind.ts";
 import { acpFailure } from "./acpError.ts";
@@ -86,7 +86,8 @@ async function handlePrompt(
     .map((c) => c.text)
     .join("\n");
 
-  session.messages.push({ role: "user", content: userText });
+  const userMessage: StoredMessage = { role: "user", content: userText };
+  session.messages.push(userMessage as unknown as ModelMessage);
 
   const tools = buildTools(params.sessionId, client, session, abortSignal);
 
@@ -110,7 +111,6 @@ async function handlePrompt(
     const update = (update: Record<string, unknown>) =>
       client.notify("session/update", { sessionId: params.sessionId, update });
 
-    let assistantBuffer = "";
     let finishReason: FinishReason | undefined;
     let stoppedBy: StoppedBy | undefined;
     const turnEvents: TurnEvent[] = [];
@@ -118,6 +118,7 @@ async function handlePrompt(
     // the step that made them instead of leaking into the next one.
     let step = 0;
     let historyCommitted = false;
+    const committed: StoredMessage[] = [];
     const commitHistory = () => {
       if (historyCommitted) return;
       historyCommitted = true;
@@ -129,10 +130,23 @@ async function handlePrompt(
       // calls are dropped.
       for (const message of turnMessages(turnEvents)) {
         session.messages.push(message as unknown as ModelMessage);
+        committed.push(message as unknown as StoredMessage);
       }
       session.messages = elideOldToolOutput(
         session.messages as unknown as StoredMessage[],
       ) as unknown as ModelMessage[];
+    };
+    const persistTurn = async () => {
+      const artifactDir = process.env.AOE_ARTIFACT_DIR;
+      if (!artifactDir || !committed.length) return;
+      try {
+        await appendHistory(artifactDir, params.sessionId, [
+          userMessage,
+          ...committed,
+        ] as unknown as ModelMessage[]);
+      } catch (err) {
+        process.stderr.write(`[aoe-agent] transcript persist failed: ${err}\n`);
+      }
     };
 
     try {
@@ -149,7 +163,6 @@ async function handlePrompt(
               (part as { textDelta?: string }).textDelta ??
               "";
             if (!delta) break;
-            assistantBuffer += delta;
             turnEvents.push({ kind: "text", step, text: delta });
             await update({
               sessionUpdate: "agent_message_chunk",
@@ -220,30 +233,15 @@ async function handlePrompt(
         }
       }
     } finally {
-      // A later stream error must not drop the tool calls that already ran.
+      // A later stream error must not drop the tool calls that already ran,
+      // and a failed or cancelled turn must reach the transcript before the
+      // next load, or a resume loses that turn's context.
       commitHistory();
+      await persistTurn();
     }
 
     if (abortSignal.aborted) {
       return { stopReason: "cancelled" };
-    }
-
-    // Persist only completed text exchanges, so the on-disk transcript stays
-    // strictly alternating and never carries a dangling user turn across a
-    // restart. Cancelled/errored and tool-only turns are skipped. Non-fatal:
-    // a failed write must not fail the turn.
-    const artifactDir = process.env.AOE_ARTIFACT_DIR;
-    if (artifactDir && assistantBuffer) {
-      try {
-        await appendTurn(
-          artifactDir,
-          params.sessionId,
-          userText,
-          assistantBuffer,
-        );
-      } catch (err) {
-        process.stderr.write(`[aoe-agent] transcript persist failed: ${err}\n`);
-      }
     }
 
     session.pendingPrompt = null;
@@ -559,7 +557,12 @@ function main() {
       const artifactDir = process.env.AOE_ARTIFACT_DIR;
       if (!artifactDir) throw new Error("Session persistence is unavailable");
       const messages = await loadTranscript(artifactDir, params.sessionId);
-      startSession(params.sessionId, messages);
+      startSession(
+        params.sessionId,
+        elideOldToolOutput(
+          messages as unknown as StoredMessage[],
+        ) as unknown as ModelMessage[],
+      );
       return {};
     })
     .onRequest("session/set_mode", () => ({}))

@@ -1,4 +1,4 @@
-/** Native-ID-scoped text history within the AoE instance artifact directory. */
+/** Native-ID-scoped conversation history within the AoE instance artifact directory. */
 import { constants } from "node:fs";
 import { mkdir, open, readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -44,26 +44,32 @@ export async function appendTurn(
   user: string,
   assistant: string,
 ): Promise<void> {
-  const line =
-    JSON.stringify({ role: "user", content: user } satisfies TurnMessage) +
-    "\n" +
-    JSON.stringify({
-      role: "assistant",
-      content: assistant,
-    } satisfies TurnMessage) +
-    "\n";
+  await appendHistory(dir, sessionId, [
+    { role: "user", content: user } satisfies TurnMessage,
+    { role: "assistant", content: assistant } satisfies TurnMessage,
+  ]);
+}
+
+/** Append model messages in order to the conversation created for this native ID. */
+export async function appendHistory(
+  dir: string,
+  sessionId: string,
+  messages: ModelMessage[],
+): Promise<void> {
+  if (!messages.length) return;
+  const lines = messages.map((message) => JSON.stringify(message)).join("\n");
   const file = await open(
     transcriptPath(dir, sessionId),
     constants.O_WRONLY | constants.O_APPEND,
   );
   try {
-    await file.writeFile(line);
+    await file.writeFile(lines + "\n");
   } finally {
     await file.close();
   }
 }
 
-/** Skip malformed records and a torn trailing user turn; missing IDs fail. */
+/** Skip malformed records and an incomplete trailing turn; missing IDs fail. */
 export async function loadTranscript(
   dir: string,
   sessionId: string,
@@ -80,20 +86,69 @@ export async function loadTranscript(
     } catch {
       continue;
     }
-    if (isTurnMessage(parsed)) messages.push(parsed);
+    if (isTranscriptMessage(parsed)) messages.push(parsed);
   }
 
-  if (messages.length > 0 && messages[messages.length - 1].role === "user") {
-    messages.pop();
+  while (messages.length > 0) {
+    const last = messages[messages.length - 1];
+    if (last.role === "user") {
+      messages.pop();
+      continue;
+    }
+    if (last.role === "assistant" && hasUnansweredToolCall(last)) {
+      messages.pop();
+      continue;
+    }
+    if (last.role === "tool" && !followsMatchingCall(messages)) {
+      messages.pop();
+      continue;
+    }
+    break;
   }
   return messages;
 }
 
-function isTurnMessage(value: unknown): value is TurnMessage {
+function isTranscriptMessage(value: unknown): value is ModelMessage {
   if (typeof value !== "object" || value === null) return false;
   const role = (value as { role?: unknown }).role;
   const content = (value as { content?: unknown }).content;
-  return (
-    (role === "user" || role === "assistant") && typeof content === "string"
-  );
+  if (typeof content === "string") {
+    return role === "user" || role === "assistant";
+  }
+  if (!Array.isArray(content) || content.length === 0) return false;
+  if (role !== "assistant" && role !== "tool") return false;
+  return content.every((part) => partType(part) !== null);
+}
+
+function partType(part: unknown): string | null {
+  if (typeof part !== "object" || part === null) return null;
+  const type = (part as { type?: unknown }).type;
+  return typeof type === "string" ? type : null;
+}
+
+function partIds(message: ModelMessage, type: "tool-call" | "tool-result"): Set<string> {
+  const ids = new Set<string>();
+  if (!Array.isArray(message.content)) return ids;
+  for (const part of message.content as unknown[]) {
+    if (partType(part) !== type) continue;
+    const id = (part as { toolCallId?: unknown }).toolCallId;
+    if (typeof id === "string") ids.add(id);
+  }
+  return ids;
+}
+
+function hasUnansweredToolCall(message: ModelMessage): boolean {
+  return partIds(message, "tool-call").size > 0;
+}
+
+function followsMatchingCall(messages: ModelMessage[]): boolean {
+  const previous = messages[messages.length - 2];
+  if (!previous || previous.role !== "assistant") return false;
+  const calls = partIds(previous, "tool-call");
+  const results = partIds(messages[messages.length - 1], "tool-result");
+  if (results.size === 0 || results.size !== calls.size) return false;
+  for (const id of results) {
+    if (!calls.has(id)) return false;
+  }
+  return true;
 }
