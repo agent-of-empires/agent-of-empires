@@ -22,7 +22,7 @@ pub(crate) const EVENTS_DB: &str = "plugin_events.db";
 const CAP_WORKER: &str = "runtime.worker";
 pub(crate) const CAP_SESSION_READ: &str = "session.read";
 const CAP_SESSION_WRITE: &str = "session.write";
-const CAP_NOTIFICATIONS: &str = "notifications";
+pub(crate) const CAP_NOTIFICATIONS: &str = "notifications";
 const CAP_COMPOSER_WRITE: &str = "composer.write";
 const CAP_BROWSER_OPEN: &str = "browser_open";
 
@@ -1189,6 +1189,10 @@ fn ui_notify(
         .map_err(ui_dispatch_error)?;
     let mut reply = json!({ "seq": seq });
     if let Some(push) = push {
+        // This call may have outlived its worker, which must not reach a phone any more.
+        if !state.ui.is_current(&ctx.plugin_id, ctx.ui_generation) {
+            return Err(ui_dispatch_error(UiError::StaleWorker));
+        }
         let queued = state.phone_pushes.request(push);
         reply["push"] = json!(if queued { "queued" } else { "rate_limited" });
     }
@@ -2232,6 +2236,26 @@ mod tests {
             last["seq"].as_u64().unwrap(),
             "over the cap the message still shows in aoe"
         );
+    }
+
+    #[test]
+    fn a_retired_worker_sends_nothing_to_a_phone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state(tmp.path());
+        let worker = || ui_ctx(&state, &[CAP_NOTIFICATIONS], UiSlot::Notification, "n");
+        let mut sent = state.phone_pushes();
+        let params = json!({"title": "Ship it?", "push": {"tag": "c-1"}});
+
+        let mut refused = |late: &PluginRpcContext| {
+            let err = dispatch(&state, late, "ui.notify", &params).unwrap_err();
+            assert_eq!(err.code, codes::FORBIDDEN);
+            assert!(sent.try_recv().is_err());
+        };
+
+        let (replaced, current) = (worker(), worker());
+        refused(&replaced);
+        state.clear_ui("acme.worker", current.ui_generation);
+        refused(&current);
     }
 
     #[test]

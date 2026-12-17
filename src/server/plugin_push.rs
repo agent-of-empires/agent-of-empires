@@ -10,6 +10,7 @@ use super::push::{build_push_url, deliver, PushState, Subscription};
 use super::push_send::{build_client, PushPayload, PUSH_TTL_SECS};
 use super::state::WebWatch;
 use super::AppState;
+use crate::plugin::host_api::CAP_NOTIFICATIONS;
 use crate::plugin::phone_push::{PhonePush, PushTarget};
 
 /// How recently the user must have used aoe to see the message there instead.
@@ -49,8 +50,9 @@ pub(crate) fn spawn_consumer(state: Arc<AppState>) {
             };
             for message in messages(&state, &push, &request).await {
                 let (push, client, limit) = (push.clone(), client.clone(), limit.clone());
+                let plugin_id = request.plugin_id.clone();
                 state.runtime.work.spawn("server.plugin_push", async move {
-                    send(&push, &client, &limit, &message).await;
+                    send(&push, &client, &limit, &plugin_id, &message).await;
                 });
             }
         }
@@ -61,11 +63,21 @@ async fn send(
     push: &PushState,
     client: &reqwest::Client,
     limit: &Semaphore,
+    plugin_id: &str,
     (sub, payload): &(Subscription, PushPayload),
 ) {
     let Ok(_permit) = limit.acquire().await else {
         return;
     };
+    // The plugin may have been turned off, removed or replaced while this waited.
+    let may_notify = crate::plugin::registry().get(plugin_id).is_some_and(|p| {
+        let mut capabilities = p.manifest.capabilities.iter();
+        p.active() && capabilities.any(|c| c.as_str() == CAP_NOTIFICATIONS)
+    });
+    if !may_notify {
+        tracing::debug!(target: "push.plugin", plugin = %plugin_id, "not sent: the plugin may not notify");
+        return;
+    }
     deliver(push, client, sub, payload, PUSH_TTL_SECS).await;
 }
 
@@ -177,6 +189,17 @@ mod tests {
         state.set_web_presence(key, true, focus.map(str::to_string));
     }
 
+    /// Bind `ReloadRegistryOnDrop` before the caller's `daemon()`.
+    fn install(capabilities: &str) {
+        crate::session::test_support::install_agent_plugin(
+            "acme.desks",
+            &format!(
+                "id = \"acme.desks\"\nname = \"Desks\"\nversion = \"1.0.0\"\napi_version = 1\n\
+                 capabilities = {capabilities}\n"
+            ),
+        );
+    }
+
     /// A Daemon with one subscribed device and one Session.
     async fn daemon() -> (AppDirGuard, Arc<AppState>, PushState, String) {
         let guard = isolate_app_dir();
@@ -206,10 +229,7 @@ mod tests {
     async fn a_notification_names_its_plugin_and_opens_what_it_is_about() {
         let _reload = crate::plugin::ReloadRegistryOnDrop;
         let (_guard, state, push, id) = daemon().await;
-        crate::session::test_support::install_agent_plugin(
-            "acme.desks",
-            "id = \"acme.desks\"\nname = \"Desks\"\nversion = \"1.0.0\"\napi_version = 1\n",
-        );
+        install("[]");
         let cases = [
             (page(), "/plugins/acme.desks/desk?link=c-1".to_string(), ""),
             (
@@ -238,7 +258,9 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn plugin_sends_and_session_sends_do_not_wait_for_each_other() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
         let (_guard, state, push, _) = daemon().await;
+        install(r#"["notifications"]"#);
         let message = messages(&state, &push, &page()).await.remove(0);
         let sessions = crate::server::push::SEND_CONCURRENCY as u32;
         let _busy = push.send_semaphore.acquire_many(sessions).await.unwrap();
@@ -246,11 +268,42 @@ mod tests {
         let limit = Semaphore::new(1);
         tokio::time::timeout(
             Duration::from_secs(10),
-            send(&push, &client, &limit, &message),
+            send(&push, &client, &limit, "acme.desks", &message),
         )
         .await
         .expect("a plugin's send waited for the Sessions' budget");
         assert!(push.store.delivery(&message.0.endpoint).is_some());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_plugin_that_lost_its_say_while_a_send_waited_sends_nothing() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let (_guard, state, push, _) = daemon().await;
+        let client = build_client().unwrap();
+        let changes: [(&str, fn()); 2] = [
+            ("turned off", || {
+                crate::session::update_config(|c| {
+                    c.plugins.get_mut("acme.desks").unwrap().enabled = false
+                })
+                .unwrap();
+                crate::plugin::reload_registry();
+            }),
+            ("replaced by one without the permission", || install("[]")),
+        ];
+        for (case, change) in changes {
+            install(r#"["notifications"]"#);
+            let message = messages(&state, &push, &page()).await.remove(0);
+            let limit = Semaphore::new(0);
+            tokio::join!(
+                send(&push, &client, &limit, "acme.desks", &message),
+                async {
+                    change();
+                    limit.add_permits(1);
+                }
+            );
+            assert_eq!(push.store.delivery(&message.0.endpoint), None, "{case}");
+        }
     }
 
     #[tokio::test]
