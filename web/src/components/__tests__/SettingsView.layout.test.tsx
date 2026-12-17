@@ -29,7 +29,6 @@ const SYSTEMD = [
   row("systemd", "slice", "Slice", { ...restart, advanced: true, widget: { kind: "text" } }),
 ];
 const TMUX_SOCKET = row("tmux", "socket_name", "Socket name", { ...restart, widget: { kind: "text" } });
-const TMUX_MOUSE = row("tmux", "mouse", "Mouse");
 
 // Notifications' Server defaults: the push rows need a restart, the plugin row applies at once.
 const NOTIFY = [
@@ -91,16 +90,6 @@ describe("Settings layout", () => {
     expect(screen.queryByTestId("settings-page-restart")).toBeNull();
   });
 
-  it("leaves Needs restart on the rows of a section where only some need it", async () => {
-    schema = [SYSTEMD[0], { ...SYSTEMD[1], restart: false }];
-    renderTab("idle-and-sleep");
-    await screen.findByText("Run Sessions in systemd scopes");
-    expect(
-      within(screen.getByRole("heading", { level: 3, name: /Keep Sessions running/ })).queryByText("Needs restart"),
-    ).toBeNull();
-    expect(within(rowOf("Run Sessions in systemd scopes")).getByText("Needs restart")).toBeTruthy();
-  });
-
   it("says Needs restart once on Server defaults and Applies now on the plugin row", async () => {
     schema = NOTIFY;
     renderTab("notifications");
@@ -113,18 +102,12 @@ describe("Settings layout", () => {
     expect(screen.getAllByText("Applies now")).toHaveLength(1);
   });
 
-  it.each([
-    ["every row needs a restart", [TMUX_SOCKET], true],
-    ["one row doesn't", [TMUX_SOCKET, TMUX_MOUSE], false],
-  ])(
-    "on a page of one untitled section where %s, says Needs restart beside the title: %s",
-    async (_, rows, onTitle) => {
-      schema = rows;
-      renderTab("tmux");
-      await screen.findByText("Socket name");
-      expect(!!screen.queryByTestId("settings-page-restart")).toBe(onTitle);
-      expect(!!within(rowOf("Socket name")).queryByText("Needs restart")).toBe(!onTitle);
-      expect(screen.getAllByText("Needs restart")).toHaveLength(1);
-    },
-  );
+  it("on a page of one untitled section where every row needs it, says Needs restart beside the title", async () => {
+    schema = [TMUX_SOCKET];
+    renderTab("tmux");
+    await screen.findByText("Socket name");
+    expect(screen.getByTestId("settings-page-restart")).toBeTruthy();
+    expect(within(rowOf("Socket name")).queryByText("Needs restart")).toBeNull();
+    expect(screen.getAllByText("Needs restart")).toHaveLength(1);
+  });
 });

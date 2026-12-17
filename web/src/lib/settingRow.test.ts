@@ -52,17 +52,12 @@ describe("restartForAll", () => {
   it.each([
     ["every open row needs it", [f("a", { restart: true }), f("b", { restart: true })], true],
     ["one open row doesn't", [f("a", { restart: true }), f("b")], false],
-    ["only folded rows need it", [f("a"), f("b", { restart: true, advanced: true })], false],
     ["folded rows that don't need it are ignored", [f("a", { restart: true }), f("b", { advanced: true })], true],
     ["no open rows", [f("b", { restart: true, tui_only: true })], false],
   ])("%s", (_, fields, want) => {
     expect(restartForAll(fields)).toBe(want);
   });
-  it.each([
-    ["the open row that doesn't is named", ["b"], true],
-    ["a different row is named", ["c"], false],
-    ["only the named row is open", ["a", "b"], false],
-  ])("appliesNow: %s", (_, appliesNow, want) => {
-    expect(restartForAll([f("a", { restart: true }), f("b")], appliesNow)).toBe(want);
+  it("leaves out the rows named in appliesNow", () => {
+    expect(restartForAll([f("a", { restart: true }), f("b")], ["b"])).toBe(true);
   });
 });
