@@ -121,10 +121,12 @@ async fn messages(
         .get(&request.plugin_id)
         .map_or(request.plugin_id.as_str(), |p| p.manifest.name.as_str());
     let title = request.device_title(name);
-    push.store
-        .snapshot()
-        .await
-        .into_iter()
+    let subs = if session_id.is_empty() {
+        push.store.snapshot().await
+    } else {
+        crate::server::push::subscriptions_for_session(state, push, &session_id).await
+    };
+    subs.into_iter()
         .filter_map(|sub| {
             let payload = PushPayload {
                 title: title.clone(),
@@ -233,6 +235,7 @@ mod tests {
                 created_at: crate::time::Timestamp::now(),
                 generation: 0,
                 origin: "https://aoe.example".into(),
+                client: None,
             })
             .await
             .unwrap();

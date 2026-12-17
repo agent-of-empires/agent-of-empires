@@ -827,6 +827,7 @@ pub async fn live_terminal_ws(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    device: Option<axum::extract::Extension<super::auth::AuthenticatedDeviceClient>>,
 ) -> impl IntoResponse {
     debug!(target: "terminal.ws", session = %id, kind = "live", "ws route entered");
     if let Some(resp) = super::api::cityhall_block(&state) {
@@ -851,6 +852,7 @@ pub async fn live_terminal_ws(
 
     // Input into the pane is the operator typing in this session, which wakes it.
     let wake = Some((state.clone(), id.clone()));
+    let client = device.map(|axum::extract::Extension(device)| device.0);
     match target {
         Some((tmux_name, enter_delay_ms)) => ws
             .protocols(["aoe-auth"])
@@ -861,7 +863,11 @@ pub async fn live_terminal_ws(
                         handle_live_ws(
                             socket,
                             tmux_name,
-                            LiveInput { read_only, wake },
+                            LiveInput {
+                                read_only,
+                                wake,
+                                client,
+                            },
                             shutdown,
                             LiveTransport::Grid,
                             enter_delay_ms,
@@ -893,6 +899,7 @@ pub async fn live_paired_terminal_ws(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Query(q): Query<TerminalIndexQuery>,
+    device: Option<axum::extract::Extension<super::auth::AuthenticatedDeviceClient>>,
 ) -> impl IntoResponse {
     live_shell_ws(
         ws,
@@ -900,6 +907,7 @@ pub async fn live_paired_terminal_ws(
         id,
         q.index,
         "paired-live",
+        device.map(|axum::extract::Extension(device)| device.0),
         |state, id, inst, index| {
             Box::pin(super::pane::respawn_paired_if_dead(state, id, inst, index))
         },
@@ -913,6 +921,7 @@ pub async fn live_container_terminal_ws(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Query(q): Query<TerminalIndexQuery>,
+    device: Option<axum::extract::Extension<super::auth::AuthenticatedDeviceClient>>,
 ) -> impl IntoResponse {
     live_shell_ws(
         ws,
@@ -920,6 +929,7 @@ pub async fn live_container_terminal_ws(
         id,
         q.index,
         "container-live",
+        device.map(|axum::extract::Extension(device)| device.0),
         |state, id, inst, index| {
             Box::pin(super::pane::respawn_container_if_dead(
                 state, id, inst, index,
@@ -944,6 +954,7 @@ async fn live_shell_ws(
     id: String,
     index: u32,
     kind: &'static str,
+    client: Option<[u8; 32]>,
     respawn: RespawnFn,
 ) -> axum::response::Response {
     debug!(target: "terminal.ws", session = %id, kind = %kind, index, "ws route entered");
@@ -1014,7 +1025,11 @@ async fn live_shell_ws(
                     handle_live_ws(
                         socket,
                         tmux_name,
-                        LiveInput { read_only, wake },
+                        LiveInput {
+                            read_only,
+                            wake,
+                            client,
+                        },
                         shutdown,
                         LiveTransport::Snapshot,
                         0,
@@ -1030,6 +1045,8 @@ async fn live_shell_ws(
 struct LiveInput {
     read_only: bool,
     wake: Option<(Arc<AppState>, String)>,
+    /// Hashed device-binding secret of the web view, when known.
+    client: Option<[u8; 32]>,
 }
 
 /// `enter_delay_ms` is the agent's paste-burst guard before a submitting Enter; 0 for shells.
@@ -1090,7 +1107,11 @@ async fn handle_live_ws_inner(
     enter_delay_ms: u64,
     #[cfg(test)] test_hooks: TestHooks,
 ) {
-    let LiveInput { read_only, wake } = input;
+    let LiveInput {
+        read_only,
+        wake,
+        client,
+    } = input;
     let wake = wake.map(InputWake::spawn);
     match wait_for_tmux_ready(&tmux_name).await {
         PaneReadiness::Ready => {}
@@ -1109,10 +1130,11 @@ async fn handle_live_ws_inner(
     let settings = Arc::new(LiveSettings::new());
     // Identifies this connection in the cross-process size-owner lock (shared
     // with the web PTY attach and the native TUI via tmux user options).
-    let owner_id = format!(
-        "live-{}",
-        LIVE_CLIENT_COUNTER.fetch_add(1, Ordering::Relaxed)
-    );
+    let counter = LIVE_CLIENT_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let owner_id = match client {
+        Some(client) => format!("live-{}-{counter}", super::push::client_hex(&client)),
+        None => format!("live-{counter}"),
+    };
     // Wakes the capture loop out of its inter-capture sleep.
     let nudge = Arc::new(tokio::sync::Notify::new());
 
@@ -3418,6 +3440,7 @@ mod tests {
                                 LiveInput {
                                     read_only: true,
                                     wake: None,
+                                    client: None,
                                 },
                                 shutdown,
                                 LiveTransport::Grid,
@@ -3628,6 +3651,7 @@ mod tests {
                             LiveInput {
                                 read_only,
                                 wake: None,
+                                client: None,
                             },
                             shutdown,
                             LiveTransport::Grid,

@@ -281,6 +281,11 @@ pub struct Subscription {
     /// #1188; the send path skips those with a one-time info log.
     #[serde(default)]
     pub origin: String,
+    /// Hashed device-binding secret of the browser that subscribed, matching
+    /// `WebPresenceKey::client`, so pushes can target the last-active device.
+    /// `None` on subscriptions stored before device tracking.
+    #[serde(default)]
+    pub client: Option<[u8; 32]>,
 }
 
 pub struct SubscriptionStore {
@@ -359,6 +364,30 @@ impl SubscriptionStore {
             .filter(|s| &s.owner_token_hash == owner)
             .cloned()
             .collect()
+    }
+
+    /// Record the device behind a subscription when the dashboard that owns it
+    /// asks for its status, binding subscriptions stored before device tracking.
+    pub async fn bind_client(
+        &self,
+        endpoint: &str,
+        owner: &[u8; 32],
+        client: [u8; 32],
+    ) -> anyhow::Result<bool> {
+        let changed = {
+            let mut guard = self.subs.write().await;
+            match guard.get_mut(endpoint) {
+                Some(s) if &s.owner_token_hash == owner && s.client != Some(client) => {
+                    s.client = Some(client);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.persist().await?;
+        }
+        Ok(changed)
     }
 
     pub async fn upsert(&self, mut sub: Subscription) -> anyhow::Result<()> {
@@ -576,6 +605,81 @@ struct DwellState {
 /// HTTP requests the consumer will hold open; above this, sends queue
 /// behind the semaphore and are processed in FIFO order.
 pub const SEND_CONCURRENCY: usize = 8;
+
+/// Hex form of a device client hash, safe inside a tmux size-owner id.
+pub fn client_hex(client: &[u8; 32]) -> String {
+    client.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The device client encoded in a web live-view size-owner id.
+fn owner_device_client(holder: &str) -> Option<[u8; 32]> {
+    let hex = holder.strip_prefix("live-")?.split('-').next()?;
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut client = [0u8; 32];
+    for (index, byte) in client.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(client)
+}
+
+/// Subscriptions to notify for a session, given its size-owner lock, the existing
+/// per-session active-connection record. A fresh web owner selects that device's
+/// subscriptions, a fresh TUI owner selects none, and a stale or unknown owner
+/// falls back to every subscriber.
+fn select_subscriptions_for_owner(
+    subs: Vec<Subscription>,
+    owner: Option<(&str, u64)>,
+    now_ms: u64,
+) -> Vec<Subscription> {
+    let Some((holder, heartbeat)) = owner else {
+        return subs;
+    };
+    if now_ms.saturating_sub(heartbeat) > crate::tmux::SIZE_OWNER_TTL.as_millis() as u64 {
+        return subs;
+    }
+    if holder.starts_with("tui-") {
+        return Vec::new();
+    }
+    match owner_device_client(holder) {
+        Some(client) => subs
+            .into_iter()
+            .filter(|s| s.client == Some(client))
+            .collect(),
+        None => subs,
+    }
+}
+
+async fn session_size_owner(state: &super::AppState, session_id: &str) -> Option<(String, u64)> {
+    let tmux_name = {
+        let instances = state.instances.read().await;
+        let inst = instances.iter().find(|i| i.id == session_id)?;
+        crate::tmux::Session::resolve_name(&inst.id, &inst.title)
+    };
+    tokio::task::spawn_blocking(move || crate::tmux::Session::from_name(&tmux_name).size_owner())
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Subscriptions to notify for `session_id`: only the device of the connection that holds
+/// the session's size-owner lock when one does (none for a TUI), else every subscriber.
+pub async fn subscriptions_for_session(
+    state: &super::AppState,
+    push: &PushState,
+    session_id: &str,
+) -> Vec<Subscription> {
+    let subs = push.store.snapshot().await;
+    let owner = session_size_owner(state, session_id).await;
+    select_subscriptions_for_owner(
+        subs,
+        owner
+            .as_ref()
+            .map(|(holder, heartbeat)| (holder.as_str(), *heartbeat)),
+        crate::util::now_ms(),
+    )
+}
 
 /// Apply status dwell and cooldown before dispatching push notifications.
 pub async fn spawn_consumer(state: std::sync::Arc<super::AppState>) {
@@ -905,7 +1009,7 @@ async fn fire_due_pushes(
             continue;
         }
 
-        let subs = push.store.snapshot().await;
+        let subs = subscriptions_for_session(&app_state, &push, &instance_id).await;
         if subs.is_empty() {
             continue;
         }
@@ -997,7 +1101,7 @@ pub async fn fire_wake_fired_push(
         return;
     }
 
-    let subs = push.store.snapshot().await;
+    let subs = subscriptions_for_session(&state, &push, session_id).await;
     if subs.is_empty() {
         return;
     }
@@ -1115,7 +1219,7 @@ pub async fn fire_sandbox_login_push(
         tracing::debug!(target: "push.sandbox_login", session = %session_id, "suppressed: web dashboard is active");
         return;
     }
-    let subs = push.store.snapshot().await;
+    let subs = subscriptions_for_session(&state, &push, session_id).await;
     if subs.is_empty() {
         return;
     }
@@ -1289,17 +1393,31 @@ pub struct StatusQuery {
 pub async fn get_status(
     State(state): State<Arc<AppState>>,
     auth: Option<Extension<AuthenticatedTokenHash>>,
+    headers: HeaderMap,
     axum::extract::Query(query): axum::extract::Query<StatusQuery>,
 ) -> Json<serde_json::Value> {
     let Some(push) = state.push.as_ref() else {
         return Json(serde_json::json!({ "enabled": state.push_enabled }));
     };
+    let owner = auth.map(|a| a.0 .0);
+    if let (Some(endpoint), Some(owner), Some(secret)) = (
+        query.endpoint.as_deref().filter(|e| !e.is_empty()),
+        owner,
+        headers
+            .get("x-aoe-device-binding")
+            .and_then(|value| value.to_str().ok()),
+    ) {
+        let _ = push
+            .store
+            .bind_client(endpoint, &owner, sha256_token(secret))
+            .await;
+    }
     let mut body = serde_json::json!({
         "enabled": state.push_enabled,
         "public_key": push.vapid.public_b64url,
     });
     if let Some(endpoint) = query.endpoint.filter(|e| !e.is_empty()) {
-        body["subscription"] = subscription_status(push, &endpoint, auth.map(|a| a.0 .0)).await;
+        body["subscription"] = subscription_status(push, &endpoint, owner).await;
     }
     Json(body)
 }
@@ -1391,6 +1509,11 @@ pub async fn subscribe(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
+    let client = headers
+        .get("x-aoe-device-binding")
+        .and_then(|value| value.to_str().ok())
+        .map(sha256_token)
+        .unwrap_or(auth.0);
 
     let externally_secure = state.ingress(peer, &headers).externally_secure;
     let origin = extract_request_origin(&headers, externally_secure).unwrap_or_default();
@@ -1406,6 +1529,7 @@ pub async fn subscribe(
         created_at: Timestamp::now(),
         generation: 0,
         origin,
+        client: Some(client),
     };
     push.store
         .upsert(sub)
@@ -1710,6 +1834,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "http://localhost:8080".into(),
+            client: None,
         };
         store.upsert(sub.clone()).await.unwrap();
         store.upsert(sub.clone()).await.unwrap();
@@ -1721,6 +1846,77 @@ mod tests {
         assert_eq!(store.snapshot().await.len(), 1);
         assert!(store.gc_stale(&sub.endpoint, 1).await.unwrap());
         assert_eq!(store.snapshot().await.len(), 0);
+    }
+
+    #[test]
+    fn session_pushes_target_the_owner_device_and_skip_a_tui_owner() {
+        let sub = |endpoint: &str, client: Option<[u8; 32]>| Subscription {
+            endpoint: endpoint.into(),
+            p256dh: "pk".into(),
+            auth: "auth".into(),
+            owner_token_hash: [1u8; 32],
+            user_agent: "UA".into(),
+            created_at: Timestamp::now(),
+            generation: 0,
+            origin: "https://aoe.example".into(),
+            client,
+        };
+        let all = || {
+            vec![
+                sub("https://p/desktop", Some([1u8; 32])),
+                sub("https://p/phone", Some([2u8; 32])),
+                sub("https://p/legacy", None),
+            ]
+        };
+        let endpoints = |subs: Vec<Subscription>| {
+            let mut names: Vec<String> = subs.into_iter().map(|s| s.endpoint).collect();
+            names.sort();
+            names
+        };
+        let now = 1_000_000;
+        let device = format!("live-{}-9", client_hex(&[1; 32]));
+        let absent = format!("live-{}-9", client_hex(&[3; 32]));
+        let stale = now - crate::tmux::SIZE_OWNER_TTL.as_millis() as u64 - 1;
+
+        assert_eq!(
+            endpoints(select_subscriptions_for_owner(all(), None, now)).len(),
+            3,
+            "no owner notifies every subscriber"
+        );
+        assert_eq!(
+            endpoints(select_subscriptions_for_owner(
+                all(),
+                Some((&device, now)),
+                now
+            )),
+            ["https://p/desktop"],
+            "only the owner device is notified"
+        );
+        assert!(select_subscriptions_for_owner(all(), Some((&absent, now)), now).is_empty());
+        assert!(
+            select_subscriptions_for_owner(all(), Some(("tui-123-4", now)), now).is_empty(),
+            "a TUI owner sends no push"
+        );
+        assert_eq!(
+            endpoints(select_subscriptions_for_owner(
+                all(),
+                Some((&device, stale)),
+                now
+            ))
+            .len(),
+            3,
+            "a stale owner falls back to every subscriber"
+        );
+        assert_eq!(
+            endpoints(select_subscriptions_for_owner(
+                all(),
+                Some(("live-7", now)),
+                now
+            ))
+            .len(),
+            3,
+            "an owner without a device id falls back to every subscriber"
+        );
     }
 
     #[test]
@@ -1745,6 +1941,7 @@ mod tests {
                 created_at: Timestamp::now(),
                 generation: 0,
                 origin: String::new(),
+                client: None,
             };
             assert_eq!(accepts_silent_push(&sub), silent_ok, "{endpoint}");
         }
@@ -1788,6 +1985,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "http://localhost:8080".into(),
+            client: None,
         };
         store.upsert(mk([1u8; 32], "https://x/1")).await.unwrap();
         store.upsert(mk([2u8; 32], "https://x/2")).await.unwrap();
@@ -1828,6 +2026,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "http://localhost:8080".into(),
+            client: None,
         };
         for (endpoint, owner) in [
             ("https://p/unsub", 1),
@@ -1870,6 +2069,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "http://localhost:8080".into(),
+            client: None,
         };
         store.upsert(sub).await.unwrap();
 
@@ -1960,6 +2160,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "http://localhost:42041".into(),
+            client: None,
         };
         assert_eq!(
             build_push_url(&sub, "/session/abc").as_deref(),
@@ -1978,6 +2179,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "https://aoe.example.com/".into(),
+            client: None,
         };
         assert_eq!(
             build_push_url(&sub, "/").as_deref(),
@@ -1996,6 +2198,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: String::new(),
+            client: None,
         };
         assert_eq!(build_push_url(&sub, "/session/abc"), None);
     }
