@@ -46,6 +46,8 @@ mod tests {
             r#"{"BackgroundTaskFinished":{"task_id":"t","status":"stopped"}}"#.to_string();
         let end = r#"{"Stopped":{"reason":"end_turn"}}"#.to_string();
         let cleared = r#""SessionCleared""#.to_string();
+        let bad_monitor = r#"{"MonitorArmed":{"description":7}}"#.to_string();
+        let bad_wakeup = r#"{"WakeupScheduled":{"at":"soon"}}"#.to_string();
         // (case, events an hour old, process age in minutes, still waits)
         let cases = [
             ("monitor", vec![monitor.clone(), end.clone()], 90, true),
@@ -74,6 +76,19 @@ mod tests {
             (
                 "replaced process",
                 vec![monitor, wakeup(600), end.clone()],
+                30,
+                false,
+            ),
+            (
+                "unreadable monitor",
+                vec![bad_monitor.clone(), end.clone()],
+                90,
+                true,
+            ),
+            ("unreadable wakeup", vec![bad_wakeup, end.clone()], 90, true),
+            (
+                "unreadable monitor of a replaced process",
+                vec![bad_monitor, end.clone()],
                 30,
                 false,
             ),

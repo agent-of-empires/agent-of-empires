@@ -251,9 +251,13 @@ pub(crate) fn rebuild_waits(conn: &mut Connection) -> rusqlite::Result<usize> {
         })?
         .collect::<rusqlite::Result<_>>()?;
     for (session_id, seq, created_at, json) in &rows {
-        if let Some(event) = decode_logged(json, session_id, "rebuild_waits") {
-            track_waits(&tx, session_id, *seq as u64, &event, *created_at)?;
-        }
+        // An unreadable row may be a live wait, so it counts as one with an unknown end.
+        let event =
+            decode_logged(json, session_id, "rebuild_waits").unwrap_or(Event::MonitorArmed {
+                description: None,
+                timeout_ms: None,
+            });
+        track_waits(&tx, session_id, *seq as u64, &event, *created_at)?;
     }
     tx.commit()?;
     Ok(rows.len())
