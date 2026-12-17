@@ -26,3 +26,24 @@ it("swallows every storage error and returns a fallback", () => {
     expect(() => safeRemoveItem(KEY), error.name).not.toThrow();
   }
 });
+
+it.each([
+  new DOMException("denied", "SecurityError"),
+  new DOMException("quota", "QuotaExceededError"),
+  new Error("anything else"),
+])("contains a throwing localStorage getter: $name", (error) => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    get() {
+      throw error;
+    },
+  });
+  try {
+    expect(safeGetItem(KEY)).toBeNull();
+    expect(safeSetItem(KEY, "v")).toBe(false);
+    expect(safeRemoveItem(KEY)).toBe(true);
+  } finally {
+    if (original) Object.defineProperty(globalThis, "localStorage", original);
+  }
+});
