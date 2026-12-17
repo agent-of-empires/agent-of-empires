@@ -2,7 +2,7 @@
 
 use super::acp_client::ProxySpec;
 use super::install_hints::AOE_AGENT_BINARY;
-use super::resolved_agent::{AcpAgentSource, ResolvedAcpAgent};
+use super::resolved_agent::{AcpAgentSource, Provenance, ResolvedAcpAgent};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -294,7 +294,7 @@ impl AgentRegistry {
                 .filter_map(|id| self.agents.get(id))
                 .min_by_key(|builtin| (builtin.id != *tool, builtin.id.as_str()))
                 .map(|builtin| builtin.spec.clone());
-            let agent = match ResolvedAcpAgent::from_plugin(
+            let mut agent = match ResolvedAcpAgent::from_plugin(
                 plugin.id(),
                 plugin.dir.as_deref(),
                 tool,
@@ -320,7 +320,9 @@ impl AgentRegistry {
                         == aoe_plugin_api::agent_integration::AcpFailurePolicy::Refuse
                     {
                         if let Some(bundled_row) = self.agents.get(*tool).cloned() {
-                            let row = ResolvedAcpAgent::refusing(bundled_row, plugin.id(), &error);
+                            let mut row =
+                                ResolvedAcpAgent::refusing(bundled_row, plugin.id(), &error);
+                            row.provenance = Provenance::of_plugin(plugin.validation);
                             for id in &replaced {
                                 self.agents.remove(id);
                             }
@@ -337,6 +339,7 @@ impl AgentRegistry {
                 }
                 continue;
             }
+            agent.provenance = Provenance::of_plugin(plugin.validation);
             for id in replaced {
                 self.agents.remove(&id);
             }
