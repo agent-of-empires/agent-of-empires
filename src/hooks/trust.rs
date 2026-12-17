@@ -408,15 +408,6 @@ pub fn trust_host_project(
     let declared = || config_dir.map(Path::to_path_buf);
     let from_env = |var: &str| resolve_config_dir_override(var, host_env).map(PathBuf::from);
     match agent_name {
-        // Without an override the record lives in `~/.claude.json`, beside `~/.claude/`.
-        "claude" => trust_claude_project(
-            &declared()
-                .or_else(|| from_env("CLAUDE_CONFIG_DIR"))
-                .map(|dir| dir.join(".claude.json"))
-                .unwrap_or_else(|| home.join(".claude.json")),
-            project_path,
-            SymlinkPolicy::Follow,
-        ),
         "codex" => trust_codex_project(
             &declared()
                 .or_else(|| from_env("CODEX_HOME"))
@@ -557,24 +548,14 @@ mod tests {
     #[test]
     #[serial_test::serial(shell_env)]
     fn trust_host_project_routes_per_agent() {
-        let _guard = EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
-        let default_home = TempDir::new().unwrap();
-        trust_host_project("claude", default_home.path(), &[], None, "/repo").unwrap();
-        let config = read_json(&default_home.path().join(".claude.json"));
-        assert_eq!(config["projects"]["/repo"]["hasTrustDialogAccepted"], true);
-
         let tmp = TempDir::new().unwrap();
         let home = tmp.path();
-        let claude_dir = home.join("custom-claude");
-        let env = [format!("CLAUDE_CONFIG_DIR={}", claude_dir.display())];
-        trust_host_project("claude", home, &env, None, "/repo").unwrap();
         trust_host_project("gemini", home, &[], None, "/repo").unwrap();
         trust_host_project("opencode", home, &[], None, "/repo").unwrap();
-        assert!(claude_dir.join(".claude.json").exists());
         assert!(home.join(".gemini/trustedFolders.json").exists());
         assert_eq!(
             std::fs::read_dir(home).unwrap().count(),
-            2,
+            1,
             "opencode writes nothing"
         );
     }
@@ -588,6 +569,28 @@ mod tests {
             value,
             sandbox: AgentTrustSandbox::YoloOnly,
         }
+    }
+
+    #[test]
+    fn bundled_claude_trust_matches_the_sandbox_writer() {
+        let tmp = TempDir::new().unwrap();
+        let declared = tmp.path().join("declared.json");
+        let sandbox = tmp.path().join("sandbox.json");
+        for path in [&declared, &sandbox] {
+            std::fs::write(path, r#"{"projects":{"/other":{"x":1}},"keep":1}"#).unwrap();
+        }
+        let trust = crate::plugin::bundled_agents::definition("claude")
+            .unwrap()
+            .trust
+            .expect("declared trust");
+        let project = "/work/a b/~1";
+        write_declared_trust(&declared, trust, project, SymlinkPolicy::Follow).unwrap();
+        trust_claude_project(&sandbox, project, SymlinkPolicy::Follow).unwrap();
+        assert_eq!(read_json(&declared), read_json(&sandbox));
+        assert_eq!(
+            read_json(&declared)["projects"][project]["hasTrustDialogAccepted"],
+            true
+        );
     }
 
     #[test]
