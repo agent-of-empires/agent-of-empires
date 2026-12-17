@@ -4815,6 +4815,7 @@ mod tests {
         assert_eq!(body["error"], "not_found");
         assert!(!profiles.join("fresh").exists());
     }
+
     #[cfg(unix)]
     async fn browse(
         state: &Arc<AppState>,

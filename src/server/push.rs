@@ -2293,6 +2293,7 @@ mod tests {
             &inst
         ));
     }
+
     fn push_test_state(dir: &Path) -> Arc<AppState> {
         let push = Arc::new(PushState::init(dir).unwrap());
         crate::server::test_support::build_test_app_state_configured(Vec::new(), |state| {
