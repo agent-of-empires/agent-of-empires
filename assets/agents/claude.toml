@@ -17,6 +17,7 @@ oneshot_cheap_model = "haiku"
 instruction_flag = "--append-system-prompt {}"
 install_hint = "npm install -g @anthropic-ai/claude-code"
 send_keys_enter_delay_ms = 150
+ready_markers = ["shift+tab to cycle", "manual mode on", "for shortcuts", "for agents"]
 
 [agent_integrations.launch.yolo]
 kind = "flag"
@@ -30,9 +31,6 @@ allow = [{ kind = "literal", value = "1" }]
 allow_always = [{ kind = "literal", value = "2" }]
 deny = [{ kind = "literal", value = "3" }]
 
-# Declared contract, pinned by the bundle parity test and mirrored by a takeover
-# plugin. The fallback itself is never read through it: its folder trust is still
-# written by the native name-based path.
 [agent_integrations.trust]
 file = ".claude.json"
 location = "config_dir_or_home"
