@@ -209,6 +209,16 @@ describe("applyEvent / subagent roster", () => {
   });
   const run = (...events: AcpEvent[]) => events.reduce((s, e, i) => ev(s, i + 1, e), emptyAcpState());
 
+  it("keeps the card link, model and background flag when a replay announces the child bare", () => {
+    const linked = update("running", "t1", { model: "m", background: true });
+    const bare = update("idle", "t2", { parent_tool_call_id: undefined });
+    expect(run(linked, bare).subagents[0]).toMatchObject({
+      parent_tool_call_id: "task-1",
+      model: "m",
+      background: true,
+      state: "idle",
+    });
+  });
   it("maps the state onto the matching background agent, including idle then running again", () => {
     const agentAfter = (...events: AcpEvent[]) => run(launched, ...events).backgroundAgents[0];
     expect(agentAfter(update("requires_action", "t1"))).toMatchObject({ status: "requires_action", endedAt: null });

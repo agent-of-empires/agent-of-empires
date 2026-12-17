@@ -1852,15 +1852,22 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
     return next;
   }
   if ("SubagentUpdated" in event) {
-    const { subagent, at } = event.SubagentUpdated;
+    const { at } = event.SubagentUpdated;
+    const i = next.subagents.findIndex((s) => s.session_id === event.SubagentUpdated.subagent.session_id);
+    const prev = next.subagents[i];
+    // A replay announces a known child without the link, model and background flag the log holds.
+    const subagent: SubagentRecord = {
+      ...event.SubagentUpdated.subagent,
+      parent_tool_call_id: event.SubagentUpdated.subagent.parent_tool_call_id ?? prev?.parent_tool_call_id,
+      model: event.SubagentUpdated.subagent.model ?? prev?.model,
+      background: event.SubagentUpdated.subagent.background || prev?.background,
+    };
     const parent = subagent.parent_tool_call_id;
     if (parent) {
       next.backgroundAgents = next.backgroundAgents.map((a) =>
         a.toolCallId === parent ? reconcileChild(a, subagent, at) : a,
       );
     }
-    const i = next.subagents.findIndex((s) => s.session_id === subagent.session_id);
-    const prev = next.subagents[i];
     const resumed =
       prev?.state === "idle" &&
       (subagent.state === "running" || subagent.state === "requires_action") &&
