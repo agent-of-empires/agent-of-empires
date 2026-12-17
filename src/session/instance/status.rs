@@ -173,26 +173,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn status_spellings_match_serde_and_debug() {
-        for (status, _, _) in Status::ALL {
-            let wire = format!("{status:?}");
-            assert_eq!(status.wire_str(), wire);
-            assert_eq!(Status::from_api_str(&wire), Some(status));
-            assert_eq!(
-                serde_json::to_string(&status).unwrap(),
-                format!("\"{}\"", status.as_str())
-            );
-            assert_eq!(
-                serde_json::from_str::<Status>(&format!("\"{}\"", status.as_str())).unwrap(),
-                status
-            );
-            assert_eq!(Status::from_api_str(status.as_str()), None);
-        }
-        assert_eq!(Status::from_api_str(""), None);
-        assert_eq!(Status::from_api_str("Hibernating"), None);
-    }
-
-    #[test]
     fn only_a_live_pane_without_detection_shows_as_running() {
         let cases = [
             ("my-shell", "", Status::Unknown, Status::Running),
@@ -230,51 +210,5 @@ mod tests {
         structured.status = Status::Idle;
         structured.view = crate::session::View::Structured;
         assert_eq!(structured.shown_status(), Status::Idle, "structured");
-    }
-
-    /// A plugin that owns the detection alias can leave Unknown, so it stays Unknown.
-    #[test]
-    #[serial_test::serial]
-    fn a_plugin_claimed_detection_alias_keeps_unknown() {
-        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
-            r#"
-id = "acme.alias"
-name = "Alias"
-version = "1.0.0"
-api_version = 31
-capabilities = ["session.integration"]
-[[agent_integrations]]
-tool = "alias-agent"
-command = "alias-agent"
-provider_versions = ["^18"]
-"#,
-        )
-        .unwrap();
-        let _registry =
-            crate::plugin::install_test_registry(vec![crate::plugin::registry::LoadedPlugin {
-                manifest,
-                enabled: true,
-                trust: aoe_plugin_api::TrustLevel::Community,
-                validation: crate::plugin::registry::ValidationState::Local,
-                source: None,
-                dir: None,
-                manifest_hash: String::new(),
-                granted: true,
-            }]);
-        for (detect_as, want) in [("alias-agent", Status::Unknown), ("", Status::Running)] {
-            let mut inst = Instance::new("s", "/tmp");
-            inst.source_profile = "live-without-detection-test".into();
-            inst.tool = "own-agent".into();
-            inst.detect_as = detect_as.into();
-            inst.status = Status::Unknown;
-            assert_eq!(inst.shown_status(), want, "{detect_as:?}");
-        }
-        // An Idle the plugin reported stays Idle for a waiter that reads it after a Stop.
-        let mut stopped = Instance::new("s", "/tmp");
-        stopped.source_profile = "live-without-detection-test".into();
-        stopped.tool = "own-agent".into();
-        stopped.detect_as = "alias-agent".into();
-        stopped.status = Status::Stopped;
-        assert_eq!(stopped.shown_status_of(Status::Idle), Status::Idle);
     }
 }

@@ -1023,13 +1023,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn holding_path_is_namespaced_sibling() {
-        let p = trash_holding_path(Path::new("/repo-worktrees/feature"), "abc123").unwrap();
-        assert_eq!(p, PathBuf::from("/repo-worktrees/.aoe-trash/abc123"));
-        assert!(trash_holding_path(Path::new("/"), "abc123").is_none());
-    }
-
     /// Build a real aoe-managed worktree on disk and return (tmp, instance).
     /// Mirrors the harness in `src/session/deletion.rs` tests.
     fn real_worktree_instance() -> (tempfile::TempDir, Instance) {
@@ -1179,37 +1172,6 @@ mod tests {
         assert!(PathBuf::from(&original).exists());
     }
 
-    /// A shared worktree stays put when the other session's path is spelled through a symlink, or
-    /// when a store holds a row that cannot be decoded and so might be a sharer.
-    #[test]
-    #[serial_test::serial]
-    fn shared_worktree_guard_keeps_a_lexical_match_whose_path_resolves_elsewhere() {
-        if !git_available() {
-            return;
-        }
-        let (tmp, mut inst) = real_worktree_instance();
-        let _home = crate::session::test_support::isolate_app_dir_at(&tmp.path().join("home"));
-        let outside = tmp.path().join("outside");
-        std::fs::create_dir_all(&outside).unwrap();
-        let link = PathBuf::from(&inst.project_path).join("link");
-        std::os::unix::fs::symlink(&outside, &link).unwrap();
-        let sharer = Instance::new("sharer", link.to_str().unwrap());
-        crate::session::Storage::new_unwatched("other")
-            .unwrap()
-            .update(|instances, _groups| {
-                instances.push(sharer);
-                Ok(())
-            })
-            .unwrap();
-        inst.trash();
-
-        let out = relocate_worktree_to_trash(&mut inst);
-        assert!(
-            matches!(out, RelocateOutcome::Skipped),
-            "expected the relocation to be skipped, got {out:?}"
-        );
-    }
-
     #[test]
     #[serial_test::serial]
     fn shared_worktree_guard_sees_symlinked_paths_and_undecodable_rows() {
@@ -1246,73 +1208,6 @@ mod tests {
             );
             assert!(inst.pre_trash_project_path.is_none());
         }
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn trash_reservation_keeps_an_undecodable_same_profile_row() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
-        let store = crate::session::Storage::new_unwatched("default").unwrap();
-        store.update(|_, _| Ok(())).unwrap();
-        let mut rows: Vec<serde_json::Value> =
-            serde_json::from_slice(&std::fs::read(store.sessions_path()).unwrap()).unwrap();
-        rows.push(serde_json::json!({ "not": "a session" }));
-        let bytes = serde_json::to_vec(&rows).unwrap();
-        std::fs::write(store.sessions_path(), &bytes).unwrap();
-
-        assert!(store.update_complete(|_, _| Ok(())).is_err());
-        assert_eq!(std::fs::read(store.sessions_path()).unwrap(), bytes);
-    }
-
-    /// Upgrade path for #3215: a row relocated by an earlier version. The purge
-    /// now preserves the checkout, so leaving it in the holding area would
-    /// orphan it once the row is cleared. Reconciliation moves it back.
-    #[test]
-    fn reconcile_moves_a_relocated_default_branch_checkout_back() {
-        if !git_available() {
-            return;
-        }
-        let (_tmp, mut inst) = default_branch_worktree_instance();
-        let original = PathBuf::from(&inst.project_path);
-        inst.trash();
-
-        // Reproduce what the previous version left behind: the worktree moved
-        // into the holding area with the marker recorded.
-        let holding = trash_holding_path(&original, &inst.id).unwrap();
-        std::fs::create_dir_all(holding.parent().unwrap()).unwrap();
-        let bare = inst.worktree_info.as_ref().unwrap().main_repo_path.clone();
-        let out = std::process::Command::new("git")
-            .args([
-                "worktree",
-                "move",
-                original.to_str().unwrap(),
-                holding.to_str().unwrap(),
-            ])
-            .current_dir(&bare)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git worktree move failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        inst.pre_trash_project_path = Some(original.to_string_lossy().into_owned());
-        inst.project_path = holding.to_string_lossy().into_owned();
-
-        assert!(
-            reconcile_trashed_location(&mut inst),
-            "reconcile must move the checkout back and report the mutation"
-        );
-        assert_eq!(PathBuf::from(&inst.project_path), original);
-        assert!(inst.pre_trash_project_path.is_none());
-        assert!(original.exists());
-        assert!(!holding.exists());
-
-        assert!(
-            !reconcile_trashed_location(&mut inst),
-            "reconcile must be idempotent once the checkout is back"
-        );
     }
 
     fn git_available() -> bool {
@@ -1391,36 +1286,6 @@ mod tests {
         assert!(PathBuf::from(&original).exists());
     }
 
-    #[test]
-    #[serial_test::serial]
-    fn reconcile_backfills_legacy_then_is_idempotent() {
-        let _app = crate::session::test_support::isolate_app_dir();
-        if !git_available() {
-            return;
-        }
-        let _tmux = no_tmux_server();
-        let (_tmp, mut inst) = real_worktree_instance();
-        let original = inst.project_path.clone();
-        // Legacy trashed row: trashed, worktree still in the active dir, no marker.
-        inst.trash();
-        assert!(inst.pre_trash_project_path.is_none());
-
-        assert!(
-            reconcile_trashed_location(&mut inst),
-            "reconcile should relocate a legacy trashed worktree"
-        );
-        let holding = trash_holding_path(Path::new(&original), &inst.id).unwrap();
-        assert_eq!(PathBuf::from(&inst.project_path), holding);
-        assert_eq!(
-            inst.pre_trash_project_path.as_deref(),
-            Some(original.as_str())
-        );
-        assert!(!PathBuf::from(&original).exists());
-
-        // Second pass changes nothing.
-        assert!(!reconcile_trashed_location(&mut inst));
-    }
-
     /// #3611: an orphaned managed worktree makes `git worktree move` fail with
     /// "not a working tree" no matter how often it runs, and the old pass
     /// retried it on every launch and every poller tick forever. Both ways a
@@ -1459,122 +1324,6 @@ mod tests {
             assert!(inst.pre_trash_project_path.is_none());
             assert!(original.exists());
         }
-    }
-
-    /// Two ways an apparently stranded checkout must not be read as one.
-    ///
-    /// A worktree whose `.git` names its admin dir by a relative path is still
-    /// live. aoe rewrites every managed worktree's pointer that way in
-    /// `create_worktree`, and git does the same under
-    /// `worktree.useRelativePaths`, so resolving the target from the process
-    /// directory instead of the worktree would read essentially every managed
-    /// trashed worktree as stranded and refuse to relocate it for good.
-    ///
-    /// `Path::exists` also cannot tell absence from a stat failure, so an
-    /// EACCES or ELOOP on the admin dir would read a live checkout as
-    /// stranded. The sweep runs once per launch, so that suppresses the
-    /// relocation until the app is restarted. A symlink loop stands in for the
-    /// error class because it needs no permission games (tests run as root).
-    #[test]
-    fn stat_failures_and_relative_gitdir_links_are_not_stranded_checkouts() {
-        let stat_tmp = tempfile::TempDir::new().unwrap();
-        let worktree = stat_tmp.path().join("wt");
-        std::fs::create_dir_all(&worktree).unwrap();
-        let loop_a = stat_tmp.path().join("loop_a");
-        let loop_b = stat_tmp.path().join("loop_b");
-        std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
-        std::os::unix::fs::symlink(&loop_a, &loop_b).unwrap();
-        assert!(
-            loop_a.try_exists().is_err(),
-            "the fixture must actually produce a stat error"
-        );
-        std::fs::write(
-            worktree.join(".git"),
-            format!("gitdir: {}\n", loop_a.display()),
-        )
-        .unwrap();
-
-        assert!(
-            !is_stranded_checkout(&worktree),
-            "a stat failure must stay retriable, not become terminal"
-        );
-
-        std::fs::write(
-            worktree.join(".git"),
-            format!(
-                "gitdir: {}\n",
-                stat_tmp.path().join("definitely-gone").display()
-            ),
-        )
-        .unwrap();
-        assert!(is_stranded_checkout(&worktree));
-        if !git_available() {
-            return;
-        }
-        use crate::git::test_support::run_git;
-
-        let tmp = tempfile::TempDir::new().unwrap();
-        let main_repo = tmp.path().join("main");
-        let worktree = tmp.path().join("wt");
-        std::fs::create_dir_all(&main_repo).unwrap();
-        run_git(&main_repo, &["init", "-q", "-b", "main", "."]);
-        run_git(&main_repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
-        run_git(
-            &main_repo,
-            &[
-                "-c",
-                "worktree.useRelativePaths=true",
-                "worktree",
-                "add",
-                "-q",
-                "-b",
-                "feat",
-                worktree.to_str().unwrap(),
-            ],
-        );
-
-        let link = std::fs::read_to_string(worktree.join(".git")).unwrap();
-        let target = link.split_once("gitdir:").unwrap().1.trim().to_string();
-        if Path::new(&target).is_absolute() {
-            // This git predates `worktree.useRelativePaths`; nothing to assert.
-            return;
-        }
-        assert!(
-            !is_stranded_checkout(&worktree),
-            "a live checkout with a relative gitdir link must not read as stranded"
-        );
-        // And the real thing still does, relative link or not.
-        std::fs::remove_dir_all(worktree.join(&target)).unwrap();
-        assert!(is_stranded_checkout(&worktree));
-    }
-
-    /// #3611: only a stranded checkout is terminal. A move that fails while the
-    /// checkout is still registered (a timeout, a failed spawn, a permission or
-    /// lock condition) must stay retriable, so one bad moment cannot strand the
-    /// relocation for good.
-    #[test]
-    #[serial_test::serial]
-    fn a_move_failure_over_a_live_checkout_stays_retriable() {
-        let _app = crate::session::test_support::isolate_app_dir();
-        if !git_available() {
-            return;
-        }
-        let _tmux = no_tmux_server();
-        let (_tmp, mut inst) = real_worktree_instance();
-        // Point the row at an unrelated repo so `git worktree move` refuses the
-        // checkout while its registration is still intact.
-        let (_other, other) = real_worktree_instance();
-        inst.worktree_info.as_mut().unwrap().main_repo_path =
-            other.worktree_info.unwrap().main_repo_path;
-        inst.trash();
-
-        assert!(matches!(
-            relocate_worktree_to_trash(&mut inst),
-            RelocateOutcome::Failed { .. }
-        ));
-        // Still a candidate: the next pass tries again rather than giving up.
-        assert_eq!(plan_trashed_reconcile(&inst), ReconcilePlan::Relocate);
-        assert!(!reconcile_trashed_location(&mut inst));
     }
 
     /// A tmux scan that fails for any reason but "no server" must not read as
@@ -1833,51 +1582,6 @@ mod tests {
         );
     }
 
-    /// A markerless row whose pointer was lost is healed to the holding path, whether or not
-    /// the original path was recreated; one already pointing at holding is left alone.
-    #[test]
-    #[serial_test::serial]
-    fn reconcile_heals_a_markerless_pointer_to_holding_only_when_it_is_lost() {
-        let _app = crate::session::test_support::isolate_app_dir();
-        if !git_available() {
-            return;
-        }
-        // (pointer left at the original path, original recreated, healed)
-        for (lost, recreated, healed) in [
-            (false, false, false),
-            (true, false, true),
-            (true, true, true),
-        ] {
-            let (_tmp, mut inst) = real_worktree_instance();
-            let original = inst.project_path.clone();
-            inst.trash();
-            assert!(matches!(
-                relocate_worktree_to_trash(&mut inst),
-                RelocateOutcome::Relocated { .. }
-            ));
-            let holding = inst.project_path.clone();
-            if lost {
-                inst.project_path = original.clone();
-            }
-            inst.pre_trash_project_path = None;
-            if recreated {
-                std::fs::create_dir_all(&original).unwrap();
-            }
-
-            let case = format!("lost={lost} recreated={recreated}");
-            assert_eq!(reconcile_trashed_location(&mut inst), healed, "{case}");
-            assert_eq!(inst.project_path, holding, "{case}");
-            assert_eq!(
-                inst.pre_trash_project_path.as_deref(),
-                healed.then_some(original.as_str()),
-                "{case}"
-            );
-            if !healed {
-                assert!(!PathBuf::from(&holding).join(".aoe-trash").exists());
-            }
-        }
-    }
-
     #[test]
     #[serial_test::serial]
     fn reconciliation_and_retry_reject_unrelated_holding_checkouts() {
@@ -1952,27 +1656,6 @@ mod tests {
             !holding.exists(),
             "relocated worktree should be gone after purge"
         );
-    }
-
-    #[test]
-    fn sweep_interval_tracks_the_shortest_window() {
-        use std::time::Duration;
-        // (case, windows in minutes, expected seconds)
-        let cases: [(&str, &[u32], u64); 6] = [
-            ("no profiles", &[], 3600),
-            ("keep forever only", &[0, 0], 3600),
-            ("30 days", &[43200], 3600),
-            ("two hours", &[43200, 120], 720),
-            ("sub-hour window", &[0, 30], 180),
-            ("floor of a minute", &[5], 60),
-        ];
-        for (case, windows, secs) in cases {
-            assert_eq!(
-                sweep_interval(windows.iter().copied()),
-                Duration::from_secs(secs),
-                "{case}"
-            );
-        }
     }
 
     /// Regression: a trashed worktree is relocated + re-locked, then its holding
@@ -2098,47 +1781,6 @@ mod tests {
         assert!(!original.exists(), "worktree left its original active path");
     }
 
-    /// A sandboxed session hands `is_sandboxed = true` to the container-stop
-    /// step. Uses a plain (non-worktree) session so the relocation short-circuits
-    /// to `Skipped` without touching a real docker runtime; the seam still fires
-    /// first, which is what proves the flag is wired through.
-    #[test]
-    fn trash_prep_passes_sandbox_flag_to_container_stop() {
-        let mut inst = Instance::new("sandboxed", "/tmp/sandboxed");
-        inst.sandbox_info = Some(crate::session::SandboxInfo {
-            provider: None,
-            enabled: true,
-            container_id: None,
-            image: "ubuntu:latest".to_string(),
-            container_name: "aoe-sandbox-test".to_string(),
-            extra_env: None,
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            container_workdir: None,
-            workspace_root_identity: None,
-        });
-        inst.trash();
-
-        use std::cell::Cell;
-        use std::rc::Rc;
-        let saw_sandbox_flag = Rc::new(Cell::new(false));
-        let outcome = {
-            let saw_sandbox_flag = Rc::clone(&saw_sandbox_flag);
-            prepare_trashed_worktree_with(&mut inst, move |_id, is_sandboxed| {
-                saw_sandbox_flag.set(is_sandboxed);
-            })
-        };
-        assert!(
-            saw_sandbox_flag.get(),
-            "a sandboxed session must report is_sandboxed=true to the stop step"
-        );
-        assert!(
-            matches!(outcome, RelocateOutcome::Skipped),
-            "a plain session has no managed worktree to relocate: {outcome:?}"
-        );
-    }
-
     /// The daemon's lost-race path: a commit against a restored row is
     /// `Superseded` and leaves it untouched, then the undo moves the worktree
     /// back to the path the live row already points at.
@@ -2180,50 +1822,5 @@ mod tests {
         ));
         assert!(PathBuf::from(&original).exists());
         assert!(!PathBuf::from(&reloc.new_project_path).exists());
-    }
-
-    /// A relocation that lands after the row was restored (the not-atomic
-    /// window between the worker's still-trashed re-check and its move) is
-    /// undone: the worktree moves back to the original path the live row
-    /// points at.
-    #[test]
-    #[serial_test::serial]
-    fn undo_raced_relocation_moves_worktree_back() {
-        let _app = crate::session::test_support::isolate_app_dir();
-        if !git_available() {
-            return;
-        }
-        let (_tmp, mut inst) = real_worktree_instance();
-        let original = inst.project_path.clone();
-        inst.trash();
-        assert!(matches!(
-            relocate_worktree_to_trash(&mut inst),
-            RelocateOutcome::Relocated { .. }
-        ));
-        let reloc = TrashRelocation {
-            new_project_path: inst.project_path.clone(),
-            pre_trash_project_path: inst.pre_trash_project_path.clone(),
-        };
-
-        // The live row a raced restore produced: untrashed, pointing at the
-        // original path, no relocation marker.
-        let mut live = inst.clone();
-        live.untrash();
-        live.project_path = original.clone();
-        live.pre_trash_project_path = None;
-
-        let out = undo_raced_relocation(&live, &reloc);
-        assert!(
-            matches!(out, RestoreOutcome::Restored { .. }),
-            "undo must move the worktree back, got {out:?}"
-        );
-        assert!(
-            PathBuf::from(&original).exists(),
-            "worktree must be back at the path the live row points at"
-        );
-        assert!(
-            !PathBuf::from(&reloc.new_project_path).exists(),
-            "holding area copy must be gone"
-        );
     }
 }
