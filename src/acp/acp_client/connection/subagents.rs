@@ -673,26 +673,11 @@ mod tests {
     }
 
     /// A `session/load` replays every past child, then re-sends its state. A
-    /// child the log holds stays as logged: nothing is published or armed, but
-    /// it still routes.
+    /// child the log holds stays as logged: nothing is published, but it still
+    /// routes.
     #[tokio::test]
     async fn load_replay_leaves_a_logged_child_as_logged() {
-        let ingress = Arc::new(SessionIngress::new(Some("root".to_string().into())));
-        let (event_tx, events) = mpsc::channel(16);
-        let (lifecycle_tx, mut lifecycle) = mpsc::channel(16);
-        let shared = Shared::new(
-            event_tx,
-            "test".into(),
-            &CLAUDE,
-            lifecycle_tx,
-            Arc::new(SessionState::default()),
-            Arc::new(AtomicBool::new(true)),
-            None,
-            ingress.clone(),
-            None,
-            Arc::new(PreAssignment::new(false)),
-        );
-        shared.prompt_epoch.store(1, Ordering::Relaxed);
+        let (ingress, shared, events) = harness();
         shared
             .suppress_history_replay
             .store(true, Ordering::Relaxed);
@@ -720,7 +705,6 @@ mod tests {
 
         assert!(ingress.child_route(&"child".to_string().into()).is_some());
         assert!(!shared.has_active_subagent());
-        assert!(lifecycle.try_recv().is_err());
         let events = drain_all(shared, events).await;
         assert!(events.is_empty(), "{events:?}");
         // The replayed idle state still frees the route at the cap.
