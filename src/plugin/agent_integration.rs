@@ -695,12 +695,15 @@ pub(crate) fn takes_over(plugin_id: &str, integration: &AgentIntegrationContribu
 }
 
 /// Whether a launch applies `integration`'s `sandbox_mounts`, which is what
-/// consent may list as copied.
+/// consent may list as copied. Mirrors `launch_declaration_applies`: a
+/// reserved-namespace launch declaration (manifest validation gives it API 21),
+/// not an ACP-only takeover.
 pub(crate) fn applies_sandbox_mounts(
     plugin_id: &str,
     integration: &AgentIntegrationContribution,
 ) -> bool {
-    takes_over(plugin_id, integration)
+    claims_bundled(integration)
+        && takes_over(plugin_id, integration)
         && crate::session::config::container_config::sandbox_mounts_apply(integration)
 }
 
@@ -4147,7 +4150,7 @@ api_version = 36
     #[test]
     fn consent_lines_disclose_the_sandbox_mounts_a_launch_applies() {
         use aoe_plugin_api::agent_integration::{
-            AgentHomeSeedFile, AgentLaunchDeclaration, AgentSandboxMount, HomeSeed,
+            AcpProxy, AgentHomeSeedFile, AgentLaunchDeclaration, AgentSandboxMount, HomeSeed,
         };
         let mount = |dir: &str| AgentSandboxMount {
             host_dir: dir.into(),
@@ -4183,11 +4186,33 @@ api_version = 36
             ),
             "{applied}"
         );
+        let acp_only = AgentIntegrationContribution {
+            launch: None,
+            command: None,
+            acp: Some(AcpDeclaration {
+                id: "claude".into(),
+                aliases: Vec::new(),
+                display_name: "claude".into(),
+                proxy: AcpProxy {
+                    command: "bin/proxy".into(),
+                    protocol_version: 1,
+                    primitive_schema_version: 3,
+                },
+                adapter: None,
+                adapter_args: Vec::new(),
+                env: Default::default(),
+                compat: None,
+                profile: Default::default(),
+                failure_policy: AcpFailurePolicy::Refuse,
+            }),
+            ..integration("claude", ".claude")
+        };
         for (id, integration) in [
             ("acme.claude", integration("claude", ".claude")),
             ("acme.helper", integration("helper", ".helper")),
             ("aoe.claude", integration("claude", ".elsewhere")),
             ("aoe.omp", integration("omp", ".omp")),
+            ("aoe.claude", acp_only),
         ] {
             let lines = shown(id, &integration);
             assert!(!lines.contains("sandbox mount"), "{id}: {lines}");

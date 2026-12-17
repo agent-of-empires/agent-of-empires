@@ -4520,6 +4520,16 @@ mod tests {
         };
         assert_eq!(mounts("aoe.claude", &launch), 1);
         assert_eq!(mounts("acme.claude", &launch), 0);
+        let acp_only = AgentIntegrationContribution {
+            launch: None,
+            command: None,
+            acp: acp_integration().acp.map(|mut acp| {
+                acp.id = "claude".into();
+                acp
+            }),
+            ..launch
+        };
+        assert_eq!(mounts("aoe.claude", &acp_only), 0);
     }
 
     fn acp_integration() -> AgentIntegrationContribution {
