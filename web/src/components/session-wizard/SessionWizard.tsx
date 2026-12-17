@@ -1344,7 +1344,9 @@ export function SessionWizard({
         return false;
       }
       // The dialog hands focus back where it was, unless that was Launch, which is disabled now.
-      panelRef.current?.focus();
+      // A modal opened over the offer, such as the passphrase prompt, keeps it.
+      const holder = document.activeElement?.closest<HTMLElement>('[aria-modal="true"]');
+      if (!holder || holder.dataset.testid === "agent-extension-dialog") panelRef.current?.focus();
       setExtensionOffer(null);
       setExtensionOfferNotice(null);
       if (!result.ok && install && !result.code && !result.message) {

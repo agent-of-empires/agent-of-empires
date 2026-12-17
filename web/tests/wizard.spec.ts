@@ -248,17 +248,44 @@ test.describe("companion extension offer", () => {
     return { answers, created, launchButton, dialog: page.getByTestId("agent-extension-dialog") };
   }
 
-  test("a second Enter decides nothing, and Enter on the offer then skips", async ({ page }) => {
+  test("a second Enter decides nothing, and focus stays in the offer until Skip is answered", async ({ page }) => {
     const { answers, created, launchButton, dialog } = await startWithOffer(page);
+    const targets = Array.from({ length: 12 }, (_, i) => `/home/somebody/.config/claude/agent/extensions/part-${i}.js`);
+    await page.route("**/api/plugins/agent-extensions/offer**", (r) =>
+      r.fulfill({ json: { offer: { ...OFFER, targets } } }),
+    );
+    let refuse!: () => void;
+    const held = new Promise<void>((resolve) => (refuse = resolve));
+    await page.route("**/api/plugins/agent-extensions/decision", async (r) => {
+      answers.push(r.request().postDataJSON().action);
+      await held;
+      const code = "elevation_required";
+      await r.fulfill({ status: 403, headers: { "AoE-Error-Code": code }, json: { error: code } });
+    });
+    // Pending, so the form is still there to take focus from the passphrase prompt.
+    await page.route("**/api/sessions", (r) =>
+      r.request().method() === "POST" ? void created.push(r.request().postDataJSON()) : r.fallback(),
+    );
     await launchButton.press("Enter");
     await expect(dialog.getByRole("button", { name: "Skip" })).toBeFocused();
     await page.keyboard.press("Enter");
     await page.clock.runFor(700);
     await expect(dialog).toBeVisible();
     expect(answers).toEqual([]);
+
+    const lastFile = dialog.getByText(targets.at(-1)!);
+    await expect(lastFile).not.toBeInViewport();
+    await page.keyboard.press("Shift+Tab");
+    await page.keyboard.press("End");
+    await expect(lastFile).toBeInViewport();
+
+    await page.keyboard.press("Tab");
     await page.keyboard.press("Enter");
+    await expect.poll(() => answers).toEqual(["skip"]);
+    await expect(dialog).toBeFocused();
+    refuse();
     await expect.poll(() => created.length).toBe(1);
-    expect(answers).toEqual(["skip"]);
+    await expect(page.getByLabel("Passphrase", { exact: true })).toBeFocused();
   });
 
   for (const focus of ["Skip", "the page"]) {
