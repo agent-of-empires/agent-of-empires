@@ -293,6 +293,8 @@ pub struct SubscriptionStore {
     subs: RwLock<HashMap<String, Subscription>>,
     /// Serializes persistence so a later snapshot cannot be overwritten by an older write.
     persist_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// Endpoints whose client binding still needs a successful write to disk.
+    unpersisted_bindings: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Latest send result per endpoint. In memory only: it is diagnostic, and a restart
     /// resets it to "unknown" rather than writing the store file on every push.
     delivery: std::sync::Mutex<HashMap<String, DeliveryRecord>>,
@@ -318,6 +320,7 @@ impl SubscriptionStore {
             path,
             subs: RwLock::new(subs),
             persist_lock: Default::default(),
+            unpersisted_bindings: Default::default(),
             delivery: Default::default(),
         }
     }
@@ -379,18 +382,32 @@ impl SubscriptionStore {
     ) -> anyhow::Result<bool> {
         let changed = {
             let mut guard = self.subs.write().await;
+            let pending = self
+                .unpersisted_bindings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(endpoint);
             match guard.get_mut(endpoint) {
-                Some(s) if &s.owner_token_hash == owner && s.client != Some(client) => {
+                Some(s)
+                    if &s.owner_token_hash == owner && (s.client != Some(client) || pending) =>
+                {
                     s.client = Some(client);
                     true
                 }
                 _ => false,
             }
         };
-        if changed {
-            self.persist().await?;
+        if !changed {
+            return Ok(false);
         }
-        Ok(changed)
+        if let Err(error) = self.persist().await {
+            self.unpersisted_bindings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(endpoint.to_string());
+            return Err(error);
+        }
+        Ok(true)
     }
 
     pub async fn upsert(&self, mut sub: Subscription) -> anyhow::Result<()> {
@@ -481,7 +498,7 @@ impl SubscriptionStore {
         let all: Vec<Subscription> = self.subs.read().await.values().cloned().collect();
         let body = serde_json::to_string_pretty(&all)?;
         let path = self.path.clone();
-        tokio::task::spawn_blocking(move || {
+        let result = match tokio::task::spawn_blocking(move || {
             let _serialized = serialized;
             let tmp = path.with_extension("json.tmp");
             std::fs::write(&tmp, &body)?;
@@ -494,7 +511,17 @@ impl SubscriptionStore {
             Ok::<(), anyhow::Error>(())
         })
         .await
-        .map_err(|error| anyhow::anyhow!("push store persist task failed: {error}"))?
+        {
+            Ok(result) => result,
+            Err(error) => Err(anyhow::anyhow!("push store persist task failed: {error}")),
+        };
+        if result.is_ok() {
+            self.unpersisted_bindings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
+        result
     }
 }
 
@@ -1832,6 +1859,38 @@ mod tests {
         assert_eq!(store.snapshot().await.len(), 1);
         assert!(store.gc_stale(&sub.endpoint, 1).await.unwrap());
         assert_eq!(store.snapshot().await.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn failed_binding_persist_retries_on_the_next_status_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("store");
+        let store = SubscriptionStore::load_or_empty(dir.join("subs.json"));
+        let owner = [1u8; 32];
+        let sub = Subscription {
+            endpoint: "https://p/a".into(),
+            p256dh: "pk".into(),
+            auth: "auth".into(),
+            owner_token_hash: owner,
+            user_agent: "UA".into(),
+            created_at: Timestamp::now(),
+            generation: 0,
+            origin: "https://aoe.example".into(),
+            client: None,
+        };
+        store.subs.write().await.insert(sub.endpoint.clone(), sub);
+        assert!(store
+            .bind_client("https://p/a", &owner, [2u8; 32])
+            .await
+            .is_err());
+        std::fs::create_dir(&dir).unwrap();
+        assert!(store
+            .bind_client("https://p/a", &owner, [2u8; 32])
+            .await
+            .unwrap());
+        let saved: Vec<Subscription> =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("subs.json")).unwrap()).unwrap();
+        assert_eq!(saved[0].client, Some([2u8; 32]));
     }
 
     #[test]
