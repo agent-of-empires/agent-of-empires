@@ -60,8 +60,12 @@ pub(crate) fn classify_mode(
         .launched_row(picked, session)
         .map_or(&[][..], |agent| agent.modes.as_slice());
     let resolved = crate::acp::agent_profiles::resolve_session(registry, session, picked);
-    // A request key nothing serves stays unreviewed even when the default agent is reviewed.
-    let reviewed = own.is_some() && resolved.reviewed();
+    // A request key that nothing serves, or that inherits another agent through
+    // `agent_detect_as`, stays unreviewed even when the agent it runs is reviewed.
+    let inherited = registry
+        .inherited_base(agent_key, &session.agent_detect_as)
+        .is_some_and(|base| base != agent_key && own.as_deref() == Some(base.as_str()));
+    let reviewed = own.is_some() && !inherited && resolved.reviewed();
     classify_mode_with(declared, resolved.profile, reviewed, mode_id, catalog)
 }
 
@@ -545,6 +549,11 @@ mod tests {
         // No declaration describes the launched adapter, so `review` is an unknown mode.
         assert_eq!(class(&own_command), CatalogNotDiscovered);
         assert_eq!(class(&other_base), CatalogNotDiscovered);
+        // `zeta` runs the reviewed `claude` it inherits but stays unreviewed itself.
+        assert_eq!(
+            classify_mode("zeta", Some("plan"), None, &registry, &other_base, "claude"),
+            Class(Unattended)
+        );
     }
 
     #[test]
