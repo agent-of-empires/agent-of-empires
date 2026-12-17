@@ -325,9 +325,17 @@ test.describe("Live terminal link taps (mobile)", () => {
     // Tap-to-click skips links, so the anchor still opens under a finger.
     await setupLink(page, true);
     const [x, y] = await hittableCentre(page, `a[href="${LINK}"]`);
-    const [popup] = await Promise.all([page.context().waitForEvent("page"), page.touchscreen.tap(x, y)]);
-    await popup.waitForLoadState();
-    expect(popup.url()).toBe(LINK);
+    // Opening it leaves the soft keyboard, so the input's focus, as it was.
+    const input = page.getByLabel("Live terminal input");
+    const focused = () => input.evaluate((el) => el === document.activeElement);
+    for (const keyboardOpen of [false, true]) {
+      if (keyboardOpen) await input.focus();
+      const [popup] = await Promise.all([page.context().waitForEvent("page"), page.touchscreen.tap(x, y)]);
+      await popup.waitForLoadState();
+      expect(popup.url()).toBe(LINK);
+      expect(await focused()).toBe(keyboardOpen);
+      await popup.close();
+    }
   });
 
   test("a tap on output beside the link opens nothing", async ({ page }) => {
