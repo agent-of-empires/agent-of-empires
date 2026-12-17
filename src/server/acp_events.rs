@@ -3798,6 +3798,35 @@ mod tests {
         (state, id)
     }
 
+    #[tokio::test]
+    async fn a_boot_head_projection_replays_the_log_only_while_the_seed_is_pending() {
+        let go = crate::acp::state::test_support::prompt("go");
+        for (seed_pending, want, replays) in
+            [(true, Some(Status::Running), true), (false, None, false)]
+        {
+            let (state, id) = deferred_seed_fixture(Status::Stopped);
+            state.acp_event_store.record(&id, 2, &go).unwrap();
+            state.session_service.fold_control_state(&id).await;
+            if seed_pending {
+                let row = BootRow::of(&state.instances.read().await[0]);
+                lock_boot_seeds(&state.boot_seeds).insert(id.clone(), BootSeed { row, head: 1 });
+                state.acp_control_cache.mark(&id, 1);
+            }
+            let before = state.acp_event_store.rows_read();
+            assert_eq!(
+                boot_head_status(&state, &id, 1).await,
+                want,
+                "{seed_pending}"
+            );
+            let read = state.acp_event_store.rows_read() - before;
+            assert_eq!(
+                read > 0,
+                replays,
+                "rows read {read}, seed_pending {seed_pending}"
+            );
+        }
+    }
+
     /// A deferred seed published after the first snapshot runs no status hook,
     /// and a live move afterwards still runs one, even back to the boot status.
     #[tokio::test]
