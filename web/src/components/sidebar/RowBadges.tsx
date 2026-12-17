@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Archive, Hourglass, Moon, Pencil, Sparkles, WrenchOff } from "lucide-react";
-import type { ContextResumeAvailability, SessionResponse, Workspace } from "../../lib/types";
+import type { ContextResumeAvailability, SessionResponse, SubagentSummary, Workspace } from "../../lib/types";
 import { useHasDraftForSessions } from "../../lib/acpDrafts";
 import { useQueuedCounts } from "../../hooks/useAcpQueueCount";
 import { useAgentDisplayNames } from "../../lib/agentDisplayName";
@@ -285,7 +285,36 @@ function PlanProgressMini({ summary }: { summary: NonNullable<SessionResponse["p
   );
 }
 
-/** Plugin line, plan progress, and multi-repo chips below the label; hidden in the compact rail. */
+const MAX_SUBAGENT_ROWS = 5;
+const SUBAGENT_GLYPH = { running: "●", requires_action: "!", idle: "○", unknown: "·" } as const;
+
+/** The newest subagents as display-only rows; the Session row stays the only control. */
+function SubagentRows({ subagents }: { subagents: SubagentSummary[] }) {
+  const shown = subagents.slice(-MAX_SUBAGENT_ROWS);
+  const hidden = subagents.length - shown.length;
+  return (
+    <div className="mt-0.5 ml-3 border-l border-surface-700/50 pl-2" data-testid="sidebar-subagent-rows">
+      {shown.map((child) => (
+        <span
+          key={child.id}
+          data-testid="sidebar-subagent-row"
+          className="flex items-center gap-1.5 text-[10px] md:text-meta text-text-secondary"
+        >
+          <span aria-hidden="true" className="shrink-0 font-mono">
+            {SUBAGENT_GLYPH[child.state] ?? SUBAGENT_GLYPH.unknown}
+          </span>
+          <span className="truncate" title={child.title}>
+            {child.title}
+          </span>
+          <span className="sr-only">, {child.state.replace("_", " ")}</span>
+        </span>
+      ))}
+      {hidden > 0 && <span className="block text-[10px] md:text-meta text-text-dim">+{hidden} earlier</span>}
+    </div>
+  );
+}
+
+/** Plugin line, plan progress, subagents, and multi-repo chips below the label; hidden in the compact rail. */
 export function RowSubRows({ first }: { first: SessionResponse | undefined }) {
   if (!first) return null;
   const plan = first.plan_summary;
@@ -295,6 +324,7 @@ export function RowSubRows({ first }: { first: SessionResponse | undefined }) {
     <>
       <PluginRowLine sessionId={first.id} />
       {showPlan && <PlanProgressMini summary={plan} />}
+      {first.subagents && first.subagents.length > 0 && <SubagentRows subagents={first.subagents} />}
       {(first.workspace_repos?.length ?? 0) > 1 && (
         <span
           className="mt-0.5 flex flex-wrap gap-1 text-[10px] md:text-meta font-mono text-text-secondary"

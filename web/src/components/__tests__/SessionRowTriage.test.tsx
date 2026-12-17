@@ -26,6 +26,27 @@ afterEach(() => {
   consumePendingSwitchAgent("sess-switch-it");
 });
 
+describe("SessionRow subagents", () => {
+  it("lists the newest subagents as display-only rows with their state", () => {
+    const subagents = Array.from({ length: 6 }, (_, i) => ({
+      id: `c${i}`,
+      title: `Child ${i}`,
+      state: i === 5 ? ("running" as const) : ("idle" as const),
+    }));
+    renderRow(ws({ subagents }));
+    const rows = screen.getAllByTestId("sidebar-subagent-row");
+    expect(rows.map((r) => r.textContent)).toEqual([
+      "○Child 1, idle",
+      "○Child 2, idle",
+      "○Child 3, idle",
+      "○Child 4, idle",
+      "●Child 5, running",
+    ]);
+    expect(screen.getByText("+1 earlier")).not.toBeNull();
+    expect(rows.every((r) => r.closest("a")?.getAttribute("data-testid") === "sidebar-session-row")).toBe(true);
+  });
+});
+
 describe("SessionRow chips", () => {
   it("shows the snooze remaining time and the payload rate-limit park", () => {
     renderRow(ws({ snoozed_until: inMinutes(90) }));

@@ -156,11 +156,19 @@ export interface SessionResponse {
   next_wakeup_reason?: string;
   monitor_active?: boolean;
   monitor_description?: string;
+  /** The structured Session's subagents, oldest first; absent when none. */
+  subagents?: SubagentSummary[];
   /** One-line explanation when a lifecycle action took a non-default path,
    *  e.g. a start that fell back to a fresh conversation because the stored
    *  one could not be resumed. Present only on the start/ensure responses
    *  that carry it; absent on regular session fetches. */
   message?: string;
+}
+
+export interface SubagentSummary {
+  id: string;
+  title: string;
+  state: "running" | "requires_action" | "idle" | "unknown";
 }
 
 export interface PlanSummary {
