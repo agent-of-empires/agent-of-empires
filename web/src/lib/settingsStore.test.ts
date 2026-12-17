@@ -359,6 +359,7 @@ describe("settings store", () => {
     send.mockReturnValueOnce(held.promise).mockResolvedValueOnce("committed");
 
     const first = saveField("A", "web", "notify_muted_plugins", ["acme.old", "acme.desks"], send);
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
     const second = saveField("A", "web", "notify_muted_plugins", ["acme.desks"], send);
     held.resolve("rejected");
     await act(async () => void (await Promise.all([first, second])));

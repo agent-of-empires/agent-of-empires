@@ -66,6 +66,13 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 "a setting cannot be both `tui_only` and `web_only`",
             ));
         }
+        // Only the global writer applies add/remove.
+        if attrs.validate.as_deref() == Some("string_set") && overridable {
+            return Err(syn::Error::new_spanned(
+                field,
+                "`string_set` needs `global_only`",
+            ));
+        }
         let label = attrs.label.unwrap_or_else(|| humanize(&field_name));
         let description = attrs
             .desc
