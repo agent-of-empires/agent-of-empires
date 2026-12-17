@@ -1212,7 +1212,7 @@ export function SettingsView({
             className={
               activeTab === "skills"
                 ? "p-4 md:p-6 space-y-5"
-                : "p-4 md:px-8 md:py-8 lg:px-12 md:max-lg:max-w-[calc(760px+4rem)] lg:max-[1439px]:max-w-[calc(760px+6rem)] min-[1440px]:max-w-[calc(920px+6rem)] space-y-5"
+                : "p-4 md:px-8 md:py-8 lg:px-12 md:max-lg:max-w-[calc(760px+4rem)] lg:max-[1440px]:max-w-[calc(760px+6rem)] min-[1440px]:max-w-[calc(920px+6rem)] space-y-5"
             }
           >
             <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">

@@ -70,6 +70,9 @@ test.describe("with a mouse", () => {
     expect(c.x - nav).toBeLessThanOrEqual(48);
     expect(c.width).toBeLessThanOrEqual(760);
     expect(c.width).toBeGreaterThan(700);
+    // The cap holds right up to the 1440px layout.
+    await page.setViewportSize({ width: 1439, height: 800 });
+    expect((await box(card(page, "tmux"))).width).toBeLessThanOrEqual(760);
   });
 
   test("the key sits on the label's line, so a row is a label and a summary tall", async ({ page }) => {
