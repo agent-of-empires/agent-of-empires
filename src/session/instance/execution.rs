@@ -1685,6 +1685,9 @@ impl Instance {
                     environment.insert(key.to_owned(), value.to_owned());
                 }
             }
+            let cwd = crate::session::capture::canonicalize_or_raw(&self.project_path);
+            // The prefix applies the declared env after the user's, so it wins here too.
+            environment.extend(self.render_host_launch_env(Some(agent), &launch_id, &cwd)?);
             let pane_env = crate::session::environment::resolve_host_environment_pairs(&entries)
                 .into_iter()
                 .map(|(key, value)| crate::tmux::PaneEnvMutation::set(key, value))
@@ -1693,7 +1696,7 @@ impl Instance {
                 launch_id,
                 environment,
                 raw_environment,
-                cwd: crate::session::capture::canonicalize_or_raw(&self.project_path),
+                cwd,
                 container: None,
                 docker_env: None,
                 pane_env,
@@ -3851,6 +3854,25 @@ mod tests {
             assert_eq!(set, Vec::from_iter(want), "{direct}");
             assert_eq!(environment.get("AOE_AGENT_EXE").map(String::as_str), want);
         }
+    }
+
+    /// Native execution must resolve stores under the env the agent actually gets.
+    #[test]
+    #[serial_test::serial]
+    fn host_native_inputs_carry_declared_launch_env() {
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_home(temp.path());
+        let _app = crate::session::test_support::isolate_app_dir_at(&temp.path().join("app"));
+        let inst = Instance::new("native-env", temp.path().to_str().unwrap());
+        let agent = AgentDef {
+            launch_env: &[("PI_CODING_AGENT_DIR", "{home}/pi")],
+            ..crate::agents::agent("test", "test", "test")
+        };
+        let inputs = inst
+            .native_launch_inputs(&agent, &crate::session::config::Config::default())
+            .unwrap();
+        let dir = inputs.environment.get("PI_CODING_AGENT_DIR").unwrap();
+        assert!(dir.ends_with("/pi") && dir.len() > 3, "{dir}");
     }
 
     #[test]

@@ -1867,6 +1867,26 @@ impl Instance {
         )
     }
 
+    /// The host launch's declared `launch.env`, rendered for one launch.
+    pub(super) fn render_host_launch_env(
+        &self,
+        agent: Option<&crate::agents::AgentDef>,
+        launch_id: &str,
+        cwd: &Path,
+    ) -> Result<Vec<(String, String)>> {
+        render_declared_launch_env(agent, |name| match name {
+            "cwd" => cwd.to_str().map(str::to_owned),
+            "home" => super::hooks::host_home(&self.resolved_host_environment())
+                .and_then(|home| home.to_str().map(str::to_owned)),
+            "instance_dir" => crate::hooks::ensure_instance_dir_path(&self.id)
+                .ok()
+                .and_then(|dir| dir.to_str().map(str::to_owned)),
+            "instance_id" => Some(self.id.clone()),
+            "launch_id" => Some(launch_id.to_owned()),
+            _ => None,
+        })
+    }
+
     /// The host launch's declared `launch.env` as `KEY='value' ` assignments.
     fn host_declared_launch_env_prefix(
         &self,
@@ -1880,18 +1900,8 @@ impl Instance {
         let cwd = execution.map_or(Path::new(&self.project_path), |execution| {
             execution.inputs.cwd.as_path()
         });
-        let entries = render_declared_launch_env(agent, |name| match name {
-            "cwd" => cwd.to_str().map(str::to_owned),
-            "home" => super::hooks::host_home(&self.resolved_host_environment())
-                .and_then(|home| home.to_str().map(str::to_owned)),
-            "instance_dir" => crate::hooks::ensure_instance_dir_path(&self.id)
-                .ok()
-                .and_then(|dir| dir.to_str().map(str::to_owned)),
-            "instance_id" => Some(self.id.clone()),
-            "launch_id" => Some(launch_id.clone()),
-            _ => None,
-        })?;
-        Ok(entries
+        Ok(self
+            .render_host_launch_env(agent, &launch_id, cwd)?
             .iter()
             .map(|(key, value)| format!("{key}={} ", shell_escape(value)))
             .collect())
