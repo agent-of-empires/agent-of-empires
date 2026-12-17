@@ -13,13 +13,16 @@ use crate::tui::components::text::wrapped_line_count;
 use crate::tui::styles::Theme;
 
 /// How long the dialog ignores answers after it opens. It opens by itself, so
-/// a second Enter meant for the form, or a key still held down, must not decide.
+/// a click or key meant for the form must not decide.
 const ANSWER_DELAY: Duration = Duration::from_millis(600);
 
 pub struct ExtensionInstallDialog {
     offer: AgentExtensionOffer,
     paths: Vec<String>,
-    selected: bool, // true = Install, false = Skip
+    /// The button Enter presses: true = Install, false = Skip. None until the user
+    /// picks one, because terminals report a held key as presses: an Enter still down
+    /// from the form looks like a new one, however late or slowly it repeats.
+    selected: Option<bool>,
     /// Answers count from here on.
     ready_at: Instant,
     scroll_offset: u16,
@@ -37,7 +40,7 @@ impl ExtensionInstallDialog {
         Self {
             paths: offer.targets.clone(),
             offer: offer.clone(),
-            selected: false,
+            selected: None,
             ready_at: Instant::now() + ANSWER_DELAY,
             scroll_offset: 0,
             content_rows: 0,
@@ -65,8 +68,7 @@ impl ExtensionInstallDialog {
     }
 
     /// Whether an answer given `now` counts. One that comes too early starts the
-    /// delay again, so a held key stays ignored until it is let go, however late
-    /// its repeats start.
+    /// delay again.
     fn takes_answer(&mut self, now: Instant) -> bool {
         if now >= self.ready_at {
             return true;
@@ -111,23 +113,21 @@ impl ExtensionInstallDialog {
         match key.code {
             KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => DialogResult::Cancel,
             KeyCode::Char('y') | KeyCode::Char('Y') => DialogResult::Submit(true),
-            KeyCode::Enter => {
-                if self.selected {
-                    DialogResult::Submit(true)
-                } else {
-                    DialogResult::Cancel
-                }
-            }
+            KeyCode::Enter => match self.selected {
+                Some(true) => DialogResult::Submit(true),
+                Some(false) => DialogResult::Cancel,
+                None => DialogResult::Continue,
+            },
             KeyCode::Left | KeyCode::Char('h') => {
-                self.selected = true;
+                self.selected = Some(true);
                 DialogResult::Continue
             }
             KeyCode::Right | KeyCode::Char('l') => {
-                self.selected = false;
+                self.selected = Some(false);
                 DialogResult::Continue
             }
             KeyCode::Tab => {
-                self.selected = !self.selected;
+                self.selected = Some(self.selected != Some(true));
                 DialogResult::Continue
             }
             KeyCode::Up | KeyCode::Char('k') => {
@@ -189,7 +189,7 @@ impl ExtensionInstallDialog {
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let content_lines = self.build_content_lines();
-        let height = content_lines.len() as u16 + 9;
+        let height = content_lines.len() as u16 + 10;
 
         let dialog_width = 68.min(area.width.saturating_sub(4));
         let dialog_height = height.min(area.height.saturating_sub(4));
@@ -198,15 +198,36 @@ impl ExtensionInstallDialog {
         let (_, inner) =
             super::render_dialog_frame(frame, area, dialog_width, dialog_height, block);
 
+        let key = |name: &'static str| Span::styled(name, Style::default().fg(theme.hint));
+        let hint = Line::from(vec![
+            Span::raw("Pick with "),
+            key("Tab"),
+            Span::raw(" or the "),
+            key("arrows"),
+            Span::raw(", then "),
+            key("Enter"),
+            Span::raw(", or press "),
+            key("y"),
+            Span::raw(" / "),
+            key("n"),
+        ])
+        .style(Style::default().fg(theme.dimmed));
+        let width = inner.width.max(1);
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Min(1),    // question and files, scrollable
+                Constraint::Min(1), // question and files, scrollable
+                Constraint::Length(wrapped_line_count(&hint, width) as u16),
                 Constraint::Length(2), // buttons
             ])
             .split(inner);
+        frame.render_widget(
+            Paragraph::new(hint)
+                .alignment(Alignment::Center)
+                .wrap(Wrap { trim: true }),
+            chunks[1],
+        );
 
-        let width = chunks[0].width.max(1);
         self.content_rows = content_lines
             .iter()
             .map(|line| wrapped_line_count(line, width))
@@ -220,12 +241,12 @@ impl ExtensionInstallDialog {
             .scroll((self.scroll_offset, 0));
         frame.render_widget(content_paragraph, chunks[0]);
 
-        let install_style = if self.selected {
+        let install_style = if self.selected == Some(true) {
             Style::default().fg(theme.running).bold()
         } else {
             Style::default().fg(theme.dimmed)
         };
-        let skip_style = if !self.selected {
+        let skip_style = if self.selected == Some(false) {
             Style::default().fg(theme.accent).bold()
         } else {
             Style::default().fg(theme.dimmed)
@@ -242,7 +263,7 @@ impl ExtensionInstallDialog {
         let install_w = install_label.chars().count() as u16;
         let skip_w = skip_label.chars().count() as u16;
         let total = prefix + install_w + gap + skip_w;
-        let button_area = chunks[1];
+        let button_area = chunks[2];
         if button_area.width >= total {
             let left_pad = (button_area.width - total) / 2;
             let install_x = button_area.x + left_pad + prefix;
@@ -339,11 +360,6 @@ mod tests {
 
     #[test]
     fn the_accept_and_skip_keys_decide_the_dialog() {
-        assert!(!dialog().selected, "Skip is focused by default");
-        assert!(matches!(
-            dialog().handle_key(key(KeyCode::Enter)),
-            DialogResult::Cancel
-        ));
         assert!(matches!(
             dialog().handle_key(key(KeyCode::Char('y'))),
             DialogResult::Submit(true)
@@ -356,7 +372,6 @@ mod tests {
         }
         let mut dialog = dialog();
         dialog.handle_key(key(KeyCode::Tab));
-        assert!(dialog.selected);
         assert!(matches!(
             dialog.handle_key(key(KeyCode::Enter)),
             DialogResult::Submit(true)
@@ -365,13 +380,7 @@ mod tests {
 
     #[test]
     fn answers_count_only_after_the_dialog_has_been_open_for_a_moment() {
-        let answers = [
-            KeyCode::Enter,
-            KeyCode::Esc,
-            KeyCode::Char('y'),
-            KeyCode::Char('n'),
-        ];
-        for code in answers {
+        for code in [KeyCode::Esc, KeyCode::Char('y'), KeyCode::Char('n')] {
             let mut dialog = dialog();
             let opened = Instant::now();
             dialog.ready_at = opened + ANSWER_DELAY;
@@ -394,20 +403,20 @@ mod tests {
     }
 
     #[test]
-    fn a_held_enter_is_ignored_until_it_is_let_go() {
+    fn an_enter_held_since_the_form_never_answers() {
         let mut dialog = dialog();
         let mut now = Instant::now();
-        dialog.ready_at = now + ANSWER_DELAY;
-        // The press, the wait before the first repeat, then the repeats.
-        for gap in [500, 500].into_iter().chain([30; 60]) {
+        // A late first repeat, repeats slower than the delay, then fast ones.
+        for gap in [2000, 1800, 1800].into_iter().chain([30; 60]) {
             now += Duration::from_millis(gap);
             assert!(matches!(
                 dialog.handle_key_at(key(KeyCode::Enter), now),
                 DialogResult::Continue
             ));
         }
+        dialog.handle_key_at(key(KeyCode::Right), now);
         assert!(matches!(
-            dialog.handle_key_at(key(KeyCode::Enter), now + ANSWER_DELAY),
+            dialog.handle_key_at(key(KeyCode::Enter), now),
             DialogResult::Cancel
         ));
     }
@@ -465,10 +474,10 @@ mod tests {
         dialog.skip_button_area = Rect::new(20, 5, 11, 1);
         assert!(dialog.handle_hover(3, 5));
         assert_eq!(dialog.hover.current(), Some(dialog.install_button_area));
-        assert!(!dialog.selected);
+        assert_eq!(dialog.selected, None);
         assert!(dialog.handle_hover(21, 5));
         assert_eq!(dialog.hover.current(), Some(dialog.skip_button_area));
-        assert!(!dialog.selected, "hover must not flip the selection");
+        assert_eq!(dialog.selected, None, "hover must not pick a button");
     }
 
     #[test]

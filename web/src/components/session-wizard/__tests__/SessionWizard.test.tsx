@@ -319,11 +319,12 @@ describe("SessionWizard companion extension offer", () => {
   });
 
   it.each([
-    ["Install", "Companion extension not installed: the Daemon did not confirm it"],
-    ["Skip", "Companion extension not saved: the Daemon did not confirm it"],
-  ])("says so and still creates the session when the answer to %s is lost", async (name, text) => {
+    ["Install", {}, "Companion extension install not confirmed. It may still finish, so this session may not have it."],
+    ["Install", { message: "a file is in the way" }, "Companion extension not installed: a file is in the way"],
+    ["Skip", {}, "Companion extension not saved: the Daemon did not confirm it"],
+  ])("says what became of %s when it fails with %o, and still creates the session", async (name, failure, text) => {
     vi.mocked(fetchAgentExtensionOffer).mockResolvedValueOnce({ ok: true, offer });
-    vi.mocked(decideAgentExtension).mockResolvedValueOnce({ ok: false });
+    vi.mocked(decideAgentExtension).mockResolvedValueOnce({ ok: false, ...failure });
     const error = vi.fn();
     toastBus.handler = { push: vi.fn(), error, info: vi.fn(), openLink: vi.fn() };
     onTestFinished(() => {
