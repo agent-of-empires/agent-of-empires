@@ -173,7 +173,16 @@ pub(crate) async fn project_sessions(
                 .collect(),
         )
         .await;
-    let pinned_executions = state.acp_supervisor.pinned_executions().await;
+    let pinned_executions = state
+        .acp_supervisor
+        .pinned_executions(
+            scoped_instances
+                .iter()
+                .filter(|inst| inst.is_structured())
+                .map(|inst| inst.id.clone())
+                .collect(),
+        )
+        .await;
 
     // Overlay custom-agent ACP and fork capability; built-ins were resolved in
     // the constructor. Distinct `(profile, project_path)` pairs resolve once via

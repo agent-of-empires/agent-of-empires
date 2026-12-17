@@ -1298,6 +1298,22 @@ impl<S: BroadcastSink> Drain<S> {
         });
 
         self.refuse_if_dismissed(&config).await;
+        // A neutral boot runs the adapter without the plugin's proxy, so it runs core's fields.
+        let raw = match &config.degraded {
+            Some(_) => {
+                let (agent, profile, project) = (
+                    config.agent_key.clone(),
+                    config.source_profile.clone(),
+                    config.config_path.clone(),
+                );
+                tokio::task::spawn_blocking(move || {
+                    super::launch::core_execution(&agent, profile.as_deref(), &project)
+                })
+                .await
+                .ok()
+            }
+            None => None,
+        };
         let mut respawn_pin = None;
         let refused = {
             let mut guard = self.workers.lock().await;
@@ -1320,6 +1336,9 @@ impl<S: BroadcastSink> Drain<S> {
                         if let WorkerKind::Runner { spawn_config } = &mut handle.kind {
                             spawn_config.proxy.clone_from(&config.proxy);
                             spawn_config.degraded.clone_from(&config.degraded);
+                        }
+                        if let (Some(pin), Some(raw)) = (handle.pinned.as_mut(), raw) {
+                            pin.execution = raw;
                         }
                         respawn_pin = handle.pinned.as_ref().map(|pin| pin.execution.clone());
                         None
