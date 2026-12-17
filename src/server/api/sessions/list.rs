@@ -234,7 +234,6 @@ pub(crate) async fn project_sessions(
             };
             resp.agent_profile =
                 crate::acp::agent_profiles::to_wire(&profile, profile.probe_fullscreen(&probes));
-            resp.claude_fullscreen = inst.tool == "claude" && resp.agent_profile.fullscreen;
         } else if crate::acp::agent_profiles::resolve_undeclared(agent_key).is_none() {
             // A terminal row's tool a plugin declares: a custom agent of that name shadows it.
             let (session_cfg, _) =
@@ -247,7 +246,6 @@ pub(crate) async fn project_sessions(
             );
             resp.agent_profile =
                 crate::acp::agent_profiles::to_wire(&profile, profile.probe_fullscreen(&probes));
-            resp.claude_fullscreen = inst.tool == "claude" && resp.agent_profile.fullscreen;
         }
         // Only a terminal session that could switch needs the setting resolved.
         if resp.acp_capable && !inst.is_structured() {
@@ -1531,7 +1529,6 @@ mod workspace_ordering_tests {
             structured_view_off: false,
             keeps_context: false,
             agent_profile: Default::default(),
-            claude_fullscreen: false,
             workspace_repos: Vec::new(),
             workspace_dir: None,
             workspace_branch: None,
