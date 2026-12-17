@@ -2426,6 +2426,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_resolve_tool_name() {
         let cases = [
             ("claude", Some("claude")),
