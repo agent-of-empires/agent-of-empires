@@ -4865,7 +4865,7 @@ mod tests {
     fn native_input_refuses_contended_lifecycle_and_storage_locks() -> Result<()> {
         let temp = tempdir()?;
         let _home = setup_test_home(temp.path());
-        let storage = Storage::open_reference("default")?;
+        let storage = Storage::new_unwatched("default")?;
         let row = Instance::new("native input", "/tmp");
         storage.update(|rows, _| {
             rows.push(row.clone());
