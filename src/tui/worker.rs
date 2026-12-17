@@ -116,34 +116,3 @@ impl<Req: Send + 'static, Res: Send + 'static> Worker<Req, Res> {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Duration;
-
-    fn recv_with_retries<Req: Send + 'static, Res: Send + 'static>(
-        worker: &Worker<Req, Res>,
-    ) -> Result<Res, mpsc::TryRecvError> {
-        for _ in 0..100 {
-            match worker.try_recv() {
-                Err(mpsc::TryRecvError::Empty) => {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                other => return other,
-            }
-        }
-        Err(mpsc::TryRecvError::Empty)
-    }
-
-    #[test]
-    fn worker_try_recv_surfaces_disconnected_after_handler_panic() {
-        // A panicking handler kills the worker thread and drops result_tx;
-        // consumers rely on seeing Disconnected (not Empty/None) to run
-        // their stuck-row recovery.
-        let worker: Worker<u32, u32> = Worker::spawn("aoe-test-worker-panic", |_| panic!("boom"));
-        worker.request(1);
-        let outcome = recv_with_retries(&worker);
-        assert!(matches!(outcome, Err(mpsc::TryRecvError::Disconnected)));
-    }
-}

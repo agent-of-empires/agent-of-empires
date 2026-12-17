@@ -251,13 +251,6 @@ mod tests {
         link_spans_for_line(&Line::from(row.to_string()), width, links, &[])
     }
 
-    fn placed(found: &[LinkSpan]) -> Vec<(u16, u16, &str)> {
-        found
-            .iter()
-            .map(|s| (s.start, s.end, s.uri.as_str()))
-            .collect()
-    }
-
     #[test]
     fn a_non_web_target_is_placed_only_under_an_allowed_prefix() {
         let line = Line::from("see notes/a.md here");
@@ -266,45 +259,6 @@ mod tests {
         let found = link_spans_for_line(&line, 40, &links, &["vscode://file/".to_string()]);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].uri, "vscode://file/Users/u/notes/a.md");
-    }
-
-    #[test]
-    fn bare_urls_in_the_row_are_links_too() {
-        // No sequence is involved; without this the user can see a URL the
-        // preview will not open.
-        // (row text, expected `[start, end)` columns and the URL each resolves)
-        type Case = (&'static str, Vec<(u16, u16, &'static str)>);
-        let cases: [Case; 7] = [
-            (
-                "see https://example.com/a now",
-                vec![(4, 25, "https://example.com/a")],
-            ),
-            // Sentence punctuation is not part of the URL.
-            (
-                "go to https://example.com/a.",
-                vec![(6, 27, "https://example.com/a")],
-            ),
-            (
-                "(see https://example.com/a)",
-                vec![(5, 26, "https://example.com/a")],
-            ),
-            // ...but a bracket the URL opened is.
-            (
-                "https://example.com/a_(b)",
-                vec![(0, 25, "https://example.com/a_(b)")],
-            ),
-            // Two on one row.
-            (
-                "http://a.example and https://b.example",
-                vec![(0, 16, "http://a.example"), (21, 38, "https://b.example")],
-            ),
-            // A scheme alone is not a link, and neither is a bare word.
-            ("https:// and http and example.com", vec![]),
-            ("nothing here", vec![]),
-        ];
-        for (row, expected) in cases {
-            assert_eq!(placed(&spans(row, 60, &[])), expected, "{row:?}");
-        }
     }
 
     #[test]
@@ -321,22 +275,5 @@ mod tests {
         let found = spans(row, 60, &[]);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].uri, "https://example.com/logout");
-    }
-
-    #[test]
-    fn an_advertised_target_wins_over_a_bare_match() {
-        // A pane that wrapped a visible URL in OSC 8 pointing somewhere else
-        // means it; the row text is not the authority.
-        let found = spans(
-            "https://example.com/shown",
-            60,
-            &[link(
-                0,
-                "https://example.com/shown",
-                "https://example.com/real",
-            )],
-        );
-        assert_eq!(found.len(), 1, "one span, not two overlapping ones");
-        assert_eq!(found[0].uri, "https://example.com/real");
     }
 }

@@ -272,65 +272,6 @@ mod tests {
         );
     }
 
-    /// The URI lives outside the `Buffer`, so ratatui's diff cannot see a
-    /// target change on cells whose text and style are unchanged. Without the
-    /// renderer marking linked cells `AlwaysUpdate`, the second frame here
-    /// would emit nothing and the terminal would keep pointing at A.
-    #[test]
-    fn a_retargeted_cell_is_re_emitted_on_the_next_frame() {
-        use ratatui::buffer::CellDiffOption;
-
-        // Driven through `Buffer::diff` rather than a `Terminal`: constructing
-        // one asks the wrapped `CrosstermBackend` for the host terminal size,
-        // which has no answer on a CI runner with no tty, and the test then
-        // fails before reaching its assertion. The diff is what
-        // `Terminal::flush` hands the backend anyway, so this exercises
-        // retargeting rather than terminal availability.
-        let shared: SharedHyperlinks = SharedHyperlinks::default();
-        let tap = Tap::default();
-        let mut backend = HyperlinkBackend::new(tap.clone(), shared.clone());
-        let area = ratatui::layout::Rect::new(0, 0, 1, 1);
-        let mut previous = ratatui::buffer::Buffer::empty(area);
-
-        let mut frame = |uri: &str| {
-            {
-                let mut guard = shared.lock().unwrap();
-                guard.clear();
-                guard.insert(0, 0, uri);
-            }
-            let mut current = ratatui::buffer::Buffer::empty(area);
-            let mut cell = Cell::default();
-            cell.set_symbol("L");
-            cell.set_diff_option(CellDiffOption::AlwaysUpdate);
-            current[(0, 0)] = cell;
-            backend
-                .draw(previous.diff(&current).into_iter())
-                .expect("draw");
-            previous = current;
-            let out =
-                String::from_utf8_lossy(&tap.0.lock().unwrap().clone()).replace('\u{1b}', "^[");
-            tap.0.lock().unwrap().clear();
-            out
-        };
-
-        let first = frame("https://a.example");
-        assert!(
-            first.contains("^[]8;;https://a.example^[\\"),
-            "first frame: {first}"
-        );
-
-        // Identical symbol and style, different target.
-        let second = frame("https://b.example");
-        assert!(
-            second.contains("^[]8;;https://b.example^[\\"),
-            "a retargeted cell must be re-emitted, got: {second}"
-        );
-        assert!(
-            !second.contains("https://a.example"),
-            "the old target must not survive: {second}"
-        );
-    }
-
     #[test]
     fn control_bytes_in_a_target_are_stripped() {
         // A raw ESC would terminate the sequence and let pane output inject

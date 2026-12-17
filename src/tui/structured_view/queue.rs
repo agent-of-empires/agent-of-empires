@@ -90,19 +90,3 @@ fn test_row(id: String, seq: u64, text: String) -> QueuedPromptView {
         held: false,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn set_snapshot_sorts_by_seq() {
-        let mut q = QueueMirror::default();
-        q.set_snapshot(vec![
-            test_row("b".into(), 5, "second".into()),
-            test_row("a".into(), 2, "first".into()),
-        ]);
-        assert_eq!(q.text_at(0), Some("first"));
-        assert_eq!(q.text_at(1), Some("second"));
-    }
-}

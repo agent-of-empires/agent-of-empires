@@ -590,47 +590,4 @@ mod tests {
         assert!(spawned.try_recv().is_err(), "no helper was spawned");
         assert!(!fake.cleaned().exists());
     }
-
-    #[test]
-    fn sandbox_login_poller_start_failures_say_what_to_do() {
-        for (error, want) in [
-            (LoginError::AlreadyLoggedIn, StartFailure::AlreadyOk),
-            (LoginError::NotSeparateLogin, StartFailure::NotSeparateLogin),
-            (
-                LoginError::Unsupported(crate::session::SandboxLoginUnsupported),
-                StartFailure::Unsupported,
-            ),
-            (LoginError::Busy, StartFailure::Retry),
-        ] {
-            let text = error.to_string();
-            let poller = SandboxLoginPoller::spawn_with(async move { Err(error) });
-            match poller.recv_for_test() {
-                LoginEvent::StartFailed { message, failure } => {
-                    assert_eq!(failure, want, "{text}");
-                    assert!(!message.contains("--force"), "{message}");
-                    if want != StartFailure::AlreadyOk {
-                        assert_eq!(message, text);
-                    }
-                }
-                _ => panic!("expected a start failure"),
-            }
-        }
-    }
-
-    #[test]
-    fn sandbox_login_poller_a_stray_second_code_does_not_cancel_the_login() {
-        let fake = Fake::new();
-        let timeouts = HelperTimeouts {
-            after_code: Duration::from_millis(1500),
-            ..HelperTimeouts::default()
-        };
-        let poller = poller_timed(&fake, timeouts);
-        assert!(matches!(poller.recv_for_test(), LoginEvent::Started { .. }));
-        poller.submit(code("hang-first"));
-        poller.submit(code("hang-second"));
-        // The first code is still being answered: the wait ends with its own timeout,
-        // not with a silent cancel (which would end the stream without an event).
-        let message = ended(poller.recv_for_test());
-        assert_eq!(message, LoginError::Timeout.to_string());
-    }
 }

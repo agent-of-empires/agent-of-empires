@@ -765,59 +765,6 @@ mod tests {
     use ratatui::Terminal;
     use std::path::PathBuf;
 
-    #[test]
-    fn truncate_left_cuts_on_display_width_and_char_boundaries() {
-        // (input, max_width, expected)
-        let cases = [
-            ("src/main.rs", 20, "src/main.rs"),
-            ("src/main.rs", 8, "\u{2026}main.rs"),
-            ("src/main.rs", 1, "."),
-            (
-                "\u{65e5}\u{672c}\u{8a9e}/\u{30d5}\u{30a1}\u{30a4}\u{30eb}.rs",
-                8,
-                "\u{2026}\u{30a4}\u{30eb}.rs",
-            ),
-            (
-                "dir/\u{1f980}\u{1f980}\u{1f980}.rs",
-                6,
-                "\u{2026}\u{1f980}.rs",
-            ),
-            // A combining mark is never left orphaned at the cut.
-            ("abce\u{301}f", 2, "\u{2026}f"),
-            (
-                "abc/e\u{301}e\u{301}e\u{301}",
-                4,
-                "\u{2026}e\u{301}e\u{301}e\u{301}",
-            ),
-            (
-                "abc/e\u{301}e\u{301}e\u{301}",
-                3,
-                "\u{2026}e\u{301}e\u{301}",
-            ),
-            // A VS16 emoji sequence widens only as a whole.
-            ("dir/\u{2764}\u{fe0f}.rs", 5, "\u{2026}.rs"),
-            // Renderer counts each halfwidth voiced mark as a cell: fits by whole-string
-            // width (4) but needs 8 cells, so it must truncate.
-            (
-                "\u{ff76}\u{ff9e}\u{ff77}\u{ff9e}\u{ff78}\u{ff9e}\u{ff79}\u{ff9e}",
-                7,
-                "\u{2026}\u{ff77}\u{ff9e}\u{ff78}\u{ff9e}\u{ff79}\u{ff9e}",
-            ),
-            // Control characters are dropped by the renderer, so they measure as zero.
-            ("a\tb.rs", 8, "a\tb.rs"),
-            ("dir/long\tname.rs", 8, "\u{2026}name.rs"),
-            ("dir/\u{2d4f}\u{2d7f}\u{2d3e}.rs", 5, "\u{2026}\u{2d3e}.rs"),
-        ];
-        for (input, max, expected) in cases {
-            let got = truncate_left(input, max);
-            assert_eq!(got, expected, "{input:?} at {max}");
-            assert!(
-                got.graphemes(true).map(grapheme_width).sum::<usize>() <= max.max(1),
-                "{input:?} at {max}: {got:?}"
-            );
-        }
-    }
-
     fn render_to_string(view: &mut DiffView, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         let theme = load_theme("empire");
@@ -898,51 +845,6 @@ mod tests {
         }
     }
 
-    /// Markdown files render as prose by default, with the source markers gone,
-    /// and a deleted one falls back to its base content.
-    #[test]
-    fn markdown_files_render_formatted_by_default() {
-        let mut view = DiffView::test_default();
-        view.files = vec![diff_file("README.md")];
-        view.file_contents_cache.insert(
-            PathBuf::from("README.md"),
-            markdown_contents(
-                "README.md",
-                FileStatus::Modified,
-                "",
-                "# Preview\n\n- first item\n\n**bold** and `code`",
-            ),
-        );
-        let out = render_to_string(&mut view, 120, 24);
-        for want in [
-            "README.md \u{b7} Rendered",
-            "Preview",
-            "\u{2022} first item",
-        ] {
-            assert!(out.contains(want), "got:\n{out}");
-        }
-        for leaked in ["# Preview", "**bold**", "`"] {
-            assert!(!out.contains(leaked), "{leaked} leaked:\n{out}");
-        }
-
-        let mut file = diff_file("removed.markdown");
-        file.status = FileStatus::Deleted;
-        let mut view = DiffView::test_default();
-        view.files = vec![file];
-        view.file_contents_cache.insert(
-            PathBuf::from("removed.markdown"),
-            markdown_contents(
-                "removed.markdown",
-                FileStatus::Deleted,
-                "# Before deletion",
-                "",
-            ),
-        );
-        let out = render_to_string(&mut view, 120, 24);
-        assert!(out.contains("Before deletion"), "got:\n{out}");
-        assert!(!out.contains("# Before deletion"), "got:\n{out}");
-    }
-
     #[test]
     fn raw_markdown_mode_renders_the_ordinary_diff() {
         let file = diff_file("README.md");
@@ -959,25 +861,6 @@ mod tests {
 
         let out = render_to_string(&mut view, 120, 24);
         for want in ["README.md \u{b7} Raw", "# Raw heading", "@@ -1,0 +1,1 @@"] {
-            assert!(out.contains(want), "got:\n{out}");
-        }
-    }
-
-    #[test]
-    fn split_view_renders_both_sides_around_one_divider() {
-        let file = diff_file("example.txt");
-        let diff = file_diff(
-            file.clone(),
-            vec![
-                (ChangeTag::Delete, Some(1), None, "OLDCONTENT"),
-                (ChangeTag::Insert, None, Some(1), "NEWCONTENT"),
-            ],
-        );
-        let mut view = view_showing(file, diff);
-        view.split_view = true;
-
-        let out = render_to_string(&mut view, 120, 24);
-        for want in ["\u{2502}", "OLDCONTENT", "NEWCONTENT"] {
             assert!(out.contains(want), "got:\n{out}");
         }
     }

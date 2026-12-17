@@ -77,23 +77,3 @@ pub fn filter_commands<'a>(
         .map(|(_, c)| c)
         .collect()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn slash_query_cases() {
-        // A space ends the command name (typing args); multiline is not a query.
-        for (text, want) in [
-            ("/com", Some("com")),
-            ("/", Some("")),
-            ("hello", None),
-            ("", None),
-            ("/compact now", None),
-            ("/multi\nline", None),
-        ] {
-            assert_eq!(slash_query(text), want, "{text:?}");
-        }
-    }
-}

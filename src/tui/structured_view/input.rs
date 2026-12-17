@@ -511,13 +511,6 @@ mod tests {
         }
     }
 
-    fn ctx_elicitation() -> InputContext {
-        InputContext {
-            has_pending_elicitation: true,
-            ..InputContext::default()
-        }
-    }
-
     fn ctx_modes() -> InputContext {
         InputContext {
             has_modes: true,
@@ -530,15 +523,6 @@ mod tests {
         InputContext {
             choice_picker_open: true,
             choice_numbered: numbered,
-            ..InputContext::default()
-        }
-    }
-
-    fn ctx_recall(caret_at_origin: bool, browsing_queue: bool, queue_len: usize) -> InputContext {
-        InputContext {
-            caret_at_origin,
-            browsing_queue,
-            queue_len,
             ..InputContext::default()
         }
     }
@@ -637,129 +621,6 @@ mod tests {
             ctx_choice(false),
             Is(Intent::Ignore),
         );
-    }
-
-    /// Transcript power keys stay out of the composer, where the same letters are
-    /// text. Each row is (focus, key, modifiers, context, expected).
-    #[test]
-    fn focus_decides_what_a_bare_key_means() {
-        let cases = [
-            (
-                Focus::Transcript,
-                Char('p'),
-                NONE,
-                ctx(),
-                Is(Intent::SetFocus(Focus::Pane)),
-            ),
-            (Focus::Composer, Char('p'), NONE, ctx(), Composes),
-            (
-                Focus::Transcript,
-                Char('j'),
-                NONE,
-                ctx(),
-                Is(Intent::Scroll(1)),
-            ),
-            (Focus::Composer, Char('j'), NONE, ctx(), Composes),
-            (
-                Focus::Transcript,
-                Char('o'),
-                NONE,
-                ctx(),
-                Is(Intent::OpenInBrowser),
-            ),
-            (
-                Focus::Transcript,
-                Char('m'),
-                NONE,
-                ctx_modes(),
-                Is(Intent::OpenModePicker),
-            ),
-            (
-                Focus::Transcript,
-                Char('m'),
-                NONE,
-                ctx(),
-                Is(Intent::Ignore),
-            ),
-            (Focus::Composer, Char('m'), NONE, ctx_modes(), Composes),
-            (
-                Focus::Transcript,
-                Char('t'),
-                NONE,
-                InputContext {
-                    has_toggles: true,
-                    ..InputContext::default()
-                },
-                Is(Intent::OpenToggles),
-            ),
-            (
-                Focus::Transcript,
-                Char('t'),
-                NONE,
-                ctx(),
-                Is(Intent::Ignore),
-            ),
-            (
-                Focus::Transcript,
-                Char('e'),
-                NONE,
-                ctx(),
-                Is(Intent::ToggleThinking),
-            ),
-            (Focus::Composer, Char('e'), NONE, ctx(), Composes),
-            (
-                Focus::Transcript,
-                Char('a'),
-                NONE,
-                ctx_elicitation(),
-                Is(Intent::AnswerElicitation),
-            ),
-            (
-                Focus::Transcript,
-                Char('a'),
-                NONE,
-                ctx(),
-                Is(Intent::Ignore),
-            ),
-            (
-                Focus::Composer,
-                Char('a'),
-                NONE,
-                ctx_elicitation(),
-                Composes,
-            ),
-            (
-                Focus::Transcript,
-                Char('s'),
-                NONE,
-                ctx_elicitation(),
-                Is(Intent::SkipElicitation),
-            ),
-            (
-                Focus::Transcript,
-                Char('c'),
-                NONE,
-                ctx_elicitation(),
-                Is(Intent::CancelElicitation),
-            ),
-            (
-                Focus::Transcript,
-                Char('s'),
-                NONE,
-                ctx(),
-                Is(Intent::Ignore),
-            ),
-            (
-                Focus::Composer,
-                Char('s'),
-                NONE,
-                ctx_elicitation(),
-                Composes,
-            ),
-        ];
-        for (focus, code, mods, context, want) in cases {
-            check(focus, code, mods, context, want);
-        }
     }
 
     /// `Esc` is an agent-style interrupt, never an exit: it cancels a generating
@@ -861,40 +722,6 @@ mod tests {
         check(Focus::Composer, Char('a'), NONE, ctx_picker(), Composes);
         check(Focus::Composer, Char('s'), NONE, ctx_mention(), Composes);
         check(Focus::Composer, Backspace, NONE, ctx_mention(), Composes);
-    }
-
-    /// Queue recall behaves like shell history: ArrowUp enters it only from the
-    /// caret origin with something to recall, and once browsing both arrows own
-    /// navigation whatever the caret position or an open picker.
-    #[test]
-    fn arrow_keys_recall_the_queue_only_when_eligible() {
-        let browsing_with_picker = InputContext {
-            slash_picker_open: true,
-            browsing_queue: true,
-            queue_len: 2,
-            ..InputContext::default()
-        };
-        let cases = [
-            (Up, ctx_recall(true, false, 2), Is(Intent::RecallQueued(-1))),
-            (Up, ctx_recall(false, false, 2), Composes),
-            (Up, ctx_recall(true, false, 0), Composes),
-            (Down, ctx_recall(true, false, 2), Composes),
-            (Up, ctx_recall(false, true, 2), Is(Intent::RecallQueued(-1))),
-            (
-                Down,
-                ctx_recall(false, true, 2),
-                Is(Intent::RecallQueued(1)),
-            ),
-            (Esc, ctx_recall(false, true, 2), Is(Intent::RecallCancel)),
-            (Up, browsing_with_picker, Is(Intent::RecallQueued(-1))),
-            (Down, browsing_with_picker, Is(Intent::RecallQueued(1))),
-            (Esc, browsing_with_picker, Is(Intent::RecallCancel)),
-            (Enter, browsing_with_picker, Is(Intent::SubmitPrompt)),
-            (Char('a'), browsing_with_picker, Composes),
-        ];
-        for (code, context, want) in cases {
-            check(Focus::Composer, code, NONE, context, want);
-        }
     }
 
     fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {

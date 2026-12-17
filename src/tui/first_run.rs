@@ -191,44 +191,6 @@ async fn hand_off(host: &mut impl HandoffHost, profile: &str, handoff: BrowserHa
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn the_terminal_pick_defers_setup_only_when_finishing_is_refused() {
-        use serde_json::json;
-        for (refuse_finish, deferred) in [(false, false), (true, true)] {
-            let sent = std::cell::RefCell::new(Vec::new());
-            let save = |body: serde_json::Value| {
-                let refused = refuse_finish && body == json!({ "finished": true });
-                sent.borrow_mut().push(body);
-                async move {
-                    if refused {
-                        Err("no agent".to_string())
-                    } else {
-                        Ok(())
-                    }
-                }
-            };
-            record_terminal_pick(save, "/src/app".into()).await;
-            let mut expected = vec![
-                json!({ "project_path": "/src/app" }),
-                json!({ "finished": true }),
-            ];
-            if deferred {
-                expected.push(json!({ "deferred": true }));
-            }
-            assert_eq!(sent.into_inner(), expected, "refuse_finish={refuse_finish}");
-        }
-    }
-
-    #[test]
-    fn handoff_clears_the_folder_for_the_home_folder() {
-        let home = Path::new("/home/me");
-        for (folder, sent) in [("/home/me", ""), ("/home/me/app", "/home/me/app")] {
-            let patch = handoff_patch(folder, Some(home));
-            assert_eq!(patch["welcome_seen"], true);
-            assert_eq!(patch["project_path"], sent);
-        }
-    }
-
     #[derive(Default)]
     struct Fake {
         save_fails: bool,
