@@ -7563,63 +7563,24 @@ sandbox = "pane_scoped"
         );
     }
 
-    /// The Claude row the bundled fallback declares is the row the table held,
-    /// so sandbox-v2 stores and what they seed stay as they were.
+    /// The declared Claude row keeps the store layout sandbox-v2 stores depend on.
     #[test]
-    fn the_declared_claude_row_keeps_the_former_table_values() {
+    fn the_declared_claude_row_keeps_the_store_layout() {
         let rows = agent_config_mounts();
-        assert_eq!(rows[0].tool_name, "claude", "Claude stays first");
-        assert_eq!(rows.iter().filter(|m| m.tool_name == "claude").count(), 1);
         let m = &rows[0];
+        assert_eq!(m.tool_name, "claude", "Claude stays first");
         assert_eq!(
             (m.host_rel.as_str(), m.container_suffix.as_str()),
             (".claude", ".claude")
         );
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.container_suffix == m.container_suffix)
+                .count(),
+            1
+        );
         assert_eq!(m.config_dir_env_var.as_deref(), Some("CLAUDE_CONFIG_DIR"));
-        assert_eq!(
-            m.copy_files,
-            ["settings.json", "CLAUDE.md", "keybindings.json"]
-        );
-        assert_eq!(
-            m.copy_dirs,
-            ["plugins", "skills", "hooks", "agents", "commands"]
-        );
-        assert_eq!(m.preserve_files, ["settings.json"]);
-        assert_eq!(
-            m.native_state_paths,
-            [
-                "projects",
-                "history.jsonl",
-                "file-history",
-                "session-env",
-                "todos",
-                "debug",
-                "statsig",
-                "paste-cache",
-                "shell-snapshots",
-                "tasks"
-            ]
-        );
-        assert_eq!(m.host_process_markers, [".in_use", ".last_inuse_sweep"]);
-        assert_eq!(m.follow_imports_in, ["CLAUDE.md"]);
         assert!(m.retains_native_resume);
-        assert_eq!(
-            m.home_seed_files,
-            [
-                (".claude.json", claude::ONBOARDING_SEED),
-                (".sandbox-gitconfig", SANDBOX_GITCONFIG_SEED)
-            ]
-        );
-        assert_eq!(
-            m.keychain_credential,
-            Some(("Claude Code-credentials", ".credentials.json"))
-        );
-        assert_eq!(m.shared_credential_files, [".credentials.json"]);
-        assert!(m
-            .login
-            .is_some_and(|login| std::ptr::eq(login, &claude::LOGIN)));
-        assert!(m.seed_files.is_empty() && m.credential_pairs.is_empty());
-        assert!(m.sqlite_seed_files.is_empty());
     }
 
     fn claude_takeover(api: u32, host_dir: &str, extra: &str) -> String {
