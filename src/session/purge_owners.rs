@@ -760,7 +760,7 @@ pub(crate) fn upcast_journal(
 pub(crate) fn restore_from_complete_backup(
     source: &Path,
     _transaction: &crate::daemon::lifecycle::Transaction,
-    _serve: &crate::cli::serve::ServeLock,
+    _serve: &crate::daemon::serve_lock::ServeLock,
 ) -> Result<()> {
     let parent = source.parent().context("Backup needs a parent directory")?;
     let parent = if parent.as_os_str().is_empty() {
@@ -1304,7 +1304,8 @@ mod tests {
                     "read_only": false, "remote": false, "tunnel_name": null, "tunnel_url": null,
                     "no_tailscale": true,
                 });
-                let _: crate::cli::serve::ServeLaunch = serde_json::from_value(launch.clone())?;
+                let _: crate::daemon::serve_launch::ServeLaunch =
+                    serde_json::from_value(launch.clone())?;
                 let launch_bytes = serde_json::to_vec_pretty(&launch)?;
                 for name in ["serve.launch", "serve.rollback.launch"] {
                     std::fs::write(root.join(name), &launch_bytes)?;
@@ -1710,7 +1711,7 @@ mod tests {
         let transaction = crate::daemon::lifecycle::Transaction::acquire_blocking_for(
             std::time::Duration::from_secs(1),
         )?;
-        let serve = crate::cli::serve::try_lock_serve()?.unwrap();
+        let serve = crate::daemon::serve_lock::try_lock_serve()?.unwrap();
         let corrupt_bytes = b"retained corrupt purge evidence";
         for corrupt in [false, true] {
             if corrupt {
@@ -1727,7 +1728,7 @@ mod tests {
                 let incomplete_path = home.path().join("incomplete-purge-backup.json");
                 std::fs::write(&incomplete_path, serde_json::to_vec(&incomplete)?)?;
                 assert!(
-                    crate::cli::serve::with_inactive_serve_state(
+                    crate::daemon::serve_lock::with_inactive_serve_state(
                         &transaction,
                         Some(&serve),
                         |serve| {
@@ -1744,9 +1745,11 @@ mod tests {
                 }
                 assert_eq!(std::fs::read(checkout.join("sentinel"))?, b"retained");
             }
-            crate::cli::serve::with_inactive_serve_state(&transaction, Some(&serve), |serve| {
-                restore_from_complete_backup(&backup, &transaction, serve)
-            })?;
+            crate::daemon::serve_lock::with_inactive_serve_state(
+                &transaction,
+                Some(&serve),
+                |serve| restore_from_complete_backup(&backup, &transaction, serve),
+            )?;
             assert_eq!(std::fs::read(&target)?, original);
             let plans = recovery_plans()?;
             assert_eq!(plans.len(), 1);
@@ -1755,7 +1758,7 @@ mod tests {
             assert_eq!(request.instance.project_path, row.project_path);
             assert!(request.keep_scratch);
             assert_eq!(protection(&store, None)?.len(), 1);
-            assert!(crate::cli::serve::with_inactive_serve_state(
+            assert!(crate::daemon::serve_lock::with_inactive_serve_state(
                 &transaction,
                 Some(&serve),
                 |serve| { restore_from_complete_backup(&backup, &transaction, serve) }
