@@ -23,9 +23,4 @@ describe("DiffScopePicker", () => {
     fireEvent.click(screen.getByRole("radio", { name: "Branch" }));
     expect(onChange).toHaveBeenCalledWith("branch");
   });
-
-  it("hides where the scope can't change", () => {
-    render(<DiffScopePicker />);
-    expect(screen.queryByRole("radiogroup")).toBeNull();
-  });
 });

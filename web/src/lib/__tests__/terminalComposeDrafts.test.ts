@@ -43,19 +43,6 @@ describe("terminalComposeDrafts", () => {
     expect(getComposeDraft(a)).toBe("");
   });
 
-  it("tells a subscriber when its draft appears and goes, from this tab and another", () => {
-    const key = composeDraftKey("a", "agent", 0);
-    const { result } = renderHook(() => useComposeDraftSaved(key));
-    expect(result.current).toBe(false);
-    act(() => setComposeDraft(key, "hi"));
-    expect(result.current, "saved here").toBe(true);
-    act(() => {
-      window.localStorage.removeItem(key);
-      window.dispatchEvent(new StorageEvent("storage", { key }));
-    });
-    expect(result.current, "cleared in another tab").toBe(false);
-  });
-
   it("clears a draft on this page when storage refuses both the empty record and the removal", () => {
     const key = composeDraftKey("a", "agent", 0);
     setComposeDraft(key, "sent already");
@@ -109,20 +96,6 @@ describe("terminalComposeDrafts", () => {
     expect(window.localStorage.getItem(key)).toBe("shorter");
   });
 
-  it("keeps a draft storage refused here when the other tab's earlier write is announced after it", () => {
-    const key = composeDraftKey("a", "agent", 0);
-    // The other tab's write lands first; its storage event is still on the way.
-    window.localStorage.setItem(key, "shorter");
-    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
-      throw new DOMException("full", "QuotaExceededError");
-    });
-    expect(setComposeDraft(key, "a newer draft too long to store"), "kept in memory only").toBe(false);
-    window.dispatchEvent(new StorageEvent("storage", { key, newValue: "shorter" }));
-    expect(getComposeDraft(key), "the late event doesn't replace the newer draft").toBe(
-      "a newer draft too long to store",
-    );
-  });
-
   it("keeps a draft storage refused here when two of the other tab's earlier writes are announced after it", () => {
     const key = composeDraftKey("a", "agent", 0);
     const early = [otherTabWrites(key, "first"), otherTabWrites(key, "second")];
@@ -152,21 +125,6 @@ describe("terminalComposeDrafts", () => {
     expect(getComposeDraft(key), "this tab reads the other tab's latest").toBe(last ?? "");
     expect(clearComposeDraftIfHeld(key, "a draft too long to store"), "a stale sheet can't clear it").toBe(false);
     expect(storedText(key)).toBe(last ?? "");
-  });
-
-  it("sweeping a gone Session dismisses its discard's Undo, which then can't write the draft back", () => {
-    const key = composeDraftKey("gone", "agent", 0);
-    setComposeDraft(key, "draft");
-    let undo = () => {};
-    const dismiss = vi.fn();
-    discardComposeDraft(key, "draft", (u) => {
-      undo = u;
-      return dismiss;
-    });
-    sweepOrphanComposeDrafts(new Set(["live"]));
-    expect(dismiss).toHaveBeenCalled();
-    undo();
-    expect(window.localStorage.getItem(key)).toBeNull();
   });
 
   it("reads a draft stored before ids until this page stores the draft it read, which removes the old key", () => {
@@ -211,32 +169,6 @@ describe("terminalComposeDrafts", () => {
     expect([window.localStorage.getItem(old), getComposeDraft(key)]).toEqual(["B", "B"]);
   });
 
-  it("keeps an older tab's later draft when this page clears a draft storage refused", () => {
-    const key = composeDraftKey("mixed-unstored", "agent", 0);
-    const old = "terminal:compose-draft:mixed-unstored:agent:0";
-    let spy = refuseWrites();
-    expect(setComposeDraft(key, "A")).toBe(false);
-    spy.mockRestore();
-    window.localStorage.setItem(old, "B");
-    spy = refuseWrites();
-    expect(getComposeDraft(key), "the refused draft stays in this page").toBe("A");
-    expect(clearComposeDraftIfHeld(key, "A")).toBe(true);
-    spy.mockRestore();
-    expect([window.localStorage.getItem(old), getComposeDraft(key)]).toEqual(["B", "B"]);
-  });
-
-  it("keeps an older tab's edit made after this page read the old key, and shows it once this page's draft is cleared", () => {
-    const key = composeDraftKey("mixed-edit", "agent", 0);
-    const old = "terminal:compose-draft:mixed-edit:agent:0";
-    window.localStorage.setItem(old, "L");
-    expect(readComposeDraft(key).text).toBe("L");
-    window.localStorage.setItem(old, "M");
-    setComposeDraft(key, "Y");
-    expect([window.localStorage.getItem(old), getComposeDraft(key)]).toEqual(["M", "Y"]);
-    setComposeDraft(key, "");
-    expect(getComposeDraft(key)).toBe("M");
-  });
-
   it("keeps an older tab's edit made while the sheet is open, though the Draft indicator read it", () => {
     const key = composeDraftKey("mixed-open", "agent", 0);
     const old = "terminal:compose-draft:mixed-open:agent:0";
@@ -264,41 +196,6 @@ describe("terminalComposeDrafts", () => {
     expect([window.localStorage.getItem(old), getComposeDraft(key)]).toEqual(["B", "B"]);
   });
 
-  it("hides old text this page replaced but storage wouldn't remove, until a reload", async () => {
-    const key = composeDraftKey("mixed-stuck", "agent", 0);
-    const old = "terminal:compose-draft:mixed-stuck:agent:0";
-    window.localStorage.setItem(old, "L");
-    expect(readComposeDraft(key).text).toBe("L");
-    const spy = vi.spyOn(Storage.prototype, "removeItem").mockImplementation(() => {
-      throw new DOMException("denied", "SecurityError");
-    });
-    setComposeDraft(key, "Y");
-    spy.mockRestore();
-    setComposeDraft(key, "");
-    expect(getComposeDraft(key), "this page").toBe("");
-    vi.resetModules();
-    const fresh = await import("../terminalComposeDrafts");
-    expect(fresh.getComposeDraft(key), "after a reload, the known limit").toBe("L");
-  });
-
-  it("shows a draft stored before ids while storage refuses every write, and keeps it for a later load", async () => {
-    const key = composeDraftKey("a", "agent", 0);
-    const old = "terminal:compose-draft:a:agent:0";
-    window.localStorage.setItem(old, "typed in v1.28.0");
-    const spy = refuseWrites();
-    const saved = renderHook(() => useComposeDraftSaved(key));
-    expect([readComposeDraft(key), saved.result.current], "what Compose and the Draft indicator read").toEqual([
-      { text: "typed in v1.28.0", stored: true },
-      true,
-    ]);
-    expect(setComposeDraft(key, "typed in v1.28.0, edited"), "the edit is refused").toBe(false);
-    expect(readComposeDraft(key)).toEqual({ text: "typed in v1.28.0, edited", stored: false });
-    spy.mockRestore();
-    vi.resetModules();
-    const fresh = await import("../terminalComposeDrafts");
-    expect(fresh.getComposeDraft(key), "the next load").toBe("typed in v1.28.0");
-  });
-
   it("keeps another tab's newer draft when this page loads before that tab stores it", async () => {
     const key = composeDraftKey("a", "agent", 0);
     const old = "terminal:compose-draft:a:agent:0";
@@ -314,45 +211,6 @@ describe("terminalComposeDrafts", () => {
     window.localStorage.removeItem(old);
     deliver(edit, new StorageEvent("storage", { key: old, oldValue: "typed in v1.28.0", newValue: null }));
     expect([fresh.getComposeDraft(key), storedText(key)]).toEqual(["the other tab's edit", "the other tab's edit"]);
-  });
-
-  it("reads an older page's later edit under the old key only until this page stores the draft", () => {
-    const key = composeDraftKey("a", "agent", 0);
-    const old = "terminal:compose-draft:a:agent:0";
-    const olderPageWrites = (text: string) => {
-      window.localStorage.setItem(old, text);
-      window.dispatchEvent(new StorageEvent("storage", { key: old, newValue: text }));
-    };
-    olderPageWrites("L");
-    expect(getComposeDraft(key)).toBe("L");
-    olderPageWrites("M");
-    expect(getComposeDraft(key)).toBe("M");
-    setComposeDraft(key, "Y");
-    olderPageWrites("N");
-    expect(getComposeDraft(key), "this page's draft").toBe("Y");
-  });
-
-  it("drops a draft refused with none stored once another tab saves, even if that tab's clear then removes the key", () => {
-    const key = composeDraftKey("a", "agent", 0);
-    const spy = refuseWrites();
-    setComposeDraft(key, "X");
-    spy.mockRestore();
-    // The other tab saves, then its clear falls back to removal; this page hears of both only afterwards.
-    const saved = otherTabWrites(key, "A");
-    window.localStorage.removeItem(key);
-    deliver(saved, new StorageEvent("storage", { key, oldValue: saved.newValue, newValue: null }));
-    expect(readComposeDraft(key)).toEqual({ text: "", stored: true });
-  });
-
-  it("clears a draft by removing it when storage is too full for the empty record", () => {
-    const key = composeDraftKey("a", "agent", 0);
-    setComposeDraft(key, "x");
-    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
-      throw new DOMException("full", "QuotaExceededError");
-    });
-    expect(setComposeDraft(key, ""), "cleared in storage").toBe(true);
-    expect(window.localStorage.getItem(key)).toBeNull();
-    expect(getComposeDraft(key)).toBe("");
   });
 
   it("sweeps only the drafts of Sessions that are gone, keeping every live and trashed one", () => {

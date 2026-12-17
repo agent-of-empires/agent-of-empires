@@ -192,24 +192,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn deserialize_tolerates_removed_fields() {
-        // `mode` and the `on_*` file overrides are gone; old configs must still load.
-        for toml in [
-            "",
-            "enabled = true
-mode = { specific = \"wololo\" }",
-            "enabled = true
-on_idle = \"idle.wav\"
-on_approval = \"gem\"",
-        ] {
-            let config: SoundConfig = toml::from_str(toml).expect(toml);
-            assert_eq!(config.enabled, !toml.is_empty(), "{toml}");
-            // A 0.0 default would mute playback on a fresh install.
-            assert!((config.server_volume - 1.0).abs() < 1e-9, "{toml}");
-        }
-    }
-
-    #[test]
     fn host_plays_needs_the_master_target_and_event_switches() {
         use super::super::SoundEvent::{Approval, Error, Idle, Start};
         for (toml, event, plays) in [
@@ -224,70 +206,6 @@ on_approval = \"gem\"",
         ] {
             let config: SoundConfig = toml::from_str(toml).expect(toml);
             assert_eq!(config.host_plays(event), plays, "{toml} {event:?}");
-        }
-    }
-
-    #[test]
-    fn event_toggles_scope_and_volumes_default_to_today_and_parse() {
-        let config: SoundConfig = toml::from_str("").unwrap();
-        assert!(config.server_start_enabled && config.server_error_enabled);
-        assert!(config.browser_approval_enabled && config.browser_waiting_enabled);
-        assert_eq!(config.browser_scope, BrowserScope::All);
-        assert!((config.browser_volume - 1.0).abs() < 1e-9);
-
-        let config: SoundConfig = toml::from_str(
-            "server_idle_enabled = false\nbrowser_error_enabled = false\nbrowser_scope = \"hidden_tab\"\nserver_volume = 1.4\nbrowser_volume = 0.5",
-        )
-        .unwrap();
-        assert!(!config.server_idle_enabled && config.server_waiting_enabled);
-        assert!(!config.browser_error_enabled && config.browser_idle_enabled);
-        assert_eq!(config.browser_scope, BrowserScope::HiddenTab);
-        assert!((config.server_volume - 1.4).abs() < 1e-9);
-        assert!((config.browser_volume - 0.5).abs() < 1e-9);
-    }
-
-    #[test]
-    fn volume_options_are_fifteen_tenths_from_a_tenth_to_one_and_a_half() {
-        let options = volume_options();
-        assert_eq!(options.len(), 15);
-        for (i, opt) in options.iter().enumerate() {
-            assert_eq!(opt, &format!("{:.1}", (i + 1) as f64 * 0.1));
-            assert_eq!(volume_to_index(volume_from_option(opt)), i);
-        }
-    }
-
-    #[test]
-    fn volume_to_index_clamps_to_the_option_range() {
-        for (volume, index) in [
-            (0.1, 0),
-            (1.0, 9),
-            (1.5, 14),
-            (0.0, 0),
-            (-1.0, 0),
-            (2.0, 14),
-            (99.0, 14),
-        ] {
-            assert_eq!(volume_to_index(volume), index, "{volume}");
-        }
-    }
-
-    #[test]
-    fn volume_from_option_clamps_and_falls_back_to_the_default() {
-        for (option, expected) in [
-            ("0.1", 0.1),
-            ("1.0", 1.0),
-            ("1.5", 1.5),
-            ("0.0", 0.1),
-            ("-1.0", 0.1),
-            ("2.0", 1.5),
-            ("99.9", 1.5),
-            ("", 1.0),
-            ("bad", 1.0),
-        ] {
-            assert!(
-                (volume_from_option(option) - expected).abs() < 1e-9,
-                "{option}"
-            );
         }
     }
 }

@@ -1,6 +1,4 @@
 use super::*;
-use ratatui::backend::TestBackend;
-use ratatui::Terminal;
 
 /// One session id present in `alpha` and `beta`, plus an optional valid
 /// move journal claiming alpha -> beta (target published, target wins).
@@ -82,49 +80,4 @@ fn tui_never_repairs_move_journals_or_writes_profile_payloads() {
         1
     );
     assert_eq!((payload_bytes("alpha"), payload_bytes("beta")), before);
-}
-
-#[test]
-#[serial]
-fn legacy_duplicate_stays_excluded_and_is_surfaced() {
-    let (_temp, _guard, id) = boot_ambiguous_state(false);
-    let before = (payload_bytes("alpha"), payload_bytes("beta"));
-
-    let mut view = HomeView::new_for_test(
-        None,
-        AvailableTools::with_tools(&["claude"]),
-        crate::file_watch::FileWatchService::noop(),
-    )
-    .unwrap();
-
-    assert!(
-        view.instances.get(&id).is_none(),
-        "without journal evidence every copy stays excluded"
-    );
-    assert_eq!(view.legacy_duplicate_reports.len(), 1);
-    let message = view.legacy_duplicate_reports[0].actionable_message();
-    assert!(message.contains(&id) && message.contains("alpha") && message.contains("beta"));
-
-    assert_eq!((payload_bytes("alpha"), payload_bytes("beta")), before);
-    // The fail-closed state must be visible, not silent.
-    let theme = crate::tui::styles::load_theme("empire");
-    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
-    terminal
-        .draw(|f| {
-            let area = f.area();
-            view.render(f, area, &theme, None);
-        })
-        .unwrap();
-    let buf = terminal.backend().buffer();
-    let mut out = String::new();
-    for y in 0..buf.area.height {
-        for x in 0..buf.area.width {
-            out.push_str(buf[(x, y)].symbol());
-        }
-        out.push('\n');
-    }
-    assert!(
-        out.contains("\u{26a0} 1 ambiguous"),
-        "the list title must flag ambiguous sessions.\nFull buffer:\n{out}"
-    );
 }

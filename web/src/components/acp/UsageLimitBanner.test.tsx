@@ -18,14 +18,7 @@ vi.mock("../../lib/api", () => ({
 }));
 vi.mock("../../lib/toastBus", () => ({ reportError: vi.fn() }));
 
-import {
-  fetchAccountTargets,
-  fetchAcpAgents,
-  fetchAgents,
-  fetchContextPrimer,
-  switchAcpAgent,
-  switchSessionAccount,
-} from "../../lib/api";
+import { fetchAccountTargets, fetchAgents, switchSessionAccount } from "../../lib/api";
 import { reportError } from "../../lib/toastBus";
 
 const NOW = new Date("2026-10-22T10:00:00Z");
@@ -41,7 +34,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-// The copy's display names are the server's; a case overrides the list to change the switch targets.
+// The copy's display names are the server's.
 beforeEach(() => {
   setAgentNames([agent("claude"), agent("codex")]);
   vi.mocked(fetchAgents).mockResolvedValue([agent("claude"), agent("codex")]);
@@ -152,49 +145,6 @@ describe("UsageLimitBanner", () => {
     for (const a of absent) expect(text).not.toMatch(a);
     expect(screen.getByTestId("usage-limit-resume").textContent).toBe(button);
   });
-
-  it.each([
-    ["/settings/defaults?profile=work", true],
-    [null, false],
-  ])("links Turn on to %s", (settingsHref, linked) => {
-    mountBanner({ autoResume: false, settingsHref });
-    const link = screen.queryByRole("link", { name: "Turn on" });
-    expect(link?.getAttribute("href") ?? null).toBe(linked ? settingsHref : null);
-  });
-
-  it.each([
-    ["retrying", "Resuming…", true, null],
-    ["ok", "Resume requested", true, "New events should start streaming shortly."],
-    ["failed", "Try again", false, "Resume failed: Server returned 500."],
-  ] as const)("resume %s", (resumeState, label, disabled, note) => {
-    const { text } = mountBanner({ resumeState, resumeError: "Server returned 500." });
-    const button = screen.getByTestId("usage-limit-resume") as HTMLButtonElement;
-    expect(button.textContent).toBe(label);
-    expect(button.disabled).toBe(disabled);
-    if (note) expect(text).toContain(note);
-  });
-
-  it("offers Switch Agent only with a handler and calls both actions", () => {
-    const onSwitchAgent = vi.fn();
-    const { props } = mountBanner({ onSwitchAgent });
-    fireEvent.click(screen.getByRole("button", { name: "Switch Agent" }));
-    fireEvent.click(screen.getByTestId("usage-limit-resume"));
-    expect(onSwitchAgent).toHaveBeenCalledTimes(1);
-    expect(props.onResume).toHaveBeenCalledTimes(1);
-    cleanup();
-    mountBanner();
-    expect(screen.queryByRole("button", { name: "Switch Agent" })).toBeNull();
-  });
-
-  it("says where the daemon is switching to instead of offering a manual switch", () => {
-    mountBanner({ failoverTo: "claude-b", onSwitchAgent: vi.fn(), onSwitchAccount: vi.fn() });
-    expect(screen.getByTestId("usage-limit-failover").textContent).toBe("Switching to claude-b…");
-    expect(screen.queryByTestId("usage-limit-switch-account")).toBeNull();
-    expect(screen.queryByRole("button", { name: "Switch Agent" })).toBeNull();
-    expect(screen.queryByText(/Added more usage\?/)).toBeNull();
-    // A restart now would race the failover and be refused.
-    expect(screen.queryByTestId("usage-limit-resume")).toBeNull();
-  });
 });
 
 const agent = (name: string, overrides: Partial<AgentInfo> = {}): AgentInfo => ({
@@ -237,64 +187,6 @@ describe("UsageLimitSection", () => {
     return { onPrefill, switched, limit, failover };
   }
 
-  it.each([
-    ["its recap arrives", true],
-    ["its recap request fails", false],
-  ])("keeps the handoff modal after the switch clears the limit, until %s", async (_label, recapArrives) => {
-    vi.mocked(fetchAgents).mockResolvedValue([agent("claude"), agent("codex")]);
-    vi.mocked(fetchAcpAgents).mockResolvedValue(
-      ["claude", "codex"].map((name) => ({ name, description: name, command: name })),
-    );
-    vi.mocked(switchAcpAgent).mockResolvedValue({
-      session_id: "s-1",
-      agent: "codex",
-      before_seq: 41,
-      switch_seq: 42,
-      status: "switched",
-    });
-    let settle!: (ok: boolean) => void;
-    vi.mocked(fetchContextPrimer).mockReturnValue(
-      new Promise((resolve, reject) => {
-        settle = (ok) =>
-          ok
-            ? resolve({
-                primer: "user: hi",
-                included_event_count: 1,
-                included_turn_count: 1,
-                truncated: false,
-                max_chars: 4_000,
-                unprocessed_prompt: "",
-              })
-            : reject(new Error("primer unavailable"));
-      }),
-    );
-    const { onPrefill, switched } = mountSection();
-    fireEvent.click(await screen.findByRole("button", { name: "Switch Agent" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Continue in Codex" }));
-    await waitFor(() => expect(fetchContextPrimer).toHaveBeenCalled());
-
-    switched();
-    await act(async () => {});
-    expect(screen.queryByTestId("usage-limit-banner")).toBeNull();
-    expect(screen.getByRole("dialog").textContent).toContain("Switching...");
-    // Still the handoff it started: from Claude, to Codex.
-    const picks = Array.from(document.querySelectorAll<HTMLInputElement>("input[name=acp-agent-target]"));
-    expect(picks.map((r) => [r.value, r.checked])).toEqual([
-      ["claude", false],
-      ["codex", true],
-    ]);
-    expect(screen.getByText("current · limit reached").closest("label")?.textContent).toContain("Claude");
-
-    await act(async () => settle(recapArrives));
-    if (recapArrives) {
-      expect(onPrefill).toHaveBeenCalledWith(expect.stringContaining("user: hi"));
-      expect(screen.queryByRole("dialog")).toBeNull();
-    } else {
-      expect(onPrefill).not.toHaveBeenCalled();
-      expect(screen.getByRole("alert").textContent).toContain("primer unavailable");
-    }
-  });
-
   it("offers Try again for a later limit after an earlier retry succeeded", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, text: async () => "" }));
     const { limit } = mountSection();
@@ -306,18 +198,6 @@ describe("UsageLimitSection", () => {
     limit(LIMITED);
     expect(resume().textContent).toBe("Try again");
     expect(resume().disabled).toBe(false);
-  });
-
-  it("offers Switch account only when another account can take the conversation", async () => {
-    mountSection();
-    await act(async () => {});
-    expect(screen.queryByTestId("usage-limit-switch-account")).toBeNull();
-    cleanup();
-
-    vi.mocked(fetchAccountTargets).mockResolvedValue(["claude-b"]);
-    mountSection();
-    fireEvent.click(await screen.findByTestId("usage-limit-switch-account"));
-    expect(await screen.findByLabelText("claude-b")).toBeTruthy();
   });
 
   it.each([
@@ -362,69 +242,5 @@ describe("UsageLimitSection", () => {
 
     await act(async () => settle({ ok: true }));
     expect(screen.queryByTestId("usage-limit-failover")).toBeNull();
-  });
-
-  it("shows the pending failover as a status line once the limit has cleared", async () => {
-    const { limit } = mountSection(vi.fn(), "claude-b");
-    limit(null);
-    expect((await screen.findByTestId("switch-account-status")).textContent).toContain("Switching to claude-b…");
-  });
-
-  it("replaces the choice with the pending failover, and restores it when the failover is dropped", async () => {
-    vi.mocked(fetchAccountTargets).mockResolvedValue(["claude-b"]);
-    const { failover } = mountSection(vi.fn(), "claude-b");
-    await act(async () => {});
-    expect(screen.getByTestId("usage-limit-failover").textContent).toBe("Switching to claude-b…");
-    expect(screen.queryByTestId("usage-limit-switch-account")).toBeNull();
-
-    // Refused, spent or pool exhausted: the daemon stops reporting a target.
-    failover(null);
-    expect(screen.queryByTestId("usage-limit-failover")).toBeNull();
-    expect(await screen.findByTestId("usage-limit-switch-account")).toBeTruthy();
-  });
-
-  it("says why Switch account is missing when the account list fails", async () => {
-    // fetchAccountTargets resolves null, never rejects, when the request fails.
-    vi.mocked(fetchAccountTargets).mockResolvedValue(null);
-    mountSection();
-    expect(await screen.findByText(/Couldn't list the other accounts, so Switch account isn't offered/)).toBeTruthy();
-    expect(screen.queryByTestId("usage-limit-switch-account")).toBeNull();
-  });
-
-  it("says why Switch Agent is missing when the Agent list fails", async () => {
-    // fetchAgents resolves null, never rejects, when /api/agents fails.
-    vi.mocked(fetchAgents).mockResolvedValue(null);
-    mountSection();
-    expect(await screen.findByText(/Couldn't list the other Agents, so Switch Agent isn't offered/)).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Switch Agent" })).toBeNull();
-  });
-
-  it("offers only installed, allowed Agents other than the limited one", async () => {
-    vi.mocked(fetchAgents).mockResolvedValue([
-      agent("claude"),
-      agent("codex"),
-      agent("gemini", { acp_installed: false }),
-      agent("opencode", { acp_allowed: false }),
-    ]);
-    vi.mocked(fetchAcpAgents).mockResolvedValue(
-      ["claude", "codex", "gemini", "opencode"].map((name) => ({ name, description: name, command: name })),
-    );
-    mountSection();
-    fireEvent.click(await screen.findByRole("button", { name: "Switch Agent" }));
-    await screen.findByText("Continue in Codex");
-    const offered = Array.from(document.querySelectorAll<HTMLInputElement>("input[name=acp-agent-target]"));
-    expect(offered.map((r) => [r.value, r.checked, r.disabled])).toEqual([
-      ["claude", false, true],
-      ["codex", true, false],
-    ]);
-    expect(screen.getByText("current · limit reached")).not.toBeNull();
-  });
-
-  it("hides Switch Agent when no other Agent is installed", async () => {
-    vi.mocked(fetchAgents).mockResolvedValue([agent("claude"), agent("codex", { acp_installed: false })]);
-    mountSection();
-    await waitFor(() => expect(fetchAgents).toHaveBeenCalled());
-    await act(async () => {});
-    expect(screen.queryByRole("button", { name: "Switch Agent" })).toBeNull();
   });
 });

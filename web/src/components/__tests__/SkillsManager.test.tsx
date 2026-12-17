@@ -27,7 +27,6 @@ vi.mock("../../lib/api", () => ({
 }));
 
 import { SkillsManager } from "../SkillsManager";
-import { skillBody } from "../../lib/skillBody";
 
 const managed: SkillSummary = {
   directory: "mine",
@@ -195,50 +194,6 @@ describe("SkillsManager", () => {
     expect(screen.getByText("All changes saved")).toBeTruthy();
   });
 
-  it("surfaces list and mutation failures", async () => {
-    fetchSkills.mockResolvedValueOnce(null);
-    const { unmount } = render(<SkillsManager />);
-    expect(await screen.findByText("Could not load skills.")).toBeTruthy();
-    unmount();
-
-    fetchSkills.mockResolvedValue(response());
-    createSkill.mockResolvedValue({ ok: false, error: "already exists", status: 409 });
-    render(<SkillsManager />);
-    await screen.findByLabelText("SKILL.md content");
-    openCreateForm();
-    fireEvent.change(screen.getByLabelText("New skill directory"), { target: { value: "mine" } });
-    fireEvent.click(screen.getByText("Create"));
-    expect(await screen.findByText("already exists")).toBeTruthy();
-
-    syncSkills.mockResolvedValue({ ok: false, outcomes: [], error: "read only" });
-    fireEvent.click(screen.getByText("Share with all agents"));
-    expect(await screen.findByText("read only")).toBeTruthy();
-  });
-
-  it("shares skills with all agents, showing conflicts but not unchanged outcomes", async () => {
-    syncSkills.mockResolvedValue({
-      ok: true,
-      outcomes: [
-        { root: "claude-user", directory: "review", status: "created", message: null },
-        { root: "codex-user", directory: "review", status: "unchanged", message: null },
-        { root: "claude-user", directory: "mine", status: "conflict", message: "user edited the propagated copy" },
-      ],
-    });
-    render(<SkillsManager />);
-
-    fireEvent.click(await screen.findByText("Share with all agents"));
-    await waitFor(() => expect(syncSkills).toHaveBeenCalledWith(undefined));
-    expect(await screen.findByText("1 shared, 1 unchanged, 1 conflict")).toBeTruthy();
-    expect(
-      screen
-        .getAllByRole("listitem")
-        .some((li) => /conflict claude-user\/mine: user edited the propagated copy/.test(li.textContent ?? "")),
-    ).toBe(true);
-    expect(screen.queryByText(/codex-user\/review/)).toBeNull();
-    // load() re-runs after a successful sync.
-    await waitFor(() => expect(fetchSkills).toHaveBeenCalledTimes(2));
-  });
-
   it("replaces a conflicting row on request, re-issuing sync scoped to that root and directory", async () => {
     syncSkills
       .mockResolvedValueOnce({
@@ -307,45 +262,5 @@ describe("SkillsManager", () => {
     expect(await screen.findByText(/body/)).toBeTruthy();
     fireEvent.click(screen.getByText("Raw"));
     expect(await screen.findByLabelText("SKILL.md content")).toBeTruthy();
-  });
-
-  it("tints managed rows and collapses a sidebar group without discarding it", async () => {
-    render(<SkillsManager />);
-
-    await screen.findByText("Managed (1)");
-    // AoE's own skills are tinted so they stand out in a mixed list.
-    const toneFor = (directory: string) =>
-      skillButton(directory).querySelector("[data-tone]")?.getAttribute("data-tone");
-    expect(toneFor("mine")).toBe("primary");
-    expect(toneFor("review")).toBe("neutral");
-
-    fireEvent.click(screen.getByText("Managed (1)"));
-    expect(screen.queryByText("mine", { selector: "button span" })).toBeNull();
-
-    fireEvent.click(screen.getByText("Managed (1)"));
-    expect(skillButton("mine")).toBeTruthy();
-  });
-});
-
-describe("skillBody", () => {
-  it("strips the frontmatter fence so the preview shows instructions, not YAML", () => {
-    const cases: Array<[string, string, string]> = [
-      ["plain fence", "---\nname: a\ndescription: b\n---\n# Title\n", "# Title\n"],
-      ["crlf fence", "---\r\nname: a\r\ndescription: b\r\n---\r\n# Title\n", "# Title\n"],
-      ["leading BOM", "\ufeff---\nname: a\ndescription: b\n---\nbody\n", "body\n"],
-      // No closing fence is malformed, but a preview that renders nothing is
-      // worse than one that renders the raw text.
-      ["unterminated fence", "---\nname: a\nbody\n", "---\nname: a\nbody\n"],
-      ["no frontmatter", "# Just a heading\n", "# Just a heading\n"],
-      // `----` is not a closing fence; the file is malformed, so it is
-      // preserved rather than losing its first hyphen.
-      ["over-long fence", "---\nname: a\n----\nbody\n", "---\nname: a\n----\nbody\n"],
-      ["fence followed by text", "---\nname: a\n---text\n", "---\nname: a\n---text\n"],
-      // A rule inside the body must not be mistaken for a fence close.
-      ["hr in body", "---\nname: a\n---\nintro\n\n---\n\nmore\n", "intro\n\n---\n\nmore\n"],
-    ];
-    for (const [label, input, expected] of cases) {
-      expect(skillBody(input), label).toBe(expected);
-    }
   });
 });

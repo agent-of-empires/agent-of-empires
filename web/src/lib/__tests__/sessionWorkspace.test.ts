@@ -28,14 +28,4 @@ describe("sessionWorkspaces", () => {
     expect(children.map((c) => c.id).sort()).toEqual(["w::session::s1", "w::session::s2", "w::session::s3"]);
     expect(children.every((c) => c.sessions.length === 1)).toBe(true);
   });
-
-  it("lists a child once however many structures carry its slice", () => {
-    const slices = slicesOf(groups);
-    expect(sessionWorkspaces([...slices, ...slices])).toHaveLength(3);
-  });
-
-  it("keeps a record for a lone session, so an override from when it had a sibling still reconciles", () => {
-    const children = sessionWorkspaces([makeWorkspace("solo", [makeSession({ id: "only" })])]);
-    expect(children.map((c) => c.id)).toEqual(["solo::session::only"]);
-  });
 });

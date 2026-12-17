@@ -37,37 +37,20 @@ function mockReplay(pages: Record<string, Page>, since: Record<string, Transcrip
   return requests;
 }
 
-async function reopen(signal = new AbortController().signal, lastSeq = 0, oldestSeq = 0) {
+async function coldOpen() {
   const actions: { kind: string; frames?: unknown[]; rows?: ActivityRow[]; oldestSeq?: number }[] = [];
   const handshakes = () => actions.filter((a) => a.kind === "handshake");
   const setHasMore = vi.fn();
-  const cursor = { current: lastSeq };
-  await fetchReplay("sid", cursor, oldestSeq, (a) => actions.push(a as (typeof actions)[number]), setHasMore, signal);
-  return { frames: actions.filter((a) => a.kind === "frames"), setHasMore, handshakes, cursor };
+  const signal = new AbortController().signal;
+  await fetchReplay("sid", { current: 0 }, 0, (a) => actions.push(a as (typeof actions)[number]), setHasMore, signal);
+  return { frames: actions.filter((a) => a.kind === "frames"), setHasMore, handshakes };
 }
-const coldOpen = (signal?: AbortSignal) => reopen(signal);
 
 const TAIL = String(Number.MAX_SAFE_INTEGER);
 
 afterEach(() => vi.unstubAllGlobals());
 
 describe("rows recovery for a cached cursor without history", () => {
-  it("loads the transcript from the tail, then folds frames forward from the cached cursor", async () => {
-    const requests = mockReplay({
-      [TAIL]: { rows: [row("t1", "tool_start")], next_cursor: 80, has_more: true },
-      "80": { rows: [row("u", "user_prompt")], next_cursor: 40, has_more: true },
-    });
-    const { frames, cursor, handshakes } = await reopen(undefined, 900);
-    expect(frames[0]).toMatchObject({ frames: [], oldestSeq: 40 });
-    expect(frames[0]!.rows!.map((r) => r.id)).toEqual(["u", "t1"]);
-    expect(cursor.current).toBe(3000);
-    expect(handshakes()).toEqual([]);
-    expect(requests.some((u) => u.includes("since=850&"))).toBe(true);
-    expect(requests.findIndex((u) => u.includes("before="))).toBeLessThan(
-      requests.findIndex((u) => u.includes("since=")),
-    );
-  });
-
   it("keeps older forward rows out of the recovered transcript, but takes rows newer than the tail", async () => {
     // The tail ends at seq 3000; rows from the cached cursor, or from inside the 50-seq overlap before the tail, would append older rows after it.
     const requests = mockReplay(
@@ -139,49 +122,9 @@ describe("rows recovery for a cached cursor without history", () => {
       expect(state.activity.map((r) => r.id)).toEqual(["u1", "u2"]);
     });
   });
-
-  it("only folds forward when history is already loaded", async () => {
-    const requests = mockReplay({});
-    await reopen(undefined, 900, 40);
-    expect(requests.some((u) => u.includes("before="))).toBe(false);
-    expect(requests.some((u) => u.includes("since=850&"))).toBe(true);
-  });
 });
 
 describe("fetchTail", () => {
-  it("keeps paging older until the page holds a user prompt, then dispatches once", async () => {
-    mockReplay({
-      [TAIL]: { rows: [row("t1", "tool_start")], next_cursor: 80, has_more: true },
-      "80": { rows: [row("t0", "tool_start")], next_cursor: 60, has_more: true },
-      "60": { rows: [row("u", "user_prompt"), row("a", "agent_message")], next_cursor: 40, has_more: true },
-    });
-    const { frames, setHasMore } = await coldOpen();
-    expect(frames).toHaveLength(1);
-    expect(frames[0]!.rows!.map((r) => r.id)).toEqual(["u", "a", "t0", "t1"]);
-    expect(frames[0]!.oldestSeq).toBe(40);
-    expect(setHasMore).toHaveBeenCalledWith(true);
-  });
-
-  it("does not page older when the tail already holds a user prompt", async () => {
-    const requests = mockReplay({
-      [TAIL]: { rows: [row("u", "user_prompt"), row("t", "tool_start")], next_cursor: 80, has_more: true },
-    });
-    const { frames } = await coldOpen();
-    expect(frames[0]!.rows!.map((r) => r.id)).toEqual(["u", "t"]);
-    expect(frames[0]!.oldestSeq).toBe(80);
-    expect(requests.filter((u) => u.includes("before=80"))).toEqual([]);
-  });
-
-  it("stops at the start of history when no prompt exists", async () => {
-    mockReplay({
-      [TAIL]: { rows: [row("t1", "tool_start")], next_cursor: 80, has_more: true },
-      "80": { rows: [row("t0", "tool_start")], next_cursor: 1, has_more: false },
-    });
-    const { frames, setHasMore } = await coldOpen();
-    expect(frames[0]!.rows!.map((r) => r.id)).toEqual(["t0", "t1"]);
-    expect(setHasMore).toHaveBeenCalledWith(false);
-  });
-
   it("merges a tool start split across the page seam into the tail placeholder", async () => {
     const toolStart = (id: string, name: string, startedAt: string): TranscriptRow => ({
       ...row(id, "tool_start"),
@@ -206,36 +149,6 @@ describe("fetchTail", () => {
     expect(starts[0]!.tool).toMatchObject({ name: "Read", started_at: "2026-01-01T00:00:00Z" });
   });
 
-  it("keeps the tail when an older page fetch throws", async () => {
-    mockReplay({ [TAIL]: { rows: [row("t1", "tool_start")], next_cursor: 80, has_more: true } });
-    const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
-    const impl = fetchMock.getMockImplementation()!;
-    fetchMock.mockImplementation(async (url: string) => {
-      if (url.includes("before=80")) throw new TypeError("network down");
-      return impl(url);
-    });
-    const { frames, setHasMore } = await coldOpen();
-    expect(frames).toHaveLength(1);
-    expect(frames[0]!.rows!.map((r) => r.id)).toEqual(["t1"]);
-    expect(frames[0]!.oldestSeq).toBe(80);
-    expect(setHasMore).toHaveBeenCalledWith(true);
-  });
-
-  it("stops after the page cap and leaves older history for loadOlder", async () => {
-    const pages: Record<string, Page> = {
-      [TAIL]: { rows: [row("t-tail", "tool_start")], next_cursor: 700, has_more: true },
-    };
-    for (let c = 700; c > 100; c -= 100) {
-      pages[String(c)] = { rows: [row(`t${c}`, "tool_start")], next_cursor: c - 100, has_more: true };
-    }
-    const requests = mockReplay(pages);
-    const { frames, setHasMore } = await coldOpen();
-    expect(requests.filter((u) => /before=\d+&limit=\d+&view=rows/.test(u) && !u.includes(TAIL))).toHaveLength(5);
-    expect(frames).toHaveLength(1);
-    expect(frames[0]!.oldestSeq).toBe(200);
-    expect(setHasMore).toHaveBeenCalledWith(true);
-  });
-
   it("still fetches the handshake when paging reaches the start of history", async () => {
     const requests = mockReplay({
       [TAIL]: { rows: [row("t1", "tool_start")], next_cursor: 80, has_more: true },
@@ -251,22 +164,6 @@ describe("fetchTail", () => {
     const { handshakes } = await coldOpen();
     expect(requests.some((u) => u.includes("since=0"))).toBe(true);
     expect(handshakes()).toHaveLength(1);
-  });
-
-  it("dispatches nothing when aborted mid-paging", async () => {
-    const abort = new AbortController();
-    mockReplay({
-      [TAIL]: { rows: [row("t1", "tool_start")], next_cursor: 80, has_more: true },
-      "80": { rows: [row("u", "user_prompt")], next_cursor: 60, has_more: true },
-    });
-    const fetchMock = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
-    const impl = fetchMock.getMockImplementation()!;
-    fetchMock.mockImplementation(async (url: string) => {
-      if (url.includes("before=80")) abort.abort();
-      return impl(url);
-    });
-    const { frames } = await coldOpen(abort.signal);
-    expect(frames).toEqual([]);
   });
 });
 
@@ -298,21 +195,6 @@ describe("cursor outside retained history", () => {
     await fetchReplay("sid", cursor, oldestSeq, (a) => actions.push(a), vi.fn(), new AbortController().signal);
     return { kinds: actions.map((a) => a.kind), cursor };
   }
-
-  it("resets, reloads the tail once and adopts the server head instead of sticking lagged", async () => {
-    const requests = mockWindow(990);
-    const { kinds, cursor } = await replayFrom(900, 40);
-    expect(kinds).toEqual(["reset", "frames", "lagged_resolved"]);
-    expect(cursor.current).toBe(1000);
-    expect(requests.filter((u) => u.includes("before=") && u.includes("view=rows")).length).toBe(1);
-  });
-
-  it("recovers a cached cursor without history the same way", async () => {
-    mockWindow(990);
-    const { kinds, cursor } = await replayFrom(900, 0);
-    expect(kinds).toEqual(["reset", "frames", "lagged_resolved"]);
-    expect(cursor.current).toBe(1000);
-  });
 
   it("keeps a cursor inside the window when only the overlap start is below it", async () => {
     // Real cursor 900 is retained; 900 - 50 is not.

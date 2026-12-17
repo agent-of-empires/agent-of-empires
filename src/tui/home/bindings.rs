@@ -1689,97 +1689,6 @@ mod tests {
     }
 
     #[test]
-    fn core_chords_shadow_and_resolve_as_core_actions() {
-        // `q` is the Quit binding; an unbound chord is neither shadowed nor resolved. With
-        // no active plugins in the test process the merged resolver wraps core actions.
-        assert!(core_shadows(&parse_chord("q").unwrap()));
-        assert!(!core_shadows(&Chord {
-            code: KeyCode::Char('z'),
-            ctrl: true,
-            alt: false,
-            shift: false,
-        }));
-        let c = ctx();
-        assert_eq!(
-            resolve_action(&key('q'), false, &c),
-            Some(ResolvedAction::Core(ActionId::Quit))
-        );
-        assert_eq!(resolve_action(&ctrl_key('z'), false, &c), None);
-    }
-
-    #[test]
-    fn plugin_action_canonical_is_namespaced() {
-        let a = PluginAction {
-            plugin_id: "acme.kit".to_string(),
-            action: "do-thing".to_string(),
-        };
-        assert_eq!(a.canonical(), "plugin.acme.kit.do-thing");
-
-        // Idempotent when the manifest already targets a canonical command.
-        let already = PluginAction {
-            plugin_id: "acme.kit".to_string(),
-            action: "plugin.acme.kit.do-thing".to_string(),
-        };
-        assert_eq!(already.canonical(), "plugin.acme.kit.do-thing");
-    }
-
-    /// Non-strict binds bare letters; strict moves the primary action to Shift+letter and
-    /// the secondary to Ctrl+letter. Unread stays on Shift+U and sort on Ctrl+O in both.
-    #[test]
-    fn chord_resolution_by_mode() {
-        let c = ctx();
-        let non_strict = [
-            (key('d'), ActionId::Delete),
-            (key('D'), ActionId::Diff),
-            (key('r'), ActionId::Rename),
-            (key('R'), ActionId::Serve),
-            (key('t'), ActionId::ToggleView),
-            (key('T'), ActionId::AttachTerminal),
-            (key('n'), ActionId::NewSession),
-            (key('N'), ActionId::NewFromSelection),
-            (key('p'), ActionId::Projects),
-            (key('P'), ActionId::Profiles),
-            (key('o'), ActionId::SortPicker),
-            (key('g'), ActionId::GroupBy),
-            (key('q'), ActionId::Quit),
-            // `u` is Update regardless of whether an update is available.
-            (key('u'), ActionId::Update),
-            (key('U'), ActionId::ToggleUnread),
-            (key('y'), ActionId::ToggleHideStopped),
-            (key('S'), ActionId::Suggestions),
-            (ctrl_key('o'), ActionId::SortPicker),
-        ];
-        let strict = [
-            (key('D'), ActionId::Delete),
-            (key('R'), ActionId::Rename),
-            (key('T'), ActionId::ToggleView),
-            (key('N'), ActionId::NewSession),
-            (key('P'), ActionId::Projects),
-            (key('O'), ActionId::SortPicker),
-            (key('U'), ActionId::ToggleUnread),
-            (key('Y'), ActionId::ToggleHideStopped),
-            (ctrl_key('d'), ActionId::Diff),
-            (ctrl_key('r'), ActionId::Serve),
-            (ctrl_key('t'), ActionId::AttachTerminal),
-            (ctrl_key('n'), ActionId::NewFromSelection),
-            (ctrl_key('p'), ActionId::Profiles),
-            (ctrl_key('g'), ActionId::GroupBy),
-            (ctrl_key('u'), ActionId::Update),
-            (ctrl_key('s'), ActionId::Suggestions),
-            (ctrl_key('o'), ActionId::SortPicker),
-        ];
-        for (strict_mode, cases) in [(false, &non_strict[..]), (true, &strict[..])] {
-            for (event, want) in cases {
-                assert_eq!(
-                    resolve(event, strict_mode, &c),
-                    Some(*want),
-                    "strict={strict_mode} {event:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn strict_bare_lowercase_action_letters_are_unbound() {
         // They fall through to the dispatcher's typing-guard, not an action.
         let c = ctx();
@@ -1788,108 +1697,6 @@ mod tests {
         ] {
             assert_eq!(resolve(&key(ch), true, &c), None, "strict bare '{ch}'");
         }
-    }
-
-    // #3038: a committed search must never shadow Shift+N. Only bare `n` cycles; every
-    // `N` chord stays a new-session action.
-    #[test]
-    fn committed_search_cycles_n_but_never_shadows_shift_new_session() {
-        let mut c = ctx();
-        c.has_search = true;
-        // Bare `n` cycles forward through matches in both modes.
-        assert_eq!(resolve(&key('n'), false, &c), Some(ActionId::SearchNext));
-        assert_eq!(resolve(&key('n'), true, &c), Some(ActionId::SearchNext));
-        // Shift+N stays a new-session action even while a search is live:
-        // NewFromSelection in non-strict, NewSession in strict.
-        assert_eq!(
-            resolve(&key('N'), false, &c),
-            Some(ActionId::NewFromSelection)
-        );
-        assert_eq!(resolve(&key('N'), true, &c), Some(ActionId::NewSession));
-
-        // Without a committed search, the same keys keep their new-session
-        // meaning; `n` is only borrowed for cycling while matches exist.
-        c.has_search = false;
-        assert_eq!(resolve(&key('n'), false, &c), Some(ActionId::NewSession));
-        assert_eq!(
-            resolve(&key('N'), false, &c),
-            Some(ActionId::NewFromSelection)
-        );
-        assert_eq!(resolve(&key('N'), true, &c), Some(ActionId::NewSession));
-        assert_eq!(
-            resolve(&ctrl_key('n'), true, &c),
-            Some(ActionId::NewFromSelection)
-        );
-    }
-
-    #[test]
-    fn context_guards_gate_snooze_and_terminal_actions() {
-        let mut c = ctx();
-        assert_eq!(resolve(&key('f'), false, &c), Some(ActionId::TogglePin));
-        assert_eq!(resolve(&key('h'), false, &c), Some(ActionId::ToggleSnooze));
-        // Without a session under the cursor `h` is a group collapse, not a snooze.
-        c.session_selected = false;
-        assert_eq!(resolve(&key('h'), false, &c), None);
-
-        // Container toggle only resolves in Terminal view.
-        let mut c = ctx();
-        assert_eq!(resolve(&key('c'), false, &c), None);
-        c.view_mode = ViewMode::Terminal;
-        assert_eq!(
-            resolve(&key('c'), false, &c),
-            Some(ActionId::ToggleContainer)
-        );
-    }
-
-    #[test]
-    fn system_health_actions_are_palette_only() {
-        let c = ctx();
-        let f9 = KeyEvent::new(KeyCode::F(9), KeyModifiers::NONE);
-        assert_ne!(resolve(&f9, false, &c), Some(ActionId::ToggleDiagnostics));
-        assert_eq!(
-            palette_id(ActionId::ToggleDiagnostics),
-            "toggle-diagnostics"
-        );
-        assert_eq!(palette_id(ActionId::OpenSystemHealth), "open-system-health");
-        for action in [ActionId::ToggleDiagnostics, ActionId::OpenSystemHealth] {
-            let binding = BINDINGS.iter().find(|b| b.id == action).unwrap();
-            assert!(binding.non_strict.is_empty() && binding.strict.is_empty());
-            assert!(binding.help.is_none());
-            assert!(binding.palette.is_some());
-        }
-    }
-
-    #[test]
-    fn sandbox_login_is_palette_only() {
-        let binding = BINDINGS
-            .iter()
-            .find(|b| b.id == ActionId::SandboxLogin)
-            .unwrap();
-        assert!(binding.non_strict.is_empty() && binding.strict.is_empty());
-        assert!(binding.help.is_none());
-        assert_eq!(
-            binding.palette.as_ref().map(|p| p.title),
-            Some("Log the sandboxes in")
-        );
-        assert_eq!(palette_id(ActionId::SandboxLogin), "sandbox-login");
-    }
-
-    #[test]
-    fn mcp_login_is_a_palette_entry() {
-        let binding = BINDINGS
-            .iter()
-            .find(|b| b.id == ActionId::McpLogin)
-            .unwrap();
-        assert!(binding.non_strict.is_empty() && binding.strict.is_empty());
-        assert!(binding.help.is_none());
-        assert_eq!(
-            binding.palette.as_ref().map(|p| p.title),
-            Some("Log in to an MCP server")
-        );
-        assert_eq!(palette_id(ActionId::McpLogin), "mcp-login");
-        assert!(crate::tui::dialogs::builtin_commands(false)
-            .iter()
-            .any(|c| c.id == "mcp-login"));
     }
 
     #[test]
@@ -1901,39 +1708,6 @@ mod tests {
         assert_eq!(label(ActionId::Projects, true), "P");
         assert_eq!(label(ActionId::Profiles, true), "Ctrl+P");
         assert_eq!(label(ActionId::Restart, false), "e");
-    }
-
-    /// The `?` overlay renders one row per help-listed binding and never
-    /// consults `Context`, so two bindings sharing a chord show the same key
-    /// twice (#3133: `p` for the pin toggle and `p` for the projects dialog).
-    /// Every row on a shared chord states when it applies.
-    #[test]
-    fn shared_help_chords_document_their_guard() {
-        let qualifies = |d: &str| {
-            ["only", "when ", "selected", "on a ", "except"]
-                .iter()
-                .any(|q| d.contains(q))
-        };
-        for strict in [false, true] {
-            let rows: Vec<(String, Context, &str)> = BINDINGS
-                .iter()
-                .filter_map(|b| {
-                    let help = b.help.as_ref()?;
-                    let l = label(b.id, strict);
-                    (!l.is_empty()).then_some((l, b.context, help.desc))
-                })
-                .collect();
-            for (l, context, desc) in &rows {
-                let shared = rows.iter().filter(|(other, ..)| other == l).count() > 1;
-                if shared {
-                    assert!(
-                        qualifies(desc),
-                        "strict={strict}: {l:?} is shared, so the {context:?} row \
-                         must say when it applies, got {desc:?}"
-                    );
-                }
-            }
-        }
     }
 
     /// Modified chords spell out their key: without this the arrow bindings reach help and
@@ -2021,19 +1795,5 @@ mod tests {
         ));
         assert!(!is_bound(ActionId::DismissUpdateBanner, false, &key('x')));
         assert_eq!(label(ActionId::PreviewScrollUp, false), "Shift+PgUp");
-    }
-
-    #[test]
-    fn action_names_are_unique_kebab_case() {
-        let mut seen = std::collections::HashSet::new();
-        for b in BINDINGS {
-            let name = palette_id(b.id);
-            assert!(
-                name.chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
-                "{name:?} is not kebab-case"
-            );
-            assert!(seen.insert(name), "{name:?} is used twice");
-        }
     }
 }

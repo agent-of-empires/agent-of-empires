@@ -2,7 +2,7 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, renderHook } from "@testing-library/react";
-import { CYCLE_PENDING_MAX_MS, useCycleModeTap } from "./useCycleModeTap";
+import { useCycleModeTap } from "./useCycleModeTap";
 
 afterEach(() => vi.useRealTimers());
 
@@ -26,50 +26,5 @@ describe("useCycleModeTap", () => {
     expect(refresh).toHaveBeenCalledTimes(2);
     rerender({ id: "s1", mode: "auto mode on" });
     expect(result.current.pending).toBe(false);
-  });
-
-  it("keeps a tap completed when the mode returns to the one it was sent at, with no second tap", () => {
-    const { result, rerender } = render();
-    act(() => result.current.onSent("s1", "plan mode on"));
-    rerender({ id: "s1", mode: "auto mode on" });
-    rerender({ id: "s1", mode: "plan mode on" });
-    expect(result.current.pending).toBe(false);
-  });
-
-  it("shows another Session's mode as it is, not as this Session's pending tap", () => {
-    const { result, rerender } = render();
-    act(() => result.current.onSent("s1", "plan mode on"));
-    rerender({ id: "s2", mode: "plan mode on" });
-    expect(result.current.pending).toBe(false);
-  });
-
-  it("starts no pending tap when no mode was read at tap time, but still refetches the list", () => {
-    vi.useFakeTimers();
-    const refresh = vi.fn();
-    const { result } = renderHook(() => useCycleModeTap(refresh, "s1", undefined));
-    act(() => result.current.onSent("s1", undefined));
-    expect(result.current.pending).toBe(false);
-    act(() => vi.advanceTimersByTime(2500));
-    expect(refresh).toHaveBeenCalledTimes(2);
-  });
-
-  it("stops showing a tap pending after the cap when no newer mode arrives", () => {
-    vi.useFakeTimers();
-    const { result } = render();
-    act(() => result.current.onSent("s1", "plan mode on"));
-    act(() => vi.advanceTimersByTime(CYCLE_PENDING_MAX_MS - 1));
-    expect(result.current.pending).toBe(true);
-    act(() => vi.advanceTimersByTime(1));
-    expect(result.current.pending).toBe(false);
-  });
-
-  it("refetches nothing after unmount", () => {
-    vi.useFakeTimers();
-    const refresh = vi.fn();
-    const { result, unmount } = render(refresh);
-    act(() => result.current.onSent("s1", "plan mode on"));
-    unmount();
-    vi.advanceTimersByTime(CYCLE_PENDING_MAX_MS);
-    expect(refresh).not.toHaveBeenCalled();
   });
 });

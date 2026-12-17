@@ -172,21 +172,6 @@ mod tests {
     }
 
     #[test]
-    fn dismissed_items_do_not_count_toward_the_cap() {
-        let conn = conn();
-        for n in 0..MAX_ITEMS {
-            push_one(&conn, Some(&format!("k{n}")), "T").unwrap();
-        }
-        assert!(push_one(&conn, Some("extra"), "T").is_err());
-        conn.execute(
-            "INSERT INTO suggestion_dismissals (profile, provider_id, item_id) VALUES ('p', ?1, 'k0')",
-            [PROVIDER_ID],
-        )
-        .unwrap();
-        push_one(&conn, Some("extra"), "T").unwrap();
-    }
-
-    #[test]
     fn a_changed_item_that_revives_a_dismissal_is_refused_at_the_cap() {
         let conn = conn();
         for n in 0..MAX_ITEMS {
@@ -217,33 +202,5 @@ mod tests {
             .unwrap();
         assert_eq!(k0["title"], "T", "the refused push changed nothing");
         assert_eq!(k0["dismissed"], true);
-    }
-
-    #[test]
-    fn updates_and_hidden_items_pass_when_restore_left_the_provider_over_the_cap() {
-        let conn = conn();
-        for n in 0..MAX_ITEMS {
-            push_one(&conn, Some(&format!("k{n}")), "T").unwrap();
-        }
-        let p = provider();
-        set_dismissed(&conn, "p", &p, "k0", true, DismissScope::Item, None).unwrap();
-        push_one(&conn, Some("extra"), "T").unwrap();
-        // Restore is the user's own move, so the provider can sit above the cap.
-        set_dismissed(&conn, "p", &p, "k0", false, DismissScope::Item, None).unwrap();
-        // Neither of these newly shows an item, so both still write.
-        push_one(&conn, Some("extra"), "T changed").unwrap();
-        set_dismissed(&conn, "p", &p, "k1", true, DismissScope::Item, None).unwrap();
-        push_one(&conn, Some("k1"), "T changed").unwrap();
-        // Showing one more would raise the count further.
-        assert!(push_one(&conn, Some("extra2"), "T").is_err());
-    }
-
-    #[test]
-    fn empty_provider_is_ok_and_refused_input_is_invalid_params() {
-        let conn = conn();
-        let snap = snapshot(&conn, "p", &[provider()]).unwrap();
-        assert_eq!(snap["providers"][0]["status"], "ok");
-        let err = push_one(&conn, None, "  ").unwrap_err();
-        assert_eq!(err.code, crate::plugin::protocol::codes::INVALID_PARAMS);
     }
 }

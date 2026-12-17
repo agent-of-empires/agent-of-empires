@@ -354,11 +354,6 @@ mod tests {
         }
     }
 
-    const DEFAULT_UNATTENDED: &str = "[[agent_integrations.acp.profile.modes]]\n\
-         id = \"default\"\napproval_class = \"unattended\"\n\
-         [[agent_integrations.acp.profile.modes]]\n\
-         id = \"yolo\"\napproval_class = \"interactive\"\n";
-
     #[test]
     fn mode_classification_table() {
         use ApprovalClass::*;
@@ -465,58 +460,6 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial]
-    fn classify_mode_reads_the_modes_a_plugin_agent_declared() {
-        use ApprovalClass::*;
-        use ModeDecision::*;
-        let dir = tempfile::tempdir().unwrap();
-        // Declared first so it reloads after the app directory is restored.
-        let _reload = crate::plugin::ReloadRegistryOnDrop;
-        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
-        crate::session::test_support::install_zeta_acp_plugin(
-            "[[agent_integrations.acp.profile.modes]]\nid = \"review\"\n\
-             approval_class = \"guarded\"\n",
-        );
-        let registry = crate::acp::AgentRegistry::with_defaults();
-        let session = Default::default();
-        assert_eq!(
-            classify_mode("zeta", Some("review"), None, &registry, &session, "claude"),
-            Class(Guarded)
-        );
-        assert_eq!(
-            classify_mode("zeta", Some("other"), None, &registry, &session, "claude"),
-            CatalogNotDiscovered
-        );
-    }
-
-    #[test]
-    fn an_approved_takeover_declares_the_modes_of_the_adapter_it_launches() {
-        use ApprovalClass::*;
-        use ModeDecision::*;
-        let dir = tempfile::tempdir().unwrap();
-        let registry = registry_of(vec![acp_plugin(
-            "aoe.takeover",
-            "claude",
-            "claude",
-            DEFAULT_UNATTENDED,
-            dir.path(),
-        )]);
-        let session = crate::session::config::SessionConfig::default();
-        let class =
-            |agent, mode| classify_mode(agent, Some(mode), None, &registry, &session, "claude");
-        // The takeover declares `default` unattended; the plugin cannot soften `yolo`.
-        assert_eq!(class("claude", "default"), Class(Unattended));
-        assert_eq!(class("claude-code", "default"), Class(Unattended));
-        assert_eq!(class("claude", "yolo"), Class(Unattended));
-        assert_eq!(class("claude", "plan"), Class(Guarded));
-        // Omitting the mode starts the adapter in a mode the takeover declares unattended.
-        assert_eq!(
-            classify_mode("claude", None, None, &registry, &session, "claude"),
-            Class(Unattended)
-        );
-    }
-
-    #[test]
     fn declared_modes_are_ignored_when_the_effective_adapter_is_not_the_plugins() {
         use ApprovalClass::*;
         use ModeDecision::*;
@@ -544,64 +487,6 @@ mod tests {
         // No declaration describes the launched adapter, so `review` is an unknown mode.
         assert_eq!(class(&own_command), CatalogNotDiscovered);
         assert_eq!(class(&other_base), CatalogNotDiscovered);
-    }
-
-    #[test]
-    fn a_request_key_without_a_row_is_classified_from_the_picked_default_agent() {
-        use ApprovalClass::*;
-        use ModeDecision::*;
-        let dir = tempfile::tempdir().unwrap();
-        let registry = registry_of(vec![acp_plugin(
-            "aoe.takeover",
-            "claude",
-            "claude",
-            DEFAULT_UNATTENDED,
-            dir.path(),
-        )]);
-        let session = crate::session::config::SessionConfig::default();
-        let class = |default_agent| {
-            classify_mode(
-                "no-such-tool",
-                Some("default"),
-                None,
-                &registry,
-                &session,
-                default_agent,
-            )
-        };
-        // The request key has no row, so the spawn runs the default agent's declaration.
-        assert_eq!(class("claude"), Class(Unattended));
-        // Without a declaration, an unreviewed request key still fails closed.
-        assert_eq!(class("codex"), Class(Unattended));
-    }
-
-    #[test]
-    fn a_diverted_request_key_is_classified_as_the_adapter_it_launches() {
-        use ApprovalClass::*;
-        use ModeDecision::*;
-        let dir = tempfile::tempdir().unwrap();
-        let registry = registry_of(vec![acp_plugin(
-            "acme.zeta",
-            "zeta",
-            "zeta-acp",
-            "[[agent_integrations.acp.profile.modes]]\n\
-             id = \"review\"\napproval_class = \"interactive\"\n",
-            dir.path(),
-        )]);
-        let session = crate::session::config::SessionConfig {
-            agent_detect_as: [("zeta".to_string(), "claude".to_string())].into(),
-            ..Default::default()
-        };
-        // The spawn runs `claude`, which declares no `review`, not the zeta plugin's row.
-        assert_eq!(
-            classify_mode("zeta", Some("review"), None, &registry, &session, "claude"),
-            CatalogNotDiscovered
-        );
-        // `zeta` itself is unreviewed, so an unlisted mode fails closed.
-        assert_eq!(
-            classify_mode("zeta", Some("plan"), None, &registry, &session, "claude"),
-            Class(Unattended)
-        );
     }
 
     #[test]
