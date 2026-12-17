@@ -340,7 +340,11 @@ impl Shared {
     }
 
     /// Re-tail sub-agents a previous daemon launched and left unresolved.
+    /// A subagents session gets each agent's state from its child session.
     pub(super) fn resume_background_tailing(&self, launches: Vec<(String, String)>) {
+        if self.profile.supports_subagents {
+            return;
+        }
         for (agent_id, output_file) in launches {
             spawn_tailer(
                 agent_id,
@@ -462,22 +466,29 @@ impl Shared {
                 .mark_delivered(&notification.session_id, update);
         }
         let suppressing = self.suppress_history_replay.load(Ordering::Relaxed);
-        // Replayed children died with the old adapter; ingress already routed them.
-        if suppressing
-            && (from_child
+        // Replayed children died with the old adapter: only their roster
+        // rows are rebuilt. Ingress already routed them.
+        if suppressing {
+            if let SessionUpdate::SubagentUpdate(update) = notification.update {
+                if announced {
+                    self.handle_replayed_subagent_update(notification.session_id, update)
+                        .await;
+                }
+                return;
+            }
+            if from_child
                 || matches!(
                     notification.update,
-                    SessionUpdate::SubagentUpdate(_)
-                        | SessionUpdate::SessionMessage(_)
-                        | SessionUpdate::SessionMessageChunk(_)
-                ))
-        {
-            tracing::trace!(
-                target: "acp.protocol",
-                session = %self.session_label,
-                "dropping post-load subagent replay frame"
-            );
-            return;
+                    SessionUpdate::SessionMessage(_) | SessionUpdate::SessionMessageChunk(_)
+                )
+            {
+                tracing::trace!(
+                    target: "acp.protocol",
+                    session = %self.session_label,
+                    "dropping post-load subagent replay frame"
+                );
+                return;
+            }
         }
         match notification.update {
             SessionUpdate::SubagentUpdate(_) if !announced => return,

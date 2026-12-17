@@ -68,6 +68,13 @@ fn apply_state(record: &mut SubagentRecord, state: MaybeUndefined<StateUpdate>) 
     });
 }
 
+fn merge_update(record: &mut SubagentRecord, parent: &SessionId, update: SubagentUpdate) {
+    record.parent_session_id = parent.0.to_string();
+    patch(&mut record.title, update.title);
+    patch(&mut record.description, update.description);
+    apply_state(record, update.state);
+}
+
 fn heard_within_floor(seen: &HashMap<String, i64>, child: &str, now_ms: i64) -> bool {
     let floor = OFF_PROTOCOL_WORK_GRACE_FLOOR.as_millis() as i64;
     seen.get(child).is_some_and(|at| now_ms - at < floor)
@@ -183,13 +190,30 @@ impl Shared {
         self.note_child_activity(&child, local_prompt_signals, epoch)
             .await;
         self.publish_subagent(&parent, &child, |record| {
-            record.parent_session_id = parent.0.to_string();
-            patch(&mut record.title, update.title);
-            patch(&mut record.description, update.description);
-            apply_state(record, update.state);
+            merge_update(record, &parent, update);
         })
         .await;
         self.finish_background_report(&child).await;
+    }
+
+    /// A child the load replayed died with the old adapter: it rebuilds the
+    /// roster row but arms no watchdog, cannot be cancelled, and never reads
+    /// as running. The adapter's post-load state replaces it.
+    pub(super) async fn handle_replayed_subagent_update(
+        &self,
+        parent: SessionId,
+        update: SubagentUpdate,
+    ) {
+        let child = update.session_id.clone();
+        self.publish_subagent(&parent, &child, |record| {
+            merge_update(record, &parent, update);
+            record.cancel_capable = false;
+            if record.state.is_active() {
+                record.state = SubagentState::Idle;
+                record.stop_reason = Some("cancelled".into());
+            }
+        })
+        .await;
     }
 
     /// An idle background child's answer, or its error, completes its card.
@@ -563,10 +587,10 @@ mod tests {
     }
 
     /// A `session/load` replays every past child. Its children died with the
-    /// old adapter, so the replay publishes nothing and arms nothing, but
-    /// still routes.
+    /// old adapter, so the replay rebuilds their roster rows, never as running
+    /// or cancellable, and arms nothing.
     #[tokio::test]
-    async fn load_replay_publishes_no_subagent_traffic() {
+    async fn load_replay_restores_children_without_running_state() {
         let ingress = Arc::new(SessionIngress::new(Some("root".to_string().into())));
         let (event_tx, events) = mpsc::channel(16);
         let (lifecycle_tx, mut lifecycle) = mpsc::channel(16);
@@ -607,13 +631,39 @@ mod tests {
         assert!(!shared.has_active_subagent());
         assert!(lifecycle.try_recv().is_err());
         let events = drain_all(shared, events).await;
-        assert!(events.is_empty(), "{events:?}");
+        let rows: Vec<_> = events
+            .iter()
+            .map(|event| match event {
+                Event::SubagentUpdated { subagent, .. } => (
+                    subagent.state,
+                    subagent.stop_reason.as_deref(),
+                    subagent.cancel_capable,
+                ),
+                other => panic!("replay published {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (SubagentState::Idle, Some("cancelled"), false),
+                (SubagentState::Idle, Some("end_turn"), false),
+            ]
+        );
         // The replayed idle state still frees the route at the cap.
         for i in 0..MAX_CHILDREN - 1 {
             route_only(&ingress, subagent_state(&format!("r{i}"), "running")).await;
         }
         route_only(&ingress, subagent_state("new", "running")).await;
         assert!(ingress.child_route(&"child".to_string().into()).is_none());
+    }
+
+    /// A subagents session learns an agent's state from its child session, so
+    /// a resume starts no transcript tailer.
+    #[tokio::test]
+    async fn resume_starts_no_transcript_tailer_for_a_subagents_profile() {
+        let (_ingress, shared, _events) = harness();
+        shared.resume_background_tailing(vec![("agent".into(), "/tmp/agent.jsonl".into())]);
+        assert!(shared.between_prompt.bg_agents.lock().unwrap().is_empty());
     }
 
     /// A background launch's acknowledgement is not the child's answer: the
