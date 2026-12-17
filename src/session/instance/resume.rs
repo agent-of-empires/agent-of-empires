@@ -21,12 +21,20 @@ pub(super) fn managed_resume_cause(error: &anyhow::Error) -> ManagedResumeCause 
 #[error("{}", .0.message())]
 pub(crate) struct ManagedResumeRefused(pub ManagedResumeCause);
 
+#[derive(Debug, thiserror::Error)]
+#[error("agent exited immediately when pinned to session id {sid}{detail}")]
+pub(crate) struct PinnedLaunchExited {
+    sid: String,
+    detail: String,
+}
+
 /// `HonorAutoResumeSetting` respects configured fresh manual restarts.
 /// `Allow` permits resume for sends regardless of that setting. Both policies
 /// start fresh when the current ID already failed a native resume probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResumeAttemptPolicy {
     HonorAutoResumeSetting,
+    ExplicitTerminalStart,
     Allow,
 }
 
@@ -923,6 +931,37 @@ impl Instance {
         reservation: PreparedLaunchReservation,
         hook_result: Result<()>,
     ) -> Result<StartOutcome> {
+        self.finish_reserved_launch_inner(storage, size, options, reservation, hook_result, None)
+    }
+
+    pub(crate) fn finish_reserved_terminal_start(
+        &mut self,
+        storage: &dyn crate::session::SessionStore,
+        size: Option<(u16, u16)>,
+        options: ResumeLaunchOptions,
+        reservation: PreparedLaunchReservation,
+        hook_result: Result<()>,
+        prior_session_id: &mut Option<String>,
+    ) -> Result<StartOutcome> {
+        self.finish_reserved_launch_inner(
+            storage,
+            size,
+            options,
+            reservation,
+            hook_result,
+            Some(prior_session_id),
+        )
+    }
+
+    fn finish_reserved_launch_inner(
+        &mut self,
+        storage: &dyn crate::session::SessionStore,
+        size: Option<(u16, u16)>,
+        options: ResumeLaunchOptions,
+        reservation: PreparedLaunchReservation,
+        hook_result: Result<()>,
+        prior_session_id: Option<&mut Option<String>>,
+    ) -> Result<StartOutcome> {
         let PreparedLaunchReservation {
             generation,
             revival,
@@ -946,7 +985,11 @@ impl Instance {
             self.fail_reserved_launch(storage, generation, &error, None, None);
             return Err(error);
         }
+        let mut abandoned = None;
         if std::mem::take(&mut self.force_fresh_next_launch) {
+            if prior_session_id.is_some() && skipped_failed_resume_sid.is_none() {
+                abandoned.clone_from(&self.agent_session_id);
+            }
             self.resume_intent = ResumeIntent::Cleared;
         }
         let sandbox_prior = self
@@ -969,7 +1012,8 @@ impl Instance {
                     retired,
                 )
                 .map_err(|error| Box::new(LaunchFailure { error, born: None }))?;
-            prepared.require_conversation_publication |= skipped_failed_resume_sid.is_some();
+            prepared.require_conversation_publication |=
+                skipped_failed_resume_sid.is_some() || abandoned.is_some();
             self.spawn_prepared_launch(size, storage, prepared)
         })();
         let (launch_outcome, probe) = match spawned {
@@ -1048,6 +1092,9 @@ impl Instance {
             }
             self.fail_reserved_launch(storage, generation, &error, None, None);
             return Err(error);
+        }
+        if let Some(prior_session_id) = prior_session_id {
+            *prior_session_id = abandoned.filter(|sid| self.agent_session_id.as_ref() != Some(sid));
         }
         Ok(outcome)
     }
@@ -1243,7 +1290,8 @@ impl Instance {
         let sid = self.agent_session_id.as_deref()?;
         let resume_allowed_by_policy = match resume_policy {
             ResumeAttemptPolicy::Allow => true,
-            ResumeAttemptPolicy::HonorAutoResumeSetting => {
+            ResumeAttemptPolicy::HonorAutoResumeSetting
+            | ResumeAttemptPolicy::ExplicitTerminalStart => {
                 crate::session::config::profile_config::resolve_config_or_warn(
                     &self.effective_profile(),
                 )
@@ -1255,6 +1303,21 @@ impl Instance {
             && self.supports_native_resume()
             && self.resume_probe_failed_sid.as_deref() == Some(sid)
         {
+            // These sandbox transcripts cannot be rebound with set-session-id.
+            // Start may retry through the same preflight as any other native resume.
+            if resume_policy == ResumeAttemptPolicy::ExplicitTerminalStart
+                && resume_allowed_by_policy
+                && self.is_sandboxed()
+                && matches!(
+                    self.resolved_capture_backend(),
+                    Some(
+                        crate::agents::SessionCaptureBackend::Pi
+                            | crate::agents::SessionCaptureBackend::Omp
+                    )
+                )
+            {
+                return None;
+            }
             let sid = sid.to_owned();
             self.force_fresh_next_launch = true;
             return Some(sid);
@@ -1293,7 +1356,11 @@ impl Instance {
             return Ok(cleanup);
         }
         self.capture_poller.clear();
-        anyhow::bail!("agent exited immediately when pinned to session id {sid}{detail}")
+        Err(PinnedLaunchExited {
+            sid: sid.to_owned(),
+            detail,
+        }
+        .into())
     }
 
     fn remove_probed_pane(
@@ -2237,6 +2304,7 @@ mod tests {
                 ) {
                     Ok(result) => result,
                     Err(error) => {
+                        assert!(error.is::<PinnedLaunchExited>(), "{error:#}");
                         assert!(
                             error.to_string().contains("exited immediately"),
                             "{error:#}"
@@ -5896,6 +5964,100 @@ exec sleep 60
             inst.agent_session_id.as_deref(),
             Some(SIDECAR_TEST_FRESH_UUID)
         );
+    }
+
+    #[test]
+    #[serial]
+    fn guarded_terminal_start_retries_only_sandbox_transcripts_that_cannot_be_rebound() {
+        let home = crate::session::test_support::isolate_app_dir();
+        let manifest = toml::from_str(
+            r#"
+id = "test.omp-resume"
+name = "OMP resume fixture"
+version = "1.0.0"
+api_version = 31
+capabilities = ["session.integration"]
+[[agent_integrations]]
+tool = "omp-fixture"
+command = "omp-fixture"
+[agent_integrations.launch.resume]
+kind = "flag"
+flag = "--resume"
+[agent_integrations.launch.capture]
+backend = "omp"
+host = "pane_scoped"
+sandbox = "pane_scoped"
+"#,
+        )
+        .unwrap();
+        let _registry = crate::plugin::install_test_registry(vec![crate::plugin::LoadedPlugin {
+            manifest,
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        }]);
+        let sid = "11111111-2222-4333-8444-555555555555";
+        for (tool, sandboxed, policy, want_fresh) in [
+            (
+                "pi",
+                true,
+                ResumeAttemptPolicy::ExplicitTerminalStart,
+                false,
+            ),
+            (
+                "omp-fixture",
+                true,
+                ResumeAttemptPolicy::ExplicitTerminalStart,
+                false,
+            ),
+            (
+                "pi",
+                false,
+                ResumeAttemptPolicy::ExplicitTerminalStart,
+                true,
+            ),
+            (
+                "claude",
+                true,
+                ResumeAttemptPolicy::ExplicitTerminalStart,
+                true,
+            ),
+            (
+                "pi",
+                true,
+                ResumeAttemptPolicy::HonorAutoResumeSetting,
+                true,
+            ),
+            ("omp-fixture", true, ResumeAttemptPolicy::Allow, true),
+        ] {
+            let mut inst = Instance::new("retry", home.path().to_str().unwrap());
+            inst.tool = tool.into();
+            inst.command = tool.into();
+            if sandboxed {
+                inst.sandbox_info = Some(crate::session::instance::test_helpers::test_sandbox(
+                    "resume-fixture",
+                    None,
+                ));
+            }
+            inst.agent_session_id = Some(sid.into());
+            inst.resume_probe_failed_sid = Some(sid.into());
+            assert!(inst.supports_native_resume(), "{tool} sandbox={sandboxed}");
+            let skipped = inst.apply_resume_policy(policy);
+            assert_eq!(
+                skipped.as_deref(),
+                want_fresh.then_some(sid),
+                "{tool} {policy:?}"
+            );
+            assert_eq!(
+                inst.force_fresh_next_launch, want_fresh,
+                "{tool} {policy:?}"
+            );
+            assert_eq!(inst.agent_session_id.as_deref(), Some(sid));
+        }
     }
 
     /// Restart through the real prepare step (flush + capture), then the

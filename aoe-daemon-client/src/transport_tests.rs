@@ -412,6 +412,74 @@ async fn local_create_hook_refusal_times_out_while_reading_the_body() {
 }
 
 #[tokio::test]
+async fn local_start_refusals_keep_the_specific_safe_message() {
+    let client = unix_client("/unused.sock").unwrap();
+    let epoch = HeaderValue::from_static("test-epoch");
+    for (code, message) in [
+        (
+            ApiErrorCode::StartFailed,
+            "working directory '/local/project' does not exist",
+        ),
+        (
+            ApiErrorCode::BeforeStartHookFailed,
+            "the before_start hook timed out",
+        ),
+        (
+            ApiErrorCode::SandboxLoginUnsupported,
+            "use host_seed or Docker/Podman",
+        ),
+    ] {
+        let response = hyper::Response::builder()
+            .status(code.status())
+            .header(ERROR_CODE_HEADER, code.as_str())
+            .header(RUNTIME_EPOCH_HEADER, &epoch)
+            .header(RUNTIME_REVISION_HEADER, "3")
+            .extension(OperationDeadline(
+                tokio::time::Instant::now() + DEFAULT_TIMEOUT,
+            ))
+            .body(reqwest::Body::from(
+                serde_json::json!({ "message": message }).to_string(),
+            ))
+            .unwrap();
+        let error = client
+            .check_response(response.into(), false, Some(&epoch), false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), message);
+        if code == ApiErrorCode::StartFailed {
+            assert!(matches!(error, DaemonClientError::Committed { cursor, .. }
+                if cursor.epoch == "test-epoch" && cursor.revision == 3));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn start_failed_keeps_its_cursor_even_when_the_diagnostic_cannot_be_read() {
+    let client = unix_client("/unused.sock").unwrap();
+    let epoch = HeaderValue::from_static("test-epoch");
+    let (mut response, _) = stalled_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        tokio::time::Instant::now() + Duration::from_secs(2),
+    );
+    response
+        .headers_mut()
+        .insert(ERROR_CODE_HEADER, HeaderValue::from_static("start_failed"));
+    response
+        .headers_mut()
+        .insert(RUNTIME_EPOCH_HEADER, epoch.clone());
+    response
+        .headers_mut()
+        .insert(RUNTIME_REVISION_HEADER, HeaderValue::from_static("3"));
+    let error = client
+        .check_response(response, false, Some(&epoch), false)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, DaemonClientError::Committed {
+        code: ApiErrorCode::StartFailed, cursor, message: None,
+    } if cursor.revision == 3));
+}
+
+#[tokio::test]
 async fn malformed_unix_json_uses_the_redacted_decode_error() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

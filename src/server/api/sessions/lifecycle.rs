@@ -4739,22 +4739,27 @@ async fn prepare_agent_session_inner(
                 let generation = reservation.generation;
                 let admitted_extra_args = started.extra_args.clone();
                 let admitted_command = started.command.clone();
-                let outcome = started.finish_reserved_launch(
-                &native,
-                size,
-                crate::session::ResumeLaunchOptions {
-                    resume_policy: if preparation == AgentPreparation::Ensure {
-                        crate::session::ResumeAttemptPolicy::Allow
+                use crate::session::ResumeAttemptPolicy;
+                let options = crate::session::ResumeLaunchOptions {
+                    resume_policy: if report_start {
+                        ResumeAttemptPolicy::ExplicitTerminalStart
+                    } else if preparation == AgentPreparation::Ensure {
+                        ResumeAttemptPolicy::Allow
                     } else {
-                        crate::session::ResumeAttemptPolicy::HonorAutoResumeSetting
+                        ResumeAttemptPolicy::HonorAutoResumeSetting
                     },
                     restart: true,
                     discard_sandbox_container: conversation_carry.2,
                     conversation_carry: conversation_carry.1,
-                },
-                reservation,
-                hooks,
-            );
+                };
+                let mut prior_session_id = None;
+                let outcome = if report_start {
+                    started.finish_reserved_terminal_start(
+                        &native, size, options, reservation, hooks, &mut prior_session_id,
+                    )
+                } else {
+                    started.finish_reserved_launch(&native, size, options, reservation, hooks)
+                };
                 let pending = outcome.as_ref().err().and_then(
                     |error| error.downcast_ref::<crate::session::LaunchFinalizationPending>(),
                 );
@@ -4823,7 +4828,7 @@ async fn prepare_agent_session_inner(
                         None,
                     );
                 }
-                Ok(Some((generation, started, outcome, (title, lifecycle), panes)))
+                Ok(Some((generation, started, outcome, (title, lifecycle), panes, prior_session_id)))
             })
             .await
         }
@@ -4834,8 +4839,9 @@ async fn prepare_agent_session_inner(
     #[cfg(all(test, unix))]
     durable_stop_tests::pause_before_adoption(&id).await;
     let mut launch_failed_before_pane = false;
+    let mut abandoned_session_id = None;
     let outcome = match result {
-        Ok(Ok(Some((generation, started, outcome, ownership, panes)))) => {
+        Ok(Ok(Some((generation, started, outcome, ownership, panes, prior_session_id)))) => {
             let no_pane_created = !started.launch_created_pane;
             let adopted = {
                 let _publication = state.publication.write().await;
@@ -4880,6 +4886,7 @@ async fn prepare_agent_session_inner(
             drop(ownership);
             if adopted {
                 launch_failed_before_pane = no_pane_created && outcome.is_err();
+                abandoned_session_id = prior_session_id;
                 outcome.map(Some)
             } else {
                 // Adoption fences runtime replacement, not the migration failure result.
@@ -4912,6 +4919,8 @@ async fn prepare_agent_session_inner(
                 if report_start {
                     let code = if error.is::<crate::session::SandboxLoginRequired>() {
                         Some(ApiErrorCode::SandboxLoginRequired)
+                    } else if error.is::<crate::session::SandboxLoginUnsupported>() {
+                        Some(ApiErrorCode::SandboxLoginUnsupported)
                     } else if error.is::<crate::session::BeforeStartHookError>() {
                         Some(ApiErrorCode::BeforeStartHookFailed)
                     } else {
@@ -4958,7 +4967,10 @@ async fn prepare_agent_session_inner(
             } else {
                 tracing::warn!(target: "http.api.sessions", session = %id, %error, "session start failed");
                 let message = "Session start failed; check the Daemon logs for the cause";
-                if report_start && launch_failed_before_pane {
+                if report_start
+                    && (launch_failed_before_pane
+                        || error.is::<crate::session::PinnedLaunchExited>())
+                {
                     let message = if local_start_owner {
                         format!("Session start failed: {error:#}")
                     } else {
@@ -5086,9 +5098,18 @@ async fn prepare_agent_session_inner(
             Some(match outcome {
                 None => TerminalStartOutcome::AlreadyReady,
                 Some(StartOutcome::Resumed) => TerminalStartOutcome::Resumed,
-                Some(StartOutcome::Fresh) => TerminalStartOutcome::Fresh,
-                Some(StartOutcome::FreshAfterFailedResume { .. }) => {
-                    TerminalStartOutcome::FreshAfterFailedResume
+                Some(StartOutcome::Fresh) => match abandoned_session_id {
+                    Some(prior_session_id) => TerminalStartOutcome::AssociationReplaced {
+                        prior_session_id,
+                        after_failed_resume: false,
+                    },
+                    None => TerminalStartOutcome::Started,
+                },
+                Some(StartOutcome::FreshAfterFailedResume { sid }) => {
+                    TerminalStartOutcome::AssociationReplaced {
+                        prior_session_id: sid,
+                        after_failed_resume: true,
+                    }
                 }
                 Some(StartOutcome::Indeterminate { .. } | StartOutcome::ResumeFailed { .. }) => {
                     unreachable!("failed launch already returned a refusal")

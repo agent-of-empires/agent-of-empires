@@ -1465,6 +1465,32 @@ fn cli_terminal_stop_never_falls_back_and_uses_the_selected_profile() {
     assert!(h.tmux_has_session(&other));
 }
 
+#[test]
+#[parallel]
+fn cli_terminal_start_shows_the_local_cause_of_a_committed_launch_failure() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("cli_start_failure");
+    h.use_claude_agent();
+    h.stop_daemon_on_drop();
+    let project = h.home_path().join("removed-start-project");
+    std::fs::create_dir(&project).unwrap();
+    let id = h.add_session(&[
+        project.to_str().unwrap(),
+        "-t",
+        "Missing directory",
+        "--tool",
+        "claude",
+        "--terminal-view",
+    ]);
+    std::fs::remove_dir(&project).unwrap();
+
+    let failed = h.run_cli_err(&["session", "start", &id]);
+    assert!(failed.contains("working directory"), "{failed}");
+    assert!(failed.contains("removed-start-project"), "{failed}");
+    assert!(!failed.contains("outcome unconfirmed"), "{failed}");
+    assert!(!h.tmux_has_session(&tmux_name(&id, "Missing directory")));
+}
+
 /// #3625: `aoe session capture` must run the profile's own
 /// `[[agents.<name>.status_rules]]`, which the manifest-backed branch skipped,
 /// so the CLI and the dashboard agree on a pane's status.

@@ -2693,6 +2693,7 @@ fn managed_resume_refusal_keeps_recovery_visible_and_restart_available() {
             code: crate::daemon::ApiErrorCode::ManagedResumeRefused(
                 crate::session::ManagedResumeCause::WrapperContractRequired,
             ),
+            message: None,
         };
         let message = if action == "start" {
             format!("Session started; pane preparation failed: {refusal}")

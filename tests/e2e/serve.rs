@@ -1935,6 +1935,7 @@ async fn daemon_trash_restore_purge_preserves_collisions_and_allows_retry() {
     let DaemonClientError::Committed {
         cursor: failed_cursor,
         code,
+        message: None,
     } = refused
     else {
         panic!("dirty purge must preserve its committed failure receipt: {refused}");

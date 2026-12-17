@@ -759,16 +759,21 @@ async fn start_session(profile: &str, args: SessionIdArgs) -> Result<()> {
         .await
         .map_err(|error| start_refusal(error, &row.id))?;
     let title = super::terminal_text(&row.title);
-    match receipt.outcome {
-        TerminalStartOutcome::AlreadyReady | TerminalStartOutcome::Resumed => {
-            println!("✓ Started session: {title}");
-        }
-        TerminalStartOutcome::Fresh => println!("✓ Started session: {title} (new conversation)"),
-        TerminalStartOutcome::FreshAfterFailedResume => {
-            println!(
-                "✓ Started session: {title} (new conversation after a previous resume failure)"
-            );
-        }
+    println!("✓ Started session: {title}");
+    if let TerminalStartOutcome::AssociationReplaced {
+        prior_session_id,
+        after_failed_resume,
+    } = receipt.outcome
+    {
+        let reason = if after_failed_resume {
+            " after a failed resume"
+        } else {
+            ""
+        };
+        println!(
+            "AoE replaced its association with conversation {}{reason}. The original transcript was not deleted.",
+            super::terminal_text(&prior_session_id),
+        );
     }
     Ok(())
 }
@@ -784,24 +789,9 @@ fn start_refusal(error: DaemonClientError, id: &str) -> anyhow::Error {
             ..
         } => anyhow::anyhow!("The selected Terminal session changed; nothing was started"),
         DaemonClientError::Status {
-            code: Some(ApiErrorCode::BeforeStartHookFailed),
+            code: Some(ApiErrorCode::StartFailed | ApiErrorCode::BeforeStartHookFailed),
             ..
         } => refusal(error),
-        DaemonClientError::Status {
-            code: Some(ApiErrorCode::StartFailed | ApiErrorCode::SandboxLoginRequired),
-            ref body,
-            ..
-        } => {
-            #[derive(serde::Deserialize)]
-            struct Message {
-                message: String,
-            }
-            if let Ok(Message { message }) = serde_json::from_str(body) {
-                anyhow::anyhow!("{}", super::terminal_text(&message))
-            } else {
-                refusal(error)
-            }
-        }
         DaemonClientError::Status { status, .. }
             if status.is_server_error()
                 || status.is_redirection()

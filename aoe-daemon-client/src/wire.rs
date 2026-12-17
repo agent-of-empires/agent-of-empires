@@ -942,13 +942,16 @@ pub struct StartSessionRequest {
     pub expected_terminal_profile: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
 pub enum TerminalStartOutcome {
     AlreadyReady,
     Resumed,
-    Fresh,
-    FreshAfterFailedResume,
+    Started,
+    AssociationReplaced {
+        prior_session_id: String,
+        after_failed_resume: bool,
+    },
 }
 
 /// Explicit relaunch; omitted launch settings preserve the authoritative values.

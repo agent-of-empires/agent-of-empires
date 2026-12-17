@@ -2836,7 +2836,10 @@ async fn terminal_start_repairs_stale_running_status_and_reuses_the_pane() -> an
         "start with a stale Running row",
     )
     .await;
-    assert_eq!(start_response_json(response).await["outcome"], "fresh");
+    assert_eq!(
+        start_response_json(response).await["outcome"]["status"],
+        "started"
+    );
     assert_eq!(
         crate::tmux::unique_agent_session_name(&id)?.as_deref(),
         Some(pane.name()),
@@ -3143,7 +3146,7 @@ async fn running_restart_respawns_while_start_remains_idempotent() -> anyhow::Re
     .into_response();
     assert_eq!(guarded.status(), StatusCode::OK);
     assert_eq!(
-        start_response_json(guarded).await["outcome"],
+        start_response_json(guarded).await["outcome"]["status"],
         "already_ready"
     );
     assert_eq!(pane_field(&name, "#{pane_pid}"), respawned_pid);

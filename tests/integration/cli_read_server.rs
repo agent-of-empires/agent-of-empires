@@ -336,7 +336,20 @@ async fn terminal_start_checks_capability_and_never_replays_a_lost_receipt() -> 
             "session is in trash",
             1,
         ),
-        (false, "terminal", "start_failed", "Session start failed", 1),
+        (
+            false,
+            "terminal",
+            "start_failed",
+            "check the Daemon logs",
+            1,
+        ),
+        (
+            false,
+            "terminal",
+            "sandbox_login_unsupported",
+            "unsupported by this runtime",
+            1,
+        ),
         (
             false,
             "terminal",
@@ -359,7 +372,8 @@ async fn terminal_start_checks_capability_and_never_replays_a_lost_receipt() -> 
             1,
         ),
         (false, "terminal", "ok", "", 1),
-        (false, "terminal", "fresh_after_failed_resume", "", 1),
+        (false, "terminal", "started", "", 1),
+        (false, "terminal", "association_replaced", "", 1),
     ] {
         let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
         let requests = captured.clone();
@@ -406,13 +420,16 @@ async fn terminal_start_checks_capability_and_never_replays_a_lost_receipt() -> 
                             Err::<Bytes, _>(std::io::Error::other("lost response"))
                         }))
                     }
-                    "ok" | "fresh_after_failed_resume" | "malformed" => {
+                    "ok" | "started" | "association_replaced" | "malformed" => {
                         response = response.header(RUNTIME_EPOCH_HEADER, "epoch")
                             .header(RUNTIME_REVISION_HEADER, "2");
                         match outcome {
                             "malformed" => Body::from("{}"),
-                            "ok" => Body::from(r#"{"outcome":"already_ready"}"#),
-                            code => Body::from(json!({ "outcome": code }).to_string()),
+                            "ok" => Body::from(r#"{"outcome":{"status":"already_ready"}}"#),
+                            "started" => Body::from(r#"{"outcome":{"status":"started"}}"#),
+                            _ => Body::from(json!({ "outcome": {
+                                "status": outcome, "prior_session_id": "original-native-id", "after_failed_resume": true
+                            }}).to_string()),
                         }
                     }
                     code => {
@@ -423,7 +440,13 @@ async fn terminal_start_checks_capability_and_never_replays_a_lost_receipt() -> 
                         };
                         response = response.status(status)
                             .header(agent_of_empires::daemon::ERROR_CODE_HEADER, code);
-                        Body::empty()
+                        if code == "start_failed" {
+                            response = response.header(RUNTIME_EPOCH_HEADER, "epoch")
+                                .header(RUNTIME_REVISION_HEADER, "2");
+                            Body::from(r#"{"message":"private-working-directory"}"#)
+                        } else {
+                            Body::empty()
+                        }
                     }
                 };
                 response.body(body).unwrap()
@@ -455,10 +478,16 @@ async fn terminal_start_checks_capability_and_never_replays_a_lost_receipt() -> 
                 result.stderr
             );
         }
-        if outcome == "fresh_after_failed_resume" {
+        if outcome == "start_failed" {
+            assert!(!result.stderr.contains("private-working-directory"));
+        }
+        if outcome == "association_replaced" {
             assert!(result
                 .stdout
-                .contains("new conversation after a previous resume failure"));
+                .contains("original-native-id after a failed resume"));
+        } else {
+            assert!(!result.stdout.contains("replaced its association"));
+            assert!(!result.stdout.contains("new conversation"));
         }
         let requests = captured.lock().unwrap();
         assert_eq!(requests.len(), posts, "{outcome}: {}", result.stderr);

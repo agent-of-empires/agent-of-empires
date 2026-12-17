@@ -45,6 +45,7 @@ pub enum ApiErrorCode {
     ManagedResumeRefused(ManagedResumeCause),
     StartFailed,
     SandboxLoginRequired,
+    SandboxLoginUnsupported,
     BeforeStartHookFailed,
     SandboxMigrationDeferred,
     SandboxMigrationFailed,
@@ -166,6 +167,7 @@ impl ApiErrorCode {
             Self::LaunchIndeterminate => "launch_indeterminate",
             Self::ManagedResumeRefused(_) => "managed_resume_refused",
             Self::SandboxLoginRequired => "sandbox_login_required",
+            Self::SandboxLoginUnsupported => "sandbox_login_unsupported",
             Self::BeforeStartHookFailed => "before_start_hook_failed",
             Self::NoRevive => "no_revive",
             Self::CreationTrustChanged => "creation_trust_changed",
@@ -285,6 +287,7 @@ impl ApiErrorCode {
             | Self::ModelPinned
             | Self::PullReplaced
             | Self::SandboxLoginRequired
+            | Self::SandboxLoginUnsupported
             | Self::WorktreeRestoreFailed => StatusCode::CONFLICT,
             Self::PendingTargetGone => StatusCode::NOT_FOUND,
             Self::ProviderPluginInactive | Self::ProviderCallUndeclared => StatusCode::NOT_FOUND,
@@ -407,6 +410,7 @@ impl ApiErrorCode {
             b"creation_cancelled" => Self::CreationCancelled,
             b"start_failed" => Self::StartFailed,
             b"sandbox_login_required" => Self::SandboxLoginRequired,
+            b"sandbox_login_unsupported" => Self::SandboxLoginUnsupported,
             b"before_start_hook_failed" => Self::BeforeStartHookFailed,
             b"sandbox_migration_deferred" => Self::SandboxMigrationDeferred,
             b"sandbox_migration_failed" => Self::SandboxMigrationFailed,
@@ -1201,6 +1205,7 @@ mod tests {
             PendingTargetGone,
             StartFailed,
             SandboxLoginRequired,
+            SandboxLoginUnsupported,
             BeforeStartHookFailed,
             SandboxMigrationDeferred,
             SandboxMigrationFailed,
