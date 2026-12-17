@@ -8,7 +8,7 @@ import type { AgentFocus } from "./acp/BackgroundAgentsPanel";
 import { hasStartedBefore } from "./acp/startupWait";
 import { recreateContainer } from "./sidebar/sessionActionTargets";
 import type { NewSessionLike } from "./acp/ContainerGoneCard";
-import { FilesPane } from "./FilesPane";
+import { FilesPane, type FileTreeProps } from "./FilesPane";
 import { DiffFileList } from "./diff/DiffFileList";
 import { FileContentViewer } from "./diff/FileContentViewer";
 import { CommentsBanner } from "./diff/comments/CommentsBanner";
@@ -82,6 +82,7 @@ interface Props {
   onSelectFile: (path: string, repoName?: string) => void;
   onOpenFileRef: (ref: FileRef) => void;
   onCloseFile: () => void;
+  fileTree: FileTreeProps;
   onDiffRefresh: () => void;
   commentsEnabled: boolean;
   commentSendEnabled: boolean;
@@ -140,6 +141,7 @@ export function MobileMainPane({
   onSelectFile,
   onOpenFileRef,
   onCloseFile,
+  fileTree,
   onDiffRefresh,
   commentsEnabled,
   commentSendEnabled,
@@ -338,11 +340,17 @@ export function MobileMainPane({
             className="absolute inset-0 z-10 flex flex-col min-h-0 overflow-hidden bg-surface-900"
             style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
           >
-            <FilesPane
-              key={activeSessionId ?? "none"}
-              sessionId={activeSessionId}
-              structured={activeSession?.view === "structured"}
-            />
+            {/* A phone has no main area beside the tree, so the opened file covers it until Back. */}
+            {selectedFilePath && selectedFileExternal && activeSessionId ? (
+              <FileContentViewer
+                sessionId={activeSessionId}
+                filePath={selectedFilePath}
+                structured={activeSession?.view === "structured"}
+                onBack={onCloseFile}
+              />
+            ) : (
+              <FilesPane key={activeSessionId ?? "none"} sessionId={activeSessionId} {...fileTree} />
+            )}
           </div>
         )}
 

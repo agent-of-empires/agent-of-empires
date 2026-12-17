@@ -644,6 +644,43 @@ export function sessionRawFileUrl(id: string, filePath: string): string {
   return `/api/sessions/${id}/file/raw?${params.toString()}`;
 }
 
+export interface DirEntry {
+  name: string;
+  kind: "dir" | "file" | "symlink";
+}
+
+export interface DirListing {
+  entries: DirEntry[];
+  truncated: boolean;
+}
+
+/** One folder of the session's project tree. Paths are relative to the session root; "" is the root. */
+export function listSessionDir(id: string, path: string): Promise<DirListing | null> {
+  return fetchJson<DirListing>(`/api/sessions/${id}/files?${new URLSearchParams({ path }).toString()}`);
+}
+
+/** A project tree change; `error` carries the Daemon's refusal. */
+async function treeWrite(url: string, init: RequestInit): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const response = await send(url, init);
+    return { ok: response.ok, error: stringField(response.payload, "message") };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export function createSessionEntry(id: string, path: string, kind: "file" | "dir") {
+  return treeWrite(`/api/sessions/${id}/files`, jsonInit("POST", { path, kind }));
+}
+
+export function moveSessionEntry(id: string, from: string, to: string) {
+  return treeWrite(`/api/sessions/${id}/files/move`, jsonInit("POST", { from, to }));
+}
+
+export function deleteSessionEntry(id: string, path: string) {
+  return treeWrite(`/api/sessions/${id}/files?${new URLSearchParams({ path }).toString()}`, { method: "DELETE" });
+}
+
 // --- Settings ---
 
 /** Sections and fields come from the server schema (`SchemaSettings`, generated), so a name the

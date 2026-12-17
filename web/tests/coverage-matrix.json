@@ -3848,8 +3848,7 @@
       "specs": [
         "src/components/diff/__tests__/FileContentViewer.test.tsx",
         "src/components/diff/__tests__/BinaryFileView.test.tsx",
-        "src/components/diff/__tests__/FullFileViewer.test.tsx",
-        "src/components/__tests__/FilesPane.test.tsx"
+        "src/components/diff/__tests__/FullFileViewer.test.tsx"
       ],
       "components": [
         "web/src/components/FilesPane.tsx",
@@ -3857,6 +3856,21 @@
         "web/src/components/diff/BinaryFileView.tsx",
         "web/src/components/diff/FullFileViewer.tsx"
       ]
+    },
+    {
+      "id": "files.project-tree",
+      "kind": "vitest",
+      "risk": "high",
+      "specs": ["src/components/__tests__/FilesPane.test.tsx", "tests/files-tree.spec.ts"],
+      "components": [
+        "web/src/components/FilesPane.tsx",
+        "web/src/components/files/DeleteEntryConfirm.tsx",
+        "web/src/components/files/useFileTree.ts",
+        "web/src/components/diff/FileContextMenu.tsx",
+        "web/src/lib/api.ts",
+        "web/src/App.tsx"
+      ],
+      "notes": "Lazy folder loading, opening files in the main area, create, rename, move by drag and drop, and delete, gated by the Edit project files setting."
     },
     {
       "id": "right-panel.files-pane-live",
