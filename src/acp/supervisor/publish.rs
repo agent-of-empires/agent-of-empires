@@ -362,23 +362,54 @@ impl<S: BroadcastSink> Supervisor<S> {
             .map(|record| (record.agent_key, record.source_profile, record.cwd))
     }
 
-    /// The agent and execution the session's installed worker was pinned with.
+    /// The agent and execution the session's runner was pinned with: the installed worker's,
+    /// else that of a live runner not reattached yet, read from its record.
     pub(crate) async fn pinned(&self, session_id: &str) -> Option<super::Classified> {
-        self.workers.lock().await.get(session_id)?.pinned.clone()
+        if let Some(handle) = self.workers.lock().await.get(session_id) {
+            return handle.pinned.clone();
+        }
+        let session_id = session_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            live_record_agent(&session_id).map(|record| super::launch::record_pin(&record))
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
-    /// The pinned executions of every installed worker, by session id.
+    /// [`Self::pinned`]'s execution for each of `session_ids` that has one.
     pub(crate) async fn pinned_executions(
         &self,
+        session_ids: Vec<String>,
     ) -> std::collections::HashMap<String, crate::acp::agent_profiles::Execution> {
-        self.workers
-            .lock()
-            .await
-            .iter()
-            .filter_map(|(id, handle)| {
-                Some((id.clone(), handle.pinned.as_ref()?.execution.clone()))
-            })
-            .collect()
+        let mut pins = std::collections::HashMap::new();
+        let mut unresolved = Vec::new();
+        {
+            let workers = self.workers.lock().await;
+            for id in session_ids {
+                match workers.get(&id) {
+                    Some(handle) => {
+                        if let Some(pin) = &handle.pinned {
+                            pins.insert(id, pin.execution.clone());
+                        }
+                    }
+                    None => unresolved.push(id),
+                }
+            }
+        }
+        let recorded = tokio::task::spawn_blocking(move || {
+            unresolved
+                .into_iter()
+                .filter_map(|id| {
+                    let record = live_record_agent(&id)?;
+                    Some((id, super::launch::record_pin(&record).execution))
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        pins.extend(recorded);
+        pins
     }
 
     /// The session's worker agent key; see [`Self::worker_agent`].
@@ -814,6 +845,28 @@ mod tests {
         // No plugin declares `/reset` any more; the worker still resets on it.
         let executed = sup.execution_for_session("s-pinned", "/reset").await;
         assert!(executed.drives_reset("/reset") && !executed.is_clear_command("/clear"));
+    }
+
+    /// A runner alive but not reattached yet executes its record's pin, not what the current
+    /// registry resolves for its agent.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_runner_before_reattach_executes_its_recorded_pin() {
+        let _home = isolate_home();
+        let sup = Supervisor::new(VecSink::new());
+        let _live = save_agent_record("s-recorded", "claude", true);
+        let mut execution = crate::acp::agent_profiles::resolve("claude")
+            .execution
+            .clone();
+        execution.clear_aliases = vec!["/reset".into()];
+        assert!(worker_registry::pin_execution("s-recorded", 0, &execution).unwrap());
+        let executed = sup.execution_for_session("s-recorded", "/reset").await;
+        assert!(executed.drives_reset("/reset") && !executed.is_clear_command("/clear"));
+        assert_eq!(
+            sup.pinned_executions(vec!["s-recorded".into()]).await["s-recorded"],
+            execution
+        );
+        worker_registry::delete("s-recorded").ok();
     }
 
     #[tokio::test]

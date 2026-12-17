@@ -308,7 +308,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 Ok(guard) => guard,
                 Err(()) => return Err(self.cancelled_spawn(&lease).await),
             };
-        let (mut config, context_reset, mcp_notices, execution) = match await_resume_to_completion(
+        let (mut config, context_reset, mcp_notices, resolved) = match await_resume_to_completion(
             reservation.cancellation(),
             self.spawn_config(&req, lease.epoch()),
         )
@@ -496,6 +496,12 @@ impl<S: BroadcastSink> Supervisor<S> {
         let kind = WorkerKind::Runner {
             spawn_config: Box::new(config),
         };
+        // A neutral boot runs the adapter without the plugin's proxy, so it runs core's fields.
+        let execution = if degraded.is_some() {
+            resolved.profile.execution.clone()
+        } else {
+            resolved.execution
+        };
         // An explicit persisted mode wins over the yolo bool.
         let spawn_mode = req.acp_mode_id.clone().or_else(|| {
             req.yolo_mode
@@ -568,7 +574,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             SpawnConfig,
             Option<PendingContextReset>,
             Vec<Event>,
-            crate::acp::agent_profiles::Execution,
+            crate::acp::agent_profiles::SessionProfile,
         ),
         SupervisorError,
     > {
@@ -596,12 +602,11 @@ impl<S: BroadcastSink> Supervisor<S> {
         let proxy = req.proxy.clone().or(registry_proxy);
         // Resolved here, before the worker is installed, so no await sits between the install
         // and `set_mode`, and pinned on the worker for its prompts.
-        let execution = crate::acp::agent_profiles::resolve_session(
+        let resolved = crate::acp::agent_profiles::resolve_session(
             &registry,
             &resolved_cfg.session,
             &req.agent,
-        )
-        .execution;
+        );
         let wrapper_substitution = wrapper_substitution_for(
             &registry,
             &req.tool,
@@ -799,7 +804,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             },
             context_reset,
             mcp_notices,
-            execution,
+            resolved,
         ))
     }
 
@@ -1105,33 +1110,17 @@ impl<S: BroadcastSink> Supervisor<S> {
             return Err(SupervisorError::AgentNotAllowed(agent_key));
         }
 
-        // The runner's own pin, never the current registry's, which may name another adapter.
-        // A record without one falls back to core's execution under the session's config.
-        let execution = match record.execution.clone() {
-            Some(execution) => execution,
-            None => {
-                let (profile, cwd, key) = (
-                    record.source_profile.clone().unwrap_or_default(),
-                    record.cwd.clone(),
-                    agent_key.clone(),
-                );
-                tokio::task::spawn_blocking(move || {
-                    let cfg = resolve_config_with_repo_or_warn(&profile, &cwd);
-                    crate::acp::agent_profiles::resolve_with_config(&key, &cfg.session)
-                        .execution
-                        .clone()
-                })
+        let pinned = {
+            let mut record = record.clone();
+            record.agent_key.clone_from(&agent_key);
+            tokio::task::spawn_blocking(move || record_pin(&record))
                 .await
-                .unwrap_or_else(|_| {
-                    crate::acp::agent_profiles::resolve(&agent_key)
+                .unwrap_or_else(|_| super::Classified {
+                    execution: crate::acp::agent_profiles::resolve(&agent_key)
                         .execution
-                        .clone()
+                        .clone(),
+                    agent: agent_key.clone(),
                 })
-            }
-        };
-        let pinned = super::Classified {
-            agent: agent_key.clone(),
-            execution,
         };
 
         let Some(stored_acp_session_id) = record.stored_acp_session_id.clone() else {
@@ -2375,9 +2364,41 @@ pub(super) async fn persist_pin(
     })
     .await;
     if !matches!(written, Ok(Ok(true))) {
-        debug!(target: "acp.supervisor", session = %session_id, ?written,
+        warn!(target: "acp.supervisor", session = %session_id, ?written,
             "the runner record did not take the pinned execution");
     }
+}
+
+/// The pin a runner's record carries, else core's execution for its agent under the session's
+/// config, for a record an older host wrote. Never the current registry's, which may name
+/// another adapter. Reads configuration, so call it off the runtime.
+pub(super) fn record_pin(
+    record: &crate::process::worker_registry::WorkerRecord,
+) -> super::Classified {
+    let execution = record.execution.clone().unwrap_or_else(|| {
+        core_execution(
+            &record.agent_key,
+            record.source_profile.as_deref(),
+            &record.cwd,
+        )
+    });
+    super::Classified {
+        agent: record.agent_key.clone(),
+        execution,
+    }
+}
+
+/// Core's execution for `agent` under the session's config: what an adapter runs without its
+/// plugin. Reads configuration, so call it off the runtime.
+pub(super) fn core_execution(
+    agent: &str,
+    source_profile: Option<&str>,
+    project: &std::path::Path,
+) -> crate::acp::agent_profiles::Execution {
+    let cfg = resolve_config_with_repo_or_warn(source_profile.unwrap_or_default(), project);
+    crate::acp::agent_profiles::resolve_with_config(agent, &cfg.session)
+        .execution
+        .clone()
 }
 #[cfg(test)]
 mod tests {
@@ -2574,8 +2595,13 @@ time.sleep(60)
         let supervisor = Supervisor::new(VecSink::new());
         let mut request = spawn_request("featured-yolo");
         request.agent = "zeta".into();
-        let (.., execution) = supervisor.spawn_config(&request, 1).await.unwrap();
-        assert_eq!(execution.yolo_mode_id.as_deref(), Some("zeta-yolo"));
+        let (.., resolved) = supervisor.spawn_config(&request, 1).await.unwrap();
+        assert_eq!(
+            resolved.execution.yolo_mode_id.as_deref(),
+            Some("zeta-yolo")
+        );
+        // A neutral boot runs the adapter raw, so it pins core's fields instead.
+        assert!(resolved.profile.execution.yolo_mode_id.is_none());
     }
 
     /// A supervisor built before a plugin changes still launches against the plugin as it is
