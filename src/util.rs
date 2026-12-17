@@ -1,5 +1,6 @@
 //! Small crate-internal utilities shared across modules.
 
+pub(crate) mod binding_secret;
 pub(crate) mod open_url;
 pub(crate) mod secure_store;
 

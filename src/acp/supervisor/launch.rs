@@ -6194,7 +6194,7 @@ time.sleep(60)
     /// Reaps the runner and aborts its handshake, including when attach fails.
     struct AttachBackgroundAgentFixture {
         store: Arc<crate::acp::event_store::EventStore>,
-        rx: tokio::sync::broadcast::Receiver<crate::server::AcpBroadcastFrame>,
+        rx: tokio::sync::broadcast::Receiver<crate::acp::protocol::AcpBroadcastFrame>,
         supervisor: Supervisor<super::super::ChannelSink>,
         runner_handshake: tokio::task::JoinHandle<()>,
         fake_runner: std::process::Child,

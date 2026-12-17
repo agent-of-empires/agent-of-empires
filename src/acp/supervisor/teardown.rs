@@ -3887,7 +3887,7 @@ mod tests {
         done: tokio::sync::mpsc::UnboundedReceiver<()>,
         release: std::sync::mpsc::Sender<()>,
         _keep: (
-            tokio::sync::broadcast::Receiver<crate::server::AcpBroadcastFrame>,
+            tokio::sync::broadcast::Receiver<crate::acp::protocol::AcpBroadcastFrame>,
             tempfile::TempDir,
         ),
     }
