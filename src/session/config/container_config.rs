@@ -239,16 +239,12 @@ fn pinned_declared_rows(entry: &Declaration) -> Option<Vec<AgentConfigMount>> {
             return None;
         }
         let owned_name = |name: &str| {
-            pinned.shared_credential_files.contains(&name)
-                || pinned
-                    .keychain_credential
-                    .is_some_and(|(_, file)| file == name)
-                || pinned
-                    .credential_pairs
-                    .iter()
-                    .any(|(a, b)| *a == name || *b == name)
-                || pinned.sqlite_seed_files.contains(&name)
-                || pinned.home_seed_files.iter().any(|(file, _)| *file == name)
+            let is = |owned: &str| owned.eq_ignore_ascii_case(name);
+            pinned.shared_credential_files.iter().any(|f| is(f))
+                || pinned.keychain_credential.is_some_and(|(_, file)| is(file))
+                || pinned.credential_pairs.iter().any(|(a, b)| is(a) || is(b))
+                || pinned.sqlite_seed_files.iter().any(|f| is(f))
+                || pinned.home_seed_files.iter().any(|(file, _)| is(file))
         };
         let names_owned = [&row.copy_files, &row.copy_dirs, &row.preserve_files]
             .into_iter()
@@ -7669,7 +7665,8 @@ sandbox = "pane_scoped"
         for (name, applies) in [
             (".claude.json", false),
             (".credentials.json", false),
-            ("sub/.credentials.json", false),
+            (".CLAUDE.json", false),
+            ("sub/.Credentials.json", false),
             ("hooks", true),
         ] {
             let manifest = aoe_plugin_api::PluginManifest::from_toml_str(
