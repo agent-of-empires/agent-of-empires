@@ -74,6 +74,12 @@ const renderTab = (tab: string) =>
 
 /** The setting row holding `label`, found by its key's wrapper. */
 const rowOf = (label: string) => screen.getByText(label).closest("[data-settings-field]") as HTMLElement;
+/** The ids describing the control `label` names. */
+const describedBy = (label: string) =>
+  document
+    .getElementById(screen.getByText(label).closest("label")!.htmlFor)
+    ?.getAttribute("aria-describedby")
+    ?.split(" ");
 
 describe("Settings layout", () => {
   it("puts one Needs restart on a section's heading when every open row needs it, and keeps it on folded rows", async () => {
@@ -85,6 +91,7 @@ describe("Settings layout", () => {
     const group = screen.getByTestId("settings-keep-sessions-running");
     expect(within(group).getAllByText("Needs restart")).toHaveLength(1);
     expect(within(rowOf("Run Sessions in systemd scopes")).queryByText("Needs restart")).toBeNull();
+    expect(describedBy("Run Sessions in systemd scopes")).toContain(within(heading).getByText("Needs restart").id);
     fireEvent.click(within(group).getByRole("button", { name: /Advanced/ }));
     expect(within(rowOf("Slice")).getByText("Needs restart")).toBeTruthy();
     expect(screen.queryByTestId("settings-page-restart")).toBeNull();
@@ -106,7 +113,7 @@ describe("Settings layout", () => {
     schema = [TMUX_SOCKET];
     renderTab("tmux");
     await screen.findByText("Socket name");
-    expect(screen.getByTestId("settings-page-restart")).toBeTruthy();
+    expect(describedBy("Socket name")).toContain(screen.getByTestId("settings-page-restart").id);
     expect(within(rowOf("Socket name")).queryByText("Needs restart")).toBeNull();
     expect(screen.getAllByText("Needs restart")).toHaveLength(1);
   });

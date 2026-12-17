@@ -32,8 +32,9 @@ interface Props {
   hideFields?: readonly string[];
   /** A line under a text field's summary, drawn from the text as typed, that also describes the field. */
   notes?: Partial<Record<string, (typed: string) => ReactNode>>;
-  /** The heading above says "Needs restart", so open rows leave it off; one that applies at once says "Applies now". */
-  restartAbove?: boolean;
+  /** The id of the "Needs restart" tag on the heading above, so open rows leave it off and are described by it; one
+   *  that applies at once says "Applies now". */
+  restartAbove?: string;
 }
 
 /** Client-side list-entry check mirroring the server rule. */
@@ -224,7 +225,7 @@ export function SchemaSection({
   onlyFields,
   hideFields,
   notes,
-  restartAbove = false,
+  restartAbove,
 }: Props) {
   const [typed, setTyped] = useState<Record<string, string | null>>({});
   const fields = visibleFields(schema, section, onlyFields, hideFields);
@@ -272,7 +273,7 @@ export function SchemaSection({
           placement={placement(d)}
           group={isGroup(d)}
           note={noteFor(d)}
-          restartAbove={open && restartAbove}
+          restartAbove={open ? restartAbove : undefined}
         >
           {(row) => node(row)}
         </SettingRow>

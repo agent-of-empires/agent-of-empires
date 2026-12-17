@@ -28,7 +28,7 @@ export function SettingRow({
   placement,
   group = false,
   note,
-  restartAbove = false,
+  restartAbove,
   children,
 }: {
   descriptor: SettingsFieldDescriptor;
@@ -37,17 +37,23 @@ export function SettingRow({
   group?: boolean;
   /** A line under the summary that describes the control too, such as a preview of its value. */
   note?: ReactNode;
-  /** The section or page heading already says "Needs restart". */
-  restartAbove?: boolean;
+  /** The id of the "Needs restart" tag on the section or page heading above; a row that needs a restart is
+   *  described by it instead of showing its own. */
+  restartAbove?: string;
   children: (row: RowLabel) => ReactNode;
 }) {
   const id = useId();
-  const tags = settingTags(d, restartAbove);
+  const tags = settingTags(d, !!restartAbove);
   const locked = d.web_write.policy === "requires_elevation";
   const metaId = `${id}-meta`;
   const summaryId = `${id}-summary`;
   const noteId = `${id}-note`;
-  const describedBy = [tags.length > 0 || locked ? metaId : null, d.summary ? summaryId : null, note ? noteId : null]
+  const describedBy = [
+    tags.length > 0 || locked ? metaId : null,
+    d.restart && restartAbove ? restartAbove : null,
+    d.summary ? summaryId : null,
+    note ? noteId : null,
+  ]
     .filter(Boolean)
     .join(" ");
   const row: RowLabel = {

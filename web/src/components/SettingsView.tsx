@@ -131,6 +131,8 @@ const CITYHALL_SIDEBAR: SidebarItem[] = CITYHALL_TAB_IDS.map((id) => page(id));
 // The `theme` fields CityHall's Theme drops; shared with `curateCityhallSchema`
 // below so the search index and the rendered pages cannot drift apart.
 const CITYHALL_THEME_HIDDEN = ["color_mode", "idle_decay_minutes"];
+/** The page title's "Needs restart" tag, which describes the rows of a one-section page. */
+const PAGE_RESTART_ID = "settings-page-restart";
 const WORKTREE_NOTES = { path_template: (typed: string) => <WorktreePathPreview template={typed} /> };
 
 // Fields the CityHall settings search may surface: only sections whose tab is in
@@ -589,7 +591,9 @@ export function SettingsView({
   })();
   const pageRestart =
     soleSection !== null &&
-    restartForAll(visibleFields(schema, soleSection.section, soleSection.onlyFields, soleSection.hideFields));
+    restartForAll(visibleFields(schema, soleSection.section, soleSection.onlyFields, soleSection.hideFields))
+      ? PAGE_RESTART_ID
+      : undefined;
 
   const renderTabContent = () => {
     // Pages that render before settings load: hand-written ones, and mixed ones that guard their schema slot.
@@ -642,9 +646,12 @@ export function SettingsView({
       /** The schema's loading or error notice, shown in place of the rows. */
       guard?: ReactNode;
     }) => {
-      const restart = !guard && restartForAll(visibleFields(schema, section, onlyFields, hideFields), appliesNow);
+      const restartId =
+        !guard && restartForAll(visibleFields(schema, section, onlyFields, hideFields), appliesNow)
+          ? `settings-restart-${section}-${title.replace(/\W+/g, "-")}`
+          : undefined;
       return (
-        <SettingsGroup title={title} description={description} restart={restart} testId={testId}>
+        <SettingsGroup title={title} description={description} restartId={restartId} testId={testId}>
           {guard ??
             (loaded && (
               <SchemaSection
@@ -656,7 +663,7 @@ export function SettingsView({
                 onlyFields={onlyFields}
                 hideFields={hideFields}
                 advancedSubtitle={advancedSubtitle}
-                restartAbove={restart}
+                restartAbove={restartId}
               />
             ))}
         </SettingsGroup>
@@ -1213,7 +1220,7 @@ export function SettingsView({
                 {/* A phone's header carries the section's name. */}
                 <h2 className="max-md:hidden text-lg font-semibold text-text-primary">{currentTabLabel}</h2>
                 {pageRestart && (
-                  <span data-testid="settings-page-restart" className={SETTING_TAG}>
+                  <span id={PAGE_RESTART_ID} data-testid="settings-page-restart" className={SETTING_TAG}>
                     {RESTART_TAG}
                   </span>
                 )}

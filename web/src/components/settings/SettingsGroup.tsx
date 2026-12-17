@@ -12,14 +12,15 @@ const WIDE_SECTION =
 export function SettingsGroup({
   title,
   description,
-  restart = false,
+  restartId,
   testId,
   children,
 }: {
   title: string;
   description?: ReactNode;
-  /** Every open row of the section needs a restart; the rows then leave the tag off. */
-  restart?: boolean;
+  /** Set when every open row of the section needs a restart: the id of the heading's tag, which the rows leave off
+   *  and are described by. */
+  restartId?: string;
   testId?: string;
   children: ReactNode;
 }) {
@@ -28,7 +29,11 @@ export function SettingsGroup({
       <div className="space-y-1">
         <h3 className={SECTION_HEADING}>
           {title}
-          {restart && <span className={SETTING_TAG}>{RESTART_TAG}</span>}
+          {restartId && (
+            <span id={restartId} className={SETTING_TAG}>
+              {RESTART_TAG}
+            </span>
+          )}
         </h3>
         {description && <p className={SECTION_DESCRIPTION}>{description}</p>}
       </div>
