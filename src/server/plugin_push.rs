@@ -69,13 +69,23 @@ async fn send(
     let Ok(_permit) = limit.acquire().await else {
         return;
     };
-    // The plugin may have been turned off, removed or replaced while this waited.
-    let may_notify = crate::plugin::registry().get(plugin_id).is_some_and(|p| {
-        let mut capabilities = p.manifest.capabilities.iter();
-        p.active() && capabilities.any(|c| c.as_str() == CAP_NOTIFICATIONS)
-    });
-    if !may_notify {
-        tracing::debug!(target: "push.plugin", plugin = %plugin_id, "not sent: the plugin may not notify");
+    // The plugin may have been silenced, turned off, removed or replaced while this waited.
+    let id = plugin_id.to_string();
+    let refused = tokio::task::spawn_blocking(move || {
+        let may_notify = crate::plugin::registry().get(&id).is_some_and(|p| {
+            let mut capabilities = p.manifest.capabilities.iter();
+            p.active() && capabilities.any(|c| c.as_str() == CAP_NOTIFICATIONS)
+        });
+        if may_notify {
+            silenced(&id)
+        } else {
+            Some("the plugin may not notify")
+        }
+    })
+    .await
+    .unwrap_or(Some("the check failed"));
+    if let Some(reason) = refused {
+        tracing::debug!(target: "push.plugin", plugin = %plugin_id, "not sent: {reason}");
         return;
     }
     deliver(push, client, sub, payload, PUSH_TTL_SECS).await;
@@ -149,20 +159,26 @@ async fn held_back(state: &AppState, request: &PhonePush) -> Option<&'static str
         if crate::session::is_tui_active(IN_USE_WINDOW) {
             return Some("the TUI is active");
         }
-        // Read per notification, so silencing a plugin applies at once.
-        match crate::session::Config::load() {
-            Ok(config) if config.web.notify_muted_plugins.contains(&plugin_id) => {
-                Some("the user silenced this plugin")
-            }
-            Ok(_) => None,
-            Err(e) => {
-                tracing::warn!(target: "push.plugin", "config.toml can't be read: {e:#}");
-                Some("the silenced plugins are unknown")
-            }
-        }
+        silenced(&plugin_id)
     })
     .await
     .unwrap_or(Some("the check failed"))
+}
+
+/// Whether the user silenced the plugin, read from disk so that the switch applies at once.
+fn silenced(plugin_id: &str) -> Option<&'static str> {
+    match crate::session::Config::load() {
+        Ok(config) => {
+            let mut muted = config.web.notify_muted_plugins.iter();
+            muted
+                .any(|id| id == plugin_id)
+                .then_some("the user silenced this plugin")
+        }
+        Err(e) => {
+            tracing::warn!(target: "push.plugin", "config.toml can't be read: {e:#}");
+            Some("the silenced plugins are unknown")
+        }
+    }
 }
 
 #[cfg(test)]
@@ -281,7 +297,7 @@ mod tests {
         let _reload = crate::plugin::ReloadRegistryOnDrop;
         let (_guard, state, push, _) = daemon().await;
         let client = build_client().unwrap();
-        let changes: [(&str, fn()); 2] = [
+        let changes: [(&str, fn()); 3] = [
             ("turned off", || {
                 crate::session::update_config(|c| {
                     c.plugins.get_mut("acme.desks").unwrap().enabled = false
@@ -290,6 +306,12 @@ mod tests {
                 crate::plugin::reload_registry();
             }),
             ("replaced by one without the permission", || install("[]")),
+            ("silenced", || {
+                crate::session::update_config(|c| {
+                    c.web.notify_muted_plugins = vec!["acme.desks".into()]
+                })
+                .unwrap()
+            }),
         ];
         for (case, change) in changes {
             install(r#"["notifications"]"#);
