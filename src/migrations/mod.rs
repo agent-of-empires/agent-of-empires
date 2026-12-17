@@ -509,7 +509,7 @@ pub(crate) fn run_migrations_under_exclusion(
     reporter: Option<progress::Reporter>,
     announce: bool,
     transaction: &crate::daemon::lifecycle::Transaction,
-    serve: &crate::cli::serve::ServeLock,
+    serve: &crate::daemon::serve_lock::ServeLock,
 ) -> Result<()> {
     run_migrations_inner(reporter, announce, Some(transaction), Some(serve))
 }
@@ -518,7 +518,7 @@ fn run_migrations_inner(
     reporter: Option<progress::Reporter>,
     announce: bool,
     transaction: Option<&crate::daemon::lifecycle::Transaction>,
-    serve: Option<&crate::cli::serve::ServeLock>,
+    serve: Option<&crate::daemon::serve_lock::ServeLock>,
 ) -> Result<()> {
     let _installed = progress::install(reporter);
     let _announced = progress::install_announced(announce);
@@ -540,7 +540,7 @@ fn run_migrations_inner(
     let current = ensure_schema_supported()?;
     let owned_serve;
     let serve = if (current < CURRENT_VERSION || announce) && serve.is_none() {
-        owned_serve = crate::cli::serve::try_lock_serve()?.ok_or(DaemonBlocksMigration(
+        owned_serve = crate::daemon::serve_lock::try_lock_serve()?.ok_or(DaemonBlocksMigration(
             "A daemon or migration is starting or running",
         ))?;
         Some(&owned_serve)
@@ -554,7 +554,7 @@ fn run_migrations_inner(
         let _lifetime = transaction
             .try_lifetime()?
             .ok_or(DaemonBlocksMigration("A daemon still owns its lifetime"))?;
-        if crate::cli::serve::daemon_status() != crate::cli::serve::DaemonStatus::Absent {
+        if crate::daemon::status::daemon_status() != crate::daemon::status::DaemonStatus::Absent {
             return Err(
                 DaemonBlocksMigration("Existing daemon identity is live or ambiguous").into(),
             );
@@ -624,13 +624,13 @@ pub(crate) fn profile_gone(app_dir: &std::path::Path, name: &str) {
 fn retry_v002_import(
     explicit: bool,
     transaction: Option<&crate::daemon::lifecycle::Transaction>,
-    serve: Option<&crate::cli::serve::ServeLock>,
+    serve: Option<&crate::daemon::serve_lock::ServeLock>,
 ) -> Result<()> {
     let (Some(transaction), Some(_)) = (transaction, serve) else {
         return Ok(());
     };
     if !matches!(transaction.try_lifetime(), Ok(Some(_)))
-        || crate::cli::serve::daemon_status() != crate::cli::serve::DaemonStatus::Absent
+        || crate::daemon::status::daemon_status() != crate::daemon::status::DaemonStatus::Absent
     {
         return Ok(());
     }
@@ -639,7 +639,7 @@ fn retry_v002_import(
 
 fn run_explicit_recovery(
     transaction: Option<&crate::daemon::lifecycle::Transaction>,
-    serve: Option<&crate::cli::serve::ServeLock>,
+    serve: Option<&crate::daemon::serve_lock::ServeLock>,
 ) -> Result<()> {
     let owned_transaction;
     let transaction = match transaction {
@@ -655,7 +655,7 @@ fn run_explicit_recovery(
     let serve = match serve {
         Some(serve) => serve,
         None => {
-            owned_serve = crate::cli::serve::try_lock_serve()?.ok_or_else(|| {
+            owned_serve = crate::daemon::serve_lock::try_lock_serve()?.ok_or_else(|| {
                 anyhow::anyhow!(
                     "Daemon or migration owns serve.lock; explicit scope recovery refused"
                 )
@@ -663,7 +663,7 @@ fn run_explicit_recovery(
             &owned_serve
         }
     };
-    crate::cli::serve::with_inactive_serve_state(transaction, Some(serve), |_| {
+    crate::daemon::serve_lock::with_inactive_serve_state(transaction, Some(serve), |_| {
         recovery::reconcile_repaired_components()?;
         // Not in the helper: registered v046 calls it, and an upgrade must reach v060 in order.
         v060_terminal_handoff_outcome::run()?;
@@ -713,7 +713,7 @@ mod tests {
                     )
                 })
                 .transpose()?;
-            let serve = crate::cli::serve::try_lock_serve()?.unwrap();
+            let serve = crate::daemon::serve_lock::try_lock_serve()?.unwrap();
             let _lifetime = transaction
                 .as_ref()
                 .map(crate::daemon::lifecycle::Transaction::lifetime)
@@ -1118,7 +1118,7 @@ mod tests {
         let transaction = crate::daemon::lifecycle::Transaction::acquire_blocking_for(
             std::time::Duration::from_secs(1),
         )?;
-        let serve = crate::cli::serve::try_lock_serve()?.unwrap();
+        let serve = crate::daemon::serve_lock::try_lock_serve()?.unwrap();
         run_migrations_under_exclusion(None, false, &transaction, &serve)?;
         assert_eq!(std::fs::read(store.sessions_path())?, before);
         assert_eq!(std::fs::read(workers.join("quarantined.json"))?, b"{");
@@ -1161,7 +1161,7 @@ mod tests {
             let transaction = crate::daemon::lifecycle::Transaction::acquire_blocking_for(
                 std::time::Duration::from_secs(1),
             )?;
-            let serve = crate::cli::serve::try_lock_serve()?.unwrap();
+            let serve = crate::daemon::serve_lock::try_lock_serve()?.unwrap();
             let unavailable = legacy_scope_recovery::test_support::deny_inventory();
             assert!(run_migrations_under_exclusion(None, true, &transaction, &serve).is_err());
             assert_eq!(unavailable.attempts(), 1);

@@ -821,7 +821,9 @@ esac
         let transaction =
             crate::daemon::lifecycle::Transaction::acquire_blocking_for(Duration::from_secs(1))
                 .unwrap();
-        let serve = crate::cli::serve::try_lock_serve().unwrap().unwrap();
+        let serve = crate::daemon::serve_lock::try_lock_serve()
+            .unwrap()
+            .unwrap();
         crate::migrations::run_migrations_under_exclusion(None, false, &transaction, &serve)
             .unwrap();
         assert!(called.exists(), "a daemon start did not retry");

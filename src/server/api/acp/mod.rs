@@ -298,11 +298,11 @@ pub(crate) fn spawn_request_for(
 async fn launch_store_for(
     state: &Arc<AppState>,
     instance: &crate::session::Instance,
-    exclusion: crate::acp::sandbox::LaunchExclusion,
+    exclusion: crate::server::acp_sandbox::LaunchExclusion,
 ) -> Result<
     (
         Arc<crate::server::session_store::NativeSessionStore>,
-        crate::acp::sandbox::LaunchExclusion,
+        crate::server::acp_sandbox::LaunchExclusion,
     ),
     Response,
 > {

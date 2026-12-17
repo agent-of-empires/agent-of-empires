@@ -1542,7 +1542,7 @@ impl Instance {
                     &resolved
                 }
             };
-            env = crate::acp::sandbox::effective_launch_env(agent, session, &env, request_env);
+            env = crate::acp::launch_env::effective_launch_env(agent, session, &env, request_env);
         }
         LaunchAuth::from_env(&env)
     }

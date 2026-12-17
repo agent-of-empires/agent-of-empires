@@ -915,8 +915,11 @@ impl ProfileCatalogueTransaction {
         };
         self.ensure_no_terminal_handoff(name)?;
         purge_owners::ensure_profile_has_no_pending_purges(&self.root, name)?;
-        let launches =
-            crate::cli::serve::LaunchProfileUpdates::prepare(&self.lifecycle, name, &replacement)?;
+        let launches = crate::daemon::serve_launch::LaunchProfileUpdates::prepare(
+            &self.lifecycle,
+            name,
+            &replacement,
+        )?;
         fs::remove_dir_all(&profile_dir)?;
         crate::migrations::profile_gone(&self.root, name);
         update_config(|config| replacement.clone_into(&mut config.default_profile))?;
@@ -940,7 +943,7 @@ impl ProfileCatalogueTransaction {
             self.ensure_no_terminal_handoff(old_name)?;
             purge_owners::ensure_profile_has_no_pending_purges(&self.root, old_name)?;
             Config::load()?;
-            let launches = crate::cli::serve::LaunchProfileUpdates::prepare(
+            let launches = crate::daemon::serve_launch::LaunchProfileUpdates::prepare(
                 &self.lifecycle,
                 old_name,
                 new_name,

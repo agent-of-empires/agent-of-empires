@@ -70,7 +70,7 @@ fn log_tail(
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return LogContext::default();
     }
-    let Ok((path, config)) = crate::cli::serve::stdio_redirect_logging() else {
+    let Ok((path, config)) = crate::daemon::serve_files::stdio_redirect_logging() else {
         return LogContext::default();
     };
     let policy = crate::logging::RotationPolicy::from(&config);

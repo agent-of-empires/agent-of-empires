@@ -29,7 +29,7 @@ impl DaemonIdentity {
     }
 
     pub async fn current() -> Self {
-        let hosts = crate::cli::serve::read_serve_urls()
+        let hosts = crate::daemon::serve_files::read_serve_urls()
             .iter()
             .filter_map(|u| reqwest::Url::parse(&u.url).ok())
             .filter_map(|u| u.host_str().map(str::to_owned))

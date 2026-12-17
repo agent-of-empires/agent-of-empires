@@ -94,7 +94,7 @@ fn adapter_launch_pairs(
         return (host, true);
     };
     let env = crate::session::environment::collect_environment(&config.sandbox, sandbox);
-    let env = crate::acp::sandbox::effective_launch_env(agent, &config.session, &env, &[]);
+    let env = crate::acp::launch_env::effective_launch_env(agent, &config.session, &env, &[]);
     let pairs = env
         .iter()
         .map(|entry| (entry.key().to_string(), entry.value().to_string()))
