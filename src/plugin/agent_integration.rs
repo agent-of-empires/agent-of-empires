@@ -1304,6 +1304,33 @@ fn profile_consent_lines(profile: &AgentProfileDeclaration) -> Vec<String> {
                 .join(", ")
         ));
     }
+    if profile.declares_execution() {
+        lines.extend(execution_consent_lines(profile));
+    }
+    lines
+}
+
+/// The declared execution fields, which the host honors only for a featured or core plugin.
+fn execution_consent_lines(profile: &AgentProfileDeclaration) -> Vec<String> {
+    let on_off = |on: bool| if on { "on" } else { "off" };
+    let mut lines = vec!["    execution (applies only to a featured or core plugin):".to_string()];
+    for (label, aliases) in [
+        ("clear aliases", &profile.clear_aliases),
+        ("compact aliases", &profile.compact_aliases),
+    ] {
+        if !aliases.is_empty() {
+            lines.push(format!("      {label}: {}", aliases.join(", ")));
+        }
+    }
+    if let Some(driven) = profile.clear_requires_driven_reset {
+        lines.push(format!("      driven reset: {}", on_off(driven)));
+    }
+    if let Some(mode) = &profile.yolo_mode_id {
+        lines.push(format!("      YOLO mode id: {}", display_command(mode)));
+    }
+    if let Some(fallback) = profile.legacy_mode_fallback {
+        lines.push(format!("      legacy mode fallback: {}", on_off(fallback)));
+    }
     lines
 }
 
@@ -4374,6 +4401,8 @@ api_version = 36
                     labels: vec!["No, and tell me".into(), r#"Say "stop""#.into()],
                 },
             ),
+            clear_aliases: vec!["/reset".into()],
+            yolo_mode_id: Some("bypass".into()),
             ..Default::default()
         });
         let lines = consent_lines("acme.helper", &integration);
@@ -4383,6 +4412,9 @@ api_version = 36
             "    memory path regex (runs in the browser):",
             r#"    mcp title separator: ": ""#,
             r#"    free-text options (highlighted by ">"): "No, and tell me", "Say \"stop\"""#,
+            "    execution (applies only to a featured or core plugin):",
+            "      clear aliases: /reset",
+            "      YOLO mode id: bypass",
         ] {
             assert!(
                 lines.iter().any(|line| line.contains(expected)),
