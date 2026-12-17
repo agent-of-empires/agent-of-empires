@@ -84,6 +84,7 @@ fn a_takeover_ends_live_mode_with_a_footer_line_not_a_dialog() {
         None,
         crate::tui::session_feed::NativeLease::valid_for_test(),
         None,
+        false,
     ));
 
     // Flag not set: the poll is a no-op and live mode stays.
@@ -171,29 +172,26 @@ fn live_mode_ends_once_a_shell_replaced_the_agent() {
         None,
         crate::tui::session_feed::NativeLease::valid_for_test(),
         None,
+        true,
     ));
-    let wait_until = |what: &str, done: &mut dyn FnMut() -> bool| {
+    // The worker looks at the pane before it takes the size lock, and frees it as it stops.
+    let session = crate::tmux::Session::from_name(fixture.name());
+    let wait_for_lock = |held: bool| {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        while !done() {
-            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+        while session.size_owner().is_some() != held {
+            assert!(std::time::Instant::now() < deadline, "never held={held}");
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
     };
-    // The worker looks at the pane before it takes the size lock.
-    let session = crate::tmux::Session::from_name(fixture.name());
-    wait_until("worker started", &mut || session.size_owner().is_some());
+    wait_for_lock(true);
     assert!(!env.view.poll_live_send_takeover());
 
     tmux(&["respawn-pane", "-k", "-t", &pane, "sh"]);
-    wait_until("live mode ended", &mut || {
-        env.view.poll_live_send_takeover()
-    });
+    wait_for_lock(false);
+    assert!(env.view.poll_live_send_takeover());
     assert!(env.view.live_send.is_none() && env.view.live_send_worker.is_none());
-    let screen = render_home_to_string(&mut env.view, 80, 24);
-    assert!(
-        screen.contains("Live mode ended") && screen.contains("The agent is gone."),
-        "{screen}"
-    );
+    let screen = render_home_to_string(&mut env.view, 28, 24);
+    assert!(screen.contains("pane now runs a shell."), "{screen}");
 }
 
 /// Ctrl+q is the safety chord: it exits cleanly even when the session vanished, so a stuck

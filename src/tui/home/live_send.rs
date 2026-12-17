@@ -540,7 +540,7 @@ pub(in crate::tui) struct LiveSendWorker {
     /// surface. The UI loop polls it and exits live mode; the worker never steals back
     /// after entry, so a web "take over" wins instead of ping-ponging.
     lock_lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// Set by the worker of an unpinned pane when a shell replaced its program.
+    /// Set by the worker as it stops, because a shell replaced the agent.
     shell_took_over: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Set by the worker when resize-window fails or times out. Paint consumes
     /// the flag and schedules a bounded retry for the same geometry.
@@ -549,12 +549,14 @@ pub(in crate::tui) struct LiveSendWorker {
 
 impl LiveSendWorker {
     /// `capture_wake` requests an early preview capture after each dispatched batch.
-    /// The target process may not have echoed the input yet.
+    /// The target process may not have echoed the input yet. `watch_shell` stops an
+    /// unpinned worker once a shell replaced the pane's program.
     pub(super) fn spawn(
         tmux_name: String,
         capture_wake: Option<LiveCaptureWake>,
         lease: crate::tui::session_feed::NativeLease,
         pinned_pane: Option<crate::daemon::AgentPaneIdentity>,
+        watch_shell: bool,
     ) -> Self {
         let (tx, rx) = channel::<WorkerMsg>();
         let lock_lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -591,13 +593,14 @@ impl LiveSendWorker {
                 std::process::id(),
                 LIVE_SEND_WORKER_COUNTER.fetch_add(1, Ordering::Relaxed)
             );
+            let session = crate::tmux::Session::from_name(&tmux_name);
+            let mut shell_watch = (watch_shell && input_pane.is_none()).then(ShellWatch::default);
+            if let Some(watch) = &mut shell_watch {
+                watch.program_replaced(&session);
+            }
+            // Checked after the look at the pane, as the lease can end while tmux answers.
             if !lease.is_valid() {
                 return;
-            }
-            let session = crate::tmux::Session::from_name(&tmux_name);
-            let mut shell_watch = ShellWatch::default();
-            if input_pane.is_none() {
-                shell_watch.program_replaced(&session);
             }
             // Entry is explicit user intent, so it forces the lock even over a live
             // holder. False means the session is missing or broken at entry, or another
@@ -727,8 +730,12 @@ impl LiveSendWorker {
                         }) {
                             break;
                         }
-                    } else if shell_watch.program_replaced(&session) {
+                    } else if shell_watch
+                        .as_mut()
+                        .is_some_and(|watch| watch.program_replaced(&session))
+                    {
                         thread_shell_took_over.store(true, Ordering::Relaxed);
+                        break;
                     }
                     last_pin_check = std::time::Instant::now();
                 }
@@ -3397,55 +3404,36 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn only_a_shell_that_replaced_the_program_counts() {
+    fn a_pane_that_is_a_shell_never_counts_as_replaced() {
         use crate::tmux::test_helpers::{
-            only_pane_id, require_tmux, settle_server, wait_for_pane_command, TmuxTestSession,
+            only_pane_id, require_tmux, settle_server, TmuxTestSession,
         };
         require_tmux!();
         settle_server();
         let tmux = |args: &[&str]| {
-            assert!(crate::tmux::tmux_command()
-                .args(args)
-                .status()
-                .unwrap()
-                .success());
+            let status = crate::tmux::tmux_command().args(args).status().unwrap();
+            assert!(status.success(), "{args:?}");
         };
-        let five_seconds = std::time::Duration::from_secs(5);
-
-        let agent = TmuxTestSession::new("aoe_test_live_agent");
-        tmux(&["new-session", "-d", "-s", agent.name(), "exec cat"]);
-        let pane = only_pane_id(agent.name());
-        wait_for_pane_command(&pane, "cat");
-        let session = crate::tmux::Session::from_name(agent.name());
-        let mut watch = ShellWatch::default();
-        assert!(!watch.program_replaced(&session));
-        tmux(&["respawn-pane", "-k", "-t", &pane, "sh"]);
-        wait_until("the replacement shell", five_seconds, || {
-            watch.program_replaced(&session)
-        });
-
-        // The tool is a shell, and the user runs and ends a command in it.
         let shell = TmuxTestSession::new("aoe_test_live_shell");
         tmux(&["new-session", "-d", "-s", shell.name(), "sh"]);
         let pane = only_pane_id(shell.name());
         let session = crate::tmux::Session::from_name(shell.name());
-        let deadline = crate::tmux::TmuxCommandDeadline::new;
-        let at_prompt = || {
-            matches!(
-                session.pane_process_is_shell(&pane, &deadline()),
-                Ok(Some(true))
-            )
-        };
         let mut watch = ShellWatch::default();
-        let mut never_counts = || (0..3).for_each(|_| assert!(!watch.program_replaced(&session)));
-        wait_until("the prompt", five_seconds, at_prompt);
-        never_counts();
-        tmux(&["send-keys", "-t", &pane, "cat", "Enter"]);
-        wait_for_pane_command(&pane, "cat");
-        never_counts();
-        tmux(&["send-keys", "-t", &pane, "C-c"]);
-        wait_until("the prompt after the command", five_seconds, at_prompt);
-        never_counts();
+        // At the prompt, while a command runs, and after it.
+        for (keys, expected) in [
+            (&["Enter"][..], Some(true)),
+            (&["cat", "Enter"], None),
+            (&["C-c"], Some(true)),
+        ] {
+            tmux(&[&["send-keys", "-t", pane.as_str()], keys].concat());
+            wait_until(keys[0], std::time::Duration::from_secs(5), || {
+                let deadline = crate::tmux::TmuxCommandDeadline::new();
+                session
+                    .pane_process_is_shell(&pane, &deadline)
+                    .is_ok_and(|is_shell| is_shell == expected)
+            });
+            (0..3).for_each(|_| assert!(!watch.program_replaced(&session), "{keys:?}"));
+        }
     }
 
     #[test]
@@ -3484,6 +3472,7 @@ mod tests {
             }),
             crate::tui::session_feed::NativeLease::valid_for_test(),
             Some(crate::tmux::test_helpers::observe_test_agent(name, &pinned)),
+            false,
         );
         let send = |key| {
             let before = *wake.0.lock().unwrap();
@@ -3569,6 +3558,7 @@ mod tests {
             None,
             crate::tui::session_feed::NativeLease::valid_for_test(),
             None,
+            false,
         );
         worker.resize(80, 24);
         wait_until(
@@ -3664,6 +3654,7 @@ mod tests {
             None,
             crate::tui::session_feed::NativeLease::valid_for_test(),
             None,
+            false,
         );
         wait_until(
             "worker entry steal",
@@ -3725,6 +3716,7 @@ mod tests {
             None,
             crate::tui::session_feed::NativeLease::valid_for_test(),
             None,
+            false,
         );
         worker.resize(60, 20);
         wait_until(
@@ -3786,6 +3778,7 @@ mod tests {
             None,
             crate::tui::session_feed::NativeLease::valid_for_test(),
             None,
+            false,
         );
         worker.resize(60, 20);
         wait_until(
