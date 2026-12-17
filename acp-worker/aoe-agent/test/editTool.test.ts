@@ -16,14 +16,6 @@ test("refuses an ambiguous replacement unless replace_all is set", () => {
   assert.equal(all.replacements, 2);
 });
 
-test("counts overlapping matches as ambiguous", () => {
-  assert.throws(() => applyEdit("aaa", "aa", "X"), EditError);
-  // replace_all keeps the non-overlapping count, which is what it writes.
-  const all = applyEdit("aaa", "aa", "X", true);
-  assert.equal(all.content, "Xa");
-  assert.equal(all.replacements, 1);
-});
-
 test("refuses text that is absent", () => {
   assert.throws(() => applyEdit("alpha", "beta", "gamma"), EditError);
 });

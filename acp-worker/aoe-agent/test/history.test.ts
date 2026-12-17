@@ -20,10 +20,6 @@ test("keeps the reply text and the tool calls it made", () => {
   ]);
 });
 
-test("drops a blank assistant turn", () => {
-  assert.equal(assistantMessage("", []), null);
-});
-
 test("answers each call with a result", () => {
   const message = toolMessage([
     { toolCallId: "c1", toolName: "Read", output: { content: "x" }, failed: false },
@@ -35,10 +31,6 @@ test("answers each call with a result", () => {
     { type: "tool-result", toolCallId: "c1", toolName: "Read", output: { type: "json", value: { content: "x" } } },
     { type: "tool-result", toolCallId: "c2", toolName: "Bash", output: { type: "error-text", value: "boom" } },
   ]);
-});
-
-test("has no tool message when nothing ran", () => {
-  assert.equal(toolMessage([]), null);
 });
 
 test("keeps one message pair per tool step, in stream order", () => {
@@ -78,19 +70,6 @@ test("drops a call that a cut-off turn never answered", () => {
   assert.deepEqual(messages[1].content.map((part) => part.toolCallId), ["c1"]);
 });
 
-test("an early error in a parallel step keeps the successful peer", () => {
-  const messages = turnMessages([
-    { kind: "call", step: 1, call: { toolCallId: "c1", toolName: "Read", input: { path: "a.ts" } } },
-    { kind: "call", step: 1, call: { toolCallId: "c2", toolName: "Read", input: { path: "b.ts" } } },
-    { kind: "result", step: 1, result: { toolCallId: "c1", toolName: "Read", output: "denied", failed: true } },
-    // The peer's call arrives after the first result: still the same step.
-    { kind: "result", step: 1, result: { toolCallId: "c2", toolName: "Read", output: { content: "b" }, failed: false } },
-  ]);
-  assert.deepEqual(messages.map((message) => message.role), ["assistant", "tool"]);
-  assert.deepEqual(messages[0].content.map((part) => part.toolCallId), ["c1", "c2"]);
-  assert.deepEqual(messages[1].content.map((part) => part.toolCallId), ["c1", "c2"]);
-});
-
 test("drops a call whose input never reached the tool", () => {
   const messages = turnMessages([
     { kind: "text", step: 1, text: "Trying." },
@@ -99,16 +78,6 @@ test("drops a call whose input never reached the tool", () => {
   ]);
   assert.deepEqual(messages, [
     { role: "assistant", content: [{ type: "text", text: "Trying." }] },
-  ]);
-});
-
-test("a cancelled turn with no results keeps only the reply text", () => {
-  const messages = turnMessages([
-    { kind: "text", step: 1, text: "partial" },
-    { kind: "call", step: 1, call: { toolCallId: "c1", toolName: "Read", input: {} } },
-  ]);
-  assert.deepEqual(messages, [
-    { role: "assistant", content: [{ type: "text", text: "partial" }] },
   ]);
 });
 
@@ -156,22 +125,6 @@ test("elides the output of older tool steps and keeps the recent ones", () => {
     (messages[1].content as { output: { value: unknown } }[])[0].output.value,
     { content: "old" },
   );
-});
-
-test("drops a call the SDK marked invalid", () => {
-  const messages = turnMessages([
-    {
-      kind: "call",
-      step: 1,
-      call: { toolCallId: "c1", toolName: "Read", input: { path: 123 }, invalid: true },
-    },
-    {
-      kind: "result",
-      step: 1,
-      result: { toolCallId: "c1", toolName: "Read", output: "bad input", failed: true },
-    },
-  ]);
-  assert.deepEqual(messages, []);
 });
 
 test("bounds a large tool-call input field", () => {

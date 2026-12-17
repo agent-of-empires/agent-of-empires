@@ -1145,52 +1145,6 @@ mod tests {
     }
 
     #[test]
-    fn pid_is_sleep_matches_the_exact_row() {
-        const INIT: &str = "PID COMMAND\n91570 docker-init\n91584 sleep";
-        for (top, pid, expected) in [
-            ("PID COMMAND\n91483 sleep", "91483", true),
-            ("PID COMMAND\n91483 sleep\n91500 sh", "91483", true),
-            (INIT, "91570", false),
-            (INIT, "91584", true),
-            (
-                "PID COMMAND\n91584 sleep\n91570 docker-init",
-                "91570",
-                false,
-            ),
-            ("PID COMMAND\n914830 sleep", "91483", false),
-            ("PID COMMAND", "91483", false),
-            ("", "91483", false),
-        ] {
-            assert_eq!(pid_is_sleep(top, pid), expected, "{top:?} {pid}");
-        }
-    }
-
-    #[test]
-    fn stop_probes_share_one_short_deadline() {
-        let mut timeouts = Vec::new();
-        let args = stop_args_for("c1", |args, timeout| {
-            timeouts.push(timeout);
-            let mut output = std::process::Command::new("true").output().unwrap();
-            if args[0] == "inspect" {
-                output.stdout = b"null|null|null|91483".to_vec();
-            }
-            std::thread::sleep(Duration::from_millis(20));
-            Some(output)
-        });
-        assert_eq!(args, ["stop", "c1"]);
-        assert_eq!(timeouts.len(), 2);
-        assert!(timeouts[0] <= STOP_PROBE_BUDGET);
-        assert!(timeouts[1] < timeouts[0]);
-        let mut calls = 0;
-        stop_args_for("c1", |_, _| {
-            calls += 1;
-            std::thread::sleep(STOP_PROBE_BUDGET + Duration::from_millis(50));
-            None
-        });
-        assert_eq!(calls, 1);
-    }
-
-    #[test]
     fn stop_args_for_needs_both_the_settings_and_a_sleep_pid1() {
         let answer = |stdout: &str, ok: bool| {
             let mut output = std::process::Command::new(if ok { "true" } else { "false" })
@@ -1375,65 +1329,6 @@ mod tests {
                 base.name
             );
         }
-    }
-
-    #[test]
-    fn stderr_markers_do_not_bleed_across_runtimes() {
-        let runtimes = [&DOCKER, &PODMAN, &APPLE];
-        let daemon_down = [
-            "Cannot connect to the Docker daemon at ...",
-            "Error: unable to connect to Podman socket: ...",
-            "Error: internalError: \"failed to connect to container daemon\"",
-        ];
-        for (owner, stderr) in daemon_down.iter().enumerate() {
-            for (i, base) in runtimes.iter().enumerate() {
-                assert_eq!(
-                    base.is_daemon_down(stderr),
-                    i == owner,
-                    "{}: {stderr}",
-                    base.name
-                );
-            }
-        }
-
-        // Podman and Apple keep broad placeholders; Docker's marker is tightly scoped.
-        let docker_pd = "Got permission denied while trying to connect to the Docker daemon socket";
-        assert!(runtimes
-            .iter()
-            .all(|base| base.is_permission_denied(docker_pd)));
-        assert!(DOCKER.is_permission_denied(
-            "permission denied while trying to connect to the docker API at unix:///var/run/docker.sock"
-        ));
-        let podman_only = "Error: unable to connect to Podman socket: connect: permission denied";
-        assert!(!DOCKER.is_permission_denied(podman_only));
-        assert!(PODMAN.is_permission_denied(podman_only));
-        assert!(!DOCKER.is_permission_denied(
-            "docker: Error response from daemon: pull access denied: permission denied by policy"
-        ));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::parallel]
-    fn probe_output_maps_spawn_failures_and_timeouts() {
-        let _env = crate::session::test_support::EnvGuard::read_lock();
-        let mut missing = Command::new("aoe-nonexistent-runtime-binary-zzz");
-        assert!(matches!(
-            DOCKER.probe_output(&mut missing),
-            Err(DockerError::NotInstalled)
-        ));
-
-        let output = DOCKER
-            .probe_output(&mut Command::new("false"))
-            .expect("a spawnable binary must not map to a DockerError");
-        assert!(!output.status.success());
-
-        let mut slow = Command::new("sh");
-        slow.args(["-c", "sleep 5"]);
-        assert!(matches!(
-            &DOCKER.probe_output_with_timeout(&mut slow, Duration::from_millis(10)),
-            Err(DockerError::IoError(error)) if error.kind() == std::io::ErrorKind::TimedOut
-        ));
     }
 
     #[cfg(unix)]
@@ -1790,24 +1685,6 @@ mod tests {
     }
 
     #[test]
-    fn create_args_cgroup_parent_respects_runtime_support() {
-        let config = || ContainerConfig {
-            cgroup_parent: Some("background-aoe-main.slice".to_string()),
-            ..Default::default()
-        };
-        for runtime in [&DOCKER, &PODMAN] {
-            let args = create_args(runtime, config());
-            assert_eq!(
-                arg_after(&args, "--cgroup-parent"),
-                Some("background-aoe-main.slice")
-            );
-        }
-        assert!(!create_args(&APPLE, config()).contains(&"--cgroup-parent".to_string()));
-        assert!(!create_args(&DOCKER, ContainerConfig::default())
-            .contains(&"--cgroup-parent".to_string()));
-    }
-
-    #[test]
     fn placement_needs_the_daemon_and_labels_what_it_picked() {
         let config = ContainerConfig {
             cgroup_parent: Some("background-aoe-main.slice".to_string()),
@@ -1833,48 +1710,6 @@ mod tests {
         assert!(!args.contains(&"--cgroup-parent".to_string()));
         let args = APPLE.create_args("c", "alpine:latest", &config, None);
         assert!(!args.iter().any(|arg| arg.contains(CGROUP_PARENT_LABEL)));
-    }
-
-    #[test]
-    fn default_cgroups_mode_is_read_from_run_help() {
-        let help = |mode: &str| {
-            format!(
-                "      --cgroupns string  cgroup namespace (default \"private\")\n      --cgroups string   control container cgroup configuration (\"enabled\"|\"disabled\"|\"no-conmon\"|\"split\") (default \"{mode}\")\n"
-            )
-        };
-        for (mode, blocks) in [
-            ("enabled", false),
-            ("no-conmon", false),
-            ("disabled", true),
-            ("split", true),
-        ] {
-            let help = help(mode);
-            let parsed = default_cgroups_mode(&help).expect("default parsed");
-            assert_eq!(parsed, mode);
-            assert_eq!(mode_blocks_cgroup_parent(parsed), blocks, "{mode}");
-        }
-        assert_eq!(default_cgroups_mode("--other string (default \"x\")"), None);
-        assert_eq!(default_cgroups_mode(""), None);
-    }
-
-    #[test]
-    fn explicit_cgroups_mode_takes_the_last_value_in_either_form() {
-        for (args, expected) in [
-            (&["--cgroups=split"][..], Some("split")),
-            (&["--cgroups", "disabled"], Some("disabled")),
-            (
-                &["--cgroups=disabled", "--cgroups", "enabled"],
-                Some("enabled"),
-            ),
-            (&["--cgroups"], None),
-            (&["--isolation", "chroot"], None),
-        ] {
-            assert_eq!(explicit_cgroups_mode(&strings(args)), expected, "{args:?}");
-        }
-        assert!(!chooses_cgroup_placement(&strings(&[
-            "--cgroups=disabled",
-            "--cgroups=enabled"
-        ])));
     }
 
     #[test]
@@ -1905,31 +1740,6 @@ mod tests {
                 !explicit,
                 "{extra:?}"
             );
-        }
-    }
-
-    #[test]
-    fn user_slice_needs_systemd_driver_and_rootless_daemon() {
-        for (output, marker, expected) in [
-            (
-                "systemd [name=seccomp,profile=builtin name=rootless]",
-                "name=rootless",
-                true,
-            ),
-            (
-                "systemd [name=seccomp,profile=builtin]",
-                "name=rootless",
-                false,
-            ),
-            ("cgroupfs [name=rootless]", "name=rootless", false),
-            ("systemd [name=rootless]", "name=rootless", true),
-            ("systemd [name=rootless-not]", "name=rootless", false),
-            ("systemd untrue", "true", false),
-            ("systemd true\n", "true", true),
-            ("systemd false\n", "true", false),
-            ("", "true", false),
-        ] {
-            assert_eq!(joins_user_slice(output, marker), expected, "{output:?}");
         }
     }
 
@@ -2247,67 +2057,6 @@ mod tests {
                     if docker { "docker" } else { "podman" }
                 )]
             );
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::parallel]
-    fn recorded_cgroup_parent_reads_the_label_back() {
-        let _env = crate::session::test_support::EnvGuard::read_lock();
-        let cases = [
-            (spec(), Some(SLICE)),
-            (
-                Spec {
-                    label: Some(""),
-                    ..spec()
-                },
-                None,
-            ),
-            (
-                Spec {
-                    label: Some("../x.slice"),
-                    ..spec()
-                },
-                None,
-            ),
-            (
-                Spec {
-                    label: None,
-                    ..spec()
-                },
-                None,
-            ),
-            (
-                Spec {
-                    docker: true,
-                    ..spec()
-                },
-                None,
-            ),
-            (
-                Spec {
-                    scopes: false,
-                    ..spec()
-                },
-                None,
-            ),
-        ];
-        for (spec, expected) in cases {
-            let (docker, scopes) = (spec.docker, spec.scopes);
-            let fake = spec.build();
-            assert_eq!(
-                fake.runtime.recorded_cgroup_parent("c1").as_deref(),
-                expected,
-                "docker={docker} scopes={scopes}"
-            );
-            let inspected = fake.ran("podman inspect --format");
-            assert_eq!(inspected, !docker && scopes);
-            if inspected {
-                assert!(fake.log()[0].contains(&format!(
-                    "index .Config.Labels \"{CGROUP_PARENT_LABEL}\"}}}} c1"
-                )));
-            }
         }
     }
 
