@@ -559,7 +559,7 @@ fn publish_background_agent_detached<S: BroadcastSink>(
 /// still be running. Detaches only the launches with no transcript path to
 /// resume from and returns the rest for `AcpClient::resume_background_tailing`.
 /// A subagents profile gets each agent's state from its child session, so it
-/// resumes nothing.
+/// resumes nothing and detaches every launch.
 /// Sync so the query and those publishes can run before the drain starts,
 /// while the resume send stays an await outside the caller's lock.
 pub(super) fn collect_resumable_background_agent_launches<S: BroadcastSink>(
@@ -571,7 +571,7 @@ pub(super) fn collect_resumable_background_agent_launches<S: BroadcastSink>(
     let (resumable, untrackable): (Vec<_>, Vec<_>) = sink
         .unresolved_background_agent_launches(session_id)
         .into_iter()
-        .partition(|l| !l.output_file.is_empty());
+        .partition(|l| !supports_subagents && !l.output_file.is_empty());
     for launch in untrackable {
         publish_background_agent_detached(
             sink,
@@ -580,9 +580,6 @@ pub(super) fn collect_resumable_background_agent_launches<S: BroadcastSink>(
             launch.agent_id,
             "session reattached before this sub-agent finished; tracking stopped",
         );
-    }
-    if supports_subagents {
-        return Vec::new();
     }
     resumable
 }
