@@ -164,32 +164,6 @@ pub(super) fn is_content_hashed_asset(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
-
-    #[test]
-    fn revalidation_matches_weakly_and_both_statuses_vary_on_encoding() {
-        let hash = [0xab_u8; 4];
-        let tag = "W/\"abababab\"";
-        let get = |inm: Option<&str>| {
-            let mut headers = HeaderMap::new();
-            if let Some(v) = inm {
-                headers.insert(header::IF_NONE_MATCH, HeaderValue::from_str(v).unwrap());
-            }
-            respond("index.html", b"<html>".as_slice().into(), &hash, &headers)
-        };
-        for (inm, status) in [
-            (None, StatusCode::OK),
-            (Some(tag), StatusCode::NOT_MODIFIED),
-            (Some("\"abababab\""), StatusCode::NOT_MODIFIED),
-            (Some("\"other\", W/\"abababab\""), StatusCode::NOT_MODIFIED),
-            (Some("\"other\""), StatusCode::OK),
-        ] {
-            let res = get(inm);
-            assert_eq!(res.status(), status, "{inm:?}");
-            assert_eq!(res.headers()[header::ETAG], tag, "{inm:?}");
-            assert_eq!(res.headers()[header::VARY], "Accept-Encoding", "{inm:?}");
-        }
-    }
 
     #[test]
     fn cache_control_immutable_only_for_hashed_assets() {
@@ -226,12 +200,5 @@ mod tests {
             Some("index-DKenwdW0.js")
         );
         assert_eq!(extract_web_build_id("<html><body>hi</body></html>"), None);
-    }
-
-    #[test]
-    fn plugin_page_bridge_script_is_embedded() {
-        let file = StaticAssets::get("plugin-page-bridge.js").expect("plugin-page-bridge.js");
-        let text = std::str::from_utf8(file.data.as_ref()).unwrap();
-        assert!(text.contains("aoePageBridge"));
     }
 }

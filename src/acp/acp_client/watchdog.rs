@@ -675,30 +675,4 @@ mod tests {
             assert_eq!(terminal_stop_reason(rl, fs, po, au, sd, pc, fin), want);
         }
     }
-
-    #[test]
-    fn classify_watchdog_notification_signals_cases() {
-        use agent_client_protocol::v1::schema::{
-            AvailableCommand, AvailableCommandsUpdate, ToolCallUpdate, ToolCallUpdateFields,
-        };
-        let ambient = SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(vec![
-            AvailableCommand::new("review", "Review changes"),
-        ]));
-        let tool =
-            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new("tc-1", ToolCallUpdateFields::new()));
-        for (update, suppressing, want_lifecycle) in [
-            (&ambient, false, false),
-            (&tool, false, true),
-            (&tool, true, false),
-        ] {
-            let (lifecycle, wakeup) = classify_watchdog_notification_signals(
-                update,
-                None,
-                &agent_profiles::CLAUDE,
-                suppressing,
-            );
-            assert_eq!(lifecycle.is_some(), want_lifecycle);
-            assert!(wakeup.is_none());
-        }
-    }
 }

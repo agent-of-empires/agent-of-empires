@@ -23,7 +23,7 @@ interface Unconfirmed {
   onConfirmed?: () => void;
 }
 
-/** Writes the value it is given, which for `isMutedPlugins` is not always the one on screen. */
+/** Writes the value it is given, which for `isMutedPlugins` is an add/remove patch, not the list on screen. */
 type Send = (value: unknown) => Promise<SaveOutcome>;
 
 /** Resends of an unconfirmed edit before it is left unresolved, still on screen, for the user to settle. */
@@ -108,14 +108,12 @@ function withSwitches(list: unknown, switches: Switches): string[] {
 }
 
 /**
- * Another window may have saved the list since this one loaded it, so put only this window's switches into it.
- * `switches` are those unsettled at the edit: a save that settles meanwhile must not take one out of this send.
+ * Another window may have saved the list since this one loaded it, so send only this window's switches.
+ * `switches` are all those unsettled at the edit: the server drops an older save that arrives after this one.
  */
-async function sendSwitches(profile: string, switches: Switches, send: Send, superseded: () => boolean) {
-  const settings = await fetchSettings(profile);
-  if (superseded()) return "committed";
-  if (!settings) return "uncertain";
-  const outcome = await send(withSwitches(readField(settings, "web", "notify_muted_plugins"), switches));
+async function sendSwitches(profile: string, switches: Switches, send: Send) {
+  const ids = (muted: boolean) => [...switches.keys()].filter((id) => switches.get(id) === muted);
+  const outcome = await send({ add: ids(true), remove: ids(false) });
   // Show what the other window saved.
   entry(profile).needsReconcile = true;
   if (outcome !== "uncertain") {
@@ -313,7 +311,7 @@ export async function saveField(
   const superseded = () => e.mirrorGen.get(key) !== mirrorGen;
   const request = e.tail.then((): Promise<SaveOutcome> | SaveOutcome => {
     if (superseded()) return "committed";
-    return list ? sendSwitches(profile, switches, send, superseded) : send(value);
+    return list ? sendSwitches(profile, switches, send) : send(value);
   });
   e.tail = request.catch(() => undefined);
   const outcome = await request.catch((): SaveOutcome => "uncertain");

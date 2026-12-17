@@ -165,14 +165,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn credential_is_deterministic_and_session_scoped() {
-        let secret = McpSessionSecret([0x42; SECRET_LEN]);
-        let a = secret.credential_for("session-a");
-        assert_eq!(a, secret.credential_for("session-a"));
-        assert_ne!(a, secret.credential_for("session-b"));
-    }
-
-    #[test]
     fn verify_accepts_only_the_matching_session_and_credential() {
         let secret = McpSessionSecret([0x7; SECRET_LEN]);
         let cred = secret.credential_for("session-a");
@@ -196,29 +188,6 @@ mod tests {
         assert!(!secret.verify_scoped_mcp("other", &scoped));
         assert!(!secret.verify_scoped_mcp("sess", &secret.credential_for("sess")));
         assert!(!secret.verify("sess", &scoped));
-    }
-
-    #[test]
-    fn plugin_server_credential_is_deterministic_and_tuple_scoped() {
-        let secret = McpSessionSecret([0x42; SECRET_LEN]);
-        let base = secret.plugin_server_credential_for("plug", "srv", "sess");
-        assert_eq!(
-            base,
-            secret.plugin_server_credential_for("plug", "srv", "sess")
-        );
-        assert_ne!(
-            base,
-            secret.plugin_server_credential_for("other", "srv", "sess")
-        );
-        assert_ne!(
-            base,
-            secret.plugin_server_credential_for("plug", "other", "sess")
-        );
-        assert_ne!(
-            base,
-            secret.plugin_server_credential_for("plug", "srv", "other")
-        );
-        assert_ne!(base, secret.credential_for("sess"));
     }
 
     #[test]

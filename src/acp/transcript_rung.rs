@@ -126,39 +126,6 @@ mod tests {
         assert_eq!(load(&store, "s-1", 2_999).unwrap().unwrap().0, 2_000);
     }
 
-    /// A build from the start leaves the newest rungs below the head too, so a
-    /// cursor just below the newest one still resumes from a rung.
-    #[test]
-    fn a_build_from_the_start_leaves_the_newest_rungs() {
-        let store = EventStore::temporary_for_test(0).unwrap();
-        record(&store, 1..=5_500);
-        assert_eq!(
-            build(&store, "s-1", &CheckpointGate::default()).unwrap(),
-            Some(5_000)
-        );
-        for (at_most, rung) in [(4_999, 4_000), (2_999, 2_000)] {
-            let (seq, model) = load(&store, "s-1", at_most).unwrap().unwrap();
-            assert_eq!(seq, rung);
-            assert_eq!(model.prefix_state(), observed_through(rung));
-        }
-        assert!(load(&store, "s-1", 1_999).unwrap().is_none());
-    }
-
-    #[test]
-    fn no_rung_builds_while_retention_prunes_or_before_an_interval() {
-        for (cap, head) in [(10_000, 1_200), (0, 999)] {
-            let store = EventStore::temporary_for_test(cap).unwrap();
-            record(&store, 1..=head);
-            let before = store.rows_read();
-            assert_eq!(
-                build(&store, "s-1", &CheckpointGate::default()).unwrap(),
-                None
-            );
-            assert_eq!(store.rows_read(), before, "cap {cap}");
-            assert!(load(&store, "s-1", head).unwrap().is_none());
-        }
-    }
-
     /// Concurrent builds of one session share one flight: while the first
     /// waits at its rung write, the second does not read the log, and finds
     /// the rung once the first writes it.

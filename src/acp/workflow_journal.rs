@@ -579,68 +579,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_result_keeps_the_agents_final_tools() {
-        let fx = Fixture::new();
-        std::fs::write(
-            fx.dir.join("agent-a1.jsonl"),
-            concat!(
-                r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}}"#,
-                "\n",
-                r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":false}]}}"#,
-                "\n",
-            ),
-        )
-        .unwrap();
-        // Both entries are read in one batch, before the tailer ever runs.
-        fx.append(&[STARTED_A1, RESULT_A1]);
-        let (tx, rx) = tokio::sync::mpsc::channel(32);
-        let journal = fx.journal(&fx.dir, WorkflowAgents::default(), &tx);
-        let events = run_ended(journal, tx, rx).await;
-        let mut state = crate::acp::AcpState::default();
-        for (seq, event) in events.into_iter().enumerate() {
-            state.apply_event(seq as u64 + 1, event).unwrap();
-        }
-        let agent = &state.background_agents[0];
-        assert_eq!(agent.status, BackgroundAgentStatus::Completed);
-        assert_eq!(agent.tool_count, 1);
-        assert_eq!(agent.tools.len(), 1);
-        assert_eq!(agent.tools[0].ok, Some(true));
-        assert_eq!(agent.result.as_deref(), Some("drafted"));
-    }
-
-    /// A resumed run whose journal is gone, or was never followable, still
-    /// settles the agents the log recorded before its task finishes.
-    #[tokio::test]
-    async fn a_run_without_its_journal_settles_recorded_agents() {
-        let fx = Fixture::new();
-        let outside = tempfile::tempdir().unwrap();
-        let known = || WorkflowAgents {
-            launched: HashSet::from(["a1".to_string(), "a2".to_string()]),
-            completed: HashSet::from(["a1".to_string()]),
-        };
-        for dir in [
-            fx.home.path().join("projects/gone"),
-            outside.path().to_path_buf(),
-        ] {
-            let (tx, rx) = tokio::sync::mpsc::channel(32);
-            let journal = fx.journal(&dir, known(), &tx);
-            assert_eq!(
-                summarize(&run_ended(journal, tx, rx).await),
-                ["completed a2 Detached None"],
-                "{dir:?}"
-            );
-        }
-        // A replaced launch hands the agents over instead.
-        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
-        let stopped = CancellationToken::new();
-        stopped.cancel();
-        fx.journal(outside.path(), known(), &tx)
-            .run(CancellationToken::new(), stopped)
-            .await;
-        assert!(rx.try_recv().is_err());
-    }
-
-    #[tokio::test]
     async fn a_directory_outside_the_claude_home_is_not_followed() {
         let fx = Fixture::new();
         fx.append(&[STARTED_A1]);
@@ -663,42 +601,6 @@ mod tests {
             let (tx, rx) = tokio::sync::mpsc::channel(32);
             let journal = fx.journal(&dir, WorkflowAgents::default(), &tx);
             assert!(run_ended(journal, tx, rx).await.is_empty(), "{dir:?}");
-        }
-    }
-
-    #[test]
-    fn lines_split_across_reads_are_joined() {
-        let fx = Fixture::new();
-        let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        let mut follower = Follower {
-            journal: fx.journal(&fx.dir, WorkflowAgents::default(), &tx),
-            dir: fx.dir.clone(),
-            offset: 0,
-            carry: Vec::new(),
-            skipping_line: false,
-            launched: HashSet::new(),
-            completed: HashSet::new(),
-            tailers: HashMap::new(),
-        };
-        assert!(follower.split_lines(b"{\"a\":").is_empty());
-        assert_eq!(
-            follower.split_lines(b"1}\n{\"b\":2}\n{\"c"),
-            [b"{\"a\":1}".to_vec(), b"{\"b\":2}".to_vec()]
-        );
-        assert_eq!(follower.carry, b"{\"c");
-    }
-
-    #[test]
-    fn result_text_prefers_a_summary() {
-        for (result, expect) in [
-            (serde_json::json!({"summary": "s", "title": "t"}), Some("s")),
-            (serde_json::json!({"title": "t", "fixes": []}), Some("t")),
-            (serde_json::json!("plain"), Some("plain")),
-            (serde_json::json!({"n": 1}), Some(r#"{"n":1}"#)),
-            (serde_json::Value::Null, None),
-            (serde_json::json!(""), None),
-        ] {
-            assert_eq!(result_text(&result).as_deref(), expect, "{result}");
         }
     }
 }

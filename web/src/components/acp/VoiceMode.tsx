@@ -304,7 +304,8 @@ export function VoiceMode({
         // later on the session banner, which can carry another turn's failure.
         void Promise.resolve(onSend(action.text)).then(
           (outcome) => {
-            if (outcome.status === "refused") {
+            // A send that may still run is not followed either: its turn may never come.
+            if (outcome.kind !== "accepted") {
               applyRef.current({ kind: "error", message: outcome.message ?? SEND_FAILED });
               return;
             }

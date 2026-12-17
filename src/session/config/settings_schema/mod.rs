@@ -16,7 +16,7 @@ pub use layout::{
     page_for_descriptor, resolve_page_id, settings_page, tui_page_for_descriptor, SettingsGroup,
     SettingsPage, SETTINGS_GROUPS, SLEEP_FIELDS, TRASH_FIELDS,
 };
-pub use merge::{apply_changed_leaves, clear_path, merge_json};
+pub use merge::{apply_changed_leaves, clear_path, merge_json, resolve_string_sets};
 pub use plugin::{
     plugin_field_descriptors, plugin_section_id, resolve_plugin_setting, rewrite_plugin_sections,
     section_plugin_id, storage_leaf as plugin_storage_leaf, storage_value as plugin_storage_value,
@@ -210,6 +210,8 @@ pub enum ValidationKind {
     /// Any array of strings; type-only check for host-resolved values.
     #[serde(rename = "str_list")]
     StringListValue,
+    /// A list of strings whose order has no meaning: the whole list, or `{add, remove}`.
+    StringSet,
     #[serde(rename = "bool")]
     BoolValue,
     /// Signed inclusive range with optional bounds.

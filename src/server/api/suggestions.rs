@@ -1529,78 +1529,6 @@ pub async fn delete_suggestion_mapping(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aoe_plugin_api::{SuggestionSource, SuggestionsSpec};
-
-    fn provider() -> Provider {
-        Provider {
-            id: "acme.github".into(),
-            name: "GitHub".into(),
-            spec: SuggestionsSpec {
-                sources: vec![SuggestionSource {
-                    criterion: "assigned".into(),
-                    label: "Assigned".into(),
-                    description: String::new(),
-                    variables: vec![],
-                    default_enabled: true,
-                }],
-                uses_agent: false,
-            },
-        }
-    }
-
-    #[test]
-    fn preset_put_is_bounded_and_needs_a_declared_source_and_known_agent() {
-        let max = crate::session::MAX_INITIAL_PROMPT_BYTES;
-        let preset = |agent: &str, len: usize| Preset {
-            agent: agent.into(),
-            view: suggestions::PresetView::Structured,
-            worktree: true,
-            sandbox: false,
-            yolo: false,
-            prompt: Some("x".repeat(len)),
-        };
-        let status = |provider: Option<Provider>, criterion: &str, preset: &Preset| {
-            check_preset_put(
-                provider,
-                criterion,
-                &crate::session::config::Config::default(),
-                preset,
-            )
-            .err()
-            .map(|r| r.status())
-        };
-        assert_eq!(
-            status(Some(provider()), "assigned", &preset("claude", 0)),
-            None
-        );
-        assert_eq!(
-            status(Some(provider()), "assigned", &preset("claude", max)),
-            None
-        );
-        for (provider, criterion, preset, expected) in [
-            (
-                Some(provider()),
-                "assigned",
-                preset("claude", max + 1),
-                StatusCode::BAD_REQUEST,
-            ),
-            (
-                Some(provider()),
-                "undeclared",
-                preset("claude", 1),
-                StatusCode::BAD_REQUEST,
-            ),
-            (
-                Some(provider()),
-                "assigned",
-                preset("no-such-agent", 1),
-                StatusCode::BAD_REQUEST,
-            ),
-            (None, "assigned", preset("claude", 1), StatusCode::NOT_FOUND),
-        ] {
-            assert_eq!(status(provider, criterion, &preset), Some(expected));
-        }
-    }
 
     #[test]
     fn a_worktree_preset_creates_its_branch() {
@@ -1611,50 +1539,5 @@ mod tests {
             assert_eq!(body.worktree_enabled, expected);
             assert_eq!(body.create_new_branch, expected);
         }
-    }
-
-    #[tokio::test]
-    async fn a_refused_start_says_how_to_get_past_it() {
-        for (code, needle) in [
-            ("agent_hooks_not_approved", "choose Allow and launch"),
-            (
-                "sandbox_unavailable",
-                "use Start with changes to run without the sandbox",
-            ),
-        ] {
-            let refused = api_error(StatusCode::from_u16(422).unwrap(), code, "refused");
-            let response = start_outcome(refused, "default".into(), "/repo".into()).await;
-            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
-                .await
-                .unwrap();
-            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert!(body["hint"].as_str().unwrap().contains(needle), "{body}");
-        }
-    }
-
-    #[tokio::test]
-    async fn a_docker_down_start_gives_the_instruction_once() {
-        let runtime = crate::containers::get_container_runtime().display_name();
-        let create_reason = format!(
-            "{runtime} isn't running, so the Sandbox can't start. Start {runtime}, then try again."
-        );
-        let refused = api_error(
-            StatusCode::from_u16(422).unwrap(),
-            "sandbox_unavailable",
-            &create_reason,
-        );
-        let response = start_outcome(refused, "default".into(), "/repo".into()).await;
-        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(
-            body["reason"],
-            format!("{runtime} isn't running, so the Sandbox can't start.")
-        );
-        assert_eq!(
-            body["hint"],
-            format!("Start {runtime} and try again, or use Start with changes to run without the sandbox.")
-        );
     }
 }

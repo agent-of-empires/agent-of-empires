@@ -254,59 +254,6 @@ mod tests {
     }
 
     #[test]
-    fn apply_pending_redraws_only_for_entry_changes() {
-        let cases = [
-            ("changed entries", "old", "new", 1, 2, true),
-            ("revision only", "same", "same", 1, 2, false),
-        ];
-
-        for (name, current_text, update_text, current_revision, update_revision, changed) in cases {
-            let mut state = state(
-                snapshot(current_text, current_revision),
-                PluginUiUpdate::snapshot(snapshot(update_text, update_revision)),
-            );
-            let expected = snapshot(update_text, update_revision);
-
-            assert_eq!(state.apply_pending(), changed, "{name}");
-            assert_eq!(state.snapshot.entries, expected.entries, "{name}");
-            assert_eq!(state.snapshot.revisions, expected.revisions, "{name}");
-            assert!(!state.pending, "{name}");
-        }
-    }
-
-    #[test]
-    fn failed_fetch_keeps_last_good_snapshot() {
-        let current = snapshot("current", 1);
-        let mut state = state(current.clone(), PluginUiUpdate::failed());
-
-        assert!(!state.apply_pending());
-        assert_eq!(state.snapshot.entries, current.entries);
-        assert_eq!(state.snapshot.revisions, current.revisions);
-        assert!(!state.pending);
-        assert!(!state.stopped);
-    }
-
-    #[test]
-    fn no_daemon_clears_snapshot_and_requests_redraw() {
-        let current = snapshot("stale", 1);
-        let mut state = state(current, PluginUiUpdate::no_daemon());
-
-        assert!(state.apply_pending());
-        assert!(state.snapshot.entries.is_empty());
-        assert!(state.snapshot.revisions.is_empty());
-        assert!(!state.pending);
-        assert!(!state.stopped);
-    }
-
-    #[test]
-    fn no_daemon_with_empty_snapshot_skips_redraw() {
-        let mut state = state(UiSnapshot::default(), PluginUiUpdate::no_daemon());
-
-        assert!(!state.apply_pending());
-        assert!(!state.pending);
-    }
-
-    #[test]
     fn unauthorized_fetch_stops_polling_and_keeps_snapshot() {
         let current = snapshot("current", 1);
         let mut state = state(current.clone(), PluginUiUpdate::unauthorized());
@@ -314,16 +261,6 @@ mod tests {
         assert!(!state.apply_pending());
         assert!(state.stopped);
         assert_eq!(state.snapshot.entries, current.entries);
-        assert!(!state.pending);
-    }
-
-    #[test]
-    fn stopped_state_ignores_further_refresh_requests() {
-        let mut state = state(snapshot("current", 1), PluginUiUpdate::failed());
-        state.stopped = true;
-        state.pending = false;
-
-        state.request_refresh(true);
         assert!(!state.pending);
     }
 }

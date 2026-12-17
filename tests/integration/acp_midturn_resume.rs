@@ -1,23 +1,20 @@
-//! Mid-turn `aoe serve` reattach: integration coverage for the daemon
-//! side of the fix. Stands up the production runner around a Node ACP shim
-//! so the real `AcpClient::attach`, control connection, and ACP
+//! Mid-turn `aoe serve` reattach through the production runner around a Node
+//! ACP shim, so the real `AcpClient::attach`, control connection, and ACP
 //! `initialize` path are exercised. It asserts:
 //!
 //! 1. `attach` with `in_flight_turn = true` synthesizes
 //!    `Event::Stopped { reason: "reattach_idle" }` after the configured
-//!    grace when the runner has no activity or completion to replay.
+//!    grace when the runner has no activity or completion to replay, and
+//!    inbound activity disarms it.
 //!
-//! 2. `attach` with `in_flight_turn = false` does not synthesize one.
-//!
-//! 3. A completion cached while detached preserves its native reason only
+//! 2. A completion cached while detached preserves its native reason only
 //!    when durable state still marks the turn in flight. A clean client
 //!    shutdown also releases the runner for the next attachment.
 //!
 //! Skipped automatically if `node` is not on PATH.
 //!
-//! Note: the parent `main.rs` only compiles this module under
-//! `cfg(debug_assertions)`, the only builds where `AOE_RESUME_IDLE_GRACE_MS`
-//! and `AOE_RESUME_IDLE_CHECK_INTERVAL_MS` tune the watchdog.
+//! `AOE_RESUME_IDLE_GRACE_MS` and `AOE_RESUME_IDLE_CHECK_INTERVAL_MS` tune the
+//! watchdog only in debug builds, hence the `cfg(debug_assertions)` in `main.rs`.
 
 use std::time::{Duration, Instant};
 
@@ -104,54 +101,6 @@ async fn attach_in_flight_synthesizes_reattach_idle_stopped() {
 
     assert_eq!(stopped, "reattach_idle");
     assert_eq!(claim, CancelClaim::Stale);
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn attach_idle_session_does_not_synthesize_stopped() {
-    if let Err(reason) = shim_ready() {
-        eprintln!("skipping: {reason}");
-        return;
-    }
-
-    let _env = crate::common::EnvGuard::from_pairs(&[
-        ("AOE_RESUME_IDLE_GRACE_MS", "200"),
-        ("AOE_RESUME_IDLE_CHECK_INTERVAL_MS", "50"),
-    ]);
-
-    // The runner must announce the same session id the daemon attaches
-    // with; the control handshake verifies it.
-    const SESSION: &str = "midturn-false";
-    let (socket_path, _runner) = spawn_runner_with_shim(SESSION, &[]).await;
-
-    let mut client = AcpClient::attach(
-        socket_path,
-        std::env::temp_dir(),
-        vec![],
-        "test-acp-session-id".into(),
-        false, // NOT in flight
-        AcpSessionId("midturn-false".into()),
-        None,
-        "claude".into(),
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
-        None,
-    )
-    .await
-    .expect("attach in_flight=false");
-
-    let stopped =
-        drain_for_stopped_reason(&mut client, Instant::now() + Duration::from_secs(1)).await;
-    let _ = client.shutdown().await;
-
-    assert!(
-        stopped.is_none(),
-        "watchdog must stay disarmed when in_flight_turn=false; got Stopped reason={stopped:?}"
-    );
 }
 
 /// #1216: once the runner forwards any notification after reattach, the

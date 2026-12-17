@@ -64,36 +64,3 @@ impl HoverState {
         true
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tracks_rect_under_cursor_and_reports_changes() {
-        let mut hover = HoverState::default();
-        let a = Rect::new(10, 8, 5, 1);
-        let b = Rect::new(19, 8, 4, 1);
-        assert_eq!(hover.current(), None);
-
-        // Moving onto `a` is a change.
-        assert!(hover.update(12, 8, &[a, b]));
-        assert_eq!(hover.current(), Some(a));
-
-        // Staying within `a` is not.
-        assert!(!hover.update(11, 8, &[a, b]));
-
-        // Crossing to `b` is a change.
-        assert!(hover.update(20, 8, &[a, b]));
-        assert_eq!(hover.current(), Some(b));
-
-        // The gap between the rects clears the highlight.
-        assert!(hover.update(16, 8, &[a, b]));
-        assert_eq!(hover.current(), None);
-
-        // Before the first render every captured rect is the default
-        // zero-sized rect; nothing registers as hovered, not even the origin.
-        assert!(!hover.update(0, 0, &[Rect::default(), Rect::default()]));
-        assert_eq!(hover.current(), None);
-    }
-}

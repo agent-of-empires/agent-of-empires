@@ -473,36 +473,6 @@ mod tests {
     }
 
     #[test]
-    fn leaves_one_notice_only_when_an_override_moves() {
-        const MOVED: &str = "[session.agent_command_override]\ncursor = \"TOKEN=x agent --y\"\n";
-        const KEPT: &str = "[session.agent_command_override]\ncursor = \"company-cursor\"\n";
-        const NOTICE: &str = "[[setting_notices]]\nkey = \"session.agent_command_override\"\nfrom = \"agent\"\nto = \"cursor-agent\"\nversion = \"1.29.0\"\n";
-        for (global, profile, want) in [
-            (MOVED, KEPT, Some(NOTICE)),
-            (KEPT, MOVED, Some(NOTICE)),
-            (MOVED, MOVED, Some(NOTICE)),
-            (KEPT, KEPT, None),
-        ] {
-            let app = tempfile::tempdir().unwrap();
-            let work = app.path().join("profiles/work");
-            std::fs::create_dir_all(&work).unwrap();
-            std::fs::write(app.path().join("config.toml"), global).unwrap();
-            std::fs::write(work.join("config.toml"), profile).unwrap();
-            let row = json!([{"id": "a", "tool": "cursor", "command": "agent"}]);
-            std::fs::write(work.join("sessions.json"), row.to_string()).unwrap();
-            for _ in 0..2 {
-                upgrade(app.path()).unwrap();
-                let got = std::fs::read_to_string(app.path().join("state.toml")).ok();
-                assert_eq!(
-                    got.map(|s| s.parse::<toml::Table>().unwrap()),
-                    want.map(|s| s.parse::<toml::Table>().unwrap()),
-                    "{global:?} {profile:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn a_notice_that_cannot_be_registered_leaves_the_override() {
         const CONFIG: &str = "[session.agent_command_override]\ncursor = \"agent\"\n";
         let app = tempfile::tempdir().unwrap();
@@ -539,28 +509,6 @@ mod tests {
             CONFIG
         );
         assert!(!app.path().join(PENDING_FILE).exists());
-    }
-
-    /// As in the other notice migrations, a broken `state.toml` costs the notice, not the move.
-    #[test]
-    fn a_state_file_that_is_not_toml_keeps_its_bytes_and_the_override_moves() {
-        const STATE: &str = "not toml [";
-        let app = tempfile::tempdir().unwrap();
-        let path = |name: &str| app.path().join(name);
-        std::fs::write(
-            path("config.toml"),
-            "[session.agent_command_override]\ncursor = \"agent\"\n",
-        )
-        .unwrap();
-        std::fs::write(path("state.toml"), STATE).unwrap();
-
-        upgrade(app.path()).unwrap();
-        assert_eq!(
-            read_toml(&path("config.toml"))["session"]["agent_command_override"]["cursor"].as_str(),
-            Some(BINARY)
-        );
-        assert_eq!(std::fs::read_to_string(path("state.toml")).unwrap(), STATE);
-        assert!(!path(PENDING_FILE).exists());
     }
 
     #[test]

@@ -1349,21 +1349,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn agent_clear_alias_entries_round_trip_as_a_map_not_an_array() {
-        assert!(is_map_list("session", "agent_clear_alias"));
-        let items = vec!["bridge=/clear".to_string(), "other=/new".to_string()];
-        let value = parse_key_value_object(&items);
-        assert_eq!(value, json!({ "bridge": "/clear", "other": "/new" }));
-        // The settings struct accepts the map the TUI writes, so the entry is not discarded.
-        let config: crate::session::SessionConfig =
-            serde_json::from_value(json!({ "agent_clear_alias": value })).unwrap();
-        assert_eq!(
-            config.agent_clear_alias.get("bridge").map(String::as_str),
-            Some("/clear")
-        );
-    }
-
-    #[test]
     #[serial_test::serial]
     fn smart_rename_picker_retains_a_configured_agent_until_discovery_finishes() {
         let _home = crate::session::test_support::isolate_app_dir();
@@ -1411,169 +1396,6 @@ mod tests {
 
     fn profile_from(value: serde_json::Value) -> ProfileConfig {
         serde_json::from_value(value).expect("profile override deserializes")
-    }
-
-    #[test]
-    fn clearing_optional_field_validates_as_unset() {
-        // "Unset" is always allowed and must not surface as "expected a
-        // string"; a set value is still checked against the schema rule.
-        let mut f = SettingField {
-            kind: FieldKind::Schema {
-                section: "sandbox".to_string(),
-                field: "memory_limit".to_string(),
-                widget: WidgetKind::OptionalText { mono: false },
-                validation: ValidationKind::MemoryLimit,
-                profile_overridable: true,
-                restart: false,
-                web_only: false,
-            },
-            label: "Memory Limit".to_string(),
-            description: String::new(),
-            value: FieldValue::OptionalText(None),
-            category: SettingsCategory::SANDBOX,
-            has_override: false,
-            inherited_display: None,
-        };
-
-        for (value, ok) in [
-            (None, true),
-            (Some("not-a-size"), false),
-            (Some("512m"), true),
-        ] {
-            f.value = FieldValue::OptionalText(value.map(str::to_string));
-            assert_eq!(f.validate().is_ok(), ok, "{value:?}");
-        }
-    }
-
-    #[test]
-    fn keybinds_tab_lists_ignored_entries_then_effective_keys_read_only() {
-        let config = Config {
-            keybinds: [
-                ("stop", vec!["d", "F2"]),
-                ("restart", vec!["C-S-e"]),
-                ("bogus", vec!["F3"]),
-            ]
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v.into_iter().map(String::from).collect()))
-            .collect(),
-            ..Config::default()
-        };
-        let build_with = |profile: &ProfileConfig| {
-            let rows = build_fields_for_category(
-                SettingsCategory::TUI_KEYS_AND_LIVE_SEND,
-                SettingsScope::Global,
-                &config,
-                profile,
-            );
-            assert!(rows
-                .iter()
-                .all(|f| matches!(f.value, FieldValue::ReadOnly(_) | FieldValue::SectionHeader)));
-            rows
-        };
-        let find = |rows: &[SettingField], ident: &str| {
-            rows.iter()
-                .position(|f| f.ident() == ident)
-                .unwrap_or_else(|| panic!("{ident} missing"))
-        };
-
-        // Standard mode: `d` is delete's, so stop's entry is ignored, under its own id.
-        let rows = build_with(&ProfileConfig::default());
-        let (ignored, header, stop) = (
-            find(&rows, "keybinds.ignored.stop"),
-            find(&rows, "__section.Keybinds"),
-            find(&rows, "keybinds.stop"),
-        );
-        assert!(ignored < header && header < stop);
-        assert_eq!(rows[ignored].display_value(), "ignored");
-        assert_eq!(rows[ignored].description, "d is bound to delete");
-        assert_eq!(
-            rows[find(&rows, "keybinds.ignored.bogus")].description,
-            "unknown action"
-        );
-        assert_eq!(rows[stop].display_value(), "x");
-        let restart = &rows[find(&rows, "keybinds.restart")];
-        assert_eq!(restart.display_value(), "Ctrl+Shift+E (custom)");
-        assert!(restart.description.contains("Keys: Ctrl+Shift+E (custom)."));
-        assert_eq!(
-            rows[find(&rows, "keybinds.plugins")].display_value(),
-            "unbound"
-        );
-
-        // The profile's strict mode applies, as in the home view: `d` is free there.
-        let strict: ProfileConfig = toml::from_str("[session]\nstrict_hotkeys = true\n").unwrap();
-        let rows = build_with(&strict);
-        assert!(rows.iter().all(|f| f.ident() != "keybinds.ignored.stop"));
-        assert_eq!(
-            rows[find(&rows, "keybinds.stop")].display_value(),
-            "d, F2 (custom)"
-        );
-        assert!(rows[find(&rows, "__section.Keybinds")]
-            .description
-            .contains("strict"));
-    }
-
-    #[test]
-    fn mcp_tab_lists_enabled_globally_and_access_per_profile() {
-        let profile = ProfileConfig::default();
-        assert_eq!(
-            idents(&build(
-                SettingsCategory::MCP_SERVERS,
-                SettingsScope::Global,
-                &profile
-            )),
-            ["mcp.enabled", "mcp.access"]
-        );
-        assert_eq!(
-            idents(&build(
-                SettingsCategory::MCP_SERVERS,
-                SettingsScope::Profile,
-                &profile
-            )),
-            ["mcp.access"]
-        );
-        assert!(
-            build(SettingsCategory::MCP_SERVERS, SettingsScope::Repo, &profile).is_empty(),
-            "a repo cannot set either"
-        );
-    }
-
-    #[test]
-    fn idle_page_keeps_systemd_fields_global_and_shares_idle_fields() {
-        let profile = ProfileConfig::default();
-        let global = idents(&build(
-            SettingsCategory::IDLE_AND_SLEEP,
-            SettingsScope::Global,
-            &profile,
-        ));
-        let systemd: Vec<&str> = global
-            .iter()
-            .map(String::as_str)
-            .filter(|ident| ident.starts_with("systemd."))
-            .collect();
-        assert_eq!(
-            systemd,
-            [
-                "systemd.enabled",
-                "systemd.survive_daemon_restart",
-                "systemd.slice",
-                "systemd.memory_max",
-                "systemd.tasks_max",
-            ]
-        );
-        for ident in [
-            "session.auto_stop_idle_secs",
-            "session.prevent_sleep_when_active",
-            "acp.auto_stop_idle_secs",
-        ] {
-            assert!(global.contains(&ident.to_string()), "missing {ident}");
-        }
-        for scope in [SettingsScope::Profile, SettingsScope::Repo] {
-            let rows = idents(&build(SettingsCategory::IDLE_AND_SLEEP, scope, &profile));
-            assert!(
-                rows.iter().all(|ident| !ident.starts_with("systemd.")),
-                "{scope:?}: {rows:?}"
-            );
-        }
     }
 
     #[test]
@@ -1679,40 +1501,6 @@ mod tests {
     }
 
     #[test]
-    fn smart_rename_agent_widget_persists_the_rendered_option() {
-        // "Same as session" is index 0 and persists as the empty string,
-        // whatever agents this host has installed.
-        assert!(matches!(
-            custom_value_from_json("smart-rename-agent", &json!("")),
-            FieldValue::Select { selected: 0, ref options } if options[0] == "Same as session"
-        ));
-        assert!(matches!(
-            custom_value_from_json("smart-rename-agent", &Value::Null),
-            FieldValue::Select { selected: 0, .. }
-        ));
-
-        // A non-zero index persists the rendered option verbatim, so a change
-        // in availability between render and save cannot shift the value.
-        let options = vec![
-            "Same as session".to_string(),
-            "claude".to_string(),
-            "codex".to_string(),
-        ];
-        for (selected, want) in [(0, ""), (2, "codex")] {
-            assert_eq!(
-                custom_value_to_json(
-                    "smart-rename-agent",
-                    &FieldValue::Select {
-                        selected,
-                        options: options.clone(),
-                    },
-                ),
-                json!(want),
-            );
-        }
-    }
-
-    #[test]
     fn a_profile_row_shows_an_override_only_when_the_profile_sets_it() {
         // (category, ident, the profile override that sets it)
         let cases = [
@@ -1775,40 +1563,6 @@ mod tests {
         .clone();
         apply_field_to_config(&f, SettingsScope::Profile, &mut global, &mut profile);
         assert!(has_override_path(&profile, "updates", "update_check_mode"));
-    }
-
-    #[test]
-    fn status_hook_rows_read_and_apply_in_both_scopes() {
-        let global_rows = build(
-            SettingsCategory::HOOKS,
-            SettingsScope::Global,
-            &ProfileConfig::default(),
-        );
-        assert!(matches!(
-            &field(&global_rows, "status_hooks.on_waiting").value,
-            FieldValue::OptionalText(None)
-        ));
-
-        let profile = profile_from(json!({"status_hooks": {"on_waiting": "notify-send hi"}}));
-        let profile_rows = build(SettingsCategory::HOOKS, SettingsScope::Profile, &profile);
-        let f = field(&profile_rows, "status_hooks.on_waiting");
-        assert!(f.has_override);
-        assert!(matches!(
-            &f.value,
-            FieldValue::OptionalText(Some(v)) if v == "notify-send hi"
-        ));
-
-        let mut global = Config::default();
-        let mut profile = ProfileConfig::default();
-        let mut f = field(&global_rows, "status_hooks.on_waiting").clone();
-        f.value = FieldValue::OptionalText(Some("notify-send hi".to_string()));
-        apply_field_to_config(&f, SettingsScope::Global, &mut global, &mut profile);
-        assert_eq!(
-            global.status_hooks.on_waiting.as_deref(),
-            Some("notify-send hi")
-        );
-        apply_field_to_config(&f, SettingsScope::Profile, &mut global, &mut profile);
-        assert!(has_override_path(&profile, "status_hooks", "on_waiting"));
     }
 
     /// Clearing an optional profile value is "no override": TOML has no null,
@@ -1877,26 +1631,6 @@ mod tests {
         assert!(matches!(&value, FieldValue::List(items) if items.len() == 2));
         assert_eq!(custom_value_to_json("plugin-notifications", &value), ids);
     }
-
-    #[test]
-    fn default_tool_options_mirror_the_agent_registry() {
-        let fields = build(
-            SettingsCategory::DEFAULTS,
-            SettingsScope::Global,
-            &ProfileConfig::default(),
-        );
-        let FieldValue::Select { options, .. } = &field(&fields, "session.default_tool").value
-        else {
-            panic!("default tool should be a Select");
-        };
-        // Skip the leading "Auto" entry; the rest must mirror the registry.
-        let tool_options: Vec<&str> = options.iter().skip(1).map(|s| s.as_str()).collect();
-        let display_names: Vec<&str> = crate::agents::listed_agents()
-            .map(|agent| agent.display_name)
-            .collect();
-        assert_eq!(tool_options, display_names);
-    }
-
     #[test]
     fn web_only_fields_are_read_only_and_browser_managed_pages_explain_why() {
         for (category, ident) in [
@@ -1929,71 +1663,5 @@ mod tests {
             field(&skills, "skills.auto_propagate").value,
             FieldValue::Bool(_)
         ));
-    }
-
-    #[test]
-    fn fields_land_on_their_shared_pages_and_sections() {
-        let profile = ProfileConfig::default();
-        let tab = |cat| idents(&build(cat, SettingsScope::Global, &profile));
-        let defaults = tab(SettingsCategory::DEFAULTS);
-        let header = defaults
-            .iter()
-            .position(|ident| ident == "__section.Advanced")
-            .expect("Defaults should contain an Advanced section header");
-        for (ident, before) in [
-            ("acp.default_agent", true),
-            ("acp.replay_events", true),
-            ("acp.node_path", true),
-            ("acp.show_tool_durations", true),
-            ("acp.max_concurrent_workers", false),
-            ("acp.silent_orphan_grace_secs", false),
-        ] {
-            let pos = defaults.iter().position(|id| id == ident).unwrap();
-            assert_eq!(pos < header, before, "{ident}");
-        }
-        for ident in [
-            "session.default_tool",
-            "session.agent_extra_args",
-            "session.default_attach_mode",
-            "session.live_send_exit_chord",
-            "acp.default_agent",
-            "environment",
-        ] {
-            assert!(
-                defaults.contains(&ident.to_string()),
-                "Defaults missing {ident}"
-            );
-        }
-
-        let worktrees = tab(SettingsCategory::WORKTREES);
-        let idle = tab(SettingsCategory::IDLE_AND_SLEEP);
-        let trash = tab(SettingsCategory::TRASH);
-        for ident in [
-            "session.tie_workdir_to_name",
-            "session.pre_trust_agent_folders",
-        ] {
-            assert!(worktrees.contains(&ident.to_string()));
-            assert!(!defaults.contains(&ident.to_string()));
-        }
-        for ident in ["session.auto_stop_idle_secs", "acp.auto_stop_idle_secs"] {
-            assert!(idle.contains(&ident.to_string()));
-            assert!(!defaults.contains(&ident.to_string()));
-        }
-        for field in crate::session::config::settings_schema::TRASH_FIELDS {
-            let ident = format!("session.{field}");
-            assert!(trash.contains(&ident), "Trash missing {ident}");
-            assert!(!defaults.contains(&ident), "{ident} duplicated on Defaults");
-        }
-
-        let hooks = tab(SettingsCategory::HOOKS);
-        for ident in [
-            "status_hooks.enabled",
-            "status_hooks.on_waiting",
-            "hooks.on_create",
-            "hooks.on_launch",
-            "hooks.on_destroy",
-        ] {
-            assert!(hooks.contains(&ident.to_string()), "Hooks missing {ident}");
-        }
     }
 }

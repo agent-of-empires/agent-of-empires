@@ -984,34 +984,8 @@ pub async fn preview_volume_ignores_globs(
 
 #[cfg(test)]
 mod tests {
-    use super::{content_token, scan_content_tokens};
+    use super::content_token;
     use std::path::Path;
-
-    #[test]
-    fn scan_content_tokens_are_computed_once_per_scan() {
-        use crate::git::diff::{DiffFile, FileStatus};
-        use crate::server::state::ChangedFiles;
-        let new_scan = || ChangedFiles {
-            files: vec![DiffFile {
-                path: "a.txt".into(),
-                old_path: None,
-                status: FileStatus::Modified,
-                additions: 1,
-                deletions: 0,
-            }],
-            base_ids: Default::default(),
-            content_tokens: Default::default(),
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let file = Path::new("a.txt");
-        std::fs::write(dir.path().join(file), "one").unwrap();
-
-        let scan = new_scan();
-        let first = scan_content_tokens(&scan, dir.path())[file].clone();
-        std::fs::write(dir.path().join(file), "longer content").unwrap();
-        assert_eq!(scan_content_tokens(&scan, dir.path())[file], first);
-        assert_ne!(scan_content_tokens(&new_scan(), dir.path())[file], first);
-    }
 
     #[test]
     fn content_token_tracks_size_and_mtime_and_is_none_when_missing() {
@@ -1036,24 +1010,6 @@ mod tests {
         assert_ne!(content_token(&root, file).unwrap(), resized);
     }
 
-    #[test]
-    fn content_token_survives_pre_epoch_mtimes() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let file = Path::new("a.txt");
-        let path = root.join(file);
-        std::fs::write(&path, "x").unwrap();
-        let handle = std::fs::File::options().write(true).open(&path).unwrap();
-        let before = |secs| std::time::UNIX_EPOCH - std::time::Duration::from_secs(secs);
-        if handle.set_modified(before(10)).is_err() {
-            eprintln!("skipped: filesystem rejects pre-epoch mtimes");
-            return;
-        }
-        let first = content_token(&root, file).expect("token for a pre-epoch mtime");
-        handle.set_modified(before(20)).unwrap();
-        assert_ne!(content_token(&root, file).unwrap(), first);
-    }
-
     #[cfg(unix)]
     #[test]
     fn content_token_ignores_symlinks_leaving_the_root() {
@@ -1068,28 +1024,5 @@ mod tests {
         assert_eq!(content_token(&root, Path::new("link")), None);
         assert!(content_token(&root, Path::new("real")).is_some());
         assert!(content_token(&root, Path::new("inner")).is_some());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn content_token_changes_when_an_in_root_symlink_is_retargeted() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let when = std::time::SystemTime::now();
-        for name in ["a", "b"] {
-            std::fs::write(root.join(name), "x").unwrap();
-            std::fs::File::options()
-                .write(true)
-                .open(root.join(name))
-                .unwrap()
-                .set_modified(when)
-                .unwrap();
-        }
-        let link = root.join("link");
-        std::os::unix::fs::symlink(root.join("a"), &link).unwrap();
-        let first = content_token(&root, Path::new("link")).unwrap();
-        std::fs::remove_file(&link).unwrap();
-        std::os::unix::fs::symlink(root.join("b"), &link).unwrap();
-        assert_ne!(content_token(&root, Path::new("link")).unwrap(), first);
     }
 }

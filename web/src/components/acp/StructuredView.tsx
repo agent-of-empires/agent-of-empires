@@ -12,7 +12,7 @@ import { useWebSettings } from "../../hooks/useWebSettings";
 import { lastClearIndex } from "../../lib/acpHistoryWindow";
 import { visibleSessionNotices, type ElicitationResolution } from "../../lib/acpTypes";
 import { useAgentDisplayNames } from "../../lib/agentDisplayName";
-import { isNewSessionStarting, notRunningCopy } from "./startupWait";
+import { connectionRetriesExhausted, isNewSessionStarting, notRunningCopy } from "./startupWait";
 import { AgentProfileProvider, useAgentProfile } from "../../lib/agentProfileContext";
 import type { AgentProfile } from "../../lib/agentProfile";
 import { queuedReason } from "./queuedReason";
@@ -38,7 +38,7 @@ import { ContainerGoneCard, type NewSessionLike } from "./ContainerGoneCard";
 import { SessionBanners } from "./SessionBanners";
 import { composerBlockedReason, containerGoneRemedy } from "./containerGone";
 import { sessionState, type SessionState } from "./sessionState";
-import { StartFailedLine, StoppedCard } from "./StateCard";
+import { OfflineCard, StartFailedLine, StoppedCard } from "./StateCard";
 import { useRespawnSession } from "../../hooks/useRespawnSession";
 import { pickWorkerStoppedVariant } from "./workerStoppedBanner";
 import { useServerDown } from "../../lib/connectionState";
@@ -49,7 +49,8 @@ import { adapterFix } from "./adapterProtocol";
 import { focusAfterCard } from "./cardFocus";
 import { SystemNotices } from "./SystemNotices";
 import { TRANSCRIPT_COLUMN } from "./transcriptColumn";
-import { AssistantMessage, UserMessage } from "./ThreadMessages";
+import { DismissLabelledPromptContext } from "./dismissLabelledPrompt";
+import { AssistantMessage, SendResultStatus, UserMessage } from "./ThreadMessages";
 import { NeedsYouBar } from "./NeedsYouBar";
 import { UsageLimitSection } from "./UsageLimitBanner";
 import { ToolExpansionProvider } from "./ToolExpansion";
@@ -266,6 +267,8 @@ function AcpChrome({
   // Held here, not in the Stopped card: Start unmounts that card, and a refusal can come after. A new Agent session
   // clears it, and so does a startup error arriving or clearing, as its card or banner reports that failure.
   const start = useRespawnSession(sessionId, `${sessionId}:${state.startupRecoveries}:${state.startupError !== null}`);
+  // Until the offline card says otherwise; it reports when its Reconnect leaves or enters the screen.
+  const [offlineCardInView, setOfflineCardInView] = useState(true);
   const session = sessionState({
     agent: agentName(state.agent ?? acpAgent),
     incompatible: state.incompatibleAgent ? `${adapterFix(state.incompatibleAgent)} to send.` : null,
@@ -276,6 +279,8 @@ function AcpChrome({
         : null,
     readOnly: !!view.serverReadOnly,
     serverDown,
+    // The app's Daemon-down banner speaks for every Session while it shows.
+    offline: !serverDown && connectionRetriesExhausted(ctx),
     waitingFor: startingAgent,
     workerStarting,
     workerDown,
@@ -332,8 +337,9 @@ function AcpChrome({
             reconnecting={ctx.reconnecting}
             retryCount={ctx.retryCount}
             maxRetries={ctx.maxRetries}
-            manualReconnect={ctx.manualReconnect}
             newSessionStarting={startingAgent !== null}
+            reconnectHere={session.reconnectInStrip ? ctx.manualReconnect : null}
+            offlineCardInView={session.card === "offline" && offlineCardInView}
           />
         )}
 
@@ -399,7 +405,10 @@ function AcpChrome({
                 </div>
               )}
 
-              <ThreadPrimitive.Messages components={{ UserMessage, AssistantMessage }} />
+              <DismissLabelledPromptContext.Provider value={ctx.dismissLabelledPrompt}>
+                <ThreadPrimitive.Messages components={{ UserMessage, AssistantMessage }} />
+              </DismissLabelledPromptContext.Provider>
+              <SendResultStatus rows={state.optimisticRows} />
 
               <ThreadPrimitive.If running>
                 {/* A turn parked on an approval or question is waiting on the user, not stalled. */}
@@ -485,6 +494,13 @@ function AcpChrome({
                   onRestore={view.onRestore}
                   // As a Retry does, so the startup line replaces the card until the Agent starts or fails again.
                   onRecreated={() => ctx.markRestartStarted(state.restartEpoch, state.startupError ?? "")}
+                />
+              )}
+              {session.card === "offline" && (
+                <OfflineCard
+                  hasEverOpened={ctx.hasEverOpened}
+                  reconnect={ctx.manualReconnect}
+                  onInView={setOfflineCardInView}
                 />
               )}
               {session.card === "stopped" && (
@@ -765,6 +781,7 @@ function ComposerDock({
           resumeAfterClear={ctx.resumeAfterClear}
           promptCapabilities={state.promptCapabilities}
           pendingAttachments={ctx.pendingAttachments}
+          composerFieldRef={ctx.composerFieldRef}
           setPendingAttachments={ctx.setPendingAttachments}
           primerPrefill={primerPrefill}
           queuedPrompts={state.queuedPrompts}

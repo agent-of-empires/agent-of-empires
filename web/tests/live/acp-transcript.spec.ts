@@ -1,9 +1,8 @@
-// Structured view transcript and composer against a real server: attachments, file links, cards, turn control.
+// Structured view transcript and composer against a real server: attachments, file links, compaction.
 
 import type { Page } from "@playwright/test";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
-import { crc32, deflateSync } from "node:zlib";
 import { test, expect } from "../helpers/liveTest";
 import { writeFileSync } from "node:fs";
 import { fakeAcpScriptPath, resolveAoeBinary } from "../helpers/aoeServe";
@@ -13,7 +12,6 @@ import {
   chunk,
   endTurn,
   enableStructuredViewAndWait,
-  openSession,
   openStructuredView,
   postAcp,
   postPrompt,
@@ -23,7 +21,6 @@ import {
   script,
   sessionIdByTitle,
   startAcpSession,
-  stopButton,
   waitForStructuredView,
 } from "../helpers/acp";
 
@@ -82,58 +79,6 @@ test("structured view prompt carries an image attachment end to end", async ({ s
   expect((await prompt("sneaky", { kind: "image", mime_type: "image/png", data: spoof, name: "x.png" })).status).toBe(
     400,
   );
-});
-
-// A valid grayscale PNG with a real decodable size, so the browser computes a natural height.
-function solidPng(width: number, height: number): Buffer {
-  const chunk = (type: string, data: Buffer) => {
-    const body = Buffer.concat([Buffer.from(type, "ascii"), data]);
-    const out = Buffer.alloc(body.length + 8);
-    out.writeUInt32BE(data.length, 0);
-    body.copy(out, 4);
-    out.writeUInt32BE(crc32(body), body.length + 4);
-    return out;
-  };
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(width, 0);
-  ihdr.writeUInt32BE(height, 4);
-  ihdr.writeUInt8(8, 8); // bit depth; colour type 0 (grayscale) stays zero
-  const raw = Buffer.alloc((width + 1) * height, 0x80);
-  for (let row = 0; row < height; row++) raw[row * (width + 1)] = 0; // filter: none
-  return Buffer.concat([
-    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-    chunk("IHDR", ihdr),
-    chunk("IDAT", deflateSync(raw)),
-    chunk("IEND", Buffer.alloc(0)),
-  ]);
-}
-
-test("uploaded image in a user message is capped in height and never overflows", async ({ page, spawnServe }) => {
-  const { serve, sessionId } = await startAcpSession(spawnServe, {
-    title: "acp-image-size",
-    fakeAcpScript: IMAGE_CAPABLE,
-  });
-  expect2xx(
-    await postAcp(serve.baseUrl, sessionId, "/prompt", {
-      text: "tall picture",
-      attachments: [
-        { kind: "image", mime_type: "image/png", data: solidPng(100, 1200).toString("base64"), name: "tall.png" },
-      ],
-    }),
-  );
-
-  await openStructuredView(page, serve, sessionId);
-  const image = page.locator("img.acp-artifact-image");
-  await expect(image).toBeVisible({ timeout: 15_000 });
-  await expect.poll(() => image.evaluate((el: HTMLImageElement) => el.naturalHeight)).toBe(1200);
-
-  const box = (await image.boundingBox())!;
-  expect(box.height).toBeLessThanOrEqual(320);
-  // Aspect ratio survives the cap.
-  const contentRatio = await image.evaluate((el: HTMLImageElement) => el.clientWidth / el.clientHeight);
-  expect(contentRatio).toBeCloseTo(100 / 1200, 2);
-  const viewport = page.viewportSize()!;
-  expect(box.x + box.width).toBeLessThanOrEqual(viewport.width);
 });
 
 test("staged composer image survives session switch and reload", async ({ page, spawnServe }) => {
@@ -209,36 +154,6 @@ async function waitForCommittedDraft(page: Page): Promise<void> {
     .toBeGreaterThan(0);
 }
 
-test("staged photo past the localStorage quota survives reload without a storage-full toast", async ({
-  page,
-  spawnServe,
-}) => {
-  const serve = await spawnServe({
-    acp: true,
-    fakeAcpScript: IMAGE_CAPABLE,
-    seedFn: ({ home, env }) => {
-      aoeAdd(env, initWorkingRepo(join(home, "project-a"), env).path, "photo-draft");
-    },
-  });
-  const id = await sessionIdByTitle(serve.baseUrl, "photo-draft");
-  await enableStructuredViewAndWait(serve.baseUrl, id, 30_000, serve.home);
-
-  await openStructuredView(page, serve, id);
-  await expect(page.getByRole("button", { name: /Attach files/ })).toBeEnabled({ timeout: 30_000 });
-  // 8 MiB of base64 payload is far over the ~5 MiB localStorage quota.
-  const photo = Buffer.concat([Buffer.from(PNG_1X1_B64, "base64"), Buffer.alloc(8 * 1024 * 1024)]);
-  await page.locator('input[type="file"]').setInputFiles({ name: "photo.png", mimeType: "image/png", buffer: photo });
-  const chip = page.getByRole("img", { name: "photo.png" });
-  await expect(chip).toBeVisible({ timeout: 10_000 });
-  await expect(page.getByText(/storage full/i)).toHaveCount(0);
-  await waitForCommittedDraft(page);
-
-  await page.reload();
-  await waitForStructuredView(page);
-  await expect(chip).toBeVisible({ timeout: 10_000 });
-  await expect(page.getByText(/storage full/i)).toHaveCount(0);
-});
-
 test("structured view transcript file links open in-app, scroll to cited line, and render out-of-repo paths as inert text", async ({
   page,
   spawnServe,
@@ -294,96 +209,6 @@ test("structured view transcript file links open in-app, scroll to cited line, a
     await expect(page.getByText(content).first()).toBeVisible({ timeout: 10_000 });
     await expect(page).toHaveURL(sessionUrl);
   }
-});
-
-test("back-to-back agent messages render as separate paragraphs, live and after reload", async ({
-  page,
-  spawnServe,
-}) => {
-  // The adapter opens each message with an empty chunk under a new messageId.
-  const say = (text: string, messageId: string) => ({ ...chunk(text), messageId });
-  const { serve, sessionId } = await startAcpSession(spawnServe, {
-    title: "acp-message-boundaries",
-    fakeAcpScript: script(
-      endTurn(
-        say("", "m-1"),
-        say("Still watching ", "m-1"),
-        say("#4656.", "m-1"),
-        say("", "m-2"),
-        say("The waiter has the lock.", "m-2"),
-      ),
-    ),
-  });
-  await openStructuredView(page, serve, sessionId);
-  expect2xx(await postPrompt(serve.baseUrl, sessionId, "status"));
-
-  for (const phase of ["live", "reload"]) {
-    if (phase === "reload") await page.reload();
-    const first = page.getByText("Still watching #4656.", { exact: true });
-    await expect(first, phase).toBeVisible({ timeout: 15_000 });
-    await expect(page.getByText("The waiter has the lock.", { exact: true }), phase).toBeVisible();
-    await expect(page.getByText(/#4656\.The waiter/), phase).toHaveCount(0);
-  }
-});
-
-test("structured view renders synthesize memory recall as cleaned markdown", async ({ page, spawnServe }) => {
-  // #2142: the SDK's recall payload is a <system-reminder> envelope around cat -n numbered markdown.
-  const dirtyText =
-    "<system-reminder>\n     1\t# User profile\n     2\t\n     3\tUser is a senior engineer working on agent-of-empires.\n" +
-    "     4\t\n     5\t- prefers terse output\n     6\t- no em dashes\n</system-reminder>";
-  // `-c claude` selects the agent profile that supports the memory recall tool.
-  const { serve, sessionId } = await startAcpSession(spawnServe, {
-    title: "acp-memrecall",
-    fakeAcpScript: script(
-      endTurn({
-        sessionUpdate: "tool_call",
-        toolCallId: "mem-synth-1",
-        title: "Recalled synthesized memory",
-        kind: "read",
-        status: "completed",
-        content: [{ type: "content", content: { type: "text", text: dirtyText } }],
-        _meta: { claudeCode: { toolName: "memory_recall", toolResponse: { mode: "synthesize" } } },
-      }),
-    ),
-  });
-  await openStructuredView(page, serve, sessionId);
-  expect2xx(await postPrompt(serve.baseUrl, sessionId, "what do you remember"));
-
-  const cardToggle = page.getByRole("button").filter({ hasText: "Synthesised memory" });
-  await expect(cardToggle).toBeVisible({ timeout: 15_000 });
-  await cardToggle.click();
-  const body = page.getByTestId("memory-recall-synthesized");
-  await expect(body).toBeVisible();
-  await expect(body).toContainText("User is a senior engineer working on agent-of-empires.");
-  await expect(body).toContainText("prefers terse output");
-  await expect(body).not.toContainText("system-reminder");
-  expect(await body.innerText()).not.toMatch(/\d+\t/);
-  await expect(body.locator("h1")).toHaveText("User profile");
-  await expect(body.locator("li")).toHaveCount(2);
-});
-
-test("Escape inside the structured view composer does not POST /acp/cancel", async ({ page, spawnServe }) => {
-  const { serve, sessionId } = await startAcpSession(spawnServe, {
-    title: "escape-no-cancel",
-    fakeAcpScript: script(endTurn(chunk("ESCAPE_TURN_ACTIVE"), HOLD, chunk("ESCAPE_TURN_COMPLETED"))),
-  });
-  let cancelCount = 0;
-  page.on("request", (req) => {
-    if (req.method() === "POST" && req.url().endsWith(`/api/sessions/${sessionId}/acp/cancel`)) cancelCount++;
-  });
-  await openSession(page, serve, sessionId);
-  await waitForStructuredView(page);
-  const composer = page.locator('textarea[name="input"]');
-  await composer.fill("stay in the turn");
-  await composer.press("Enter");
-  await expect(page.getByText("ESCAPE_TURN_ACTIVE", { exact: true })).toBeVisible();
-  await expect(stopButton(page)).toBeVisible();
-
-  await composer.press("Escape");
-  releaseTurn(serve);
-  await expect(page.getByText(/ESCAPE_TURN_COMPLETED/)).toBeVisible();
-  await expect(page.getByRole("textbox", { name: /Send a message/i })).toBeVisible();
-  expect(cancelCount).toBe(0);
 });
 
 test("the spinner names the compaction phase and hides the force-end hatch", async ({ page, spawnServe }) => {

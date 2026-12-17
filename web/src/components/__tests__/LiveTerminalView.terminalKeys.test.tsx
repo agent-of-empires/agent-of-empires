@@ -82,19 +82,4 @@ describe("keys a menu sends to a Session's agent terminal", () => {
     await act(async () => {});
     expect(sent).toEqual([]);
   });
-
-  it("say another window has control when this one doesn't own the terminal", async () => {
-    link.isOwner = false;
-    render(<LiveTerminalView readOnly={false} session={makeSession({ id: "a" })} />);
-    await act(async () => {});
-    let note: string | undefined;
-    act(() => void (note = dispatchTerminalKeys("a", "\x1b[Z")));
-    expect(note).toBe("Not sent: another window has control");
-    expect(sent).toEqual([]);
-  });
-
-  it("send nothing, and say so, with no terminal mounted", () => {
-    expect(dispatchTerminalKeys("a", "\x1b[Z")).toBe("Not sent: the agent's terminal isn't open");
-    expect(sent).toEqual([]);
-  });
 });

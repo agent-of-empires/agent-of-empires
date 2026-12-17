@@ -245,7 +245,8 @@ self.addEventListener("push", (event) => {
       // A focus-mode window only takes pushes about its own session; others still reach the OS.
       const focusSession = focused ? focusSessionOf(focused) : null;
       const inScope = !focusSession || focusSession === payload.session_id;
-      const toast = focused && inScope && !(await mustShowNotification());
+      const apple = await mustShowNotification();
+      const toast = focused && inScope && !apple;
       // Drop a notify older than a clear or notify seen for this tag. Checked last: the newer one may come in while
       // this one waits above.
       if (isStaleSeq(tag, payload.seq)) return handleStale(tag, title);
@@ -257,12 +258,15 @@ self.addEventListener("push", (event) => {
         }
         return;
       }
+      // iOS can bring an open app forward without firing notificationclick (WebKit bug 268797), which loses the link.
+      // With `navigate`, WebKit 18.4 and later opens the URL itself.
+      if (apple) options.navigate = options.data.url;
       await self.registration.showNotification(title, options);
     })(),
   );
 });
 
-// Tap-to-open. Look for an existing PWA window first so we focus it
+// Tap-to-open, where the system does not open `navigate` itself. Look for an existing PWA window first so we focus it
 // (and navigate if needed) rather than opening a second instance. A focus-mode
 // window already showing the session is focused as is; other focus windows
 // are never navigated away from their session.
@@ -281,7 +285,7 @@ self.addEventListener("notificationclick", (event) => {
             try {
               await client.navigate(target);
             } catch {
-              /* SW may not be able to navigate across origins etc; ignore */
+              continue; // Not controlled by this worker, or still starting: try the next window.
             }
           }
           return client.focus();

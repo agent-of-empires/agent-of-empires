@@ -166,8 +166,6 @@ pub struct ChannelSink {
     jobs: Option<mpsc::Sender<Job>>,
     writer: Option<std::thread::JoinHandle<()>>,
     #[cfg(test)]
-    flushes: std::sync::atomic::AtomicUsize,
-    #[cfg(test)]
     topic_deletes: std::sync::atomic::AtomicUsize,
 }
 
@@ -337,8 +335,6 @@ impl ChannelSink {
             jobs: writer.is_some().then_some(jobs),
             writer,
             #[cfg(test)]
-            flushes: Default::default(),
-            #[cfg(test)]
             topic_deletes: Default::default(),
         }
     }
@@ -373,9 +369,6 @@ impl ChannelSink {
 
     /// Wait until every earlier publication is stored and broadcast.
     pub(super) fn flush(&self) {
-        #[cfg(test)]
-        self.flushes
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (done, wait) = std::sync::mpsc::sync_channel(1);
         self.submit(Job::Flush(done));
         let _ = blocking_io(|| wait.recv());
@@ -424,12 +417,6 @@ impl super::Supervisor<ChannelSink> {
         self.sink
             .topic_deletes
             .load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    /// Flushes requested so far, so a test can tell a reader is waiting on the writer.
-    #[cfg(test)]
-    pub(crate) fn test_flushes(&self) -> usize {
-        self.sink.flushes.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 

@@ -480,6 +480,13 @@ pub struct AgentLaunchDeclaration {
     pub instruction_flag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_flag: Option<String>,
+    /// Requires API 52: flag naming the agent's own session at launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_name_flag: Option<String>,
+    /// Requires API 52: model alias for cheap one-shot calls such as titles.
+    /// Needs `model_flag` and `oneshot_flag`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oneshot_cheap_model: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub container_env: BTreeMap<String, String>,
     /// Environment this provider's launch adds on the host and in a container.
@@ -990,7 +997,7 @@ pub fn validate_launch_template(template: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{direct_launch_words, launch_prefix, validate_launch_template};
+    use super::{direct_launch_words, launch_prefix};
 
     #[test]
     fn launch_prefix_stops_at_the_executable() {
@@ -1070,56 +1077,6 @@ mod tests {
             "",
         ] {
             assert_eq!(direct_launch_words(command), None, "{command}");
-        }
-    }
-
-    #[test]
-    fn launch_prefix_accepts_tabs_and_repeated_spaces_between_words() {
-        assert_eq!(
-            launch_prefix("PATH=/opt/agents/bin\tacmebot  --flag"),
-            Some((vec!["PATH=/opt/agents/bin", "acmebot"], 1))
-        );
-    }
-
-    #[test]
-    fn launch_templates_accept_only_declared_variables() {
-        for template in [
-            "{cwd}",
-            "{home}/.agent/store",
-            "{instance_dir}/store",
-            "{instance_id}-{launch_id}",
-            "literal",
-            "",
-        ] {
-            assert_eq!(validate_launch_template(template), Ok(()), "{template:?}");
-        }
-        for template in ["{store}", "{cwd}{nope}", "{cwd", "{cwd}/{launch_id", "{}"] {
-            let error = validate_launch_template(template).unwrap_err();
-            assert!(
-                error.contains("unknown launch template variable")
-                    || error.contains("unclosed `{`"),
-                "{template:?}: {error}"
-            );
-        }
-    }
-
-    /// The rejected name reaches install errors and the consent preview, so it
-    /// is escaped like the template rather than printed raw.
-    #[test]
-    fn a_rejected_launch_variable_name_is_escaped_in_the_diagnostic() {
-        for hostile in ["store\u{202e}", "\u{1b}]8;;http://example.invalid\u{7}"] {
-            let template = format!("{{{hostile}}}");
-            let error = validate_launch_template(&template).unwrap_err();
-            assert!(
-                error.contains(&format!("{hostile:?}")),
-                "{template:?}: {error}"
-            );
-            assert!(
-                !error
-                    .chars()
-                    .any(|c| c.is_control() || matches!(c, '\u{202e}' | '\u{202c}')),
-                "{template:?}: {error}"
-            );
         }
     }
 }

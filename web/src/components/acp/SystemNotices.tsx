@@ -11,7 +11,9 @@ const ACTION_BUTTON =
 
 /**
  * The conversation's own connection line, one at a time, and only what the app's banners do not already say:
- * while the Daemon is unreachable its banner speaks for every Session, so this keeps quiet.
+ * while the Daemon is unreachable its banner speaks for every Session, so this keeps quiet. Once retries run out it
+ * says the connection is lost, so the line never just vanishes for someone scrolled up; Reconnect is on the offline
+ * card at the end of the transcript, or here when a card that outranks it is showing.
  */
 export function SystemNotices({
   status,
@@ -22,8 +24,9 @@ export function SystemNotices({
   reconnecting,
   retryCount,
   maxRetries,
-  manualReconnect,
   newSessionStarting = false,
+  reconnectHere = null,
+  offlineCardInView = false,
 }: {
   status: AcpContext["status"];
   lagged: boolean;
@@ -35,9 +38,12 @@ export function SystemNotices({
   reconnecting: boolean;
   retryCount: number;
   maxRetries: number;
-  manualReconnect: () => void;
   /** The startup wait line already covers a new Session's first connection. */
   newSessionStarting?: boolean;
+  /** Set while retries are spent and a card that outranks the offline card hides its Reconnect. */
+  reconnectHere?: (() => void) | null;
+  /** The offline card's Reconnect is on screen, so it already says the connection is lost. */
+  offlineCardInView?: boolean;
 }) {
   const daemonDown = useConnectionBanner() === "down";
   const down = status !== "open";
@@ -67,19 +73,21 @@ export function SystemNotices({
       ? "Auto-resume stopped: the same prompt was re-sent too many times without getting through. Send a new prompt."
       : null,
   ].filter((l): l is string => l !== null);
-  const showStopped = exhausted && !daemonDown;
-  if (lines.length === 0 && !showStopped) return null;
+  const lost = (exhausted && !daemonDown && !offlineCardInView) || !!reconnectHere;
+  if (lines.length === 0 && !lost) return null;
   return (
     <div className="bg-status-waiting/15 border-b border-status-waiting/30 px-4 py-1.5 space-y-1 text-xs md:text-meta text-status-waiting">
       {lines.map((text) => (
         <div key={text}>{text}</div>
       ))}
-      {showStopped && (
+      {lost && (
         <div className="flex items-center justify-between gap-3">
           <span>{hasEverOpened ? "Connection lost." : "Could not connect."}</span>
-          <button type="button" onClick={manualReconnect} className={ACTION_BUTTON}>
-            Reconnect
-          </button>
+          {reconnectHere && (
+            <button type="button" onClick={reconnectHere} className={ACTION_BUTTON}>
+              Reconnect
+            </button>
+          )}
         </div>
       )}
     </div>

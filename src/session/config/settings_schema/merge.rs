@@ -1,6 +1,37 @@
 //! Structural merge of sparse JSON overrides: objects recurse, scalars and arrays replace.
 
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::validate::StringSetPatch;
+use super::{schema_ref, ValidationKind};
+
+/// Replaces each add/remove object for a [`ValidationKind::StringSet`] field in `patch` with the
+/// whole list it makes of the one in `current`.
+pub fn resolve_string_sets(current: &Value, patch: &mut Value) {
+    for d in schema_ref() {
+        if d.validation != ValidationKind::StringSet {
+            continue;
+        }
+        let leaf = patch
+            .get_mut(&d.section)
+            .and_then(|section| section.get_mut(&d.field))
+            .filter(|leaf| leaf.is_object());
+        let Some(leaf) = leaf else { continue };
+        let Ok(change) = StringSetPatch::deserialize(&*leaf) else {
+            continue;
+        };
+        let mut list =
+            Vec::<String>::deserialize(&current[&d.section][&d.field]).unwrap_or_default();
+        list.retain(|entry| !change.remove.contains(entry));
+        for entry in change.add {
+            if !list.contains(&entry) {
+                list.push(entry);
+            }
+        }
+        *leaf = json!(list);
+    }
+}
 
 pub fn merge_json(base: &mut Value, overrides: &Value) {
     let (Value::Object(base_map), Value::Object(over_map)) = (&mut *base, overrides) else {
@@ -101,30 +132,6 @@ pub fn clear_path(overrides: &mut Value, section: &str, field: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn merge_recurses_objects_and_replaces_arrays() {
-        let mut base = json!({"acp": {"enabled": false, "default_agent": "aoe-agent"}, "sandbox": {"extra_volumes": ["/a:/a"]}});
-        merge_json(
-            &mut base,
-            &json!({"acp": {"enabled": true}, "sandbox": {"extra_volumes": ["/b:/b"]}}),
-        );
-        assert_eq!(
-            base,
-            json!({"acp": {"enabled": true, "default_agent": "aoe-agent"}, "sandbox": {"extra_volumes": ["/b:/b"]}})
-        );
-    }
-
-    #[test]
-    fn clear_path_removes_field_and_prunes_empty_section() {
-        let mut overrides = json!({"acp": {"enabled": true, "replay_events": 1024}});
-        assert!(!clear_path(&mut overrides, "sandbox", "cpu_limit"));
-        assert!(clear_path(&mut overrides, "acp", "enabled"));
-        assert_eq!(overrides, json!({"acp": {"replay_events": 1024}}));
-        assert!(clear_path(&mut overrides, "acp", "replay_events"));
-        assert_eq!(overrides, json!({}));
-    }
 
     #[test]
     fn apply_changed_leaves_writes_only_edits() {

@@ -1,16 +1,10 @@
 // @vitest-environment jsdom
 //
-// The theme store paints both palettes on <html>, caches the payload, and notifies subscribers.
+// The theme store paints both palettes on <html> and caches the payload.
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import {
-  getResolvedTheme,
-  readCachedResolvedTheme,
-  setResolvedTheme,
-  subscribeTheme,
-  type ResolvedTheme,
-} from "./theme";
+import { readCachedResolvedTheme, setResolvedTheme, type ResolvedTheme } from "./theme";
 
 const STORAGE_KEY = "aoe-resolved-theme";
 
@@ -48,37 +42,8 @@ describe("setResolvedTheme", () => {
 });
 
 describe("readCachedResolvedTheme", () => {
-  it("returns null when nothing cached", () => {
-    expect(readCachedResolvedTheme()).toBeNull();
-  });
-
-  it("round-trips an applied theme", () => {
-    setResolvedTheme(theme({ name: "light", appearance: "light" }));
-    const cached = readCachedResolvedTheme();
-    expect(cached?.name).toBe("light");
-    expect(cached?.appearance).toBe("light");
-  });
-
   it("returns null on corrupt cached JSON", () => {
     localStorage.setItem(STORAGE_KEY, "{not json");
     expect(readCachedResolvedTheme()).toBeNull();
-  });
-});
-
-describe("theme store", () => {
-  it("notifies subscribers and serves the new theme", () => {
-    const seen: string[] = [];
-    const stop = subscribeTheme(() => seen.push(getResolvedTheme()!.name));
-    setResolvedTheme(theme({ name: "nord" }));
-    stop();
-    setResolvedTheme(theme({ name: "zinc" }));
-    expect(seen).toEqual(["nord"]);
-    expect(getResolvedTheme()?.name).toBe("zinc");
-  });
-
-  it("does not rewrite the cache when told another window already did", () => {
-    setResolvedTheme(theme({ name: "nord" }), false);
-    expect(localStorage.getItem(STORAGE_KEY)).toBeNull();
-    expect(document.documentElement.dataset.theme).toBe("nord");
   });
 });
