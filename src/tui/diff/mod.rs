@@ -253,12 +253,20 @@ impl DiffView {
         let path = file.path.clone();
 
         if !self.diff_cache.contains_key(&path) {
-            match compute_file_diff(
+            let started = std::time::Instant::now();
+            let result = compute_file_diff(
                 &self.repo_path,
                 &path,
                 &self.base_branch,
                 self.context_lines,
-            ) {
+            );
+            tracing::debug!(
+                target: "tui.diff",
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                path = %path.display(),
+                "computed file diff"
+            );
+            match result {
                 Ok(diff) => {
                     self.diff_cache.insert(path.clone(), diff);
                 }
