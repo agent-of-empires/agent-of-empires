@@ -536,13 +536,6 @@ fn run_tmux_command_with_timeout_inner(
 ) -> std::io::Result<Output> {
     #[cfg(test)]
     TMUX_COMMAND_EXECUTIONS.with(|count| count.set(count.get() + 1));
-    #[cfg(test)]
-    if TmuxTimeoutGuard::times_out(cmd) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "tmux command timed out (test)",
-        ));
-    }
     match crate::process::run_with_timeout(cmd, timeout)? {
         Some(output) => Ok(output),
         None => Err(std::io::Error::new(
