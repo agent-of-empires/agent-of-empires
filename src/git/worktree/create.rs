@@ -1,9 +1,10 @@
 //! `create_worktree`: fetching the base, resolving the branch, checkout and
 //! submodule initialisation.
 
-use std::path::Path;
-use std::sync::OnceLock;
-use std::time::Instant;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use regex::Regex;
 
@@ -41,6 +42,100 @@ enum FetchOutcome {
     Failed(String),
     Skipped(String),
     TimedOut,
+}
+
+/// How long a successful fetch is reused by later creates for the same repo and branch.
+const FETCH_REUSE: Duration = Duration::from_secs(15);
+
+type FetchKey = (PathBuf, String, String);
+
+enum FetchSlot {
+    InFlight(Arc<FetchFlight>),
+    Done(Instant, FetchOutcome),
+}
+
+struct FetchFlight {
+    outcome: Mutex<Option<FetchOutcome>>,
+    ready: Condvar,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Publishes the leader's outcome and wakes followers, also when the leader unwinds.
+struct FlightLeader<'a> {
+    slots: &'a Mutex<HashMap<FetchKey, FetchSlot>>,
+    key: FetchKey,
+    flight: Arc<FetchFlight>,
+    outcome: Option<FetchOutcome>,
+}
+
+impl Drop for FlightLeader<'_> {
+    fn drop(&mut self) {
+        let outcome = self
+            .outcome
+            .take()
+            .unwrap_or_else(|| FetchOutcome::Failed("git fetch aborted".to_string()));
+        let mut slots = lock(self.slots);
+        match outcome {
+            FetchOutcome::Ok => {
+                slots.insert(
+                    self.key.clone(),
+                    FetchSlot::Done(Instant::now(), outcome.clone()),
+                );
+            }
+            _ => {
+                slots.remove(&self.key);
+            }
+        }
+        drop(slots);
+        *lock(&self.flight.outcome) = Some(outcome);
+        self.flight.ready.notify_all();
+    }
+}
+
+/// Runs `fetch` once per key across concurrent callers; later callers take its outcome
+/// while it is in flight, and a successful one for [`FETCH_REUSE`] after it finished.
+fn single_flight_fetch(
+    slots: &Mutex<HashMap<FetchKey, FetchSlot>>,
+    key: FetchKey,
+    fetch: impl FnOnce() -> FetchOutcome,
+) -> FetchOutcome {
+    let mut guard = lock(slots);
+    match guard.get(&key) {
+        Some(FetchSlot::Done(at, outcome)) if at.elapsed() < FETCH_REUSE => return outcome.clone(),
+        Some(FetchSlot::InFlight(flight)) => {
+            let flight = Arc::clone(flight);
+            drop(guard);
+            let mut outcome = lock(&flight.outcome);
+            while outcome.is_none() {
+                outcome = flight
+                    .ready
+                    .wait(outcome)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            return outcome.clone().expect("loop exits once set");
+        }
+        _ => {}
+    }
+    let flight = Arc::new(FetchFlight {
+        outcome: Mutex::new(None),
+        ready: Condvar::new(),
+    });
+    guard.insert(key.clone(), FetchSlot::InFlight(Arc::clone(&flight)));
+    drop(guard);
+    let mut leader = FlightLeader {
+        slots,
+        key,
+        flight,
+        outcome: None,
+    };
+    let outcome = fetch();
+    leader.outcome = Some(outcome.clone());
+    outcome
 }
 
 impl GitWorktree {
@@ -104,7 +199,14 @@ impl GitWorktree {
             tracing::info!(target: "git.worktree", "git fetch skipped: no remote {remote}");
             return;
         }
-        let detail = match self.fetch_branch(remote, branch) {
+        static FETCHES: OnceLock<Mutex<HashMap<FetchKey, FetchSlot>>> = OnceLock::new();
+        let repo =
+            std::fs::canonicalize(&self.repo_path).unwrap_or_else(|_| self.repo_path.clone());
+        let key = (repo, remote.to_string(), branch.to_string());
+        let outcome = single_flight_fetch(FETCHES.get_or_init(Default::default), key, || {
+            self.fetch_branch(remote, branch)
+        });
+        let detail = match outcome {
             FetchOutcome::Ok => return,
             FetchOutcome::Failed(msg) | FetchOutcome::Skipped(msg) => msg,
             FetchOutcome::TimedOut => "timed out after 10s".to_string(),
@@ -472,6 +574,53 @@ pub(super) mod tests {
     use git2::{BranchType, Oid, Repository};
     use std::path::PathBuf;
     use tempfile::TempDir;
+
+    #[test]
+    fn concurrent_fetches_share_one_run_and_only_a_success_is_reused() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let slots = Mutex::new(HashMap::new());
+        let runs = AtomicUsize::new(0);
+        let key = |branch: &str| {
+            (
+                PathBuf::from("/repo"),
+                "origin".to_string(),
+                branch.to_string(),
+            )
+        };
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (slots, runs) = (&slots, &runs);
+        std::thread::scope(|scope| {
+            let leader = scope.spawn(move || {
+                single_flight_fetch(slots, key("main"), || {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    FetchOutcome::Ok
+                })
+            });
+            started_rx.recv().unwrap();
+            let follower = scope.spawn(|| {
+                single_flight_fetch(slots, key("main"), || {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    FetchOutcome::TimedOut
+                })
+            });
+            release_tx.send(()).unwrap();
+            assert_eq!(leader.join().unwrap(), FetchOutcome::Ok);
+            assert_eq!(follower.join().unwrap(), FetchOutcome::Ok);
+        });
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        for _ in 0..2 {
+            let failed = single_flight_fetch(slots, key("dev"), || {
+                runs.fetch_add(1, Ordering::SeqCst);
+                FetchOutcome::TimedOut
+            });
+            assert_eq!(failed, FetchOutcome::TimedOut);
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+    }
 
     fn branch_tip(repo: &Repository, name: &str) -> Oid {
         repo.find_branch(name, BranchType::Local)
