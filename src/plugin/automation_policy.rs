@@ -566,8 +566,15 @@ mod tests {
                 );
             }
         }
-        // An alias that would both clear and compact after merging with core drops the whole
-        // declaration.
+    }
+
+    #[test]
+    fn a_declaration_whose_merged_aliases_overlap_keeps_core_execution() {
+        use crate::acp::agent_profiles::resolve_session;
+        use crate::plugin::registry::ValidationState::Featured;
+        let dir = tempfile::tempdir().unwrap();
+        let plain = crate::session::config::SessionConfig::default();
+        // Each alias would both clear and compact once the omitted list takes core's.
         for overlap in [
             "clear_aliases = [\"/compact\"]",
             "compact_aliases = [\"/clear\"]",

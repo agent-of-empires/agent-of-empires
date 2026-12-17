@@ -251,9 +251,9 @@ struct WorkerHandle {
     lease: Lease,
     native_session_id: Option<String>,
     container: Option<String>,
-    /// The agent and execution resolved once at spawn or attach, so a plugin change cannot
-    /// make prompts disagree with the running adapter. `None` only for test fixtures, which
-    /// resolve live.
+    /// The agent and execution resolved at spawn and restored from the runner record on
+    /// attach, so a plugin change cannot make prompts disagree with the running adapter.
+    /// `None` only for test fixtures, which resolve live.
     pinned: Option<Classified>,
 }
 

@@ -62,6 +62,10 @@ pub struct WorkerRecord {
     /// The compat the adapter was launched under, which a reattach judges it by again.
     #[serde(default)]
     pub adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
+    /// The execution the daemon pinned for this runner, which a reattach restores. Older
+    /// records and a daemon that died before writing it leave it unset.
+    #[serde(default)]
+    pub execution: Option<crate::acp::agent_profiles::Execution>,
     pub scope: ScopeOwnership,
     pub started_at: u64,
     pub last_attached_at: Option<u64>,
@@ -103,6 +107,7 @@ impl WorkerRecord {
             proxy: None,
             degraded: None,
             adapter_compat: None,
+            execution: None,
             scope: ScopeOwnership::Unscoped,
             started_at: now_secs(),
             last_attached_at: None,
@@ -150,6 +155,13 @@ pub(crate) fn persisted_sample() -> serde_json::Value {
             "adapter": declared.clone(),
         },
         "adapter_compat": declared,
+        "execution": {
+            "clear_aliases": ["/reset"],
+            "compact_aliases": ["/compact"],
+            "clear_requires_driven_reset": true,
+            "yolo_mode_id": "bypass",
+            "legacy_mode_fallback": false,
+        },
         "degraded": "Proxy",
         "scope": {"state": "owned", "unit": "u"},
         "started_at": 5_000_000_000_u64,
@@ -662,6 +674,25 @@ fn update_if_owned(
             return Ok(false);
         }
         update(&mut record);
+        save_unlocked(&record)?;
+        Ok(true)
+    })
+}
+
+/// Record `execution` on the runner of `generation`; false when another runner owns the record.
+pub(crate) fn pin_execution(
+    session_id: &str,
+    generation: u64,
+    execution: &crate::acp::agent_profiles::Execution,
+) -> Result<bool> {
+    with_registry_lock(session_id, || {
+        let Some(mut record) = load_strict_unlocked(session_id)? else {
+            return Ok(false);
+        };
+        if record.generation != generation {
+            return Ok(false);
+        }
+        record.execution = Some(execution.clone());
         save_unlocked(&record)?;
         Ok(true)
     })
@@ -1454,6 +1485,24 @@ mod tests {
             assert!(delete_if_owned(session_id, 222).unwrap());
             assert!(load(session_id).unwrap().is_none());
             assert!(!replacement_control.exists());
+        });
+    }
+
+    /// A reattach restores what the daemon pinned for this runner, never a later runner's pin.
+    #[test]
+    #[serial]
+    fn a_pinned_execution_lands_only_on_its_own_runner() {
+        with_temp_home(|| {
+            let rec = new_record("x", 1, "/tmp/x.sock").with_generation(3);
+            save(&rec).unwrap();
+            let execution = crate::acp::agent_profiles::Execution {
+                clear_aliases: vec!["/reset".into()],
+                ..Default::default()
+            };
+            assert!(!pin_execution("x", 4, &execution).unwrap());
+            assert!(load("x").unwrap().unwrap().execution.is_none());
+            assert!(pin_execution("x", 3, &execution).unwrap());
+            assert_eq!(load("x").unwrap().unwrap().execution, Some(execution));
         });
     }
 

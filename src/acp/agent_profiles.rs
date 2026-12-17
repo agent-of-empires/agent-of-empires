@@ -35,7 +35,7 @@ pub struct SpecialTitles {
 }
 
 /// The fields the daemon executes prompts with, and that clients get with the same values.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Execution {
     /// Slash commands that reset the conversation.
     pub clear_aliases: Vec<String>,
