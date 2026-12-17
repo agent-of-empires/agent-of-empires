@@ -1723,6 +1723,13 @@ fn validate_agent_sandbox_mounts(
         }
         check(
             mount
+                .host_process_markers
+                .iter()
+                .all(|marker| !marker.contains('/')),
+            format!("{at}.host_process_markers entries must be a single file name"),
+        );
+        check(
+            mount
                 .preserve_files
                 .iter()
                 .all(|file| mount.copy_files.contains(file)),

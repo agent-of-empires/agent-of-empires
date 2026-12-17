@@ -1935,6 +1935,7 @@ fn sandbox_mounts_are_plain_paths_and_named_seeds_from_api_53() {
         "copy_dirs = [\"skills/*\"]\n",
         "native_state = [\"a/**\"]\n",
         "copy_files = [\"a\"]\npreserve_files = [\"b\"]\n",
+        "host_process_markers = [\"a/.in_use\"]\n",
         "config_dir_env_var = \"AGENT_DIR\"\n",
         "home_seed_files = [{ name = \".gitconfig\", seed = \"github_credential_gitconfig\" }]\n",
         "home_seed_files = [{ name = \"x/.claude.json\", seed = \"claude_onboarding\" }]\n",
