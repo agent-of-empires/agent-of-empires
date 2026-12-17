@@ -1353,6 +1353,20 @@ last_seen_version = "{}"
         self.synchronize_input();
     }
 
+    pub fn resize_window(&self, width: u16, height: u16) {
+        self.tmux_ok(
+            &[
+                "resize-window",
+                "-t",
+                &self.session_name,
+                "-x",
+                &width.to_string(),
+                "-y",
+                &height.to_string(),
+            ],
+            "resize-window",
+        );
+    }
     fn synchronize_input(&self) {
         if !self.input_barrier || !self.session_alive() {
             return;
