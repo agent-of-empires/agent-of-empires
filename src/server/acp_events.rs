@@ -1568,7 +1568,10 @@ async fn boot_head_status(state: &AppState, id: &str, boot_head: u64) -> Option<
     state.session_service.fold_control_state(id).await;
     match state.acp_control_cache.marked_status(id) {
         Some(status) => Some(status),
-        None => state.session_service.sidebar_status_at(id, boot_head).await,
+        None => {
+            boot_seed_head(&state.boot_seeds, id)?;
+            state.session_service.sidebar_status_at(id, boot_head).await
+        }
     }
 }
 
