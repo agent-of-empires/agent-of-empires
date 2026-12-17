@@ -1598,6 +1598,7 @@ impl Instance {
             let shared = agent
                 .is_some_and(|agent| agent.container_env.iter().any(|(shared, _)| *shared == key));
             if !shared {
+                environment.env.retain(|(earlier, _)| *earlier != key);
                 environment.env.push((key, value));
             }
         }
