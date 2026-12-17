@@ -5957,6 +5957,8 @@ mod tests {
             let (kind, next) =
                 read_drain_frame(&mut forwarder_control).expect("receive seed probe");
             assert_eq!((kind, next), (DRAIN_PROBE, generation.wrapping_add(1)));
+            // A successful retry assumes a live forwarder until the seed is installed.
+            (forwarder_control, data_forwarder)
         });
 
         let control = Mutex::new(DrainControl {
@@ -6059,7 +6061,7 @@ mod tests {
             VtRefreshResult::Refreshed,
             "the correlated connection remains usable for the seed retry"
         );
-        forwarder.join().expect("forwarder exits");
+        drop(forwarder.join().expect("forwarder exits"));
         rejected.expect("drain rejected the stale ACK before requesting another frame");
         written.expect("matching ACK was written before the next read");
         assert!(

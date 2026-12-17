@@ -3372,8 +3372,16 @@ impl<'a> InputPane<'a> {
         Ok(())
     }
 
-    /// The named buffer belongs to this paste; delete it even if the agent is lost after loading.
     pub(crate) fn paste(self, text: &str) -> Result<()> {
+        self.paste_while(text, || Ok(()))
+    }
+
+    /// The named buffer belongs to this paste; delete it even if authorization is lost after loading.
+    pub(crate) fn paste_while(
+        self,
+        text: &str,
+        authorize: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         static SEND_COUNTER: AtomicU64 = AtomicU64::new(0);
         let seq = SEND_COUNTER.fetch_add(1, Ordering::Relaxed);
         let buf_name = format!("aoe-send-{}-{}", std::process::id(), seq);
@@ -3391,6 +3399,7 @@ impl<'a> InputPane<'a> {
             |deadline| {
                 let args = ["-d", "-p", "-b", &buf_name];
                 if let Self::Observed(receipt) = self {
+                    authorize()?;
                     return Session::guarded_input_with_deadline(
                         receipt,
                         "paste-buffer",
@@ -3401,6 +3410,7 @@ impl<'a> InputPane<'a> {
                 let pane = self.checked_id()?;
                 let argv =
                     ["paste-buffer", "-t", pane, "-d", "-p", "-b", &buf_name].map(String::from);
+                authorize()?;
                 if matches!(self, Self::Agent(..)) {
                     return self.apply(&argv, deadline);
                 }
@@ -5945,6 +5955,56 @@ mod tests {
         });
         let expected = [vec![b'x'; MAX_RAW_BYTES_PER_SEND], vec![b'!']].concat();
         assert_eq!(std::fs::read(sink)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn receipt_paste_rechecks_authorization_after_loading_its_buffer() -> Result<()> {
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let guard = TmuxTestSession::new("aoe_test_native_paste_authority");
+        let session = Session::from_name(guard.name());
+        let reader = r#"sh -c 'stty -echo; printf "reader-ready\n"; IFS= read -r line; printf "received:<%s>\n" "$line"; exec sleep 30'"#;
+        session.create("/tmp", Some(reader), "default")?;
+        wait_for_text(&session, "reader-ready", "paste reader", |s| {
+            s.capture_pane(20)
+        });
+        let receipt = session.observe_input_pane(&only_pane_id(guard.name()))?;
+        let input = InputPane::Observed(&receipt);
+        let mut loaded = None;
+        let error = input
+            .paste_while("stale", || {
+                let buffers = crate::tmux::tmux_command()
+                    .args(["list-buffers", "-F", "#{buffer_name}|#{buffer_sample}"])
+                    .output()?;
+                anyhow::ensure!(buffers.status.success(), "list buffers failed");
+                loaded = String::from_utf8(buffers.stdout)?
+                    .lines()
+                    .find_map(|line| line.strip_suffix("|stale"))
+                    .map(str::to_owned);
+                anyhow::ensure!(loaded.is_some(), "guard did not run after buffer loading");
+                anyhow::bail!("lease revoked");
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), "lease revoked");
+        let discarded = crate::tmux::tmux_command()
+            .args(["show-buffer", "-b", &loaded.expect("loaded buffer")])
+            .output()?;
+        assert!(
+            !discarded.status.success(),
+            "refused paste left its buffer behind"
+        );
+        input.paste("fresh")?;
+        input.send_keys(&["Enter"])?;
+        wait_for_text(
+            &session,
+            "received:<fresh>",
+            "only the authorized paste arrived",
+            |s| s.capture_pane(20),
+        );
         Ok(())
     }
 

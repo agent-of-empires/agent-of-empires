@@ -2446,7 +2446,7 @@ fn dispatch_input(
             pane.send_keys(&["-N", &count.to_string(), name])
         }
         TmuxAction::HexBytes(bytes) => pane.send_raw_bytes_while(bytes, authorize),
-        TmuxAction::Paste(text) => pane.paste(text),
+        TmuxAction::Paste(text) => pane.paste_while(text, authorize),
         TmuxAction::Resize { .. } => unreachable!("resize handled before input"),
     }
 }
