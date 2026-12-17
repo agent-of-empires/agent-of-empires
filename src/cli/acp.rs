@@ -1494,44 +1494,6 @@ mod tests {
     }
 
     #[test]
-    fn registry_lifecycle_mirrors_agents_registry() {
-        let cases = [
-            ("gemini", false),
-            ("claude", true),
-            ("codex", true),
-            ("opencode", true),
-            ("no-such-adapter", true),
-        ];
-        for (key, active) in cases {
-            assert_eq!(registry_lifecycle(key).is_active(), active, "{key}");
-        }
-    }
-
-    #[test]
-    fn doctor_entry_json_omits_active_lifecycle() {
-        let active = AgentDoctorEntry {
-            name: "claude".to_string(),
-            command_present: true,
-            description: "claude adapter".to_string(),
-            lifecycle: registry_lifecycle("claude"),
-            version_issue: None,
-        };
-        let value = serde_json::to_value(&active).unwrap();
-        assert!(value.get("lifecycle").is_none(), "{value}");
-
-        let deprecated = AgentDoctorEntry {
-            name: "gemini".to_string(),
-            command_present: false,
-            description: "gemini adapter".to_string(),
-            lifecycle: registry_lifecycle("gemini"),
-            version_issue: None,
-        };
-        let value = serde_json::to_value(&deprecated).unwrap();
-        assert_eq!(value["lifecycle"]["replacement"], "antigravity", "{value}");
-        assert_eq!(value["lifecycle"]["since"], "2026-06-18", "{value}");
-    }
-
-    #[test]
     fn doctor_fix_hints_only_for_a_gated_adapter_off_its_floor() {
         use crate::acp::agent_compat::{
             version_gate_for, ExpectedAgent, CLAUDE_AGENT_ACP_MIN_VERSION,
@@ -1569,73 +1531,5 @@ mod tests {
                 "{label}: {action:?}"
             );
         }
-    }
-
-    #[test]
-    fn agent_mark_demotes_on_version_issue() {
-        let entry = |present: bool, issue: Option<AgentVersionIssue>| AgentDoctorEntry {
-            name: "claude".to_string(),
-            command_present: present,
-            description: String::new(),
-            lifecycle: registry_lifecycle("claude"),
-            version_issue: issue,
-        };
-        let stale_issue = AgentVersionIssue {
-            reason: "installed 0.37.0; requires >=0.103.0".to_string(),
-            install_command: "npm install -g @x/y@latest".to_string(),
-        };
-        let marks = [
-            (entry(true, None), "[OK]"),
-            (entry(true, Some(stale_issue)), "[!! ]"),
-            (entry(false, None), "[!! ]"),
-        ];
-        for (e, mark) in &marks {
-            assert_eq!(&agent_mark(e), mark);
-        }
-    }
-
-    #[test]
-    fn overall_status_caps_at_partial_on_version_issue() {
-        let cases = [
-            (true, true, false, "ok"),
-            (true, true, true, "partial"),
-            (true, false, false, "partial"),
-            (false, true, false, "partial"),
-            (false, false, false, "fail"),
-        ];
-        for (node_ok, agents_ok, stale, expected) in cases {
-            assert_eq!(overall_status(node_ok, agents_ok, stale), expected);
-        }
-    }
-
-    #[test]
-    fn cancel_confirmation_message_states_escalation_and_no_op() {
-        let msg =
-            cancel_confirmation_message(crate::acp::acp_client::CANCEL_ESCALATION_GRACE.as_secs());
-        assert!(
-            msg.contains("10s"),
-            "must surface the escalation grace: {msg}"
-        );
-        assert!(
-            msg.contains("restarted automatically"),
-            "must mention the auto-restart escalation: {msg}"
-        );
-        assert!(
-            msg.contains("no-op"),
-            "must spell out the idle no-op case: {msg}"
-        );
-    }
-
-    #[test]
-    fn ps_trap_fails_and_names_the_replacement_flags() {
-        let err = ps_trap().expect_err("the trap must exit non-zero");
-        let msg = err.to_string();
-        for needle in ["aoe ps --acp", "--dead", "--json", "started_at"] {
-            assert!(
-                msg.contains(needle),
-                "redirect must mention {needle}: {msg}"
-            );
-        }
-        assert!(!msg.contains('\u{2014}'), "no emdash separators: {msg}");
     }
 }

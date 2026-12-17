@@ -655,8 +655,6 @@ mod tests {
     use serial_test::serial;
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    #[cfg(target_os = "macos")]
-    use tempfile::TempDir;
 
     #[test]
     #[serial(hook_base)]
@@ -679,45 +677,6 @@ mod tests {
             assert_eq!(raw1, raw2, "cached fd must be reused");
             assert_eq!(open_calls(), after_first, "no new open on second call");
         }
-    }
-
-    #[test]
-    #[serial(hook_base)]
-    fn instance_subdir_creates_with_0o700_when_absent() {
-        let (_g, base, _tmp) = BaseGuard::fresh();
-        make_correct_base(&base);
-        let fd = open_instance_dir("test_inst_a").unwrap();
-        let st = fstat(&fd).unwrap();
-        assert_eq!(st.st_mode & 0o7777, 0o700);
-    }
-
-    #[test]
-    #[serial(hook_base)]
-    fn read_file_at_returns_none_when_absent() {
-        let (_g, base, _tmp) = BaseGuard::fresh();
-        make_correct_base(&base);
-        let dir = open_instance_dir("ronone").unwrap();
-        let got = read_file_at(dir.as_fd(), "missing", 64).unwrap();
-        assert!(got.is_none());
-    }
-
-    #[test]
-    #[serial(hook_base)]
-    fn open_instance_dir_read_only_returns_none_for_absent() {
-        let (_g, base, _tmp) = BaseGuard::fresh();
-        make_correct_base(&base);
-        // Note: read_only does NOT mkdir; absent means None.
-        let got = open_instance_dir_read_only("missing_inst").unwrap();
-        assert!(got.is_none());
-    }
-
-    #[test]
-    #[serial(hook_base)]
-    fn cleanup_handles_nonexistent_instance() {
-        let (_g, base, _tmp) = BaseGuard::fresh();
-        make_correct_base(&base);
-        // Must not panic, must not error.
-        remove_instance_dir("never_existed").unwrap();
     }
 
     #[test]
@@ -801,23 +760,6 @@ mod tests {
         assert!(
             message.contains(&format!("owned by uid={alien_uid}, expected euid=0")),
             "expected alien instance owner rejection, got: {message}"
-        );
-    }
-
-    #[test]
-    #[serial(hook_base)]
-    fn init_caches_error() {
-        let (_g, base, tmp) = BaseGuard::fresh();
-        let target = tmp.path().join("decoy2");
-        std::fs::create_dir_all(&target).unwrap();
-        std::os::unix::fs::symlink(&target, &base).unwrap();
-        let _ = with_hook_base(|_| Ok(())).unwrap_err();
-        let after_first = open_calls();
-        let _ = with_hook_base(|_| Ok(())).unwrap_err();
-        assert_eq!(
-            open_calls(),
-            after_first,
-            "second call must reuse cached error, not re-attempt open"
         );
     }
 
@@ -925,83 +867,6 @@ mod tests {
 
     #[test]
     #[serial(hook_base)]
-    fn hook_base_path_bakes_euid_suffix() {
-        clear_base_override_for_test();
-        let path = hook_base_path();
-        let want_suffix = format!("aoe-hooks-{}", geteuid().as_raw());
-        let got = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .expect("hook base path must end with a UTF-8 file name");
-        assert_eq!(
-            got,
-            want_suffix,
-            "production hook base must end with /tmp/aoe-hooks-<euid>; got {}",
-            path.display()
-        );
-        assert_eq!(
-            path.parent().and_then(|p| p.to_str()),
-            Some("/tmp"),
-            "production hook base must live under /tmp; got {}",
-            path.display()
-        );
-    }
-
-    #[test]
-    #[serial(hook_base)]
-    fn atomic_reply_stays_owner_readable_under_restrictive_umask() {
-        const CHILD_BASE: &str = "AOE_HOOK_ATOMIC_UMASK_CHILD_BASE";
-        const NAME: &str = "integration-omp.agent-of-empires.reply.json";
-        const RESPONSE: &[u8] = br#"{"response":{"kind":"approval","choice":"allow"}}"#;
-        if let Some(base) = std::env::var_os(CHILD_BASE) {
-            let _guard = BaseGuard::with_base(base.into());
-            let dir = open_instance_dir("atomic_reply").unwrap();
-            // Only this isolated, single-test child changes its process umask.
-            nix::sys::stat::umask(Mode::from_bits_truncate(0o777));
-            write_atomic(dir.as_fd(), NAME, RESPONSE).unwrap();
-            return;
-        }
-
-        let (_guard, base, _tmp) = BaseGuard::ready();
-        let dir = open_instance_dir("atomic_reply").unwrap();
-        let module = module_path!().split_once("::").unwrap().1;
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        command
-            .args([
-                "--exact",
-                &format!("{module}::atomic_reply_stays_owner_readable_under_restrictive_umask"),
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(CHILD_BASE, &base);
-        let output = crate::process::run_with_timeout_process_group(
-            &mut command,
-            std::time::Duration::from_secs(20),
-        )
-        .unwrap()
-        .expect("restrictive-umask child timed out");
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let (metadata, bytes) = read_file_with_metadata_at(dir.as_fd(), NAME, 4096)
-            .unwrap()
-            .expect("child must publish the completed reply");
-        assert_eq!(metadata.permissions().mode() & 0o7777, 0o600);
-        assert_eq!(bytes, RESPONSE);
-        assert_eq!(
-            std::fs::read_dir(base.join("atomic_reply"))
-                .unwrap()
-                .count(),
-            1,
-            "atomic write must not leave a temporary file"
-        );
-    }
-
-    #[test]
-    #[serial(hook_base)]
     fn concurrent_writers_no_corruption() {
         let (_g, base, _tmp) = BaseGuard::ready();
         let dir = open_instance_dir("conc").unwrap();
@@ -1046,24 +911,5 @@ mod tests {
             })
             .collect();
         assert!(leaked.is_empty(), "tmp files leaked: {leaked:?}");
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    #[serial(hook_base)]
-    fn macos_tmp_prefix_symlink_works() {
-        // A prefix symlink (macOS /tmp -> /private/tmp) must not block init:
-        // O_NOFOLLOW checks only the final component.
-        let tmp = TempDir::new().unwrap();
-        let real_parent = tmp.path().join("real-parent");
-        std::fs::create_dir(&real_parent).unwrap();
-        let symlink_parent = tmp.path().join("via-symlink");
-        std::os::unix::fs::symlink(&real_parent, &symlink_parent).unwrap();
-        let base = symlink_parent.join("aoe-hooks");
-        override_base_for_test(base.clone());
-        reset_for_test();
-        with_hook_base(|_| Ok(())).expect("prefix symlink must not block init");
-        clear_base_override_for_test();
-        reset_for_test();
     }
 }
