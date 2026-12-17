@@ -210,7 +210,7 @@ async fn try_write_secret_file(path: &std::path::Path, contents: &str) -> std::i
         name.to_owned(),
         contents.as_bytes().to_vec(),
     );
-    // A fresh 0600 inode cuts off any reader that held the old, looser file open.
+    // A fresh 0600 inode keeps the new contents out of the old, looser file.
     tokio::task::spawn_blocking(move || {
         crate::session::replace_file_no_follow_as(
             &dir,
@@ -221,7 +221,7 @@ async fn try_write_secret_file(path: &std::path::Path, contents: &str) -> std::i
     })
     .await
     .map_err(std::io::Error::other)?
-    .map_err(std::io::Error::other)
+    .map_err(|error| std::io::Error::other(format!("{error:#}")))
 }
 
 #[cfg(not(unix))]
