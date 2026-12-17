@@ -160,7 +160,8 @@ const OPEN_SUBAGENTS_SQL: &str = "SELECT latest.event_json
      ORDER BY latest.seq ASC";
 
 /// The newest five subagents' latest snapshots, ordered by first announcement
-/// (oldest first), after the last `AgentSwitched`.
+/// (oldest first), after the last `AgentSwitched`. A subagent's own children
+/// (their parent is a subagent of the session) are left out.
 const LATEST_SUBAGENTS_SQL: &str = "SELECT event_json FROM (
        SELECT e.event_json AS event_json, g.first AS first
        FROM (SELECT MIN(seq) AS first, MAX(seq) AS last
@@ -170,6 +171,10 @@ const LATEST_SUBAGENTS_SQL: &str = "SELECT event_json FROM (
                AND seq > COALESCE((SELECT MAX(seq) FROM acp_events
                                    WHERE session_id = ?1
                                      AND discriminant = 'AgentSwitched'), 0)
+               AND json_extract(event_json, '$.SubagentUpdated.subagent.parent_session_id')
+                   NOT IN (SELECT json_extract(event_json, '$.SubagentUpdated.subagent.session_id')
+                           FROM acp_events
+                           WHERE session_id = ?1 AND discriminant = 'SubagentUpdated')
              GROUP BY json_extract(event_json, '$.SubagentUpdated.subagent.session_id')) AS g
        JOIN acp_events e ON e.session_id = ?1 AND e.seq = g.last
        ORDER BY g.first DESC LIMIT 5)
@@ -186,6 +191,7 @@ const LOGGED_SUBAGENT_SQL: &str = "SELECT event_json FROM acp_events
      ORDER BY seq DESC LIMIT 1";
 
 /// How many subagents the session has announced since the last `AgentSwitched`.
+/// A subagent's own children are not counted.
 const SUBAGENT_COUNT_SQL: &str = "SELECT COUNT(DISTINCT
             json_extract(event_json, '$.SubagentUpdated.subagent.session_id'))
      FROM acp_events
@@ -193,7 +199,11 @@ const SUBAGENT_COUNT_SQL: &str = "SELECT COUNT(DISTINCT
        AND discriminant = 'SubagentUpdated'
        AND seq > COALESCE((SELECT MAX(seq) FROM acp_events
                            WHERE session_id = ?1
-                             AND discriminant = 'AgentSwitched'), 0)";
+                             AND discriminant = 'AgentSwitched'), 0)
+       AND json_extract(event_json, '$.SubagentUpdated.subagent.parent_session_id')
+           NOT IN (SELECT json_extract(event_json, '$.SubagentUpdated.subagent.session_id')
+                   FROM acp_events
+                   WHERE session_id = ?1 AND discriminant = 'SubagentUpdated')";
 
 /// The agents of workflow run `run_id` the log has launched, and those of
 /// them it has completed.
@@ -1388,7 +1398,14 @@ mod tests {
         };
         let ids = ["a", "b", "c", "d", "e", "f"];
         let announced = ids.iter().map(|id| child(id, SubagentState::Running));
-        let events = announced.chain([child("b", SubagentState::Idle)]);
+        let grandchild = match child("g", SubagentState::Running) {
+            Event::SubagentUpdated { mut subagent, at } => {
+                subagent.parent_session_id = "b".into();
+                Event::SubagentUpdated { subagent, at }
+            }
+            other => other,
+        };
+        let events = announced.chain([grandchild, child("b", SubagentState::Idle)]);
         record_from(&store, "s", 1, events);
         let (latest, total) = store.latest_subagents("s");
         let got: Vec<_> = latest.iter().map(|c| c.session_id.as_str()).collect();
