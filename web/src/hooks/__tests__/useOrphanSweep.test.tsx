@@ -9,6 +9,7 @@ vi.mock("../../components/diff/comments/storage", () => ({ sweepOrphanComments: 
 vi.mock("../../lib/paneLayout", () => ({ sweepOrphanPaneLayouts: vi.fn() }));
 vi.mock("../../lib/diffScope", () => ({ sweepOrphanDiffScopes: vi.fn() }));
 vi.mock("../../lib/terminalComposeDrafts", () => ({ sweepOrphanComposeDrafts: vi.fn() }));
+vi.mock("../acpSession/stateCache", () => ({ sweepOrphanLabelledRows: vi.fn() }));
 
 import { fetchAllSessions, type SessionsEnvelope } from "../../lib/api";
 import { sweepOrphanDrafts } from "../../lib/acpDrafts";
@@ -16,6 +17,7 @@ import { sweepOrphanComments } from "../../components/diff/comments/storage";
 import { sweepOrphanPaneLayouts } from "../../lib/paneLayout";
 import { sweepOrphanDiffScopes } from "../../lib/diffScope";
 import { sweepOrphanComposeDrafts } from "../../lib/terminalComposeDrafts";
+import { sweepOrphanLabelledRows } from "../acpSession/stateCache";
 import type { SessionResponse } from "../../lib/types";
 import { useOrphanSweep } from "../useOrphanSweep";
 
@@ -38,6 +40,7 @@ describe("useOrphanSweep", () => {
       sweepOrphanPaneLayouts,
       sweepOrphanDiffScopes,
       sweepOrphanComposeDrafts,
+      sweepOrphanLabelledRows,
     ]) {
       expect(sweep).toHaveBeenCalledWith(new Set(["a", "b"]));
     }
@@ -60,6 +63,7 @@ describe("useOrphanSweep", () => {
       sweepOrphanPaneLayouts,
       sweepOrphanDiffScopes,
       sweepOrphanComposeDrafts,
+      sweepOrphanLabelledRows,
     ]) {
       expect(sweep).not.toHaveBeenCalled();
     }
@@ -72,6 +76,7 @@ describe("useOrphanSweep", () => {
       sweepOrphanPaneLayouts,
       sweepOrphanDiffScopes,
       sweepOrphanComposeDrafts,
+      sweepOrphanLabelledRows,
     ]) {
       expect(sweep).toHaveBeenCalledTimes(1);
     }
@@ -96,6 +101,7 @@ describe("useOrphanSweep", () => {
     expect(sweepOrphanPaneLayouts).toHaveBeenCalledWith(new Set(["a", "created-meanwhile", "restored", "t"]));
     expect(sweepOrphanDiffScopes).toHaveBeenCalledWith(new Set(["a", "created-meanwhile", "restored", "t"]));
     expect(sweepOrphanComposeDrafts).toHaveBeenCalledWith(new Set(["a", "created-meanwhile", "restored", "t"]));
+    expect(sweepOrphanLabelledRows).toHaveBeenCalledWith(new Set(["a", "created-meanwhile", "restored", "t"]));
     expect(fetchAllSessions).toHaveBeenCalledTimes(1);
   });
 
@@ -113,6 +119,7 @@ describe("useOrphanSweep", () => {
       sweepOrphanPaneLayouts,
       sweepOrphanDiffScopes,
       sweepOrphanComposeDrafts,
+      sweepOrphanLabelledRows,
     ]) {
       expect(sweep).not.toHaveBeenCalled();
     }

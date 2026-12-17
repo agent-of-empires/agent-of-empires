@@ -229,6 +229,69 @@ describe("in-flight prompt settlement", () => {
   });
 });
 
+describe("a labelled prompt whose row is gone", () => {
+  const server = (row: Partial<ActivityRow>): ActivityRow => ({
+    id: "a1",
+    kind: "user_prompt",
+    text: "earlier",
+    at: "2026-12-16T10:00:00.000Z",
+    ...row,
+  });
+  it.each([
+    ["is added back after the last row", [server({})], ["p1"]],
+    ["is not added when its server row landed", [server({ id: "p1" })], []],
+    ["is not added when it landed merged into another", [server({ mergedPromptIds: ["p1"] })], []],
+  ] as const)("%s", (_label, activity, ids) => {
+    for (const kind of ["mark_prompt_not_sent", "mark_prompt_unconfirmed"] as const) {
+      const next = reducer({ ...empty(), activity: [...activity] }, { kind, id: "p1", text: "lost" });
+      expect(next.optimisticRows.map((r) => r.id)).toEqual(ids);
+      if (ids.length) expect(next.optimisticRows[0]).toMatchObject({ text: "lost", afterId: "a1" });
+    }
+  });
+});
+
+describe("where a sent prompt is anchored", () => {
+  it.each([
+    [
+      "after the last row",
+      { activity: [{ id: "a1", kind: "message", text: "", at: "" } as ActivityRow], lastSeq: 3 },
+      "a1",
+    ],
+    ["first, in an empty transcript", { lastSeq: 3 }, null],
+    ["nowhere yet, before any history loaded", {}, undefined],
+  ] as const)("a failed send is placed %s", (_label, loaded, afterId) => {
+    const state = run(
+      { ...empty(), ...loaded },
+      { kind: "user_prompt", id: "p1", text: "hi" },
+      {
+        kind: "mark_prompt_unconfirmed",
+        id: "p1",
+        text: "hi",
+      },
+    );
+    expect(state.optimisticRows.find((r) => r.id === "p1")).toMatchObject({ unconfirmed: true });
+    expect(state.optimisticRows.find((r) => r.id === "p1")?.afterId).toBe(afterId);
+  });
+});
+
+describe("a reset", () => {
+  it("keeps Not sent and Not confirmed rows, which may be a prompt's only copy, and drops the rest", () => {
+    const state = run(
+      empty(),
+      { kind: "user_prompt", id: "waiting", text: "still sending" },
+      { kind: "keep_not_sent_prompt", id: "refused", text: "refused" },
+      { kind: "user_prompt", id: "lost", text: "no answer" },
+      { kind: "mark_prompt_unconfirmed", id: "lost", text: "no answer" },
+      { kind: "reset" },
+    );
+    expect(state.optimisticRows.map((r) => [r.id, !!r.notSent, !!r.unconfirmed])).toEqual([
+      ["refused", true, false],
+      ["lost", false, true],
+    ]);
+    expect(state.activity).toEqual([]);
+  });
+});
+
 describe("prompt queue", () => {
   const serverRow = (id: string, seq: number, text: string, atts?: ServerQueuedPrompt["attachments"]) => ({
     id,

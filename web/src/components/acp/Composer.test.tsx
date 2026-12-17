@@ -12,6 +12,7 @@ import { requestComposerPrefill } from "../../lib/composerPrefill";
 import type { PluginUiEntry } from "../../lib/api";
 import type { PromptAttachmentInput, QueuedPrompt } from "../../lib/acpTypes";
 import { buildSkillIndex, type SkillIndex } from "../../lib/skillProvenance";
+import type { ComposerField } from "./composerField";
 import { Composer } from "./Composer";
 
 const { skillIndexRef, entriesRef } = vi.hoisted(() => ({
@@ -469,6 +470,18 @@ describe("queue recall", () => {
     fireEvent.change(textarea(), { target: { value: "brand new" } });
     fireEvent.keyDown(textarea(), { key: "Enter" });
     await waitFor(() => expect(enqueuePrompt).toHaveBeenCalledWith("brand new", undefined));
+  });
+
+  it("reports its field as taken while a queued message is recalled, even with its text cleared", async () => {
+    const composerFieldRef: { current: ComposerField | null } = { current: null };
+    const { textarea, enter } = mountRecall({ composerFieldRef });
+    expect(composerFieldRef.current?.occupied()).toBe(false);
+    await enter();
+    fireEvent.change(textarea(), { target: { value: "" } });
+    expect(composerFieldRef.current?.occupied(), "a recalled message with its text cleared").toBe(true);
+    fireEvent.keyDown(textarea(), { key: "Escape" });
+    await waitFor(() => expect(screen.queryByText(/Editing queued message/)).toBeNull());
+    expect(composerFieldRef.current?.occupied()).toBe(false);
   });
 
   it("names Send for saving while a queued message is recalled in a stopped Session, with no line, and saves it", async () => {
