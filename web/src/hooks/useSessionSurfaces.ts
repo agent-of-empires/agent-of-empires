@@ -74,6 +74,10 @@ export function useSessionSurfaces(session: SessionResponse | null): {
   });
   // A new identity or plugin set starts its own retries.
   if (cursor.identity !== identity || cursor.trigger !== trigger) setCursor({ identity, trigger, attempt: 0 });
+  // Row runtime: what this session row currently says. A response whose runtime
+  // disagrees came from another client's change that the session poll has not
+  // reported yet, so it must not re-paint this panel until the row catches up.
+  const rowRuntime = session === null ? null : session.view === "structured" ? "worker" : "pane";
   const [state, setState] = useState<SurfaceReadState | null>(null);
   useEffect(() => {
     if (!id || !identity) return;
@@ -81,14 +85,25 @@ export function useSessionSurfaces(session: SessionResponse | null): {
     let retry: ReturnType<typeof setTimeout> | undefined;
     void fetchSessionSurfaces(id, controller.signal).then((document) => {
       if (controller.signal.aborted) return;
-      setState((previous) =>
-        document
-          ? { identity, read: "ready", document }
-          : previous && previous.identity === identity && previous.document
+      let usable = document;
+      setState((previous) => {
+        if (!document) {
+          return previous && previous.identity === identity && previous.document
             ? previous
-            : { identity, read: "failed", document: null },
-      );
-      if (!document && cursor.attempt + 1 < MAX_ATTEMPTS) {
+            : { identity, read: "failed", document: null };
+        }
+        // Discard a response whose runtime disagrees with this row: with `auto`
+        // the runtime's own rule draws this Session, so a stale worker answer
+        // must not put cards on a pane row that still says terminal.
+        if (rowRuntime !== null && document.runtime !== rowRuntime) {
+          usable = null;
+          return previous && previous.identity === identity && previous.document
+            ? previous
+            : { identity, read: "failed", document: null };
+        }
+        return { identity, read: "ready", document };
+      });
+      if (!usable && cursor.attempt + 1 < MAX_ATTEMPTS) {
         retry = setTimeout(
           () =>
             setCursor((current) => ({
@@ -103,7 +118,7 @@ export function useSessionSurfaces(session: SessionResponse | null): {
       controller.abort();
       if (retry !== undefined) clearTimeout(retry);
     };
-  }, [id, identity, cursor]);
+  }, [id, identity, cursor, rowRuntime]);
   // A lost connection is the usual cause of a failed read, so ask again when it returns
   // rather than leaving the panel on the runtime's surface until the next navigation.
   useEffect(() => {
