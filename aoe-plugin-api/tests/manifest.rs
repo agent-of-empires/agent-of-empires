@@ -1929,16 +1929,31 @@ fn sandbox_mounts_are_plain_paths_and_named_seeds_from_api_53() {
         .iter()
         .any(|m| m.contains("sandbox_mounts requires api_version >= 53")));
 
-    for bad in [
-        "copy_files = [\"../a\"]\n",
-        "copy_files = [\"/etc/a\"]\n",
-        "copy_dirs = [\"skills/*\"]\n",
-        "native_state = [\"a/**\"]\n",
-        "copy_files = [\"a\"]\npreserve_files = [\"b\"]\n",
-        "host_process_markers = [\"a/.in_use\"]\n",
-        "config_dir_env_var = \"AGENT_DIR\"\n",
-        "home_seed_files = [{ name = \".gitconfig\", seed = \"github_credential_gitconfig\" }]\n",
-        "home_seed_files = [{ name = \"x/.claude.json\", seed = \"claude_onboarding\" }]\n",
+    for (bad, want) in [
+        ("copy_files = [\"../a\"]\n", "copy_files entry"),
+        ("copy_files = [\"/etc/a\"]\n", "copy_files entry"),
+        ("copy_dirs = [\"skills/*\"]\n", "copy_dirs entry"),
+        ("native_state = [\"a/**\"]\n", "native_state entry"),
+        (
+            "copy_files = [\"a\"]\npreserve_files = [\"b\"]\n",
+            "preserve_files must be a subset of copy_files",
+        ),
+        (
+            "host_process_markers = [\"a/.in_use\"]\n",
+            "host_process_markers entries must be a single file name",
+        ),
+        (
+            "config_dir_env_var = \"AGENT_DIR\"\n",
+            "config_dir_env_var must name a launch.container_env key whose value is /root/<container_dir>",
+        ),
+        (
+            "home_seed_files = [{ name = \".gitconfig\", seed = \"github_credential_gitconfig\" }]\n",
+            "home_seed_files[0].name must be unique and the seed's own file name",
+        ),
+        (
+            "home_seed_files = [{ name = \"x/.claude.json\", seed = \"claude_onboarding\" }]\n",
+            "home_seed_files[0].name must be unique and the seed's own file name",
+        ),
     ] {
         let wrong_env = body(bad, "container_env = { AGENT_DIR = \"/root/.other\" }");
         let manifest = if bad.contains("config_dir_env_var") {
@@ -1946,6 +1961,10 @@ fn sandbox_mounts_are_plain_paths_and_named_seeds_from_api_53() {
         } else {
             body(bad, env)
         };
-        assert!(!invalid(53, &manifest).is_empty(), "{bad}");
+        let errors = invalid(53, &manifest);
+        assert!(
+            errors.iter().any(|error| error.contains(want)),
+            "{bad}: {errors:?}"
+        );
     }
 }
