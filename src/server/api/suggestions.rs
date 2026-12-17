@@ -909,6 +909,8 @@ fn create_body(
 
 /// Most items one batch start takes: each create can run for minutes.
 const MAX_START_BATCH: usize = 25;
+/// Items of one batch started at once; results keep request order.
+const START_BATCH_CONCURRENCY: usize = 4;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -962,28 +964,35 @@ pub async fn start_suggestions(
             format!("items must hold 1 to {MAX_START_BATCH} suggestions"),
         );
     }
-    let mut results = Vec::with_capacity(body.items.len());
-    for StartBatchItem { provider_id, id } in body.items {
-        let response = start_suggestion(
-            State(state.clone()),
-            Ok(Json(StartBody {
-                expected_profile: None,
-                provider_id: provider_id.clone(),
-                id: id.clone(),
-                project: None,
-                approve_hooks: false,
-                review_fingerprint: None,
-            })),
-        )
+    use futures_util::StreamExt;
+    let results = futures_util::stream::iter(body.items)
+        .map(|StartBatchItem { provider_id, id }| {
+            let state = state.clone();
+            async move {
+                let response = start_suggestion(
+                    State(state),
+                    Ok(Json(StartBody {
+                        expected_profile: None,
+                        provider_id: provider_id.clone(),
+                        id: id.clone(),
+                        project: None,
+                        approve_hooks: false,
+                        review_fingerprint: None,
+                    })),
+                )
+                .await;
+                let (status, answer) = response_json(response).await;
+                json!({
+                    "provider_id": provider_id,
+                    "id": id,
+                    "status": status.as_u16(),
+                    "body": answer,
+                })
+            }
+        })
+        .buffered(START_BATCH_CONCURRENCY)
+        .collect::<Vec<_>>()
         .await;
-        let (status, answer) = response_json(response).await;
-        results.push(json!({
-            "provider_id": provider_id,
-            "id": id,
-            "status": status.as_u16(),
-            "body": answer,
-        }));
-    }
     Json(json!({ "results": results })).into_response()
 }
 
