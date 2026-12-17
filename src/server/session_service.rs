@@ -5248,8 +5248,8 @@ mod tests {
         .unwrap();
     }
 
-    /// A custom agent's configured reset alias reaches a running worker: the daemon drives that
-    /// reset itself, so the pin does not freeze it.
+    /// A custom agent's configured reset alias reaches a worker launched through its own command:
+    /// the daemon drives that reset itself. A worker a plugin row launched keeps its pin.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_custom_agent_alias_configured_while_it_runs_resets() {
@@ -5269,9 +5269,20 @@ mod tests {
             .execution
             .clone();
         pin.compact_aliases = vec!["/squash".into()];
-        service.acp_supervisor.test_pin(id, "bridge", pin).await;
-        assert!(!service.is_solo_command(id, "/new").await);
         declare_custom_reset("/new");
+        let pin_with = |own_command| crate::acp::agent_profiles::Execution {
+            own_command,
+            ..pin.clone()
+        };
+        service
+            .acp_supervisor
+            .test_pin(id, "bridge", pin_with(false))
+            .await;
+        assert!(!service.is_solo_command(id, "/new").await);
+        service
+            .acp_supervisor
+            .test_pin(id, "bridge", pin_with(true))
+            .await;
         assert!(service.is_solo_command(id, "/new").await);
         let classified = service.agent_profile(id, Some("/new")).await.unwrap();
         assert!(classified.execution.drives_reset("/new"));
