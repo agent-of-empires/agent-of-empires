@@ -1068,7 +1068,7 @@ async fn append_transcript(
             .ok_or_else(session_not_found)?;
         (
             !inst.is_structured(),
-            super::agent_integration::transcript_provider(inst)
+            crate::plugin::agent_integration::transcript_provider(inst)
                 .map(|agent| agent.plugin_id().to_string()),
         )
     };

@@ -34,6 +34,7 @@ pub(crate) mod peer;
 pub(crate) mod plugin_mcp_socket;
 pub(crate) mod plugin_prompts;
 pub(crate) mod plugin_push;
+pub mod plugin_session_api;
 pub mod plugin_status;
 pub mod principal;
 pub mod push;
