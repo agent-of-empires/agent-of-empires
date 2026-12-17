@@ -5,7 +5,7 @@ import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } fro
 import { useAui, useAuiState } from "@assistant-ui/react";
 import type { Unstable_TriggerAdapter, Unstable_TriggerItem } from "@assistant-ui/core";
 
-import { getDraft, setDraft } from "../../lib/acpDrafts";
+import { loadDraft, saveOwnDraft } from "../../lib/acpDrafts";
 import type { AcpState, PromptAttachmentInput, PromptCapabilities, QueuedPrompt } from "../../lib/acpTypes";
 import { useAgentProfile } from "../../lib/agentProfileContext";
 import { fileToBase64, fitTextareaFallback, kindSupported, MAX_ATTACHMENTS, mimeToKind } from "./composerInput";
@@ -77,19 +77,10 @@ export function useDraftPersistence(
   taRef: TextareaRef,
   onLeave: () => void,
 ) {
-  // The draft this tab last loaded or saved. Storage is shared by every tab, so a save whose text hasn't changed since
-  // then is skipped while storage holds another tab's newer draft; an edit here, emptying included, still saves.
-  const lastSaved = useRef<string | null>(null);
-  const save = useCallback(() => {
-    const text = readDraftText();
-    if (text === lastSaved.current && getDraft(sessionId) !== text) return;
-    setDraft(sessionId, text);
-    lastSaved.current = text;
-  }, [sessionId, readDraftText]);
+  const save = useCallback(() => saveOwnDraft(sessionId, readDraftText()), [sessionId, readDraftText]);
 
   useEffect(() => {
-    const saved = getDraft(sessionId);
-    lastSaved.current = saved;
+    const saved = loadDraft(sessionId);
     if (saved && client.getState().text === "") {
       client.setText(saved);
       requestAnimationFrame(() => {
