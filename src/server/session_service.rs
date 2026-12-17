@@ -8248,19 +8248,13 @@ blocked_markers = ["reached the concurrent session limit"]
         assert_eq!(std::fs::read_to_string(&calls).unwrap_or_default(), "");
     }
 
-    async fn receipt_service(title: &str) -> (Arc<crate::server::AppState>, String) {
-        let mut row = Instance::new(title, &format!("/tmp/aoe-{title}"));
-        row.view = crate::session::View::Structured;
-        let id = row.id.clone();
-        (
-            crate::server::test_support::build_native_test_app_state(vec![row]).await,
-            id,
-        )
+    async fn receipt_service(id: &str) -> Arc<crate::server::AppState> {
+        let row = structured_idle_row(id, "claude");
+        crate::server::test_support::build_native_test_app_state(vec![row]).await
     }
 
-    async fn receipt_keys(service: &Arc<SessionService>) -> Vec<String> {
-        service.instances.read().await[0]
-            .prompt_receipts
+    fn receipt_keys(inst: &Instance) -> Vec<String> {
+        inst.prompt_receipts
             .as_ref()
             .map(|receipts| receipts.keys().cloned().collect())
             .unwrap_or_default()
@@ -8281,96 +8275,68 @@ blocked_markers = ["reached the concurrent session limit"]
     async fn record(
         service: &Arc<SessionService>,
         id: &str,
-        ids: &[String],
+        prompt_ids: &[String],
         receipt: Option<PromptReceipt>,
     ) {
         service
-            .persist_prompt_receipts(id, ids, receipt)
+            .persist_prompt_receipts(id, prompt_ids, receipt)
             .await
             .unwrap();
     }
 
+    const UNKNOWN: Option<PromptReceipt> = Some(PromptReceipt::DeliveryUnknown);
+    const DELIVERED: Option<PromptReceipt> = Some(PromptReceipt::Delivered);
+
     #[tokio::test]
     async fn receipts_keep_the_newest_thousand_settled_and_never_evict_unconfirmed() {
         let _app_dir = crate::session::test_support::isolate_app_dir();
-        let (state, id) = receipt_service("receipt-cap").await;
-        let service = &state.session_service;
-        let unknown = Some(PromptReceipt::DeliveryUnknown);
-        let delivered = Some(PromptReceipt::Delivered);
+        let state = receipt_service("receipt-cap").await;
+        let (service, id) = (&state.session_service, "receipt-cap");
 
-        record(service, &id, &ids(&["stuck", "held"]), unknown).await;
-        record(service, &id, &numbered(0..999), delivered).await;
-        record(service, &id, &ids(&["held"]), delivered).await;
-        record(service, &id, &ids(&["new-1", "new-2"]), delivered).await;
+        record(service, id, &ids(&["stuck", "held"]), UNKNOWN).await;
+        record(service, id, &numbered(0..999), DELIVERED).await;
+        record(service, id, &ids(&["held"]), DELIVERED).await;
+        record(service, id, &ids(&["new-1", "new-2"]), DELIVERED).await;
 
         let mut expected = ids(&["stuck"]);
         expected.extend(numbered(2..999));
         expected.extend(ids(&["held", "new-1", "new-2"]));
-        assert_eq!(receipt_keys(service).await, keys_of(&expected));
+        let keys = receipt_keys(&service.instances.read().await[0]);
+        assert_eq!(keys, keys_of(&expected));
     }
 
     #[tokio::test]
     async fn receipt_order_survives_a_clear_a_removal_and_a_reload() {
         let _app_dir = crate::session::test_support::isolate_app_dir();
-        let (state, id) = receipt_service("receipt-order").await;
-        let service = &state.session_service;
+        let state = receipt_service("receipt-order").await;
+        let (service, id) = (&state.session_service, "receipt-order");
+        let cleared = Some(PromptReceipt::Cleared);
 
-        record(
-            service,
-            &id,
-            &ids(&["stuck"]),
-            Some(PromptReceipt::DeliveryUnknown),
-        )
-        .await;
-        record(
-            service,
-            &id,
-            &numbered(0..5),
-            Some(PromptReceipt::Delivered),
-        )
-        .await;
-        record(
-            service,
-            &id,
-            &ids(&["id-1", "stuck"]),
-            Some(PromptReceipt::Cleared),
-        )
-        .await;
-        record(service, &id, &ids(&["id-2"]), None).await;
+        record(service, id, &ids(&["stuck"]), UNKNOWN).await;
+        record(service, id, &numbered(0..5), DELIVERED).await;
+        record(service, id, &ids(&["id-1", "stuck"]), cleared).await;
+        record(service, id, &ids(&["id-2"]), None).await;
 
         let expected = keys_of(&ids(&["stuck", "id-0", "id-1", "id-3", "id-4"]));
-        assert_eq!(receipt_keys(service).await, expected);
         let inst = service.instances.read().await[0].clone();
-        assert_eq!(
-            prompt_receipt(&inst, "id-1"),
-            Some(PromptReceipt::Delivered)
-        );
-        assert_eq!(
-            prompt_receipt(&inst, "stuck"),
-            Some(PromptReceipt::DeliveryUnknown)
-        );
+        assert_eq!(receipt_keys(&inst), expected);
+        assert_eq!(prompt_receipt(&inst, "id-1"), DELIVERED);
+        assert_eq!(prompt_receipt(&inst, "stuck"), UNKNOWN);
         let stored = crate::session::Storage::new_unwatched("default")
             .unwrap()
             .load()
             .unwrap();
-        let reloaded: Vec<_> = stored[0]
-            .prompt_receipts
-            .as_ref()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect();
-        assert_eq!(reloaded, expected);
+        assert_eq!(receipt_keys(&stored[0]), expected);
     }
 
     #[tokio::test]
     async fn a_failed_write_restores_evicted_receipts_in_order_with_the_queue_row() {
         let _app_dir = crate::session::test_support::isolate_app_dir();
-        let (state, id) = receipt_service("receipt-rollback").await;
-        let service = &state.session_service;
+        let state = receipt_service("receipt-rollback").await;
+        let (service, id) = (&state.session_service, "receipt-rollback");
         service
             .enqueue_prompt(
-                &id,
+                id,
                 "held".into(),
                 "follow-up".into(),
                 vec![],
@@ -8379,31 +8345,20 @@ blocked_markers = ["reached the concurrent session limit"]
             )
             .await
             .unwrap();
-        record(
-            service,
-            &id,
-            &ids(&["held"]),
-            Some(PromptReceipt::DeliveryUnknown),
-        )
-        .await;
-        record(
-            service,
-            &id,
-            &numbered(0..1_000),
-            Some(PromptReceipt::Delivered),
-        )
-        .await;
+        record(service, id, &ids(&["held"]), UNKNOWN).await;
+        record(service, id, &numbered(0..1_000), DELIVERED).await;
 
         let _fail = crate::server::test_support::fail_session_writes_for_test("default");
         let settled = service
-            .persist_prompt_receipts(&id, &ids(&["held"]), Some(PromptReceipt::Delivered))
+            .persist_prompt_receipts(id, &ids(&["held"]), DELIVERED)
             .await;
 
         assert!(settled.is_err());
         let mut expected = ids(&["held"]);
         expected.extend(numbered(0..1_000));
-        assert_eq!(receipt_keys(service).await, keys_of(&expected));
-        let rows = service.queued_prompts_snapshot(&id).await;
+        let keys = receipt_keys(&service.instances.read().await[0]);
+        assert_eq!(keys, keys_of(&expected));
+        let rows = service.queued_prompts_snapshot(id).await;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, "held");
     }
