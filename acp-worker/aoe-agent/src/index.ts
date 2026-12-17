@@ -90,6 +90,26 @@ async function handlePrompt(
   session.messages.push(userMessage as unknown as ModelMessage);
 
   const tools = buildTools(params.sessionId, client, session, abortSignal);
+  const committed: StoredMessage[] = [];
+  let turnPersisted = false;
+  const persistTurn = async () => {
+    if (turnPersisted) return;
+    turnPersisted = true;
+    const artifactDir = process.env.AOE_ARTIFACT_DIR;
+    if (!artifactDir) return;
+    try {
+      const records = committed.length
+        ? [userMessage, ...committed]
+        : [{ ...userMessage, complete: true }];
+      await appendHistory(
+        artifactDir,
+        params.sessionId,
+        records as unknown as ModelMessage[],
+      );
+    } catch (err) {
+      process.stderr.write(`[aoe-agent] transcript persist failed: ${err}\n`);
+    }
+  };
 
   try {
     const model = pickModel(session.modelId);
@@ -118,7 +138,6 @@ async function handlePrompt(
     // the step that made them instead of leaking into the next one.
     let step = 0;
     let historyCommitted = false;
-    const committed: StoredMessage[] = [];
     const commitHistory = () => {
       if (historyCommitted) return;
       historyCommitted = true;
@@ -135,18 +154,6 @@ async function handlePrompt(
       session.messages = elideOldToolOutput(
         session.messages as unknown as StoredMessage[],
       ) as unknown as ModelMessage[];
-    };
-    const persistTurn = async () => {
-      const artifactDir = process.env.AOE_ARTIFACT_DIR;
-      if (!artifactDir || !committed.length) return;
-      try {
-        await appendHistory(artifactDir, params.sessionId, [
-          userMessage,
-          ...committed,
-        ] as unknown as ModelMessage[]);
-      } catch (err) {
-        process.stderr.write(`[aoe-agent] transcript persist failed: ${err}\n`);
-      }
     };
 
     try {
@@ -258,6 +265,7 @@ async function handlePrompt(
     }
     return { stopReason: "end_turn" };
   } catch (err) {
+    await persistTurn();
     session.pendingPrompt = null;
     if (abortSignal.aborted) {
       return { stopReason: "cancelled" };

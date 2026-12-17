@@ -77,7 +77,7 @@ test("drops a trailing lone user record (torn write)", () =>
     ]);
   }));
 
-test("round-trips tool history and drops an unanswered trailing call", () =>
+test("round-trips tool history and keeps unanswered calls out after appends", () =>
   inTmpDir(async (dir) => {
     await createTranscript(dir, ID);
     const assistant = {
@@ -98,11 +98,49 @@ test("round-trips tool history and drops an unanswered trailing call", () =>
       ],
     };
     await appendHistory(dir, ID, [{ role: "user", content: "read it" }, assistant, tool]);
-    await appendHistory(dir, ID, [{ role: "user", content: "again" }, assistant]);
+    await appendHistory(dir, ID, [{ role: "user", content: "fails" }, assistant]);
     assert.deepEqual(await loadTranscript(dir, ID), [
       { role: "user", content: "read it" },
       assistant,
       tool,
+    ]);
+    await appendHistory(dir, ID, [
+      { role: "user", content: "again" },
+      { role: "assistant", content: "done" },
+    ]);
+    assert.deepEqual(await loadTranscript(dir, ID), [
+      { role: "user", content: "read it" },
+      assistant,
+      tool,
+      { role: "user", content: "again" },
+      { role: "assistant", content: "done" },
+    ]);
+  }));
+
+test("keeps a finalized user-only turn but drops a torn user record", () =>
+  inTmpDir(async (dir) => {
+    await writeRecords(dir, [
+      { role: "user", content: "no reply", complete: true },
+      { role: "user", content: "torn", complete: true },
+      { role: "user", content: "torn append" },
+    ]);
+    assert.deepEqual(await loadTranscript(dir, ID), [
+      { role: "user", content: "no reply" },
+      { role: "user", content: "torn" },
+    ]);
+  }));
+
+test("skips malformed content parts", () =>
+  inTmpDir(async (dir) => {
+    await writeRecords(dir, [
+      {
+        role: "assistant",
+        content: [{ type: "tool-result", toolCallId: "c1", toolName: "Read" }],
+      },
+      { role: "assistant", content: [{ type: "text", text: "ok" }] },
+    ]);
+    assert.deepEqual(await loadTranscript(dir, ID), [
+      { role: "assistant", content: [{ type: "text", text: "ok" }] },
     ]);
   }));
 
