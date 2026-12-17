@@ -4714,6 +4714,67 @@ api_version = 36
     }
 
     #[test]
+    fn a_custom_agent_named_like_a_plugin_tool_gets_no_plugin_profile() {
+        use crate::acp::agent_profiles::{client_profile, resolve_for, ProfileSource};
+        let registry = test_registry(&[(
+            profile_manifest(
+                "aoe.fresh",
+                "fresh",
+                "subagent_tool_names = [\"Reset\"]\n\
+                 mcp_title_separator = \" | \"\n\
+                 free_text_options = { selected = \">\", labels = [\"Other\"] }\n",
+            ),
+            true,
+        )]);
+        let plugin = resolve_for(registry.clone(), "fresh", std::iter::empty());
+        assert_eq!(plugin.source, ProfileSource::Plugin);
+        assert_eq!(plugin.profile.subagent_tool_names, ["Reset"]);
+
+        let custom = resolve_for(registry.clone(), "fresh", ["fresh"]);
+        assert_eq!(custom.source, ProfileSource::Default);
+        assert!(custom.profile.subagent_tool_names.is_empty());
+
+        let mut session = crate::session::config::SessionConfig::default();
+        assert_eq!(
+            client_profile(registry.clone(), "fresh", &session).subagent_tool_names,
+            ["Reset"]
+        );
+        session
+            .custom_agents
+            .insert("fresh".into(), "my-fresh".into());
+        assert!(client_profile(registry.clone(), "fresh", &session)
+            .subagent_tool_names
+            .is_empty());
+
+        // The wire profile every endpoint serves goes through the same names.
+        let probes = crate::json_probe::Memo::default();
+        let wire = |session: &crate::session::config::SessionConfig| {
+            crate::acp::agent_profiles::wire_for(
+                registry.clone(),
+                "fresh",
+                crate::acp::agent_profiles::custom_agent_names(session),
+                &probes,
+            )
+        };
+        assert!(wire(&session).subagent_tool_names.is_empty());
+        assert!(wire(&session).free_text_options.is_none());
+        assert!(wire(&session).mcp_title_separator.is_none());
+        let plugin_only = crate::session::config::SessionConfig::default();
+        assert_eq!(wire(&plugin_only).subagent_tool_names, ["Reset"]);
+        assert_eq!(
+            wire(&plugin_only).mcp_title_separator.as_deref(),
+            Some(" | ")
+        );
+        assert_eq!(
+            wire(&plugin_only)
+                .free_text_options
+                .map(|options| options.labels),
+            Some(vec!["Other".to_string()])
+        );
+        assert!(wire(&plugin_only).memory_path_bounded);
+    }
+
+    #[test]
     fn a_plugin_profile_keeps_no_host_trust_fields() {
         use crate::acp::agent_profiles::resolve_for;
         let registry = test_registry(&[(
