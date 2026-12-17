@@ -233,7 +233,8 @@ export function useDrawerSwipe(
     };
     const onTouchEnd = (e: Event) => {
       clearTargetWatch();
-      settleDrag(e.type !== "touchcancel");
+      // A finger on the dashboard may lift while another drags inside a page.
+      if (!startedByPage) settleDrag(e.type !== "touchcancel");
     };
     const onTouchStart = (e: TouchEvent) => {
       clearTargetWatch();

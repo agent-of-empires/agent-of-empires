@@ -980,8 +980,10 @@ function AppContent({
   // pane shows one of agent / diff / paired, chosen via the picker (#1452).
   const isMdUp = useIsWideViewport();
   const singlePane = !isMdUp;
-  // Between md and the inline threshold the right dock overlays the main area as a sheet.
-  const rightDockSheet = useMediaQuery(SHEET_MEDIA_QUERY, true);
+  // Between md and the inline threshold the right dock overlays the main area as a sheet, and in a wider window
+  // where a sidebar or a plugin page's split leaves the main area too narrow for both.
+  const [mainCramped, setMainCramped] = useState(false);
+  const rightDockSheet = useMediaQuery(SHEET_MEDIA_QUERY, true) || (isMdUp && mainCramped);
   const rightSheetOpen = rightDockSheet && !rightDockCollapsed;
   // Not persisted: a reload shows the agent again.
   const [rightMaximized, setRightMaximized] = useState(false);
@@ -2577,6 +2579,7 @@ function AppContent({
             onToggleCollapse={toggleRightDock}
             sheet={rightDockSheet}
             maximized={rightMaximized}
+            onCramped={setMainCramped}
             left={
               <div className="flex-1 flex flex-col min-h-0 overflow-hidden relative">
                 {selectedFilePath && (
