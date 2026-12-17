@@ -312,7 +312,9 @@ jobs:
             # branch, including one only a later refresh added.
             if [ "$(gh pr view "$OPEN_PR" --repo "$GITHUB_REPOSITORY" --json body --jq .body)" \
               != "$(cat "$RUNNER_TEMP/body.md")" ]; then
-              gh pr edit "$OPEN_PR" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/body.md"
+              # `gh pr edit` also reads the review requests, which the token may not.
+              gh api --silent --method PATCH "repos/$GITHUB_REPOSITORY/pulls/$OPEN_PR" \
+                -F "body=@$RUNNER_TEMP/body.md"
             fi
             echo "::notice::Updated the open pin pull request."
             exit 0
