@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 import { ANSWER_DELAY_MS } from "../../dialogHooks";
+import { tabStops } from "../../../hooks/useFocusTrap";
 import { AgentExtensionDialog } from "../AgentExtensionDialog";
 import { HooksTrustDialog } from "../HooksTrustDialog";
 import { VolumeIgnoresGlobDialog } from "../VolumeIgnoresGlobDialog";
@@ -176,6 +177,16 @@ describe("AgentExtensionDialog", () => {
     wait(ANSWER_DELAY_MS);
     fireEvent.keyDown(document.body, { key: "Enter" });
     expect(onInstall).not.toHaveBeenCalled();
+  });
+
+  it("gives the file list a Tab stop, and holds focus while an answer is sent", () => {
+    const { onSkip, wait } = renderOffer();
+    const dialog = screen.getByTestId("agent-extension-dialog");
+    expect(tabStops(dialog)).toEqual([screen.getByTestId("agent-extension-targets"), skip(), install()]);
+    wait(ANSWER_DELAY_MS);
+    fireEvent.click(skip());
+    expect(onSkip).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(dialog);
   });
 
   it.each([
