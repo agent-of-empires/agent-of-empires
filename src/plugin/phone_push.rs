@@ -75,10 +75,17 @@ fn shorten(text: &str, max: usize) -> String {
     format!("{}…", kept.trim_end())
 }
 
+#[derive(Default)]
+struct Recent {
+    /// When the plugin's requests in the window were made.
+    times: VecDeque<Instant>,
+    /// When a dropped one was last logged.
+    warned: Option<Instant>,
+}
+
 pub(crate) struct PhonePushes {
-    /// When each plugin's recent requests were made. Outlives a worker, so a restart does not
-    /// reset the cap.
-    recent: Mutex<HashMap<String, VecDeque<Instant>>>,
+    /// By plugin. Outlives a worker, so a restart does not reset the cap.
+    recent: Mutex<HashMap<String, Recent>>,
     queue: broadcast::Sender<PhonePush>,
 }
 
@@ -96,18 +103,30 @@ impl PhonePushes {
     }
 
     fn request_at(&self, push: PhonePush, now: Instant) -> bool {
-        {
+        let over_cap = {
             let mut recent = self.recent.lock().unwrap_or_else(|p| p.into_inner());
-            let times = recent.entry(push.plugin_id.clone()).or_default();
-            times.retain(|at| now.saturating_duration_since(*at) < CAP_WINDOW);
-            if times.len() >= CAP {
+            let recent = recent.entry(push.plugin_id.clone()).or_default();
+            let in_window = |at: &Instant| now.saturating_duration_since(*at) < CAP_WINDOW;
+            recent.times.retain(in_window);
+            if recent.times.len() < CAP {
+                recent.times.push_back(now);
+                None
+            } else {
+                let log = !recent.warned.as_ref().is_some_and(in_window);
+                if log {
+                    recent.warned = Some(now);
+                }
+                Some(log)
+            }
+        };
+        if let Some(log) = over_cap {
+            if log {
                 tracing::warn!(
                     target: "plugin.host", plugin = %push.plugin_id,
-                    "phone notification dropped: over {CAP} in {} minutes", CAP_WINDOW.as_secs() / 60
+                    "phone notifications dropped: over {CAP} in {} minutes", CAP_WINDOW.as_secs() / 60
                 );
-                return false;
             }
-            times.push_back(now);
+            return false;
         }
         // No receiver means push is off for the whole Daemon.
         let _ = self.queue.send(push);
@@ -140,6 +159,27 @@ mod tests {
         assert!(sent.try_recv().is_err(), "a dropped request is not sent");
         assert!(pushes.request_at(push("acme.b"), start));
         assert!(pushes.request_at(push("acme.a"), start + CAP_WINDOW));
+    }
+
+    #[test]
+    fn a_plugin_over_its_cap_is_logged_once_in_a_window() {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(std::sync::Arc::new(log.reopen().unwrap()))
+            .finish();
+        let start = Instant::now();
+        tracing::subscriber::with_default(subscriber, || {
+            let pushes = PhonePushes::new();
+            for at in [start, start + CAP_WINDOW / 2, start + CAP_WINDOW] {
+                for plugin in ["acme.a", "acme.b"] {
+                    for _ in 0..3 * CAP {
+                        pushes.request_at(push(plugin), at);
+                    }
+                }
+            }
+        });
+        let log = std::fs::read_to_string(log.path()).unwrap();
+        assert_eq!(log.matches("dropped").count(), 4, "{log}");
     }
 
     #[test]
