@@ -93,6 +93,17 @@ fn classify_worktree_move_listing(
     None
 }
 
+/// Whether the checkout's `.git` file points at its admin directory by a relative path, as aoe writes
+/// it so a sandbox can follow it.
+fn has_relative_pointer(worktree: &Path) -> bool {
+    std::fs::read_to_string(worktree.join(".git")).is_ok_and(|content| {
+        content
+            .lines()
+            .find_map(|line| line.strip_prefix("gitdir:"))
+            .is_some_and(|gitdir| Path::new(gitdir.trim()).is_relative())
+    })
+}
+
 /// Git refuses to move a worktree whose admin dir holds `modules/`, whether or
 /// not the submodules are populated.
 fn worktree_has_submodule_admin_state(path: &Path) -> bool {
@@ -222,8 +233,9 @@ impl GitWorktree {
             return Err(GitError::WorktreeAlreadyExists(to.to_path_buf()));
         }
         let (from_str, to_str) = (path_str(from)?, path_str(to)?);
+        let relative = has_relative_pointer(from);
         if worktree_has_submodule_admin_state(from) {
-            return self.relocate_worktree_with_submodules(from, to);
+            return self.relocate_worktree_with_submodules(from, to, relative);
         }
         let observation_from = canonicalize_move_endpoint(from);
         let observation_to = canonicalize_move_endpoint(to);
@@ -270,9 +282,8 @@ impl GitWorktree {
             let secs = WORKTREE_MUTATION_TIMEOUT.as_secs();
             match observe_worktree_move(&self.repo_path, &observation_from, &observation_to) {
                 TimedMutationOutcome::Applied => {
-                    self.relock(to);
                     tracing::warn!(target: "git.worktree", to = %to.display(), "timed-out worktree move completed before termination");
-                    return Ok(MoveOutcome::Moved);
+                    return Ok(self.finish_move(to, relative));
                 }
                 TimedMutationOutcome::Unchanged
                     if matches!(from.try_exists(), Ok(true))
@@ -298,15 +309,22 @@ impl GitWorktree {
             // Backstop for a submodule layout the admin-dir probe missed.
             if let GitError::WorktreeCommandFailed(stderr) = &error {
                 if crate::git::cleanup::is_submodule_blocker(stderr) {
-                    return self.relocate_worktree_with_submodules(from, to);
+                    return self.relocate_worktree_with_submodules(from, to, relative);
                 }
             }
             restore_pointer();
             self.relock(from);
             return Err(error);
         }
+        Ok(self.finish_move(to, relative))
+    }
+
+    /// Re-locks the moved checkout, and makes its `.git` pointer relative again if it was: git
+    /// writes it absolute.
+    fn finish_move(&self, to: &Path, relative: bool) -> MoveOutcome {
+        let problem = relative.then(|| relative_pointer_problem(to)).flatten();
         self.relock(to);
-        Ok(MoveOutcome::Moved)
+        problem.map_or(MoveOutcome::Moved, MoveOutcome::MovedDegraded)
     }
 
     /// Rename a worktree with submodules and repair git's pointers, keeping
@@ -315,7 +333,12 @@ impl GitWorktree {
     ///
     /// An `Err` leaves the checkout at `from`. Once the checkout is at `to`
     /// the result is `Ok`, `MovedDegraded` when a pointer could not be fixed.
-    fn relocate_worktree_with_submodules(&self, from: &Path, to: &Path) -> Result<MoveOutcome> {
+    fn relocate_worktree_with_submodules(
+        &self,
+        from: &Path,
+        to: &Path,
+        relative: bool,
+    ) -> Result<MoveOutcome> {
         tracing::info!(target: "git.worktree",
             from = %from.display(),
             to = %to.display(),
@@ -360,13 +383,7 @@ impl GitWorktree {
             }
         }
 
-        if let Err(e) = Self::convert_git_file_to_relative(to) {
-            problems.push(format!(
-                "could not restore the relative .git pointer ({e}); \
-                 run `{}` from the main repository",
-                repair_command(to)
-            ));
-        }
+        problems.extend(relative.then(|| relative_pointer_problem(to)).flatten());
         let mut submodule_failed = false;
         for checkout in &checkouts {
             if let Err(e) = Self::repoint_submodule(to, checkout) {
@@ -481,6 +498,16 @@ impl GitWorktree {
         )
         .map(drop)
     }
+}
+
+/// Makes a moved checkout's `.git` pointer relative again; on failure, says what is wrong.
+fn relative_pointer_problem(to: &Path) -> Option<String> {
+    let e = GitWorktree::convert_git_file_to_relative(to).err()?;
+    Some(format!(
+        "could not restore the relative .git pointer ({e}); \
+         run `{}` from the main repository",
+        repair_command(to)
+    ))
 }
 
 /// A copyable repair command whose destination stays one shell word.
@@ -829,7 +856,7 @@ mod tests {
         let to = parent.path().join("moved");
 
         git_wt.unlock_worktree(&from);
-        let result = git_wt.relocate_worktree_with_submodules(&from, &to);
+        let result = git_wt.relocate_worktree_with_submodules(&from, &to, true);
         std::fs::write(&gitfile, original_gitfile).unwrap();
 
         assert!(result.is_err());
@@ -873,9 +900,11 @@ mod tests {
 
         let trash = parent.path().join(".aoe-trash").join("id");
         std::fs::create_dir_all(trash.parent().unwrap()).unwrap();
-        git_wt.move_worktree(&original, &trash).unwrap();
-        git_wt.move_worktree(&trash, &original).unwrap();
-        run_git(&original, &["status", "--porcelain"]);
+        for (from, to) in [(&original, &trash), (&trash, &original)] {
+            assert_eq!(git_wt.move_worktree(from, to).unwrap(), MoveOutcome::Moved);
+            assert!(pointer(to).starts_with("gitdir: ../"), "{}", pointer(to));
+            run_git(to, &["status", "--porcelain"]);
+        }
     }
 
     #[test]
