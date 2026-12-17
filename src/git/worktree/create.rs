@@ -611,6 +611,12 @@ pub(super) mod tests {
             assert_eq!(follower.join().unwrap(), FetchOutcome::Ok);
         });
         assert_eq!(runs.load(Ordering::SeqCst), 1);
+        let reused = single_flight_fetch(slots, key("main"), || {
+            runs.fetch_add(1, Ordering::SeqCst);
+            FetchOutcome::TimedOut
+        });
+        assert_eq!(reused, FetchOutcome::Ok);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
 
         for _ in 0..2 {
             let failed = single_flight_fetch(slots, key("dev"), || {
