@@ -1902,3 +1902,49 @@ fn session_name_flag_and_cheap_model_require_api_52() {
         );
     }
 }
+
+#[test]
+fn sandbox_mounts_are_plain_paths_and_named_seeds_from_api_53() {
+    let body = |mount: &str, env: &str| {
+        format!(
+            "[[agent_integrations]]\ntool = \"session-agent\"\ncommand = \"session-agent\"\n\
+             [agent_integrations.launch]\n{env}\n[[agent_integrations.sandbox_mounts]]\n\
+             host_dir = \".agent\"\ncontainer_dir = \".agent\"\n{mount}"
+        )
+    };
+    let env = "container_env = { AGENT_DIR = \"/root/.agent\" }";
+    let valid = body(
+        "config_dir_env_var = \"AGENT_DIR\"\ncopy_files = [\"a.json\", \"b.json\"]\n\
+         preserve_files = [\"b.json\"]\nnative_state = [\"projects/*/mem.md\"]\n\
+         home_seed_files = [{ name = \".claude.json\", seed = \"claude_onboarding\" }]\n",
+        env,
+    );
+    assert_eq!(
+        parse(53, &valid).agent_integrations[0].sandbox_mounts[0]
+            .copy_files
+            .len(),
+        2
+    );
+    assert!(invalid(52, &valid)
+        .iter()
+        .any(|m| m.contains("sandbox_mounts requires api_version >= 53")));
+
+    for bad in [
+        "copy_files = [\"../a\"]\n",
+        "copy_files = [\"/etc/a\"]\n",
+        "copy_dirs = [\"skills/*\"]\n",
+        "native_state = [\"a/**\"]\n",
+        "copy_files = [\"a\"]\npreserve_files = [\"b\"]\n",
+        "config_dir_env_var = \"AGENT_DIR\"\n",
+        "home_seed_files = [{ name = \".gitconfig\", seed = \"github_credential_gitconfig\" }]\n",
+        "home_seed_files = [{ name = \"x/.claude.json\", seed = \"claude_onboarding\" }]\n",
+    ] {
+        let wrong_env = body(bad, "container_env = { AGENT_DIR = \"/root/.other\" }");
+        let manifest = if bad.contains("config_dir_env_var") {
+            wrong_env
+        } else {
+            body(bad, env)
+        };
+        assert!(!invalid(53, &manifest).is_empty(), "{bad}");
+    }
+}
