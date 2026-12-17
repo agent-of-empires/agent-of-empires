@@ -430,8 +430,7 @@ pub struct AgentDef<'a> {
     pub detect_status: fn(&str) -> Status,
     pub container_env: &'a [(&'a str, &'a str)],
     pub hook_config: Option<AgentHookConfig<'a>>,
-    /// Declared folder trust, written for plugin declarations only; native agents, the
-    /// bundled Claude fallback included, write theirs through `trust_host_project`.
+    /// Declared folder trust table, written by `ensure_host_folder_trust`.
     pub trust: Option<&'a aoe_plugin_api::agent_integration::AgentTrustDeclaration>,
     pub sidecar_hooks: Option<SidecarHooks>,
     pub session_support: Option<SessionSupport<'a>>,
@@ -1507,12 +1506,11 @@ pub(crate) fn is_native(agent: &AgentDef<'_>) -> bool {
     native_agents().any(|native| std::ptr::eq(native, agent))
 }
 
-/// The trust table a plugin declaration writes. Native agents, the bundled Claude
-/// fallback included, write theirs by name through `trust_host_project`.
+/// The trust table `agent` declares, from a plugin or the bundled Claude fallback.
 pub(crate) fn declared_trust<'a>(
     agent: &AgentDef<'a>,
 ) -> Option<&'a aoe_plugin_api::agent_integration::AgentTrustDeclaration> {
-    agent.trust.filter(|_| !is_native(agent))
+    agent.trust
 }
 
 /// Names of the built-in tools. Bundled fallbacks are deliberately excluded: a
