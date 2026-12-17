@@ -124,7 +124,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         self.reset_client_context(
             &client,
             session_id,
-            execution.yolo_mode_id.as_deref(),
+            &execution,
             text,
             acp_mode_id,
             yolo_mode,
@@ -136,7 +136,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         &self,
         client: &AcpClient,
         session_id: &str,
-        yolo_mode_id: Option<&str>,
+        execution: &crate::acp::agent_profiles::Execution,
         text: &str,
         acp_mode_id: Option<&str>,
         yolo_mode: bool,
@@ -157,12 +157,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 return Err(SupervisorError::Acp(AcpError::ResetOutcomeUnknown(message)));
             }
         }
-        // An explicit persisted mode wins over the yolo bool, as on spawn.
-        let mode_id = match (acp_mode_id, yolo_mode) {
-            (Some(id), _) => Some(id),
-            (None, true) => yolo_mode_id,
-            (None, false) => None,
-        };
+        let mode_id = execution.startup_mode(acp_mode_id, yolo_mode);
         apply_mode(client, session_id, mode_id, "conversation reset").await;
         Ok(())
     }

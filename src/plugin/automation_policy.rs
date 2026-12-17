@@ -59,6 +59,9 @@ pub(crate) fn classify_mode(
     let declared = registry
         .launched_row(picked, session)
         .map_or(&[][..], |agent| agent.modes.as_slice());
+    let initial_mode = registry
+        .launched_row(picked, session)
+        .and_then(|agent| agent.initial_mode.as_deref());
     let resolved = crate::acp::agent_profiles::resolve_session(registry, session, picked);
     // A request key that nothing serves, or that inherits another agent through
     // `agent_detect_as`, stays unreviewed even when the agent it runs is reviewed.
@@ -66,22 +69,31 @@ pub(crate) fn classify_mode(
         .inherited_base(agent_key, &session.agent_detect_as)
         .is_some_and(|base| base != agent_key && own.as_deref() == Some(base.as_str()));
     let reviewed = own.is_some() && !inherited && resolved.reviewed();
-    classify_mode_with(declared, &resolved, reviewed, mode_id, catalog)
+    classify_mode_with(
+        declared,
+        initial_mode,
+        &resolved,
+        reviewed,
+        mode_id,
+        catalog,
+    )
 }
 
 /// [`classify_mode`] given the modes the agent's plugin declared. A declared class outranks
 /// the static tables, except where a table already says the mode is unattended: a plugin
-/// cannot relabel `yolo` or `bypassPermissions` as safer.
+/// cannot relabel `yolo` or `bypassPermissions` as safer. An omitted `mode_id` takes the class
+/// of the plugin's `initial_mode`, else the riskiest declared mode.
 fn classify_mode_with(
     declared: &[aoe_plugin_api::agent_integration::AcpMode],
+    initial_mode: Option<&str>,
     resolved: &crate::acp::agent_profiles::SessionProfile,
     reviewed: bool,
     mode_id: Option<&str>,
     catalog: Option<&AgentOptionEntry>,
 ) -> ModeDecision {
     let Some(mode_id) = mode_id else {
-        // The adapter starts in a mode of its own choosing, so a plugin's omission is as risky
-        // as the riskiest mode it declares, after the static unattended floors.
+        // Without an `initial_mode` the adapter starts in a mode of its own choosing, so an
+        // omission is as risky as the riskiest declared mode, after the static unattended floors.
         let effective = |mode: &aoe_plugin_api::agent_integration::AcpMode| {
             let floored = resolved.is_yolo_mode(&mode.id)
                 || TRUSTED_MODE_TABLE
@@ -93,6 +105,9 @@ fn classify_mode_with(
                 mode.approval_class
             }
         };
+        if let Some(mode) = initial_mode.and_then(|id| declared.iter().find(|m| m.id == id)) {
+            return ModeDecision::Class(effective(mode));
+        }
         let riskiest = [ApprovalClass::Unattended, ApprovalClass::Guarded]
             .into_iter()
             .find(|class| declared.iter().any(|mode| effective(mode) == *class));
@@ -321,13 +336,30 @@ mod tests {
         mode_id: Option<&str>,
         catalog: Option<&AgentOptionEntry>,
     ) -> ModeDecision {
+        tables_from(declared, None, agent, mode_id, catalog)
+    }
+
+    fn tables_from(
+        declared: &[aoe_plugin_api::agent_integration::AcpMode],
+        initial_mode: Option<&str>,
+        agent: &str,
+        mode_id: Option<&str>,
+        catalog: Option<&AgentOptionEntry>,
+    ) -> ModeDecision {
         let profile = crate::acp::agent_profiles::resolve(agent);
         let resolved = crate::acp::agent_profiles::SessionProfile {
             profile,
             execution: profile.execution.clone(),
             provenance: crate::acp::resolved_agent::Provenance::Builtin,
         };
-        classify_mode_with(declared, &resolved, resolved.reviewed(), mode_id, catalog)
+        classify_mode_with(
+            declared,
+            initial_mode,
+            &resolved,
+            resolved.reviewed(),
+            mode_id,
+            catalog,
+        )
     }
 
     fn registry_of(plugins: Vec<crate::plugin::LoadedPlugin>) -> crate::acp::AgentRegistry {
@@ -457,17 +489,27 @@ mod tests {
         // Omission takes the riskiest declared class after the static floors, so a listed
         // `yolo` is unattended however it was labelled.
         let only = |id: &str, class| [mode(id, class)];
-        for (declared, agent, expected) in [
-            (only("yolo", Interactive), "claude", Unattended),
-            (only("bypassPermissions", Guarded), "claude", Unattended),
-            (only("review", Interactive), "claude", Interactive),
+        let two = [mode("yolo", Interactive), mode("review", Interactive)];
+        for (declared, initial, agent, expected) in [
+            (&only("yolo", Interactive)[..], None, "claude", Unattended),
+            (
+                &only("bypassPermissions", Guarded),
+                None,
+                "claude",
+                Unattended,
+            ),
+            (&only("review", Interactive), None, "claude", Interactive),
             // Unreviewed and interactive-only: still fails closed.
-            (only("review", Interactive), "acme-agent", Unattended),
+            (&only("review", Interactive), None, "acme-agent", Unattended),
+            // An initial mode replaces the riskiest fallback, after the same floors.
+            (&two, Some("review"), "claude", Interactive),
+            (&two, Some("yolo"), "claude", Unattended),
+            (&two, None, "claude", Unattended),
         ] {
             assert_eq!(
-                tables(&declared, agent, None, None),
+                tables_from(declared, initial, agent, None, None),
                 Class(expected),
-                "{declared:?} {agent}"
+                "{declared:?} {initial:?} {agent}"
             );
         }
     }
