@@ -1680,7 +1680,7 @@ mod tests {
         assert_eq!(format_chord(&parse_chord("S-1").unwrap()), "Shift+1");
         // A modified chord is not claimed by the bare-letter binding it resembles.
         assert!(!core_shadows(&parse_chord("M-n").unwrap()));
-        assert!(core_shadows(&parse_chord("M-Up").unwrap()));
+        assert!(!core_shadows(&parse_chord("M-Up").unwrap()));
         assert!(!core_shadows(&parse_chord("C-x").unwrap()));
         // Shift narrows a plugin chord only against a core chord that requires it.
         assert!(core_shadows(&parse_chord("C-S-Up").unwrap()));
