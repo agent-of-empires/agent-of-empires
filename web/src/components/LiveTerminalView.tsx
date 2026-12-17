@@ -27,7 +27,7 @@ import { stripAnsi } from "../lib/ansi";
 import { usableAgentProfile } from "../lib/agentProfile";
 import { highlightsFreeTextOption } from "../lib/freeTextOption";
 import { cursorLineIndex } from "../lib/liveMouse";
-import { useTerminalConnectionBanner } from "../hooks/useConnectionBanner";
+import { useConnectionBanner, useTerminalConnectionBanner } from "../hooks/useConnectionBanner";
 import { TerminalConnectionBanners } from "./TerminalConnectionBanners";
 import { SessionErrorPanel } from "./SessionErrorPanel";
 import { Spinner } from "./Dialog";
@@ -161,6 +161,22 @@ export function LiveTerminalView({
     safeRemoveItem(stripCollapseKey);
     setStripCollapsed(false);
   }, [stripCollapseKey]);
+  const [blockedHold, setBlockedHold] = useState<string | null>(null);
+  const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const holdNotice = useCallback((text: string) => {
+    setBlockedHold(text);
+    if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
+    holdTimerRef.current = setTimeout(() => {
+      holdTimerRef.current = null;
+      setBlockedHold(null);
+    }, BLOCKED_HOLD_MS);
+  }, []);
+  useEffect(
+    () => () => {
+      if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
+    },
+    [],
+  );
   // Read-only live routes observe existing panes; their backend fences forbid creation, claims and resizing.
   const live = useLiveTerminal(
     !errorHeld && (readOnly || ensureState === "ready") ? session.id : null,
@@ -168,7 +184,7 @@ export function LiveTerminalView({
     wsPath,
     receiveAgentClipboard,
     clearPipeNoticeDismissal,
-    () => reportError("Queued input was not sent before the terminal disconnected."),
+    () => holdNotice("Not sent: terminal not connected."),
   );
   // The viewport hook supplies the iOS-regular-Safari bottom inset and the occlusion-based keyboardOpen used to
   // gate the pane's sizing latch (occlusion is what shrinks the container, whichever element is focused).
@@ -287,14 +303,7 @@ export function LiveTerminalView({
     claimingTimerRef.current = setTimeout(() => setClaiming(false), CLAIMING_TIMEOUT_MS);
   }, [claimAfterResize, coarse]);
   const banner = useTerminalConnectionBanner(live.state, live.maxRetries);
-  const [blockedHold, setBlockedHold] = useState<{ text: string; typed: boolean } | null>(null);
-  const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(
-    () => () => {
-      if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
-    },
-    [],
-  );
+  const daemonBanner = useConnectionBanner();
   const blockedReason = readOnly
     ? archived
       ? "Not sent: this Session is archived."
@@ -304,25 +313,17 @@ export function LiveTerminalView({
       : live.state.connected && !live.state.ownerKnown
         ? "Not sent: still connecting."
         : "Not sent: terminal not connected.";
-  const noteBlocked = useCallback(
-    (typed = false) => {
-      if (typed && banner !== null) return;
-      setBlockedHold({ text: blockedReason, typed });
-      if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
-      holdTimerRef.current = setTimeout(() => {
-        holdTimerRef.current = null;
-        setBlockedHold(null);
-      }, BLOCKED_HOLD_MS);
-    },
-    [banner, blockedReason],
-  );
+  const noteBlocked = useCallback(() => {
+    if (banner === null && daemonBanner === null) holdNotice(blockedReason);
+  }, [banner, daemonBanner, blockedReason, holdNotice]);
   // Holding control drops the hold at once: no notice may resize a terminal this tab sizes.
   const holdShown =
     blockedHold !== null &&
     !claiming &&
-    (!blockedHold.typed || banner === null) &&
+    banner === null &&
+    daemonBanner === null &&
     (readOnly || notOwner || !live.state.connected || !live.state.ownerKnown)
-      ? blockedHold.text
+      ? blockedHold
       : null;
   const { sendData, sendPaste, submitPaste, sendKeysNow, manualReconnect, reconnectAndClaim } = live;
   // Automatic redials keep the dismissal; only a reconnect the user asked for brings the notice back.
@@ -333,7 +334,7 @@ export function LiveTerminalView({
   const sendDataOrReport = useCallback(
     (data: string) => {
       const ok = sendData(data);
-      if (!ok) noteBlocked(true);
+      if (!ok) noteBlocked();
       return ok;
     },
     [sendData, noteBlocked],

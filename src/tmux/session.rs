@@ -2240,10 +2240,12 @@ impl Session {
         }
         condition = format!("#{{&&:{condition},#{{==:#{{pane_input_off}},0}}}}");
         if verb == "send-keys" {
-            let exclusive = format!("#{{&&:{condition},#{{==:#{{synchronize-panes}},0}}}}");
+            condition = format!("#{{&&:{condition},#{{==:#{{synchronize-panes}},0}}}}");
+        }
+        if matches!(verb, "send-keys" | "paste-buffer") {
+            let post_mode = format!("#{{&&:{condition},#{{==:#{{pane_in_mode}},0}}}}");
             let mode = "#{||:#{==:#{pane_in_mode},0},#{==:#{pane_mode},copy-mode}}";
-            condition = format!("#{{&&:{exclusive},{mode}}}");
-            let post_mode = format!("#{{&&:{exclusive},#{{==:#{{pane_in_mode}},0}}}}");
+            condition = format!("#{{&&:{condition},{mode}}}");
             let quit = InputPane::quoted(&format!("copy-mode -q -t {target_word}"));
             // `after-copy-mode` hooks can change the target or synchronization.
             effect = format!(
@@ -5035,6 +5037,39 @@ mod tests {
         wait_for_text(&session, "received:<fresh>", "guarded receiver", |s| {
             s.capture_pane(20)
         });
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn guarded_multiline_paste_preserves_bracket_markers_in_copy_mode() -> Result<()> {
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let guard = TmuxTestSession::new("aoe_test_native_paste_copy_mode");
+        let session = Session::from_name(guard.name());
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("input");
+        let reader = format!(
+            "stty raw -echo; printf '\\033[?2004hreader-ready\\n'; head -c 19 > {}; printf 'reader-done\\n'; exec sleep 30",
+            crate::session::environment::shell_escape(&path.to_string_lossy())
+        );
+        session.create("/tmp", Some(&reader), "default")?;
+        wait_for_text(&session, "reader-ready", "paste receiver", |s| {
+            s.capture_pane(20)
+        });
+        let pane = only_pane_id(guard.name());
+        let receipt = session.observe_input_pane(&pane)?;
+        let output = crate::tmux::tmux_command()
+            .args(["copy-mode", "-t", &pane])
+            .output()?;
+        anyhow::ensure!(output.status.success(), "{:?}", output.stderr);
+        InputPane::Observed(&receipt).paste("one\ntwo")?;
+        wait_for_text(&session, "reader-done", "bracketed paste", |s| {
+            s.capture_pane(20)
+        });
+        assert_eq!(std::fs::read(path)?, b"\x1b[200~one\rtwo\x1b[201~");
         Ok(())
     }
 
