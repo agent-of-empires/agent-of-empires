@@ -74,7 +74,6 @@ jobs:
             [ -n "$id" ] || continue
             # A per-plugin copy, so one PR's diff holds only that plugin's pins.
             cp plugins/featured.toml "$OUT/$id.toml"
-            date +%s > "$OUT/$id.time"
             # A per-plugin failure must not fail the job: `publish` needs this one,
             # so a hard failure here would hold back every other plugin's pins.
             # That plugin's `publish` job fails instead.
@@ -82,6 +81,7 @@ jobs:
               echo "::error title=Featured pins::$id was not pinned; see the log above."
               FAILED="$FAILED\"$id\","
             fi
+            date +%s > "$OUT/$id.time"
           done <<< "$IDS"
           echo "failed=[${FAILED%,}]" >> "$GITHUB_OUTPUT"
 
@@ -175,7 +175,7 @@ jobs:
           # this plugin alone: the branch was cut from an older `main`, so another
           # plugin's pins merged since then also differ from the local copy, and
           # a push for them would restart this PR's CI and dismiss its approval.
-          python3 - "$RUNNER_TEMP" "$PIN/$ID.toml" "$ID" "$((BRANCH_READ > READ))" <<'PY'
+          python3 - "$RUNNER_TEMP" "$PIN/$ID.toml" "$ID" "$BRANCH_READ" "$READ" <<'PY'
           import os, sys
 
           try:
@@ -184,7 +184,8 @@ jobs:
               print("::warning::tomllib is unavailable, so main and the pin branch were not compared with this pin set")
               raise SystemExit(0)
 
-          temp, local_path, plugin, branch_is_later = sys.argv[1:5]
+          temp, local_path, plugin, branch_read, read = sys.argv[1:6]
+          branch_is_later = int(branch_read) > int(read)
 
           def entry(path):
               try:
@@ -218,7 +219,7 @@ jobs:
               version
               for version in branch_map.keys() - base_map.keys()
               if version not in local_map
-              or (branch_is_later == "1" and branch_map[version] != local_map[version])
+              or (branch_is_later and branch_map[version] != local_map[version])
           )
           if not newer:
               raise SystemExit(0)
@@ -269,7 +270,7 @@ jobs:
               echo
               cat "$PIN/$ID.md"
             } > "$RUNNER_TEMP/message.txt"
-            git commit --date="@$(cat "$PIN/$ID.time") +0000" -F "$RUNNER_TEMP/message.txt"
+            git commit --date="@$(tr -cd 0-9 < "$PIN/$ID.time") +0000" -F "$RUNNER_TEMP/message.txt"
             # The write credential rides this one push, not the checkout.
             git -c 'credential.helper=!f() { echo username=x-access-token; echo password=$TOKEN; }; f' \
               push --force origin "HEAD:$BRANCH"
