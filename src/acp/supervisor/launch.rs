@@ -502,6 +502,8 @@ impl<S: BroadcastSink> Supervisor<S> {
                 .then(|| execution.yolo_mode_id.clone())
                 .flatten()
         });
+        // Recorded before the install, so a reattach after a daemon restart restores it.
+        persist_pin(session_id, lease.epoch(), &execution).await;
         let pinned = super::Classified {
             agent: req.agent.clone(),
             execution,
@@ -1103,12 +1105,34 @@ impl<S: BroadcastSink> Supervisor<S> {
             return Err(SupervisorError::AgentNotAllowed(agent_key));
         }
 
-        let pinned = super::SessionAgent::Worker(agent_key.clone())
-            .classify(
-                record.source_profile.as_deref().unwrap_or_default(),
-                &record.cwd,
-            )
-            .await;
+        // The runner's own pin, never the current registry's, which may name another adapter.
+        // A record without one falls back to core's execution under the session's config.
+        let execution = match record.execution.clone() {
+            Some(execution) => execution,
+            None => {
+                let (profile, cwd, key) = (
+                    record.source_profile.clone().unwrap_or_default(),
+                    record.cwd.clone(),
+                    agent_key.clone(),
+                );
+                tokio::task::spawn_blocking(move || {
+                    let cfg = resolve_config_with_repo_or_warn(&profile, &cwd);
+                    crate::acp::agent_profiles::resolve_with_config(&key, &cfg.session)
+                        .execution
+                        .clone()
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    crate::acp::agent_profiles::resolve(&agent_key)
+                        .execution
+                        .clone()
+                })
+            }
+        };
+        let pinned = super::Classified {
+            agent: agent_key.clone(),
+            execution,
+        };
 
         let Some(stored_acp_session_id) = record.stored_acp_session_id.clone() else {
             return Err(SupervisorError::Acp(AcpError::Spawn(
@@ -2338,6 +2362,23 @@ pub(super) fn set_spawn_model(config: &mut SpawnConfig, model: Option<String>) {
     config.default_model = model;
 }
 
+/// Record the pinned execution on the runner of `generation`, so a reattach restores it. A
+/// failure leaves the record without one, and a reattach then runs core's execution.
+pub(super) async fn persist_pin(
+    session_id: &str,
+    generation: u64,
+    execution: &crate::acp::agent_profiles::Execution,
+) {
+    let (id, execution) = (session_id.to_string(), execution.clone());
+    let written = tokio::task::spawn_blocking(move || {
+        worker_registry::pin_execution(&id, generation, &execution)
+    })
+    .await;
+    if !matches!(written, Ok(Ok(true))) {
+        debug!(target: "acp.supervisor", session = %session_id, ?written,
+            "the runner record did not take the pinned execution");
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::super::test_support::*;

@@ -1756,6 +1756,17 @@
       "cwd": "string",
       "degraded": "string",
       "detached_at": "number",
+      "execution": {
+        "clear_aliases": [
+          "string"
+        ],
+        "clear_requires_driven_reset": "boolean",
+        "compact_aliases": [
+          "string"
+        ],
+        "legacy_mode_fallback": "boolean",
+        "yolo_mode_id": "string"
+      },
       "generation": "number",
       "last_attached_at": "number",
       "model": "string",
