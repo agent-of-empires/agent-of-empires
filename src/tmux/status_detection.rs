@@ -5399,7 +5399,7 @@ Final prose line.\n";
     #[test]
     fn antigravity_reads_dialogs_and_the_running_footer_over_quoted_prose() {
         let rule = "\u{2500}".repeat(8);
-        let quoted = "Also: \u{2191}/\u{2193} Navigate \u{b7} enter Confirm, approval required, ctrl+k approve, esc to cancel";
+        let quoted = "Also: \u{2191}/\u{2193} Navigate \u{b7} enter Confirm, approval required, ctrl+k approve, esc to cancel, (y/n)";
         let detect_agy = |screen: &str| {
             let clean = strip_ansi(screen);
             let d = super::super::detect::detect(

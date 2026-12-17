@@ -67,6 +67,7 @@ any = [
 extends = "approval_prompt"
 id = "approval_prompt"
 priority = 970
+region = "bottom_non_empty_lines(3)"
 
 # During an active turn, agy replaces `? for shortcuts` in the composer footer with `esc to cancel`.
 [[rules]]
