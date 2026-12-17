@@ -207,18 +207,25 @@ impl Shared {
     /// Until the first prompt a subagent update only adds a child the log
     /// lacks: no watchdog, turn or background report. While the load replays,
     /// each child's updates merge silently, and a frame without a state is
-    /// ignored. After the load replies the adapter's own state is published.
+    /// ignored. After the load replies the adapter's own state is published,
+    /// except an idle, unknown or missing state for a logged child, which
+    /// would overwrite the restored one.
     pub(super) async fn handle_suppressed_subagent_update(
         &self,
         parent: SessionId,
         update: SubagentUpdate,
     ) {
         let child = update.session_id.clone();
-        if self
-            .logged_subagents
-            .lock()
-            .expect("logged subagents mutex poisoned")
-            .contains(child.0.as_ref())
+        let working = matches!(
+            update.state,
+            MaybeUndefined::Value(StateUpdate::Running(_) | StateUpdate::RequiresAction(_))
+        );
+        if (self.aoe.is_loading_history() || !working)
+            && self
+                .logged_subagents
+                .lock()
+                .expect("logged subagents mutex poisoned")
+                .contains(child.0.as_ref())
         {
             return;
         }
@@ -747,6 +754,36 @@ mod tests {
                 ("c3".into(), SubagentState::Idle, Some("cancelled".into())),
             ]
         );
+    }
+
+    /// A restored child that asks for input after the load is published as
+    /// `requires_action`.
+    #[tokio::test]
+    async fn a_restored_child_publishes_a_post_load_requires_action() {
+        let (ingress, shared, events) = harness();
+        shared
+            .suppress_history_replay
+            .store(true, Ordering::Relaxed);
+        shared.aoe.set_loading_history(true);
+        feed(&ingress, &shared, subagent_state("child", "idle")).await;
+        shared.publish_replayed_subagents().await;
+        shared.aoe.set_loading_history(false);
+        feed(
+            &ingress,
+            &shared,
+            subagent_state("child", "requires_action"),
+        )
+        .await;
+        let last =
+            drain_all(shared, events)
+                .await
+                .into_iter()
+                .rev()
+                .find_map(|event| match event {
+                    Event::SubagentUpdated { subagent, .. } => Some(subagent.state),
+                    _ => None,
+                });
+        assert_eq!(last, Some(SubagentState::RequiresAction));
     }
 
     /// A failed load drops the children it replayed: none can block a reset or
