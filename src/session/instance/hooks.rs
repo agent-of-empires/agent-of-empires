@@ -251,7 +251,7 @@ pub(crate) fn host_hook_disclosure(
     let home = host_home(host_env).unwrap_or_else(|| std::path::PathBuf::from("~"));
     let session_config = &config.session;
 
-    if let Some(trust) = crate::agents::declared_trust(agent) {
+    if let Some(trust) = agent.trust {
         disclosure.trust_paths.push(
             crate::hooks::declared_trust_path(
                 trust,

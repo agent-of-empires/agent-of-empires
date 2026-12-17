@@ -1506,13 +1506,6 @@ pub(crate) fn is_native(agent: &AgentDef<'_>) -> bool {
     native_agents().any(|native| std::ptr::eq(native, agent))
 }
 
-/// The trust table `agent` declares, from a plugin or the bundled Claude fallback.
-pub(crate) fn declared_trust<'a>(
-    agent: &AgentDef<'a>,
-) -> Option<&'a aoe_plugin_api::agent_integration::AgentTrustDeclaration> {
-    agent.trust
-}
-
 /// Names of the built-in tools. Bundled fallbacks are deliberately excluded: a
 /// reserved takeover would otherwise be dropped as a builtin collision.
 pub(crate) fn builtin_tool_names() -> impl Iterator<Item = &'static str> {
