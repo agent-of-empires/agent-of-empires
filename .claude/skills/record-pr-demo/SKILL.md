@@ -104,7 +104,7 @@ gh pr view <N> --json body --jq .body > <out-dir>/body.md   # then add the demo
 gh pr edit <N> --body-file <out-dir>/body.md --attach <out-dir>/<clip>.mp4
 ```
 
-`gh` uploads each file to GitHub's attachment storage and rewrites its reference to the uploaded URL, which renders as a video player. A video reference must be alone in its paragraph. `gh pr create` takes `--attach` the same way. For a change without motion, attach a PNG (`page.screenshot()`) instead of a clip. Never commit clips to a branch of the repo.
+`gh` uploads each file to GitHub's attachment storage and rewrites its reference to the uploaded URL, which renders as a video player. A video reference must be alone in its paragraph. `gh pr create` takes `--attach` the same way. If `gh` refuses the upload, as it can for a contributor without write access, drag the file into the PR description on GitHub instead. For a change without motion, attach a PNG (`page.screenshot()`) instead of a clip. Never commit clips to a branch of the repo.
 
 ## 7. Clean up
 
