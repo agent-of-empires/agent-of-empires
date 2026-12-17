@@ -1,6 +1,6 @@
 // ACP WebSocket lifecycle: replay catch-up, backoff reconnect, liveness watchdog, and older-history paging.
 
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type Dispatch, type RefObject } from "react";
+import { useCallback, useEffect, useRef, useState, type Dispatch, type RefObject } from "react";
 import {
   emptyAcpState,
   type AcpFrame,
@@ -12,7 +12,7 @@ import {
 } from "../../lib/acpTypes";
 import { getOrCreateDeviceBindingSecret } from "../../lib/deviceBinding";
 import { getToken } from "../../lib/token";
-import { listen } from "../domEvents";
+import { hiddenLongEnough, listen } from "../domEvents";
 import { useLatestRef } from "../useLatestRef";
 import { useOnline } from "../useOnline";
 import { toActivityRows, transcriptDeltaAction, type Action } from "./reducer";
@@ -70,8 +70,6 @@ function closeQuietly(ws: WebSocket): void {
   }
 }
 
-const subscribeVisibility = (cb: () => void) => listen(cb, [document, "visibilitychange"], [window, "pageshow"]);
-
 export function acpSocketProtocols(): string[] {
   const token = getToken();
   let bindingSecret: string | null = null;
@@ -109,6 +107,9 @@ export function useAcpConnection(
   const loadingOlderRef = useRef(false);
   const olderAbortRef = useRef<AbortController | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  // True while a dial is replaying, before its socket exists.
+  const dialingRef = useRef(false);
+  const hiddenAtRef = useRef(0);
   const retryCountRef = useRef(0);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const connectRef = useRef<(() => void) | null>(null);
@@ -147,6 +148,7 @@ export function useAcpConnection(
   }, [clearRetryTimers]);
 
   const tryAutoReconnect = useCallback(() => {
+    if (dialingRef.current) return;
     const ready = wsRef.current?.readyState;
     if (ready === WebSocket.CONNECTING) return;
     // An OPEN socket only counts as alive while it keeps hearing from the server.
@@ -161,30 +163,31 @@ export function useAcpConnection(
     return () => clearInterval(id);
   }, [tryAutoReconnect]);
 
-  const visCounterRef = useRef(0);
-  const subscribeVisibilityCount = useCallback(
-    (cb: () => void) =>
-      subscribeVisibility(() => {
-        visCounterRef.current += 1;
-        cb();
-      }),
-    [],
-  );
-  const visCounter = useSyncExternalStore(
-    subscribeVisibilityCount,
-    () => visCounterRef.current,
-    () => 0,
-  );
   const isOnline = useOnline();
 
-  const isFirstVis = useRef(true);
   useEffect(() => {
-    if (isFirstVis.current) {
-      isFirstVis.current = false;
-      return;
-    }
-    tryAutoReconnect();
-  }, [visCounter, tryAutoReconnect]);
+    const onResume = () => {
+      if (document.visibilityState !== "visible") return;
+      const hiddenAt = hiddenAtRef.current;
+      hiddenAtRef.current = 0;
+      // A socket the browser still reports OPEN or CONNECTING can be dead after a suspend.
+      if (hiddenLongEnough(hiddenAt)) redial();
+      else tryAutoReconnect();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        hiddenAtRef.current = Date.now();
+        return;
+      }
+      onResume();
+    };
+    const stopVisibility = listen(onVisibility, [document, "visibilitychange"]);
+    const stopPageshow = listen(onResume, [window, "pageshow"]);
+    return () => {
+      stopVisibility();
+      stopPageshow();
+    };
+  }, [redial, tryAutoReconnect]);
 
   const prevOnlineRef = useRef(isOnline);
   useEffect(() => {
@@ -472,6 +475,7 @@ export function useAcpConnection(
       clearRetryTimers();
       dialGenRef.current += 1;
       clearRecovery();
+      dialingRef.current = true;
       if (wsRef.current) {
         closeQuietly(wsRef.current);
         wsRef.current = null;
@@ -497,6 +501,7 @@ export function useAcpConnection(
         clearTimeout(replayTimer);
         if (!isCurrentDial()) return;
         if (replay.delivered()) setReplayedWhileDown(true);
+        dialingRef.current = false;
         const protocol = window.location.protocol === "https:" ? "wss" : "ws";
         const url = `${protocol}://${window.location.host}/sessions/${encodeURIComponent(sessionId)}/acp/ws?since=${lastSeqRef.current}&protocol=${RUNTIME_PROTOCOL_VERSION}`;
         const ws = new WebSocket(url, acpSocketProtocols());
@@ -507,6 +512,7 @@ export function useAcpConnection(
           ws.onclose = null;
           closeQuietly(ws);
           wsRef.current = null;
+          dialingRef.current = false;
           setStatus("closed");
           scheduleReconnect();
         }, ACP_DIAL_TIMEOUT_MS);
@@ -580,6 +586,7 @@ export function useAcpConnection(
 
     return () => {
       cancelled = true;
+      dialingRef.current = false;
       clearTimeout(tailTimer);
       dialGenRef.current += 1;
       replayAbortRef.current?.abort();
