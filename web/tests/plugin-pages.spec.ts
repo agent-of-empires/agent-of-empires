@@ -322,6 +322,47 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(banner.getByRole("button", { name: /^(Board|Stats)$/ })).toHaveCount(0);
   });
 
+  test("a page whose setting is off is in no list, opens by its URL, and is listed again once the setting is on", async ({
+    page,
+  }) => {
+    const desk = { ...PAGE, title: "Desk", placement: "sidebar", hidden: true };
+    const other = { ...PAGE, id: "stats", title: "Stats", url: "/api/plugins/acme.kit/pages/stats" };
+    let pages = [desk, other];
+    await mockApis(page, []);
+    await page.route("**/api/plugins/ui-state", (r) => r.fulfill({ json: { entries: [], notifications: [], pages } }));
+    const anyDesk = page.getByRole("button", { name: "Desk", exact: true });
+    const anyStats = page.getByRole("button", { name: "Stats", exact: true });
+
+    await searchPalette(page, "acme.kit");
+    // The listed page first, so the hidden one's absence is not an early read.
+    await expect(page.getByRole("option", { name: /Stats/ })).toBeVisible();
+    await expect(page.getByRole("option", { name: /Desk/ })).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(anyStats).toBeVisible();
+    await expect(anyDesk).toHaveCount(0);
+
+    await page.goto("/plugins/acme.kit/board");
+    await expect(page.frameLocator("[data-testid=plugin-page-frame]").getByText("board fixture")).toBeVisible();
+    await expect(page.getByRole("banner").getByText("Desk", { exact: true })).toBeVisible();
+    await expect(page.getByRole("navigation", { name: "Sessions sidebar" })).toBeVisible();
+    await expect(anyDesk).toHaveCount(0);
+
+    pages = [{ ...desk, hidden: false }, other];
+    const row = page.getByRole("navigation", { name: "Sidebar actions" }).getByRole("button", { name: "Desk" });
+    await expect(row).toBeVisible();
+    await expect(row).toHaveAttribute("aria-current", "page");
+
+    pages = [desk, other];
+    await expect(row).toHaveCount(0);
+    await expect(page.getByTestId("plugin-page-frame")).toBeVisible();
+    // An open sidebar becomes the phone's pushed drawer, whose scrim covers its menu button.
+    await page.getByRole("banner").getByRole("button", { name: "Toggle sidebar" }).click();
+    await expect(page.getByRole("navigation", { name: "Sidebar actions" })).toBeHidden();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByTestId("topbar-menu").click();
+    await expect(page.getByRole("navigation", { name: "Plugin pages" }).getByRole("button")).toHaveText(["Stats"]);
+  });
+
   test("a wide deep link shows neither Back nor the page id while ui-state is pending or has failed", async ({
     page,
   }) => {

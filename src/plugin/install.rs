@@ -4604,6 +4604,7 @@ mod tests {
             deep_link: false,
             placement: None,
             split_view: false,
+            visible_when: None,
             lazy: false,
         }
     }

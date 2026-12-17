@@ -3176,4 +3176,90 @@ mod tests {
             "the refusal must name both agents: {refused}"
         );
     }
+
+    #[test]
+    fn resolve_repo_base_selectors_matches_name_or_path() {
+        let repos = vec![
+            PathBuf::from("/src/app"),
+            PathBuf::from("/src/api"),
+            PathBuf::from("/elsewhere/web"),
+        ];
+
+        // Directory name and full path both resolve, and whitespace is trimmed.
+        let out = resolve_repo_base_selectors(
+            &repos,
+            &[
+                ("api".to_string(), "epic/checkout".to_string()),
+                ("/elsewhere/web".to_string(), " develop ".to_string()),
+            ],
+        )
+        .expect("both selectors resolve");
+        assert_eq!(
+            out.get(&PathBuf::from("/src/api")).map(String::as_str),
+            Some("epic/checkout")
+        );
+        assert_eq!(
+            out.get(&PathBuf::from("/elsewhere/web"))
+                .map(String::as_str),
+            Some("develop")
+        );
+        assert!(!out.contains_key(&PathBuf::from("/src/app")));
+
+        // No pairs is the common case and must stay cheap and quiet.
+        assert!(resolve_repo_base_selectors(&repos, &[]).unwrap().is_empty());
+
+        let cases = [
+            // A typo would otherwise fork from the wrong base and only show up
+            // much later as a confusing diff.
+            (
+                vec![("nope".to_string(), "develop".to_string())],
+                "No repo named",
+            ),
+            // Empty base.
+            (
+                vec![("api".to_string(), "  ".to_string())],
+                "No base branch",
+            ),
+            // Same repo twice.
+            (
+                vec![
+                    ("api".to_string(), "develop".to_string()),
+                    ("/src/api".to_string(), "main".to_string()),
+                ],
+                "twice",
+            ),
+        ];
+        for (pairs, expected) in cases {
+            let err = resolve_repo_base_selectors(&repos, &pairs)
+                .expect_err("should reject")
+                .to_string();
+            assert!(err.contains(expected), "got: {err}");
+        }
+
+        // A selector matches on the leaf of whatever path it is given, so
+        // callers must pass repo roots. Handing it a subdirectory would make
+        // the documented selector (the repo's own name) fail to match, which
+        // is exactly what `aoe add` got wrong when it keyed by the launch path
+        // rather than `find_main_repo`'s result.
+        let subdir = vec![PathBuf::from("/src/api/crates/core")];
+        assert!(
+            resolve_repo_base_selectors(&subdir, &[("api".to_string(), "develop".to_string())])
+                .is_err(),
+            "a repo name must not resolve against a subdirectory path"
+        );
+        assert!(resolve_repo_base_selectors(
+            &subdir,
+            &[("core".to_string(), "develop".to_string())]
+        )
+        .is_ok());
+
+        // Two repos sharing a directory name are ambiguous by name. The
+        // workspace builder rejects that pair later anyway, but the base
+        // selector must not silently pick one.
+        let dupes = vec![PathBuf::from("/a/api"), PathBuf::from("/b/api")];
+        let err = resolve_repo_base_selectors(&dupes, &[("api".to_string(), "x".to_string())])
+            .expect_err("ambiguous name")
+            .to_string();
+        assert!(err.contains("ambiguous"), "got: {err}");
+    }
 }

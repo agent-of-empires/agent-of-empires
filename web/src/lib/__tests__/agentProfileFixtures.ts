@@ -16,6 +16,7 @@ export const CLAUDE_PROFILE = makeAgentProfile({
   todos: true,
   skills: true,
   legacy_mode_fallback: true,
+  mcp_title_separator: ": ",
   special_titles: {
     skill_names: ["skill", "claude-skill"],
     schedule_names: ["ScheduleWakeup", "CronCreate", "CronList", "CronDelete"],

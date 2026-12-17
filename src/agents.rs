@@ -328,9 +328,8 @@ pub struct ResolvedHookEvent {
     pub status: Option<HookStatus>,
     pub identity_field: Option<HookIdentityField>,
     pub waiting_tools: Vec<String>,
-    /// Binary of the agent whose config declares this event. The identity publisher carries it
-    /// so a nested agent of another kind cannot publish into the pane's sidecar, and Claude's
-    /// status writers use it to bind to the pane's `session_id`.
+    /// Binary of the agent whose config declares this event. The hooks carry it so they write only
+    /// in that agent's pane, and Claude's status writers also bind to the pane's `session_id`.
     pub publisher: Option<String>,
 }
 

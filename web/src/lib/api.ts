@@ -1043,6 +1043,7 @@ export interface PluginAgentProfile {
   skills?: boolean;
   subagent_tool_names?: string[];
   mcp_prefixes?: string[];
+  mcp_title_separator?: string | null;
   card_aliases?: Partial<Record<"execute" | "read" | "edit" | "delete" | "search" | "fetch" | "think", string[]>>;
   special_titles?: Partial<Record<"skill_names" | "schedule_names" | "harness_names" | "workflow_names", string[]>>;
   memory_path_regex?: string | null;
@@ -1360,6 +1361,8 @@ export interface PluginPage {
   placement?: "header" | "sidebar";
   /** The page's `openSession` opens a split view with that session. Absent on older daemons. */
   split_view?: boolean;
+  /** The page's `visible_when` setting is off: no list shows it, and its URL still opens it. Absent on older daemons. */
+  hidden?: boolean;
 }
 
 export interface PluginUiState {

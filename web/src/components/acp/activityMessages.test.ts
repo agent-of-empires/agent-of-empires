@@ -11,6 +11,7 @@ import {
   transcriptRowToActivity,
 } from "../../lib/acpTypes";
 import { profileFor } from "../../lib/__tests__/agentProfileFixtures";
+import { classifyMcp } from "../../lib/mcpClassify";
 import {
   activityToThreadMessages,
   clearFoldGeneration,
@@ -668,5 +669,20 @@ describe("tool output media", () => {
     ["only text that content repeats", [{ kind: "text", text: "Captured" }]],
   ])("leaves the result without an output key for %s", (_name, output) => {
     expect(resultOf("Captured", output)).not.toHaveProperty("output");
+  });
+});
+
+describe("question calls past the preview cap", () => {
+  it("carries the leading question of a cut preview so the title is not read as an MCP call", () => {
+    const full = JSON.stringify({ questions: [{ question: "Status: ready", options: ["x".repeat(64)] }] });
+    const card = (args_preview: string, name = "Status: ready"): ToolCall => {
+      const [part] = toolParts([toolStart("q1", { name, kind: "other", args_preview })]);
+      return { id: "q1", name, kind: "other", args_preview: part!.argsText!, started_at: AT };
+    };
+    const claude = profileFor("claude");
+    expect(classifyMcp(card(`${full.slice(0, 60)}…`), claude).isMcp).toBe(false);
+    expect(classifyMcp(card(full), claude).isMcp).toBe(false);
+    const nested = `{"metadata":{"question":"survey: ask"},"payload":"${"x".repeat(64)}…`;
+    expect(classifyMcp(card(nested, "survey: ask"), claude).isMcp).toBe(true);
   });
 });

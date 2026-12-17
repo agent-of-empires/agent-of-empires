@@ -670,6 +670,9 @@ pub struct UiContribution {
     /// `page` only: the page can show the session it opens in a split pane.
     #[serde(default, skip_serializing_if = "is_false")]
     pub split_view: bool,
+    /// `page` only: the plugin's own `bool` setting that, while off, keeps the page out of the dashboard's lists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_when: Option<String>,
     /// `pane` only: the worker pushes a stub and renders the content on `ui.pane.render`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub lazy: bool,
@@ -1140,8 +1143,8 @@ fn validate_agent_profile(
     check: &mut impl FnMut(bool, String),
 ) {
     use crate::agent_integration::{
-        AGENT_FREE_TEXT_LABELS_MAX, AGENT_FREE_TEXT_SELECTED_MAX, AGENT_PROFILE_LIST_MAX,
-        AGENT_PROFILE_REGEX_MAX, AGENT_PROFILE_STRING_MAX,
+        AGENT_FREE_TEXT_LABELS_MAX, AGENT_FREE_TEXT_SELECTED_MAX, AGENT_MCP_TITLE_SEPARATOR_MAX,
+        AGENT_PROFILE_LIST_MAX, AGENT_PROFILE_REGEX_MAX, AGENT_PROFILE_STRING_MAX,
     };
     const AGENT_PROFILE_REGEX_QUANTIFIER_MAX: usize = 2;
     let cards = &profile.card_aliases;
@@ -1168,6 +1171,23 @@ fn validate_agent_profile(
             format!(
                 "agent_integrations[{i}].profile.{field} must hold at most {AGENT_PROFILE_LIST_MAX} \
                  unique, nonempty printable strings of at most {AGENT_PROFILE_STRING_MAX} bytes"
+            ),
+        );
+    }
+    if let Some(separator) = &profile.mcp_title_separator {
+        let len = separator.chars().count();
+        check(
+            (1..=AGENT_MCP_TITLE_SEPARATOR_MAX).contains(&len)
+                && separator.chars().all(|c| {
+                    declaration_character_ok(c)
+                        && !c.is_alphanumeric()
+                        && !matches!(c, '_' | '-' | '.')
+                })
+                && !separator.chars().all(char::is_whitespace),
+            format!(
+                "agent_integrations[{i}].profile.mcp_title_separator must be \
+                 1..={AGENT_MCP_TITLE_SEPARATOR_MAX} printable characters, not all whitespace, \
+                 with no letter, digit, `_`, `-` or `.`"
             ),
         );
     }
@@ -2404,6 +2424,12 @@ impl PluginManifest {
                         "agent_integrations[{i}].profile.free_text_options requires api_version >= 38"
                     ),
                 );
+                check(
+                    self.api_version >= 49 || profile.mcp_title_separator.is_none(),
+                    format!(
+                        "agent_integrations[{i}].profile.mcp_title_separator requires api_version >= 49"
+                    ),
+                );
                 validate_agent_profile(i, profile, &mut check);
             }
             if let Some(acp) = &integration.acp {
@@ -2744,6 +2770,12 @@ impl PluginManifest {
                 "split_view requires api_version >= 43".into(),
             );
         }
+        if self.api_version < 50 {
+            check(
+                self.ui.iter().all(|u| u.visible_when.is_none()),
+                "visible_when requires api_version >= 50".into(),
+            );
+        }
         if let Some(suggestions) = &self.suggestions {
             check(
                 self.api_version >= 23,
@@ -2908,9 +2940,10 @@ impl PluginManifest {
                         && u.entry.is_none()
                         && !u.deep_link
                         && u.placement.is_none()
-                        && !u.split_view,
+                        && !u.split_view
+                        && u.visible_when.is_none(),
                     format!(
-                        "ui[{i}]: title, icon, entry, deep_link, placement and split_view are only valid on a page slot"
+                        "ui[{i}]: title, icon, entry, deep_link, placement, split_view and visible_when are only valid on a page slot"
                     ),
                 );
                 continue;
@@ -2919,6 +2952,16 @@ impl PluginManifest {
                 self.api_version >= 41 || u.placement != Some(PagePlacement::Sidebar),
                 format!("ui[{i}].placement = \"sidebar\" requires api_version >= 41"),
             );
+            if let Some(key) = &u.visible_when {
+                check(
+                    self.settings
+                        .iter()
+                        .filter(|s| &s.key == key)
+                        .map(|s| s.value_type)
+                        .eq([SettingType::Bool]),
+                    format!("ui[{i}].visible_when {key:?} must name a bool setting this plugin declares once"),
+                );
+            }
             // The id is a URL path segment of the page route.
             check(
                 u.id.bytes()
@@ -3438,6 +3481,51 @@ mod tests {
         ] {
             assert!(!deep_link_value_ok(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn page_visible_when_names_a_declared_bool_setting() {
+        const SETTINGS: &str = "\n[[settings]]\nkey = \"desk\"\ntype = \"bool\"\n\n\
+            [[settings]]\nkey = \"size\"\ntype = \"integer\"\n";
+        let ui = |api: u32, slot: &str, key: &str| {
+            let page = if slot == "page" {
+                "title = \"B\"\nentry = \"x.html\"\n"
+            } else {
+                ""
+            };
+            format!(
+                "{HEAD}{api}\n\n[[ui]]\nslot = \"{slot}\"\nid = \"b\"\n{page}visible_when = \"{key}\"\n{SETTINGS}"
+            )
+        };
+        let m = PluginManifest::from_toml_str(&ui(50, "page", "desk")).expect("parses");
+        assert_eq!(m.ui[0].visible_when.as_deref(), Some("desk"));
+        rejects(&[
+            (
+                "visible_when before api_version 50",
+                ui(49, "page", "desk"),
+                "visible_when requires api_version >= 50",
+            ),
+            (
+                "visible_when on another slot",
+                ui(50, "card", "desk"),
+                "only valid on a page slot",
+            ),
+            (
+                "an undeclared setting",
+                ui(50, "page", "nope"),
+                "visible_when \"nope\" must name a bool setting",
+            ),
+            (
+                "a setting of another type",
+                ui(50, "page", "size"),
+                "visible_when \"size\" must name a bool setting",
+            ),
+            (
+                "a setting declared twice",
+                ui(50, "page", "desk") + "\n[[settings]]\nkey = \"desk\"\ntype = \"string\"\n",
+                "visible_when \"desk\" must name a bool setting",
+            ),
+        ]);
     }
 
     #[test]

@@ -1214,6 +1214,9 @@ fn profile_consent_lines(profile: &AgentProfileDeclaration) -> Vec<String> {
             ));
         }
     }
+    if let Some(separator) = &profile.mcp_title_separator {
+        lines.push(format!("    mcp title separator: {}", quoted(separator)));
+    }
     if let Some(regex) = &profile.memory_path_regex {
         lines.push(format!(
             "    memory path regex (runs in the browser): {}",
@@ -4038,6 +4041,46 @@ api_version = 36
     }
 
     #[test]
+    fn consent_lines_disclose_the_declared_profile() {
+        let mut integration = AgentIntegrationContribution {
+            tool: "helper".into(),
+            command: Some("helper".into()),
+            ..Default::default()
+        };
+        let without = consent_lines("acme.helper", &integration);
+        assert!(!without.iter().any(|line| line.contains("profile")));
+
+        integration.profile = Some(AgentProfileDeclaration {
+            todos: true,
+            skills: true,
+            subagent_tool_names: vec!["Task".into()],
+            memory_path_regex: Some(r"/memory/.*\.md$".into()),
+            mcp_title_separator: Some(": ".into()),
+            free_text_options: Some(
+                aoe_plugin_api::agent_integration::AgentFreeTextOptionsDeclaration {
+                    selected: ">".into(),
+                    labels: vec!["No, and tell me".into(), r#"Say "stop""#.into()],
+                },
+            ),
+            ..Default::default()
+        });
+        let lines = consent_lines("acme.helper", &integration);
+        for expected in [
+            "  profile: todos, skills",
+            "    subagent tools: Task",
+            "    memory path regex (runs in the browser):",
+            r#"    mcp title separator: ": ""#,
+            r#"    free-text options (highlighted by ">"): "No, and tell me", "Say \"stop\"""#,
+        ] {
+            assert!(
+                lines.iter().any(|line| line.contains(expected)),
+                "{expected}: {lines:?}"
+            );
+        }
+        assert_eq!(&lines[..without.len()], &without[..]);
+    }
+
+    #[test]
     fn consent_names_a_replaced_bundled_agent_only_for_a_reserved_takeover() {
         use aoe_plugin_api::agent_integration::AgentLaunchDeclaration;
         let declaration = |tool: &str, launch: bool| AgentIntegrationContribution {
@@ -4573,7 +4616,7 @@ api_version = 36
 
     fn profile_manifest(id: &str, tool: &str, extra_profile: &str) -> String {
         format!(
-            "id = \"{id}\"\nname = \"Profiled\"\nversion = \"1.0.0\"\napi_version = 38\n\n\
+            "id = \"{id}\"\nname = \"Profiled\"\nversion = \"1.0.0\"\napi_version = 49\n\n\
              [[agent_integrations]]\ntool = \"{tool}\"\ncommand = \"{tool}-next\"\n\
              [agent_integrations.launch]\noneshot_flag = \"-p\"\n\
              [agent_integrations.profile]\n{extra_profile}"

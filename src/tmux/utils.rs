@@ -257,12 +257,8 @@ pub(crate) mod owned_probe_test_support {
     static SHARED_BEFORE_REMOVAL: std::sync::Mutex<
         Option<(String, String, SharedRemovalCallback)>,
     > = std::sync::Mutex::new(None);
-    type SharedProbeCallback = Box<dyn FnMut(&mut std::process::Output) + Send>;
-    static SHARED_OBSERVER: std::sync::Mutex<Option<(String, String, SharedProbeCallback)>> =
-        std::sync::Mutex::new(None);
     thread_local! {
         static OBSERVER: std::cell::RefCell<Option<Callback>> = const { std::cell::RefCell::new(None) };
-        static EXPIRE_REMOVAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static BEFORE_REMOVAL: std::cell::RefCell<Option<RemovalCallback>> = const { std::cell::RefCell::new(None) };
     }
     pub(crate) struct Observer;
@@ -280,28 +276,6 @@ pub(crate) mod owned_probe_test_support {
             OBSERVER.with(|slot| {
                 slot.borrow_mut().take();
             });
-            EXPIRE_REMOVAL.with(|slot| slot.set(false));
-        }
-    }
-    pub(crate) struct SharedObserver;
-    impl SharedObserver {
-        pub(crate) fn install(
-            expected: &crate::session::LegacyToolObservation,
-            callback: impl FnMut(&mut std::process::Output) + Send + 'static,
-        ) -> Self {
-            let mut slot = SHARED_OBSERVER.lock().unwrap();
-            assert!(slot.is_none());
-            *slot = Some((
-                expected.server.socket.clone(),
-                expected.identity.pane_id.clone(),
-                Box::new(callback),
-            ));
-            Self
-        }
-    }
-    impl Drop for SharedObserver {
-        fn drop(&mut self) {
-            SHARED_OBSERVER.lock().unwrap().take();
         }
     }
     pub(crate) struct BeforeRemoval;
@@ -369,25 +343,6 @@ pub(crate) mod owned_probe_test_support {
                 callback(output);
             }
         });
-        if let Some((socket, pane, callback)) = SHARED_OBSERVER.lock().unwrap().as_mut() {
-            if socket == &expected.server.socket && pane == &expected.identity.pane_id {
-                callback(output);
-            }
-        }
-    }
-    pub(crate) fn expire_removal() {
-        EXPIRE_REMOVAL.with(|slot| slot.set(true));
-    }
-    pub(super) fn removal_deadline(
-        default: crate::tmux::TmuxCommandDeadline,
-    ) -> crate::tmux::TmuxCommandDeadline {
-        EXPIRE_REMOVAL.with(|slot| {
-            if slot.get() {
-                crate::tmux::TmuxCommandDeadline::expiring_after_commands(0)
-            } else {
-                default
-            }
-        })
     }
 }
 
@@ -914,8 +869,6 @@ pub(crate) fn remove_owned_pane(
         &refusal,
     ]);
     let deadline = crate::tmux::TmuxCommandDeadline::new();
-    #[cfg(test)]
-    let deadline = owned_probe_test_support::removal_deadline(deadline);
     #[cfg(test)]
     owned_probe_test_support::before_removal(expected);
     let output = deadline.run(&mut command)?;
