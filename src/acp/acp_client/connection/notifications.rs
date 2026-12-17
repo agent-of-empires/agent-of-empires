@@ -115,6 +115,8 @@ pub(super) struct Shared {
     /// Children the load replayed, in order, merged into `subagents` and
     /// published once when the load replies.
     pub(super) replayed_children: std::sync::Mutex<Vec<String>>,
+    /// Children the log holds; a replay or post-load state leaves them as logged.
+    pub(super) logged_subagents: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Background children whose card waits for their final answer; see
     /// `subagents.rs`.
     pub(super) background_reports: std::sync::Mutex<HashMap<String, BackgroundReport>>,
@@ -190,6 +192,7 @@ impl Shared {
             tool_context_cache: Arc::new(std::sync::Mutex::new(ToolCallContextCache::default())),
             subagents: Default::default(),
             replayed_children: Default::default(),
+            logged_subagents: Default::default(),
             background_reports: Default::default(),
             subagent_activity_at: AtomicI64::new(0),
             subagent_seen: Default::default(),

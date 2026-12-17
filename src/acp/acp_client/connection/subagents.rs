@@ -204,16 +204,24 @@ impl Shared {
         self.finish_background_report(&child).await;
     }
 
-    /// Until the first prompt a subagent update only rebuilds the roster: no
-    /// watchdog, turn or background report. While the load replays, each
-    /// child's updates merge silently, and a frame without a state is ignored.
-    /// After the load replies the adapter's own state is published as sent.
+    /// Until the first prompt a subagent update only adds a child the log
+    /// lacks: no watchdog, turn or background report. While the load replays,
+    /// each child's updates merge silently, and a frame without a state is
+    /// ignored. After the load replies the adapter's own state is published.
     pub(super) async fn handle_suppressed_subagent_update(
         &self,
         parent: SessionId,
         update: SubagentUpdate,
     ) {
         let child = update.session_id.clone();
+        if self
+            .logged_subagents
+            .lock()
+            .expect("logged subagents mutex poisoned")
+            .contains(child.0.as_ref())
+        {
+            return;
+        }
         if !self.aoe.is_loading_history() {
             self.subagent_seen
                 .lock()
@@ -259,8 +267,9 @@ impl Shared {
         }
     }
 
-    /// Publish each replayed child once, in order. A child that is still
-    /// working died with the old adapter, so it is never running or cancellable.
+    /// Publish each replayed child once, in order, and count it as logged. A
+    /// child that is still working died with the old adapter, so it is never
+    /// running or cancellable.
     pub(super) async fn publish_replayed_subagents(&self) {
         let replayed = std::mem::take(
             &mut *self
@@ -268,6 +277,10 @@ impl Shared {
                 .lock()
                 .expect("replayed children mutex poisoned"),
         );
+        self.logged_subagents
+            .lock()
+            .expect("logged subagents mutex poisoned")
+            .extend(replayed.iter().cloned());
         for id in replayed {
             let subagent = {
                 let mut subagents = self.subagents.lock().expect("subagents mutex poisoned");
@@ -659,11 +672,11 @@ mod tests {
         all
     }
 
-    /// A `session/load` replays every past child. Each is published once, when
-    /// the load replies: a finished child as it ended, one still working
-    /// clamped to cancelled. Nothing is armed, and a later child stays live.
+    /// A `session/load` replays every past child, then re-sends its state. A
+    /// child the log holds stays as logged: nothing is published or armed, but
+    /// it still routes.
     #[tokio::test]
-    async fn load_replay_restores_children_without_running_state() {
+    async fn load_replay_leaves_a_logged_child_as_logged() {
         let ingress = Arc::new(SessionIngress::new(Some("root".to_string().into())));
         let (event_tx, events) = mpsc::channel(16);
         let (lifecycle_tx, mut lifecycle) = mpsc::channel(16);
@@ -683,76 +696,73 @@ mod tests {
         shared
             .suppress_history_replay
             .store(true, Ordering::Relaxed);
+        shared
+            .logged_subagents
+            .lock()
+            .unwrap()
+            .insert("child".into());
         shared.aoe.set_loading_history(true);
         for frame in [
             serde_json::to_value(announce("root", "running")).unwrap(),
             delegation("tool-1", "child", "find the bug"),
             serde_json::json!({
-                "sessionId": "root",
-                "update": { "sessionUpdate": "subagent_update", "sessionId": "child" },
-            }),
-            serde_json::json!({
                 "sessionId": "child",
                 "update": { "sessionUpdate": "tool_call", "toolCallId": "child-tool",
                             "title": "Read", "kind": "read", "status": "completed" },
             }),
-            serde_json::json!({
-                "sessionId": "root",
-                "update": { "sessionUpdate": "subagent_update", "sessionId": "child",
-                            "state": { "state": "idle", "stopReason": "end_turn" } },
-            }),
-            serde_json::json!({
-                "sessionId": "root",
-                "update": { "sessionUpdate": "subagent_update", "sessionId": "c2",
-                            "state": { "state": "running" } },
-            }),
+            subagent_state("child", "idle"),
         ] {
             feed(&ingress, &shared, frame).await;
         }
         shared.publish_replayed_subagents().await;
+        shared.aoe.set_loading_history(false);
+        feed(&ingress, &shared, subagent_state("child", "idle")).await;
 
         assert!(ingress.child_route(&"child".to_string().into()).is_some());
         assert!(!shared.has_active_subagent());
         assert!(lifecycle.try_recv().is_err());
-        // After the load replies, the adapter's own state is published as sent.
-        shared.aoe.set_loading_history(false);
-        feed(
-            &ingress,
-            &shared,
-            serde_json::json!({
-                "sessionId": "root",
-                "update": { "sessionUpdate": "subagent_update", "sessionId": "live",
-                            "state": { "state": "running" }, "capabilities": { "cancel": {} } },
-            }),
-        )
-        .await;
-        shared.expire_silent_subagents(now_ms()).await;
         let events = drain_all(shared, events).await;
-        let rows: Vec<_> = events
-            .iter()
-            .filter_map(|event| match event {
-                Event::SubagentUpdated { subagent, .. } => Some((
-                    subagent.state,
-                    subagent.stop_reason.as_deref(),
-                    subagent.cancel_capable,
-                )),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            rows,
-            [
-                (SubagentState::Idle, Some("end_turn"), false),
-                (SubagentState::Idle, Some("cancelled"), false),
-                (SubagentState::Running, None, true),
-            ]
-        );
+        assert!(events.is_empty(), "{events:?}");
         // The replayed idle state still frees the route at the cap.
         for i in 0..MAX_CHILDREN - 1 {
             route_only(&ingress, subagent_state(&format!("r{i}"), "running")).await;
         }
         route_only(&ingress, subagent_state("new", "running")).await;
         assert!(ingress.child_route(&"child".to_string().into()).is_none());
+    }
+
+    /// A replayed child the log lacks is published once, when the load
+    /// replies; one still working is clamped to cancelled.
+    #[tokio::test]
+    async fn load_replay_adds_a_child_the_log_lacks_once() {
+        let (ingress, shared, events) = harness();
+        shared
+            .suppress_history_replay
+            .store(true, Ordering::Relaxed);
+        shared.aoe.set_loading_history(true);
+        for (child, state) in [("c2", "running"), ("c2", "idle"), ("c3", "running")] {
+            feed(&ingress, &shared, subagent_state(child, state)).await;
+        }
+        shared.publish_replayed_subagents().await;
+        shared.aoe.set_loading_history(false);
+        feed(&ingress, &shared, subagent_state("c2", "idle")).await;
+        let rows: Vec<_> = drain_all(shared, events)
+            .await
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::SubagentUpdated { subagent, .. } => {
+                    Some((subagent.session_id, subagent.state, subagent.stop_reason))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("c2".into(), SubagentState::Idle, None),
+                ("c3".into(), SubagentState::Idle, Some("cancelled".into())),
+            ]
+        );
     }
 
     /// A failed load drops the children it replayed: none can block a reset or

@@ -724,6 +724,7 @@ impl AcpClient {
                 seed_history_replay: config.seed_history_replay,
                 fork_from: config.fork_from.clone(),
                 prior_conversation: config.prior_conversation,
+                logged_subagents: config.logged_subagents.clone(),
             },
             session_id: session_id.clone(),
             cwd: config.cwd.clone(),

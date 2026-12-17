@@ -264,6 +264,7 @@ async fn spawn_agent(port: u16, cwd: PathBuf) -> AcpClient {
         fork_from: None,
         seed_history_replay: false,
         prior_conversation: false,
+        logged_subagents: Default::default(),
         generation: 0,
         artifact_dir: None,
         proxy: None,

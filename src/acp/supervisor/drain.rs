@@ -420,7 +420,6 @@ impl<S: BroadcastSink> Drain<S> {
         let mut end = StreamEnd::default();
         let mut rate_limit_write = None;
         let mut established = false;
-        let mut first_seen_children = std::collections::HashSet::new();
         let retirement = lease.retirement();
         loop {
             let _received = retirement.drain_event.lock().await;
@@ -497,18 +496,6 @@ impl<S: BroadcastSink> Drain<S> {
                         }
                         return (end, rate_limit_write);
                     }
-                }
-            }
-            // The load's restored children precede the assignment; the log may already hold them.
-            // Only a child's first update: a later one would be compared with a
-            // disk row that earlier queued writes have not replaced yet.
-            if let (false, Event::SubagentUpdated { subagent, .. }) = (established, &event) {
-                if first_seen_children.insert(subagent.session_id.clone())
-                    && self
-                        .sink
-                        .subagent_update_is_redundant(&self.session_id, subagent)
-                {
-                    continue;
                 }
             }
             match self.publish_owned(lease, &mut event).await {
@@ -1233,6 +1220,7 @@ impl<S: BroadcastSink> Drain<S> {
         if let Some((wrapper, base)) = &config.wrapper_substitution {
             log_wrapper_substitution(session_id, &config.tool, wrapper, base);
         }
+        config.logged_subagents = self.sink.logged_subagent_ids(session_id);
         // Like spawn_inner, keep the cooperative handshake result so a
         // concurrent permanent stop can retire its adapter-side session.
         let mut launched = (self.launcher)(config.clone(), AcpSessionId(session_id.clone())).await;

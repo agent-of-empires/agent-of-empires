@@ -320,7 +320,13 @@ pub(super) async fn establish(
             seed_history_replay,
             fork_from,
             prior_conversation,
+            logged_subagents,
         } => {
+            *session
+                .shared
+                .logged_subagents
+                .lock()
+                .expect("logged subagents mutex poisoned") = logged_subagents;
             let fork_capable = init.agent_capabilities.session_capabilities.fork.is_some();
             session
                 .fresh(
