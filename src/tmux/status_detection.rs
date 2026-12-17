@@ -2924,8 +2924,21 @@ Allow once
                 "setup_screen",
                 Status::Waiting,
             ),
+            (
+                CLAUDE_LOGIN_SETUP
+                    .replace("\u{276f} 1.", "  1.")
+                    .replace("  2.", "\u{276f} 2."),
+                "setup_screen",
+                Status::Waiting,
+            ),
             (question.to_string(), "approval_prompt", Status::Waiting),
             (CLAUDE_CONFIG_PICKER.to_string(), "no_rule", Status::Idle),
+            // A whole login menu left in the capture above a later picker.
+            (
+                format!("{CLAUDE_LOGIN_SETUP}\n{CLAUDE_CONFIG_PICKER}"),
+                "no_rule",
+                Status::Idle,
+            ),
             (
                 format!("{quoted}\n{CLAUDE_CONFIG_PICKER}"),
                 "no_rule",
