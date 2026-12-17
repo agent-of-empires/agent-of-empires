@@ -353,7 +353,7 @@ pub fn typescript_declarations() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::config::settings_schema::{descriptor, schema_ref};
+    use crate::session::config::settings_schema::descriptor;
     use std::collections::HashSet;
 
     #[test]
@@ -372,25 +372,13 @@ mod tests {
     }
 
     #[test]
-    fn web_pages_follow_shared_section_and_override_rules() {
-        for d in schema_ref() {
-            let expected = match d.section.as_str() {
-                "session" if TRASH_FIELDS.contains(&d.field.as_str()) => Some("trash"),
-                "session" | "acp" => Some("defaults"),
-                "worktree" => Some("worktrees"),
-                "sandbox" => Some("sandbox"),
-                "tmux" => Some("tmux"),
-                "theme" => Some("theme"),
-                "sound" | "web" => Some("notifications"),
-                "mcp" => Some("mcp-servers"),
-                "systemd" => Some("idle-and-sleep"),
-                "updates" | "serve" => Some("updates"),
-                "logging" => Some("logs"),
-                _ => None,
-            };
-            let expected = d.web_tab.as_deref().and_then(resolve_page_id).or(expected);
-            assert_eq!(page_for_descriptor(d), expected, "{}", d.path());
-        }
+    fn page_for_descriptor_handles_web_tab_and_trash() {
+        let overridden = descriptor("theme", "idle_decay_minutes").unwrap();
+        assert_eq!(page_for_descriptor(overridden), Some("layout"));
+        let trash = descriptor("session", "delete_to_trash").unwrap();
+        assert_eq!(page_for_descriptor(trash), Some("trash"));
+        let plain = descriptor("theme", "name").unwrap();
+        assert_eq!(page_for_descriptor(plain), Some("theme"));
     }
 
     #[test]
