@@ -143,4 +143,11 @@ describe("fromInline resumed background child", () => {
     expect(record.status).toBe("failed");
     expect(record.error).toBe("boom");
   });
+
+  it("still follows a running roster when the launch call was stopped", () => {
+    const stopped: ActivityRow = { id: "s", kind: "tool_stopped", text: "", at: "2026-01-01T00:01:00Z" };
+    const record = fromInline(launch, stopped, [], roster());
+    expect(record.status).toBe("running");
+    expect(record.earlierReport).toBeUndefined();
+  });
 });

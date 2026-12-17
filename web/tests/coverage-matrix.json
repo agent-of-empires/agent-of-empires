@@ -4477,7 +4477,11 @@
       "id": "acp.composer-queue-recall",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/acp/composerInput.test.ts", "src/components/acp/Composer.test.tsx"],
+      "specs": [
+        "src/components/acp/recallNav.test.ts",
+        "src/components/acp/composerInput.test.ts",
+        "src/components/acp/Composer.test.tsx"
+      ],
       "components": [
         "web/src/components/acp/Composer.tsx",
         "web/src/components/WorkspaceSidebar.tsx",
@@ -6186,7 +6190,7 @@
       "id": "acp.story.queue-recall-arrow",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/acp/Composer.test.tsx"],
+      "specs": ["src/components/acp/recallNav.test.ts", "src/components/acp/Composer.test.tsx"],
       "components": [
         "web/src/components/acp/Composer.tsx",
         "web/src/components/acp/StructuredView.tsx",
