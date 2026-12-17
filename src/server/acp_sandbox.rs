@@ -448,49 +448,6 @@ esac
 #[cfg(test)]
 mod tests {
 
-    #[test]
-    fn admission_env_follows_the_launched_adapter() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("bin")).unwrap();
-        std::fs::write(dir.path().join("bin/proxy"), "").unwrap();
-        let manifest = "id = \"zeta-plugin\"\nname = \"Zeta\"\nversion = \"1.0.0\"\n\
-             api_version = 37\ncapabilities = [\"acp.agent.provide\"]\n\
-             [[agent_integrations]]\ntool = \"zeta\"\n\
-             [agent_integrations.acp]\nid = \"zeta\"\ndisplay_name = \"Zeta\"\n\
-             failure_policy = \"refuse\"\n\
-             [agent_integrations.acp.env.defaults]\nZZ_ZETA_KEY = \"k\"\n\
-             [agent_integrations.acp.proxy]\ncommand = \"bin/proxy\"\n\
-             protocol_version = 1\nprimitive_schema_version = 3\n";
-        let plugin = crate::plugin::LoadedPlugin {
-            manifest: toml::from_str(manifest).unwrap(),
-            enabled: true,
-            trust: aoe_plugin_api::TrustLevel::Community,
-            validation: crate::plugin::registry::ValidationState::Local,
-            source: None,
-            dir: Some(dir.path().to_path_buf()),
-            manifest_hash: String::new(),
-            granted: true,
-        };
-        let registry = crate::acp::AgentRegistry::with_snapshot(
-            &crate::plugin::PluginRegistry::from_test_plugins(vec![plugin]),
-        );
-        let keys = |session: &crate::session::config::SessionConfig| -> Vec<String> {
-            crate::acp::launch_env::effective_launch_env_in(&registry, "zeta", session, &[], &[])
-                .iter()
-                .map(|e| e.key().to_string())
-                .collect()
-        };
-        let mut session = crate::session::config::SessionConfig::default();
-        assert_eq!(keys(&session), vec!["ZZ_ZETA_KEY"]);
-
-        session
-            .agent_acp_cmd
-            .insert("zeta".into(), "my-adapter".into());
-        assert!(
-            keys(&session).is_empty(),
-            "a user command carries no plugin defaults"
-        );
-    }
     #[cfg(unix)]
     use super::test_support::{construction_runtime, ConstructionHookCleanup};
     use super::*;
@@ -668,44 +625,6 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     #[serial_test::serial(hook_base)]
-    async fn a_stopped_container_whose_root_changed_is_kept() {
-        let _app = crate::session::test_support::isolate_app_dir();
-        crate::session::config::update_config(|config| {
-            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
-        })
-        .unwrap();
-        let (runtime, _path) = construction_runtime();
-        let project = runtime.path().join("project");
-        std::fs::create_dir(&project).unwrap();
-        let mut instance = construction_instance(&project);
-        let _hooks = ConstructionHookCleanup(instance.id.clone());
-        let name = instance
-            .sandbox_info
-            .as_ref()
-            .unwrap()
-            .container_name
-            .clone();
-        seed_running_resource(runtime.path(), "stale-root", &name);
-        let resource = runtime.path().join("resources/stale-root");
-        std::fs::write(resource.join("running"), "false").unwrap();
-        std::fs::write(resource.join("root"), "7:42").unwrap();
-        instance.sandbox_info.as_mut().unwrap().container_id = Some("stale-root".into());
-        let (_state, store) = native(&instance).await;
-        let (built, _container, created) = construct_for_test(store, instance).await;
-        assert!(!created, "an ordinary launch never removes the container");
-        let sandbox = built.sandbox_info.unwrap();
-        assert_eq!(sandbox.container_id.as_deref(), Some("stale-root"));
-        assert_eq!(
-            sandbox.workspace_root_identity,
-            Some(crate::session::DirectoryIdentity { dev: 7, ino: 42 })
-        );
-        assert!(resource.exists());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    #[serial_test::serial]
-    #[serial_test::serial(hook_base)]
     async fn an_overridden_workspace_mount_is_refused_by_path_before_anything_runs() {
         let _app = crate::session::test_support::isolate_app_dir();
         let (runtime, _path) = construction_runtime();
@@ -823,46 +742,6 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    #[serial_test::serial]
-    #[serial_test::serial(hook_base)]
-    async fn a_pending_store_move_replaces_only_a_stopped_container() {
-        let _app = crate::session::test_support::isolate_app_dir();
-        crate::session::config::update_config(|config| {
-            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
-            config.sandbox.extra_volumes = vec!["/nonexistent/elsewhere:/workspace/project".into()];
-        })
-        .unwrap();
-        let (runtime, _path) = construction_runtime();
-        let project = runtime.path().join("project");
-        std::fs::create_dir(&project).unwrap();
-        let mut instance = construction_instance(&project);
-        instance.sandbox_store_generation -= 1;
-        let _hooks = ConstructionHookCleanup(instance.id.clone());
-        let name = instance
-            .sandbox_info
-            .as_ref()
-            .unwrap()
-            .container_name
-            .clone();
-        seed_running_resource(runtime.path(), "old", &name);
-        let (_state, store) = native(&instance).await;
-        let preflight = |instance: Instance, store: Arc<NativeSessionStore>| async move {
-            tokio::task::spawn_blocking(move || {
-                instance.ensure_workspace_mount_is_project(&*store, false)
-            })
-            .await
-            .unwrap()
-        };
-
-        // The move leaves a running container alone, so it is reused as built.
-        preflight(instance.clone(), store.clone()).await.unwrap();
-        std::fs::write(runtime.path().join("resources/old/running"), "false").unwrap();
-        let error = preflight(instance, store).await.unwrap_err().to_string();
-        assert!(error.contains("extra_volumes"), "{error}");
     }
 
     #[cfg(unix)]

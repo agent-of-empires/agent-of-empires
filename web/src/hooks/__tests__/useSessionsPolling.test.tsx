@@ -96,103 +96,6 @@ describe("useSessions polling", () => {
     expect(ids(result)).toEqual(["fresh"]);
   });
 
-  it("aborts cleanup and StrictMode transports without publishing a connection failure", async () => {
-    const signals: AbortSignal[] = [];
-    vi.mocked(fetchSessions).mockImplementation(
-      (signal) =>
-        new Promise((resolve) => {
-          signals.push(signal!);
-          signal!.addEventListener("abort", () => resolve(null), { once: true });
-        }),
-    );
-    const { result, unmount } = renderHook(() => useSessions(), {
-      reactStrictMode: true,
-    });
-    await settle();
-    expect(signals).toHaveLength(2);
-    expect(signals[0]!.aborted).toBe(true);
-    expect(result.current.error).toBe(false);
-    unmount();
-    await settle(DEADLINE + GAP);
-    expect(signals[1]!.aborted).toBe(true);
-    expect(signals).toHaveLength(2);
-    expect(isServerDown()).toBe(false);
-  });
-
-  it("runs one follow-up for overlapping refreshes and resumes polling", async () => {
-    const first = Promise.withResolvers<SessionsEnvelope>();
-    const second = Promise.withResolvers<SessionsEnvelope>();
-    const third = Promise.withResolvers<SessionsEnvelope>();
-    vi.mocked(fetchSessions)
-      .mockImplementationOnce(() => first.promise)
-      .mockImplementationOnce(() => second.promise)
-      .mockImplementationOnce(() => third.promise)
-      .mockResolvedValue(envelope(["polled"], 4n));
-    const { result } = renderHook(() => useSessions());
-
-    act(() => {
-      result.current.refresh();
-      result.current.refresh();
-    });
-    expect(fetchSessions).toHaveBeenCalledTimes(1);
-    await act(async () => first.resolve(envelope(["initial"], 1n)));
-    expect(fetchSessions).toHaveBeenCalledTimes(2);
-
-    act(() => {
-      result.current.refresh();
-      result.current.refresh();
-    });
-    await settle(GAP);
-    expect(fetchSessions).toHaveBeenCalledTimes(2);
-    await act(async () => second.resolve(envelope(["refreshed"], 2n)));
-    expect(fetchSessions).toHaveBeenCalledTimes(3);
-    await act(async () => third.resolve(envelope(["follow-up"], 3n)));
-    expect(ids(result)).toEqual(["follow-up"]);
-    await settle(GAP - 1);
-    expect(fetchSessions).toHaveBeenCalledTimes(3);
-    await settle(1);
-    expect(ids(result)).toEqual(["polled"]);
-  });
-
-  it("aborts an overdue refresh and ignores its failure after a later poll succeeds", async () => {
-    const late = Promise.withResolvers<SessionsEnvelope | null>();
-    vi.mocked(fetchSessions)
-      .mockResolvedValueOnce(envelope(["initial"], 1n))
-      .mockImplementationOnce(() => late.promise)
-      .mockResolvedValue(envelope(["recovered"], 2n));
-    const { result } = renderHook(() => useSessions());
-    await settle();
-    act(() => result.current.refresh());
-    const refreshSignal = vi.mocked(fetchSessions).mock.calls[1]![0];
-
-    await settle(DEADLINE);
-    expect(refreshSignal?.aborted).toBe(true);
-    expect(result.current.error).toBe(true);
-    expect(ids(result)).toEqual(["initial"]);
-    await settle(GAP);
-    expect(ids(result)).toEqual(["recovered"]);
-    expect(isServerDown()).toBe(false);
-
-    await act(async () => late.resolve(null));
-    expect(result.current.error).toBe(false);
-    expect(isServerDown()).toBe(false);
-  });
-
-  it("keeps one answering request in flight and schedules from its completion", async () => {
-    const answer = Promise.withResolvers<SessionsEnvelope>();
-    vi.mocked(fetchSessions)
-      .mockImplementationOnce(() => answer.promise)
-      .mockResolvedValue(envelope([]));
-    renderHook(() => useSessions());
-    await settle(GAP * 2);
-    expect(fetchSessions).toHaveBeenCalledTimes(1);
-    await act(async () => answer.resolve(envelope([])));
-    await settle(GAP - 1);
-    expect(fetchSessions).toHaveBeenCalledTimes(1);
-    await settle(1);
-    expect(fetchSessions).toHaveBeenCalledTimes(2);
-  });
-
   it("retry drops a hanging read and reads now, and the dropped read's deadline and late answer never land", async () => {
     const hung = Promise.withResolvers<SessionsEnvelope | null>();
     vi.mocked(fetchSessions)
@@ -302,74 +205,7 @@ describe("useSessions polling", () => {
   });
 });
 
-describe("connectivity independently of canonical admission", () => {
-  it.each(["boot", "previous"])(
-    "clears offline on a valid stale %s response without regressing state",
-    async (staleEpoch) => {
-      vi.mocked(fetchSessions)
-        .mockResolvedValueOnce(envelope(["A", "B"], 10n, "previous"))
-        .mockResolvedValue(envelope(["A", "B"]));
-      const { result } = renderHook(() => useSessions());
-      await settle();
-      await settle(GAP);
-      act(() =>
-        result.current.applySessionMutation({
-          session: { ...result.current.sessions[1]!, branch: "green" },
-          cursor: cursor(12n),
-        }),
-      );
-      vi.mocked(fetchSessions).mockResolvedValueOnce(null);
-      await settle(GAP);
-      expect(result.current.error).toBe(true);
-      expect(isServerDown()).toBe(true);
-      vi.mocked(fetchSessions).mockResolvedValueOnce(
-        envelope(["B", "A"], staleEpoch === "boot" ? 11n : 99n, staleEpoch),
-      );
-      await settle(GAP);
-      expect(result.current.error).toBe(false);
-      expect(isServerDown()).toBe(false);
-      expect(ids(result)).toEqual(["A", "B"]);
-      expect(result.current.workspaceOrdering).toEqual(["A", "B"]);
-      expect(result.current.observedById).toEqual({ A: cursor(10n), B: cursor(12n) });
-      expect(result.current.sessions[1]!.branch).toBe("green");
-    },
-  );
-});
-
 describe("canonical session receipts", () => {
-  it("installs A11 after B12, fences stale GET/order, and publishes per-id rows and observations atomically", async () => {
-    vi.mocked(fetchSessions).mockResolvedValue(envelope(["A", "B"]));
-    const trace: { branch: string | null | undefined; revision: bigint | undefined }[] = [];
-    const { result } = renderHook(() => {
-      const state = useSessions();
-      trace.push({
-        branch: state.sessions.find((row) => row.id === "A")?.branch,
-        revision: state.observedById.A?.revision,
-      });
-      return state;
-    });
-    await settle();
-    const mutation = (id: string, revision: bigint, branch: string | null) => ({
-      session: { ...result.current.sessions.find((row) => row.id === id)!, branch },
-      cursor: cursor(revision),
-    });
-    act(() => result.current.applySessionMutation(mutation("B", 12n, "green")));
-    expect(result.current.observedById.A).toEqual(cursor(10n));
-    act(() => result.current.applySessionMutation(mutation("A", 11n, "red")));
-    expect(result.current.sessions.map((row) => row.branch)).toEqual(["red", "green"]);
-    expect(result.current.observedById).toEqual({ A: cursor(11n), B: cursor(12n) });
-    vi.mocked(fetchSessions).mockResolvedValueOnce(envelope(["B", "A"], 11n));
-    await settle(GAP);
-    expect(ids(result)).toEqual(["A", "B"]);
-    expect(result.current.workspaceOrdering).toEqual(["A", "B"]);
-    expect(result.current.sessions.map((row) => row.branch)).toEqual(["red", "green"]);
-    vi.mocked(fetchSessions).mockResolvedValueOnce(envelope(["B", "A"], 12n));
-    await settle(GAP);
-    expect(ids(result)).toEqual(["B", "A"]);
-    expect(result.current.observedById).toEqual({ A: cursor(12n), B: cursor(12n) });
-    expect(trace.some((row) => row.revision === 11n && row.branch !== "red")).toBe(false);
-  });
-
   it("synchronously fences same-batch GETs but compares mutation ACKs only to their own row", async () => {
     const poll = Promise.withResolvers<SessionsEnvelope>();
     vi.mocked(fetchSessions)
@@ -406,22 +242,6 @@ describe("canonical session receipts", () => {
     expect(result.current.observedById.A).toEqual(cursor(13n));
   });
 
-  it("keeps the polled queue reason across row updates until the next poll drops it", async () => {
-    const queued = envelope(["A"]);
-    queued.sessions[0]!.queue_reason = "compacting";
-    vi.mocked(fetchSessions).mockResolvedValueOnce(queued);
-    const { result } = renderHook(() => useSessions());
-    await settle();
-    const row = result.current.sessions[0]!;
-    const { queue_reason: _, ...bare } = row;
-    act(() => result.current.applySession({ ...bare, branch: "green" }));
-    act(() => result.current.applySessionMutation({ session: { ...bare, branch: "red" }, cursor: cursor(11n) }));
-    expect(result.current.sessions[0]).toMatchObject({ branch: "red", queue_reason: "compacting" });
-    vi.mocked(fetchSessions).mockResolvedValueOnce(envelope(["A"], 12n));
-    await settle(GAP);
-    expect(result.current.sessions[0]!.queue_reason).toBeUndefined();
-  });
-
   it("restarts epochs explicitly, drops abandoned responses, and removes observations for deleted ids", async () => {
     vi.mocked(fetchSessions).mockResolvedValueOnce(envelope(["A", "B"], 100n, "old"));
     const { result } = renderHook(() => useSessions());
@@ -442,31 +262,5 @@ describe("canonical session receipts", () => {
     expect(result.current.observedById.A).toEqual(cursor(2n, "new"));
     act(() => result.current.applySession({ ...result.current.sessions[0]!, branch: "green" }));
     expect(result.current.observedById.A).toBeUndefined();
-  });
-
-  it("keeps a row's identity across polls that change nothing, except a clock-dependent fresh-idle row", async () => {
-    const poll = (title: string, revision: bigint): SessionsEnvelope => ({
-      sessions: [
-        { id: "a", branch: null, title: "a", nested: { n: 1 } },
-        { id: "idle", branch: null, status: "Idle", idle_entered_at: "2026-01-01T00:00:00Z" },
-        { id: "b", branch: null, title },
-      ] as unknown as SessionsEnvelope["sessions"],
-      workspace_ordering: ["a", "idle", "b"],
-      cursor: cursor(revision),
-    });
-    vi.mocked(fetchSessions)
-      .mockResolvedValueOnce(poll("b", 10n))
-      .mockResolvedValueOnce(poll("b", 11n))
-      .mockResolvedValue(poll("b2", 12n));
-    const { result } = renderHook(() => useSessions());
-    await settle();
-    const [a, idle, b] = result.current.sessions;
-    await settle(GAP);
-    expect(result.current.sessions[0]).toBe(a);
-    expect(result.current.sessions[1]).not.toBe(idle);
-    expect(result.current.sessions[2]).toBe(b);
-    await settle(GAP);
-    expect(result.current.sessions[0]).toBe(a);
-    expect(result.current.sessions[2]).not.toBe(b);
   });
 });

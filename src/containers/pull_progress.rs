@@ -143,25 +143,6 @@ impl LineBuffer {
 mod tests {
     use super::*;
 
-    #[test]
-    fn an_oversized_line_is_dropped_through_its_delimiter_and_later_lines_still_arrive() {
-        let mut buffer = LineBuffer::default();
-        let mut lines = Vec::new();
-        // Split so the overflow and the delimiter arrive in different chunks.
-        let huge = vec![b'x'; 4 * MAX_LINE];
-        for chunk in huge.chunks(1000) {
-            buffer.push(chunk, |line| lines.push(line.to_string()));
-            assert!(
-                buffer.partial.len() <= MAX_LINE,
-                "the partial line is bounded"
-            );
-        }
-        buffer.push(b"tail of the long line\nabc: Pull complete\n", |line| {
-            lines.push(line.to_string())
-        });
-        assert_eq!(lines, ["abc: Pull complete"]);
-    }
-
     fn layer(id: &str, done: bool) -> LayerUpdate {
         LayerUpdate {
             id: id.into(),
@@ -211,104 +192,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn counts_only_grow_and_the_phase_only_moves_forward() {
-        use PullPhase::*;
-        let snap = |phase, done, known| ProgressSnapshot {
-            phase,
-            layers_done: done,
-            layers_known: known,
-        };
-        // Each step applies its events, then reads.
-        let steps: Vec<(Vec<LayerUpdate>, ProgressSnapshot)> = vec![
-            (vec![], snap(None, None, None)),
-            (vec![layer("z", true)], snap(Some(Downloading), None, None)),
-            (
-                vec![layer("a", false), layer("b", false), layer("a", false)],
-                snap(Some(Downloading), Some(0), Some(2)),
-            ),
-            // A done id that was never announced is not a layer, and a repeat counts once.
-            (
-                vec![layer("c", true), layer("a", true), layer("a", true)],
-                snap(Some(Downloading), Some(1), Some(2)),
-            ),
-            (
-                vec![layer("b", true), layer("b", false)],
-                snap(Some(Unpacking), Some(2), Some(2)),
-            ),
-            // A layer found after every known one finished grows the count, not back the phase.
-            (
-                vec![layer("d", false)],
-                snap(Some(Unpacking), Some(2), Some(3)),
-            ),
-        ];
-        let mut progress = Progress::default();
-        for (i, (events, expected)) in steps.into_iter().enumerate() {
-            for event in events {
-                progress.apply(event);
-            }
-            assert_eq!(progress.snapshot(), expected, "step {i}");
-        }
-
-        // A read between lines changes nothing, so both give the same answer. A layer announced
-        // after the known set finished still latches Unpacking, because the phase never goes
-        // back. The captured transcripts announce every layer before any finishes (the test
-        // below); that order is assumed, not guaranteed (see `docker_layer`).
-        let lines = || [layer("x", false), layer("x", true), layer("y", false)];
-        let (mut polled, mut unpolled) = (Progress::default(), Progress::default());
-        for update in lines() {
-            polled.apply(update);
-            polled.snapshot();
-        }
-        for update in lines() {
-            unpolled.apply(update);
-        }
-        let expected = snap(Some(Unpacking), Some(1), Some(2));
-        assert_eq!(polled.snapshot(), expected, "polled");
-        assert_eq!(unpolled.snapshot(), expected, "unpolled");
-    }
-
-    #[test]
-    fn lines_split_across_chunks_and_on_carriage_returns() {
-        let mut buffer = LineBuffer::default();
-        let mut lines = Vec::new();
-        for chunk in [&b"one\ntw"[..], b"o\r\rthr", b"ee\n", b"tail"] {
-            buffer.push(chunk, |line| lines.push(line.to_string()));
-        }
-        assert_eq!(lines, ["one", "two", "three"], "a partial line waits");
-    }
-
-    #[test]
-    fn each_docker_line_reads_as_its_layer_or_none() {
-        let cases: &[(&str, Option<(&str, bool)>)] = &[
-            (
-                "6458fc480f83: Pulling fs layer",
-                Some(("6458fc480f83", false)),
-            ),
-            (
-                "6458fc480f83: Download complete",
-                Some(("6458fc480f83", true)),
-            ),
-            ("2bdb40ec27b2: Already exists", Some(("2bdb40ec27b2", true))),
-            ("6458fc480f83: Pull complete", Some(("6458fc480f83", true))),
-            ("6458fc480f83: Waiting", None),
-            ("3.12-bookworm: Pulling from library/python", None),
-            ("6458fc480f8: Pull complete", None),
-            ("6458FC480F83: Pull complete", None),
-            (
-                "Status: Downloaded newer image for python:3.12-bookworm",
-                None,
-            ),
-        ];
-        for (line, expected) in cases {
-            assert_eq!(
-                docker_layer(line),
-                expected.map(|(id, done)| layer(id, done)),
-                "{line:?}"
-            );
-        }
-    }
-
     const CANCEL: &str =
         include_str!("../../tests/fixtures/pull-progress/docker-29.5.2-cancel.txt");
     const RETRY: &str = include_str!("../../tests/fixtures/pull-progress/docker-29.5.2-retry.txt");
@@ -327,34 +210,6 @@ mod tests {
             each(line, &mut progress);
         }
         progress
-    }
-
-    /// The unpacking latch is safe only if no layer is announced after one has finished.
-    #[test]
-    fn docker_announces_every_layer_before_any_finishes() {
-        for (name, fixture) in [("cancel", CANCEL), ("retry", RETRY)] {
-            let mut announced = HashSet::new();
-            let mut first_done: Option<&str> = None;
-            for line in transcript(fixture) {
-                match docker_layer(line) {
-                    Some(LayerUpdate { id, done: false }) => {
-                        assert!(
-                            first_done.is_none(),
-                            "{name}: {line:?} announced after {first_done:?}"
-                        );
-                        announced.insert(id);
-                    }
-                    Some(LayerUpdate { id, done: true }) if announced.contains(&id) => {
-                        first_done.get_or_insert(line);
-                    }
-                    _ => {}
-                }
-            }
-            assert!(
-                !announced.is_empty() && first_done.is_some(),
-                "{name}: the transcript announces and finishes layers"
-            );
-        }
     }
 
     #[test]

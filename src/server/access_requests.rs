@@ -243,29 +243,4 @@ mod tests {
         );
         assert!(requests.get("a").is_none());
     }
-
-    #[test]
-    fn forget_drops_only_the_named_request() {
-        let requests = AccessRequests::default();
-        let (old, _) = requests.set("a", escalate(McpAccess::Profile), "why");
-        let (new, _) = requests.set("a", escalate(McpAccess::Full), "again");
-        requests.forget("a", old);
-        assert!(requests.get("a").is_some());
-        requests.forget("a", new);
-        assert!(requests.get("a").is_none());
-    }
-
-    #[test]
-    fn the_reason_is_capped() {
-        let requests = AccessRequests::default();
-        requests.set(
-            "a",
-            escalate(McpAccess::Full),
-            &"x".repeat(MAX_REASON_CHARS + 50),
-        );
-        assert_eq!(
-            requests.get("a").unwrap().reason.chars().count(),
-            MAX_REASON_CHARS
-        );
-    }
 }

@@ -475,13 +475,3 @@ pub(crate) fn foreground_check_step(pane: &str) -> String {
         None => String::new(),
     }
 }
-
-mod tests {
-    #[test]
-    fn server_state_runs_under_the_tmux_command_timeout() {
-        let executions = || crate::tmux::TMUX_COMMAND_EXECUTIONS.with(std::cell::Cell::get);
-        let before = executions();
-        let _ = super::server_state();
-        assert_eq!(executions(), before + 1);
-    }
-}

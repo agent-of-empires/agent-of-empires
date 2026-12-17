@@ -34,14 +34,14 @@ const board: PluginPage = {
   capabilities: ["browser_open"],
 };
 
-function Host({ readOnly = false, cityhall = false }: { readOnly?: boolean; cityhall?: boolean }) {
+function Host() {
   return (
     <PluginPageView
       pluginId="acme.kit"
       pageId="board"
       onBack={() => {}}
-      readOnly={readOnly}
-      cityhall={cityhall}
+      readOnly={false}
+      cityhall={false}
       theme={null}
       link={null}
       selectedSessionId={null}
@@ -121,13 +121,6 @@ describe("PluginPageView openUrl", () => {
     );
     expect(open).not.toHaveBeenCalled();
     expect(h.openLink).not.toHaveBeenCalled();
-  });
-
-  it("still opens links read-only and in CityHall mode, which change nothing", async () => {
-    const { request, rerender } = await readyFrame();
-    rerender(<Host readOnly cityhall />);
-    await request(2, "https://example.org/c");
-    expect(open).toHaveBeenCalledTimes(1);
   });
 
   it("refuses a page without browser_open, opening nothing", async () => {

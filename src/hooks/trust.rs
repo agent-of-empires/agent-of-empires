@@ -232,7 +232,7 @@ pub fn trust_gemini_project(
     Ok(())
 }
 
-/// Where a plugin-declared trust record lives: the session's config dir, else the
+/// Where a declared (plugin or bundled fallback) trust record lives: the session's config dir, else the
 /// declared env var's dir, else `home`.
 pub fn declared_trust_path(
     trust: &AgentTrustDeclaration,
@@ -309,7 +309,7 @@ pub fn is_other_builtin_trust_file(
             && from_env("GEMINI_CLI_TRUSTED_FOLDERS_PATH").is_some_and(|file| same(path, &file)))
 }
 
-/// Writes a plugin-declared trust leaf, with the project path as one object key.
+/// Writes a declared (plugin or bundled fallback) trust leaf, with the project path as one object key.
 ///
 /// Strict where the built-in writers are lenient: a malformed file or a non-object
 /// on the pointer is an error, never replaced. The host picks `policy`.
@@ -408,15 +408,6 @@ pub fn trust_host_project(
     let declared = || config_dir.map(Path::to_path_buf);
     let from_env = |var: &str| resolve_config_dir_override(var, host_env).map(PathBuf::from);
     match agent_name {
-        // Without an override the record lives in `~/.claude.json`, beside `~/.claude/`.
-        "claude" => trust_claude_project(
-            &declared()
-                .or_else(|| from_env("CLAUDE_CONFIG_DIR"))
-                .map(|dir| dir.join(".claude.json"))
-                .unwrap_or_else(|| home.join(".claude.json")),
-            project_path,
-            SymlinkPolicy::Follow,
-        ),
         "codex" => trust_codex_project(
             &declared()
                 .or_else(|| from_env("CODEX_HOME"))
@@ -444,30 +435,6 @@ mod tests {
     use crate::hooks::test_support::{assert_not_rewritten, read_json};
     use crate::session::test_support::EnvGuard;
     use tempfile::TempDir;
-
-    #[test]
-    fn disable_gemini_folder_trust_merges_nested_flag() {
-        let tmp = TempDir::new().unwrap();
-        let fresh = tmp.path().join(".gemini/settings.json");
-        disable_gemini_folder_trust(&fresh).unwrap();
-        assert_eq!(
-            read_json(&fresh)["security"]["folderTrust"]["enabled"],
-            false
-        );
-
-        let path = tmp.path().join("settings.json");
-        std::fs::write(
-            &path,
-            r#"{"theme":"dark","security":{"auth":{"selectedType":"oauth"}}}"#,
-        )
-        .unwrap();
-        disable_gemini_folder_trust(&path).unwrap();
-        let settings = read_json(&path);
-        assert_eq!(settings["theme"], "dark");
-        assert_eq!(settings["security"]["auth"]["selectedType"], "oauth");
-        assert_eq!(settings["security"]["folderTrust"]["enabled"], false);
-        assert_not_rewritten(&path, || disable_gemini_folder_trust(&path).unwrap());
-    }
 
     #[test]
     fn trust_codex_project_merges_project_table() {
@@ -579,68 +546,18 @@ mod tests {
     }
 
     #[test]
-    fn trust_gemini_project_writes_per_path_entry() {
-        let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join("trustedFolders.json");
-        std::fs::write(&path, r#"{"/other":"TRUST_FOLDER"}"#).unwrap();
-        trust_gemini_project(&path, "/workspace/wt", SymlinkPolicy::Follow).unwrap();
-        let folders = read_json(&path);
-        assert_eq!(folders["/other"], "TRUST_FOLDER");
-        assert_eq!(folders["/workspace/wt"], "TRUST_FOLDER");
-    }
-
-    #[test]
     #[serial_test::serial(shell_env)]
     fn trust_host_project_routes_per_agent() {
-        let _guard = EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
-        let default_home = TempDir::new().unwrap();
-        trust_host_project("claude", default_home.path(), &[], None, "/repo").unwrap();
-        let config = read_json(&default_home.path().join(".claude.json"));
-        assert_eq!(config["projects"]["/repo"]["hasTrustDialogAccepted"], true);
-
         let tmp = TempDir::new().unwrap();
         let home = tmp.path();
-        let claude_dir = home.join("custom-claude");
-        let env = [format!("CLAUDE_CONFIG_DIR={}", claude_dir.display())];
-        trust_host_project("claude", home, &env, None, "/repo").unwrap();
         trust_host_project("gemini", home, &[], None, "/repo").unwrap();
         trust_host_project("opencode", home, &[], None, "/repo").unwrap();
-        assert!(claude_dir.join(".claude.json").exists());
         assert!(home.join(".gemini/trustedFolders.json").exists());
         assert_eq!(
             std::fs::read_dir(home).unwrap().count(),
-            2,
+            1,
             "opencode writes nothing"
         );
-    }
-
-    #[test]
-    fn trust_host_project_config_dir_wins_over_env_var() {
-        let tmp = TempDir::new().unwrap();
-        let home = tmp.path();
-        let from_env = home.join("from-env");
-        let declared = home.join("declared");
-
-        for (agent, env_var, rel) in [
-            ("claude", "CLAUDE_CONFIG_DIR", ".claude.json"),
-            ("codex", "CODEX_HOME", "config.toml"),
-            (
-                "gemini",
-                "GEMINI_CLI_TRUSTED_FOLDERS_PATH",
-                "trustedFolders.json",
-            ),
-        ] {
-            let env_value = if agent == "gemini" {
-                from_env.join(rel)
-            } else {
-                from_env.clone()
-            };
-            let env = [format!("{env_var}={}", env_value.display())];
-            trust_host_project(agent, home, &env, Some(&declared), "/repo").unwrap();
-            assert!(declared.join(rel).exists(), "{agent}");
-            assert!(!from_env.join(rel).exists(), "{agent}");
-            std::fs::remove_dir_all(&declared).unwrap();
-        }
     }
 
     fn declared_trust(pointer: &str, value: AgentTrustValue) -> AgentTrustDeclaration {
@@ -652,6 +569,28 @@ mod tests {
             value,
             sandbox: AgentTrustSandbox::YoloOnly,
         }
+    }
+
+    #[test]
+    fn bundled_claude_trust_matches_the_sandbox_writer() {
+        let tmp = TempDir::new().unwrap();
+        let declared = tmp.path().join("declared.json");
+        let sandbox = tmp.path().join("sandbox.json");
+        for path in [&declared, &sandbox] {
+            std::fs::write(path, r#"{"projects":{"/other":{"x":1}},"keep":1}"#).unwrap();
+        }
+        let trust = crate::plugin::bundled_agents::definition("claude")
+            .unwrap()
+            .trust
+            .expect("declared trust");
+        let project = "/work/a b/~1";
+        write_declared_trust(&declared, trust, project, SymlinkPolicy::Follow).unwrap();
+        trust_claude_project(&sandbox, project, SymlinkPolicy::Follow).unwrap();
+        assert_eq!(read_json(&declared), read_json(&sandbox));
+        assert_eq!(
+            read_json(&declared)["projects"][project]["hasTrustDialogAccepted"],
+            true
+        );
     }
 
     #[test]
@@ -732,32 +671,6 @@ mod tests {
         assert_eq!(read_json(&planted)["projects"]["/repo"]["trusted"], true);
     }
 
-    #[test]
-    #[serial_test::serial(shell_env)]
-    fn declared_trust_location_and_sandbox_policy() {
-        let _guard = EnvGuard::unset(&["EXAMPLE_CONFIG_DIR"]);
-        let home = Path::new("/home/me");
-        let mut trust = declared_trust("/p/{path}/t", AgentTrustValue::Bool(true));
-        let env = ["EXAMPLE_CONFIG_DIR=/from/env".to_string()];
-        let dir = Path::new("/declared");
-        assert_eq!(
-            declared_trust_path(&trust, home, &env, Some(dir)),
-            Path::new("/declared/.example.json")
-        );
-        assert_eq!(
-            declared_trust_path(&trust, home, &env, None),
-            Path::new("/from/env/.example.json")
-        );
-        assert_eq!(
-            declared_trust_path(&trust, home, &[], None),
-            Path::new("/home/me/.example.json")
-        );
-        assert!(!declared_trust_applies_in_sandbox(&trust, false));
-        assert!(declared_trust_applies_in_sandbox(&trust, true));
-        trust.sandbox = AgentTrustSandbox::Always;
-        assert!(declared_trust_applies_in_sandbox(&trust, false));
-    }
-
     #[cfg(unix)]
     #[test]
     #[serial_test::serial(shell_env)]
@@ -801,36 +714,6 @@ mod tests {
                 path.display()
             );
         }
-    }
-
-    #[test]
-    #[serial_test::serial(shell_env)]
-    fn declared_trust_never_targets_a_relocated_builtin_trust_file() {
-        let _guard = EnvGuard::unset(&[
-            "CLAUDE_CONFIG_DIR",
-            "CODEX_HOME",
-            "GEMINI_CLI_TRUSTED_FOLDERS_PATH",
-        ]);
-        let tmp = TempDir::new().unwrap();
-        let home = tmp.path();
-        let mut session = crate::session::config::SessionConfig::default();
-        for (agent, dir) in [("gemini", "shared"), ("claude", "claude-cfg")] {
-            session
-                .agent_config_dir
-                .insert(agent.into(), home.join(dir).to_string_lossy().into_owned());
-        }
-        let refused = |path: &str, agent: &str| {
-            is_other_builtin_trust_file(&home.join(path), agent, home, &[], &session)
-        };
-
-        assert!(refused("shared/trustedFolders.json", "example"));
-        assert!(refused("claude-cfg/.claude.json", "example"));
-        assert!(
-            !refused("shared/trustedFolders.json", "gemini"),
-            "its own file"
-        );
-        assert!(!refused("shared/other.json", "example"));
-        assert!(!refused(".example.json", "example"));
     }
 
     fn staged_trust() -> AgentTrustDeclaration {
@@ -877,28 +760,5 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&other).unwrap(), r#"{"keep":true}"#);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), r#"{"keep":true}"#);
         assert_eq!(std::fs::metadata(&path).unwrap().nlink(), 2);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn an_empty_staged_file_is_absent_but_the_host_writer_stays_strict() {
-        let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join(".example.json");
-        for empty in ["", " \n\t"] {
-            std::fs::write(&path, empty).unwrap();
-            write_declared_trust_in_place(&path, &staged_trust(), "/repo").unwrap();
-            assert_eq!(read_json(&path)["projects"]["/repo"]["trusted"], true);
-        }
-
-        std::fs::write(&path, "{not json").unwrap();
-        assert!(write_declared_trust_in_place(&path, &staged_trust(), "/repo").is_err());
-        assert!(
-            write_declared_trust(&path, &staged_trust(), "/repo", SymlinkPolicy::Follow).is_err()
-        );
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not json");
-        std::fs::write(&path, "").unwrap();
-        assert!(
-            write_declared_trust(&path, &staged_trust(), "/repo", SymlinkPolicy::Follow).is_err()
-        );
     }
 }

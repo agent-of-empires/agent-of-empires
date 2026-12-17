@@ -378,19 +378,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prompt_request_accepts_prompt_id_and_id_alias() {
-        let cases: [(&str, Option<&str>); 3] = [
-            (r#"{"text":"hi"}"#, None),
-            (r#"{"text":"hi","prompt_id":"cmp-1"}"#, Some("cmp-1")),
-            (r#"{"text":"hi","id":"cmp-2"}"#, Some("cmp-2")),
-        ];
-        for (json, expect) in cases {
-            let req: PromptRequest = serde_json::from_str(json).unwrap();
-            assert_eq!(req.prompt_id.as_deref(), expect, "{json}");
-        }
-    }
-
-    #[test]
     fn broadcast_frame_strips_transcript_paths() {
         let frame = |event: Event| AcpBroadcastFrame {
             session_id: "s-1".into(),

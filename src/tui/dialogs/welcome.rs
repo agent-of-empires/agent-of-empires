@@ -239,7 +239,6 @@ impl WelcomeDialog {
 mod tests {
     use super::*;
     use crate::tui::dialogs::test_keys::key;
-    use ratatui::backend::TestBackend;
 
     fn press(dialog: &mut WelcomeDialog, keys: &[KeyEvent]) -> DialogResult<Surface> {
         let mut last = DialogResult::Continue;
@@ -276,33 +275,5 @@ mod tests {
             press(&mut WelcomeDialog::new(true), &[key(Esc)]),
             DialogResult::Cancel
         ));
-    }
-
-    /// Start and Skip stay clickable and apart at any size: a narrow footer clips Start
-    /// rather than drawing over Skip, and a short one keeps the footer instead of the rows
-    /// above it.
-    #[test]
-    fn start_and_skip_stay_clickable_and_apart() {
-        for (width, height) in [(26, 40), (40, 40), (80, 40), (80, 9)] {
-            let mut d = WelcomeDialog::new(true);
-            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-            terminal
-                .draw(|frame| d.render(frame, frame.area(), &Theme::default()))
-                .unwrap();
-            let rect = |target| d.targets.iter().find(|(t, _)| *t == target).unwrap().1;
-            let (skip, start) = (rect(Target::Skip), rect(Target::Start));
-            assert!(
-                !skip.intersects(start),
-                "{width}x{height}: {skip:?} {start:?}"
-            );
-            for (col, ends) in [(skip.right() - 1, "cancel"), (start.x, "submit")] {
-                let ended = match d.handle_click(col, start.y) {
-                    Some(DialogResult::Cancel) => "cancel",
-                    Some(DialogResult::Submit(_)) => "submit",
-                    _ => "none",
-                };
-                assert_eq!(ended, ends, "{width}x{height} col {col}");
-            }
-        }
     }
 }

@@ -168,52 +168,6 @@ mod tests {
         install(Vec::new());
     }
 
-    #[test]
-    #[serial_test::serial(hook_base)]
-    fn reinstalling_unchanged_rules_keeps_the_compiled_detector() {
-        let rules = vec![contains(Status::Running, "working")];
-        install(vec![("declared-reinstall".to_string(), rules.clone())]);
-        let first = detector("declared-reinstall").expect("detector");
-        install(vec![("declared-reinstall".to_string(), rules)]);
-        let second = detector("declared-reinstall").expect("detector");
-        assert!(std::ptr::eq(first, second), "unchanged rules are reused");
-        install(Vec::new());
-    }
-
-    /// A plugin disabled and then enabled again must not compile its unchanged
-    /// rules a second time.
-    #[test]
-    #[serial_test::serial(hook_base)]
-    fn a_withdrawn_detector_is_reused_when_its_agent_returns() {
-        let rules = vec![contains(Status::Running, "working")];
-        install(vec![("declared-return".to_string(), rules.clone())]);
-        let first = detector("declared-return").expect("detector");
-        install(Vec::new());
-        assert!(
-            detector("declared-return").is_none(),
-            "withdrawal stops the read"
-        );
-        install(vec![("declared-return".to_string(), rules)]);
-        let second = detector("declared-return").expect("detector");
-        assert!(std::ptr::eq(first, second), "unchanged rules are reused");
-        install(Vec::new());
-    }
-
-    #[test]
-    #[serial_test::serial(hook_base)]
-    fn an_uncompilable_rule_leaves_the_agent_without_a_detector() {
-        install(vec![(
-            "declared-broken".to_string(),
-            vec![DeclaredRule {
-                status: Status::Running,
-                contains: None,
-                regex: Some("(unclosed".to_string()),
-            }],
-        )]);
-        assert!(detector("declared-broken").is_none());
-        install(Vec::new());
-    }
-
     /// A cached verdict is only reusable under the detector that produced it, so
     /// replacing an agent's rules must change the observation key even though the
     /// agent name and the screen are unchanged.

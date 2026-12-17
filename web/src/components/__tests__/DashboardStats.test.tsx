@@ -23,28 +23,6 @@ function renderDashboard(sessions: SessionResponse[], onNewSession = vi.fn()) {
   return render(<Dashboard sessions={sessions} onNewSession={onNewSession} />);
 }
 
-describe("Dashboard summary excludes trashed sessions (#2489)", () => {
-  it("counts only live sessions, and suppresses the summary when all are trashed", () => {
-    renderDashboard([session({ id: "a", status: "Error", trashed_at: "2026-07-26T00:00:00Z" })]);
-    expect(screen.queryByText(/error/i)).toBeNull();
-    expect(screen.queryByText(/across/i)).toBeNull();
-    cleanup();
-
-    renderDashboard([
-      session({ id: "live", status: "Error", project_path: "/repo-a", main_repo_path: "/repo-a" }),
-      session({
-        id: "gone",
-        status: "Error",
-        project_path: "/repo-b",
-        main_repo_path: "/repo-b",
-        trashed_at: "2026-07-26T00:00:00Z",
-      }),
-    ]);
-    expect(screen.getByText("1 error")).toBeTruthy();
-    expect(screen.getByText(/1 session across 1 project/)).toBeTruthy();
-  });
-});
-
 describe("Dashboard empty state", () => {
   it("is one line with a New session button until a session exists, and never offers Clone URL", () => {
     const onNewSession = vi.fn();

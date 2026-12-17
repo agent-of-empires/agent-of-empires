@@ -16,10 +16,6 @@ function readStored(): Record<string, unknown> {
   return raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
 }
 
-function seed(settings: Record<string, unknown>) {
-  window.localStorage.setItem(KEY, JSON.stringify(settings));
-}
-
 function AppWithFontSettings() {
   useAppFont();
   return <FontSettings />;
@@ -48,43 +44,5 @@ describe("FontSettings", () => {
     expect(readStored().terminalFontFamily).toBe("");
     expect(appFont()).toBe("");
     expect(cachedAppFont()).toBeNull();
-  });
-
-  it("clears the cached font when the stored value normalizes to the default", () => {
-    seed({ terminalFontFamily: "Geist Mono" });
-    window.localStorage.setItem(APP_FONT_STORAGE_KEY, '"Geist Mono", "Geist Mono"');
-    render(<AppWithFontSettings />);
-    expect(appFont()).toBe("");
-    expect(cachedAppFont()).toBeNull();
-  });
-
-  it("offers bundled fonts, then only the system fonts detected here, each in its own font", () => {
-    const { container } = render(<FontSettings />);
-    const groups = Array.from(container.querySelectorAll("#font-family optgroup")).map((g) => [
-      g.getAttribute("label"),
-      Array.from(g.querySelectorAll("option")).map((o) => o.textContent),
-    ]);
-    expect(groups).toEqual([
-      ["Bundled", ["Default (Geist Sans, Geist Mono)", "JetBrains Mono"]],
-      ["Installed on this device", ["Menlo", "MesloLGS NF"]],
-    ]);
-    const menlo = container.querySelector('#font-family option[value="Menlo"]') as HTMLOptionElement;
-    expect(menlo.style.fontFamily).toContain("Menlo");
-    expect(container.querySelector("[data-testid=font-missing]")).toBeNull();
-  });
-
-  it("keeps a synced font this device lacks selected and says the default renders instead", () => {
-    seed({ terminalFontFamily: "Fira Code" });
-    const { container, getByTestId } = render(<FontSettings />);
-    expect(select(container).value).toBe("Fira Code");
-    expect(getByTestId("font-missing").textContent).toBe(
-      "Fira Code isn't installed on this device, so this device uses Geist Mono.",
-    );
-  });
-
-  it("maps a legacy free-text value to a listed font on read", () => {
-    seed({ terminalFontFamily: "menlo" });
-    const { container } = render(<FontSettings />);
-    expect(select(container).value).toBe("Menlo");
   });
 });

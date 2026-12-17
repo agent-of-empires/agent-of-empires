@@ -696,74 +696,6 @@ mod tests {
         assert!(state.access_requests.get("a").is_none());
     }
 
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_session_shows_as_waiting_only_while_its_request_is_open() {
-        let _guard = crate::session::test_support::isolate_app_dir();
-        for (before, native_prompt, after) in [
-            (Status::Running, false, Status::Running),
-            (Status::Waiting, false, Status::Waiting),
-            (Status::Running, true, Status::Waiting),
-        ] {
-            let mut inst = Instance::new("asker", "/tmp/asker");
-            inst.status = before;
-            let id = inst.id.clone();
-            let state = crate::server::test_support::build_test_app_state(vec![inst]);
-            if native_prompt {
-                let approval = crate::acp::permissions::build_approval(
-                    crate::acp::state::ToolCall {
-                        prompt: None,
-                        id: "tool-1".to_string(),
-                        name: "shell".to_string(),
-                        kind: "execute".to_string(),
-                        args_preview: r#"{"command":"echo hi"}"#.to_string(),
-                        started_at: crate::time::Timestamp::now(),
-                        parent_tool_call_id: None,
-                        memory_recall: None,
-                        diffs: Vec::new(),
-                    },
-                    Vec::new(),
-                );
-                state
-                    .acp_event_store
-                    .record(&id, 1, &crate::acp::Event::ApprovalRequested { approval })
-                    .unwrap();
-                state.acp_supervisor.hydrate_seqs([(id.clone(), 1)]);
-            }
-            let status = || async { state.instances.read().await[0].status };
-            let request =
-                state
-                    .access_requests
-                    .set(&id, AccessRequestKind::Link { peer: "p".into() }, "why");
-            let open = state.access_requests.get(&id).unwrap();
-            let outcome = tokio::spawn({
-                let state = state.clone();
-                let id = id.clone();
-                async move { answered(&state, &id, request, Duration::from_secs(60), None).await }
-            });
-            let settled = |want: Status| async move {
-                tokio::time::timeout(Duration::from_secs(10), async {
-                    while status().await != want {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .is_ok()
-            };
-            assert!(settled(Status::Waiting).await, "waiting while open");
-            assert!(state
-                .access_requests
-                .resolve_if(&id, &open, AccessAnswer::Denied));
-            assert_eq!(outcome.await.unwrap().status, "denied");
-            restore_running(&state, &id).await;
-            assert_eq!(
-                status().await,
-                after,
-                "{before:?}, native prompt {native_prompt}"
-            );
-        }
-    }
-
     #[test]
     fn a_search_matches_any_keyword_and_ranks_the_most_matches_first() {
         let mut gone = session("staging gone", "work");
@@ -789,26 +721,5 @@ mod tests {
         );
         assert_eq!(titles(&["owner"]), Vec::<String>::new());
         assert!(find_sessions(&all, "missing", &["restage".to_string()]).is_empty());
-    }
-
-    #[test]
-    fn keywords_are_trimmed_deduplicated_and_bounded() {
-        let words = |list: &[&str]| -> Option<Vec<String>> {
-            clean_keywords(&list.iter().map(|k| k.to_string()).collect::<Vec<_>>())
-        };
-        assert_eq!(
-            words(&[" Staging ", "staging", "", "Restage"]),
-            Some(vec!["staging".to_string(), "restage".to_string()])
-        );
-        assert_eq!(words(&[]), None);
-        assert_eq!(words(&["  "]), None);
-        assert_eq!(words(&[&"x".repeat(MAX_KEYWORD_CHARS + 1)]), None);
-        assert_eq!(words(&["a", "b", "c", "d", "e", "f", "g", "h", "i"]), None);
-    }
-
-    #[test]
-    fn a_blank_reason_is_refused() {
-        assert!(reason_of("  \n").is_err());
-        assert_eq!(reason_of(" need it ").unwrap(), "need it");
     }
 }

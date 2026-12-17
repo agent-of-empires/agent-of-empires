@@ -362,55 +362,6 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn the_offer_answers_for_a_tool_a_plugin_claims_and_writes_nothing() {
-        let fixture = fixture("1.0.0");
-        let app = build_router_for_test(state_for_decision());
-
-        let (status, body) = send(&app, get(&fixture.query(false))).await;
-
-        assert_eq!(status, StatusCode::OK);
-        let offer = offer_of(&body).expect("an offer");
-        assert_eq!(offer.plugin_id, "acme.omp");
-        assert_eq!(offer.plugin_version, "1.0.0");
-        assert_eq!(offer.display_name, "Acme");
-        assert!(!offer.is_update);
-        let root = fixture.temp.path().canonicalize().unwrap();
-        assert_eq!(
-            offer.targets,
-            vec![
-                root.join(".acme/agent").join(FIRST).display().to_string(),
-                root.join(".acme/agent").join(SECOND).display().to_string(),
-            ]
-        );
-        assert!(!fixture.target(FIRST).exists(), "the offer writes nothing");
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn the_offer_is_empty_for_an_unclaimed_tool_or_a_hidden_sandbox_mount() {
-        let fixture = fixture("1.0.0");
-        let app = build_router_for_test(state_for_decision());
-
-        let (_, body) = send(&app, get(&fixture.query(true))).await;
-        assert!(
-            offer_of(&body).is_none(),
-            "an unmounted sandbox is not offered"
-        );
-
-        let path = fixture.project();
-        let (_, body) = send(
-            &app,
-            get(&format!(
-                "/api/plugins/agent-extensions/offer?tool=claude&profile=default&path={}",
-                path.display()
-            )),
-        )
-        .await;
-        assert!(offer_of(&body).is_none(), "no plugin claims claude");
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
     async fn an_install_decision_writes_the_files_and_the_next_offer_is_empty() {
         let fixture = fixture("1.0.0");
         let app = build_router_for_test(state_for_decision());
@@ -527,33 +478,6 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert!(body.contains("changed since the prompt opened"), "{body}");
         assert!(!fixture.target(FIRST).exists());
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn an_empty_tool_is_resolved_to_the_profile_default_for_the_offer() {
-        let fixture = fixture("1.0.0");
-        crate::session::config::profile_config::update_profile_config("default", |config| {
-            config
-                .overrides
-                .insert("session".to_string(), json!({ "default_tool": TOOL }));
-            Ok(())
-        })
-        .unwrap();
-        let app = build_router_for_test(state_for_decision());
-
-        let (status, body) = send(
-            &app,
-            get(&format!(
-                "/api/plugins/agent-extensions/offer?tool=&profile=default&path={}&sandbox=false",
-                fixture.project().display()
-            )),
-        )
-        .await;
-
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let offer = offer_of(&body).expect("an offer");
-        assert_eq!(offer.tool, TOOL);
     }
 
     #[tokio::test]

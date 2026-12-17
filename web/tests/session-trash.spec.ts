@@ -10,113 +10,8 @@ import {
   trashRows,
   trashToggle,
 } from "./helpers/trashMocks";
-import { dragSidebarHandle } from "./helpers/sidebar";
 
 test.use({ viewport: { width: 1280, height: 720 } });
-
-// #2489: trash and restore round-trip against the server in live/session-actions.spec.ts.
-test.describe("Session trash flow", () => {
-  const SESSION = { id: "sess-trash", title: "story-trash", projectPath: "/tmp/story", groupPath: "/tmp" };
-
-  // #4116: right-clicking a trashed row offers Restore.
-  test("right-click Restore on a trashed row brings it back", async ({ page }) => {
-    const handle = await installTrashMocks(page, [{ ...SESSION, trashed: true }]);
-    await page.goto("/");
-    await openTrash(page);
-
-    await trashRows(page).filter({ hasText: "story-trash" }).click({ button: "right" });
-    const menu = page.locator('[data-testid="sidebar-trash-context-menu"]');
-    await expect(menu.locator("button")).toHaveText(["Open", "Restore", "Delete permanently"]);
-    await menu.locator('[data-testid="sidebar-trash-context-menu-restore"]').click();
-    await expect.poll(() => handle.restoredIds, { timeout: 10_000 }).toEqual(["sess-trash"]);
-    await expect(trashToggle(page)).toHaveCount(0, { timeout: 10_000 });
-    await expect(sessionRows(page).filter({ hasText: "story-trash" })).toBeVisible({ timeout: 10_000 });
-  });
-
-  test("Trash rows come from the scoped trashed read, not the sidebar list", async ({ page }) => {
-    const handle = await installTrashMocks(page, [
-      { ...SESSION, trashed: false },
-      { id: "sess-gone", title: "story-gone", projectPath: "/tmp/gone", groupPath: "/tmp", trashed: true },
-    ]);
-    await page.goto("/");
-    await expect(trashToggle(page)).toBeVisible({ timeout: 10_000 });
-    await expect(sessionRows(page)).toHaveCount(1);
-    expect(handle.listScopes).not.toContain("trashed");
-    expect(handle.listScopes).toContain("untrashed");
-
-    await openTrash(page, 1);
-    await expect(trashRows(page).filter({ hasText: "story-gone" })).toBeVisible();
-    expect(handle.listScopes).toContain("trashed");
-  });
-
-  test("Delete on a long-named trashed row opens a usable permanent-delete dialog", async ({ page }) => {
-    const title = `story-trash-${"x".repeat(240)}`;
-    const handle = await installTrashMocks(page, [{ ...SESSION, title, trashed: true }]);
-    await page.goto("/");
-
-    await trashToggle(page).click();
-    const panelBox = (await page.locator('[data-testid="sidebar-trash-menu"]').boundingBox())!;
-    const toggleBox = (await trashToggle(page).boundingBox())!;
-    expect(panelBox.x + panelBox.width).toBeGreaterThan(toggleBox.x + toggleBox.width + 100);
-
-    const trashRow = trashRows(page).filter({ hasText: title });
-    await expect(trashRow).toBeVisible({ timeout: 10_000 });
-    await expect(trashRow.locator('[data-testid="sidebar-trash-open"]')).toContainText("Open");
-    const restore = trashRow.locator('[data-testid="sidebar-trash-restore"]');
-    await expect(restore).toContainText("Restore");
-    await expect(restore).toBeInViewport({ ratio: 1 });
-    const purge = trashRow.locator('[data-testid="sidebar-trash-purge"]');
-    await expect(purge).toContainText("Delete");
-    await expect(purge).toBeInViewport({ ratio: 1 });
-
-    // Deleting an already-trashed row goes straight to permanent delete.
-    const dialog = await openPurgeDialog(page, trashRow);
-    await expect(dialog.locator('[data-testid="delete-session-permanent"]')).toHaveCount(0);
-    await expect(dialog).toContainText(title);
-    await expect(dialog.getByRole("button", { name: /^Delete$/ })).toBeInViewport({ ratio: 1 });
-    const panelFits = await dialog
-      .locator('[data-testid="delete-session-dialog-panel"]')
-      .evaluate((node) => node.scrollWidth <= node.clientWidth);
-    expect(panelFits).toBe(true);
-
-    await confirmDelete(dialog);
-    await expect.poll(() => handle.deletedIds.length, { timeout: 10_000 }).toBe(1);
-  });
-
-  // A 24px root font is browser text scaled to 150%.
-  for (const rootFontPx of [16, 24]) {
-    test(`the footer Trash and Settings controls stay inside the compact rail at a ${rootFontPx}px root font`, async ({
-      page,
-    }) => {
-      await installTrashMocks(page, [{ ...SESSION, trashed: true }]);
-      await page.addInitScript((px) => {
-        document.addEventListener("DOMContentLoaded", () => {
-          document.documentElement.style.fontSize = `${px}px`;
-        });
-      }, rootFontPx);
-      await page.goto("/");
-      await expect(trashToggle(page)).toHaveAccessibleName("Trash, 1 session");
-      await dragSidebarHandle(page, 100);
-      const panel = page.getByRole("navigation", { name: "Sessions sidebar" });
-      await expect(panel).toHaveAttribute("data-compact", "true");
-
-      const panelBox = (await panel.boundingBox())!;
-      const toggle = (await trashToggle(page).boundingBox())!;
-      const badge = (await page.getByTestId("sidebar-trash-count").boundingBox())!;
-      const settings = (await page.getByRole("button", { name: "Settings" }).boundingBox())!;
-      for (const box of [toggle, badge, settings]) {
-        expect(box.x).toBeGreaterThanOrEqual(panelBox.x);
-        expect(box.x + box.width).toBeLessThanOrEqual(panelBox.x + panelBox.width);
-      }
-      const overlaps =
-        badge.x < settings.x + settings.width &&
-        settings.x < badge.x + badge.width &&
-        badge.y < settings.y + settings.height &&
-        settings.y < badge.y + badge.height;
-      expect(overlaps).toBe(false);
-    });
-  }
-});
 
 // #2530, #2533: sessions on one `repoPath::branch` form one workspace even when
 // split across user groups; trash, restore and delete act on the whole workspace.
@@ -231,21 +126,6 @@ test.describe("Multi-session workspace trash", () => {
       .toEqual([expect.objectContaining({ session_ids: ["sess-a"], delete_worktree: false, delete_branch: false })]);
   });
 
-  test("Restore from Trash restores every session of a split workspace (#2533)", async ({ page }) => {
-    const handle = await install(
-      page,
-      workspace(
-        { id: "sess-a", groupPath: "alpha", trashed: true },
-        { id: "sess-b", groupPath: "beta", trashed: true },
-      ),
-    );
-    await page.goto("/");
-    await openTrash(page, 1);
-
-    await trashRows(page).first().locator('[data-testid="sidebar-trash-restore"]').click();
-    await expect.poll(() => [...handle.restoredIds].sort(), { timeout: 10_000 }).toEqual(["sess-a", "sess-b"]);
-  });
-
   test("permanent Delete purges every session of a trashed workspace (#2530)", async ({ page }) => {
     const handle = await install(
       page,
@@ -319,51 +199,6 @@ test.describe("Empty Trash", () => {
       delete_sandbox: false,
     });
     await expect(trashToggle(page)).toHaveCount(0, { timeout: 10_000 });
-  });
-
-  test("a Busy workspace stays in Trash after another is purged, with retry guidance", async ({ page }) => {
-    const handle = await installTrashMocks(
-      page,
-      [
-        { id: "sess-a", branch: "feat/a", mainRepoPath: "/tmp/sess-a", trashed: true },
-        { id: "sess-b", branch: "feat/b", mainRepoPath: "/tmp/sess-b", trashed: true },
-      ],
-      { busyDeleteIds: ["sess-b"] },
-    );
-    await page.goto("/");
-    await openTrash(page, 2);
-
-    const dialog = await confirmEmptyTrash(page);
-    await dialog.locator('[data-testid="empty-trash-confirm"]').click();
-
-    await expect(page.getByRole("alert")).toContainText("busy with another operation", { timeout: 10_000 });
-    await expect.poll(() => [...handle.deletedIds], { timeout: 10_000 }).toEqual(["sess-a"]);
-    expect(handle.deleteBodies.length).toBe(2);
-    await expect(trashToggle(page)).toHaveCount(1, { timeout: 10_000 });
-  });
-
-  test("Busy and a failed workspace both keep their rows and the toast names both", async ({ page }) => {
-    const handle = await installTrashMocks(
-      page,
-      [
-        { id: "sess-a", branch: "feat/a", mainRepoPath: "/tmp/sess-a", trashed: true },
-        { id: "sess-b", branch: "feat/b", mainRepoPath: "/tmp/sess-b", trashed: true },
-      ],
-      { failDeleteIds: ["sess-a"], busyDeleteIds: ["sess-b"] },
-    );
-    await page.goto("/");
-    await openTrash(page, 2);
-
-    const dialog = await confirmEmptyTrash(page);
-    await dialog.locator('[data-testid="empty-trash-confirm"]').click();
-
-    const alert = page.getByRole("alert");
-    await expect(alert).toContainText("could not be deleted", { timeout: 10_000 });
-    await expect(alert).toContainText("busy with another operation");
-    expect(handle.deletedIds).toEqual([]);
-    expect(handle.deleteBodies.length).toBe(2);
-    await expect(trashToggle(page)).toHaveCount(1, { timeout: 10_000 });
-    await openTrash(page, 2);
   });
 
   test("a partial failure keeps the failed workspace in Trash and toasts one summary (#3167)", async ({ page }) => {

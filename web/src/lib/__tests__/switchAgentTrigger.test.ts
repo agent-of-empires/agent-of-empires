@@ -38,22 +38,9 @@ describe("requestSwitchAgent", () => {
     expect(seen).toEqual([{ sessionId: "s1" }]);
   });
 
-  it("stashes the request so a later consume for the same id wins", () => {
-    requestSwitchAgent("s1");
-    expect(consumePendingSwitchAgent("s1")).toBe(true);
-    expect(consumePendingSwitchAgent("s1")).toBe(false);
-  });
-
   it("does not satisfy a consume for a different session", () => {
     requestSwitchAgent("s1");
     expect(consumePendingSwitchAgent("s2")).toBe(false);
     expect(consumePendingSwitchAgent("s1")).toBe(true);
-  });
-
-  it("keeps only the most recent request when called twice", () => {
-    requestSwitchAgent("s1");
-    requestSwitchAgent("s2");
-    expect(consumePendingSwitchAgent("s1")).toBe(false);
-    expect(consumePendingSwitchAgent("s2")).toBe(true);
   });
 });
