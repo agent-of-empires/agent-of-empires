@@ -42,7 +42,7 @@ Levels 3 and 4 are independent. `session_support` declares verified native resum
 
 **2. `AgentDef`** in `src/agents.rs`: add to `AGENTS`, declaring detection, YOLO mode, hooks, lifecycle, and `SessionSupport` where resume argv is verified. Add a capture spec only for an authoritative source, naming one backend plus separate host and sandbox contexts. Hook-based capture must declare `HookIdentityField::SessionId` or `ConversationIdOrSessionId` from the upstream payload contract.
 
-Add a `session_name_flag` arm only from documented argv: it names the agent's own session at launch (`claude --name <title>`) when `session.name_agent_session` is on.
+Declare `session_name_flag` on `[agent_integrations.launch]` only from documented argv: it names the agent's own session at launch (`claude --name <title>`) when `session.name_agent_session` is on. `oneshot_cheap_model` is declared the same way.
 
 **3. Status detection**: an agent whose pane carries state gets a manifest in `src/tmux/detect/manifests/<agent>.toml` and a `detect_<agent>_status` calling into it (see `detect_claude`). Rules are `{id, state, priority, region, matcher}` and the highest-priority match wins, so a new case is a row rather than another branch. The hook file is a rule too (`region = "hook"`), which is what lets a blocking prompt on screen outrank a `running` write. Mark a rule `visible = true` only when it reads state off the agent's own live chrome, which is what lets the poller publish it without a confirming capture. Agents with no pane signal keep a stub returning `Status::Idle`.
 
