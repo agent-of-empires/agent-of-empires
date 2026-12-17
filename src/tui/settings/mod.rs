@@ -438,8 +438,8 @@ impl SettingsView {
 
     /// The `(scope, base, overrides)` triple `build_fields_for_category`
     /// needs for the current scope tab. Repo scope edits repo overrides
-    /// relative to the resolved global+profile base, reusing the Profile
-    /// build path.
+    /// relative to the resolved global+profile base and applies the repo
+    /// override policy.
     fn field_build_inputs(&self) -> (SettingsScope, &Config, &ProfileConfig) {
         match self.scope {
             SettingsScope::Global => (
