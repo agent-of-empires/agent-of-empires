@@ -622,7 +622,7 @@ pub fn resolve_with_config(
 }
 
 /// The profile clients are shown: [`resolve_for`] with the session's custom agents, carrying
-/// the execution [`resolve_session`] gives `key`, so the reset alias and YOLO mode shown are
+/// the execution `resolve_session` gives `key`, so the reset alias and YOLO mode shown are
 /// the ones the daemon runs.
 pub fn client_profile(
     registry: Arc<crate::plugin::PluginRegistry>,
