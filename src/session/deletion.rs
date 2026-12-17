@@ -193,6 +193,26 @@ pub(crate) struct CommittedPurge<S: SessionStore> {
     retirement_exclusion: Option<(StorageFlock, StorageFlock)>,
 }
 
+/// Persist a pointer to a workspace directory a purge kept, so it is not
+/// orphaned once the session row is gone. One file per session in
+/// `<app_dir>/kept-workspaces/`; nothing reads or sweeps it automatically.
+fn record_kept_workspace(session_id: &str, workspace_dir: &Path) -> Result<PathBuf> {
+    use crate::session::storage::{atomic_write_verified, sync_parent_directory};
+
+    let dir = crate::session::get_app_dir()?.join("kept-workspaces");
+    std::fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    sync_parent_directory(&dir)?;
+    let path = dir.join(format!("{session_id}.json"));
+    let record = serde_json::json!({
+        "session_id": session_id,
+        "workspace_dir": workspace_dir,
+        "kept_at": Timestamp::now(),
+    });
+    atomic_write_verified(&path, &serde_json::to_vec_pretty(&record)?)?;
+    sync_parent_directory(&path)?;
+    Ok(path)
+}
+
 #[derive(Clone, Copy)]
 enum CompletionGate {
     Proceed,
@@ -2216,10 +2236,24 @@ fn stage_remove_worktrees_and_branches(
                         // worktrees: unrelated content under a mislaid record, or files written at
                         // the workspace root, which is the session's own cwd.
                         Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
-                            messages.push(format!(
+                            let mut kept = format!(
                                 "Workspace directory kept: {} is not empty, so it was not removed",
                                 ws_path.display()
-                            ));
+                            );
+                            match record_kept_workspace(&request.session_id, &ws_path) {
+                                Ok(record) => {
+                                    kept.push_str(&format!("; recorded in {}", record.display()))
+                                }
+                                Err(e) => {
+                                    tracing::warn!(target: "session.delete",
+                                        session_id = %request.session_id,
+                                        error = %e,
+                                        "perform_deletion: kept workspace dir not recorded"
+                                    );
+                                    kept.push_str(&format!("; it could not be recorded: {e:#}"));
+                                }
+                            }
+                            messages.push(kept);
                         }
                         Err(e) => errors.push(format!("Workspace dir: {}", e)),
                     }
@@ -5741,6 +5775,13 @@ mod tests {
             assert!(!worktree.exists(), "managed worktree must be removed");
             assert!(stray.exists(), "the stray file must survive");
             assert!(workspace.exists(), "the kept workspace dir must remain");
+            let record = crate::session::get_app_dir()
+                .unwrap()
+                .join("kept-workspaces")
+                .join(format!("{}.json", request.session_id));
+            let record: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(record).unwrap()).unwrap();
+            assert_eq!(record["workspace_dir"], workspace.to_str().unwrap());
         }
     }
 
