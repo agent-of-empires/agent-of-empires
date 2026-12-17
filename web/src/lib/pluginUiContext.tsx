@@ -12,6 +12,7 @@ const PluginUiAttentionContext = createContext<ReadonlySet<string>>(new Set());
 const PluginUiRefreshingContext = createContext(false);
 const PluginUiRevisionsContext = createContext<Record<string, Record<string, number>>>({});
 const PluginUiGenerationContext = createContext(0);
+const PluginUiRegistryRevisionContext = createContext(0);
 const PluginUiPokeContext = createContext<() => void>(() => {});
 const PluginUiPagesContext = createContext<PluginPage[] | null>(null);
 
@@ -25,18 +26,20 @@ function useStableAttention(entries: PluginUiEntry[]): ReadonlySet<string> {
 }
 
 export function PluginUiProvider({ children }: { children: ReactNode }) {
-  const { entries, revisions, generation, pages, isRefreshing, poke } = usePluginUiState();
+  const { entries, revisions, generation, registryRevision, pages, isRefreshing, poke } = usePluginUiState();
   const attention = useStableAttention(entries);
   return (
     <PluginUiEntriesContext.Provider value={entries}>
       <PluginUiAttentionContext.Provider value={attention}>
         <PluginUiRevisionsContext.Provider value={revisions}>
           <PluginUiGenerationContext.Provider value={generation}>
-            <PluginUiPokeContext.Provider value={poke}>
-              <PluginUiRefreshingContext.Provider value={isRefreshing}>
-                <PluginUiPagesContext.Provider value={pages}>{children}</PluginUiPagesContext.Provider>
-              </PluginUiRefreshingContext.Provider>
-            </PluginUiPokeContext.Provider>
+            <PluginUiRegistryRevisionContext.Provider value={registryRevision ?? 0}>
+              <PluginUiPokeContext.Provider value={poke}>
+                <PluginUiRefreshingContext.Provider value={isRefreshing}>
+                  <PluginUiPagesContext.Provider value={pages}>{children}</PluginUiPagesContext.Provider>
+                </PluginUiRefreshingContext.Provider>
+              </PluginUiPokeContext.Provider>
+            </PluginUiRegistryRevisionContext.Provider>
           </PluginUiGenerationContext.Provider>
         </PluginUiRevisionsContext.Provider>
       </PluginUiAttentionContext.Provider>
@@ -67,6 +70,11 @@ export function usePluginUiRevision(pluginId: string, sessionId?: string): numbe
 /** Moves when the daemon may have been replaced (a poll failed and recovered, or a revision went backwards): revisions are not comparable across it. */
 export function usePluginUiGeneration(): number {
   return useContext(PluginUiGenerationContext);
+}
+
+/** Changes when the active plugin registry changes, even when no UI entries change. */
+export function usePluginUiRegistryRevision(): number {
+  return useContext(PluginUiRegistryRevisionContext);
 }
 
 /** Poll now and briefly boost the cadence so an action's result shows promptly. */

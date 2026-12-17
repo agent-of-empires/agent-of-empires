@@ -1391,6 +1391,8 @@ export interface PluginUiState {
   pages?: PluginPage[];
   /** Mutation counter per plugin, then per scope (session id, or `""` for global). Absent on older daemons. */
   revisions?: Record<string, Record<string, number>>;
+  /** Changes when the active plugin registry changes, even without new entries. Absent on older daemons. */
+  registry_revision?: number;
 }
 
 /** A plugin's sessions in its worker's `sessions.list` row shape; null unless it declares `session.read`. */

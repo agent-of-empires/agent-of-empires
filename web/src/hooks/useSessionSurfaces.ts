@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { fetchSessionSurfaces, type SessionSurfaces } from "../lib/api";
-import { usePluginUiEntries, usePluginUiGeneration } from "../lib/pluginUiContext";
+import { usePluginUiEntries, usePluginUiGeneration, usePluginUiRegistryRevision } from "../lib/pluginUiContext";
 import {
   cardSessionIds,
   hasStructuredSurface,
@@ -51,9 +51,9 @@ function pluginKey(entries: readonly { plugin_id: string }[]): string {
 /**
  * One Session's surface document. The identity is the Session, its runtime and its agent, so
  * a poll that changes only the status cannot re-read and a read for another Session says
- * nothing about this one. The trigger is the active plugin set, which makes a document stale
- * without making it wrong: until a re-read answers, the last one still stands, so one lost
- * poll does not take this device's cards away. A failed read is retried.
+ * nothing about this one. The trigger is the active plugin set and registry revision, which
+ * makes a document stale without making it wrong: until a re-read answers, the last one still
+ * stands, so one lost poll does not take this device's cards away. A failed read is retried.
  */
 export function useSessionSurfaces(session: SessionResponse | null): {
   document: SessionSurfaces | null;
@@ -61,11 +61,14 @@ export function useSessionSurfaces(session: SessionResponse | null): {
 } {
   const plugins = usePluginUiEntries();
   const generation = usePluginUiGeneration();
+  const registryRevision = usePluginUiRegistryRevision();
   const identity =
     session === null
       ? null
       : [session.id, session.view ?? "", session.tool ?? "", session.agent_profile?.v ?? ""].join("\u0000");
-  const trigger = `${pluginKey(plugins)}\u0000${generation}`;
+  const expectedRuntime: SessionSurfaces["runtime"] =
+    session !== null && sessionRuntime(session) === "structured" ? "worker" : "pane";
+  const trigger = `${pluginKey(plugins)}\u0000${generation}\u0000${registryRevision}`;
   const id = session?.id ?? null;
   const [cursor, setCursor] = useState<ReadCursor>({
     identity,
@@ -81,14 +84,17 @@ export function useSessionSurfaces(session: SessionResponse | null): {
     let retry: ReturnType<typeof setTimeout> | undefined;
     void fetchSessionSurfaces(id, controller.signal).then((document) => {
       if (controller.signal.aborted) return;
+      // A document whose runtime disagrees with this row belongs to a newer row; discard it
+      // and retry so the panel stays on the surface the row can render until the poll catches up.
+      const answered = document && document.runtime === expectedRuntime ? document : null;
       setState((previous) =>
-        document
-          ? { identity, read: "ready", document }
+        answered
+          ? { identity, read: "ready", document: answered }
           : previous && previous.identity === identity && previous.document
             ? previous
             : { identity, read: "failed", document: null },
       );
-      if (!document && cursor.attempt + 1 < MAX_ATTEMPTS) {
+      if (!answered && cursor.attempt + 1 < MAX_ATTEMPTS) {
         retry = setTimeout(
           () =>
             setCursor((current) => ({
@@ -103,7 +109,7 @@ export function useSessionSurfaces(session: SessionResponse | null): {
       controller.abort();
       if (retry !== undefined) clearTimeout(retry);
     };
-  }, [id, identity, cursor]);
+  }, [id, identity, expectedRuntime, cursor]);
   // A lost connection is the usual cause of a failed read, so ask again when it returns
   // rather than leaving the panel on the runtime's surface until the next navigation.
   useEffect(() => {

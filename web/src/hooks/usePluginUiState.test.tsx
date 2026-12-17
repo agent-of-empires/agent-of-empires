@@ -126,6 +126,16 @@ describe("usePluginUiState hung request", () => {
   });
 });
 
+describe("usePluginUiState registry revision", () => {
+  it("publishes the registry revision even when UI entries stay empty", async () => {
+    const { result } = mountPolling({ ...snapshot(), registry_revision: 4 }, { ...snapshot(), registry_revision: 5 });
+    await tick(0);
+    expect(result.current.registryRevision).toBe(4);
+    await tick(3000);
+    expect(result.current.registryRevision).toBe(5);
+  });
+});
+
 describe("usePluginUiState pages", () => {
   it("is null before the first snapshot, then keeps one identity while pages are unchanged", async () => {
     const page = {

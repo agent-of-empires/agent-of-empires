@@ -7,12 +7,14 @@ vi.mock("../../lib/api", () => ({
   fetchSessionSurfaces: (id: string, signal?: AbortSignal) => surfaces(id, signal),
 }));
 
-const { entries } = vi.hoisted(() => ({
+const { entries, registryRevision } = vi.hoisted(() => ({
   entries: { current: [] as { plugin_id: string }[] },
+  registryRevision: { current: 0 },
 }));
 vi.mock("../../lib/pluginUiContext", () => ({
   usePluginUiEntries: () => entries.current,
   usePluginUiGeneration: () => 0,
+  usePluginUiRegistryRevision: () => registryRevision.current,
 }));
 
 import { useDeviceSurface } from "../useSessionSurfaces";
@@ -40,6 +42,7 @@ describe("useDeviceSurface", () => {
   beforeEach(() => {
     surfaces.mockReset();
     entries.current = [];
+    registryRevision.current = 0;
     localStorage.clear();
     localStorage.setItem("aoe-web-surface-preference", "structured");
   });
@@ -270,6 +273,50 @@ describe("useDeviceSurface", () => {
     await waitFor(() => expect(surfaces.mock.calls.length).toBeGreaterThan(2));
     expect(result.current.surface).toBe("terminal");
     expect([...result.current.cardSessions]).toEqual([]);
+  });
+
+  it("discards a surface document whose runtime disagrees with the row", async () => {
+    localStorage.setItem("aoe-web-surface-preference", "auto");
+    const workerDoc = { ...paneWithFeed, runtime: "worker", terminal: null };
+    surfaces.mockResolvedValueOnce(workerDoc).mockResolvedValue(null);
+    const { result, rerender } = renderHook(({ session }) => useDeviceSurface(session), {
+      initialProps: { session: pane },
+    });
+    await waitFor(() => expect(surfaces.mock.calls.length).toBeGreaterThan(1), { timeout: 3000 });
+    // The row is still the terminal pane, so the worker answer is discarded and the selected
+    // Session stays on the terminal it can render instead of a structured stack that excludes it.
+    expect(result.current.surface).toBe("terminal");
+
+    surfaces.mockResolvedValue(workerDoc);
+    rerender({ session: { ...pane, view: "structured" } });
+    await waitFor(() => expect(result.current.surface).toBe("structured"));
+  });
+
+  it("re-reads when the plugin registry changes without new UI entries", async () => {
+    const withoutFeed = {
+      ...paneWithFeed,
+      structured: { ...paneWithFeed.structured, transcript: "none" },
+    };
+    surfaces.mockResolvedValueOnce(paneWithFeed).mockResolvedValueOnce(withoutFeed).mockResolvedValueOnce(paneWithFeed);
+    const { result, rerender } = renderHook(() => useDeviceSurface(pane));
+    await waitFor(() => expect(result.current.canChoose).toBe(true));
+
+    // Enable or disable a provider from another client; the UI entries stay empty.
+    act(() => {
+      registryRevision.current = 1;
+    });
+    rerender();
+    await waitFor(() => expect(surfaces).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(result.current.canChoose).toBe(false));
+    expect(result.current.surface).toBe("terminal");
+
+    act(() => {
+      registryRevision.current = 2;
+    });
+    rerender();
+    await waitFor(() => expect(surfaces).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(result.current.canChoose).toBe(true));
+    expect(result.current.surface).toBe("structured");
   });
 
   it("remembers a pane it drew as cards for the stack's keep-alive", async () => {
