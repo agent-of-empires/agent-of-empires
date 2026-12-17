@@ -933,7 +933,7 @@ async fn toggle(
 ) -> Result<()> {
     let (target, mut write) = toggle_request(profile, profile_explicit, args, enabled)?;
     let client = crate::acp::client::HttpClient::new(
-        crate::acp::client::daemon_manager::require_config_daemon().await?,
+        crate::cli::daemon_start::require_config_daemon().await?,
     )?;
     if let Some(wanted) = write.project.take() {
         let path = registered_project(&client, write.profile.as_deref(), &wanted)
@@ -1499,7 +1499,7 @@ async fn toggle_rows(
         bail!("the daemon at {url} is remote, and this list reads this host's files");
     }
     let client = crate::acp::client::HttpClient::new(
-        crate::acp::client::daemon_manager::require_config_daemon().await?,
+        crate::cli::daemon_start::require_config_daemon().await?,
     )?;
     let project = match (registered_projects(&client, profile).await, profile) {
         (Ok(projects), _) => enclosing_project(&projects, &cwd.to_string_lossy()),

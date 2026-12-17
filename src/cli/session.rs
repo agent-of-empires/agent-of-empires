@@ -429,9 +429,8 @@ pub async fn run(profile: &str, command: SessionCommands) -> Result<()> {
 }
 
 async fn set_pin(profile: &str, args: SessionIdArgs, pinned: bool) -> Result<()> {
-    use crate::acp::client::{
-        daemon_manager::require_local_read_daemon, discovery::discover_env, HttpClient,
-    };
+    use crate::acp::client::{discovery::discover_env, HttpClient};
+    use crate::cli::daemon_start::require_local_read_daemon;
     use crate::daemon::{
         DaemonClientError, RuntimeHealth, UpdatePinBody, RUNTIME_PROTOCOL_VERSION,
     };
@@ -1038,7 +1037,8 @@ fn launch_imported(profile: &str, ids: &[String]) -> Result<()> {
 }
 
 async fn stop_session(profile: &str, args: SessionIdArgs) -> Result<()> {
-    use crate::acp::client::{daemon_manager::require_config_daemon, HttpClient};
+    use crate::acp::client::HttpClient;
+    use crate::cli::daemon_start::require_config_daemon;
     use crate::daemon::{StopTerminalBody, StopTerminalOutcome};
 
     anyhow::ensure!(
@@ -1147,7 +1147,8 @@ pub(super) async fn daemon_row<R>(
     profile: Option<&str>,
     pick: impl FnOnce(&[SessionResponse]) -> Result<R>,
 ) -> Result<(DaemonClient, RuntimeInfo, R)> {
-    let client = crate::acp::client::HttpClient::new(crate::acp::client::require_daemon().await?)?;
+    let client =
+        crate::acp::client::HttpClient::new(crate::cli::daemon_start::require_daemon().await?)?;
     row_from_snapshot(client.daemon_client().await?, profile, pick).await
 }
 
@@ -2332,9 +2333,8 @@ mod rename_tests {
 }
 
 async fn set_worktree_name(profile: &str, args: SetWorktreeNameArgs) -> Result<()> {
-    use crate::acp::client::{
-        daemon_manager::require_local_read_daemon, discovery::discover_env, HttpClient,
-    };
+    use crate::acp::client::{discovery::discover_env, HttpClient};
+    use crate::cli::daemon_start::require_local_read_daemon;
 
     anyhow::ensure!(
         !matches!(
@@ -2799,7 +2799,8 @@ async fn set_base(profile: &str, args: SetBaseArgs) -> Result<()> {
         Some(trimmed)
     };
 
-    use crate::acp::client::{discovery::discover_env, require_daemon, HttpClient};
+    use crate::acp::client::{discovery::discover_env, HttpClient};
+    use crate::cli::daemon_start::require_daemon;
 
     anyhow::ensure!(
         !matches!(

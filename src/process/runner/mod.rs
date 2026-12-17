@@ -751,7 +751,13 @@ mod tests {
         row.view = View::Structured;
         row.status = Status::Running;
         row.lifecycle_generation = 5;
-        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let storage = Storage::new_unwatched("default").unwrap();
+        storage
+            .update(|rows, _| {
+                *rows = vec![row.clone()];
+                Ok(())
+            })
+            .unwrap();
         let mut args = AcpRunnerArgs {
             socket: worker_registry::socket_path_for(&row.id).unwrap(),
             session_id: row.id.clone(),
@@ -787,7 +793,6 @@ mod tests {
             Some("default".into()),
         )
         .with_generation(args.generation);
-        let storage = Storage::open_unwatched("default").unwrap();
         storage
             .update(|rows, _| {
                 rows[0].lifecycle_generation = 6;
