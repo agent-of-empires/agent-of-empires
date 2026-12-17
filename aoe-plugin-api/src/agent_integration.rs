@@ -54,7 +54,7 @@ pub struct AgentIntegrationContribution {
     /// Requires API 53: the config directories the sandbox seeds into its store
     /// for this agent. Honoured only when a reserved-namespace plugin takes over
     /// a bundled tool, whose fallback rows it must match on `host_dir` and
-    /// `container_dir`. Omitting it inherits the fallback; an array replaces it.
+    /// `container_dir`. Omitting it inherits the fallback; a non-empty array replaces it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sandbox_mounts: Vec<AgentSandboxMount>,
 }
