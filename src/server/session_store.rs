@@ -1083,6 +1083,7 @@ mod tests {
                         event: Arc::new(event),
                         worker_generation: None,
                         sidebar_status: None,
+                        recorded_at: None,
                     })
                     .unwrap();
                 tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -1132,6 +1133,7 @@ mod tests {
                         event: Arc::new(event),
                         worker_generation: None,
                         sidebar_status,
+                        recorded_at: None,
                     })
                     .unwrap();
                 tokio::time::timeout(std::time::Duration::from_secs(10), async {

@@ -533,7 +533,8 @@ pub async fn acp_replay(
         };
         (snapshot, None)
     };
-    let ReplaySnapshot { page, floor } = snapshot;
+    let ReplaySnapshot { mut page, floor } = snapshot;
+    let recorded = std::mem::take(&mut page.recorded_at);
     let (highest_seq, lowest_seq, next_cursor, has_more) = (
         page.highest_seq,
         page.lowest_seq,
@@ -543,7 +544,7 @@ pub async fn acp_replay(
     let (frames, rows) = if q.view.as_deref() == Some("rows") {
         let mut model = page_model(&state.acp_event_store, &id, &page.events);
         for (seq, event) in &page.events {
-            model.apply_event(*seq, event);
+            model.apply_recorded_event(*seq, event, recorded.get(seq).copied());
         }
         (Vec::new(), Some(model.rows().to_vec()))
     } else {
@@ -556,6 +557,7 @@ pub async fn acp_replay(
                 event: Arc::new(event),
                 worker_generation: None,
                 sidebar_status: None,
+                recorded_at: None,
             })
             .collect();
         (frames, None)
@@ -568,6 +570,11 @@ pub async fn acp_replay(
         lowest_seq,
         next_cursor,
         has_more,
+        recorded_at: if rows.is_some() {
+            Default::default()
+        } else {
+            recorded.into_iter().collect()
+        },
         rows,
         history_identity,
     })

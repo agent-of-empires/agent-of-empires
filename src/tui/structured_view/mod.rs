@@ -201,6 +201,7 @@ pub(crate) struct ViewSideInfo {
     session: Result<crate::acp::session_paths::SessionViewInfo, String>,
     compaction_reminder: Option<u8>,
     notice_policy: crate::session::config::NoticePolicy,
+    show_message_times: bool,
     /// Initial daemon-owned prompt-queue snapshot, so the queue strip and
     /// ArrowUp recall reflect prompts queued elsewhere. Empty on a fetch error.
     queued: Vec<QueuedPromptView>,
@@ -248,6 +249,13 @@ async fn setup_view(endpoint: DaemonEndpoint, session_id: &str) -> Result<ViewSe
                     Default::default()
                 }
             };
+            let show_message_times = match http.show_message_times().await {
+                Ok(show) => show,
+                Err(e) => {
+                    tracing::warn!(target: "acp.tui", "message time setting fetch failed; times stay hidden: {e}");
+                    false
+                }
+            };
             let queued = match http.queue_list(&session_id).await {
                 Ok(entries) => entries,
                 Err(e) => {
@@ -260,6 +268,7 @@ async fn setup_view(endpoint: DaemonEndpoint, session_id: &str) -> Result<ViewSe
                     session,
                     compaction_reminder,
                     notice_policy,
+                    show_message_times,
                     queued,
                 })
                 .await;
@@ -476,6 +485,7 @@ fn apply_session_info(
 pub(crate) fn apply_side_info(state: &mut StructuredViewState, side: ViewSideInfo) {
     state.compaction_reminder_percent = side.compaction_reminder;
     state.notice_policy = side.notice_policy;
+    state.set_message_times(side.show_message_times);
     state.set_queue_snapshot(side.queued);
     match side.session {
         Ok(info) => apply_session_info(state, info),
@@ -1216,7 +1226,12 @@ fn next_wake(state: &StructuredViewState, toast_deadline: Option<Instant>) -> Op
     let working = state
         .is_working()
         .then(|| next_working_frame(Instant::now()));
-    [toast_deadline, notice, wakeup, working]
+    let midnight = state
+        .message_times
+        .as_ref()
+        .and_then(|times| times.stale_after(crate::time::Timestamp::now()))
+        .map(|after| Instant::now() + after);
+    [toast_deadline, notice, wakeup, working, midnight]
         .into_iter()
         .flatten()
         .min()
@@ -3461,6 +3476,7 @@ mod tests {
                         has_more: low > 1,
                         rows: Some(model.rows().to_vec()),
                         history_identity: None,
+                        recorded_at: Default::default(),
                     })
                 }
             }),

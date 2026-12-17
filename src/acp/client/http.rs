@@ -408,9 +408,11 @@ impl HttpClient {
         page_size: u64,
     ) -> Result<ReplayResponse, HttpError> {
         let mut frames = Vec::new();
+        let mut recorded_at = std::collections::BTreeMap::new();
         let (highest_seq, lowest_seq, lost) = self
             .replay_pages(session_id, since, page_size, ReplayKind::Live, |page, _| {
                 frames.extend(page.frames);
+                recorded_at.extend(page.recorded_at);
             })
             .await?;
         Ok(ReplayResponse {
@@ -422,6 +424,7 @@ impl HttpClient {
             has_more: false,
             rows: None,
             history_identity: None,
+            recorded_at,
         })
     }
 
@@ -486,6 +489,7 @@ impl HttpClient {
                     history_identity = page.history_identity.take();
                 }
                 snapshot_highest = cap;
+                let recorded = std::mem::take(&mut page.recorded_at);
                 for frame in page.frames {
                     if frame.seq <= last_seen || frame.seq > cap {
                         continue;
@@ -498,7 +502,11 @@ impl HttpClient {
                         }
                         _ => coverage.push((frame.seq, frame.seq)),
                     }
-                    model.apply_event(frame.seq, &frame.event);
+                    model.apply_recorded_event(
+                        frame.seq,
+                        &frame.event,
+                        recorded.get(&frame.seq).copied(),
+                    );
                 }
             })
             .await?;
@@ -1298,6 +1306,21 @@ impl HttpClient {
             .acp_compaction_reminder
             .then_some(about.acp_compaction_reminder_percent)
             .filter(|pct| (1..=99).contains(pct)))
+    }
+
+    /// Whether the daemon shows message times, for the same reason as
+    /// [`Self::compaction_reminder`].
+    pub async fn show_message_times(&self) -> Result<bool, HttpError> {
+        #[derive(serde::Deserialize)]
+        struct MessageTimesAbout {
+            #[serde(default)]
+            acp_show_message_times: bool,
+        }
+        let url = format!("{}/api/about", self.endpoint.base_url);
+        let response = self.execute(self.http.get(&url)).await?;
+        let response = check_status(response, "<about>")?;
+        let about = crate::daemon::decode_json::<MessageTimesAbout>(response).await?;
+        Ok(about.acp_show_message_times)
     }
 
     /// The daemon's notice display policy, for the same reason as

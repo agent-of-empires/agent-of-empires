@@ -246,6 +246,8 @@ pub struct TranscriptModel {
     steering: bool,
     /// The client holds no rows below this model's, so an open tool's terminal needs a start.
     prior_rows_unseen: bool,
+    /// When the event being folded was recorded, for rows rebuilt from the log.
+    recorded_at: Option<Timestamp>,
 }
 
 impl TranscriptModel {
@@ -318,6 +320,7 @@ impl TranscriptModel {
             turn_has_output,
             steering,
             prior_rows_unseen: _,
+            recorded_at: _,
         } = self;
         TranscriptPrefixState {
             last_seq: *last_seq,
@@ -359,6 +362,7 @@ impl TranscriptModel {
             turn_has_output,
             steering,
             prior_rows_unseen: _,
+            recorded_at: _,
         } = self;
         TranscriptGrouping {
             open_message_group: open_message_group.clone(),
@@ -438,6 +442,7 @@ impl TranscriptModel {
             turn_has_output,
             steering,
             prior_rows_unseen: false,
+            recorded_at: None,
         }
     }
 
@@ -561,6 +566,20 @@ impl TranscriptModel {
         }
     }
 
+    /// [`Self::apply_event`] for an event read back from the log: its rows carry
+    /// `recorded_at` rather than the time of the replay.
+    pub fn apply_recorded_event(
+        &mut self,
+        seq: u64,
+        event: &Event,
+        recorded_at: Option<Timestamp>,
+    ) -> Vec<TranscriptDelta> {
+        self.recorded_at = recorded_at;
+        let deltas = self.apply_event(seq, event);
+        self.recorded_at = None;
+        deltas
+    }
+
     /// Apply one event at `seq`, returning the row changes it produced.
     pub fn apply_event(&mut self, seq: u64, event: &Event) -> Vec<TranscriptDelta> {
         if seq <= self.last_seq {
@@ -619,6 +638,7 @@ impl TranscriptModel {
                         _ => format!("user-seq-{seq}"),
                     };
                     let mut row = self.grouped_row(id, TranscriptRowKind::UserPrompt, text.clone());
+                    self.stamp(&mut row);
                     row.attachments = attachments.clone();
                     row.origin_plugin = origin_plugin.clone();
                     row.origin_session = origin_session.clone();
@@ -982,7 +1002,7 @@ impl TranscriptModel {
             title,
             args_preview,
             prompt,
-            started_at.unwrap_or_else(Timestamp::now),
+            started_at.unwrap_or_else(|| self.clock()),
             diffs,
         );
         if !synthesized.is_empty() {
@@ -1013,6 +1033,11 @@ impl TranscriptModel {
             }
         }
         vec![patch(row)]
+    }
+
+    /// When the event being folded happened: its recorded time on a rebuild, now when live.
+    fn clock(&self) -> Timestamp {
+        self.recorded_at.unwrap_or_else(Timestamp::now)
     }
 
     /// Synthesize a `tool_start` for a call first seen by a later frame, so a card renders.
@@ -1085,7 +1110,7 @@ impl TranscriptModel {
     /// Close every `tool_start` without a terminal row with a `tool_stopped`
     /// carrying any buffered output.
     fn sweep_open_tools(&mut self, seq: u64) -> Vec<TranscriptDelta> {
-        let now = Timestamp::now();
+        let now = self.clock();
         let mut deltas = Vec::new();
         for index in 0..self.tools.len() {
             let (id, tool) = self.tools.get_index_mut(index).expect("tool index");
@@ -1130,7 +1155,21 @@ impl TranscriptModel {
         removed
     }
 
-    fn append(&mut self, row: TranscriptRow) -> TranscriptDelta {
+    /// Tool rows keep the times their payload carries.
+    fn stamp(&self, row: &mut TranscriptRow) {
+        let carries_own_time = matches!(
+            row.kind,
+            TranscriptRowKind::ToolStart
+                | TranscriptRowKind::ToolComplete
+                | TranscriptRowKind::ToolError
+        );
+        if let Some(at) = self.recorded_at.filter(|_| !carries_own_time) {
+            row.at = at;
+        }
+    }
+
+    fn append(&mut self, mut row: TranscriptRow) -> TranscriptDelta {
+        self.stamp(&mut row);
         self.row_ids.insert(row.id.clone());
         self.row_seq.insert(row.id.clone(), self.last_seq);
         self.rows.push(row.clone());
@@ -1523,6 +1562,28 @@ mod tests {
             memory_recall: None,
             diffs: Vec::new(),
         }
+    }
+
+    /// Rebuilt rows carry the logged time, except tool rows, which keep their payload's.
+    #[test]
+    fn replayed_rows_carry_the_time_the_event_was_recorded() {
+        let mut m = TranscriptModel::new();
+        m.apply_recorded_event(1, &prompt("hi"), Some(at(10)));
+        m.apply_recorded_event(2, &chunk("reply"), Some(at(20)));
+        m.apply_recorded_event(3, &started(tool("t", "Bash")), Some(at(30)));
+        m.apply_recorded_event(4, &chunk("more"), None);
+        let times: Vec<_> = m.rows().iter().map(|r| (r.kind, r.at)).collect();
+        assert_eq!(times[0], (TranscriptRowKind::UserPrompt, at(10)));
+        assert_eq!(times[1], (TranscriptRowKind::Message, at(20)));
+        assert_eq!(times[2], (TranscriptRowKind::ToolStart, at(100)));
+        assert!(
+            times[3].1 > at(1_000_000),
+            "a live event keeps its arrival time"
+        );
+        // A start synthesized for an update with no start time takes the recorded time.
+        m.apply_recorded_event(5, &updated("u", Some("Read"), None, None), Some(at(40)));
+        let start = m.rows().iter().find(|r| r.id == "start-u").unwrap();
+        assert_eq!(start.at, at(40));
     }
 
     /// A batch merge is the per-row upsert the snapshot path used, in the same

@@ -5,7 +5,7 @@
 // resolves through ArtifactImage's authenticated fetch instead (see artifactMedia.tsx).
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import {
   AssistantRuntimeProvider,
   ThreadPrimitive,
@@ -14,6 +14,7 @@ import {
 } from "@assistant-ui/react";
 
 import { parseJsonObject } from "../../lib/acpArgs";
+import { AcpPrefsProvider, type AcpPrefs } from "../../lib/acpPrefs";
 import { writeClipboard } from "../../lib/clipboard";
 import * as openInNewTabModule from "../../lib/openInNewTab";
 import type { ActivityRow, ToolCall } from "../../lib/acpTypes";
@@ -481,5 +482,37 @@ describe("AssistantMessage copy buttons", () => {
     expect(full).toContain("**Read**");
     expect(full).toContain('"path": "a.rs"');
     expect(full).toContain("fn a() {}");
+  });
+});
+
+describe("message times", () => {
+  const sentAt = new Date("2026-12-16T22:05:09Z");
+  const prefs: AcpPrefs = {
+    showToolDurations: true,
+    wrapToolOutput: false,
+    replayEvents: 0,
+    compactionReminder: false,
+    compactionReminderPercent: 75,
+    noticeDisplay: "persistent",
+    noticeTimeoutSecs: 10,
+    showMessageTimes: true,
+  };
+
+  it("labels each prompt and reply, with the full date and time on hover", async () => {
+    render(
+      <AcpPrefsProvider value={prefs}>
+        <Harness
+          messages={[
+            { role: "user", content: [{ type: "text", text: "hi" }], createdAt: sentAt },
+            { role: "assistant", content: [{ type: "text", text: "hello" }], createdAt: sentAt },
+          ]}
+        />
+      </AcpPrefsProvider>,
+    );
+    const times = screen.getAllByTestId("message-time");
+    expect(times).toHaveLength(2);
+    expect(times[0].getAttribute("datetime")).toBe("2026-12-16T22:05:09.000Z");
+    act(() => times[0].focus());
+    expect((await screen.findByRole("tooltip")).textContent).toContain("2026");
   });
 });
