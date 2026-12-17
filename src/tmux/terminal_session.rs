@@ -9,9 +9,9 @@ use anyhow::{bail, Result};
 use super::session::{launch_script_env, EphemeralEnvFile};
 use super::utils::{append_session_setup_args, is_pane_dead, sanitize_session_name};
 use super::{refresh_session_cache, CONTAINER_TERMINAL_PREFIX, TERMINAL_PREFIX};
-use crate::cli::truncate_id;
 use crate::process;
 use crate::session::environment::{login_shell_command, user_shell};
+use crate::util::truncate_id;
 
 /// Classifies a paired terminal: adjusts the tmux session prefix and the
 /// human-readable label used in error messages.

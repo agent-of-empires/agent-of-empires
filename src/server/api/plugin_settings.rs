@@ -121,7 +121,8 @@ fn installed_agent_options<'a>(
 /// uninstalled harnesses.
 async fn acp_agent_options(state: &AppState) -> Vec<SelectOption> {
     let registry = crate::acp::AgentRegistry::with_defaults();
-    let mut opts = installed_agent_options(registry.list(), crate::cli::acp::command_present);
+    let mut opts =
+        installed_agent_options(registry.list(), crate::acp::command_lookup::command_present);
 
     // Custom ACP agents live in the per-profile config, so resolve the profile
     // and keep entries whose command parses as a valid ACP adapter.

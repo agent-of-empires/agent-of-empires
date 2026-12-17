@@ -121,7 +121,7 @@ pub(crate) use instance::{
     host_hook_agent, host_hook_declared_agent, host_hook_disclosure,
     host_hook_disclosure_config_with_repo, host_hook_post_install_notes, HostHookDisclosure,
 };
-pub(crate) use instance::{reports_tmux_session_gone, resolved_agent_for, UNBOUND_STORE_HINT};
+pub(crate) use instance::{is_terminated, resolved_agent_for, UNBOUND_STORE_HINT};
 pub(crate) use instance::{
     ConversationState, LaunchFinalizationPending, LaunchReservation, ManagedResumeRefused,
     ResumeAttemptPolicy, ResumeLaunchOptions, ResumeProfileConfig,
