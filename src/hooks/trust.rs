@@ -232,7 +232,7 @@ pub fn trust_gemini_project(
     Ok(())
 }
 
-/// Where a plugin-declared trust record lives: the session's config dir, else the
+/// Where a declared (plugin or bundled fallback) trust record lives: the session's config dir, else the
 /// declared env var's dir, else `home`.
 pub fn declared_trust_path(
     trust: &AgentTrustDeclaration,
@@ -309,7 +309,7 @@ pub fn is_other_builtin_trust_file(
             && from_env("GEMINI_CLI_TRUSTED_FOLDERS_PATH").is_some_and(|file| same(path, &file)))
 }
 
-/// Writes a plugin-declared trust leaf, with the project path as one object key.
+/// Writes a declared (plugin or bundled fallback) trust leaf, with the project path as one object key.
 ///
 /// Strict where the built-in writers are lenient: a malformed file or a non-object
 /// on the pointer is an error, never replaced. The host picks `policy`.
