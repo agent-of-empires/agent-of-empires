@@ -159,6 +159,18 @@ const OPEN_SUBAGENTS_SQL: &str = "SELECT latest.event_json
            IN ('running', 'requires_action')
      ORDER BY latest.seq ASC";
 
+/// Each subagent's latest snapshot, oldest first, after the last `AgentSwitched`.
+const LATEST_SUBAGENTS_SQL: &str = "SELECT latest.event_json
+     FROM (SELECT event_json, MAX(seq) AS seq
+           FROM acp_events
+           WHERE session_id = ?1
+             AND discriminant = 'SubagentUpdated'
+             AND seq > COALESCE((SELECT MAX(seq) FROM acp_events
+                                 WHERE session_id = ?1
+                                   AND discriminant = 'AgentSwitched'), 0)
+           GROUP BY json_extract(event_json, '$.SubagentUpdated.subagent.session_id')) AS latest
+     ORDER BY latest.seq ASC";
+
 /// The agents of workflow run `run_id` the log has launched, and those of
 /// them it has completed.
 fn workflow_agents(conn: &rusqlite::Connection, session_id: &str, run_id: &str) -> WorkflowAgents {
@@ -513,6 +525,24 @@ impl EventStore {
         .iter()
         .filter_map(
             |json| match decode_logged(json, session_id, "open_subagents")? {
+                Event::SubagentUpdated { subagent, .. } => Some(subagent),
+                _ => None,
+            },
+        )
+        .collect()
+    }
+
+    /// Every subagent's latest snapshot, for the session list.
+    pub fn latest_subagents(&self, session_id: &str) -> Vec<SubagentRecord> {
+        query_strings(
+            &self.conn(),
+            LATEST_SUBAGENTS_SQL,
+            "latest_subagents",
+            session_id,
+        )
+        .iter()
+        .filter_map(
+            |json| match decode_logged(json, session_id, "latest_subagents")? {
                 Event::SubagentUpdated { subagent, .. } => Some(subagent),
                 _ => None,
             },

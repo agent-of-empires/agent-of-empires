@@ -115,6 +115,19 @@ pub(crate) async fn project_sessions(
                 }));
             }
             if structured_live {
+                session.subagents = state
+                    .acp_event_store
+                    .latest_subagents(&inst.id)
+                    .into_iter()
+                    .map(|child| SubagentSummary {
+                        title: child
+                            .title
+                            .or(child.description)
+                            .unwrap_or_else(|| "Subagent".into()),
+                        id: child.session_id,
+                        state: child.state.wire_str().into(),
+                    })
+                    .collect();
                 session.pending_approvals = settleable_approvals(state, &inst.id, acp_worker_state)
                     .into_iter()
                     .map(|approval| PendingApproval {
@@ -1514,6 +1527,7 @@ mod workspace_ordering_tests {
             next_wakeup_reason: None,
             monitor_active: false,
             monitor_description: None,
+            subagents: Vec::new(),
             urgent: false,
             pinned_at: None,
             archived_at: None,

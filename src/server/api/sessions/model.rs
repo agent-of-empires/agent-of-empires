@@ -260,6 +260,8 @@ pub(super) fn session_response_from_instance_with_plan(
         next_wakeup_reason,
         monitor_active,
         monitor_description,
+        // Overlaid in list_sessions; single-session responses omit it.
+        subagents: Vec::new(),
     }
 }
 
