@@ -3,10 +3,10 @@ import type { ReactNode } from "react";
 import { RESTART_TAG } from "../../lib/settingRow";
 import { SECTION_DESCRIPTION, SECTION_HEADING, SETTING_TAG } from "../../lib/surfaces";
 
-/** At 1440px and wider a titled section is two columns: its heading and notes, then its rows. Untitled content
- *  keeps the page's full width. */
+/** At 1440px and wider a titled section is two columns, its heading and notes beside its rows, and runs 920px wide,
+ *  past the page's 760px that untitled content keeps. */
 const WIDE_SECTION =
-  "min-[1440px]:grid min-[1440px]:grid-cols-[240px_minmax(0,640px)] min-[1440px]:gap-x-10 min-[1440px]:space-y-0";
+  "min-[1440px]:grid min-[1440px]:w-[920px] min-[1440px]:grid-cols-[240px_minmax(0,640px)] min-[1440px]:gap-x-10 min-[1440px]:space-y-0";
 
 /** One Settings section: a heading, an optional line under it and a "Needs restart" tag, then its rows. */
 export function SettingsGroup({

@@ -2,8 +2,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { NavigationType } from "react-router-dom";
 import { Users } from "lucide-react";
-import { CARD, PHONE_BANNER_CARD, SETTING_TAG } from "../lib/surfaces";
-import { RESTART_TAG, restartForAll, visibleFields } from "../lib/settingRow";
+import { CARD, PHONE_BANNER_CARD } from "../lib/surfaces";
+import { restartForAll, visibleFields } from "../lib/settingRow";
 
 import { useServerDown } from "../lib/connectionState";
 import { useIsWideViewport } from "../hooks/useIsWideViewport";
@@ -131,8 +131,6 @@ const CITYHALL_SIDEBAR: SidebarItem[] = CITYHALL_TAB_IDS.map((id) => page(id));
 // The `theme` fields CityHall's Theme drops; shared with `curateCityhallSchema`
 // below so the search index and the rendered pages cannot drift apart.
 const CITYHALL_THEME_HIDDEN = ["color_mode", "idle_decay_minutes"];
-/** The page title's "Needs restart" tag, which describes the rows of a one-section page. */
-const PAGE_RESTART_ID = "settings-page-restart";
 const WORKTREE_NOTES = { path_template: (typed: string) => <WorktreePathPreview template={typed} /> };
 
 // Fields the CityHall settings search may surface: only sections whose tab is in
@@ -562,39 +560,6 @@ export function SettingsView({
     [schema, selectedProfile, sendSave],
   );
 
-  // A page whose settings are one untitled section says "Needs restart" beside its title, when every open row needs it.
-  const soleSection = ((): {
-    section: string;
-    onlyFields?: readonly string[];
-    hideFields?: readonly string[];
-  } | null => {
-    switch (activeTab) {
-      case "trash":
-        return { section: "session", onlyFields: TRASH_FIELDS };
-      case "tmux":
-        return { section: "tmux" };
-      case "sandbox":
-        return { section: "sandbox" };
-      case "logs":
-        return { section: "logging" };
-      case "mcp-servers":
-        return cityhall ? null : { section: "mcp" };
-      case "theme":
-        return {
-          section: "theme",
-          onlyFields: fieldsOnTab(schema, "theme", "theme"),
-          hideFields: cityhall ? CITYHALL_THEME_HIDDEN : undefined,
-        };
-      default:
-        return null;
-    }
-  })();
-  const pageRestart =
-    soleSection !== null &&
-    restartForAll(visibleFields(schema, soleSection.section, soleSection.onlyFields, soleSection.hideFields))
-      ? PAGE_RESTART_ID
-      : undefined;
-
   const renderTabContent = () => {
     // Pages that render before settings load: hand-written ones, and mixed ones that guard their schema slot.
     const settingsFree = new Set<TabId>([
@@ -616,8 +581,7 @@ export function SettingsView({
       return <div className="text-sm text-text-secondary">Loading settings...</div>;
     }
 
-    // A schema section under its own heading. The heading carries "Needs restart" when every open row needs it, apart
-    // from any named in `appliesNow`.
+    // A schema section under its own heading. The heading carries "Needs restart" when most open rows need it.
     const titled = ({
       title,
       description,
@@ -627,7 +591,6 @@ export function SettingsView({
       hideFields,
       advancedSubtitle,
       testId,
-      appliesNow,
       loaded = true,
       guard = null,
     }: {
@@ -639,15 +602,13 @@ export function SettingsView({
       hideFields?: readonly string[];
       advancedSubtitle?: string;
       testId?: string;
-      /** Open rows that apply at once: the heading can still say "Needs restart", and they say "Applies now". */
-      appliesNow?: readonly string[];
       /** False while the settings load: the heading shows, the rows wait. */
       loaded?: boolean;
       /** The schema's loading or error notice, shown in place of the rows. */
       guard?: ReactNode;
     }) => {
       const restartId =
-        !guard && restartForAll(visibleFields(schema, section, onlyFields, hideFields), appliesNow)
+        !guard && restartForAll(visibleFields(schema, section, onlyFields, hideFields))
           ? `settings-restart-${section}-${title.replace(/\W+/g, "-")}`
           : undefined;
       return (
@@ -774,7 +735,6 @@ export function SettingsView({
             values={session}
             onSaveField={sendSave}
             onlyFields={TRASH_FIELDS}
-            restartAbove={pageRestart}
           />
         );
 
@@ -792,7 +752,6 @@ export function SettingsView({
               focusRequest={focusRequest}
               values={sandbox}
               onSaveField={sendSave}
-              restartAbove={pageRestart}
               advancedSubtitle="Resource limits, custom instructions, environment, volumes, and ports."
             />
           </>
@@ -844,7 +803,6 @@ export function SettingsView({
               onSaveField={saveThemeField}
               onlyFields={fieldsOnTab(schema, "theme", "theme")}
               hideFields={cityhall ? CITYHALL_THEME_HIDDEN : undefined}
-              restartAbove={pageRestart}
             />
             <FontSettings />
           </div>
@@ -870,7 +828,13 @@ export function SettingsView({
               <PanelsSettings />
             </div>
             <SettingsGroup title="Diff">
-              {settings ? <DiffSettings /> : <div className="text-sm text-text-secondary">Loading settings...</div>}
+              {settings ? (
+                <div className={`${CARD} py-3`}>
+                  <DiffSettings />
+                </div>
+              ) : (
+                <div className="text-sm text-text-secondary">Loading settings...</div>
+              )}
             </SettingsGroup>
           </div>
         );
@@ -883,7 +847,6 @@ export function SettingsView({
             focusRequest={focusRequest}
             values={settings?.tmux ?? {}}
             onSaveField={sendSave}
-            restartAbove={pageRestart}
           />
         );
 
@@ -961,7 +924,6 @@ export function SettingsView({
                   focusRequest={focusRequest}
                   values={settings.logging ?? {}}
                   onSaveField={sendSave}
-                  restartAbove={pageRestart}
                   advancedSubtitle="Sink and rotation; some fields require restarting aoe to take effect."
                 />
               ))}
@@ -1013,7 +975,6 @@ export function SettingsView({
               section: "web",
               values: web,
               hideFields: [...fieldsOnTab(schema, "web", "layout"), ...fieldsOnTab(schema, "web", "web-terminal")],
-              appliesNow: ["notify_muted_plugins"],
               loaded: !!settings,
             })}
             {titled({ title: "Sounds", section: "sound", values: settings?.sound ?? {}, loaded: !!settings })}
@@ -1057,7 +1018,6 @@ export function SettingsView({
                     focusRequest={focusRequest}
                     values={settings.mcp ?? {}}
                     onSaveField={sendSave}
-                    restartAbove={pageRestart}
                   />
                 ) : (
                   <div className="text-sm text-text-secondary">Loading settings...</div>
@@ -1212,18 +1172,13 @@ export function SettingsView({
             className={
               activeTab === "skills"
                 ? "p-4 md:p-6 space-y-5"
-                : "p-4 md:px-8 md:py-8 lg:px-12 md:max-lg:max-w-[calc(760px+4rem)] lg:max-[1440px]:max-w-[calc(760px+6rem)] min-[1440px]:max-w-[calc(920px+6rem)] space-y-5"
+                : "p-4 md:px-8 md:py-8 lg:px-12 md:max-lg:max-w-[calc(760px+4rem)] lg:max-w-[calc(760px+6rem)] space-y-5"
             }
           >
             <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
               <div className="flex items-center gap-3">
                 {/* A phone's header carries the section's name. */}
                 <h2 className="max-md:hidden text-lg font-semibold text-text-primary">{currentTabLabel}</h2>
-                {pageRestart && (
-                  <span id={PAGE_RESTART_ID} data-testid="settings-page-restart" className={SETTING_TAG}>
-                    {RESTART_TAG}
-                  </span>
-                )}
                 {introId && introFolded && <SettingsIntroReopen onReopen={() => reopenIntro(introId)} />}
               </div>
               {showProfilePicker && (

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// Settings layout: section headings, and "Needs restart" said once per section or beside a one-section page's title.
+// Settings layout: "Needs restart" said once on a section's heading, and still in each row's description.
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, within } from "@testing-library/react";
@@ -28,18 +28,8 @@ const SYSTEMD = [
   row("systemd", "survive_daemon_restart", "Keep Sessions running when the Daemon restarts", restart),
   row("systemd", "slice", "Slice", { ...restart, advanced: true, widget: { kind: "text" } }),
 ];
-const TMUX_SOCKET = row("tmux", "socket_name", "Socket name", { ...restart, widget: { kind: "text" } });
-
-// Notifications' Server defaults: the push rows need a restart, the plugin row applies at once.
-const NOTIFY = [
-  row("web", "notify_on_waiting", "A Session needs you", restart),
-  row("web", "notify_on_error", "A Session hits an error", restart),
-  row("web", "notify_muted_plugins", "Notifications from plugins"),
-];
 
 let schema: unknown[] = [];
-// Browser push needs a service worker; this file only checks the schema sections under it.
-vi.mock("../NotificationSettings", () => ({ NotificationSettings: () => null }));
 vi.mock("../../lib/api", () => ({
   fetchDevices: vi.fn(() => Promise.resolve(null)),
   fetchThemes: vi.fn(() => Promise.resolve([])),
@@ -82,7 +72,7 @@ const describedBy = (label: string) =>
     ?.split(" ");
 
 describe("Settings layout", () => {
-  it("puts one Needs restart on a section's heading when every open row needs it, and keeps it on folded rows", async () => {
+  it("puts one Needs restart on a section's heading when its open rows need it, and keeps it on folded rows", async () => {
     schema = SYSTEMD;
     renderTab("idle-and-sleep");
     await screen.findByText("Run Sessions in systemd scopes");
@@ -94,27 +84,5 @@ describe("Settings layout", () => {
     expect(describedBy("Run Sessions in systemd scopes")).toContain(within(heading).getByText("Needs restart").id);
     fireEvent.click(within(group).getByRole("button", { name: /Advanced/ }));
     expect(within(rowOf("Slice")).getByText("Needs restart")).toBeTruthy();
-    expect(screen.queryByTestId("settings-page-restart")).toBeNull();
-  });
-
-  it("says Needs restart once on Server defaults and Applies now on the plugin row", async () => {
-    schema = NOTIFY;
-    renderTab("notifications");
-    await screen.findByText("A Session needs you");
-    const heading = screen.getByRole("heading", { level: 3, name: /Server defaults/ });
-    expect(within(heading).getByText("Needs restart")).toBeTruthy();
-    expect(screen.getAllByText("Needs restart")).toHaveLength(1);
-    expect(within(rowOf("A Session needs you")).queryByText("Needs restart")).toBeNull();
-    expect(within(rowOf("Notifications from plugins")).getByText("Applies now")).toBeTruthy();
-    expect(screen.getAllByText("Applies now")).toHaveLength(1);
-  });
-
-  it("on a page of one untitled section where every row needs it, says Needs restart beside the title", async () => {
-    schema = [TMUX_SOCKET];
-    renderTab("tmux");
-    await screen.findByText("Socket name");
-    expect(describedBy("Socket name")).toContain(screen.getByTestId("settings-page-restart").id);
-    expect(within(rowOf("Socket name")).queryByText("Needs restart")).toBeNull();
-    expect(screen.getAllByText("Needs restart")).toHaveLength(1);
   });
 });

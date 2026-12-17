@@ -16,11 +16,13 @@ const CONTROL_CLASS: Record<ControlPlacement, string> = {
   block: "col-span-2 pt-2",
 };
 
-// A phone shows the key on its own last line. With a mouse it sits after the label on the label's line and shows
-// on hover or focus; it keeps its room while hidden, so rows don't jump, and opacity keeps the copy button reachable
-// by Tab.
-const KEY_PLACE =
-  "order-2 basis-full sm:pointer-fine:order-none sm:pointer-fine:basis-0 sm:pointer-fine:flex-1 sm:pointer-fine:min-w-24 sm:pointer-fine:opacity-0 sm:pointer-fine:group-hover:opacity-100 sm:pointer-fine:group-focus-within:opacity-100";
+// A phone shows the key on its own last line. With a mouse it takes the space left after the label and its tags,
+// laid over that space so it never adds a line, cut to fit, and shows on hover or focus; opacity keeps the copy
+// button reachable by Tab.
+const KEY_SLOT =
+  "order-2 basis-full sm:pointer-fine:order-none sm:pointer-fine:ml-1 sm:pointer-fine:relative sm:pointer-fine:basis-0 sm:pointer-fine:flex-1 sm:pointer-fine:self-stretch sm:pointer-fine:min-w-0";
+const KEY_OVER =
+  "sm:pointer-fine:absolute sm:pointer-fine:inset-0 sm:pointer-fine:overflow-x-clip sm:pointer-fine:opacity-0 sm:pointer-fine:group-hover:opacity-100 sm:pointer-fine:group-focus-within:opacity-100";
 
 /** A schema setting: label, tags and lock, its plain line, its copyable key, and the control. */
 export function SettingRow({
@@ -68,24 +70,22 @@ export function SettingRow({
   return (
     // With a mouse the hover tint runs to the card's edges.
     <div className="group grid grid-cols-[minmax(0,1fr)_auto] gap-x-4 py-3 sm:pointer-fine:-mx-4 sm:pointer-fine:px-4 sm:pointer-fine:hover:bg-surface-700/30">
-      <div className="col-start-1 row-start-1 flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5">
-        {/* `contents` lets the key sit between the label's line and its summary while the summary stays inside the
-            label, so clicking it still reaches the control. */}
+      <div className="col-start-1 row-start-1 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1">
+        {/* `contents` puts the label, its tags and the key on shared lines, the key after the last tag, while the
+            summary stays inside the label, so clicking it still reaches the control. */}
         <Text {...(group ? {} : { htmlFor: row.controlId })} className="contents">
-          <span className="flex min-w-0 max-w-full flex-wrap items-center gap-x-1.5 gap-y-1">
-            <span id={row.labelId} className="text-[15px] md:text-sm text-text-primary">
-              {d.label}
-            </span>
-            <span id={metaId} className="contents">
-              {tags.map((tag) => (
-                <span key={tag} className={SETTING_TAG}>
-                  {tag}
-                </span>
-              ))}
-              {locked && (
-                <Lock role="img" aria-label="Asks for the passphrase" className="h-[13px] w-[13px] text-text-dim" />
-              )}
-            </span>
+          <span id={row.labelId} className="text-[15px] md:text-sm text-text-primary">
+            {d.label}
+          </span>
+          <span id={metaId} className="contents">
+            {tags.map((tag) => (
+              <span key={tag} className={SETTING_TAG}>
+                {tag}
+              </span>
+            ))}
+            {locked && (
+              <Lock role="img" aria-label="Asks for the passphrase" className="h-[13px] w-[13px] text-text-dim" />
+            )}
           </span>
           {d.summary && (
             <span
@@ -104,21 +104,25 @@ export function SettingRow({
             </span>
           )}
         </Text>
-        <div
-          className={`flex min-w-0 items-center gap-1.5 font-mono text-[11.5px] md:text-meta text-text-dim ${KEY_PLACE}`}
-        >
-          <span className="truncate">{key}</span>
-          <button
-            type="button"
-            aria-label="Copy config key"
-            onClick={() => void copy(key)}
-            className={COMPACT_COPY_BUTTON_CLASS}
+        <div className={KEY_SLOT}>
+          <div
+            className={`flex min-w-0 items-center gap-1.5 font-mono text-[11.5px] md:text-meta text-text-dim ${KEY_OVER}`}
           >
-            {copied ? <Check className="h-3 w-3" aria-hidden /> : <Copy className="h-3 w-3" aria-hidden />}
-          </button>
-          <span aria-live="polite" className="sr-only">
-            {copied ? "Copied" : ""}
-          </span>
+            <span className="truncate" title={key}>
+              {key}
+            </span>
+            <button
+              type="button"
+              aria-label="Copy config key"
+              onClick={() => void copy(key)}
+              className={COMPACT_COPY_BUTTON_CLASS}
+            >
+              {copied ? <Check className="h-3 w-3" aria-hidden /> : <Copy className="h-3 w-3" aria-hidden />}
+            </button>
+            <span aria-live="polite" className="sr-only">
+              {copied ? "Copied" : ""}
+            </span>
+          </div>
         </div>
       </div>
       <div className={CONTROL_CLASS[placement]}>{children(row)}</div>

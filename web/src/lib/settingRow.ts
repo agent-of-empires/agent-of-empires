@@ -43,12 +43,12 @@ export function visibleFields(
 export const primaryFields = (fields: SettingsFieldDescriptor[]) => fields.filter((d) => !d.advanced && !d.tui_only);
 
 /**
- * Every open row needs a restart, so the heading says it once. Folds keep their own row tags. `appliesNow` names open
- * rows that take effect at once and don't count against the heading; they say "Applies now" instead.
+ * Most open rows need a restart, so the heading says it once and the rest say "Applies now". Folds keep their own row
+ * tags.
  */
-export function restartForAll(fields: SettingsFieldDescriptor[], appliesNow: readonly string[] = []): boolean {
-  const primary = primaryFields(fields).filter((d) => !appliesNow.includes(d.field));
-  return primary.length > 0 && primary.every((d) => d.restart);
+export function restartForAll(fields: SettingsFieldDescriptor[]): boolean {
+  const primary = primaryFields(fields);
+  return primary.filter((d) => d.restart).length * 2 > primary.length;
 }
 
 export const settingKey = (d: SettingsFieldDescriptor) => `${d.section}.${d.field}`;

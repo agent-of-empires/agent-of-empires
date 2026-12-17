@@ -12,7 +12,7 @@ export const SECTION_HEADING =
   "flex flex-wrap items-center gap-2 px-1 text-[12px] font-semibold uppercase tracking-[0.06em] text-text-dim md:px-0 md:text-sm md:normal-case md:tracking-normal md:text-text-primary";
 
 /** The one line under a Settings section's heading. */
-export const SECTION_DESCRIPTION = "px-1 md:px-0 text-[13px] md:text-body leading-normal text-text-secondary";
+export const SECTION_DESCRIPTION = "px-1 md:px-0 text-meta leading-normal text-text-secondary";
 
 /** A row's or heading's note, such as "Needs restart". */
 export const SETTING_TAG =
