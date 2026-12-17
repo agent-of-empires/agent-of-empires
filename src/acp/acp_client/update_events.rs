@@ -11,7 +11,7 @@ use crate::acp::state::{
 use agent_client_protocol::schema::MaybeUndefined;
 use agent_client_protocol::v1::schema::{
     CompactionId, CompactionStatus, ContentBlock, MessageId, NoticeSeverity, PlanEntry,
-    PlanUpdateContent, SessionId, SessionUpdate, TextContent,
+    PlanUpdateContent, SessionId, SessionUpdate, TextContent, ToolCallStatus,
 };
 use tracing::debug;
 
@@ -92,6 +92,7 @@ pub(super) fn lifecycle_events(lifecycle: &Lifecycle) -> Vec<Event> {
             events.push(Event::WakeupScheduled {
                 at,
                 reason: wakeup.reason.clone(),
+                tool_call_id: None,
             });
         }
     }
@@ -99,6 +100,7 @@ pub(super) fn lifecycle_events(lifecycle: &Lifecycle) -> Vec<Event> {
         events.push(Event::MonitorArmed {
             description: monitor.description.clone(),
             timeout_ms: None,
+            tool_call_id: None,
         });
     }
     events
@@ -343,25 +345,40 @@ pub(super) fn restored_wake_tool_event(
     let SessionUpdate::ToolCallUpdate(u) = update else {
         return None;
     };
-    wake_tool_event(profile, Some(title), u.fields.raw_input.as_ref()?)
+    wake_tool_event(
+        profile,
+        Some(title),
+        u.fields.raw_input.as_ref()?,
+        &u.tool_call_id.0,
+        u.fields.status == Some(ToolCallStatus::Failed),
+    )
 }
 
 /// A wake or monitor tool's own event, `None` for any other tool or a profile
 /// that does not synthesize them. Args reach `ToolCall` on some adapters and
 /// only a later `ToolCallUpdate` on others (#1091), so both arms call this.
+/// A failed call arms nothing.
 fn wake_tool_event(
     profile: &'static agent_profiles::AgentProfile,
     title: Option<&str>,
     raw: &serde_json::Value,
+    call: &str,
+    failed: bool,
 ) -> Option<Event> {
-    if !profile.supports_wakeup_tools {
+    if !profile.supports_wakeup_tools || failed {
         return None;
     }
-    match title? {
+    let mut event = match title? {
         "ScheduleWakeup" => wakeup_event_from_raw(raw),
         "Monitor" => monitor_event_from_raw(raw),
         _ => None,
+    }?;
+    if let Event::WakeupScheduled { tool_call_id, .. } | Event::MonitorArmed { tool_call_id, .. } =
+        &mut event
+    {
+        *tool_call_id = Some(call.to_string());
     }
+    Some(event)
 }
 
 /// The wire string for a notice severity. An unknown level deserializes into
@@ -529,7 +546,6 @@ pub(super) fn map_update_to_events(
             };
             let mut events = vec![Event::ToolCallStarted { tool_call }];
             // History replay reports a final status on the initial call (#5206).
-            use agent_client_protocol::v1::schema::ToolCallStatus;
             if matches!(
                 tc.status,
                 ToolCallStatus::Completed | ToolCallStatus::Failed
@@ -557,7 +573,13 @@ pub(super) fn map_update_to_events(
             {
                 events.push(Event::PlanUpdated { plan });
             }
-            events.extend(wake_tool_event(profile, Some(tc.title.as_str()), &raw_args));
+            events.extend(wake_tool_event(
+                profile,
+                Some(tc.title.as_str()),
+                &raw_args,
+                &tc.tool_call_id.0,
+                tc.status == ToolCallStatus::Failed,
+            ));
             events
         }
         SessionUpdate::ToolCallUpdate(update) => {
@@ -565,7 +587,6 @@ pub(super) fn map_update_to_events(
             if profile.emits_heartbeat_keepalives && is_heartbeat_tool_call_id(&id) {
                 return Vec::new();
             }
-            use agent_client_protocol::v1::schema::ToolCallStatus;
             // `InProgress` re-stamps `started_at` so durations measure the
             // tool, not adapter scheduling (#1060).
             let (is_error, completed, in_progress) = match update.fields.status {
@@ -669,6 +690,8 @@ pub(super) fn map_update_to_events(
                     profile,
                     update.fields.title.as_deref(),
                     raw,
+                    &update.tool_call_id.0,
+                    is_error,
                 ));
             }
             events
@@ -1621,10 +1644,12 @@ mod tests {
             Event::MonitorArmed {
                 description: None,
                 timeout_ms: None,
+                tool_call_id: None,
             },
             Event::WakeupScheduled {
                 at: crate::time::Timestamp::now(),
                 reason: None,
+                tool_call_id: None,
             },
         ] {
             assert!(is_transcript_event(&armed), "{armed:?}");
@@ -1958,12 +1983,17 @@ mod tests {
                 "reason": "Test 10-minute wake-up card countdown",
             })),
         );
-        let Some(Event::WakeupScheduled { at, reason }) = events
+        let Some(Event::WakeupScheduled {
+            at,
+            reason,
+            tool_call_id,
+        }) = events
             .iter()
             .find(|e| matches!(e, Event::WakeupScheduled { .. }))
         else {
             panic!("expected WakeupScheduled, got {events:?}");
         };
+        assert_eq!(tool_call_id.as_deref(), Some("toolu_test"));
         assert!((590..=610).contains(&(*at - crate::time::Timestamp::now()).whole_seconds()));
         assert_eq!(
             reason.as_deref(),
@@ -1983,8 +2013,9 @@ mod tests {
         );
         assert!(events.iter().any(|e| matches!(
             e,
-            Event::MonitorArmed { description, timeout_ms: Some(600_000) }
+            Event::MonitorArmed { description, timeout_ms: Some(600_000), tool_call_id }
                 if description.as_deref() == Some("clippy passes")
+                    && tool_call_id.as_deref() == Some("toolu_test")
         )));
         assert!(!update("Monitor", Some(serde_json::json!({})))
             .iter()
@@ -1993,11 +2024,11 @@ mod tests {
 
     #[test]
     fn restored_title_arms_monitor_without_retitling_the_update() {
-        let update = tool_update(
-            "tc-1",
-            ToolCallUpdateFields::new()
-                .raw_input(serde_json::json!({"command": "sleep 9", "description": "wait"})),
-        );
+        let fields = ToolCallUpdateFields::new()
+            .raw_input(serde_json::json!({"command": "sleep 9", "description": "wait"}));
+        let failed = tool_update("tc-1", fields.clone().status(ToolCallStatus::Failed));
+        assert!(restored_wake_tool_event(&agent_profiles::CLAUDE, &failed, "Monitor").is_none());
+        let update = tool_update("tc-1", fields);
         assert!(matches!(
             restored_wake_tool_event(&agent_profiles::CLAUDE, &update, "Monitor"),
             Some(Event::MonitorArmed { description, .. }) if description.as_deref() == Some("wait")
@@ -2029,7 +2060,8 @@ mod tests {
                     e,
                     Event::MonitorArmed {
                         description: None,
-                        timeout_ms: Some(0)
+                        timeout_ms: Some(0),
+                        ..
                     }
                 )
             })
@@ -2169,7 +2201,7 @@ mod tests {
         ));
         assert!(matches!(
             &events[4],
-            Event::MonitorArmed { description, timeout_ms: None }
+            Event::MonitorArmed { description, timeout_ms: None, tool_call_id: None }
                 if description.as_deref() == Some("ci")
         ));
         assert_eq!(events.len(), 5);

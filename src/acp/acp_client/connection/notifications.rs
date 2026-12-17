@@ -882,6 +882,7 @@ mod tests {
         let armed = Event::MonitorArmed {
             description: Some("ci".into()),
             timeout_ms: None,
+            tool_call_id: None,
         };
         state.apply_event(1, armed).unwrap();
         let mut ends = Vec::new();

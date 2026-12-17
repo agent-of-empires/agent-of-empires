@@ -1359,6 +1359,9 @@ pub enum Event {
     WakeupScheduled {
         at: Timestamp,
         reason: Option<String>,
+        /// The call that asked for it. If that call fails, nothing was scheduled.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
     },
     /// The agent armed the Claude SDK's `Monitor` tool.
     MonitorArmed {
@@ -1367,6 +1370,9 @@ pub enum Event {
         /// task, `None` when nothing tells.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_ms: Option<u64>,
+        /// The `Monitor` call that asked for it. If that call fails, nothing was armed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
     },
     /// The conversation was cleared (`/clear` or a driven reset).
     SessionCleared,
@@ -1934,7 +1940,7 @@ impl AcpState {
             Event::WorkflowRunFinished { run_id } => {
                 self.lifecycle_runs.retain(|r| r.run_id != run_id);
             }
-            Event::WakeupScheduled { at, reason } => {
+            Event::WakeupScheduled { at, reason, .. } => {
                 self.pending_wakeup = Some(PendingWakeup { at, reason });
             }
             Event::MonitorArmed { description, .. } => {
@@ -2559,6 +2565,7 @@ mod tests {
                 Event::WakeupScheduled {
                     at: Timestamp::now(),
                     reason: None,
+                    tool_call_id: None,
                 },
                 true,
             ),
@@ -2566,6 +2573,7 @@ mod tests {
                 Event::MonitorArmed {
                     description: None,
                     timeout_ms: None,
+                    tool_call_id: None,
                 },
                 true,
             ),
@@ -4067,11 +4075,13 @@ mod tests {
         let armed = || Event::MonitorArmed {
             description: Some("watch ci".into()),
             timeout_ms: None,
+            tool_call_id: None,
         };
         let s = applied([
             Event::WakeupScheduled {
                 at,
                 reason: Some("check".into()),
+                tool_call_id: None,
             },
             armed(),
             stopped("end"),
@@ -4104,10 +4114,12 @@ mod tests {
                 Event::WakeupScheduled {
                     at: Timestamp::now(),
                     reason: None,
+                    tool_call_id: None,
                 },
                 Event::MonitorArmed {
                     description: None,
                     timeout_ms: None,
+                    tool_call_id: None,
                 },
             ]
         };
@@ -4599,6 +4611,7 @@ mod tests {
         let monitor = || Event::MonitorArmed {
             description: Some("watch".into()),
             timeout_ms: None,
+            tool_call_id: None,
         };
         let events = vec![
             // Steering is only ever reported in the handshake.

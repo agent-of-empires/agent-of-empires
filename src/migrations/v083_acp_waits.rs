@@ -38,6 +38,7 @@ mod tests {
             serde_json::to_string(&Event::WakeupScheduled {
                 at: now + Duration::minutes(in_min),
                 reason: None,
+                tool_call_id: None,
             })
             .unwrap()
         };
@@ -48,6 +49,18 @@ mod tests {
         let cleared = r#""SessionCleared""#.to_string();
         let bad_monitor = r#"{"MonitorArmed":{"description":7}}"#.to_string();
         let bad_wakeup = r#"{"WakeupScheduled":{"at":"soon"}}"#.to_string();
+        // Up to v1.27 an end had no status, and a background Bash logs a marker like a monitor's.
+        let marker = r#"{"MonitorArmed":{"description":null}}"#.to_string();
+        let bash =
+            r#"{"BackgroundTaskStarted":{"task_id":"t","tool_call_id":"c","description":"make"}}"#
+                .to_string();
+        let seen_end =
+            r#"{"BackgroundTaskFinished":{"task_id":"t","ended_at":"2026-12-01T00:00:00Z"}}"#
+                .to_string();
+        let proxy_task = r#"{"BackgroundTaskStarted":{"task_id":"t"}}"#.to_string();
+        let finished_bash = [marker.clone(), bash, seen_end];
+        let finished_proxy_task = [proxy_task, lost.clone()];
+        let beside_monitor = |done: &[String]| [&[monitor.clone()][..], done].concat();
         // (case, events an hour old, process age in minutes, still waits)
         let cases = [
             ("monitor", vec![monitor.clone(), end.clone()], 90, true),
@@ -66,6 +79,26 @@ mod tests {
             ),
             ("task nothing saw end", vec![lost.clone()], 90, true),
             ("task stopped later", vec![lost, stopped], 90, false),
+            ("finished Bash", finished_bash.to_vec(), 90, false),
+            (
+                "finished Bash beside a monitor",
+                beside_monitor(&finished_bash),
+                90,
+                true,
+            ),
+            (
+                "finished proxy task",
+                finished_proxy_task.to_vec(),
+                90,
+                false,
+            ),
+            (
+                "finished proxy task beside a monitor",
+                beside_monitor(&finished_proxy_task),
+                90,
+                true,
+            ),
+            ("marker without a start", vec![marker], 90, true),
             ("cleared", vec![monitor.clone(), cleared.clone()], 90, false),
             (
                 "armed again after a clear",

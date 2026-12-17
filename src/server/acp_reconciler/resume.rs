@@ -1221,6 +1221,7 @@ mod tests {
                 let event = crate::acp::state::Event::MonitorArmed {
                     description,
                     timeout_ms: None,
+                    tool_call_id: None,
                 };
                 state.acp_event_store.record(id, 1, &event).unwrap();
             }

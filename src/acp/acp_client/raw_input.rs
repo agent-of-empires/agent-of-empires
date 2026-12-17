@@ -56,7 +56,11 @@ pub(super) fn wakeup_event_from_raw(raw_input: &serde_json::Value) -> Option<Eve
         reason = ?reason,
         "emitting WakeupScheduled from ScheduleWakeup tool args"
     );
-    Some(Event::WakeupScheduled { at, reason })
+    Some(Event::WakeupScheduled {
+        at,
+        reason,
+        tool_call_id: None,
+    })
 }
 
 /// What Claude gives a `Monitor` that names no `timeout_ms`.
@@ -92,6 +96,7 @@ pub(super) fn monitor_event_from_raw(raw_input: &serde_json::Value) -> Option<Ev
     Some(Event::MonitorArmed {
         description,
         timeout_ms,
+        tool_call_id: None,
     })
 }
 
@@ -107,6 +112,7 @@ pub(super) fn background_command_launched_from_value(v: &serde_json::Value) -> O
     Some(Event::MonitorArmed {
         description: None,
         timeout_ms: Some(0),
+        tool_call_id: None,
     })
 }
 
@@ -251,7 +257,8 @@ mod tests {
             background_command_launched_from_value(&launched("Bash", bg.clone())),
             Some(Event::MonitorArmed {
                 description: None,
-                timeout_ms: Some(0)
+                timeout_ms: Some(0),
+                tool_call_id: None,
             })
         ));
         assert!(background_command_launched_from_value(&launched("Read", bg)).is_none());

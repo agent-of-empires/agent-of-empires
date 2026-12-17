@@ -863,6 +863,12 @@ impl<S: BroadcastSink> Supervisor<S> {
         latest_seq_in(&self.next_seqs, session_id)
     }
 
+    /// `latest_seq`, or `None` while a publish holds the counter: its event may not be queued yet,
+    /// so a flush would miss it.
+    pub(crate) fn settled_seq(&self, session_id: &str) -> Option<u64> {
+        try_lock_recover(&session_seq(&self.next_seqs, session_id).next).map(|last| *last)
+    }
+
     /// Exclude sequence allocation while committing a decision based on the log.
     pub(crate) fn with_sequence_lock<T>(&self, session_id: &str, f: impl FnOnce(u64) -> T) -> T {
         let counter = session_seq(&self.next_seqs, session_id);
