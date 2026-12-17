@@ -2225,7 +2225,8 @@ pub struct SessionResponse {
     /// The structured session's newest subagents, oldest first, for display-only child rows.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subagents: Vec<SubagentSummary>,
-    /// How many subagents the session has ever announced, of which `subagents` lists the newest.
+    /// How many subagents the session has announced since its last agent switch, not counting
+    /// a subagent's own children; `subagents` lists the newest.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub subagents_total: usize,
 }
