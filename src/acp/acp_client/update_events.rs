@@ -2022,6 +2022,53 @@ mod tests {
             .any(|e| matches!(e, Event::MonitorArmed { .. })));
     }
 
+    /// The shapes Claude Code 2.1.351 sends for a monitor and its stop.
+    #[test]
+    fn a_stopped_monitor_no_longer_holds_the_worker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store =
+            crate::acp::event_store::EventStore::open(&tmp.path().join("acp.db"), 1000).unwrap();
+        let mut seq = 0;
+        let mut waits_after = |update: ToolCallUpdate| {
+            for event in claude(SessionUpdate::ToolCallUpdate(update)) {
+                seq += 1;
+                store.record("s", seq, &event).unwrap();
+            }
+            store.awaits_background_wake("s", 0)
+        };
+        let answered = |call: &'static str, tool: &str, response: serde_json::Value| {
+            let mut update = ToolCallUpdate::new(call, ToolCallUpdateFields::new());
+            update.meta = serde_json::json!({
+                "claudeCode": {"toolName": tool, "toolResponse": response}
+            })
+            .as_object()
+            .cloned();
+            update
+        };
+        let fields = ToolCallUpdateFields::new().title("Monitor").raw_input(
+            serde_json::json!({"command": "tail -f log", "description": "log", "persistent": true}),
+        );
+        assert_eq!(
+            waits_after(ToolCallUpdate::new("call-1", fields)),
+            Some(true)
+        );
+        let result =
+            serde_json::json!({"taskId": "bhee4ihjb", "timeoutMs": 300_000, "persistent": true});
+        assert_eq!(
+            waits_after(answered("call-1", "Monitor", result)),
+            Some(true)
+        );
+        let stop = serde_json::json!({
+            "message": "Successfully stopped task: bhee4ihjb (tail -f log)",
+            "task_id": "bhee4ihjb",
+            "task_type": "local_bash",
+        });
+        assert_eq!(
+            waits_after(answered("call-2", "TaskStop", stop)),
+            Some(false)
+        );
+    }
+
     #[test]
     fn restored_title_arms_monitor_without_retitling_the_update() {
         let fields = ToolCallUpdateFields::new()

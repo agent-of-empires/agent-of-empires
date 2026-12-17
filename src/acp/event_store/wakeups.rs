@@ -7,6 +7,7 @@ use tracing::{debug, trace};
 
 use super::turns::BACKGROUND_AGENT_STALE_AFTER_MS;
 use super::{decode_logged, logged, EventStore};
+use crate::acp::acp_client::monitor_task_from_value;
 use crate::acp::state::Event;
 use crate::events;
 
@@ -322,7 +323,7 @@ const LOGGED_WAITS_SQL: &str = "
             AND discriminant IN ('SessionCleared', 'SessionContextReset', 'AgentSwitched')), 0)
     ORDER BY armed.session_id, armed.seq";
 
-/// Every wait stands until it is due or its own call fails; a later one replaces none. A
+/// Every wait stands until it is due or its own call or task ends; a later one replaces none. A
 /// timeout runs from the end of the turn, as the arm is logged before any approval.
 pub(super) fn track_waits(
     conn: &Connection,
@@ -366,6 +367,20 @@ pub(super) fn track_waits(
                 .execute(
                     &format!("DELETE FROM {WAITS_TABLE} WHERE session_id = ?1 AND owner = ?2"),
                     params![session_id, owner],
+                )
+                .map(drop);
+        }
+        // From here on the wait ends with the monitor's task.
+        Event::RawAgentUpdate { payload } => {
+            let Some((call, task)) = monitor_task_from_value(payload) else {
+                return Ok(());
+            };
+            return conn
+                .execute(
+                    &format!(
+                        "UPDATE {WAITS_TABLE} SET owner = ?3 WHERE session_id = ?1 AND owner = ?2"
+                    ),
+                    params![session_id, call, task],
                 )
                 .map(drop);
         }
@@ -577,6 +592,12 @@ mod tests {
             completed_at: Timestamp::now(),
             async_subagent: false,
         };
+        let started = |call: &str, task: &str| Event::RawAgentUpdate {
+            payload: serde_json::json!({
+                "toolCallId": call,
+                "_meta": {"claudeCode": {"toolName": "Monitor", "toolResponse": {"taskId": task}}},
+            }),
+        };
         // (case, events with their age in minutes, process age in minutes, still waits)
         let cases = [
             ("no wait", vec![(10, end())], 60, false),
@@ -713,6 +734,52 @@ mod tests {
                 vec![(10, by("a", unlimited())), (9, failed("a")), (9, end())],
                 60,
                 false,
+            ),
+            (
+                "a persistent monitor that was stopped",
+                vec![
+                    (10, by("a", unlimited())),
+                    (10, started("a", "t")),
+                    (9, ended("t", stop)),
+                    (9, end()),
+                ],
+                60,
+                false,
+            ),
+            (
+                "a monitor stopped before its timeout",
+                vec![
+                    (10, by("a", monitor(30))),
+                    (10, started("a", "t")),
+                    (10, end()),
+                    (9, ended("t", stop)),
+                    (9, end()),
+                ],
+                60,
+                false,
+            ),
+            (
+                "one of two persistent monitors was stopped",
+                vec![
+                    (10, by("a", unlimited())),
+                    (10, started("a", "t")),
+                    (10, by("b", unlimited())),
+                    (10, started("b", "u")),
+                    (9, ended("t", stop)),
+                    (9, end()),
+                ],
+                60,
+                true,
+            ),
+            (
+                "a persistent monitor whose result never came",
+                vec![
+                    (10, by("a", unlimited())),
+                    (9, ended("t", stop)),
+                    (9, end()),
+                ],
+                60,
+                true,
             ),
             (
                 "a long wakeup whose call failed",

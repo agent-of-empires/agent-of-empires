@@ -4,9 +4,12 @@
 use crate::acp::state::{Event, WorkflowLaunch};
 use tracing::{debug, info, warn};
 
+/// Claude cuts a longer `ScheduleWakeup` delay to this.
+const WAKEUP_MAX_DELAY_SECS: f64 = 60.0 * 60.0;
+
 /// Reads `delaySeconds` (a number, or a numeric string) into an absolute wake
-/// time. A missing, non-finite, or unrepresentable delay skips the event
-/// rather than publishing a wakeup at epoch zero or overflowing (#1091).
+/// time. A missing, non-finite, or negative delay skips the event rather than
+/// publishing a wakeup at epoch zero (#1091).
 pub(super) fn wakeup_event_from_raw(raw_input: &serde_json::Value) -> Option<Event> {
     let Some(delay_value) = raw_input.get("delaySeconds") else {
         debug!(
@@ -34,17 +37,8 @@ pub(super) fn wakeup_event_from_raw(raw_input: &serde_json::Value) -> Option<Eve
         );
         return None;
     }
-    let delay_ms = (delay_secs * 1000.0).clamp(0.0, i64::MAX as f64) as i64;
-    let Some(at) =
-        crate::time::Timestamp::now().checked_add(crate::time::Duration::milliseconds(delay_ms))
-    else {
-        warn!(
-            target: "acp.protocol.wakeup",
-            delay_secs,
-            "ScheduleWakeup `delaySeconds` overflows the representable wake time; refusing to emit"
-        );
-        return None;
-    };
+    let delay_ms = (delay_secs.min(WAKEUP_MAX_DELAY_SECS) * 1000.0) as i64;
+    let at = crate::time::Timestamp::now() + crate::time::Duration::milliseconds(delay_ms);
     let reason = raw_input
         .get("reason")
         .and_then(|v| v.as_str())
@@ -180,6 +174,17 @@ pub(super) fn background_task_stopped_from_value(v: &serde_json::Value) -> Optio
         exit_code: None,
         ended_at: Some(crate::time::Timestamp::now()),
     })
+}
+
+/// The call id of a `Monitor` and the id of the task it started, which is what a later
+/// `TaskStop` names.
+pub(crate) fn monitor_task_from_value(v: &serde_json::Value) -> Option<(&str, &str)> {
+    let cc = v.get("_meta")?.get("claudeCode")?;
+    if cc.get("toolName")?.as_str()? != "Monitor" {
+        return None;
+    }
+    let task_id = cc.get("toolResponse")?.get("taskId")?.as_str()?;
+    Some((v.get("toolCallId")?.as_str()?, task_id))
 }
 
 /// A Claude async sub-agent launch, arriving as `_meta.claudeCode` with
@@ -409,8 +414,6 @@ mod tests {
             ("negative", serde_json::json!({ "delaySeconds": -1.0 })),
             // JSON has no infinity literal, so it arrives as a numeric string.
             ("non-finite", serde_json::json!({ "delaySeconds": "inf" })),
-            // Finite, but past the range `Timestamp` can add to `now`.
-            ("overflowing", serde_json::json!({ "delaySeconds": 1e18 })),
         ] {
             assert!(
                 wakeup_event_from_raw(&raw).is_none(),
@@ -419,13 +422,22 @@ mod tests {
         }
 
         // The numeric-string fallback is unique to this layer.
-        let before = crate::time::Timestamp::now();
-        match wakeup_event_from_raw(&serde_json::json!({ "delaySeconds": "600" })) {
-            Some(Event::WakeupScheduled { at, .. }) => {
-                let delta = (at - before).whole_seconds();
-                assert!((600..660).contains(&delta), "expected ~600s, got {delta}s");
+        for (raw, want) in [
+            (serde_json::json!("600"), 600),
+            (serde_json::json!(7200), 3600),
+            (serde_json::json!(1e18), 3600),
+        ] {
+            let before = crate::time::Timestamp::now();
+            match wakeup_event_from_raw(&serde_json::json!({ "delaySeconds": raw })) {
+                Some(Event::WakeupScheduled { at, .. }) => {
+                    let delta = (at - before).whole_seconds();
+                    assert!(
+                        (want..want + 60).contains(&delta),
+                        "{raw}: expected ~{want}s, got {delta}s"
+                    );
+                }
+                other => panic!("{raw}: expected WakeupScheduled, got {other:?}"),
             }
-            other => panic!("expected WakeupScheduled, got {other:?}"),
         }
 
         // Another tool, a synchronous Agent call, and an empty payload all stay
