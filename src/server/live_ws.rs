@@ -1704,11 +1704,8 @@ async fn handle_live_ws_inner(
                         }
                     }
                 };
-                // Output that raced the capture needs another one.
                 if captured {
-                    dirty = output_rx
-                        .as_ref()
-                        .is_some_and(|rx| rx.has_changed().unwrap_or(true));
+                    dirty = capture_remains_dirty(&outcome, output_rx.as_ref());
                 }
             }
             #[cfg(not(unix))]
@@ -2632,6 +2629,15 @@ fn capture_due(observed: bool, dirty: bool, wake: Wake) -> bool {
     !observed || dirty || wake != Wake::Timeout
 }
 
+#[cfg(unix)]
+fn capture_remains_dirty(
+    outcome: &CaptureOutcome,
+    output: Option<&tokio::sync::watch::Receiver<u64>>,
+) -> bool {
+    matches!(outcome, CaptureOutcome::Unverified)
+        || output.is_some_and(|rx| rx.has_changed().unwrap_or(true))
+}
+
 /// Whether a missing observer is due another arming attempt. Only snapshot
 /// viewers retry; a Grid viewer must not claim a lease the TUI just released.
 #[cfg(unix)]
@@ -2802,6 +2808,33 @@ fn frame_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn unverified_capture_retries_after_consuming_the_only_output_notification() {
+        let (output, mut observer) = tokio::sync::watch::channel(0);
+        output.send(1).unwrap();
+        assert!(capture_due(true, false, Wake::Output));
+        assert_eq!(*observer.borrow_and_update(), 1);
+        assert!(capture_due(
+            true,
+            capture_remains_dirty(&CaptureOutcome::Unverified, Some(&observer)),
+            Wake::Timeout,
+        ));
+
+        let captured = CaptureOutcome::Frame("new screen".into(), None, Vec::new());
+        assert!(!capture_due(
+            true,
+            capture_remains_dirty(&captured, Some(&observer)),
+            Wake::Timeout,
+        ));
+        output.send(2).unwrap();
+        assert!(capture_due(
+            true,
+            capture_remains_dirty(&captured, Some(&observer)),
+            Wake::Timeout,
+        ));
+    }
 
     #[test]
     fn input_needs_a_writable_owner() {

@@ -1424,48 +1424,34 @@ impl Session {
             return Ok(single(pane0_content, cursor));
         }
 
-        // Any failure in the split path (fork error, unparseable layout) falls
-        // back to the pane-0 bytes already in hand, so a composite that cannot
-        // be built is never worse than the old single-pane preview.
-        let Some(layout) = self.capture_window_layout_with_deadline(count, deadline) else {
+        // Keep the captured pane visible when the layout cannot be sampled.
+        let Some(mut layout) =
+            self.capture_window_layout_at(count, bound.map(|receipt| (receipt, window)), deadline)
+        else {
             return Ok(single(pane0_content, cursor));
         };
-        if layout.first_pane_id() != Some(pane0.as_str()) {
-            if bound.is_some() && !layout.panes.iter().any(|pane| pane.id == pane0) {
-                return Ok(single(pane0_content, cursor));
-            }
+        if bound.is_none() && layout.first_pane_id() != Some(pane0.as_str()) {
             return Ok(WindowCapture {
                 content: layout.composite(),
                 ..WindowCapture::default()
             });
         }
-        // Reuse the pane-0 bytes bracketed by the cursor probes above. The
-        // layout capture happens in a second tmux invocation, so using its
-        // pane-0 copy could otherwise pair the cursor with a later screen and
-        // paint it one row high or low while the agent scrolls.
-        let pane0_rows = layout.first_pane().map(|first| {
-            crate::tmux::vt::capture_rows_padded(
-                pane0_content.as_bytes(),
-                first.width,
-                first.height,
-            )
-        });
+        let Some(target) = layout.panes.iter_mut().find(|pane| pane.id == pane0) else {
+            return Ok(single(pane0_content, cursor));
+        };
+        // Use the cells bracketed by the cursor probes, not the later layout sample.
+        let geom = target.geom;
+        target.rows =
+            crate::tmux::vt::capture_rows_padded(pane0_content.as_bytes(), geom.width, geom.height);
         let cursor = cursor.map(|mut c| {
             c.pane_height = layout.window_height;
             c.pane_width = layout.window_width;
             c.history_size = 0;
-            // Rebasing the frame onto the window is what the renderer needs, but
-            // it also erases where pane 0 sits in it, which cursor painting and
-            // mouse forwarding both need. Carry pane 0's rectangle alongside.
-            c.composite_pane0 = layout.first_pane();
+            c.composite_pane0 = Some(geom);
             c
         });
-        let content = pane0_rows.as_deref().map_or_else(
-            || layout.composite(),
-            |rows| layout.composite_with_first_pane_rows(&pane0, rows),
-        );
         Ok(WindowCapture {
-            content,
+            content: layout.composite(),
             cursor,
             wrapped: Vec::new(),
         })
@@ -1493,6 +1479,15 @@ impl Session {
         count: u16,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Option<WindowLayout> {
+        self.capture_window_layout_at(count, None, deadline)
+    }
+
+    fn capture_window_layout_at(
+        &self,
+        count: u16,
+        bound: Option<(&crate::session::LegacyToolObservation, &str)>,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Option<WindowLayout> {
         /// Marks the start of each pane's segment in the chained output. Pane
         /// content could in principle contain this line, which would split one
         /// pane's rows in two; the cost is a single garbled preview frame, and
@@ -1502,7 +1497,29 @@ impl Session {
         /// layout is self-contained and needs no separate probe.
         const WINDOW_SENTINEL: &str = "@@aoe-win@@";
 
-        let ids = self.all_pane_ids(count as usize, deadline);
+        let command = || {
+            bound.map_or_else(crate::tmux::tmux_command, |(receipt, _)| {
+                crate::tmux::tmux_query_command_for_socket(&receipt.server.socket)
+            })
+        };
+        let ids = match bound {
+            None => self.all_pane_ids(count as usize, deadline),
+            Some((receipt, window)) => {
+                let mut cmd = command();
+                cmd.args(["list-panes", "-t", window, "-F", "#{pane_id}"]);
+                let output = deadline.run(&mut cmd).ok()?;
+                if !output.status.success() {
+                    return None;
+                }
+                std::str::from_utf8(&output.stdout)
+                    .ok()?
+                    .lines()
+                    .filter(|id| id.starts_with('%'))
+                    .take(count as usize)
+                    .map(|id| format!("{}:.{id}", receipt.identity.session_id))
+                    .collect()
+            }
+        };
         let first_id = ids.first()?;
         let mut args: Vec<String> = vec![
             "display-message".to_string(),
@@ -1533,7 +1550,7 @@ impl Session {
             ]);
         }
 
-        let mut command = crate::tmux::tmux_command();
+        let mut command = command();
         command.args(&args);
         let output = deadline.run(&mut command).ok()?;
         if !output.status.success() {
@@ -5527,6 +5544,33 @@ mod tests {
         assert!(
             seam_row.contains("BRAVO"),
             "panes should share a row, not stack:\n{seam_row:?}"
+        );
+
+        let receipt = session.observe_input_pane(&first_id).expect("bound pane");
+        let ids = session.all_pane_ids(2, &crate::tmux::TmuxCommandDeadline::new());
+        assert!(crate::tmux::tmux_command()
+            .args(["swap-pane", "-s", &first_id, "-t", &ids[1]])
+            .status()
+            .expect("swap panes")
+            .success());
+
+        let captured = session
+            .capture_bound_window_with_wraps(10, &receipt)
+            .expect("capture the same pane after the swap");
+        let geom = captured
+            .cursor
+            .and_then(|cursor| cursor.composite_pane0)
+            .expect("the bound pane's rectangle is preserved");
+        assert!(geom.left > 0, "bound pane is now on the right");
+        let seam_row = captured
+            .content
+            .lines()
+            .find(|row| row.contains("ALPHA"))
+            .expect("bound pane still visible");
+        assert!(
+            seam_row.find("BRAVO").expect("sibling still visible")
+                < seam_row.find("ALPHA").unwrap(),
+            "{seam_row}"
         );
     }
 
