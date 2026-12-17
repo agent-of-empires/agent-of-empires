@@ -164,13 +164,22 @@ impl SessionAgent {
     /// from `profile` and `project_path`. A worker on a built-in row skips the configuration read.
     pub(crate) async fn classify(self, profile: &str, project_path: &Path) -> Classified {
         let registry = AgentRegistry::with_defaults();
-        let core = |key: &String| Classified {
-            agent: key.clone(),
-            execution: crate::acp::agent_profiles::resolve(key).execution.clone(),
-        };
         let fallback = match &self {
-            Self::Worker(key) if registry.builtin_row(key).is_some() => return core(key),
-            Self::Worker(key) => core(key),
+            Self::Worker(key) if registry.builtin_row(key).is_some() => {
+                return Classified {
+                    agent: key.clone(),
+                    execution: crate::acp::agent_profiles::resolve(key).execution.clone(),
+                }
+            }
+            Self::Worker(key) => Classified {
+                agent: key.clone(),
+                execution: crate::acp::agent_profiles::resolve_session(
+                    &registry,
+                    &crate::session::config::SessionConfig::default(),
+                    key,
+                )
+                .execution,
+            },
             Self::Next { .. } => self.classify_with(
                 &registry,
                 &crate::session::config::SessionConfig::default(),
