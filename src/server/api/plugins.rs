@@ -233,6 +233,7 @@ fn replace_bridge_script_tags(html: &str, src: &str, body: &str) -> String {
     let mut out = String::new();
     let mut copied = 0;
     let mut i = 0;
+    let mut open_svgs = 0usize;
     while let Some(rel) = html[i..].find('<') {
         let start = i + rel;
         if html[start..].starts_with("<!--") {
@@ -243,6 +244,11 @@ fn replace_bridge_script_tags(html: &str, src: &str, body: &str) -> String {
             continue;
         }
         if !html[start + 1..].starts_with(|c: char| c.is_ascii_alphabetic()) {
+            let rest = &html.as_bytes()[start + 1..];
+            let ends = |b: &u8| b.is_ascii_whitespace() || matches!(b, b'/' | b'>');
+            if rest.len() > 4 && rest[..4].eq_ignore_ascii_case(b"/svg") && ends(&rest[4]) {
+                open_svgs = open_svgs.saturating_sub(1);
+            }
             i = start + 1;
             continue;
         }
@@ -251,6 +257,14 @@ fn replace_bridge_script_tags(html: &str, src: &str, body: &str) -> String {
             break;
         };
         i = tag.end;
+        // HTML ignores the slash of `<title/>`; inside an SVG it ends the element. A script may be in a
+        // `foreignObject`, which is HTML again.
+        if open_svgs > 0 && tag.self_closing && !tag.name.eq_ignore_ascii_case("script") {
+            continue;
+        }
+        if tag.name.eq_ignore_ascii_case("svg") && !tag.self_closing {
+            open_svgs += 1;
+        }
         // Markup inside these is text, not tags.
         if !["script", "style", "textarea", "title"]
             .iter()
@@ -280,6 +294,7 @@ fn replace_bridge_script_tags(html: &str, src: &str, body: &str) -> String {
 struct OpenTag<'a> {
     name: &'a str,
     src: Option<&'a str>,
+    self_closing: bool,
     end: usize,
 }
 
@@ -297,11 +312,13 @@ fn open_tag(html: &str, start: usize) -> Option<OpenTag<'_>> {
     let name = &html[start + 1..i];
     let mut src = None;
     loop {
+        let gap = i;
         i = until(i, &|b| !space(b) && b != b'/');
         if *bytes.get(i)? == b'>' {
             return Some(OpenTag {
                 name,
                 src,
+                self_closing: html[gap..i].ends_with('/'),
                 end: i + 1,
             });
         }
@@ -2705,11 +2722,22 @@ while not (p/'finish').exists():
             assert!(text.starts_with("<script>"), "{html}");
             assert!(text.ends_with("</script>"), "{html}");
         }
-        // A comment opener inside an earlier script is text.
-        let mut bytes =
-            b"<script>'<!--'</script><script src=/plugin-page-bridge.js></script>".to_vec();
-        inline_page_bridge(&mut bytes);
-        assert!(String::from_utf8(bytes).unwrap().contains("aoePageBridge"));
+        let after = [
+            // A comment opener inside an earlier script is text.
+            "<script>'<!--'</script>",
+            // A title ends with its slash inside an SVG.
+            "<svg><title/><path d='M0 0'/></svg>",
+            "<svg><svg-icon></svg-icon><title/></svg>",
+            // But a script in a `foreignObject` does not.
+            "<svg><foreignObject><script src=/plugin-page-bridge.js /></script></foreignObject></svg>",
+        ];
+        for before in after {
+            let mut bytes =
+                format!("{before}<script src=/plugin-page-bridge.js></script>").into_bytes();
+            inline_page_bridge(&mut bytes);
+            let text = String::from_utf8(bytes).unwrap();
+            assert!(!text.contains("plugin-page-bridge.js"), "{before}");
+        }
 
         let stays = [
             b"<script src=\"http://127.0.0.1/plugin-page-bridge.js\"></script>".to_vec(),
@@ -2722,6 +2750,7 @@ while not (p/'finish').exists():
             b"<script src=\"/a.js\" src=\"/plugin-page-bridge.js\"></script>".to_vec(),
             b"<script>const tag = '<script src=\"/plugin-page-bridge.js\">';</script>".to_vec(),
             b"<p title='<script src=\"/plugin-page-bridge.js\"></script>'>keep</p>".to_vec(),
+            b"<svg></svg><title/><script src=/plugin-page-bridge.js></script></title>".to_vec(),
             b"<p title='<script src=\"/plugin-page-bridge.js\"></script>".to_vec(),
             "<p>\u{e9}<é</p><script src=\"/plugin-page-bridge.js"
                 .as_bytes()
