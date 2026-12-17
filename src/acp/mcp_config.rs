@@ -34,7 +34,10 @@ impl DaemonIdentity {
             .filter_map(|u| reqwest::Url::parse(&u.url).ok())
             .filter_map(|u| u.host_str().map(str::to_owned))
             .collect::<Vec<_>>();
-        Self::new(crate::server::token::accepted_daemon_tokens().await, hosts)
+        Self::new(
+            crate::daemon::access_token::accepted_daemon_tokens().await,
+            hosts,
+        )
     }
 }
 

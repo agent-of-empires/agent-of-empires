@@ -702,7 +702,7 @@ impl Persister {
                     return;
                 }
                 #[cfg(test)]
-                crate::server::acp_events::retry_test_gate::BlockingGate::wait(&format!(
+                crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
                     "{session_id}#accepted"
                 ));
                 let stored = attachments
@@ -1007,7 +1007,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn an_inline_purge_waits_for_an_accepted_publication() {
-        use crate::server::acp_events::retry_test_gate::BlockingGate;
+        use crate::acp::startup_claim::retry_test_gate::BlockingGate;
         use std::sync::atomic::Ordering::SeqCst;
         use std::time::{Duration, Instant};
         let (sink, store, _rx, _tmp) = channel_sink();

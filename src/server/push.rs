@@ -19,24 +19,7 @@ use std::path::{Path, PathBuf};
 use tokio::sync::RwLock;
 
 use super::push_send::PUSH_TTL_SECS;
-
-/// Committed status transitions consumed by push, callbacks and plugin workers.
-#[derive(Clone, Debug, PartialEq)]
-pub struct StatusChange {
-    pub instance_id: String,
-    pub instance_title: String,
-    /// The session's effective profile when the change was published, so an async consumer can
-    /// still scope it after the row is gone.
-    pub effective_profile: String,
-    pub old: Status,
-    pub new: Status,
-    pub at: Timestamp,
-    /// Puts back the status a failed Retry's `Starting` replaced, rather than reporting a new one.
-    pub restores_prior: bool,
-    /// Corrects a status persisted before this daemon booted rather than reporting a live move,
-    /// so push, callbacks and sound cues skip it.
-    pub boot_seed: bool,
-}
+pub use crate::session::status_change::StatusChange;
 
 /// Publish once after the authoritative status commit; unchanged rows emit nothing.
 pub fn publish_status_change(
@@ -111,19 +94,6 @@ pub fn publish_new_failure(
             boot_seed: false,
         },
     );
-}
-
-impl StatusChange {
-    /// Only [`publish_new_failure`] sends a change that moves nothing; it is for push alone.
-    pub fn rearms_error(&self) -> bool {
-        self.old == self.new
-    }
-
-    /// An Idle entered from Stopped (a resume) or Starting (a launch reaching its prompt, or a
-    /// cancelled Retry's rollback) ended no turn, so it is no idle cue.
-    pub fn resumes_a_stop(&self) -> bool {
-        self.new == Status::Idle && matches!(self.old, Status::Stopped | Status::Starting)
-    }
 }
 
 /// Logs then broadcasts; the log must not depend on a subscriber existing.

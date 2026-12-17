@@ -233,7 +233,7 @@ impl ContainerConfig {
         let fingerprinted = self
             .volumes
             .iter()
-            .filter(|v| v.container_path != crate::server::plugin_mcp_socket::CONTAINER_DIR);
+            .filter(|v| v.container_path != crate::session::mcp::plugin_socket::CONTAINER_DIR);
         for volume in fingerprinted {
             for value in [&volume.host_path, &volume.container_path] {
                 digest.update((value.len() as u64).to_le_bytes());

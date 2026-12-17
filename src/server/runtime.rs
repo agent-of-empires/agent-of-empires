@@ -2,7 +2,6 @@
 
 use std::{
     collections::HashMap,
-    future::Future,
     sync::{atomic::Ordering, Arc},
     time::{Duration, Instant},
 };
@@ -15,11 +14,7 @@ use axum::{
     response::{IntoResponse, Response},
     Extension, Json,
 };
-use tokio::{
-    sync::{oneshot, watch, Mutex, Notify},
-    task::JoinSet,
-};
-use tracing::Instrument;
+use tokio::sync::{watch, Mutex, Notify};
 
 use super::{
     principal::{authorize, Capability, Principal},
@@ -29,6 +24,7 @@ use crate::daemon::{
     CreationProgress, RuntimeCapabilities, RuntimeContents, RuntimeCursor, RuntimeFrame,
     RuntimeHealth, RuntimeInfo, RuntimeSnapshot, RUNTIME_PROTOCOL_VERSION,
 };
+pub(crate) use crate::runtime_work::{RuntimeWork, RuntimeWorkError};
 
 pub(crate) struct NativeRuntime {
     epoch: String,
@@ -91,96 +87,6 @@ pub(crate) struct PublishedSnapshot {
     pub value: RuntimeSnapshot,
     frame: Message,
     mutation_epoch: u64,
-}
-
-#[derive(Default)]
-pub(crate) struct RuntimeWork {
-    tasks: std::sync::Mutex<JoinSet<()>>,
-    pub(crate) shutdown: tokio_util::sync::CancellationToken,
-}
-
-#[derive(Debug)]
-pub(crate) enum RuntimeWorkError {
-    ShuttingDown,
-    Interrupted,
-}
-
-impl RuntimeWork {
-    pub(crate) fn with_shutdown(shutdown: tokio_util::sync::CancellationToken) -> Self {
-        Self {
-            tasks: std::sync::Mutex::new(JoinSet::new()),
-            shutdown,
-        }
-    }
-
-    fn enqueue_work<F>(work: &mut JoinSet<()>, name: &'static str, future: F)
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
-        while let Some(result) = work.try_join_next() {
-            if let Err(error) = result {
-                tracing::error!(target: "task.panic", %error, "runtime work failed");
-            }
-        }
-        work.spawn(crate::task_util::supervise(
-            name,
-            crate::task_util::PanicPolicy::Log,
-            future.instrument(tracing::Span::current()),
-        ));
-    }
-
-    pub(crate) fn spawn<F>(&self, name: &'static str, future: F)
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
-        Self::enqueue_work(
-            &mut self.tasks.lock().expect("runtime work registry poisoned"),
-            name,
-            future,
-        );
-    }
-
-    pub(crate) async fn run<F, R>(
-        &self,
-        name: &'static str,
-        future: F,
-    ) -> Result<R, RuntimeWorkError>
-    where
-        F: Future<Output = R> + Send + 'static,
-        R: Send + 'static,
-    {
-        let response = {
-            let mut work = self.tasks.lock().expect("runtime work registry poisoned");
-            if self.shutdown.is_cancelled() {
-                return Err(RuntimeWorkError::ShuttingDown);
-            }
-            let (sender, receiver) = oneshot::channel();
-            Self::enqueue_work(&mut work, name, async move {
-                let result = future.await;
-                let _ = sender.send(result);
-            });
-            receiver
-        };
-        response.await.map_err(|_| RuntimeWorkError::Interrupted)
-    }
-
-    // Stop admissions first. Descendants may enqueue while their parents drain.
-    pub(crate) async fn drain(&self) {
-        loop {
-            let mut pending = {
-                let mut work = self.tasks.lock().expect("runtime work registry poisoned");
-                if work.is_empty() {
-                    return;
-                }
-                std::mem::take(&mut *work)
-            };
-            while let Some(result) = pending.join_next().await {
-                if let Err(error) = result {
-                    tracing::error!(target: "task.panic", %error, "runtime work failed");
-                }
-            }
-        }
-    }
 }
 
 struct SandboxProgressGuard {

@@ -3434,7 +3434,7 @@ pub(crate) fn build_container_config(
 
     // Mounted whether or not a plugin serves MCP yet: mounts are fixed at container creation.
     #[cfg(target_os = "linux")]
-    volumes.extend(crate::server::plugin_mcp_socket::sandbox_volume());
+    volumes.extend(crate::session::mcp::plugin_socket::sandbox_volume());
 
     let gitconfig = home.join(".gitconfig");
     if gitconfig.exists() {
@@ -4207,7 +4207,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn every_sandbox_mounts_the_plugin_mcp_socket_dir_read_only() {
-        use crate::server::plugin_mcp_socket::{CONTAINER_DIR, FORWARDER_FILE};
+        use crate::session::mcp::plugin_socket::{CONTAINER_DIR, FORWARDER_FILE};
 
         let _home = IsolatedHome::new();
         let project_dir = TempDir::new().unwrap();

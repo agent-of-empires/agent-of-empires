@@ -511,7 +511,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 
         if req.acp_mode_id.is_some() || req.yolo_mode {
             #[cfg(test)]
-            crate::server::acp_events::retry_test_gate::RevertGate::wait(&format!(
+            crate::acp::startup_claim::retry_test_gate::RevertGate::wait(&format!(
                 "{session_id}#mode"
             ))
             .await;
@@ -841,7 +841,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             (Vec::new(), Vec::new())
         };
         #[cfg(test)]
-        crate::server::acp_events::retry_test_gate::RevertGate::wait(&format!(
+        crate::acp::startup_claim::retry_test_gate::RevertGate::wait(&format!(
             "{session_id}#retire"
         ))
         .await;
@@ -3364,14 +3364,15 @@ time.sleep(60)
     async fn sandboxed_session_reaches_the_proxy_over_the_socket_or_is_told_why_not() {
         use crate::acp::mcp_rewrite::test_support::SlotGuard;
         use crate::plugin::mcp_serve::{credential_var_name, test_support::ServingRewriter};
-        use crate::server::plugin_mcp_socket::{OAUTH_ROUTE_ARG, SESSION_ENV, TOKEN_ENV};
         use crate::session::mcp::daemon_endpoint::test_support::EndpointGuard;
         use crate::session::mcp::daemon_endpoint::SandboxSocket;
+        use crate::session::mcp::plugin_socket::{OAUTH_ROUTE_ARG, SESSION_ENV, TOKEN_ENV};
         use agent_client_protocol::v1::schema::McpServer;
 
         let (_home, tmp) = isolate_home();
         let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
-        let _tokens = crate::server::token::test_support::DaemonTokensGuard::register("daemon");
+        let _tokens =
+            crate::daemon::access_token::test_support::DaemonTokensGuard::register("daemon");
         let (secret, endpoint, id) = oauth_fixture(tmp.path());
         drop(endpoint);
         let credential = secret.oauth_proxy_credential_for("sess-s", &id);
