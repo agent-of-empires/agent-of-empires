@@ -12,8 +12,9 @@ pub(crate) fn session_response_from_instance(inst: &Instance) -> SessionResponse
     let load = || {
         profile_config.get_or_init(|| crate::session::resume_profile_config(&inst.source_profile))
     };
+    let agents = crate::acp::AgentRegistry::with_defaults();
     let mut response = session_response_from_instance_with_plan(
-        &crate::acp::AgentRegistry::with_defaults(),
+        &agents,
         inst,
         &crate::json_probe::Memo::default(),
         None,
@@ -27,8 +28,9 @@ pub(crate) fn session_response_from_instance(inst: &Instance) -> SessionResponse
     if crate::acp::agent_profiles::resolve_undeclared(key).is_none() {
         response.agent_profile = crate::acp::agent_profiles::wire_for(
             crate::plugin::registry(),
+            &agents,
             key,
-            crate::acp::agent_profiles::custom_agent_names(load().session()),
+            load().session(),
             &crate::json_probe::Memo::default(),
         );
         response.claude_fullscreen = inst.tool == "claude" && response.agent_profile.fullscreen;
@@ -61,12 +63,13 @@ pub(super) fn session_response_from_instance_with_plan(
         None => (false, None),
     };
     let row = SessionProjection::new(inst, &inst.source_profile);
-    // Same agent resolution as `acp_agent`; callers that hold the session config apply its
-    // custom agents afterwards.
+    // Same agent resolution as `acp_agent`; callers that hold the session config apply it
+    // afterwards.
     let agent_profile_wire = crate::acp::agent_profiles::wire_for(
         crate::plugin::registry(),
+        registry,
         agent_key(inst),
-        std::iter::empty(),
+        &crate::session::config::SessionConfig::default(),
         probes,
     );
     let timestamp = |value: Option<Timestamp>| value.map(|t| t.to_rfc3339());

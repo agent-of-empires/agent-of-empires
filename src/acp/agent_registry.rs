@@ -206,7 +206,14 @@ impl AgentRegistry {
                     })
                     .map(move |entry| (plugin, entry))
             })
-            .filter_map(|(plugin, entry)| Some((plugin, entry.tool.as_str(), entry.acp.as_ref()?)))
+            .filter_map(|(plugin, entry)| {
+                Some((
+                    plugin,
+                    entry.tool.as_str(),
+                    entry.acp.as_ref()?,
+                    entry.profile.as_ref(),
+                ))
+            })
             .collect();
         // Every name the built-in rows answer to, taken before a takeover removes any row.
         let reserved: std::collections::HashSet<String> = self
@@ -239,7 +246,7 @@ impl AgentRegistry {
         let claims = |name: &str| {
             candidates
                 .iter()
-                .filter(|(_, tool, acp)| {
+                .filter(|(_, tool, acp, _)| {
                     (acp.id == name || acp.aliases.iter().any(|a| a == name))
                         && (!reserved.contains(name)
                             || owners.contains(&(tool.to_string(), name.to_string())))
@@ -252,20 +259,20 @@ impl AgentRegistry {
                 .find(|name| reserved.contains(*name) && !replaced.contains(name))
                 .cloned()
         };
-        for (index, (plugin, tool, acp)) in candidates.iter().enumerate() {
+        for (index, (plugin, tool, acp, profile)) in candidates.iter().enumerate() {
             let ambiguous = std::iter::once(&acp.id)
                 .chain(&acp.aliases)
                 .any(|name| claims(name) > 1)
                 || candidates
                     .iter()
-                    .filter(|(_, other, _)| other == tool)
+                    .filter(|(_, other, _, _)| other == tool)
                     .count()
                     > 1
                 || candidates
                     .iter()
                     .enumerate()
                     .filter(|(other, _)| *other != index)
-                    .any(|(_, (_, other_tool, other))| {
+                    .any(|(_, (_, other_tool, other, _))| {
                         (!reserved.contains(*tool)
                             && (other.id == *tool || other.aliases.iter().any(|a| a == tool)))
                             || (!reserved.contains(*other_tool)
@@ -340,6 +347,7 @@ impl AgentRegistry {
                 continue;
             }
             agent.provenance = Provenance::of_plugin(plugin.validation);
+            agent.declared_profile = profile.cloned();
             for id in replaced {
                 self.agents.remove(&id);
             }
@@ -364,7 +372,7 @@ impl AgentRegistry {
     }
 
     /// A built-in row named `name`, which no plugin or user config can shadow.
-    fn builtin_row(&self, name: &str) -> Option<&ResolvedAcpAgent> {
+    pub(crate) fn builtin_row(&self, name: &str) -> Option<&ResolvedAcpAgent> {
         self.agents
             .get(name)
             .filter(|agent| agent.source == AcpAgentSource::Builtin)

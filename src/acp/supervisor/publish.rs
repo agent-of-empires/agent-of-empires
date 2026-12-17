@@ -24,8 +24,8 @@ pub struct UserPrompt<'a> {
     pub origin: crate::daemon::PromptOrigin,
     pub origin_plugin: Option<String>,
     pub origin_session: Option<String>,
-    /// The profile a caller already cut the turn with; `None` looks it up.
-    pub classified_as: Option<&'static crate::acp::agent_profiles::AgentProfile>,
+    /// The execution a caller already cut the turn with; `None` looks it up.
+    pub classified_as: Option<crate::acp::agent_profiles::Execution>,
 }
 
 impl<S: BroadcastSink> Supervisor<S> {
@@ -230,12 +230,12 @@ impl<S: BroadcastSink> Supervisor<S> {
         } = prompt;
         // Before any await or store, so an idle stop cannot claim the worker in between.
         let _admission = super::lock_recover(&self.lifecycle).note_admission(session_id);
-        let profile = match classified_as {
-            Some(profile) => profile,
-            None => self.profile_for_session(session_id, &text).await,
+        let execution = match classified_as {
+            Some(execution) => execution,
+            None => self.execution_for_session(session_id, &text).await,
         };
-        let is_clear = profile.is_clear_command(&text);
-        let disposition = if profile.drives_reset(&text) {
+        let is_clear = execution.is_clear_command(&text);
+        let disposition = if execution.drives_reset(&text) {
             PromptDisposition::ResetContext
         } else {
             PromptDisposition::Forward
@@ -314,26 +314,25 @@ impl<S: BroadcastSink> Supervisor<S> {
         journaled
     }
 
-    /// The session's agent profile, read from its worker or registry record. A session with
-    /// neither predates the key and runs `claude`.
-    pub(crate) async fn profile_for_session(
+    /// The execution of the session's agent, read from its worker or registry record. A session
+    /// with neither predates the key and runs `claude`.
+    pub(crate) async fn execution_for_session(
         &self,
         session_id: &str,
         text: &str,
-    ) -> &'static crate::acp::agent_profiles::AgentProfile {
+    ) -> crate::acp::agent_profiles::Execution {
         use crate::acp::agent_profiles::resolve;
         let Some((agent_key, source_profile, cwd)) = self.worker_agent(session_id).await else {
-            return resolve("claude");
+            return resolve("claude").execution.clone();
         };
-        // Only a `/clear` or `/new` can match a declared alias, so other prompts skip the
-        // configuration read.
+        // Only a slash command can match an alias, so other prompts skip the configuration read.
         if !crate::acp::agent_profiles::could_be_declared_alias(text) {
-            return resolve(&agent_key);
+            return resolve(&agent_key).execution.clone();
         }
         super::SessionAgent::Worker(agent_key)
             .classify(&source_profile.unwrap_or_default(), &cwd)
             .await
-            .profile
+            .execution
     }
 
     /// The registry key, source profile and cwd of the session's live runner, else of its
@@ -435,13 +434,6 @@ impl<S: BroadcastSink> Supervisor<S> {
         .unwrap_or_default();
         keys.extend(recorded);
         keys
-    }
-
-    /// The session's agent registry key, else `claude` for records that predate the key.
-    pub(super) async fn agent_key_for_session(&self, session_id: &str) -> String {
-        self.worker_agent_key(session_id)
-            .await
-            .unwrap_or_else(|| "claude".to_string())
     }
 
     pub(super) fn cancel_orphaned_requests(&self, session_id: &str) {
