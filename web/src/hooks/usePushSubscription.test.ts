@@ -436,6 +436,17 @@ describe("usePushSubscription health", () => {
     expect(localStorage.getItem("aoe.push.wanted")).toBe("1");
     expect(result.current.health).toBe("healthy");
   });
+
+  it.each([
+    ["key-mismatch", "The push service rejected this device's key. Enable notifications again."],
+    ["gone", "This device's subscription has expired. Enable notifications again."],
+    ["rejected", "The push service did not deliver the test (rejected)."],
+  ])("sendTest surfaces an undelivered %s test", async (reason, message) => {
+    const { result } = await mountAndSettle();
+    installFetch({ testBody: { delivered: 0, reason } });
+    expect(await act_(result, "sendTest")).toEqual(error(message));
+    expect(result.current.health).toBe("delivery-failed");
+  });
 });
 
 // Holds the first status request until released, to order a refresh against actions.

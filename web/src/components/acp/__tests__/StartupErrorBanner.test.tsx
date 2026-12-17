@@ -301,4 +301,17 @@ describe("StartupErrorBanner Retry", () => {
     expect(onRetryStarted.mock.calls).toEqual([[3, SPAWN_MSG]]);
     expect(onRetryFailed).not.toHaveBeenCalled();
   });
+
+  it("fetches the worker log only on first open and renders the tail", async () => {
+    const log = json({ exists: true, tail: "ERROR acp.acp: spawn failed\nclaude execve: ENOEXEC" });
+    const spy = stubApi({ info: json(claude()), log });
+    const { getByTestId } = renderBanner();
+    fireEvent.click(getByTestId("startup-error-banner-details"));
+    expect(calls(spy, "/acp/worker-log")).toBe(0);
+    fireEvent.click(getByTestId("acp-agent-log-toggle"));
+    await waitFor(() => expect(getByTestId("acp-agent-log-pre").textContent).toContain("ENOEXEC"));
+    expect(spy.mock.calls.find(([url]) => String(url).includes("/worker-log"))?.[0]).toContain(
+      "/api/sessions/s-1/acp/worker-log?tail=200",
+    );
+  });
 });

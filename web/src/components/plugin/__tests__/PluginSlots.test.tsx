@@ -438,6 +438,48 @@ describe("pane blocks", () => {
     });
   });
 
+  it("collapsible sections render uncontrolled details; plain sections stay <section>", () => {
+    const blocks = [
+      { kind: "section", title: "Checks: passing", collapsible: true, children: [{ kind: "note", text: "ci" }] },
+      {
+        kind: "section",
+        title: "Unresolved",
+        collapsible: true,
+        collapsed: true,
+        children: [{ kind: "note", text: "cmt" }],
+      },
+      { kind: "section", title: "Plain", children: [{ kind: "note", text: "x" }] },
+    ];
+    const entry = pane({ blocks });
+    const { container, rerender } = render(<PluginPaneBody entry={entry} />);
+    const details = container.querySelectorAll("details");
+    expect([...details].map((d) => d.open)).toEqual([true, false]);
+    expect(screen.getByText("cmt")).toBeTruthy();
+    expect(container.querySelector("section")).toBeTruthy();
+    // A re-push must not undo the user's fold.
+    details[0]!.open = false;
+    rerender(<PluginPaneBody entry={{ ...entry, payload: { ...entry.payload } }} />);
+    expect(container.querySelector("details")!.open).toBe(false);
+  });
+
+  it("a long comment body is clamped with a more/less toggle", () => {
+    const longBody = "x".repeat(250);
+    renderBlocks({ kind: "comment", author: "bob", body: longBody });
+    const body = screen.getByText(longBody);
+    const toggle = screen.getByTestId("plugin-comment-toggle");
+    expect(body.className).toContain("line-clamp-3");
+    expect(toggle.textContent).toBe("more");
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(body.id).toBeTruthy();
+    expect(toggle.getAttribute("aria-controls")).toBe(body.id);
+    fireEvent.click(toggle);
+    expect(body.className).not.toContain("line-clamp-3");
+    expect(toggle.textContent).toBe("less");
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(toggle);
+    expect(body.className).toContain("line-clamp-3");
+  });
+
   it("keeps a failed markdown chunk local to its block", async () => {
     // A fresh module graph: the shared one already resolved the real chunk.
     vi.resetModules();

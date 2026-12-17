@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 import type { BrowseResponse } from "../../lib/types";
 
@@ -46,6 +46,35 @@ describe("DirectoryBrowser", () => {
     // The current folder is selectable even when it is not a git repo.
     fireEvent.click(screen.getByRole("button", { name: /use this folder/i }));
     expect(onSelect).toHaveBeenCalledWith("/home/user");
+  });
+
+  it("ignores stale browse responses after a newer navigation finishes", async () => {
+    getHomePath.mockResolvedValue("/home/user");
+    let resolveSlow!: (value: BrowseResponse & { ok: boolean }) => void;
+    const slowResponse = new Promise<BrowseResponse & { ok: boolean }>((resolve) => {
+      resolveSlow = resolve;
+    });
+    browseFilesystem
+      .mockResolvedValueOnce(response([dir("slow")]))
+      .mockReturnValueOnce(slowResponse)
+      .mockResolvedValueOnce(response([dir("newer-child")]));
+
+    render(<DirectoryBrowser onSelect={vi.fn()} />);
+
+    await screen.findByRole("option", { name: /slow/i });
+    fireEvent.click(screen.getByRole("option", { name: /slow/i }));
+    fireEvent.click(screen.getByRole("button", { name: "user" }));
+
+    await screen.findByRole("option", { name: /newer-child/i });
+    expect(browseFilesystem).toHaveBeenNthCalledWith(2, "/home/user/slow", 100, undefined, false);
+    expect(browseFilesystem).toHaveBeenNthCalledWith(3, "/home/user", 100, undefined, false);
+
+    await act(async () => {
+      resolveSlow(response([dir("stale-child", "/home/user/slow/stale-child")]));
+      await slowResponse;
+    });
+    expect(screen.queryByRole("option", { name: /stale-child/i })).toBeNull();
+    expect(screen.getByRole("option", { name: /newer-child/i })).toBeTruthy();
   });
 
   it("requests hidden folders when the toggle is on, keeping the filter and resetting pagination", async () => {
