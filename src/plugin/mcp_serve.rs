@@ -16,10 +16,10 @@ use crate::acp::mcp_rewrite::{
 };
 use crate::plugin::worker_call::WorkerCall;
 use crate::plugin::worker_requests::{WorkerRef, WorkerRequestError};
-use crate::server::daemon_endpoint::{plugin_route, PluginRoute};
 use crate::server::plugin_mcp_socket as socket;
-use crate::server::session_credential::McpSessionSecret;
+use crate::session::mcp::daemon_endpoint::{plugin_route, PluginRoute};
 use crate::session::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
+use crate::session::mcp::session_credential::McpSessionSecret;
 
 const METHOD: &str = "mcp.session.servers";
 const LIST_METHOD: &str = "mcp.servers.list";
@@ -352,7 +352,7 @@ pub async fn session_plugin_entries(ctx: &McpRewriteContext) -> (Vec<PluginServe
         return (Vec::new(), Vec::new());
     }
     let served = crate::acp::mcp_rewrite::served_servers(ctx).await;
-    let endpoint = crate::server::daemon_endpoint::daemon_endpoint();
+    let endpoint = crate::session::mcp::daemon_endpoint::daemon_endpoint();
     match plugin_route(endpoint.as_deref(), ctx.sandbox_socket()) {
         Ok((secret, route)) => (
             plugin_entries(secret, route, &ctx.session_id, &served),
@@ -434,8 +434,8 @@ pub const AOE_SERVER_KEY: &str = "aoe";
 /// plugin socket never carries it, since that forwarder serves plugin endpoints only, so a
 /// sandbox without a sandbox URL gets none even when the socket is reachable.
 pub fn aoe_entry(
-    endpoint: Option<&crate::server::daemon_endpoint::DaemonEndpoint>,
-    sandbox: Option<crate::server::daemon_endpoint::SandboxSocket>,
+    endpoint: Option<&crate::session::mcp::daemon_endpoint::DaemonEndpoint>,
+    sandbox: Option<crate::session::mcp::daemon_endpoint::SandboxSocket>,
     session_id: &str,
 ) -> Option<PluginServed> {
     let endpoint = endpoint.filter(|e| e.mcp)?;
@@ -779,7 +779,7 @@ mod tests {
             sandbox: sandboxed.then(|| McpSandbox {
                 container_workdir: Some("/work".into()),
                 mounts: Vec::new(),
-                plugin_socket: crate::server::daemon_endpoint::SandboxSocket::Reachable,
+                plugin_socket: crate::session::mcp::daemon_endpoint::SandboxSocket::Reachable,
             }),
             profile: Some("p".into()),
             cwd: "/w".into(),
@@ -1329,7 +1329,7 @@ mod tests {
     /// The name comes from the credential, so public inputs cannot predict it.
     #[test]
     fn the_aoe_entry_points_at_the_daemons_mcp_with_the_scoped_credential_reference() {
-        use crate::server::daemon_endpoint::{DaemonEndpoint, SandboxSocket};
+        use crate::session::mcp::daemon_endpoint::{DaemonEndpoint, SandboxSocket};
         use crate::session::mcp::project_mcp::ProjectMcpTransport;
 
         let dir = tempfile::tempdir().unwrap();
@@ -1742,7 +1742,7 @@ mod listing_tests {
         let sandbox = McpSandbox {
             container_workdir: Some("/work".into()),
             mounts: Vec::new(),
-            plugin_socket: crate::server::daemon_endpoint::SandboxSocket::Unchecked,
+            plugin_socket: crate::session::mcp::daemon_endpoint::SandboxSocket::Unchecked,
         };
         list_plugin_servers(
             "claude",

@@ -11,8 +11,9 @@ use std::path::Path;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
-use super::secure_store::{check_path_security, write_private};
-use crate::session::mcp::mcp_auth::McpAuthKeyId;
+use super::mcp_auth::McpAuthKeyId;
+use crate::util::constant_time_eq;
+use crate::util::secure_store::{check_path_security, write_private};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -104,7 +105,7 @@ impl McpSessionSecret {
     /// Whether `presented` is the scoped `/mcp` credential for `session_id`, compared in
     /// constant time.
     pub fn verify_scoped_mcp(&self, session_id: &str, presented: &str) -> bool {
-        super::auth::constant_time_eq(&self.scoped_mcp_credential_for(session_id), presented)
+        constant_time_eq(&self.scoped_mcp_credential_for(session_id), presented)
     }
 
     /// Whether `presented` is the plugin-server credential for the tuple, compared in constant time.
@@ -115,7 +116,7 @@ impl McpSessionSecret {
         session_id: &str,
         presented: &str,
     ) -> bool {
-        super::auth::constant_time_eq(
+        constant_time_eq(
             &self.plugin_server_credential_for(plugin_id, server, session_id),
             presented,
         )
@@ -136,7 +137,7 @@ impl McpSessionSecret {
         key_id: &McpAuthKeyId,
         presented: &str,
     ) -> bool {
-        super::auth::constant_time_eq(
+        constant_time_eq(
             &self.oauth_proxy_credential_for(session_id, key_id),
             presented,
         )
@@ -155,7 +156,7 @@ impl McpSessionSecret {
 
     /// Whether `presented` is the credential for `session_id`, compared in constant time.
     pub fn verify(&self, session_id: &str, presented: &str) -> bool {
-        super::auth::constant_time_eq(&self.credential_for(session_id), presented)
+        constant_time_eq(&self.credential_for(session_id), presented)
     }
 }
 

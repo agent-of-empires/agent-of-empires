@@ -13,7 +13,6 @@ pub(crate) mod attach_project;
 pub mod auth;
 pub mod callback;
 pub(crate) mod create_progress;
-pub(crate) mod daemon_endpoint;
 pub(crate) mod disk_watch;
 pub mod exposure_auth;
 pub(crate) mod idle_reap;
@@ -41,9 +40,7 @@ pub(crate) mod router;
 pub(crate) mod runtime;
 pub(crate) mod runtime_ws;
 pub(crate) mod sandbox_login;
-mod secure_store;
 pub(crate) mod serve_snapshot;
-pub mod session_credential;
 pub(crate) mod session_identity;
 pub(crate) mod session_service;
 pub(crate) mod session_spawn;
@@ -68,6 +65,9 @@ pub mod tunnel;
 /// Re-export of the broadcast frame defined in `crate::acp::protocol`, kept under
 /// `crate::server::` so existing supervisor/WS call sites keep resolving without churn.
 pub use crate::acp::protocol::AcpBroadcastFrame;
+pub(crate) use crate::session::mcp::daemon_endpoint;
+pub use crate::session::mcp::session_credential;
+use crate::util::secure_store;
 pub(crate) use access::{is_untrusted_ip_literal, is_wildcard_bind, norm_host};
 #[cfg(feature = "web")]
 pub use assets::web_build_id;
