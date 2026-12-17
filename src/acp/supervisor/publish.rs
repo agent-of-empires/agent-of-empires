@@ -431,6 +431,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Bind identity validation to the client that will receive the classified turn.
+    /// Also returns the execution the receiving worker was pinned with, read with its client.
     pub(crate) async fn classified_receiver(
         &self,
         session_id: &str,
@@ -438,16 +439,21 @@ impl<S: BroadcastSink> Supervisor<S> {
         std::sync::Arc<crate::acp::acp_client::AcpClient>,
         String,
         u64,
+        Option<crate::acp::agent_profiles::Execution>,
     )> {
-        let (client, epoch) = {
+        let (client, epoch, pinned) = {
             let workers = self.workers.lock().await;
             let handle = workers.get(session_id)?;
-            (std::sync::Arc::clone(&handle.client), handle.launch_epoch)
+            (
+                std::sync::Arc::clone(&handle.client),
+                handle.launch_epoch,
+                handle.pinned.as_ref().map(|pin| pin.execution.clone()),
+            )
         };
         let agent = self.worker_agent_key(session_id).await?;
         self.classified_receiver_is_ready(session_id, epoch)
             .await
-            .then_some((client, agent, epoch))
+            .then_some((client, agent, epoch, pinned))
     }
 
     pub(crate) async fn classified_receiver_is_ready(&self, session_id: &str, epoch: u64) -> bool {

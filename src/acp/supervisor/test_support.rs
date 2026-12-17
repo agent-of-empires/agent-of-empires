@@ -253,6 +253,24 @@ impl<S: BroadcastSink> Supervisor<S> {
             .await;
     }
 
+    /// Pin `execution` for `agent` on the session's installed fixture worker.
+    pub(crate) async fn test_pin(
+        &self,
+        session_id: &str,
+        agent: &str,
+        execution: crate::acp::agent_profiles::Execution,
+    ) {
+        self.workers
+            .lock()
+            .await
+            .get_mut(session_id)
+            .unwrap()
+            .pinned = Some(super::Classified {
+            agent: agent.into(),
+            execution,
+        });
+    }
+
     /// A fake worker whose command loop records every command it receives.
     pub(crate) async fn test_insert_worker_cmd_recording(
         &self,
