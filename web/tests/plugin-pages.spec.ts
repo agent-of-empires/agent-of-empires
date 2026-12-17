@@ -23,7 +23,11 @@ const PAGE = {
 const WRITE_PAGE = { ...PAGE, capabilities: ["session.read", "session.write"] };
 
 // Reports what the page could reach back to the dashboard.
-const FIXTURE = `<!doctype html><p>board fixture</p><button id="export">Export</button><script>
+const FIXTURE = `<!doctype html><p>board fixture</p><button id="export">Export</button><button id="fill">Full screen</button>
+<video width="320" height="180"></video><script>
+const fill = () => document.querySelector("video").requestFullscreen().then(() => "full", (e) => e.name);
+document.getElementById("fill").onclick = async () => parent.postMessage({ kind: "fill", clicked: await fill() }, "*");
+fill().then((unasked) => parent.postMessage({ kind: "unasked", unasked }, "*"));
 document.getElementById("export").onclick = () => {
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob(['{"ok":true}'], { type: "application/json" }));
@@ -212,6 +216,17 @@ test.describe("Plugin pages (#4460)", () => {
     const saved = await download;
     expect(saved.suggestedFilename()).toBe("board.json");
     expect(readFileSync((await saved.path())!, "utf8")).toBe('{"ok":true}');
+    // The page fills the screen on a click, never by itself.
+    expect(await latestReport(page, "unasked")).toEqual({ kind: "unasked", unasked: "TypeError" });
+    await frame.contentFrame().getByRole("button", { name: "Full screen" }).click();
+    await expect.poll(() => latestReport(page, "fill")).toEqual({ kind: "fill", clicked: "full" });
+    const filled = () => page.evaluate(() => document.fullscreenElement?.getAttribute("data-testid") ?? null);
+    expect(await filled()).toBe("plugin-page-frame");
+    await frame
+      .contentFrame()
+      .locator("video")
+      .evaluate(() => document.exitFullscreen());
+    await expect.poll(filled).toBeNull();
     expect(order.slice(0, 2)).toEqual([`POST ${PAGE.url}/ticket`, `GET ${PAGE.url}`]);
 
     const report = await page.waitForFunction(

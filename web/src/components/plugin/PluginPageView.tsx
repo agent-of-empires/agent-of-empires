@@ -488,6 +488,8 @@ export function PluginPageView({
             title={page.title}
             src={`${page.url}#${ticket.nonce}`}
             sandbox="allow-scripts allow-downloads"
+            // For a video's full-screen button. Not `allow="fullscreen"`: WebKit ignores it on this sandboxed frame.
+            allowFullScreen
             // The dashboard URL carries `?link=` and `?session=`, which the page must not read from `document.referrer`.
             referrerPolicy="no-referrer"
             onLoad={onFrameLoad}
