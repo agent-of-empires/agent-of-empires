@@ -1574,6 +1574,33 @@ impl Instance {
                 .env
                 .push(("AOE_AGENT_BIN".into(), agent.binary.to_owned()));
         }
+        // `container_env` is set on the container itself, so a shared key is
+        // left to it.
+        let sandbox_workdir = self.container_workdir();
+        for (key, value) in
+            super::launch_command::render_declared_launch_env(agent, |name| match name {
+                "cwd" => Some(sandbox_workdir.clone()),
+                "home" => Some(crate::session::config::container_config::CONTAINER_HOME.to_owned()),
+                "instance_dir" => crate::hooks::ensure_instance_dir_path(&self.id)
+                    .is_ok()
+                    .then(|| {
+                        format!(
+                            "{}/{}",
+                            crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER,
+                            self.id
+                        )
+                    }),
+                "instance_id" => Some(self.id.clone()),
+                "launch_id" => source.map(str::to_owned),
+                _ => None,
+            })?
+        {
+            let shared = agent
+                .is_some_and(|agent| agent.container_env.iter().any(|(shared, _)| *shared == key));
+            if !shared {
+                environment.env.push((key, value));
+            }
+        }
         if let Some((key, value)) = agent.and_then(|agent| {
             agent
                 .container_env

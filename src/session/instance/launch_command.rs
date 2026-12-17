@@ -599,6 +599,24 @@ fn apply_agent_launch_env(cmd: &mut String, agent: Option<&crate::agents::AgentD
     );
 }
 
+/// Renders the agent's declared `launch.env`. A variable `resolve` has no value
+/// for refuses the launch, so the agent never starts without its environment.
+pub(super) fn render_declared_launch_env(
+    agent: Option<&crate::agents::AgentDef>,
+    resolve: impl Fn(&str) -> Option<String>,
+) -> Result<Vec<(String, String)>> {
+    agent
+        .map_or(&[][..], |agent| agent.launch_env)
+        .iter()
+        .map(|(key, template)| {
+            let value =
+                aoe_plugin_api::agent_integration::render_launch_template(template, &resolve)
+                    .map_err(|error| anyhow::anyhow!("launch.env {key}: {error}"))?;
+            Ok(((*key).to_owned(), value))
+        })
+        .collect()
+}
+
 /// Run a script through a dedicated descriptor so its size is not constrained
 /// by the per-argument exec limit and the launched agent retains the pane TTY
 /// on standard input. The delimiter grows until it cannot close a here-document
@@ -1849,6 +1867,36 @@ impl Instance {
         )
     }
 
+    /// The host launch's declared `launch.env` as `KEY='value' ` assignments.
+    fn host_declared_launch_env_prefix(
+        &self,
+        agent: Option<&crate::agents::AgentDef>,
+        execution: Option<&super::execution::NativeExecution>,
+    ) -> Result<String> {
+        let launch_id = execution.map_or_else(
+            || uuid::Uuid::new_v4().to_string(),
+            |execution| execution.inputs.launch_id.clone(),
+        );
+        let cwd = execution.map_or(Path::new(&self.project_path), |execution| {
+            execution.inputs.cwd.as_path()
+        });
+        let entries = render_declared_launch_env(agent, |name| match name {
+            "cwd" => cwd.to_str().map(str::to_owned),
+            "home" => super::hooks::host_home(&self.resolved_host_environment())
+                .and_then(|home| home.to_str().map(str::to_owned)),
+            "instance_dir" => crate::hooks::ensure_instance_dir_path(&self.id)
+                .ok()
+                .and_then(|dir| dir.to_str().map(str::to_owned)),
+            "instance_id" => Some(self.id.clone()),
+            "launch_id" => Some(launch_id.clone()),
+            _ => None,
+        })?;
+        Ok(entries
+            .iter()
+            .map(|(key, value)| format!("{key}={} ", shell_escape(value)))
+            .collect())
+    }
+
     fn build_host_command_with_identity_extension_in(
         &mut self,
         stores: CaptureStorage<'_>,
@@ -1901,6 +1949,7 @@ impl Instance {
         let mut env_prefix = self.with_hook_agent(|this, agent| {
             host_launch_env_prefix(profile, &this.id, agent, program.as_deref())
         });
+        env_prefix.push_str(&self.host_declared_launch_env_prefix(agent, execution)?);
         // The publisher is pane-scoped, including for safe Default wrappers.
         self.pi_extension_launched = false;
         if let Some((_, ref env)) = identity_extension {
@@ -3406,6 +3455,73 @@ mod tests {
             .clone();
         row.source_profile = profile.into();
         row
+    }
+
+    fn declared_env_agent<'a>(
+        launch_env: &'a [(&'a str, &'a str)],
+        container_env: &'a [(&'a str, &'a str)],
+    ) -> crate::agents::AgentDef<'a> {
+        crate::agents::AgentDef {
+            launch_env,
+            container_env,
+            ..crate::agents::agent("test", "test", "test")
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn host_launch_applies_declared_env_as_quoted_assignments() {
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_home(temp.path());
+        let _app = crate::session::test_support::isolate_app_dir_at(&temp.path().join("app"));
+        let inst = Instance::new("declared-env", temp.path().to_str().unwrap());
+        let agent = declared_env_agent(
+            &[
+                ("A_NOTE", "it's {instance_id} in {cwd}"),
+                ("B_ID", "{launch_id}"),
+            ],
+            &[],
+        );
+        let prefix = inst
+            .host_declared_launch_env_prefix(Some(&agent), None)
+            .unwrap();
+        let note = shell_escape(&format!("it's {} in {}", inst.id, temp.path().display()));
+        assert!(
+            prefix.starts_with(&format!("A_NOTE={note} B_ID='")),
+            "{prefix}"
+        );
+        assert!(prefix.ends_with("' "), "{prefix}");
+
+        let refused = declared_env_agent(&[("X", "{instance_dir}")], &[]);
+        let refusal = render_declared_launch_env(Some(&refused), |_| None).unwrap_err();
+        assert!(
+            refusal.to_string().contains("cannot be resolved"),
+            "{refusal}"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn sandbox_exec_env_carries_declared_env_and_leaves_shared_keys_to_container_env() {
+        use super::super::test_helpers::test_sandbox;
+
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_home(temp.path());
+        let _app = crate::session::test_support::isolate_app_dir_at(&temp.path().join("app"));
+        let mut inst = Instance::new("declared-env", temp.path().to_str().unwrap());
+        inst.sandbox_info = Some(test_sandbox("declared-env", Some("/workspace/p")));
+        let agent = declared_env_agent(
+            &[("WORK", "{cwd}|{home}|{launch_id}"), ("SHARED", "launch")],
+            &[("SHARED", "container")],
+        );
+        let config = crate::session::config::Config::default();
+        let env = inst
+            .sandbox_launch_environment(Some(&agent), None, "default", Some("L1"), &config)
+            .unwrap()
+            .env;
+        let get = |key: &str| env.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+        assert_eq!(get("WORK"), Some("/workspace/p|/root|L1"));
+        assert_eq!(get("SHARED"), None);
     }
 
     fn prepared_launch(row: &Instance) -> PreparedLaunch {

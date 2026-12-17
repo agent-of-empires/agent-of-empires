@@ -431,6 +431,8 @@ pub struct AgentDef<'a> {
     pub set_default_command: bool,
     pub detect_status: fn(&str) -> Status,
     pub container_env: &'a [(&'a str, &'a str)],
+    /// Declared `launch.env` templates, rendered per launch.
+    pub launch_env: &'a [(&'a str, &'a str)],
     pub hook_config: Option<AgentHookConfig<'a>>,
     /// Declared folder trust table, written by `ensure_host_folder_trust`.
     pub trust: Option<&'a aoe_plugin_api::agent_integration::AgentTrustDeclaration>,
@@ -606,7 +608,7 @@ const fn json_hooks(
 }
 
 /// Defaults shared by every registry entry; each entry overrides what differs.
-const fn agent(
+pub(crate) const fn agent(
     name: &'static str,
     binary: &'static str,
     install_hint: &'static str,
@@ -630,6 +632,7 @@ const fn agent(
         set_default_command: false,
         detect_status: status_detection::detect_hook_only_status,
         container_env: &[],
+        launch_env: &[],
         hook_config: None,
         trust: None,
         sidecar_hooks: None,

@@ -18,6 +18,7 @@ pub(super) struct DefinitionData<'a> {
     aliases: Vec<&'a str>,
     ready_markers: Vec<&'a str>,
     environment: Vec<(&'a str, &'a str)>,
+    launch_env: Vec<(&'a str, &'a str)>,
     allow: Vec<KeyToken<'a>>,
     always: Option<Vec<KeyToken<'a>>>,
     deny: Vec<KeyToken<'a>>,
@@ -69,6 +70,16 @@ impl<'a> DefinitionData<'a> {
                 .flat_map(|launch| {
                     launch
                         .container_env
+                        .iter()
+                        .map(|(key, value)| (key.as_str(), value.as_str()))
+                })
+                .collect(),
+            launch_env: entry
+                .launch
+                .iter()
+                .flat_map(|launch| {
+                    launch
+                        .env
                         .iter()
                         .map(|(key, value)| (key.as_str(), value.as_str()))
                 })
@@ -170,6 +181,7 @@ impl<'a> DefinitionData<'a> {
                 crate::tmux::status_detection::detect_hook_only_status
             },
             container_env: &self.environment,
+            launch_env: &self.launch_env,
             hook_config: entry.hooks.as_ref().map(|hooks| AgentHookConfig {
                 settings_rel_path: &hooks.settings_rel_path,
                 config_dir_env_var: hooks.config_dir_env_var.as_deref(),
