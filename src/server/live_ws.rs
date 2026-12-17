@@ -793,16 +793,17 @@ pub async fn live_terminal_ws(
         (tmux_name, instance, delay)
     });
 
-    let read_only = state.read_only;
+    let daemon_read_only = state.read_only;
     let shutdown = state.shutdown.clone();
     let work = state.runtime.work.clone();
 
-    // Input into the pane is the operator typing in this session, which wakes it.
-    let wake = Some((state.clone(), id.clone()));
     match target {
         Some((tmux_name, instance, enter_delay_ms)) => ws
             .protocols(["aoe-auth"])
             .on_upgrade(move |socket| async move {
+                let read_only =
+                    daemon_read_only || (instance.is_archived() && !instance.is_trashed());
+                let wake = (!read_only).then(|| (state, id));
                 let _ = work
                     .run(
                         "server.live_terminal",
@@ -4226,6 +4227,70 @@ mod tests {
                 .await;
             },
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn archived_agent_socket_observes_retained_pane_without_claiming() -> anyhow::Result<()> {
+        use tokio_tungstenite::tungstenite::Message as Ws;
+
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = crate::session::Instance::new("archived socket", "/tmp");
+        row.source_profile = "default".into();
+        row.archive();
+        let id = row.id.clone();
+        let name = crate::tmux::Session::generate_name(&id, &row.title);
+        let guard = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
+        let session = crate::tmux::Session::from_name(guard.name());
+        session.create(
+            "/tmp",
+            Some("printf 'RETAINED-ARCHIVED-PANE\\n'; exec cat"),
+            "default",
+        )?;
+        let target = crate::tmux::test_helpers::only_pane_id(guard.name());
+        let original = session.observe_input_pane(&target)?;
+
+        let state = crate::server::test_support::build_native_test_app_state(vec![row]).await;
+        let router = axum::Router::new()
+            .route("/{id}", axum::routing::get(live_terminal_ws))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let (mut client, _) =
+            tokio_tungstenite::connect_async(format!("ws://{address}/{id}")).await?;
+        let limit = crate::tmux::TMUX_COMMAND_TIMEOUT * 3;
+        until(&mut client, limit, "retained archived pane", |value| {
+            value["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("RETAINED-ARCHIVED-PANE"))
+        })
+        .await;
+        ws_send(&mut client, Ws::Text(r#"{"type":"claim"}"#.into())).await;
+        ws_send(
+            &mut client,
+            Ws::Text(
+                r#"{"type":"paste","text":"UNAUTHORIZED","submit":true,"request_id":17}"#.into(),
+            ),
+        )
+        .await;
+        let refusal = until(&mut client, limit, "archived paste refusal", |value| {
+            value["type"] == "paste_result" && value["request_id"] == 17
+        })
+        .await;
+        assert_eq!(refusal["result"], "refused");
+        assert_eq!(session.observe_input_pane(&target)?, original);
+        assert!(session.size_owner().is_none());
+        assert!(!session.capture_pane(20)?.contains("UNAUTHORIZED"));
+        drop(client);
+        state.shutdown.cancel();
+        server.abort();
+        Ok(())
     }
 
     #[cfg(unix)]

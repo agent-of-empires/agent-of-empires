@@ -93,9 +93,9 @@ afterEach(() => {
 const strip = () => document.querySelector<HTMLElement>("[data-live-control-strip]");
 const status = () => strip()?.querySelector('[role="status"]')?.textContent;
 type Surface = "agent" | "paired-host";
-const View = ({ id = "s1", readOnly = false, surface = "agent" as Surface, index = 0 }) => (
+const View = ({ id = "s1", readOnly = false, surface = "agent" as Surface, index = 0, archived = false }) => (
   <LiveTerminalView
-    session={makeSession({ id, status: "Running" })}
+    session={makeSession({ id, status: "Running", archived_at: archived ? "2026-01-01T00:00:00Z" : null })}
     readOnly={readOnly}
     surface={surface}
     terminalIndex={index}
@@ -282,6 +282,14 @@ describe("LiveTerminalView control strip", () => {
     act(() => void live.pasted?.("x", false));
     expect(status()).toBe("Not sent: this Daemon is read-only.");
     expect(strip()!.className).not.toContain("ring-brand");
+  });
+
+  it("labels an archived agent terminal as observation-only on a writable Daemon", async () => {
+    await mount({ archived: true });
+    expect(status()).toBe("This Session is archived.");
+    expect(strip()!.querySelectorAll("button")).toHaveLength(0);
+    typeBlocked();
+    expect(status()).toBe("Not sent: this Session is archived.");
   });
 
   it("reports rejected keys only before the reconnect banner appears", async () => {
