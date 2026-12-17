@@ -926,6 +926,24 @@ pub struct StartBatchItem {
     id: String,
 }
 
+/// Held across a create that runs in the Project's own directory, so two such
+/// creates (and their `on_create` hooks) for one Project never overlap.
+async fn project_dir_guard(path: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    type Locks = std::sync::Mutex<
+        std::collections::HashMap<std::path::PathBuf, Arc<tokio::sync::Mutex<()>>>,
+    >;
+    static LOCKS: std::sync::OnceLock<Locks> = std::sync::OnceLock::new();
+    let key = tokio::fs::canonicalize(path)
+        .await
+        .unwrap_or_else(|_| path.into());
+    let lock = {
+        let mut locks = LOCKS.get_or_init(Default::default).lock().unwrap();
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        locks.entry(key).or_default().clone()
+    };
+    lock.lock_owned().await
+}
+
 /// Runs `start` over `items` with bounded overlap, keeping request order.
 async fn start_in_order<T, F, Fut>(items: Vec<T>, start: F) -> Vec<serde_json::Value>
 where
@@ -1151,6 +1169,11 @@ pub(super) async fn start_suggestion_with(
         Err(error) => return internal(error),
     };
     let reference = uuid::Uuid::new_v4().to_string();
+    let _project_dir = if create.worktree_enabled {
+        None
+    } else {
+        Some(project_dir_guard(&path).await)
+    };
     let response = super::sessions::create_session_with(
         state.clone(),
         false,
@@ -1575,6 +1598,28 @@ mod tests {
                 .map(|i| json!(i))
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[tokio::test]
+    async fn one_project_dir_admits_one_create_at_a_time() {
+        let dir = std::env::temp_dir();
+        let path = dir.to_str().unwrap();
+        let first = project_dir_guard(path).await;
+        let second = tokio::spawn({
+            let path = path.to_string();
+            async move { project_dir_guard(&path).await }
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !second.is_finished(),
+            "a second create entered the directory"
+        );
+        drop(first);
+        let _second = tokio::time::timeout(std::time::Duration::from_secs(10), second)
+            .await
+            .expect("the second create must proceed once the first ends")
+            .unwrap();
+        let _other = project_dir_guard("/nonexistent-other-project").await;
     }
 
     #[test]
