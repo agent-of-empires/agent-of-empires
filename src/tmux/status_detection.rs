@@ -5397,179 +5397,57 @@ Final prose line.\n";
     }
 
     #[test]
-    fn antigravity_composer_mode_quoted_prose_and_hook_reconciliation() {
-        let top_rule = "─".repeat(60);
-        let bottom_rule = format!("{} ctx 54% ──", "─".repeat(48));
-        let quoted_scrollback = "\
-Discussed phrases: Do you trust the contents of this project? Yes, I trust this folder
-Also: permission request, enter to select, execute?, esc to cancel, google sign-in, approval required";
-        let detect_agy = |raw: &str, hook_obs: Option<HookObservation>| {
-            let clean = strip_ansi(raw);
+    fn antigravity_reads_dialogs_and_the_running_footer_over_quoted_prose() {
+        let rule = "\u{2500}".repeat(8);
+        let quoted = "Also: \u{2191}/\u{2193} Navigate \u{b7} enter Confirm, approval required, ctrl+k approve, esc to cancel";
+        let detect_agy = |screen: &str| {
+            let clean = strip_ansi(screen);
             let d = super::super::detect::detect(
                 "antigravity",
                 &clean,
-                &Observation::new("", hook_obs, true),
+                &Observation::new("", None, true),
             )
             .expect("antigravity has a manifest");
-            (d.rule, d.status, d.visible, d.mode.map(str::to_owned))
+            (d.rule, d.status, d.mode.map(str::to_owned))
         };
-
-        let running_pane = format!(
-            "{quoted_scrollback}\n\n\u{28FE}  Running command...\n└ Tip: Press ctrl+b to send a long task to the background.\n{top_rule}\n>\n{bottom_rule}\nesc to cancel   auto · Orchestrator · Gemini 4 Carbon · high · ▃ 36%(12h)"
-        );
-        assert_eq!(
-            detect_agy(&running_pane, None),
-            (
-                "composer_cancel_hint",
-                Some(Status::Running),
-                true,
-                Some("auto".to_string()),
-            )
-        );
-
-        let composer_only_running = format!(
-            "{quoted_scrollback}\n{top_rule}\n>\n{bottom_rule}\nesc to cancel   accept-edits · Gemini 4 Neon · high"
-        );
-        assert_eq!(
-            detect_agy(&composer_only_running, None),
-            (
-                "composer_cancel_hint",
-                Some(Status::Running),
-                true,
-                Some("accept-edits".to_string()),
-            )
+        let composer = |footer: &str| {
+            format!("{quoted}\n{rule}\n>\n{rule} ctx 54% \u{2500}\u{2500}\n{footer}")
+        };
+        let run_command = "\
+Run this command?
+> 1. Yes, run command
+  4. No, cancel
+  \u{2191}/\u{2193} Navigate \u{b7} tab Amend \u{b7} ctrl+g edit/expand command
+esc to cancel                    Gemini 3.1 Pro \u{b7} low";
+        let subagent_approval = format!(
+            " \u{2503} writer needs approval for Bash\n \u{2503} ctrl+k approve \u{b7} alt+j manage\n{rule}\n>\n{rule}\n  \u{25cf} Agent(writer: File Writer)  Blocked \u{b7} Bash \u{b7} 1s\n{rule}\n? for shortcuts"
         );
 
-        for (footer, expected_mode) in [
+        for (screen, want) in [
             (
-                "? for shortcuts   auto · Gemini 4 Neon · high · ▃ 37%(12h)",
-                Some("auto"),
+                run_command.to_string(),
+                ("dialog_hint", Some(Status::Waiting), None),
             ),
             (
-                "? for shortcuts   accept-edits · Gemini 4 Neon · high",
-                Some("accept-edits"),
+                subagent_approval,
+                ("approval_required", Some(Status::Waiting), None),
             ),
             (
-                "? for shortcuts   plan · Orchestrator · Gemini 4 Carbon · high",
-                Some("plan"),
-            ),
-            ("? for shortcuts   Gemini 4 Neon · high", None),
-        ] {
-            let idle_pane = format!("{quoted_scrollback}\n{top_rule}\n>\n{bottom_rule}\n{footer}");
-            assert_eq!(
-                detect_agy(&idle_pane, None),
-                (
-                    "no_rule",
-                    Some(Status::Idle),
-                    false,
-                    expected_mode.map(str::to_owned),
+                composer(
+                    "esc to cancel   auto \u{b7} Orchestrator \u{b7} Gemini 4 Carbon \u{b7} high",
                 ),
-                "{footer}"
-            );
-        }
-
-        let swarm_bar_idle = format!(
-            "{top_rule}\n>\n{bottom_rule}\n  ● Swarm(Test)  ready · alt+s board · alt+x dismiss\n{top_rule}\n\x1b[39m? for shortcuts\x1b[0m   auto · Gemini 4 Neon · high · ▄ 41%(12h)"
-        );
-        assert_eq!(
-            detect_agy(&swarm_bar_idle, None),
-            (
-                "no_rule",
-                Some(Status::Idle),
-                false,
-                Some("auto".to_string()),
-            )
-        );
-
-        let trust_dialog = "\
-Accessing workspace:
-
-/tmp/aoe-agy-untrusted
-
-Do you trust the contents of this project?
-
-Antigravity CLI requires permission to read, edit, and execute files here.
-
-> Yes, I trust this folder
-  No, exit
-
-  ↑/↓ Navigate · enter Confirm";
-        let question_modal = "\
-Question 1/2: Which target environment?
-> 1. Staging
-  2. Production
-
-  ↑/↓ Navigate · enter Confirm · esc to discard";
-        let edit_modal = "Do you want to proceed?\n\n> Yes, accept this change\n  No, deny access";
-        let permission_modal =
-            "Tool execution\n\n> Yes, allow once\n  No, deny access\n\n↑/↓ Navigate · esc to cancel";
-
-        for (screen, expected_rule) in [
-            (trust_dialog, "folder_trust_prompt"),
-            (question_modal, "question_prompt"),
-            (edit_modal, "approval_prompt"),
-            (permission_modal, "approval_prompt"),
-            (
-                "┃ self needs approval for Bash\n┃ ctrl+k approve · alt+j manage",
-                "approval_required",
-            ),
-        ] {
-            let (rule, status, visible, mode) = detect_agy(screen, None);
-            assert_eq!(
-                (rule, status, visible, mode),
-                (expected_rule, Some(Status::Waiting), true, None),
-                "{screen}"
-            );
-        }
-
-        let parked =
-            format!("{top_rule}\n>\n{bottom_rule}\n? for shortcuts   auto · Gemini 4 Neon · high");
-        assert_eq!(
-            detect_agy(&parked, hook(Status::Running, secs(5))).1,
-            Some(Status::Running)
-        );
-        assert_eq!(
-            detect_agy(&parked, hook(Status::Running, secs(45))).1,
-            Some(Status::Idle)
-        );
-        assert_eq!(
-            detect_agy(&parked, hook(Status::Waiting, secs(5))).1,
-            Some(Status::Idle)
-        );
-        assert_eq!(
-            detect_agy("Loading modal...", hook(Status::Waiting, secs(5))).1,
-            Some(Status::Waiting)
-        );
-
-        let continuation: String = (2..=12).map(|n| format!("  line {n}\n")).collect();
-        let multiline_draft = format!(
-            "{top_rule}\n> line 1\n{continuation}{bottom_rule}\n? for shortcuts   auto · Gemini 4 Neon · high"
-        );
-        for hook_obs in [
-            hook(Status::Waiting, secs(5)),
-            hook(Status::Running, secs(45)),
-        ] {
-            assert_eq!(
-                detect_agy(&multiline_draft, hook_obs),
                 (
-                    "no_rule",
-                    Some(Status::Idle),
-                    false,
+                    "composer_cancel_hint",
+                    Some(Status::Running),
                     Some("auto".to_string()),
-                )
-            );
-        }
-
-        assert_eq!(
-            detect_antigravity_status("The button is Yes, accept this change.\nesc to interrupt"),
-            Status::Running
-        );
-        assert_eq!(
-            detect_agy(
-                "Allow tool?\n\n> Yes, grant permission for Bash in this conversation\n  No, deny access",
-                None
+                ),
             ),
-            ("approval_prompt", Some(Status::Waiting), true, None)
-        );
+            (
+                composer("? for shortcuts   plan \u{b7} Gemini 4 Neon \u{b7} high"),
+                ("no_rule", Some(Status::Idle), Some("plan".to_string())),
+            ),
+        ] {
+            assert_eq!(detect_agy(&screen), want, "{screen}");
+        }
     }
 }

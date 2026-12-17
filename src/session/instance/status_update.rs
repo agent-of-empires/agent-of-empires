@@ -836,7 +836,8 @@ impl Instance {
         pane: &str,
         deadline: &tmux::TmuxCommandDeadline,
     ) -> tmux::InputLine {
-        if !self.has_input_line() {
+        let tool = self.input_line_tool();
+        if !tmux::detect::has_input_line(&tool) {
             return tmux::InputLine::Unknown;
         }
         let Ok(capture) = session.try_capture_pane_in_with(pane, 0, deadline) else {
@@ -844,12 +845,7 @@ impl Instance {
         };
         #[cfg(test)]
         tmux::test_helpers::after_input_captured(pane);
-        tmux::detect::input_line(&self.input_line_tool(), &capture)
-    }
-
-    /// Whether the agent's detection manifest declares an `[input_line]` table.
-    pub(crate) fn has_input_line(&self) -> bool {
-        tmux::detect::has_input_line(&self.input_line_tool())
+        tmux::detect::input_line(&tool, &capture)
     }
 
     /// What the input box in `capture`, a coloured capture of the agent's pane, holds.

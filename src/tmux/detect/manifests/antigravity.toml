@@ -41,81 +41,32 @@ not = [
   ] },
 ]
 
+# A dialog replaces the composer, so its key-hint row sits in the bottom rows
+# where transcript text cannot be while the composer is drawn.
 [[rules]]
-id = "folder_trust_prompt"
+id = "dialog_hint"
 state = "waiting"
-priority = 980
-region = "collapsed_recent"
+priority = 970
+region = "bottom_non_empty_lines(3)"
 visible = true
-contains_any = [
-  "do you trust the contents",
-  "yes, i trust this folder",
-]
-not = [
-  { all = [
-    { region = "after(composer_prompt)", line_regex = ['^\x{2500}{3,}.*\x{2500}$'] },
-    { region = "after(composer_rule)", line_regex = ['(?i)^\s*(?:\? for shortcuts|esc to cancel)(?:\s{2,}|\s*$)'] },
-  ] },
-]
+line_regex = ['(?i)^\s*(?:\x{2191}/\x{2193} navigate|enter confirm)\b']
 
-[[rules]]
-id = "question_prompt"
-state = "waiting"
-priority = 975
-region = "bottom_non_empty_lines(15)"
-visible = true
-any = [
-  { line_regex = ['(?i)^\s*question \d+/\d+:'] },
-  { contains = ["esc to discard"] },
-]
-not = [
-  { all = [
-    { region = "after(composer_prompt)", line_regex = ['^\x{2500}{3,}.*\x{2500}$'] },
-    { region = "after(composer_rule)", line_regex = ['(?i)^\s*(?:\? for shortcuts|esc to cancel)(?:\s{2,}|\s*$)'] },
-  ] },
-]
-
+# A subagent's approval is drawn above a live composer.
 [[rules]]
 id = "approval_required"
 state = "waiting"
 priority = 975
 region = "whole_recent"
 visible = true
-contains_any = ["approval required", "awaiting user approval", "ctrl+k approve"]
-not = [
-  { all = [
-    { region = "after(composer_prompt)", line_regex = ['^\x{2500}{3,}.*\x{2500}$'] },
-    { region = "after(composer_rule)", line_regex = ['(?i)^\s*(?:\? for shortcuts|esc to cancel)(?:\s{2,}|\s*$)'] },
-  ] },
-]
-
-[[rules]]
-id = "approval_prompt"
-state = "waiting"
-priority = 970
-region = "whole_recent"
-visible = true
 any = [
-  { contains_any = ["(y/n)", "[y/n]"] },
-  { line_regex = ['(?i)^[\s\x{2502}\x{2503}]*(?:[\x{25CF}\x{276F}\x{203A}>]\s*)?(?:[1-9]\.\s+)?(?:yes,\s+(?:allow (?:once|always)|accept this change|grant permission(?:\s+for\s+\S.*(?:\(persist to [^)]+\)|in this conversation))?)|no,\s+deny access)\s*[\x{2502}\x{2503}]?\s*$'] },
-]
-not = [
-  { all = [
-    { region = "after(composer_prompt)", line_regex = ['^\x{2500}{3,}.*\x{2500}$'] },
-    { region = "after(composer_rule)", line_regex = ['(?i)^\s*(?:\? for shortcuts|esc to cancel)(?:\s{2,}|\s*$)'] },
-  ] },
+  { line_regex = ['^\s*\x{2503}.*ctrl\+k approve'] },
+  { line_regex = ['(?i)^[\s\x{2503}\x{26A0}]*(?:approval required|awaiting user approval)\.?\s*$'] },
 ]
 
 [[rules]]
-extends = "approval_choice"
-id = "approval_choice"
+extends = "approval_prompt"
+id = "approval_prompt"
 priority = 970
-not = [
-  { all = [
-    { region = "after(composer_prompt)", line_regex = ['^\x{2500}{3,}.*\x{2500}$'] },
-    { region = "after(composer_rule)", line_regex = ['(?i)^\s*(?:\? for shortcuts|esc to cancel)(?:\s{2,}|\s*$)'] },
-  ] },
-]
 
 # During an active turn, agy replaces `? for shortcuts` in the composer footer with `esc to cancel`.
 [[rules]]
@@ -146,31 +97,3 @@ priority = 955
 extends = "activity_line"
 id = "activity_line"
 priority = 950
-
-[[rules]]
-id = "hook_waiting"
-state = "waiting"
-priority = 450
-region = "hook"
-hook_status = "waiting"
-max_age_secs = 300
-not = [
-  { all = [
-    { region = "after(composer_prompt)", line_regex = ['^\x{2500}{3,}.*\x{2500}$'] },
-    { region = "after(composer_rule)", line_regex = ['(?i)^\s*\? for shortcuts(?:\s{2,}|\s*$)'] },
-  ] },
-]
-
-[[rules]]
-id = "hook_running_standing"
-state = "running"
-priority = 400
-region = "hook"
-hook_status = "running"
-max_age_secs = 900
-not = [
-  { all = [
-    { region = "after(composer_prompt)", line_regex = ['^\x{2500}{3,}.*\x{2500}$'] },
-    { region = "after(composer_rule)", line_regex = ['(?i)^\s*\? for shortcuts(?:\s{2,}|\s*$)'] },
-  ] },
-]
