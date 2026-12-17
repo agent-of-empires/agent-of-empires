@@ -313,7 +313,7 @@ target = "extensions/session-id.js"
 
 ### Sandbox config mounts (API 53)
 
-`[[agent_integrations.sandbox_mounts]]` declares the agent config directories a sandbox seeds into its store. It requires `api_version >= 53`, a nonblank `command` and a host implementing it. Rows are honoured only when a reserved-namespace plugin takes over a bundled tool, and each row's `host_dir` and `container_dir` must equal a row of the bundled fallback. Omitting the table inherits the fallback rows; an explicit array replaces them. Credentials are not declarable.
+`[[agent_integrations.sandbox_mounts]]` declares the agent config directories a sandbox seeds into its store. It requires `api_version >= 53`, a nonblank `command` and a host implementing it. Rows are honoured only when a reserved-namespace plugin takes over a bundled tool, and each row's `host_dir` and `container_dir` must equal a row of the bundled fallback. Omitting the table, or declaring it empty, inherits the fallback rows; a non-empty array replaces them. Credentials are not declarable.
 
 ```toml
 [[agent_integrations.sandbox_mounts]]
