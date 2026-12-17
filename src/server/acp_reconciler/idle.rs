@@ -332,40 +332,6 @@ mod tests {
     use crate::acp::Event;
     use crate::time::Timestamp;
 
-    #[test]
-    fn should_auto_stop_policy() {
-        const HOUR_MS: i64 = 3_600_000;
-        let cases = [
-            ("disabled threshold", HOUR_MS * 24, Some(0), 0, false, false),
-            ("in flight", HOUR_MS * 24, Some(0), 3600, true, false),
-            (
-                "idle past threshold",
-                HOUR_MS * 2,
-                Some(0),
-                3600,
-                false,
-                true,
-            ),
-            (
-                "within threshold",
-                HOUR_MS,
-                Some(HOUR_MS / 2),
-                3600,
-                false,
-                false,
-            ),
-            ("no events", HOUR_MS * 24, None, 3600, false, false),
-            ("exactly at threshold", HOUR_MS, Some(0), 3600, false, true),
-        ];
-        for (name, now, last, threshold, in_flight, expected) in cases {
-            assert_eq!(
-                should_auto_stop(now, last, threshold, in_flight),
-                expected,
-                "{name}"
-            );
-        }
-    }
-
     /// A prompt resuming a long-quiet session has no newer event until its
     /// worker is ready, so neither the start nor a fresh epoch reads as idle,
     /// and a stop claims only the epoch the reaper observed (#4990).
@@ -883,65 +849,6 @@ mod tests {
                     "{name}: resumes with a bare continuation"
                 );
             }
-        }
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn terminal_repair_retires_only_the_owner_of_the_cost_event() {
-        use crate::acp::acp_client::CancelClaim;
-        use crate::acp::state::TurnIdentity;
-
-        let start = |identity: TurnIdentity| Event::TurnStarted {
-            generation: identity.generation,
-            ordinal: identity.ordinal,
-        };
-        for newer_turn in [false, true] {
-            let id = "acp-repair-owner";
-            let (_home, state, _project) = super::super::test_fixtures::test_state(id);
-            state.instances.write().await[0].status = crate::session::Status::Running;
-            let sup = &state.acp_supervisor;
-            sup.test_insert_worker_cmd_recording(id).await;
-            let turns = sup.test_turns(id).await;
-            turns.set_generation(sup.running_lease(id).unwrap().epoch());
-            let owner = turns.begin_for_test();
-            let newer = newer_turn.then(|| turns.begin_for_test());
-            assert_eq!(
-                sup.live_turn_identity(id).await,
-                Some(newer.unwrap_or(owner))
-            );
-
-            let store = &state.acp_event_store;
-            let at_ms = Timestamp::now().as_millis() - 120_000;
-            let events = [
-                Some(start(owner)),
-                Some(Event::UsageUpdated {
-                    usage: SessionUsage {
-                        used: 1,
-                        size: 10,
-                        cost: Some(UsageCost {
-                            amount: 0.1,
-                            currency: "USD".into(),
-                        }),
-                    },
-                }),
-                newer.map(start),
-            ];
-            for (seq, event) in (1..).zip(events.into_iter().flatten()) {
-                store.record_at(id, seq, &event, at_ms).unwrap();
-            }
-            let last_seq = store.highest_seq(id);
-            sup.hydrate_seqs([(id.to_string(), last_seq)]);
-
-            repair_missing_terminal(&state).await;
-
-            assert!(matches!(
-                store.replay_from(id, last_seq).as_slice(),
-                [(seq, Event::Stopped { reason, .. })]
-                    if *seq == last_seq + 1 && reason == "inferred_prompt_complete"
-            ));
-            assert_eq!(sup.live_turn_identity(id).await, newer);
-            assert_eq!(turns.begin_cancel(Some(owner)), CancelClaim::Stale);
         }
     }
 

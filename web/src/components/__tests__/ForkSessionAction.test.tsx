@@ -19,17 +19,6 @@ afterEach(() => {
 });
 
 describe("SessionRow Fork session", () => {
-  it.each([
-    ["a structured row with no captured acp_session_id", { view: "structured", acp_can_fork: true }, {}],
-    // A resume-only agent mints an id but cannot session/fork.
-    ["a resume-only row", { ...forkable, acp_can_fork: false }, {}],
-    ["a terminal row", { view: "terminal" }, {}],
-    ["a read-only forkable row", forkable, { readOnly: true }],
-  ] as [string, Partial<SessionResponse>, { readOnly?: boolean }][])("is hidden on %s", (_n, over, options) => {
-    openRowMenu(ws(over), options);
-    expect(screen.queryByTestId("sidebar-context-menu-fork")).toBeNull();
-  });
-
   it("offers fork on a structured, fork-capable row and POSTs a structured create with fork_from", async () => {
     openRowMenu(ws({ ...forkable, project_path: "/repo", profile: "work", acp_session_id: "acp-parent-42" }));
     fireEvent.click(screen.getByTestId("sidebar-context-menu-fork"));

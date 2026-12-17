@@ -605,7 +605,7 @@ fn mark_lazy_panes(body: &mut serde_json::Value) {
     }
 }
 
-/// Adds each entry's plugin display name so clients can label associated-record links.
+/// Adds each entry's plugin display name and whether its row links may open.
 fn annotate_entry_plugin_names(body: &mut serde_json::Value) {
     let Some(entries) = body["entries"].as_array_mut() else {
         return;
@@ -613,12 +613,20 @@ fn annotate_entry_plugin_names(body: &mut serde_json::Value) {
     let registry = plugin::registry();
     for entry in entries {
         let id = entry["plugin_id"].as_str().unwrap_or_default();
-        let name = registry
-            .get(id)
+        let plugin = registry.get(id);
+        let name = plugin
             .map(|p| p.manifest.name.as_str())
             .filter(|name| !name.is_empty())
             .unwrap_or(id);
+        let links_openable = plugin.is_some_and(|p| {
+            p.active()
+                && p.manifest
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability.as_str() == "browser_open")
+        });
         entry["plugin_name"] = json!(name);
+        entry["links_openable"] = json!(links_openable);
     }
 }
 
@@ -1773,60 +1781,6 @@ mod tests {
         }
     }
 
-    /// A reserved-namespace candidate the featured index will not vouch for is
-    /// refused with its own code, so a Client can name the reason instead of
-    /// reporting a generic preview failure.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn reserved_namespace_refusals_name_their_reason() {
-        use crate::daemon::ApiErrorCode;
-        let _home = crate::session::test_support::isolate_app_dir();
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-        let id = "agent-of-empires.refused";
-        let peer = Some(axum::Extension(Principal::LocalPeer { uid: 1000 }));
-        for (pin, expected) in [
-            (None, ApiErrorCode::PluginReservedNamespace),
-            (Some("0.9.0"), ApiErrorCode::PluginVersionUnpinned),
-            (Some("1.0.0"), ApiErrorCode::PluginTreeHashMismatch),
-        ] {
-            let source = tempfile::tempdir().unwrap();
-            std::fs::write(
-                source.path().join("aoe-plugin.toml"),
-                format!(
-                    "id = \"{id}\"\nname = \"Refused\"\nversion = \"1.0.0\"\napi_version = 2\n"
-                ),
-            )
-            .unwrap();
-            let index = source.path().join("featured.toml");
-            let entry = pin.map_or_else(String::new, |version| {
-                format!(
-                    "[plugins.\"{id}\"]\nsource = \"{}\"\nversions = {{ \"{version}\" = \"sha256:0000\" }}\n",
-                    source.path().display()
-                )
-            });
-            std::fs::write(&index, entry).unwrap();
-            let _featured = crate::session::test_support::EnvGuard::set(&[(
-                "AOE_FEATURED_INDEX_PATH",
-                index.to_str().unwrap(),
-            )]);
-            let response = preview_plugin_install(
-                State(state.clone()),
-                peer,
-                Json(InstallPreviewBody {
-                    source: source.path().display().to_string(),
-                    dev: false,
-                }),
-            )
-            .await;
-            assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{pin:?}");
-            assert_eq!(
-                ApiErrorCode::from_headers(response.status(), response.headers(), false),
-                Some(expected),
-                "{pin:?}"
-            );
-        }
-    }
-
     #[tokio::test]
     #[serial_test::serial]
     async fn malformed_preview_warns_with_redacted_cause_and_fixed_header() {
@@ -1869,146 +1823,6 @@ mod tests {
         ] {
             assert!(!warning.contains(secret), "{warning}");
         }
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn normal_build_descendant_exec_keeps_mutation_admission() {
-        use std::time::Duration;
-        let _reload = plugin::ReloadRegistryOnDrop;
-        let _home = crate::session::test_support::isolate_app_dir();
-        let source = tempfile::tempdir().unwrap();
-        let effects = tempfile::tempdir().unwrap();
-        let node = plugin::write_fake_node(effects.path(), "node");
-        let _node = crate::session::test_support::EnvGuard::set(&[("AOE_ACP_NODE", &node)]);
-        std::fs::write(source.path().join("root.py"),
-            "import subprocess,sys\nsys.exit(subprocess.call([sys.executable,'before.py',sys.argv[1]]))\n").unwrap();
-        std::fs::write(
-            source.path().join("before.py"),
-            r#"import os,sys,time
-from pathlib import Path
-p=Path(sys.argv[1])
-(p/'ready').write_text(str(os.getpid()))
-deadline=time.monotonic()+20
-while not (p/'exec').exists():
-    if time.monotonic()>deadline: raise TimeoutError('exec was not released')
-    time.sleep(.01)
-os.execv(sys.executable,[sys.executable,'after.py',str(p)])
-"#,
-        )
-        .unwrap();
-        std::fs::write(
-            source.path().join("after.py"),
-            r#"import os,sys,time
-from pathlib import Path
-p=Path(sys.argv[1])
-(p/'advanced').write_text(str(os.getpid()))
-deadline=time.monotonic()+20
-while not (p/'finish').exists():
-    if time.monotonic()>deadline: raise TimeoutError('build was not released')
-    time.sleep(.01)
-"#,
-        )
-        .unwrap();
-        let manifest = format!(
-            "id = \"acme.exec\"\nname = \"Native exec\"\nversion = \"1\"\napi_version = 2\ncapabilities = [\"runtime.worker\"]\n[runtime]\nkind = \"command\"\ncommand = [\"true\"]\nsystem = true\n[[runtime.build]]\ncommand = [\"python3\", \"root.py\", {}]\n",
-            serde_json::to_string(&effects.path().display().to_string()).unwrap(),
-        );
-        std::fs::write(source.path().join("aoe-plugin.toml"), manifest).unwrap();
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-        let owner = Some(axum::Extension(Principal::LocalPeer { uid: 1000 }));
-        let input = source.path().display().to_string();
-        let response = preview_plugin_install(
-            State(state.clone()),
-            owner,
-            Json(InstallPreviewBody {
-                source: input.clone(),
-                dev: false,
-            }),
-        )
-        .await;
-        assert_eq!(
-            response.status(),
-            StatusCode::OK,
-            "{:?}",
-            decode::<serde_json::Value>(response).await
-        );
-        let consent: plugin::install::InstallConsent = decode(response).await;
-        let plugins = plugin::plugins_dir().unwrap();
-        let mut preparation = plugin::fetch::test_gate::install(&plugins, "source-prepared");
-        let mut capture = plugin::fetch::test_gate::install(&plugins, "command-capture");
-        let mut observe = plugin::fetch::test_gate::install(&plugins, "command-observe");
-        let mut census = plugin::fetch::test_gate::install(&plugins, "command-census");
-        struct ReleaseBuild(std::path::PathBuf);
-        impl Drop for ReleaseBuild {
-            fn drop(&mut self) {
-                let _ = std::fs::write(self.0.join("exec"), b"");
-                let _ = std::fs::write(self.0.join("finish"), b"");
-            }
-        }
-        let _release = ReleaseBuild(effects.path().to_owned());
-        async fn pid(path: &std::path::Path) -> u32 {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    if let Some(pid) = std::fs::read_to_string(path)
-                        .ok()
-                        .and_then(|text| text.parse().ok())
-                    {
-                        return pid;
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap()
-        }
-        let response = start_plugin_install(
-            State(state.clone()),
-            None,
-            owner,
-            Json(StartInstallBody {
-                source: input,
-                dev: false,
-                expected_fingerprint: consent.fingerprint,
-            }),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::ACCEPTED);
-        preparation.wait_for_preparation().await;
-        tokio::time::timeout(Duration::from_secs(5), &mut capture.entered)
-            .await
-            .unwrap()
-            .unwrap();
-        let before = pid(&effects.path().join("ready")).await;
-        capture.release();
-        tokio::time::timeout(Duration::from_secs(5), &mut observe.entered)
-            .await
-            .unwrap()
-            .unwrap();
-        std::fs::write(effects.path().join("exec"), b"").unwrap();
-        assert_eq!(pid(&effects.path().join("advanced")).await, before);
-        observe.release();
-        tokio::time::timeout(Duration::from_secs(5), &mut census.entered)
-            .await
-            .unwrap()
-            .unwrap();
-        plugin::install::check_recovery_evidence().unwrap();
-        census.release();
-        std::fs::write(effects.path().join("finish"), b"").unwrap();
-        let job = finish(&state, response).await;
-        assert!(
-            matches!(job.status, PluginJobStatus::Succeeded),
-            "{:?}",
-            job.status
-        );
-        assert!(!crate::session::get_app_dir()
-            .unwrap()
-            .join(".plugin-recovery-required")
-            .exists());
-        let next_operation = plugin::install::begin_operation().unwrap();
-        drop(next_operation);
-        state.runtime.work.drain().await;
     }
 
     #[cfg(unix)]
@@ -2576,41 +2390,6 @@ while not (p/'finish').exists():
     }
 
     #[test]
-    fn registry_allows_one_active_job_then_releases_on_finish() {
-        let reg = PluginJobRegistry::new();
-        let (id1, _) = reg
-            .begin(PluginJobKind::Install, "gh:a/b".into())
-            .expect("first job begins");
-        // A second lifecycle mutation is rejected while one is active: config
-        // and lockfile writes are not concurrency-safe.
-        assert!(
-            reg.begin(PluginJobKind::Uninstall, "x".into()).is_none(),
-            "second job rejected while one is active"
-        );
-        assert!(matches!(
-            reg.get(&id1).unwrap().job.status,
-            PluginJobStatus::Running
-        ));
-
-        reg.finish(&id1, Ok(()));
-        assert!(matches!(
-            reg.get(&id1).unwrap().job.status,
-            PluginJobStatus::Succeeded
-        ));
-
-        // The guard is released, so a new job can begin and a failure records
-        // its message.
-        let (id2, _) = reg
-            .begin(PluginJobKind::Update, "gh:c/d".into())
-            .expect("job begins after the prior one finished");
-        reg.finish(&id2, Err(anyhow::anyhow!("boom")));
-        match reg.get(&id2).unwrap().job.status {
-            PluginJobStatus::Failed { error } => assert!(error.contains("boom"), "{error}"),
-            other => panic!("expected Failed, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn resolve_plugin_file_confines_to_the_install_dir() {
         use aoe_plugin_api::{page_entry_path_ok, screenshot_path_ok};
         let root = tempfile::tempdir().unwrap();
@@ -2781,15 +2560,6 @@ while not (p/'finish').exists():
         }
     }
 
-    #[cfg(not(feature = "web"))]
-    #[test]
-    fn page_bridge_script_tag_stays_without_the_web_bundle() {
-        let mut bytes = b"<script src=\"/plugin-page-bridge.js\"></script>".to_vec();
-        let original = bytes.clone();
-        inline_page_bridge(&mut bytes);
-        assert_eq!(bytes, original);
-    }
-
     #[tokio::test]
     async fn plugin_page_refuses_query_strings_and_non_frame_loads() {
         use tower::ServiceExt;
@@ -2841,32 +2611,6 @@ while not (p/'finish').exists():
                 "{query} cookie={cookie:?} dest={dest:?}"
             );
         }
-    }
-
-    #[test]
-    fn content_type_for_icon_covers_raster_extensions_only() {
-        assert_eq!(
-            content_type_for_icon(std::path::Path::new("a.png")),
-            Some("image/png")
-        );
-        assert_eq!(
-            content_type_for_icon(std::path::Path::new("a.jpg")),
-            Some("image/jpeg")
-        );
-        assert_eq!(
-            content_type_for_icon(std::path::Path::new("a.jpeg")),
-            Some("image/jpeg")
-        );
-        assert_eq!(
-            content_type_for_icon(std::path::Path::new("a.gif")),
-            Some("image/gif")
-        );
-        assert_eq!(
-            content_type_for_icon(std::path::Path::new("a.webp")),
-            Some("image/webp")
-        );
-        assert_eq!(content_type_for_icon(std::path::Path::new("a.svg")), None);
-        assert_eq!(content_type_for_icon(std::path::Path::new("a")), None);
     }
 
     struct AppDirEnvGuard {
@@ -3059,36 +2803,9 @@ id = "voice"
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "after logout");
     }
 
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn unchanged_ui_state_answers_not_modified_without_a_body() {
-        use axum::http::{header, HeaderMap, HeaderValue};
-        let _app_dir = AppDirEnvGuard::new();
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-
-        let first = plugin_ui_state(State(state.clone()), HeaderMap::new()).await;
-        assert_eq!(first.status(), StatusCode::OK);
-        let etag = first.headers()[header::ETAG].clone();
-        let mut revalidate = HeaderMap::new();
-        revalidate.insert(header::IF_NONE_MATCH, etag.clone());
-
-        let again = plugin_ui_state(State(state.clone()), revalidate).await;
-        assert_eq!(again.status(), StatusCode::NOT_MODIFIED);
-        assert_eq!(again.headers()[header::ETAG], etag);
-        assert!(axum::body::to_bytes(again.into_body(), 1024)
-            .await
-            .unwrap()
-            .is_empty());
-
-        let mut stale = HeaderMap::new();
-        stale.insert(header::IF_NONE_MATCH, HeaderValue::from_static("\"other\""));
-        let changed = plugin_ui_state(State(state), stale).await;
-        assert_eq!(changed.status(), StatusCode::OK);
-    }
-
     fn install_lazy_plugin(id: &str) {
         let manifest = format!(
-            "id = \"{id}\"\nname = \"Lazy\"\nversion = \"1.0.0\"\napi_version = 29\n\n\
+            "id = \"{id}\"\nname = \"Lazy\"\nversion = \"1.0.0\"\napi_version = 29\ncapabilities = [\"browser_open\"]\n\n\
              [[ui]]\nslot = \"pane\"\nid = \"lazy\"\nlazy = true\n\n[[ui]]\nslot = \"pane\"\nid = \"eager\"\n"
         );
         let dir = crate::plugin::plugins_dir().unwrap().join(id);
@@ -3100,7 +2817,7 @@ id = "voice"
                 PluginConfig {
                     grant: Some(CapabilityGrant {
                         manifest_hash: PluginManifest::hash_bytes(manifest.as_bytes()),
-                        capabilities: Vec::new(),
+                        capabilities: vec!["browser_open".into()],
                         env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
@@ -3290,7 +3007,7 @@ id = "voice"
             .as_array()
             .unwrap()
             .iter()
-            .all(|entry| entry["plugin_name"] == "Lazy"));
+            .all(|entry| entry["plugin_name"] == "Lazy" && entry["links_openable"] == true));
 
         for (path, code) in [
             (

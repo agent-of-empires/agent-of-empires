@@ -573,6 +573,7 @@ impl HomeView {
             .into_iter()
             .map(|(name, rows)| (name, Self::build_instances_map(rows)))
             .collect();
+        let mut suggestion_names = Vec::new();
         for row in &snapshot.contents.sessions {
             if self
                 .active_profile
@@ -623,6 +624,7 @@ impl HomeView {
                     profile: suggestion.profile.clone(),
                     source_url: suggestion.source_url.clone(),
                 });
+                suggestion_names.push((row.id.clone(), suggestion.provider_name.clone()));
             }
             instance.project_path.clone_from(&row.project_path);
             instance.source_profile.clone_from(&row.profile);
@@ -696,6 +698,9 @@ impl HomeView {
                 .transpose()?;
             instance.last_idle_at = instance.last_idle_at.max(last_idle_at);
             next.insert(row.id.clone(), instance);
+        }
+        for (id, name) in suggestion_names {
+            self.suggestion_provider_names.insert(id, name);
         }
         if let Some(stub) = self
             .creating_stub_id

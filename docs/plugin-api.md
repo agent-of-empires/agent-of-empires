@@ -8,7 +8,7 @@ A manifest carries two independent version axes.
 
 | Key | Meaning |
 |---|---|
-| `api_version` | The manifest *schema* version. The current schema is `46`. The host rejects a manifest whose `api_version` is newer than it supports. |
+| `api_version` | The manifest *schema* version. The current schema is `52`. The host rejects a manifest whose `api_version` is newer than it supports. |
 | `aoe_version` | A semver requirement on the *host app* version, e.g. `">=1.11.0, <2.0.0"`. The host refuses to install, and skips loading, a plugin whose requirement excludes the running version. Optional; requires `api_version >= 4`. |
 
 Each key below notes the `api_version` it needs. Target the newest schema your plugin uses, and set `aoe_version` to the host range you have tested.
@@ -21,7 +21,7 @@ Schema 44 adds the page input hints `input.touch`, `input.key`, and `input.focus
 id = "dev.example.my-plugin"
 name = "My Plugin"
 version = "0.1.0"
-api_version = 46
+api_version = 52
 aoe_version = ">=1.11.0, <2.0.0"
 description = "What the plugin does."
 capabilities = ["runtime.worker"]
@@ -32,7 +32,7 @@ capabilities = ["runtime.worker"]
 | `id` | string | yes | Plugin id (see [Plugin id](#plugin-id)). Namespaces config, events, and action names. |
 | `name` | string | yes | Human-readable display name. |
 | `version` | string | yes | Semantic version of the plugin. |
-| `api_version` | integer | yes | Manifest schema version, `1` to `46`. |
+| `api_version` | integer | yes | Manifest schema version, `1` to `52`. |
 | `description` | string | no | Shown in plugin listings. Defaults to empty. |
 | `aoe_version` | string | no | Host-app semver requirement. Requires `api_version >= 4`. |
 | `capabilities` | array of string | no | Runtime grants the worker needs (see [Capabilities](#capabilities)). A manifest with `[runtime]` must declare `runtime.worker`. Static contributions need none; provider-native agent status and replies require `session.integration`. |
@@ -40,7 +40,7 @@ capabilities = ["runtime.worker"]
 | `screenshots` | array | no | Up to 8. Requires `api_version >= 5`. See [Screenshots](#screenshots). |
 | `suggestions` | table | no | Suggested-session sources the worker publishes. Requires `api_version >= 23` and `runtime.worker`. See [Suggested sessions](#suggested-sessions). |
 | `setting_defaults` | table | no | Overrides for core host settings, keyed by canonical path (e.g. `"theme.idle_decay_minutes"`). Resolution is user value, then plugin override, then core default. |
-| `agent_integrations` | array of tables | no | Agent tools may declare provider-native communication or optional launch metadata. Requires `api_version >= 19`; the launch, detection, and reply-fallback extensions require API 21, the session-id capture extension requires API 22, and the `hooks` and `trust` tables require API 28, the ready-markers extension requires API 31, `display_name` and `icon` require API 33, the extension-sidecar capture backend requires API 34, `profile` requires API 35, the blocked-markers extension requires API 36, the `acp` table requires API 37 and `acp.agent.provide`, `profile`'s `free_text_options` requires API 38, `detection.pane` requires API 39, `launch.env` requires API 40, and `acp.adapter_args` requires API 42, and `extension` requires API 46, each with a host implementing them. Provider-native status and replies require `session.integration`. |
+| `agent_integrations` | array of tables | no | Agent tools may declare provider-native communication or optional launch metadata. Requires `api_version >= 19`; the launch, detection, and reply-fallback extensions require API 21, the session-id capture extension requires API 22, and the `hooks` and `trust` tables require API 28, the ready-markers extension requires API 31, `display_name` and `icon` require API 33, the extension-sidecar capture backend requires API 34, `profile` requires API 35, the blocked-markers extension requires API 36, the `acp` table requires API 37 and `acp.agent.provide`, `profile`'s `free_text_options` requires API 38, `detection.pane` requires API 39, `launch.env` requires API 40, and `acp.adapter_args` requires API 42, `extension` requires API 46, `launch.oneshot_flag_takes_prompt` requires API 48, `profile`'s `mcp_title_separator` requires API 49, and `launch.session_name_flag` and `launch.oneshot_cheap_model` require API 52, each with a host implementing them. Provider-native status and replies require `session.integration`. |
 | `provider_calls` | array of tables | no | Worker methods the host can call on request. Requires `api_version >= 30`, a `[runtime]` and `runtime.worker`. See [Provider calls](#provider-calls-api_version--30). |
 
 ## Agent integrations
@@ -82,7 +82,7 @@ These declarations require API 21 and a host that implements them. API 20 hosts 
 
 Launch flags, instruction templates, environment values, install hints, ready markers, and literal reply keys reject control and Unicode format characters.
 
-The example gathers every launch extension into one entry, so its minimum is `api_version >= 40`. A manifest that omits the newest keys needs correspondingly less, as the list below notes for each.
+The example gathers every launch extension into one entry, so its minimum is `api_version >= 52`. A manifest that omits the newest keys needs correspondingly less, as the list below notes for each.
 
 ```toml
 capabilities = ["session.integration"]
@@ -96,8 +96,11 @@ replies = false
 [agent_integrations.launch]
 aliases = ["example"]
 oneshot_flag = "-p"
+oneshot_flag_takes_prompt = true
 instruction_flag = "--prompt={}"
 model_flag = "--model"
+session_name_flag = "--name"
+oneshot_cheap_model = "haiku"
 host_only = false
 install_hint = "Install example-agent from its vendor"
 send_keys_enter_delay_ms = 150
@@ -134,7 +137,7 @@ deny = [{ kind = "literal", value = "n" }]
 
 The example's `detection` requires `session.integration` in the manifest's capabilities. Every declaration type, `session_id` included, requires a nonblank `command`: the plugin must contribute the tool it captures for, because only the plugin that owns a tool may attribute an id to a session using it.
 
-- `launch.aliases` are unique lowercase agent ids, distinct from the tool. `oneshot_flag` and `model_flag` are single shell-safe flags. `instruction_flag` has one `{}` placeholder, as a whole argument or after `=`, and otherwise contains shell-safe words.
+- `launch.aliases` are unique lowercase agent ids, distinct from the tool. `oneshot_flag` and `model_flag` are single shell-safe flags. `oneshot_flag_takes_prompt = true` says the one-shot flag takes the prompt as its value, so the host runs `<command> -p PROMPT --model MODEL`; without it the prompt comes last. It requires `api_version >= 48` and a `oneshot_flag`. `session_name_flag` is a single shell-safe flag of at most 128 bytes naming the agent's own session at launch, used when `session.name_agent_session` is on. The host injects it only for a directly attested host executable (agents without attested native execution get no flag) and only when the launch's `--help` advertises it. `oneshot_cheap_model` is one shell-safe model alias of at most 128 bytes, not starting with `-`, passed to `model_flag` for cheap one-shot calls such as titles. Both require `api_version >= 52`, and `oneshot_cheap_model` also requires `model_flag` and `oneshot_flag`. A `claude` takeover keeps `--name`, model selection and the `haiku` title default only if it declares `session_name_flag`, `model_flag` and `oneshot_cheap_model`. `instruction_flag` has one `{}` placeholder, as a whole argument or after `=`, and otherwise contains shell-safe words.
 - `launch.send_keys_enter_delay_ms` is the pause, in milliseconds, that the host leaves between typing a message into the agent's pane and sending Enter. Some agents read a fast burst as a paste and drop the Enter, which leaves the message as an unsent draft that looks like a running session. It requires `api_version >= 22` and is capped at 2000. An agent that declares nothing falls back to the host's built-in pause for its tool.
 - `launch.blocked_markers` is the same kind of value with the opposite meaning: at most 16 case-insensitive substrings, each at most 128 characters, and any one of them on screen refuses the prompt whatever the ready markers say. It exists because a ready marker can only say the input box is drawn, never that the box is what takes input: an agent that draws a question modal, an account limit or a first-run dialog over that box still satisfies its ready marker, and would receive a prompt it cannot act on. The plugin already knows that chrome, so the host applies it before the marker check on the two paths that type into a pane: a session's initial prompt is refused and its turn fails with `agent_blocked`, and a `sessions.message.send` to a terminal session (the CLI, MCP and dashboard send) is refused with the same code instead of being typed. Text a person types straight into the pane from the TUI is not checked, and a structured (ACP) session has no pane to capture, so no marker applies to it. It requires `api_version >= 36`. A blank marker, or one holding a control or Unicode format character, is rejected in either list. Declare the modal captions rather than short fragments: the check reads the visible screen, so text such as `(y/n)`, which a parked session can legitimately show, would refuse every prompt instead of the one blocked state.
 - `launch.ready_markers` is an optional list of at most 16 case-insensitive substrings of the agent's pane, each at most 128 characters; any one of them on screen means the input box is up, so the host may type a prompt into a running session. It requires `api_version >= 31` and has the same semantics as a built-in agent's markers. An agent that declares none gets a fixed 5-second startup allowance before its first prompt is typed, because stable output cannot tell an input box from a dialog. A `sessions.message.send` still waits on the host's markerless readiness instead: two captures over 20 bytes that match, which a running agent usually reaches.
@@ -168,6 +171,7 @@ For reply-enabled integrations, the provider report's `reply_keys` must contain 
 
 The dashboard runs `memory_path_regex` only over a path of at most 1024 characters; a longer path is not matched. A built-in agent's regex has no such limit.
 
+- `mcp_title_separator` (API 49): the text between the server and the tool in the title the agent gives an MCP call, such as `": "` for Claude's `aoe: send`. A Client reads a call of kind `other` whose whole title is a valid MCP server name, the separator and an MCP tool name (letters, digits, `_`, `-` and `.`) as that server's tool, so it gets the MCP tool card. Unset, titles are not parsed and only `mcp_prefixes` names match. It is 1 to 4 printable characters, not all whitespace, with no letter, digit, `_`, `-` or `.`, so it can never split inside a name.
 - `free_text_options` (API 38): `{ selected, labels }`, the options that ask for typed text, sent to Clients on the agent profile so they can recognise one on screen. `selected` is the marker drawn before the highlighted option (1 to 4 printable characters, no whitespace); `labels` holds 1 to 8 unique, nonempty, printable strings of at most 128 bytes, with no leading or trailing whitespace, taken literally rather than as patterns. A Client matches an option by its text as drawn: it joins a wrapped option's rows, drops the `selected` marker or the indent, a leading `<digits>.` number with the spaces after it, and trailing spaces, and the option is a free-text one when that text starts with a label, compared exactly, case included. It takes the lowest highlighted option on screen and reads it within its option list, the rows between blank rows: rows bordered at both ends in the same columns are read without those borders when two or more line up or one meets a frame edge across them; a marked row that starts where another marked row in the list has its option number isn't a highlight, so a `2.` marker isn't taken for option `2.`; and a row indented to an option's text column continues that option, even when it starts with the marker's characters or a number; that column counts the marker in terminal cells and whitespace one column a character, so a row lines up with it only when indented with ASCII spaces. A label never matches later in an option, so `Type something` doesn't match `Skip, or Type something later`, and the number is never part of a label, since it shifts with the option count. A start match is what lets a label match an option the agent draws with a suffix, such as `No, and tell Claude what to do differently (esc)`.
 
 A custom agent the user configures with the same name as a plugin's tool shadows that tool, so the plugin's profile does not apply to it.
@@ -353,7 +357,7 @@ Capabilities gate plugin resource access and host interactions. They are prompte
 | `fs.write` | Filesystem writes outside the plugin directory. |
 | `clipboard.read` | Reading the clipboard. |
 | `clipboard.write` | Writing the clipboard. |
-| `notifications` | Posting desktop / TUI notifications. |
+| `notifications` | Showing messages in the dashboard and the TUI with `ui.notify`, and sending them to the user's devices as [push notifications](#phone-notifications). |
 | `browser_open` | Opening a URL in the user's browser from a command `action`, the worker method [`ui.open_url`](#opening-a-url), a page's [`openUrl`](#page-bridge) (`api_version >= 45`), or a row status link from the TUI session menu or command palette. |
 | `composer.read` | Reading a click-scoped snapshot of the active ACP composer draft from a `composer-action`. |
 | `composer.write` | Publishing a host-validated draft edit from a `composer-action` UI-state payload. |
@@ -366,7 +370,8 @@ Capabilities gate plugin resource access and host interactions. They are prompte
 | `session.integration` | Provider-native status and user-requested replies for an agent (`api_version >= 19`). Launch-only agent metadata does not require this capability. |
 | `mcp.rewrite` | Serving the `mcp.rewrite` hook. The worker receives each session's resolved MCP server definitions **including secret env and header values**, and returns the set AoE forwards to the agent (`api_version >= 24`). A distinct, high-severity grant, never implied by another. See [Hooks](#hooks). |
 | `mcp.serve` | Serving MCP servers from the plugin's worker (`api_version >= 26`, requires a `[runtime]` worker). Gives the plugin an authenticated per-session MCP endpoint, so it can answer tool calls an agent makes in that session; the worker never sees the credentials. A distinct, high-severity grant, never implied by another. |
-| `session.transcript.read` | Reading agent text from **any** structured session via `sessions.last_turn.get`. Transcript content is sensitive, so this is a separate grant, never implied by `session.read` or `session.message` (`api_version >= 32`). |
+| `session.transcript.read` | Reading agent text from **any** session via `sessions.last_turn.get`: a structured session's own turns, and the turns a pane session's plugin provides. Transcript content is sensitive, so this is a separate grant, never implied by `session.read` or `session.message` (`api_version >= 32`). |
+| `session.transcript.provide` | Recording the turns of a **pane** session's agent through `sessions.transcript.append`, so a Client can read them as cards. A write grant, distinct from `session.transcript.read`, and never implied by it (`api_version >= 47`). See [Providing a pane transcript](#providing-a-pane-transcript). |
 | `acp.agent.provide` | Supplying an agent's ACP adapter and proxy through an `[[agent_integrations]]` `acp` table (`api_version >= 37`). The proxy runs as the user and receives the declared environment variables. See [ACP agent contribution](#acp-agent-contribution-api-37). |
 
 A capability this host version does not recognize is rejected, not granted.
@@ -561,7 +566,7 @@ Writing a per-project value sends `plugin.settings.changed` with the usual `{ re
 | `workspace_repos` | array | One `{ source_path, branch, worktree_path }` per repo checkout of a multi-repo workspace; empty otherwise. `branch` is the branch recorded at workspace creation and can be stale; read `worktree_path` for the live checkout. |
 | `worktree` | object | `{ branch, main_repo_path, managed_by_aoe }`; present only for worktree sessions. |
 | `error` | object | `{ kind, message, hint }`, why the session's agent failed to start; present only when `status` is `Error` and the daemon recorded the failure since it started. `kind` is a stable identifier such as `incompatible_agent_version`, `sandbox_login_required` or `startup_failed` (no diagnosed cause); `hint`, when present, says how to fix it, usually a command to run. |
-| `suggestion` | object | `{ provider_id, id, source_url? }` for a session started from a published suggestion, absent otherwise. `source_url` is the item's own source, stamped by the host when it claimed the link, so a provider can bind the thing the session is about (a pull request, an issue) instead of inferring it from the checkout's branch. |
+| `suggestion` | object | `{ provider_id, provider_name, id, profile?, source_url? }` for a session started from a published suggestion, absent otherwise. `provider_name` is the provider's manifest name, or its id when the provider is unavailable. `source_url` is the item's own source, stamped by the host when it claimed the link, so a provider can bind the thing the session is about (a pull request, an issue) instead of inferring it from the checkout's branch. |
 
 `trashed`, `unread`, `workspace_repos` (and its `worktree_path` entries), `worktree`, `suggestion` and `error` were added after the first release; they are additive RPC fields and do not change the manifest `api_version`. Treat a missing key as absent on an older host.
 
@@ -576,7 +581,8 @@ With `api_version >= 9` a worker can discover ACP capabilities and create host-o
 | `sessions.create` | `session.create` (+ `session.prompt` for an initial turn, + `session.unattended` for an unattended mode) | Create a structured session, optionally with an initial turn and a plugin-scoped idempotency key. |
 | `sessions.turn.send` | `session.prompt` | Deliver a turn to a session **this plugin created**. |
 | `sessions.message.send` | `session.message` | Deliver a short text message to **any** session, like `aoe send`. See [Messaging any session](#messaging-any-session). `api_version >= 15`. |
-| `sessions.last_turn.get` | `session.transcript.read` | Read the text of a structured session's last completed agent turn. See [Reading the last turn](#reading-the-last-turn). `api_version >= 32`. |
+| `sessions.last_turn.get` | `session.transcript.read` | Read the text of a session's last completed agent turn. See [Reading the last turn](#reading-the-last-turn). `api_version >= 32`. |
+| `sessions.transcript.append` | `session.transcript.provide` | Record one finished turn of a pane session's agent, so the structured surface of a terminal session shows the same cards a worker's events produce. See [Providing a pane transcript](#providing-a-pane-transcript). `api_version >= 47`. |
 | `plugin.storage.get` / `set` / `cas` / `remove` | `runtime.worker` | Plugin-private durable key/value storage (see [Plugin storage](#plugin-storage)). |
 | `suggestions.set` / `error` / `sources` / `checks.set` | `runtime.worker` | Publish suggested sessions (see [Suggested sessions](#suggested-sessions)). `api_version >= 23`. |
 | `projects.list` | `session.read` | Registered projects of the host profile, `{ projects: [{ name, path }] }`. `api_version >= 23`. |
@@ -751,7 +757,7 @@ Any plugin holding `mcp.rewrite` sees the entries from `mcp.session.servers`, wi
 
 ## Provider calls (`api_version >= 30`)
 
-A worker can expose methods that the daemon calls on request, for `aoe plugin call <id> <name> [--params <JSON>]` and `POST /api/plugins/{id}/provider-calls/{name}` (the body is the params). Only an enabled, granted plugin is called, and only for a name its manifest declares.
+A worker can expose methods that the daemon calls on request, for `aoe plugin call <id> <name> [--params <JSON>]`, `POST /api/plugins/{id}/provider-calls/{name}` (the body is the params) and the plugin's own pages through [`request`](#page-bridge). Only an enabled, granted plugin is called, and only for a name its manifest declares.
 
 ```toml
 [[provider_calls]]
@@ -772,7 +778,7 @@ Failures keep their cause and map to distinct statuses and `AoE-Error-Code` valu
 
 ## Reading the last turn
 
-`sessions.last_turn.get` takes `{ session_id }` and returns the agent's last cleanly completed turn, so a plugin that sees `session.status.changed` to `Idle` can read what the agent said. It needs `session.transcript.read` (`api_version >= 32`). Any structured session can be read, with no ownership check and no profile limit, like `sessions.message.send`: the grant is the gate. Calls are audited by plugin and session, never by content.
+`sessions.last_turn.get` takes `{ session_id }` and returns the agent's last cleanly completed turn, so a plugin that sees `session.status.changed` to `Idle` can read what the agent said. It needs `session.transcript.read` (`api_version >= 32`). Any session can be read, with no ownership check and no profile limit, like `sessions.message.send`: the grant is the gate. A pane session's turns exist only once its plugin provides them, and are read exactly like a worker's. Calls are audited by plugin and session, never by content.
 
 **Result.** `{ turn_id, text, truncated, at, mid_turn }`.
 
@@ -786,7 +792,7 @@ Failures keep their cause and map to distinct statuses and `AoE-Error-Code` valu
 
 Only a turn that ended cleanly counts. A turn that was cancelled, stopped or parked by a rate limit is skipped, so the result can be older than the latest activity; compare `turn_id` and `mid_turn` rather than assuming it is the newest turn. The text comes from the retained event log. A turn whose start was pruned returns the surviving end with `truncated: true`, and one whose closing event was pruned is not found.
 
-**Terminal sessions** have no turns to read and are refused with `not_structured`. The host does not guess from the pane.
+**Terminal sessions** are refused with `not_structured` until their plugin provides a turn through `sessions.transcript.append`, after which the provided turns are read like a worker's. The host does not guess from the pane.
 
 **Errors.** All carry a stable `data.kind`:
 
@@ -798,6 +804,49 @@ Only a turn that ended cleanly counts. A turn that was cancelled, stopped or par
 | `capability_missing` | The manifest lacks, or the user has not approved, `session.transcript.read`. |
 
 A failed read of the event log is an internal error with no `data.kind`, not `no_completed_turn`. Retry it.
+
+## Providing a pane transcript
+
+A pane session's agent writes to its terminal, so the Daemon sees no ACP events for it. `sessions.transcript.append` lets the plugin that observes that terminal record a finished turn in the Session's event log, which assigns `seq` in the same store and folds the same row projections a worker's turn does, so Clients that read cards need no pane-specific path. It needs `session.transcript.provide` (`api_version >= 47`).
+
+Only a **pane** session accepts an append. A worker's runtime records its own transcript from the agent's own events, and a call against one is refused with `worker_runtime` rather than mixed into that log.
+
+Only the plugin that provides the session's agent may append: the one whose `[[agent_integrations]]` entry supplies the row's tool. A `custom_agents` entry launches another program and owns nothing; an `agent_command_override` wraps the plugin's program and keeps ownership. Another holder of `session.transcript.provide` is refused with `plugin_not_declaring`, so no plugin can take the turn id the integrating plugin's own turn would use.
+
+**Request.** `{ session_id, turn_id, entries }`.
+
+| Field | Meaning |
+|---|---|
+| `turn_id` | The provider's identity for the turn, 1 to 256 bytes. The host records the id beside the turn, so appending the same id twice writes nothing: also for a turn of tools alone, and still after retention has dropped that turn's own rows. |
+| `entries` | 1 to 127 entries, in the order they happened, holding at most 1 MiB of `text`, `args_preview` and `content` together. A tool entry records two events and every call records one more for the turn end, so the entry cap keeps one call under the stream a Client already drains. |
+
+Append a turn once it has finished: every entry describes something already over, so the call has no way to say a tool is still running.
+
+An entry is one of:
+
+| Entry | Fields |
+|---|---|
+| `{ "kind": "user" }` | `text`, 1 to 64 KiB. The prompt that opened the turn, recorded as its `UserPromptSent` so a card shows the question before its answer. It must be the first entry; one later in the list is refused with `invalid_user_entry`. |
+| `{ "kind": "agent" }` | `text`, 1 to 64 KiB, recorded as its own assistant message of the turn. Two agent entries therefore read back as two messages, not one run of text. |
+| `{ "kind": "tool" }` | `id` and `name` (1 to 256 bytes each), plus optional `args_preview` (at most 16 KiB), `content` (at most 64 KiB) and `failed`. The call is recorded as finished, with `failed` choosing an error result. |
+
+**Result.** `{ appended, last_seq }`. `appended` is false when the turn was already in the log, and `last_seq` is then 0; the call is safe to retry.
+
+A turn is recorded whole or not at all: one call appends its entries and the turn end in a single transaction, so a Client folding the log never sees half a turn. Retention can later prune part of that turn; `sessions.last_turn.get` reports that with `truncated: true`. The recorded turn is what `sessions.last_turn.get` returns afterwards, and its committed events are published to every Client already streaming the session, so cards appear without a reconnect. A refused duplicate publishes nothing.
+
+**Errors.** All carry a stable `data.kind`:
+
+| `data.kind` | Meaning |
+|---|---|
+| `session_not_found` | No such session. |
+| `worker_runtime` | The session runs a worker, which records its own transcript. |
+| `plugin_not_declaring` | This plugin does not provide the session's agent, so it may not record its transcript. |
+| `invalid_turn_id`, `invalid_entries`, `invalid_user_entry`, `invalid_text`, `invalid_tool`, `invalid_size` | A field is empty, too large or malformed, the entries hold more than 1 MiB together, or a user entry is not the first one; nothing was written. |
+| `capability_missing` | The manifest lacks, or the user has not approved, `session.transcript.provide`. |
+
+Every error above carries a `kind`. Two other failures do not: params that do not deserialize into a request, including an unknown entry kind or a field the request does not declare, are refused as `invalid_params` before validation runs, and a store or task failure is an internal error. Dispatch on `kind` only after checking `code`, or treat a missing `kind` as a failure worth retrying.
+
+A prompt recorded as a `user` entry is the turn's question only. Sending input to a pane still needs the pane's own path (`sessions.message.send`).
 
 ## Plugin storage
 
@@ -904,7 +953,7 @@ A provider's `status` is `pending` before its first publish, `ok`, or `error`. U
 
 `refreshing` is true while a refresh the host requested is unanswered, for at most two minutes, and is not stored. Each item has `resolved_project: { name, path }`, or `null`, the registered project a [mapping](#project-mappings) or the unambiguous `project` hint resolves to; group by `path`, never by the provider's `project` text.
 
-`POST /api/sessions` accepts an optional `suggestion: { provider_id, id }`, stored on the session. Session responses include `suggestion: { provider_id, provider_name, id, profile?, source_url? }` when set, so clients can link to the associated record. An item carries `started_session: { id, title, status, archived, created_at, started_via, initial_prompt }` for its primary Session while that Session exists and is not trashed; archiving keeps it. `started_via` is `start` for a Session made by `POST /api/suggestions/start` (the preset's own prompt, agent and project) and `wizard` for one made by `POST /api/sessions` with a `suggestion` ("Start with changes"); a link recorded before the field existed reads as `wizard`. `initial_prompt` is the exact prompt a `start` sent, kept with the link so a preset edited later cannot change it; it is `null` for `wizard`, for a `start` that sent no prompt, and for a link recorded before the field existed. It comes from the [primary link](#suggestions-api) below, so a session that merely carries the `suggestion` but lost the claim does not show. Each item also carries `start: { agent, view, worktree, sandbox, yolo, prompt?, project? }`, what `start` would create with. `yolo` says the Session will auto-approve every tool call, so a client showing what Start creates should show it. `prompt` is the `initial_prompt` it would send (the preset's template expanded as below, else the provider's `draft.prompt`); it is omitted when the expansion is over the limit, where `start` fails. Each source carries its effective `preset` and `customized`. Clients omit `suggestion` to start another session without linking it.
+`POST /api/sessions` accepts an optional `suggestion: { provider_id, id }`, stored on the session. An item carries `started_session: { id, title, status, archived, created_at, started_via, initial_prompt }` for its primary Session while that Session exists and is not trashed; archiving keeps it. `started_via` is `start` for a Session made by `POST /api/suggestions/start` (the preset's own prompt, agent and project) and `wizard` for one made by `POST /api/sessions` with a `suggestion` ("Start with changes"); a link recorded before the field existed reads as `wizard`. `initial_prompt` is the exact prompt a `start` sent, kept with the link so a preset edited later cannot change it; it is `null` for `wizard`, for a `start` that sent no prompt, and for a link recorded before the field existed. It comes from the [primary link](#suggestions-api) below, so a session that merely carries the `suggestion` but lost the claim does not show. Each item also carries `start: { agent, view, worktree, sandbox, yolo, prompt?, project? }`, what `start` would create with. `yolo` says the Session will auto-approve every tool call, so a client showing what Start creates should show it. `prompt` is the `initial_prompt` it would send (the preset's template expanded as below, else the provider's `draft.prompt`); it is omitted when the expansion is over the limit, where `start` fails. Each source carries its effective `preset` and `customized`. Clients omit `suggestion` to start another session without linking it.
 
 `prepare` resolves settings through the normal repo and profile config. `project` is `{ name, path }` or `null`, resolved in this order: the user's mapping for the item's `mapping_key`, then the item's `project` hint (exactly one registered project by name or exact path), else `null`; an item is never given a scratch project.
 
@@ -945,7 +994,8 @@ id = "my_pane"
 | `entry` | string | page only | Plugin-relative path to the page's `.html` file. Required on a `page`. See [Pages](#pages). |
 | `deep_link` | bool | no | Page only; requires `api_version >= 20`. Opts the page in to receive the `?link=` value of its dashboard URL. See [Deep links](#deep-links). |
 | `placement` | string | no | Page only. `"header"` (default) or `"sidebar"`, which requires `api_version >= 41`. Where the page is listed, and how the open page is framed. See [Pages](#pages). |
-| `split_view` | bool | no | Page only; requires `api_version >= 43`. Gives the page a Split view toggle on a wide screen; with it on, `openSession` shows the session below the page. See [Page bridge](#page-bridge). |
+| `split_view` | bool | no | Page only; requires `api_version >= 43`. On a wide screen, `openSession` shows the session in a pane below the page or beside it, as the viewer chooses, until the viewer closes it. See [Page bridge](#page-bridge). |
+| `visible_when` | string | no | Page only; requires `api_version >= 50`. The key of one of this plugin's `bool` settings. While it is off, the dashboard leaves the page out of its lists. See [Pages](#pages). |
 | `lazy` | bool | no | Pane only; requires `api_version >= 29`. The pane's content is rendered by the worker when the pane is opened instead of being pushed. See [Lazy panes](#lazy-panes). |
 
 | Slot | Scope | Renders |
@@ -978,11 +1028,30 @@ entry = "dist/board.html"
 
 A page `id` uses only letters, digits, `-` and `_`, and is unique among the plugin's pages. `entry` follows the [screenshot path rules](#screenshots) with an `.html` extension and must resolve inside the plugin directory. A plugin may declare several pages.
 
-The entry must be one self-contained file: inline every script and style, and embed images as `data:` or `blob:` URLs. The host serves only that file, at `GET /api/plugins/{id}/pages/{page_id}` for an active plugin, uncached. Its policy sandboxes the document (`sandbox allow-scripts allow-downloads`), so it gets an opaque origin even when the URL is opened directly, runs the inline script and style and `data:`/`blob:` images, and blocks every other resource load, connection and form submission. A script tag whose src is `/plugin-page-bridge.js`, quoted or not, is replaced with the script when the page is served, so the opaque document does not fetch the host. Load it to forward touches, host shortcuts, and focus. Schema 44 adds those hints. Do not raise `api_version` only to load the script. Set it to 44 when the plugin requires a host that accepts them. As a second layer, the URL refuses any query string and any request whose `Sec-Fetch-Dest` is present and not `iframe`, and only the dashboard may frame it. Browsers send `Sec-Fetch-Dest` only over HTTPS or to localhost, so a dashboard reached over plain HTTP by LAN IP relies on the sandbox alone.
+The entry must be one self-contained file: inline every script and style, and embed images, video and audio as `data:` or `blob:` URLs. The host serves only that file, at `GET /api/plugins/{id}/pages/{page_id}` for an active plugin, uncached. Its policy sandboxes the document (`sandbox allow-scripts allow-downloads`), so it gets an opaque origin even when the URL is opened directly, runs the inline script and style and `data:`/`blob:` images, video and audio, and blocks every other resource load, connection and form submission. On a click, the page may show a video or any other element full screen; older hosts refuse it, so check `document.fullscreenEnabled`. A script tag whose src is `/plugin-page-bridge.js`, quoted or not, is replaced with the script when the page is served, so the opaque document does not fetch the host. Load it to forward touches, host shortcuts, and focus. Schema 44 adds those hints. Do not raise `api_version` only to load the script. Set it to 44 when the plugin requires a host that accepts them. As a second layer, the URL refuses any query string and any request whose `Sec-Fetch-Dest` is present and not `iframe`, and only the dashboard may frame it. Browsers send `Sec-Fetch-Dest` only over HTTPS or to localhost, so a dashboard reached over plain HTTP by LAN IP relies on the sandbox alone.
 
 The dashboard opens a page at `/plugins/{id}/{page_id}`, from its TopBar button (with the `status-bar` badges, collapsed into a "+N" popover when the header is too narrow), its row under Search in the sidebar when `placement = "sidebar"` (in the TopBar instead while the sidebar is hidden), its row in the session drawer on a phone, or the command palette, in an iframe with `sandbox="allow-scripts allow-downloads"` and nothing else. A sidebar page opens inside the session layout with the sidebar and no Back button, and a header page takes the full width with Back. The page cannot read dashboard storage or cookies, call the API, submit forms, open windows or navigate the dashboard; the bridge is its only sanctioned data path. A page navigating its own frame with data in the URL is not blocked in every browser, an accepted residual channel ([ADR 0005](adr/0005-plugin-pages-for-the-session-board.md)). A page opens an external link through the bridge method [`openUrl`](#page-bridge) and cannot open windows itself. It can save a file by clicking an `<a download>` on a `blob:` URL. `allow-downloads` does not require a user gesture, so a page can also start a download from script; the browser's own download protections apply and vary by browser, and Safari can block a download started after an `await`. Start downloads from a click handler. A manifest with `api_version >= 18` can rely on downloads being allowed. A page that reloads itself more than 60 seconds after opening loses its authentication when device binding is on; reopen it from the dashboard instead.
 
-A worker may push state for a page with `ui.state.set` (`slot = "page"`, `id` = the page id, no `session_id`). The payload is any JSON object up to 64 KiB, stored unvalidated; `ui.state.remove` clears it. It appears in `GET /api/plugins/ui-state` as a global entry, `{ "plugin_id", "plugin_name", "slot": "page", "id", "payload" }`, which the page reads through `plugins.uiState`. Every entry carries `plugin_name`, the plugin's manifest display name, or its plugin id when the plugin is unavailable.
+With `visible_when` set, the page is listed only while that setting is on: otherwise it is missing from the sidebar, the TopBar, the phone drawer and the command palette, and a direct link still opens it. A change shows on the dashboard's next poll, with no reload or restart. The host reads the global value, the same for every profile; a setting never changed uses its declared `default`, or off without one. A `per_project` override is ignored, since pages are not tied to a project. `GET /api/plugins/ui-state` still lists the page, with `hidden: true`.
+
+```toml
+[[settings]]
+key = "show_board"
+label = "Board"
+type = "bool"
+default = true
+
+[[ui]]
+slot = "page"
+id = "board"
+title = "Board"
+entry = "dist/board.html"
+visible_when = "show_board"
+```
+
+A worker may push state for a page with `ui.state.set` (`slot = "page"`, `id` = the page id, no `session_id`). The payload is any JSON object up to 64 KiB, stored unvalidated; `ui.state.remove` clears it. It appears in `GET /api/plugins/ui-state` as a global entry, `{ "plugin_id", "slot": "page", "id", "payload" }`, which the page reads through `plugins.uiState`.
+
+The top-level key `aoe` of that payload is reserved for the dashboard, the only part of it the dashboard reads. `"aoe": { "count": 7, "label": "7 need you" }` shows a count on the page's sidebar row, its row in a phone's session drawer and its TopBar button, also while the page is closed. `count` is a whole number; 0 shows nothing, and over 99 shows "99+". `label`, up to 80 characters, joins the page's title in the tooltip and accessible name ("Desks, 7 need you"); the number when left out. A malformed `aoe` is ignored.
 
 #### Page bridge
 
@@ -994,28 +1063,47 @@ A request is `{ "aoeBridge": 1, "id", "method", "params"? }`, where `id` is a nu
 |---|---|---|---|
 | `ready` | `{ "nonce" }` | none | `null`, then the `context` and `theme` pushes |
 | `sessions.list` | none | `session.read` | The sessions, in the rows a worker's [`sessions.list`](#session-listing) returns |
-| `plugins.uiState` | none | `session.read` | The `GET /api/plugins/ui-state` body, including other plugins' entries |
+| `plugins.uiState` | none | `session.read` | The `GET /api/plugins/ui-state` body, including other plugins' entries; their pages come without `hidden` |
 | `action` | `{ "method", "params"?, "sessionId"? }` | not read-only or CityHall | `{ "baselineRevision" }`; the call goes to this plugin's own worker, as a [pane action](#pane-actions) does |
-| `openSession` | `{ "id", "newTab"? }` | none | `null`; the dashboard navigates to the session, or, on a page that declares `split_view` with the user's Split view toggle on, shows it below the page with its side panels. With `newTab: true` (a boolean; anything else is `invalid_params`) it opens the session's normal page, `/session/<id>`, in a new browser tab instead, split view or not, and leaves the page where it is. The browser may block the new tab unless the call follows a user click in the page, so send it from the click handler; a plugin can't tell if it was blocked. An older host ignores `newTab` |
+| `request` | `{ "name", "params"? }` | not read-only or CityHall | The worker's reply. Calls `name`, one of this plugin's [`provider_calls`](#provider-calls-api_version--30), with `params`, an object, under the time and size limits declared there. Use it for what is too large for a page's pushed state, such as pictures. A page can have 4 requests running; a fifth is refused with `busy`, so send it again after a reply. Closing the page does not stop a running call. An older host answers `unknown_method` |
+| `openSession` | `{ "id", "newTab"? }` | none | `null`; the dashboard navigates to the session, or, on a page that declares `split_view` and in a wide enough window, shows it in the split pane with its side panels, opening the pane or replacing its session. With `newTab: true` (a boolean; anything else is `invalid_params`) it opens the session's normal page, `/session/<id>`, in a new browser tab instead, split view or not, and leaves the page where it is. The browser may block the new tab unless the call follows a user click in the page, so send it from the click handler; a plugin can't tell if it was blocked. An older host ignores `newTab` |
 | `openUrl` | `{ "url" }` | `browser_open` | `{ "opened" }`. Opens an absolute `http`/`https` `url` in a new browser tab, as the URL parser reads it (`https:example.org` opens `https://example.org/`); anything else, a relative path or a URL on the dashboard's own origin included (use `openSession` for dashboard routes), is `invalid_params`. The dashboard opens the tab itself, so the page never gets a window handle. Allowed read-only and in CityHall mode. Send it from the page's click handler: when the browser blocks the tab, the dashboard shows a click-to-open toast for the same URL instead and the result is `{ "opened": false }`. Requires `api_version >= 45`; an older host answers `unknown_method`, which a page can feature-detect |
 | `session.archive` | `{ "id" }` | `session.read` and `session.write`, not read-only or CityHall | `null`; archives the session and stops its pane |
 | `session.trash` | `{ "id" }` | `session.read` and `session.write`, not read-only or CityHall | `null`; moves the session to the trash and stops its pane |
 | `session.contextMenu` | `{ "id", "x", "y", "items"? }` | `session.read` | The picked item's `id`, or `null`. Opens the sidebar's session menu at frame coordinates `x`, `y`, clamped to the frame; every action in it is the user's own and follows the dashboard's modes, and it ignores clicks for 300 ms after opening so a page cannot time one onto an item. `items`, at most 20 `{ "id", "label" }`, are appended to the menu under the page's title. Resolves when the menu closes |
+| `header.tabs` | `{ "tabs", "selected" }` | none | `null`; draws the page's tabs in the dashboard header in place of its title. See [Header tabs](#header-tabs). An older host answers `unknown_method` |
 | `input.touch` | `{ "phase", "x", "y", "time", "roomLeft", "roomRight", "selection" }` | none | `null`. A hint. `phase` is `start`, `move`, `end`, or `cancel`. `x` and `y` are finite CSS pixels in the iframe. The host clamps them to the frame. `time` is the touch event's `timeStamp`, so a late message does not change the speed of a swipe. Only a sidebar page runs them through the drawer tracker. `roomLeft` and `roomRight` mean a horizontal scroller under the touch can still move that way. `selection` is true when the page has a range selection. A `cancel` sample aborts the sidebar drag. The bridge sends one for a `touchcancel`, a second finger, or the frame closing |
 | `input.key` | `{ "key", "code", "meta", "ctrl", "alt", "shift", "repeat", "typing" }` | none | `null`. A hint for a chord the host already treats as a shortcut. The host ignores it unless this frame is focused, then matches it again and runs its own action. `typing` is true when the page target is an input, textarea, select, contenteditable, or inside `[data-no-bare-shortcuts]` |
 | `input.focus` | `{ "keyboard" }` | none | `null`. `keyboard` is true when the focused element would raise a soft keyboard |
 
-Error codes: `unknown_method`, `invalid_params` (also an `id` that `sessions.list` does not return), `capability_denied` (the plugin does not declare the required capability), `read_only`, `cityhall_mode`, and `failed` (the dashboard's request failed). An `action` result only acknowledges delivery; its effect arrives in `plugins.uiState` once the worker updates its state.
+Error codes: `unknown_method`, `invalid_params` (also an `id` that `sessions.list` does not return), `capability_denied` (the plugin does not declare the required capability), `read_only`, `cityhall_mode`, `busy` (too many `request` calls running), and `failed` (the dashboard's request failed; for `request`, `message` gives the reason, such as a timeout or a name the manifest does not list). An `action` result only acknowledges delivery; its effect arrives in `plugins.uiState` once the worker updates its state.
 
 The dashboard pushes `{ "aoeBridge": 1, "event", "data" }` messages, with no `id`:
 
-- `context`, after `ready`, and again whenever `readOnly` or `cityhall` changes while the page is open (for example once the dashboard learns the server is writable): `{ "readOnly", "cityhall", "pluginId", "pageId", "bridgeVersion", "link", "inputBridge" }`. `link` is the page's [deep link](#deep-links) value, or `null`; hosts without deep links omit it. `inputBridge` is `true` when the host accepts the input hints above; older hosts omit it.
+- `context`, after `ready`, and again whenever `readOnly` or `cityhall` changes while the page is open (for example once the dashboard learns the server is writable): `{ "readOnly", "cityhall", "pluginId", "pageId", "bridgeVersion", "link", "inputBridge", "headerTabs", "inlineMedia", "workerRequests" }`. `link` is the page's [deep link](#deep-links) value, or `null`; hosts without deep links omit it. `inputBridge` is `true` when the host accepts the input hints above, `headerTabs` when it accepts `header.tabs`, `inlineMedia` when the page may play `data:` and `blob:` video and audio, and `workerRequests` when it accepts `request`, which a read-only or CityHall dashboard still refuses; older hosts omit them.
 - `theme`, after `ready` and on every theme change: `{ "appearance": "dark" | "light", "cssVars": { "--name": "value" } }`, the dashboard's resolved CSS variables.
-- `selection`, after `ready` and whenever it changes: `{ "sessionId" }`, the session split view shows below the page, or `null`; always `null` on a page that does not declare `split_view`.
+- `selection`, after `ready` and whenever either field changes: `{ "sessionId", "splitView" }`. `sessionId` is the session in the split pane, or `null`. `splitView` is `true` while `openSession` would show the session in the pane, and `false` when it navigates instead: the window is too narrow, or the page does not declare `split_view`. With a `null` `sessionId` the page has its full size, which is how it starts and what the viewer gets back by closing the pane, so open a session when the viewer asks for one, not on hearing `true`. It does not say whether the pane is below or beside. An older host omits `splitView`; there the pane also stays open without a session, and `openSession` fills it only while the viewer has the header's Split view toggle on.
 - `link`, whenever the deep link changes while the page is open: `{ "link" }`, the new value or `null`.
 - `blur`, when a drawer gesture should drop the page keyboard: `{}`. The bridge script blurs the active element.
+- `tab`, when the user picks one of the page's [header tabs](#header-tabs), the selected one included: `{ "id" }`.
 
 Put `<script src="/plugin-page-bridge.js"></script>` before the page's own scripts. An unquoted `src=/plugin-page-bridge.js` is the same tag. The host replaces it with the script. The script captures the `ready` port. If the page opened the channel first, call `window.aoePageBridge.attach(port)` with the end that stays in the page. A touch that starts on `[data-aoe-gesture=off]`, or a touch passed to `window.aoeGesture.claim(event)` from a listener on the target, is not forwarded. A claim whose `pointerType` is `mouse` does not drop the next touch. A touch `pointerdown` does. A host before API 44 has neither object, so a page that declares a lower `api_version` calls them as `window.aoePageBridge?.attach(port)` and `window.aoeGesture?.claim(event)`. The script forwards a chord only after the page's own keydown listeners. A bare key the page has already handled (`preventDefault`), Escape included, stays with the page. A chord the browser would act on is cancelled during the event. It does not forward a chord while a text field is focused unless the host already handles that chord there. Escape is not forwarded from inside an element with `data-owns-escape="open"`, or one with `data-owns-escape` and `aria-expanded="true"`; a bare `data-owns-escape` still forwards it. A sidebar page's touches open the phone session drawer. A `touchcancel`, or a second finger, aborts that drag, and so does closing the frame. A header page keeps them.
+
+##### Header tabs
+
+A page that sees `headerTabs: true` in `context` can have the dashboard draw its tabs in the header, on a wide screen and on a phone. It draws its own tabs when the field is missing. `header.tabs` takes `selected`, a tab's `id` or `null`, and `tabs`, at most 50 of:
+
+| Key | Type | Required | Notes |
+|---|---|---|---|
+| `id` | string | yes | 1 to 128 characters, unique in the list. |
+| `title` | string | yes | 1 to 80 characters. |
+| `icon` | string | no | A lucide name, as a page's `icon`. A tab without one always shows its title. |
+| `count` | integer | no | From 0. 0 shows nothing, over 99 shows "99+". |
+| `mark` | table | no | `{ "icon", "tone" }`, a small icon after the count. `tone` is `"muted"` or `"warning"`. |
+| `label` | string | no | Up to 200 characters. Tooltip and accessible name, in place of the title, so say there what the count and the mark mean. |
+| `iconOnly` | bool | no | Drawn without its title where it has an icon. On a phone it is in the "+N" menu unless selected. |
+
+Each request replaces the whole list, and `tabs: []` brings the title back. An `invalid_params` answer leaves the header as it was. A pick marks the tab selected at once and pushes `tab`; the page's next `header.tabs` has the last word. Tabs that do not fit drop their titles, then move behind "+N"; the selected one always shows. A single tab that is not `iconOnly` is drawn as a heading. The tabs go when the channel closes, so a reopened page sends them again.
 
 When the frame loads a second document, because the page reloaded or navigated itself, the dashboard removes the frame and offers to reopen it. A minimal client:
 
@@ -1059,6 +1147,28 @@ The value is opaque to the host and chosen by the plugin, for example an item id
 
 With `api_version >= 20`, `ui.notify` takes an optional `link: { "page", "value" }` naming one of the plugin's own pages with `deep_link = true`; the host builds the URL above, so clicking the toast in the web dashboard opens the page on that item. The toast keeps its `tone`, and the TUI shows it without a link. A page that is undeclared or lacks `deep_link`, or a malformed value, is rejected with `invalid_params`. For a message sent outside aoe, use the absolute URL on the dashboard's own origin.
 
+### Phone notifications
+
+`ui.notify` takes an optional `push: { "tag" }` that also sends the message to the devices where the user turned notifications on:
+
+```json
+{
+  "title": "Ship the release?",
+  "body": "Two checks are red.",
+  "link": { "page": "desk", "value": "card-123" },
+  "push": { "tag": "card-123" }
+}
+```
+
+- A tap opens the `link`. Without one it opens the `session_id`'s session, or else the dashboard.
+- `tag` says what the notification is about, 1 to 128 characters of `A-Z a-z 0-9 - _ . ~`. A newer notification with the same tag replaces the older one. The host adds the plugin id, so a tag never meets another plugin's or a session's.
+- On the device the title starts with the plugin's `name`, as in `Desks: Ship the release?`, so don't repeat it. Phones show one line of the title, so keep both short: the name is cut to 20 characters, the whole title to 100 and `body` to 240. The message in aoe keeps its own title and full text.
+- A plugin may ask for 10 in 10 minutes. Over that the device gets nothing, and the message still shows in aoe.
+
+The reply is `{ "seq", "push" }`, with `push` being `"queued"` or `"rate_limited"`. `"queued"` does not promise delivery: nothing is sent while the user has aoe in front of them, when they turned notifications off or [silenced the plugin](push-notifications.md#plugins), or in CityHall mode. The plugin is not told which. A malformed `push` is `invalid_params`.
+
+A host before API 51 ignores `push` and only shows the message, so a plugin that can live with that does not have to raise its `api_version`.
+
 ### Opening a URL
 
 A worker with `browser_open` can call `ui.open_url` with `{ "url", "title"?, "session_id"? }`. The web dashboard shows a click-to-open toast titled `title` (default "Open link"), because a browser blocks a tab opened from an async push; clicking the toast opens `url`. The TUI's structured view opens it in the system browser at once, with no click. `url` is an `http`/`https` URL or a path on the dashboard's own origin; anything else is `invalid_params`. The reply is `{ "seq" }`. A page opens a link on the first click with the bridge method [`openUrl`](#page-bridge) instead.
@@ -1069,7 +1179,7 @@ A worker with `browser_open` can call `ui.open_url` with `{ "url", "title"?, "se
 
 `status-bar`, `header-start`, `detail-badge` and `composer-status` also take an integer `order`, default 0, lowest first; ties keep plugin id then entry id order. In the terminal UI they render as text and tone in the status line, `header-start` first; icons, tooltips and links are web only. `composer-status` has no terminal rendering.
 
-`row-badge` items on terminal session rows render items with `text` or `tooltip`, using `tooltip` when `text` is absent. With no `items` list, the top-level `row-badge` uses `tooltip` as a fallback label for missing `text`. `row-column` takes `{ text, tone?, tooltip?, href?, sort_value?, filter_values? }`. In the web dashboard an `href` makes the text a link; in the TUI, an active plugin with the `browser_open` capability offers links carried by its `row-badge` and `row-column` entries from the session row menu and command palette as **Open in <provider>**. The status strip is right-aligned. In the local session list, it appears before the activity age when enabled, and its bounded lane considers one item per plugin before considering a second item from any plugin. Items may be truncated or omitted when space runs out.
+`row-badge` items on terminal session rows render items with `text` or `tooltip`, using `tooltip` when `text` is absent. With no `items` list, the top-level `row-badge` uses `tooltip` as a fallback label for missing `text`. `row-column` takes `{ text, tone?, tooltip?, href?, sort_value?, filter_values? }`. In the web dashboard an `href` makes the text a link. A host that predates `href` on `row-column` refuses the whole push with `invalid_params`; send it again without `href` there. In the TUI, an active plugin with the `browser_open` capability offers links carried by its `row-badge` and `row-column` entries from the session row menu and command palette as **Open in <provider>**. The status strip is right-aligned. In the local session list, it appears before the activity age when enabled, and its bounded lane considers one item per plugin before considering a second item from any plugin. Items may be truncated or omitted when space runs out.
 
 For a row badge or its individual items, set `presentation` to `"glyph"` when the TUI `text` is a glyph. The default is `"text"`; both values are accepted explicitly. A glyph uses one separator cell and text uses two. Tooltip fallback always uses text spacing. The `icon` field is web-only and does not determine terminal spacing. In remote home, the gap between the status strip and project path remains two cells.
 
@@ -1109,6 +1219,7 @@ A `pane` entry renders a dockable tool-window, pushed with `ui.state.set`:
 | `default_location` | string | `right` or `bottom`. The dock it first opens in; the user can move it after. |
 | `icon` | string | Lucide name for the pane-menu and dock-tab icon. A manifest `icon_asset` outranks it. |
 | `footer` | table | A status line pinned below the scrolling block list: `text` left, tone-colored `value` right, plus an optional `icon`. Requires `api_version >= 12`. |
+| `href` | string | `home-pane` only: makes the title a link, under the same rules as a row's `href` below. The TUI shows the title without it. A host that predates the key refuses the whole push with `invalid_params`; send it again without `href` there. |
 
 The payload is capped at 64 KiB. Everything but `blocks` is validated strictly; `blocks` is opaque JSON, and **each surface renders the kinds it knows and drops the rest.** That forward-compatibility contract cuts both ways: a new kind needs no host change, but an older host renders nothing for it, so a pane that depends on a newer kind should say so with `api_version` and `aoe_version`.
 

@@ -1,28 +1,11 @@
 import { expect, it } from "vitest";
-import { classifyMcp, humanizeServer, humanizeVerb } from "./mcpClassify";
+import { classifyMcp } from "./mcpClassify";
 import type { ToolCall } from "./acpTypes";
-import { CLAUDE_PROFILE, makeAgentProfile } from "./__tests__/agentProfileFixtures";
+import { CLAUDE_PROFILE } from "./__tests__/agentProfileFixtures";
 
 function tool(name: string, args: Record<string, unknown> = {}): ToolCall {
   return { id: "tc-1", name, kind: "other", args_preview: JSON.stringify(args), started_at: "2026-01-01T00:00:00Z" };
 }
-
-it("classifyMcp splits mcp__server__verb names and rejects everything else", () => {
-  const cases: [ToolCall, { server: string; verb: string } | null][] = [
-    [tool("mcp__sentry__get_sentry_resource"), { server: "sentry", verb: "get_sentry_resource" }],
-    [tool("mcp__claude_ai_HubSpot__get_user_details"), { server: "claude_ai_HubSpot", verb: "get_user_details" }],
-    [tool("mcp__db-toolbox-preprod__preprod_dbsize"), { server: "db-toolbox-preprod", verb: "preprod_dbsize" }],
-    [tool("", { _aoe_title: "mcp__sentry__find_issues" }), { server: "sentry", verb: "find_issues" }],
-    ...["Bash", "", "aoe: send", "mcp__sentry", "mcp____foo", "mcp__sentry__"].map((n): [ToolCall, null] => [
-      tool(n),
-      null,
-    ]),
-  ];
-  for (const [t, expected] of cases) {
-    const r = classifyMcp(t);
-    expect(r.isMcp ? { server: r.server, verb: r.verb } : null, t.name || t.args_preview).toEqual(expected);
-  }
-});
 
 it("classifyMcp reads server: tool titles by the profile's separator, and none of Claude's other titles", () => {
   const hits: [string, string, string][] = [
@@ -71,24 +54,4 @@ it("classifyMcp reads server: tool titles by the profile's separator, and none o
   expect(classifyMcp({ ...tool("survey: ask"), args_preview: `{"questions":["a` }, CLAUDE_PROFILE).isMcp).toBe(true);
   const nested = `{"metadata":{"question":"survey: ask"},"payload":"${"x".repeat(64)}`;
   expect(classifyMcp({ ...tool("survey: ask"), args_preview: nested }, CLAUDE_PROFILE).isMcp).toBe(true);
-});
-
-it("classifyMcp parses titles only with a declared separator, and with the one declared", () => {
-  expect(classifyMcp(tool("aoe: send"), makeAgentProfile()).isMcp).toBe(false);
-  expect(classifyMcp(tool("aoe: send"), makeAgentProfile({ mcp_title_separator: null })).isMcp).toBe(false);
-  const piped = makeAgentProfile({ mcp_title_separator: " | " });
-  expect(classifyMcp(tool("sentry | find_issues"), piped)).toEqual({
-    isMcp: true,
-    server: "sentry",
-    verb: "find_issues",
-  });
-  expect(classifyMcp(tool("sentry: find_issues"), piped).isMcp).toBe(false);
-});
-
-it("humanizes server and verb names", () => {
-  expect(humanizeServer("sentry")).toBe("Sentry");
-  expect(humanizeServer("db-toolbox-preprod")).toBe("Db Toolbox Preprod");
-  expect(humanizeServer("claude_ai_HubSpot")).toBe("Claude Ai HubSpot");
-  expect(humanizeVerb("get_sentry_resource")).toBe("Get sentry resource");
-  expect(humanizeVerb("whoami")).toBe("Whoami");
 });

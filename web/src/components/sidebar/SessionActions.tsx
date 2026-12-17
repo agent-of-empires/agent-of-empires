@@ -166,6 +166,7 @@ export function SessionActionsMenu({
               actions={actions}
               extraItems={extraItems}
               onClose={closeMenu}
+              menuRef={menuRef}
             />
           )}
         </ContextMenu>

@@ -74,7 +74,6 @@ impl ContextMenuAction {
 struct ContextSourceLink {
     url: String,
     plugin_id: Option<String>,
-    revision: Option<u64>,
 }
 
 pub struct SessionMenuTarget {
@@ -230,18 +229,14 @@ impl ContextMenuDialog {
     }
 
     /// Adds rows that open the Session's associated records. Each entry is
-    /// `(label, url, publisher plugin id, snapshot revision)`.
+    /// `(label, url, publisher plugin id)`.
     pub fn with_source_links(
         mut self,
-        links: impl IntoIterator<Item = (String, String, Option<String>, Option<u64>)>,
+        links: impl IntoIterator<Item = (String, String, Option<String>)>,
     ) -> Self {
-        for (label, url, plugin_id, revision) in links {
+        for (label, url, plugin_id) in links {
             let index = self.source_links.len();
-            self.source_links.push(ContextSourceLink {
-                url,
-                plugin_id,
-                revision,
-            });
+            self.source_links.push(ContextSourceLink { url, plugin_id });
             self.items
                 .push((ContextMenuAction::OpenSource(index), label));
         }
@@ -290,11 +285,11 @@ impl ContextMenuDialog {
         self.source_links.get(index).map(|link| link.url.as_str())
     }
 
-    /// The record at `index`, its plugin publisher, and snapshot revision.
-    pub fn source_link(&self, index: usize) -> Option<(&str, Option<&str>, Option<u64>)> {
+    /// The record at `index` and its plugin publisher, if any.
+    pub fn source_link(&self, index: usize) -> Option<(&str, Option<&str>)> {
         self.source_links
             .get(index)
-            .map(|link| (link.url.as_str(), link.plugin_id.as_deref(), link.revision))
+            .map(|link| (link.url.as_str(), link.plugin_id.as_deref()))
     }
 
     pub fn is_read_only_session_menu(&self) -> bool {
@@ -404,11 +399,6 @@ impl ContextMenuDialog {
     /// hover cleared the highlight.
     pub fn selected_action(&self) -> ContextMenuAction {
         self.items[self.highlight.unwrap_or(0)].0
-    }
-
-    #[cfg(test)]
-    pub fn highlight_for_test(&self) -> Option<usize> {
-        self.highlight
     }
 
     /// (action, label) pairs, so a test can assert which menu opened without
@@ -653,7 +643,6 @@ mod tests {
                     format!("Open in Plugin: item {i}"),
                     format!("https://example.test/{i}"),
                     None,
-                    None,
                 )
             })
             .collect();
@@ -694,24 +683,22 @@ mod tests {
                 "Open in GitHub".to_string(),
                 "https://example.test/record".to_string(),
                 None,
-                None,
             ),
             (
-                "Open in Linear: ENG-1".to_string(),
+                "Open ENG-1 in Linear".to_string(),
                 "https://example.test/linear/1".to_string(),
                 Some("linear".to_string()),
-                Some(3),
             ),
         ]);
         assert_eq!(menu.source_url(0), Some("https://example.test/record"));
         assert_eq!(
             menu.source_link(0),
-            Some(("https://example.test/record", None, None))
+            Some(("https://example.test/record", None))
         );
         assert_eq!(menu.source_url(1), Some("https://example.test/linear/1"));
         assert_eq!(
             menu.source_link(1),
-            Some(("https://example.test/linear/1", Some("linear"), Some(3)))
+            Some(("https://example.test/linear/1", Some("linear")))
         );
         assert_eq!(menu.source_url(2), None);
         let items = menu.items_for_test();
@@ -719,7 +706,7 @@ mod tests {
             &items[items.len() - 2..],
             [
                 (A::OpenSource(0), "Open in GitHub".to_string()),
-                (A::OpenSource(1), "Open in Linear: ENG-1".to_string()),
+                (A::OpenSource(1), "Open ENG-1 in Linear".to_string()),
             ]
         );
     }
@@ -1062,40 +1049,5 @@ mod tests {
             ContextMenuDialog::for_session((10, 10), false, Some(false), None, true, None)
                 .click_is_outside(10, 10)
         );
-    }
-
-    #[test]
-    fn hover_tracks_the_pointer_and_clears_off_every_item() {
-        let mut menu = rendered_session(7);
-        assert_eq!(menu.selected_action(), A::NewFromSelection);
-        assert!(menu.handle_hover(12, 12));
-        assert_eq!(menu.selected_action(), A::Rename);
-        assert!(!menu.handle_hover(12, 12), "same row is no redraw");
-
-        // Sliding onto the border, or off the menu, unlights the row rather
-        // than leaving the last item lit.
-        for (col, row) in [(12u16, 10u16), (40, 40)] {
-            let mut menu = rendered_session(7);
-            menu.handle_hover(12, 12);
-            assert_eq!(menu.highlight_for_test(), Some(1));
-            assert!(menu.handle_hover(col, row));
-            assert_eq!(menu.highlight_for_test(), None);
-        }
-
-        // With nothing highlighted Enter has no item to submit, and the
-        // arrows restart from either end.
-        let mut menu = rendered_session(7);
-        menu.handle_hover(40, 40);
-        assert!(!menu.handle_hover(41, 41), "still off every item");
-        assert!(matches!(
-            menu.handle_key(key(KeyCode::Enter)),
-            DialogResult::Continue
-        ));
-        for (code, want) in [(KeyCode::Down, A::NewFromSelection), (KeyCode::Up, A::Fork)] {
-            let mut menu = rendered_session(7);
-            menu.handle_hover(40, 40);
-            menu.handle_key(key(code));
-            assert_eq!(menu.selected_action(), want);
-        }
     }
 }

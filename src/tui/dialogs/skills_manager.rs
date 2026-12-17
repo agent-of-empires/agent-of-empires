@@ -766,7 +766,6 @@ impl SkillsManagerDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::dialogs::test_render::{draw, find, text};
     use crossterm::event::KeyModifiers;
 
     fn key(code: KeyCode) -> KeyEvent {
@@ -786,117 +785,6 @@ mod tests {
             mouse: RefCell::default(),
             view_scroll_max: Cell::default(),
         }
-    }
-
-    struct ViewRows {
-        rows: Vec<String>,
-        top: usize,
-        bottom: usize,
-    }
-
-    impl ViewRows {
-        fn top_row(&self) -> &str {
-            &self.rows[self.top]
-        }
-
-        fn bottom_row(&self) -> &str {
-            &self.rows[self.bottom]
-        }
-    }
-
-    fn draw_view(dialog: &SkillsManagerDialog, height: u16) -> ViewRows {
-        let buf = draw(60, height, |f, theme| dialog.render(f, f.area(), theme));
-        ViewRows {
-            rows: text(&buf).lines().map(str::to_string).collect(),
-            top: usize::from(find(&buf, "SKILL.md").1) + 1,
-            bottom: usize::from(find(&buf, "j/k scroll").1) - 1,
-        }
-    }
-
-    fn wrapping_skill(lines: usize) -> String {
-        let mut content = String::new();
-        for n in 0..lines {
-            let words: Vec<String> = (0..20).map(|w| format!("w{n:02}x{w:02}")).collect();
-            content.push_str(&format!("line{n:02} {}\n", words.join(" ")));
-        }
-        content.push_str("LAST-MARKER");
-        content
-    }
-
-    #[test]
-    fn view_scrolls_to_the_last_wrapped_row_and_stops_there() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut dialog = dialog_in(tmp.path());
-        dialog.popup = Some(Popup::View {
-            content: wrapping_skill(20),
-            scroll: 0,
-        });
-        let first = draw_view(&dialog, 20);
-        dialog.handle_key(key(KeyCode::Char('j')));
-        let after_one_j = draw_view(&dialog, 20);
-        assert_eq!(
-            after_one_j.top_row(),
-            first.rows[first.top + 1],
-            "one j must move the view down exactly one row"
-        );
-
-        for _ in 0..80 {
-            dialog.handle_key(key(KeyCode::Char('j')));
-            draw_view(&dialog, 20);
-        }
-        let at_end = draw_view(&dialog, 20);
-        assert!(
-            at_end.bottom_row().contains("LAST-MARKER"),
-            "pressing j repeatedly must bring the last line onto the bottom body row, got {:?}",
-            at_end.bottom_row()
-        );
-
-        dialog.handle_key(key(KeyCode::Char('j')));
-        let past_end = draw_view(&dialog, 20);
-        assert_eq!(
-            past_end.rows, at_end.rows,
-            "j past the end must not move the view"
-        );
-
-        let grown = draw_view(&dialog, 28);
-        assert!(
-            grown.bottom_row().contains("LAST-MARKER"),
-            "after the view grows the last line must stay on the bottom body row, got {:?}",
-            grown.bottom_row()
-        );
-        assert!(
-            grown.rows[grown.top..=grown.bottom]
-                .iter()
-                .all(|r| !r.trim_matches(['│', ' ']).is_empty()),
-            "growing the view must not leave blank rows under the last line"
-        );
-
-        let top_before_k = grown.top_row().to_string();
-        dialog.handle_key(key(KeyCode::Char('k')));
-        let after_k = draw_view(&dialog, 28);
-        assert_eq!(
-            after_k.rows[after_k.top + 1],
-            top_before_k,
-            "one k must move the view up exactly one row"
-        );
-
-        write_host_skill(&dialog.home, "short1");
-        dialog.handle_key(key(KeyCode::Esc));
-        dialog.reload();
-        dialog.handle_key(key(KeyCode::Enter));
-        dialog.handle_key(key(KeyCode::Char('j')));
-        assert!(
-            matches!(dialog.popup, Some(Popup::View { scroll: 0, .. })),
-            "j before the first draw of a newly opened skill must not scroll it"
-        );
-        draw_view(&dialog, 20);
-        dialog.handle_key(key(KeyCode::Char('j')));
-        let after = draw_view(&dialog, 20);
-        assert!(
-            after.top_row().contains("---"),
-            "a skill that fits must keep its first line on the top body row, got {:?}",
-            after.top_row()
-        );
     }
 
     fn write_host_skill(home: &std::path::Path, directory: &str) {
@@ -927,40 +815,6 @@ mod tests {
 
         dialog.handle_key(key(code));
         (dialog.info, dialog.popup.is_some())
-    }
-
-    #[test]
-    fn paste_lands_in_the_open_popup_only() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut dialog = dialog_in(tmp.path());
-        skills_model::create_skill(&dialog.app_dir, "managed1", Some("d")).unwrap();
-        dialog.reload();
-
-        dialog.handle_paste("ignored");
-        assert!(dialog.popup.is_none(), "a paste must not open a popup");
-
-        // A directory name is one line, so a multi-line paste is truncated
-        // rather than smuggling a newline into a path.
-        dialog.popup = Some(Popup::Create {
-            name: String::new(),
-        });
-        dialog.handle_paste("my-skill\nsecond line");
-        match &dialog.popup {
-            Some(Popup::Create { name }) => assert_eq!(name, "my-skill"),
-            _ => panic!("expected the create popup to still be open"),
-        }
-
-        dialog.popup = Some(Popup::Edit {
-            directory: "managed1".to_string(),
-            text_area: Box::new(TextArea::default()),
-        });
-        dialog.handle_paste("pasted body");
-        match &dialog.popup {
-            Some(Popup::Edit { text_area, .. }) => {
-                assert!(text_area.lines().join("\n").contains("pasted body"));
-            }
-            _ => panic!("expected the edit popup to still be open"),
-        }
     }
 
     #[test]

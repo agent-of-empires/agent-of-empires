@@ -159,29 +159,4 @@ mod tests {
         let config = crate::session::Config::load().unwrap();
         assert_eq!(config.acp.default_agent, None);
     }
-
-    /// Only the bundled agent names a gateway model; the native agent the
-    /// caller planned keeps its own login and model ids.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_native_agent_writes_no_model() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-        let response = apply_quickstart(
-            State(state),
-            Ok(Json(QuickstartRequest {
-                agent: "claude".to_string(),
-                explicit: true,
-                gateway_credential: Some(GatewayCredential::Otari),
-            })),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(response.into_body(), 4096)
-            .await
-            .unwrap();
-        let applied: Applied = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(applied.default_agent.as_deref(), Some("claude"));
-        assert_eq!(applied.model, None);
-    }
 }

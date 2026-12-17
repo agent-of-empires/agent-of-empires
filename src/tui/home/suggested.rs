@@ -15,8 +15,6 @@ pub(super) struct SessionSourceLink {
     pub label: String,
     /// The plugin that published a row status link, `None` for a suggestion source.
     pub plugin_id: Option<String>,
-    /// The snapshot revision of a plugin row status link.
-    pub revision: Option<u64>,
     pub url: String,
 }
 
@@ -25,7 +23,7 @@ impl SessionSourceLink {
         if self.label.is_empty() || self.label == self.url {
             format!("Open in {}", self.provider)
         } else {
-            format!("Open in {}: {}", self.provider, self.label)
+            format!("Open {} in {}", self.label, self.provider)
         }
     }
 }
@@ -198,36 +196,31 @@ impl HomeView {
             {
                 seen.insert(url.to_owned());
                 links.push(SessionSourceLink {
-                    provider: self.suggestions_feed.provider_label(&origin.provider_id),
+                    provider: self
+                        .suggestion_provider_names
+                        .get(&inst.id)
+                        .filter(|name| !name.is_empty())
+                        .map(|name| crate::tui::suggestions::plain_line(name))
+                        .unwrap_or_else(|| self.plugin_source_label(&origin.provider_id)),
                     label: String::new(),
                     plugin_id: None,
-                    revision: None,
                     url: url.to_owned(),
                 });
             }
         }
-        let registry = crate::plugin::registry();
-        let can_open = |plugin_id: &str| {
-            registry.get(plugin_id).is_some_and(|plugin| {
-                plugin.active()
-                    && plugin
-                        .manifest
-                        .capabilities
-                        .iter()
-                        .any(|capability| capability.as_str() == "browser_open")
-            })
-        };
-        for link in
-            crate::tui::plugin_ui::session_row_links(&self.plugin_ui.snapshot, &inst.id, can_open)
-        {
+        for link in crate::tui::plugin_ui::session_row_links(&self.plugin_ui.snapshot, &inst.id) {
             if !seen.insert(link.url.clone()) {
                 continue;
             }
+            let provider = crate::tui::suggestions::plain_line(&link.plugin_name);
             links.push(SessionSourceLink {
-                provider: self.plugin_source_label(&link.plugin_id),
+                provider: if provider.is_empty() {
+                    self.plugin_source_label(&link.plugin_id)
+                } else {
+                    provider
+                },
                 label: crate::tui::suggestions::plain_line(&link.label),
                 plugin_id: Some(link.plugin_id),
-                revision: Some(link.revision),
                 url: link.url,
             });
         }
@@ -236,15 +229,7 @@ impl HomeView {
 
     /// Whether `url` is still an associated-record link of the selected
     /// Session, published by `plugin_id` when that names a plugin.
-    /// The snapshot `revision` is intentionally not checked: every plugin
-    /// republish bumps it, so a valid link must not be refused just because
-    /// the menu was open while the publisher refreshed.
-    pub(super) fn source_link_is_current(
-        &self,
-        url: &str,
-        plugin_id: Option<&str>,
-        _revision: Option<u64>,
-    ) -> bool {
+    pub(super) fn source_link_is_current(&self, url: &str, plugin_id: Option<&str>) -> bool {
         let Some(id) = self.selected_session.as_deref() else {
             return false;
         };
@@ -290,13 +275,12 @@ impl HomeView {
                     Some(plugin_id) => PaletteAction::OpenPluginLink {
                         plugin_id,
                         url: link.url,
-                        revision: link.revision.unwrap_or(0),
                     },
                     None => PaletteAction::OpenLink(link.url),
                 };
                 PaletteCommand {
                     id: "open-session-source",
-                    title: format!("Open in {}: {}", link.provider, detail),
+                    title: format!("Open {} in {}", detail, link.provider),
                     group: PaletteGroup::Actions,
                     keywords: vec!["open", "link", "source", "record", "browser", "session"],
                     hotkey: String::new(),

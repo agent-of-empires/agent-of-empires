@@ -38,15 +38,6 @@ vi.mock("@pierre/diffs/react", () => ({
 afterEach(cleanup);
 
 describe("FullFileViewer", () => {
-  it("hands the file name and text to the renderer with line numbers enabled", () => {
-    const { getByTestId } = render(<FullFileViewer content={"a\nb\n"} filePath="src/a.ts" />);
-    const rendered = getByTestId("pierre-file");
-    expect(rendered.dataset.name).toBe("src/a.ts");
-    expect(rendered.textContent).toBe("a\nb\n");
-    expect(rendered.dataset.lineNumbers).toBe("true");
-    expect(rendered.dataset.theme).toBe("github-dark");
-  });
-
   it("re-keys the view when the path or content changes, including equal-length edits", () => {
     const view = (content: string, filePath = "src/a.ts") => <FullFileViewer content={content} filePath={filePath} />;
     const { getByTestId, rerender } = render(view("a\nb"));

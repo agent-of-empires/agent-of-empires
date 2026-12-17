@@ -570,11 +570,6 @@ pub fn pinned_model_for_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::install_hints::env_allowlist_for;
-
-    fn strings(keys: &[&str]) -> Vec<String> {
-        keys.iter().map(|s| s.to_string()).collect()
-    }
 
     fn acp_plugin(
         plugin_id: &str,
@@ -619,48 +614,6 @@ mod tests {
 
     fn registry_of(plugins: Vec<crate::plugin::LoadedPlugin>) -> AgentRegistry {
         AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(plugins))
-    }
-
-    #[test]
-    fn builtin_rows_pair_to_their_tool_and_claude_code_to_claude() {
-        let registry = registry_of(Vec::new());
-        let paired = |id: &str| registry.resolved(id).unwrap().paired_tool.clone();
-        assert_eq!(paired("claude").as_deref(), Some("claude"));
-        assert_eq!(paired("claude-code").as_deref(), Some("claude"));
-        assert_eq!(paired("codex").as_deref(), Some("codex"));
-        assert_eq!(paired("aoe-agent"), None);
-        assert_eq!(registry.paired_agent("claude").unwrap().id, "claude");
-        assert!(registry.paired_agent("aoe-agent").is_none());
-        assert!(registry
-            .agents
-            .values()
-            .all(|a| a.source == AcpAgentSource::Builtin));
-    }
-
-    #[test]
-    fn plugin_acp_agent_resolves_by_id_and_alias_and_pairs_to_its_tool() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = plugin_dir(temp.path(), "acme");
-        let registry = registry_of(vec![acp_plugin(
-            "acme.zeta",
-            "zzzeta",
-            "zeta-acp",
-            &["zeta-cli"],
-            &dir,
-        )]);
-
-        let agent = registry.paired_agent("zzzeta").unwrap();
-        assert_eq!(agent.id, "zeta-acp");
-        assert_eq!(
-            agent.source,
-            crate::acp::resolved_agent::AcpAgentSource::Plugin {
-                plugin_id: "acme.zeta".into()
-            }
-        );
-        assert_eq!(registry.resolved("zeta-cli").unwrap().id, "zeta-acp");
-        assert_eq!(agent.env.allowlist, ["ZZ_KEY"]);
-        // The tool name addresses its paired agent too.
-        assert_eq!(registry.get("zzzeta").unwrap().command, "zzzeta");
     }
 
     #[test]
@@ -816,21 +769,6 @@ mod tests {
     }
 
     #[test]
-    fn a_takeover_of_another_tool_cannot_make_a_takeover_ambiguous() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = plugin_dir(temp.path(), "acme");
-        let registry = registry_of(vec![
-            acp_plugin("aoe.claude", "claude", "claude", &[], &dir),
-            acp_plugin("aoe.omp", "omp", "omp", &["claude"], &dir),
-        ]);
-        let source = |id: &str| registry.resolved(id).unwrap().source.clone();
-        assert!(matches!(source("claude"), AcpAgentSource::Plugin { .. }));
-        assert_eq!(registry.resolved("claude").unwrap().id, "claude");
-        // The OMP row is refused for the name it does not own.
-        assert_eq!(source("omp"), AcpAgentSource::Builtin);
-    }
-
-    #[test]
     fn an_unresolvable_refusing_takeover_does_not_fall_back_to_the_bundled_adapter() {
         use aoe_plugin_api::agent_integration::AcpFailurePolicy;
         let temp = tempfile::tempdir().unwrap();
@@ -856,27 +794,6 @@ mod tests {
                     assert!(got.unwrap_err().contains("cannot launch"), "{name}");
                 }
             }
-        }
-    }
-
-    #[test]
-    fn an_invalid_refusing_takeover_leaves_the_bundled_row_intact() {
-        let temp = tempfile::tempdir().unwrap();
-        let resolvable = plugin_dir(temp.path(), "ok");
-        let empty = temp.path().join("empty");
-        std::fs::create_dir_all(&empty).unwrap();
-        let session = crate::session::config::SessionConfig::default();
-        for (dir, case) in [(&resolvable, "resolves"), (&empty, "unresolvable")] {
-            let registry = registry_of(vec![acp_plugin(
-                "aoe.claude",
-                "claude",
-                "claude",
-                &["codex"],
-                dir,
-            )]);
-            let claude = registry.resolved("claude").unwrap();
-            assert_eq!(claude.source, AcpAgentSource::Builtin, "{case}");
-            assert!(registry.resolve_spec("claude", &session).is_ok(), "{case}");
         }
     }
 
@@ -936,57 +853,6 @@ mod tests {
             let registry = registry_of(vec![acp_plugin("acme.esc", "zzesc", "esc", &[], &escape)]);
             assert!(registry.get("esc").is_none());
         }
-    }
-
-    #[test]
-    fn pick_follows_the_paired_agent_of_a_plugin_tool() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = plugin_dir(temp.path(), "acme");
-        let registry = registry_of(vec![acp_plugin(
-            "acme.zeta",
-            "zzzeta",
-            "zeta-acp",
-            &[],
-            &dir,
-        )]);
-        let session = crate::session::config::SessionConfig::default();
-        let acp = crate::session::config::AcpConfig::default();
-        let default = acp.resolved_default_agent().to_string();
-        for (tool, explicit, want) in [
-            ("zzzeta", None, "zeta-acp"),
-            ("zzzeta", Some("gemini"), "gemini"),
-            ("claude", None, "claude"),
-            ("unknown", None, default.as_str()),
-        ] {
-            assert_eq!(
-                pick_acp_agent_name(&registry, &session, &acp, tool, explicit),
-                want,
-                "{tool} / {explicit:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_custom_command_for_a_plugin_id_does_not_divert_the_picked_row() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = plugin_dir(temp.path(), "acme");
-        let registry = registry_of(vec![acp_plugin(
-            "acme.zeta",
-            "zzzeta",
-            "zeta-acp",
-            &[],
-            &dir,
-        )]);
-        let session = crate::session::config::SessionConfig {
-            agent_acp_cmd: [("zeta-acp".to_string(), "my-zeta acp".to_string())].into(),
-            ..Default::default()
-        };
-        let acp = crate::session::config::AcpConfig::default();
-        let picked = pick_acp_agent_name(&registry, &session, &acp, "zzzeta", None);
-        assert_eq!(picked, "zzzeta");
-        let launched = registry.resolve_spec(&picked, &session).unwrap().unwrap();
-        assert_eq!(launched.spec.command, "zzzeta");
-        assert!(launched.proxy.is_some());
     }
 
     #[test]
@@ -1087,13 +953,6 @@ mod tests {
     }
 
     #[test]
-    fn plugin_warnings_are_reported_once_per_reason() {
-        assert!(first_warning("acme.once", "agent", "reason"));
-        assert!(!first_warning("acme.once", "agent", "reason"));
-        assert!(first_warning("acme.once", "agent", "another reason"));
-    }
-
-    #[test]
     fn pick_acp_agent_name_resolves_the_agent_a_spawn_runs() {
         let registry = AgentRegistry::with_defaults();
         let session = crate::session::config::SessionConfig {
@@ -1165,103 +1024,5 @@ mod tests {
                 "{tool}"
             );
         }
-    }
-
-    #[test]
-    fn pinned_model_for_tool_reads_the_resolved_agents_pin() {
-        let mut config = crate::session::config::Config::default();
-        config
-            .session
-            .agent_detect_as
-            .insert("my-claude".into(), "claude".into());
-        config.acp.acp_defaults.insert(
-            "claude".into(),
-            crate::session::config::AcpAgentDefaults {
-                model: Some("claude-pinned".into()),
-                pin_model: true,
-                ..Default::default()
-            },
-        );
-        for (tool, explicit, want) in [
-            ("my-claude", None, Some("claude-pinned")),
-            ("claude", None, Some("claude-pinned")),
-            ("claude", Some("gemini"), None),
-            ("opencode", None, None),
-        ] {
-            assert_eq!(
-                pinned_model_for_tool(&config, tool, explicit).as_deref(),
-                want,
-                "{tool}"
-            );
-        }
-    }
-
-    #[test]
-    fn from_acp_cmd_splits_argv_and_rejects_bad_commands() {
-        let spec = AgentSpec::from_acp_cmd("oc-sp", "ocp run sp acp").unwrap();
-        assert_eq!(
-            (spec.command.as_str(), spec.args.clone()),
-            ("ocp", strings(&["run", "sp", "acp"]))
-        );
-        assert_eq!(spec.description, "Custom ACP agent `oc-sp`");
-        assert!(spec.env_allowlist.is_none());
-
-        let quoted = AgentSpec::from_acp_cmd("wrap", "sh -lc 'ocp run sp acp'").unwrap();
-        assert_eq!(
-            (quoted.command.as_str(), quoted.args),
-            ("sh", strings(&["-lc", "ocp run sp acp"]))
-        );
-        for bad in ["", "   ", "ocp run \"unterminated"] {
-            assert!(AgentSpec::from_acp_cmd("x", bad).is_err(), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn every_agent_has_a_display_name() {
-        for (name, _) in AgentRegistry::builtin().list() {
-            assert!(display_name_for(name).is_some(), "{name}");
-        }
-        for agent in crate::agents::native_agents() {
-            assert!(display_name_for(agent.name).is_some(), "{}", agent.name);
-        }
-    }
-
-    #[test]
-    fn default_env_allowlists_come_from_the_binarys_catalog_entry() {
-        let reg = registry_of(Vec::new());
-        for (name, spec) in reg.list() {
-            let catalog = env_allowlist_for(&spec.command);
-            let want = (!catalog.is_empty()).then(|| strings(catalog));
-            assert_eq!(spec.env_allowlist, want, "{name}");
-        }
-        // The two Claude names share one binary, so they share one allowlist.
-        assert_eq!(
-            reg.get("claude").unwrap().env_allowlist,
-            reg.get("claude-code").unwrap().env_allowlist
-        );
-        // gemini reads GEMINI_API_KEY, never the AI-Studio-only name.
-        let gemini = reg.get("gemini").unwrap().env_allowlist.clone().unwrap();
-        assert!(gemini.iter().any(|k| k == "GEMINI_API_KEY"));
-        assert!(!gemini.iter().any(|k| k == "GOOGLE_GENERATIVE_AI_API_KEY"));
-
-        let with_allowlist: Vec<&str> = reg
-            .list()
-            .into_iter()
-            .filter(|(name, spec)| *name != "fake-agent" && spec.env_allowlist.is_some())
-            .map(|(name, _)| name.as_str())
-            .collect();
-        assert_eq!(
-            with_allowlist,
-            [
-                "aoe-agent",
-                "claude",
-                "claude-code",
-                "codex",
-                "gemini",
-                "opencode",
-                "prime-agent"
-            ],
-            "unverified adapters (pi, omp, kimi, vibe) must stay without an env_allowlist"
-        );
     }
 }

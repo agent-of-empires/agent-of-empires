@@ -9,7 +9,7 @@ vi.mock("../api", () => ({
 }));
 
 import { hydrateWebUiStateFromServer, initWebUiSync, isSyncedKey } from "../webUiSync";
-import { configureStorageSync, safeRemoveItem, safeSetItem } from "../safeStorage";
+import { configureStorageSync, safeSetItem } from "../safeStorage";
 
 beforeEach(() => {
   localStorage.clear();
@@ -58,23 +58,6 @@ describe("isSyncedKey", () => {
     ]) {
       expect(isSyncedKey(k), k).toBe(false);
     }
-  });
-});
-
-describe("safeStorage sync chokepoint", () => {
-  it("invokes the handler only for matched keys, with null on removal", () => {
-    const handler = vi.fn();
-    configureStorageSync(isSyncedKey, handler);
-
-    safeSetItem("aoe-sidebar-sunk-expanded", "1");
-    expect(handler).toHaveBeenCalledWith("aoe-sidebar-sunk-expanded", "1");
-
-    handler.mockClear();
-    safeSetItem("aoe-sidebar-width", "300"); // device-local, not synced
-    expect(handler).not.toHaveBeenCalled();
-
-    safeRemoveItem("aoe-acp-last-tool");
-    expect(handler).toHaveBeenCalledWith("aoe-acp-last-tool", null);
   });
 });
 

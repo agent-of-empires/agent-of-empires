@@ -659,6 +659,7 @@ export type SettingsValidation =
   | { rule: "bool" }
   | { rule: "str" }
   | { rule: "str_list" }
+  | { rule: "string_set" }
   | { rule: "range_u64"; min: number; max?: number }
   | { rule: "range_i64"; min?: number; max?: number }
   | { rule: "one_of"; options: string[] }

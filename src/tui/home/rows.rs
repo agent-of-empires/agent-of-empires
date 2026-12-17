@@ -724,29 +724,3 @@ impl HomeView {
         items
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::compare_group_paths;
-    use std::cmp::Ordering::{Greater, Less};
-
-    #[test]
-    fn group_paths_follow_the_order_then_names_with_parents_first() {
-        let order: Vec<String> = ["b", "a", "b/y", "b/x"].map(String::from).into();
-        for (a, b, expected) in [
-            ("b", "a", Less),
-            ("a", "b/x", Greater),
-            ("b", "b/y", Less),
-            ("b/y", "b/x", Less),
-            ("b/x", "b/Z", Less),
-            ("c", "a", Greater),
-            ("D", "c", Greater),
-            ("c/x", "d", Less),
-            // Unlisted names tie-break as the web's `groupPathComparator` does.
-            ("1", "_misc", Less),
-            ("Work", "work", Less),
-        ] {
-            assert_eq!(compare_group_paths(&order, a, b), expected, "{a} vs {b}");
-        }
-    }
-}

@@ -181,27 +181,29 @@ export function sessionRecordLinks(entries: PluginUiEntry[], sessionId: string |
   if (!sessionId) return [];
   const out: SessionRecordLink[] = [];
   const seen = new Set<string>();
-  const push = (entry: PluginUiEntry, href: unknown, label: unknown) => {
+  const push = (entry: PluginUiEntry, itemKey: string, href: unknown, label: unknown) => {
     if (typeof href !== "string" || !isAllowedHref(href) || seen.has(href)) return;
     seen.add(href);
     const provider = (entry.plugin_name ?? "").trim() || entry.plugin_id;
     const text = typeof label === "string" ? label.trim() : "";
-    out.push({ key: `${entry.plugin_id}:${entry.slot}:${entry.id}:${href}`, url: href, provider, label: text });
+    // `itemKey` stays stable when the item's href changes, so a live republish
+    // does not unmount a focused menu link.
+    out.push({ key: `${entry.plugin_id}:${entry.slot}:${entry.id}:${itemKey}`, url: href, provider, label: text });
   };
   for (const entry of entries) {
     if (entry.session_id !== sessionId || (entry.slot !== "row-badge" && entry.slot !== "row-column")) continue;
     const items = Array.isArray(entry.payload.items) ? entry.payload.items : null;
     if (items) {
-      for (const raw of items) {
-        if (!raw || typeof raw !== "object") continue;
+      items.forEach((raw, index) => {
+        if (!raw || typeof raw !== "object") return;
         const item = raw as Record<string, unknown>;
-        push(entry, item.href, item.tooltip ?? item.text);
-      }
+        push(entry, String(index), item.href, item.tooltip ?? item.text);
+      });
     }
     // Only fall back to the top-level `href` when there is no `items` array at
     // all. When `items` is present (including `[]`), it replaces the top-level
     // fields per the Plugin API contract.
-    if (items === null) push(entry, entry.payload.href, entry.payload.tooltip ?? entry.payload.text);
+    if (items === null) push(entry, "top", entry.payload.href, entry.payload.tooltip ?? entry.payload.text);
   }
   return out;
 }

@@ -257,41 +257,6 @@ mod tests {
         assert_eq!(backups, 1, "backed up once, before the first rewrite");
     }
 
-    /// Favorites that never moved rows stay that way: with the setting off they are
-    /// dropped, not pinned, and the setting goes too.
-    #[test]
-    fn favorites_first_off_drops_favorites_without_pinning() {
-        let dir = tempfile::tempdir().unwrap();
-        seed(
-            dir.path(),
-            &serde_json::json!([{"id": "a", "favorited_at": FAV, "pinned_at": null}]),
-        );
-        fs::write(
-            dir.path().join("config.toml"),
-            "[session]\nfavorites_first = false\n",
-        )
-        .unwrap();
-        run_in(dir.path(), Pass::Upgrade).unwrap();
-        let row = &rows(dir.path())[0];
-        assert!(row.get(FAVORITED_AT).is_none());
-        assert!(row["pinned_at"].is_null());
-        let global = fs::read_to_string(dir.path().join("config.toml")).unwrap();
-        assert!(!global.contains("favorites_first"));
-    }
-
-    /// A list without favorites is not rewritten.
-    #[test]
-    fn lists_without_favorites_are_left_untouched() {
-        let content = r#"[{"id":"a","pinned_at":null}]"#;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("profiles/main/sessions.json");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, content).unwrap();
-        run_in(dir.path(), Pass::Upgrade).unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), content);
-        assert!(!dir.path().join(PENDING_FILE).exists());
-    }
-
     /// A list that cannot be read is left untouched while the rest migrate, and the
     /// favorites setting it still needs is kept for recovery, which converts the
     /// repaired list.

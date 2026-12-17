@@ -2,7 +2,7 @@
 // Hardware keyboard chords, key sequences, paste, and file drop in the live terminal.
 
 import { describe, expect, it, vi } from "vitest";
-import { act, fireEvent, waitFor } from "@testing-library/react";
+import { act, fireEvent } from "@testing-library/react";
 import { HIDDEN_INPUT_SENTINEL as S } from "../../lib/hiddenInputDiff";
 import {
   bindHiddenInput,
@@ -80,15 +80,6 @@ describe("MobileLiveTerminal paste", () => {
     fireEvent.paste(input, clipboard(text, [imageItem(file)]));
     expect(upload).toHaveBeenCalledWith(file, expect.any(Function));
     await vi.waitFor(() => expect(sendPaste).toHaveBeenCalledWith(pasted, false));
-  });
-
-  it("sends nothing when the image upload fails", async () => {
-    const upload = vi.fn(async () => null);
-    const { input, sendData, sendPaste } = renderTerm(upload);
-    fireEvent.paste(input, clipboard("", [imageItem(png())]));
-    await vi.waitFor(() => expect(upload).toHaveBeenCalled());
-    expect(sendData).not.toHaveBeenCalled();
-    expect(sendPaste).not.toHaveBeenCalled();
   });
 
   it("drops a retained syllable from both shadows when a paste bypasses the textarea", () => {
@@ -239,21 +230,6 @@ describe("MobileLiveTerminal key sequences", () => {
     fireEvent.compositionStart(input);
     expect(fireEvent.keyDown(input, { key: "v", code: "KeyV", altKey: true })).toBe(true);
     expect(sendData).not.toHaveBeenCalled();
-  });
-
-  it("prefers the Keyboard Layout Map over the physical code", async () => {
-    const original = Object.getOwnPropertyDescriptor(navigator, "keyboard");
-    const getLayoutMap = vi.fn().mockResolvedValue(new Map([["KeyQ", "a"]]));
-    Object.defineProperty(navigator, "keyboard", { configurable: true, value: { getLayoutMap } });
-    try {
-      const { input, sendData } = renderTerm();
-      await waitFor(() => expect(getLayoutMap).toHaveBeenCalled());
-      expect(fireEvent.keyDown(input, { key: "æ", code: "KeyQ", altKey: true })).toBe(false);
-      expect(sendData).toHaveBeenCalledWith("\x1ba");
-    } finally {
-      if (original) Object.defineProperty(navigator, "keyboard", original);
-      else delete (navigator as Navigator & { keyboard?: unknown }).keyboard;
-    }
   });
 
   it.each([

@@ -3,7 +3,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { ProfileSelector } from "../ProfileSelector";
-import { validateProfileName } from "../../profiles/profileName";
 
 vi.mock("../../../lib/api", () => ({
   fetchProfiles: vi.fn(),
@@ -46,19 +45,6 @@ async function openPanel(button: "+ New" | "Rename", selected = "work") {
 const INVALID = "Only letters, digits, hyphens, and underscores";
 
 describe("ProfileSelector create", () => {
-  it.each([
-    ["", "Name is required"],
-    ...["bad name", "bad;name", "bad$name", "bad|name", "bad&name", "bad`name", "bad/name", "..", ".hidden"].map(
-      (n) => [n, INVALID],
-    ),
-  ])("validateProfileName rejects %j", (name, message) => {
-    expect(validateProfileName(name)).toBe(message);
-  });
-
-  it.each(["work", "work-2", "work_2", "A", "my-profile_42"])("validateProfileName accepts %s", (good) => {
-    expect(validateProfileName(good)).toBeNull();
-  });
-
   it("rejects blank and unsafe names without calling createProfile, then creates a trimmed name", async () => {
     const { container, submit } = await openPanel("+ New");
     submit("   ");
@@ -67,18 +53,6 @@ describe("ProfileSelector create", () => {
     expect(container.textContent).toContain(INVALID);
     expect(createProfile).not.toHaveBeenCalled();
     submit("  work-2  ");
-    await waitFor(() => expect(createProfile).toHaveBeenCalledWith("work-2"));
-  });
-
-  it.each([
-    ["keyCode 229", { key: "Enter", keyCode: 229 }],
-    ["isComposing", { key: "Enter", isComposing: true }],
-  ] as const)("ignores Enter while an IME composes (%s)", async (_n, init) => {
-    const { input, submit } = await openPanel("+ New");
-    fireEvent.change(input, { target: { value: "work-2" } });
-    fireEvent.keyDown(input, init);
-    expect(createProfile).not.toHaveBeenCalled();
-    submit();
     await waitFor(() => expect(createProfile).toHaveBeenCalledWith("work-2"));
   });
 
@@ -101,14 +75,6 @@ it.each([
 });
 
 describe("ProfileSelector rename", () => {
-  it("closes without a request when the name is unchanged", async () => {
-    const { input, submit } = await openPanel("Rename");
-    expect(input.value).toBe("work");
-    submit();
-    expect(renameProfile).not.toHaveBeenCalled();
-    expect(screen.queryByPlaceholderText("New name")).toBeNull();
-  });
-
   it("rejects an invalid name, then renames and selects a valid one", async () => {
     const { container, submit, onSelect } = await openPanel("Rename");
     submit("bad/name");

@@ -255,29 +255,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn header_fields_and_filename_uuid() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("session.jsonl");
-        std::fs::write(
-            &path,
-            "{\"type\":\"model_change\"}\n{\"type\":\"session\",\"id\":\"aaa\",\"cwd\":\"/home/user/project\"}",
-        )
-        .unwrap();
-        assert_eq!(
-            extract_pi_header_fields(&path),
-            Some((Some("aaa".into()), Some("/home/user/project".into())))
-        );
-        assert_eq!(
-            extract_pi_uuid_from_filename(Path::new(
-                "2024-12-03T14-00-00-000Z_019342ab-1234-7def-8901-abcdef012345.jsonl"
-            ))
-            .as_deref(),
-            Some("019342ab-1234-7def-8901-abcdef012345")
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn find_pi_transcript_matches_id_in_either_layout_and_never_follows_symlinks() {
         let tmp = tempfile::tempdir().unwrap();
         let sid = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa";

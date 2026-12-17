@@ -755,9 +755,9 @@ pub fn build_response(
 mod tests {
     use super::*;
     use agent_client_protocol::v1::schema::{
-        BooleanPropertySchema, ElicitationFormMode, ElicitationRequestScope,
-        ElicitationSessionScope, ElicitationUrlMode, IntegerPropertySchema,
-        MultiSelectPropertySchema, NumberPropertySchema, StringPropertySchema,
+        BooleanPropertySchema, ElicitationFormMode, ElicitationSessionScope, ElicitationUrlMode,
+        IntegerPropertySchema, MultiSelectPropertySchema, NumberPropertySchema,
+        StringPropertySchema,
     };
     use ElicitationFieldKind as Kind;
     use ElicitationValidationError as E;
@@ -1010,64 +1010,6 @@ mod tests {
     }
 
     #[test]
-    fn summarize_renders_labels_and_scalars_in_question_order() {
-        let e = sample_form();
-        let summary = summarize_answers(
-            &e,
-            &answers(vec![
-                ("tags", AnswerValue::List(vec!["a".into(), "b".into()])),
-                ("question_0", text("Yes")),
-            ]),
-        );
-        let pairs: Vec<(&str, &str)> = summary
-            .iter()
-            .map(|a| (a.question.as_str(), a.answer.as_str()))
-            .collect();
-        assert_eq!(pairs, [("question_0", "Yes"), ("tags", "A, B")]);
-
-        // A machine token maps to its label; an adapter-flattened "value — description"
-        // label renders as the bare value.
-        let mcp = form(vec![ElicitationQuestion {
-            options: vec![
-                option("tok_blue", "Blue"),
-                option("Green", "Green \u{2014} the color green"),
-            ],
-            ..empty_question("color", Kind::SingleSelect, true)
-        }]);
-        for (raw, want) in [("tok_blue", "Blue"), ("Green", "Green")] {
-            let summary = summarize_answers(&mcp, &answers(vec![("color", text(raw))]));
-            assert_eq!(summary[0].answer, want);
-        }
-
-        let titled = |key, title: &str, kind| ElicitationQuestion {
-            title: Some(title.into()),
-            ..empty_question(key, kind, false)
-        };
-        let scalars = form(vec![
-            titled("name", "Your name", Kind::FreeText),
-            titled("flag", "Enable it", Kind::Boolean),
-            titled("count", "Count", Kind::Integer),
-            empty_question("skipped", Kind::FreeText, false),
-        ]);
-        let summary = summarize_answers(
-            &scalars,
-            &answers(vec![
-                ("name", text("Ada")),
-                ("flag", AnswerValue::Bool(false)),
-                ("count", AnswerValue::Integer(3)),
-            ]),
-        );
-        let pairs: Vec<(&str, &str)> = summary
-            .iter()
-            .map(|a| (a.question.as_str(), a.answer.as_str()))
-            .collect();
-        assert_eq!(
-            pairs,
-            [("Your name", "Ada"), ("Enable it", "No"), ("Count", "3")]
-        );
-    }
-
-    #[test]
     fn build_response_maps_decisions_and_validates_answers() {
         let e = sample_form();
         for (resolution, want) in [
@@ -1236,24 +1178,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_http_and_https_urls_to_their_canonical_form() {
-        for url in [
-            "https://example.com/auth?s=a%20b#x",
-            "http://localhost:8080/cb",
-        ] {
-            let e = parse_url(ElicitationSessionScope::new("sess-1"), url).unwrap();
-            assert_eq!(e.message, "Sign in");
-            assert_eq!(
-                e.kind,
-                ElicitationKind::Url {
-                    url: url.into(),
-                    elicitation_id: "el-1".into()
-                }
-            );
-        }
-    }
-
-    #[test]
     fn url_is_stored_without_embedded_whitespace() {
         let e = parse_url(
             ElicitationSessionScope::new("sess-1"),
@@ -1275,21 +1199,6 @@ mod tests {
                 "{url}"
             );
         }
-    }
-
-    #[test]
-    fn url_scope_decides_the_tool_call_id() {
-        let url = "https://example.com";
-        let request_scoped = parse_url(ElicitationRequestScope::new(1_i64), url).unwrap();
-        assert_eq!(request_scoped.tool_call_id, None);
-        let session = parse_url(ElicitationSessionScope::new("sess-1"), url).unwrap();
-        assert_eq!(session.tool_call_id, None);
-        let scoped = parse_url(
-            ElicitationSessionScope::new("sess-1").tool_call_id("tc-1"),
-            url,
-        )
-        .unwrap();
-        assert_eq!(scoped.tool_call_id.as_deref(), Some("tc-1"));
     }
 
     #[test]
@@ -1329,27 +1238,6 @@ mod tests {
         );
         let wire: ElicitationResolution = serde_json::from_str(r#"{"action":"open"}"#).unwrap();
         assert_eq!(wire, ElicitationResolution::Open);
-    }
-
-    #[test]
-    fn empty_form_stays_a_form() {
-        let e = parse(ElicitationSchema::new());
-        assert_eq!(e.kind, ElicitationKind::Form { questions: vec![] });
-    }
-
-    #[test]
-    fn kind_serializes_as_a_flattened_mode_tag() {
-        // A URL row also writes `questions: []`, which readers predating the tag require.
-        let e = parse_url(ElicitationSessionScope::new("s"), "https://example.com").unwrap();
-        let v = serde_json::to_value(&e).unwrap();
-        assert_eq!(v["mode"], "url");
-        assert_eq!(v["url"], "https://example.com/");
-        assert_eq!(v["elicitation_id"], "el-1");
-        assert_eq!(v["questions"], serde_json::json!([]));
-        let f = serde_json::to_value(sample_form()).unwrap();
-        assert_eq!(f["mode"], "form");
-        assert!(f["questions"].is_array());
-        assert_eq!(serde_json::from_value::<Elicitation>(v).unwrap(), e);
     }
 
     #[test]

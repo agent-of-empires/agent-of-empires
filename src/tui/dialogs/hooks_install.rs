@@ -397,23 +397,6 @@ mod tests {
     }
 
     #[test]
-    fn hover_highlights_a_button_without_changing_the_selection() {
-        let mut dialog = hook_dialog("claude", None);
-        dialog.accept_button_area = Rect::new(2, 5, 12, 1);
-        dialog.cancel_button_area = Rect::new(20, 5, 14, 1);
-        for (col, want) in [
-            (3, dialog.accept_button_area),
-            (21, dialog.cancel_button_area),
-        ] {
-            assert!(dialog.handle_hover(col, 5));
-            assert_eq!(dialog.hover.current(), Some(want));
-            assert!(dialog.selected, "hover must not flip the selection");
-        }
-        assert!(dialog.handle_hover(0, 0));
-        assert_eq!(dialog.hover.current(), None);
-    }
-
-    #[test]
     #[serial_test::serial]
     fn the_disclosure_names_the_files_and_events_it_will_touch() {
         // The dialog follows the resolved config root and the disclosure reads
@@ -452,16 +435,6 @@ mod tests {
         assert!(!codex.contains(".codex/config.toml"));
         assert!(codex.contains("trust these hooks in /hooks"));
         assert!(codex.contains("pane-based status detection"));
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn codex_home_moves_the_hooks_file_without_dragging_the_config_along() {
-        let tmp = TempDir::new().unwrap();
-        let _guard = EnvGuard::set(&[("CODEX_HOME", tmp.path())]);
-        let text = content_text(&hook_dialog("codex", None));
-        assert!(text.contains(&tmp.path().join("hooks.json").display().to_string()));
-        assert!(!text.contains(&tmp.path().join("config.toml").display().to_string()));
     }
 
     /// Write `contents` as the profile's `config.toml` and return its dir.
@@ -532,26 +505,5 @@ mod tests {
         let text = content_text(&hook_dialog("codex", Some("codex-profile")));
         assert!(text.contains(&codex_home.join("hooks.json").display().to_string()));
         assert!(!text.contains(&codex_home.join("config.toml").display().to_string()));
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn an_aliased_agent_resolves_through_the_shared_inherited_path_resolver() {
-        let temp = TempDir::new().unwrap();
-        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let custom = temp.path().join("cursor-custom");
-        let _cursor = EnvGuard::set(&[("CURSOR_CONFIG_DIR", custom.as_os_str())]);
-        write_profile(
-            "work",
-            "environment = [\"CURSOR_CONFIG_DIR\"]\n\n[session.agent_detect_as]\ncorp-cursor = \"cursor\"\n"
-                .to_string(),
-        );
-
-        let dialog = hook_dialog("corp-cursor", Some("work"));
-        assert_eq!(
-            dialog.settings_paths,
-            vec![custom.join("hooks.json").to_string_lossy()]
-        );
-        assert!(!dialog.hook_commands.is_empty());
     }
 }

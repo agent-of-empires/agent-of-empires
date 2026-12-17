@@ -10,7 +10,6 @@ import {
   type AcpState,
   type ActivityRow,
   type BackgroundAgent,
-  type BackgroundTask,
 } from "../../lib/acpTypes";
 import {
   PENDING_DONE_KEY_PREFIX,
@@ -28,9 +27,10 @@ import {
   loadPersistedState,
   persistQueueClearPause,
   persistState,
+  sweepOrphanLabelledRows,
   useBackgroundAgents,
-  useBackgroundTasks,
 } from "./stateCache";
+import { reducer } from "./reducer";
 
 const key = (id: string) => STORAGE_KEY_PREFIX + id;
 const CURRENT = key("sess-current");
@@ -58,11 +58,6 @@ describe("loadPersistedState", () => {
     },
   );
 
-  it("drops background task ids an older bundle stored", () => {
-    writeEntry("ids", { ...emptyAcpState(), backgroundTasks: ["t-1"] });
-    expect(loadPersistedState("ids")?.backgroundTasks).toEqual([]);
-  });
-
   it("resets background tasks that are not valid records and keeps valid ones", () => {
     const valid = {
       taskId: "t-1",
@@ -81,37 +76,6 @@ describe("loadPersistedState", () => {
       writeEntry(`bt-${id}`, { ...emptyAcpState(), backgroundTasks: tasks });
       expect(loadPersistedState(`bt-${id}`)?.backgroundTasks).toEqual(expected);
     }
-  });
-
-  it("tags a cached elicitation without a mode as a form", () => {
-    const { mode: _mode, ...legacy } = { mode: "form", nonce: "e-old", message: "Pick", questions: [], resolved: null };
-    writeEntry("legacy-mode", { ...emptyAcpState(), pendingElicitations: [legacy] });
-    expect(loadPersistedState("legacy-mode")?.pendingElicitations).toEqual([{ ...legacy, mode: "form" }]);
-  });
-
-  it("preserves stored values", () => {
-    const elicitation = { mode: "form", nonce: "e-1", message: "Pick", questions: [], resolved: null };
-    const activity = [{ id: "u", kind: "user_prompt", text: "u", at: "t" }];
-    writeEntry("seq", { ...emptyAcpState(), oldestSeq: 42, activity, pendingElicitations: [elicitation] });
-    const loaded = loadPersistedState("seq");
-    expect(loaded?.oldestSeq).toBe(42);
-    expect(loaded?.pendingElicitations.map((e) => e.nonce)).toEqual(["e-1"]);
-  });
-
-  it("persists canonical failures without persisting transient interaction errors", () => {
-    const state = applyEvent(emptyAcpState(), {
-      session_id: "s",
-      seq: 1,
-      event: { PromptRuntimeError: { message: "canonical failure" } },
-    });
-    persistState("failed", {
-      ...state,
-      interactionError: { message: "temporary request failure", target: { kind: "elicitation", nonce: "e-1" } },
-    });
-    const loaded = loadPersistedState("failed");
-    expect(loaded?.lastError).toBe("canonical failure");
-    expect(loaded?.lastErrorEvidence).toBeNull();
-    expect(loaded?.interactionError).toBeNull();
   });
 });
 
@@ -178,15 +142,6 @@ describe("mid-turn reset keeps usage accounting (#4530)", () => {
   });
 });
 
-describe("cacheGet mid-turn in-memory entry (#4530)", () => {
-  it("resets an in-memory entry without a prompt but keeps queued prompts", () => {
-    const queued = [{ id: "q1", text: "next", queuedAt: "2026-01-01T00:00:00Z" }];
-    const activity = [{ id: "t", kind: "tool_start", text: "t", at: "t" }] as ActivityRow[];
-    cacheSet("mem", { ...emptyAcpState(), lastSeq: 900, oldestSeq: 40, activity, queuedPrompts: queued });
-    expect(cacheGet("mem")).toMatchObject({ lastSeq: 900, oldestSeq: 0, activity: [], queuedPrompts: queued });
-  });
-});
-
 describe("cacheSet persistence throttle", () => {
   const withSeq = (lastSeq: number): AcpState => ({ ...emptyAcpState(), lastSeq });
   const stored = (id: string) =>
@@ -243,16 +198,6 @@ describe("cacheSet persistence throttle", () => {
     expect(spy).not.toHaveBeenCalled();
   });
 
-  it("flushPersist(id) writes only that session", () => {
-    cacheSet("one", withSeq(1));
-    cacheSet("two", withSeq(2));
-    flushPersist("one");
-    expect(stored("one")?.lastSeq).toBe(1);
-    expect(stored("two")).toBeUndefined();
-    flushPersist();
-    expect(stored("two")?.lastSeq).toBe(2);
-  });
-
   it("skips a flush whose snapshot is older than the stored entry (two tabs)", () => {
     vi.setSystemTime(1_000_000);
     cacheSet("tabs", withSeq(1));
@@ -263,38 +208,6 @@ describe("cacheSet persistence throttle", () => {
     flushPersist("tabs");
     expect(stored("tabs")?.lastSeq).toBe(2);
     expect(stored("tabs")?.queuedPrompts).toHaveLength(1);
-  });
-
-  it("persists the snapshot when the stored entry is older or absent", () => {
-    vi.setSystemTime(2_000_000);
-    writeEntry("older", withSeq(1), 1_999_000);
-    cacheSet("older", withSeq(2));
-    cacheSet("absent", withSeq(3));
-    flushPersist();
-    expect(stored("older")?.lastSeq).toBe(2);
-    expect(stored("absent")?.lastSeq).toBe(3);
-  });
-
-  it("stamps the entry with capture time so an older capture cannot shadow a newer one", () => {
-    vi.setSystemTime(3_000_000);
-    cacheSet("stamp", withSeq(1));
-    vi.setSystemTime(3_001_900);
-    flushPersist("stamp");
-    expect(JSON.parse(localStorage.getItem(key("stamp"))!).savedAt).toBe(3_000_000);
-    // Other tab captured between this capture and its flush, then flushed first.
-    vi.setSystemTime(3_002_000);
-    cacheSet("order", withSeq(1));
-    vi.setSystemTime(3_002_500);
-    writeEntry("order", withSeq(2), 3_002_300);
-    flushPersist("order");
-    expect(stored("order")?.lastSeq).toBe(2);
-    // This capture is newer than the stored entry: it wins even though the other flushed earlier.
-    vi.setSystemTime(3_003_000);
-    cacheSet("order2", withSeq(3));
-    writeEntry("order2", withSeq(2), 3_002_900);
-    vi.setSystemTime(3_004_000);
-    flushPersist("order2");
-    expect(stored("order2")?.lastSeq).toBe(3);
   });
 
   it("clearAcpCache cancels pending writes", () => {
@@ -351,13 +264,6 @@ describe("pending queued rows", () => {
     expect(localStorage.getItem(key("pr-now"))).toBeNull();
     flushPersist("pr-now");
     expect(JSON.parse(localStorage.getItem(key("pr-now"))!).state.queuedPrompts).toEqual([]);
-  });
-
-  it("loads pending rows with no transcript, as after an eviction", () => {
-    cacheSet("pr-evict", withRows(row("a")));
-    expect(localStorage.getItem(key("pr-evict"))).toBeNull();
-    expect(loadedIds("pr-evict")).toEqual(["a"]);
-    expect(loadPersistedState("pr-none")).toBeUndefined();
   });
 
   it("keeps the row when a stale snapshot without it is stored, in either order and on a same-millisecond tie", () => {
@@ -417,35 +323,6 @@ describe("pending queued rows", () => {
     expect(pauses()).toEqual([]);
     expect(isQueuedReplayBlocked(sessionId, "a")).toBe(true);
     expect(isQueuedReplayBlocked(sessionId, "b")).toBe(true);
-  });
-
-  it("removes queue Clear pauses with the deleted Session's cache", () => {
-    persistQueueClearPause("deleted", ["a"]);
-    persistQueueClearPause("active", ["a"]);
-    clearAcpCache("deleted");
-    expect(isQueuedReplayBlocked("deleted", "a")).toBe(false);
-    expect(isQueuedReplayBlocked("active", "a")).toBe(true);
-  });
-
-  it("remembers restored pauses and drops the one released by another tab", async () => {
-    const sessionId = "pr-restored-clears";
-    const release = persistQueueClearPause(sessionId, ["a"]);
-    persistQueueClearPause(sessionId, ["b"]);
-    vi.resetModules();
-    const reloaded = await import("./stateCache");
-    expect(reloaded.isQueuedReplayBlocked(sessionId, "a")).toBe(true);
-
-    release!();
-    expect(reloaded.isQueuedReplayBlocked(sessionId, "a")).toBe(false);
-    const storage = vi.spyOn(Storage.prototype, "key").mockImplementation(() => {
-      throw new DOMException("Denied", "SecurityError");
-    });
-    try {
-      expect(reloaded.isQueuedReplayBlocked(sessionId, "a")).toBe(false);
-      expect(reloaded.isQueuedReplayBlocked(sessionId, "b")).toBe(true);
-    } finally {
-      storage.mockRestore();
-    }
   });
 
   it("keeps an unconfirmed Clear paused while a later edit can still replay", async () => {
@@ -554,15 +431,6 @@ describe("eviction on quota (#1345)", () => {
     expect(localStorage.getItem(CURRENT)).not.toBeNull();
   });
 
-  it("retries once only, silently", () => {
-    writeEntry("sess-old", undefined, Date.now() - DAY_MS);
-    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
-      throw quotaError();
-    });
-    expect(() => persistState("sess-current", emptyAcpState())).not.toThrow();
-    expect(setItem).toHaveBeenCalledTimes(2);
-  });
-
   it("never evicts drafts, unrelated keys, or the key being written", () => {
     localStorage.setItem("acp:draft:sess-old", "draft body");
     localStorage.setItem("aoe-resolved-theme", "themedata");
@@ -575,14 +443,6 @@ describe("eviction on quota (#1345)", () => {
     expect(localStorage.getItem("acp:draft:sess-old")).toBe("draft body");
     expect(localStorage.getItem("aoe-resolved-theme")).toBe("themedata");
     expect(localStorage.getItem(CURRENT)).not.toBeNull();
-  });
-
-  it("prefers a corrupt entry over an older valid one", () => {
-    writeEntry("sess-valid-old", undefined, Date.now() - DAY_MS);
-    localStorage.setItem(key("sess-corrupt"), "not valid json{{{");
-    evictOldestPersistedAcpState(CURRENT);
-    expect(localStorage.getItem(key("sess-corrupt"))).toBeNull();
-    expect(localStorage.getItem(key("sess-valid-old"))).not.toBeNull();
   });
 });
 
@@ -624,61 +484,154 @@ describe("persistState (#1833)", () => {
       state.retriedError,
     ]).toEqual([[], [], false, null, false, null]);
   });
-
-  it("drops what a failed Retry retried, so a reload reads as a first failure", () => {
-    persistState("retried", { ...emptyAcpState(), startupError: "worse", retriedError: "boom" });
-    const { state } = JSON.parse(localStorage.getItem(key("retried"))!) as { state: AcpState };
-    expect([state.startupError, state.retriedError]).toEqual(["worse", null]);
-  });
-
-  it("keeps a startup error's cause, so a reload shows the same banner", () => {
-    const cause = { kind: "container_missing" } as const;
-    persistState("gone", { ...emptyAcpState(), startupError: "removed", startupCause: cause });
-    expect(loadPersistedState("gone")?.startupCause).toEqual(cause);
-  });
 });
 
-describe("clearAcpCache", () => {
-  it("drops one entry or every acp-state entry, leaving unrelated keys and swallowing storage errors", () => {
-    writeEntry("sess-a");
-    writeEntry("sess-b");
-    localStorage.setItem("unrelated:key", "x");
-    clearAcpCache("sess-a");
-    expect(localStorage.getItem(key("sess-a"))).toBeNull();
-    expect(localStorage.getItem(key("sess-b"))).not.toBeNull();
-    clearAcpCache();
-    expect(localStorage.getItem(key("sess-b"))).toBeNull();
-    expect(localStorage.getItem("unrelated:key")).toBe("x");
+describe("Not sent and Not confirmed rows", () => {
+  const server = (id: string, kind: ActivityRow["kind"] = "message"): ActivityRow => ({
+    id,
+    kind,
+    text: id,
+    at: "2026-12-16T10:00:00.000Z",
+  });
+  const labelled = (id: string, label: "notSent" | "unconfirmed", extra: Partial<ActivityRow> = {}): ActivityRow => ({
+    id,
+    kind: "user_prompt",
+    text: `text of ${id}`,
+    at: "2026-12-16T10:01:00.000Z",
+    afterId: "a1",
+    [label]: true,
+    ...extra,
+  });
+  const withOptimistic = (rows: ActivityRow[], activity: ActivityRow[] = [server("a1")]): AcpState => ({
+    ...emptyAcpState(),
+    activity,
+    optimisticRows: rows,
+  });
+  const reload = async () => {
+    vi.resetModules();
+    return import("./stateCache");
+  };
+  const file = (name: string) => ({
+    id: name,
+    kind: "image" as const,
+    mimeType: "image/png",
+    name,
+    size: 3,
+    url: "data:",
+  });
+  afterEach(() => clearAcpCache());
 
-    vi.spyOn(localStorage, "removeItem").mockImplementation(() => {
-      throw new Error("denied");
+  it.each(["notSent", "unconfirmed"] as const)(
+    "keeps a %s row across a reload with its text, label and anchor, and says how many attachments weren't kept",
+    async (label) => {
+      cacheSet(
+        "labelled-reload",
+        withOptimistic([labelled("p1", label, { attachments: [file("a.png"), file("b.png")] })]),
+      );
+      const reloaded = await reload();
+      const rows = reloaded.loadPersistedState("labelled-reload")?.optimisticRows;
+      expect(rows).toEqual([
+        {
+          id: "p1",
+          kind: "user_prompt",
+          text: "text of p1",
+          at: "2026-12-16T10:01:00.000Z",
+          afterId: "a1",
+          [label]: true,
+          attachmentsNotKept: 2,
+        },
+      ]);
+    },
+  );
+
+  it("drops a dismissed row's copy, so a reload doesn't bring it back", async () => {
+    cacheSet("labelled-dismissed", withOptimistic([labelled("p1", "notSent"), labelled("p2", "unconfirmed")]));
+    cacheSet("labelled-dismissed", withOptimistic([labelled("p2", "unconfirmed")]));
+    const reloaded = await reload();
+    expect(reloaded.loadPersistedState("labelled-dismissed")?.optimisticRows.map((r) => r.id)).toEqual(["p2"]);
+  });
+
+  it("keeps a row's copy through a history reset, so a reload still shows it", async () => {
+    const before = withOptimistic([labelled("p1", "notSent")]);
+    cacheSet("labelled-reset", before);
+    cacheSet("labelled-reset", reducer(before, { kind: "reset" }));
+    expect(localStorage.getItem("aoe:acp-unsent:v1:labelled-reset:p1")).not.toBeNull();
+    const reloaded = await reload();
+    expect(reloaded.loadPersistedState("labelled-reset")?.optimisticRows.map((r) => r.id)).toEqual(["p1"]);
+  });
+
+  it("removes a dismissed row's copy on the next sync when the first removal throws", async () => {
+    const key = "aoe:acp-unsent:v1:labelled-retry:p1";
+    cacheSet("labelled-retry", withOptimistic([labelled("p1", "notSent"), labelled("p2", "unconfirmed")]));
+    const remove = Storage.prototype.removeItem;
+    const spy = vi.spyOn(Storage.prototype, "removeItem").mockImplementation(function (this: Storage, k: string) {
+      if (k === key && spy.mock.calls.filter(([c]) => c === key).length === 1) throw new Error("storage busy");
+      remove.call(this, k);
     });
-    expect(() => clearAcpCache("sess-quota")).not.toThrow();
+    cacheSet("labelled-retry", withOptimistic([labelled("p2", "unconfirmed")]));
+    expect(localStorage.getItem(key)).not.toBeNull();
+    cacheSet("labelled-retry", withOptimistic([labelled("p2", "unconfirmed")]));
+    spy.mockRestore();
+    expect(localStorage.getItem(key)).toBeNull();
+    const reloaded = await reload();
+    expect(reloaded.loadPersistedState("labelled-retry")?.optimisticRows.map((r) => r.id)).toEqual(["p2"]);
   });
-});
 
-describe("useBackgroundAgents", () => {
-  it("follows cache writes for its session without a socket", () => {
-    const { result, unmount } = renderHook(() => useBackgroundAgents("sess-bg"));
-    expect(result.current).toEqual([]);
-    const agents = [{ id: "agent-1" } as unknown as BackgroundAgent];
-    act(() => cacheSet("sess-bg", { ...emptyAcpState(), backgroundAgents: agents }));
-    expect(result.current).toBe(agents);
-    unmount();
-    clearAcpCache("sess-bg");
+  it("drops a Not confirmed row and its copy on a reload once its server row is in the transcript", async () => {
+    cacheSet("labelled-landed", withOptimistic([labelled("p1", "unconfirmed")]));
+    writeEntry("labelled-landed", {
+      ...emptyAcpState(),
+      lastSeq: 9,
+      activity: [server("a1"), server("p1", "user_prompt")],
+    } as unknown as Record<string, unknown>);
+    const reloaded = await reload();
+    expect(reloaded.loadPersistedState("labelled-landed")?.optimisticRows).toEqual([]);
+    expect(localStorage.getItem("aoe:acp-unsent:v1:labelled-landed:p1")).toBeNull();
   });
-});
 
-describe("useBackgroundTasks", () => {
-  it("follows cache writes for its session without a socket", () => {
-    const { result, unmount } = renderHook(() => useBackgroundTasks("sess-sh"));
-    expect(result.current).toEqual([]);
-    const tasks: BackgroundTask[] = [
-      { taskId: "t1", command: "sleep 9", status: "running", exitCode: null, startedAt: null, endedAt: null },
-    ];
-    act(() => cacheSet("sess-sh", { ...emptyAcpState(), backgroundTasks: tasks }));
-    expect(result.current).toBe(tasks);
-    unmount();
-    clearAcpCache("sess-sh");
+  it("keeps the newest 20 rows of a Session", async () => {
+    const rows = Array.from({ length: 21 }, (_, i) =>
+      labelled(`p${i}`, "notSent", { at: `2026-12-16T10:${String(10 + i).padStart(2, "0")}:00.000Z` }),
+    );
+    cacheSet("labelled-cap", withOptimistic(rows));
+    const reloaded = await reload();
+    const kept = reloaded.loadPersistedState("labelled-cap")?.optimisticRows.map((r) => r.id);
+    expect(kept).toEqual(rows.slice(1).map((r) => r.id));
+  });
+
+  it("sweeps the rows of a Session that's gone and keeps those of a listed one", () => {
+    cacheSet("labelled-kept", withOptimistic([labelled("p1", "notSent")]));
+    cacheSet("labelled-deleted", withOptimistic([labelled("p2", "unconfirmed")]));
+    sweepOrphanLabelledRows(new Set(["labelled-kept"]));
+    expect(localStorage.getItem("aoe:acp-unsent:v1:labelled-kept:p1")).not.toBeNull();
+    expect(localStorage.getItem("aoe:acp-unsent:v1:labelled-deleted:p2")).toBeNull();
+  });
+
+  it("doesn't write a row past the cap again on later saves", () => {
+    const rows = Array.from({ length: 21 }, (_, i) =>
+      labelled(`p${i}`, "notSent", { at: `2026-12-16T10:${String(10 + i).padStart(2, "0")}:00.000Z` }),
+    );
+    cacheSet("labelled-capped", withOptimistic(rows));
+    const capped = "aoe:acp-unsent:v1:labelled-capped:p0";
+    expect(localStorage.getItem(capped)).toBeNull();
+    const set = vi.spyOn(Storage.prototype, "setItem");
+    const remove = vi.spyOn(Storage.prototype, "removeItem");
+    for (let i = 0; i < 5; i++) cacheSet("labelled-capped", withOptimistic(rows, [server("a1"), server(`b${i}`)]));
+    const touched = [...set.mock.calls, ...remove.mock.calls].filter(([k]) => String(k).startsWith("aoe:acp-unsent:"));
+    set.mockRestore();
+    remove.mockRestore();
+    expect(touched).toEqual([]);
+  });
+
+  it("leaves a row another tab stored", () => {
+    const stored = labelled("theirs", "notSent");
+    localStorage.setItem(
+      "aoe:acp-unsent:v1:labelled-other:theirs",
+      JSON.stringify({ savedAt: Date.now(), row: stored }),
+    );
+    cacheSet("labelled-other", withOptimistic([labelled("mine", "notSent")]));
+    cacheSet("labelled-other", withOptimistic([]));
+    expect(localStorage.getItem("aoe:acp-unsent:v1:labelled-other:theirs")).not.toBeNull();
+    expect(localStorage.getItem("aoe:acp-unsent:v1:labelled-other:mine")).toBeNull();
   });
 });

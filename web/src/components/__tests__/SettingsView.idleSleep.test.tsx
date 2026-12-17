@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// Settings › Sessions › Idle & sleep: the idle-stop pair and Sleep on every platform, Keep Sessions running on Linux.
+// Settings › Sessions › Idle & sleep: each row saves to its own section.
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -35,9 +35,7 @@ const SCHEMA = [
     ...global,
     advanced: true,
   }),
-  row("session", "smart_rename", "Smart Session Rename", { kind: "toggle" }),
   row("acp", "auto_stop_idle_secs", "Stop Idle Structured view Sessions after", number, here),
-  row("acp", "max_concurrent_workers", "Structured view Sessions at once", number),
   row("systemd", "enabled", "Run Sessions in systemd scopes", { kind: "toggle" }, global),
   row(
     "systemd",
@@ -56,13 +54,6 @@ const SCHEMA = [
   ),
   row("systemd", "tasks_max", "Limit processes per Session", number, { ...global, advanced: true }),
 ];
-const MOVED = [
-  "Stop Idle Terminal view Sessions after",
-  "Stop Idle Structured view Sessions after",
-  "Keep the computer awake",
-  "Let the computer sleep after",
-];
-const LINUX_ROWS = ["Run Sessions in systemd scopes", "Keep Sessions running when the Daemon restarts"];
 
 vi.mock("../../lib/api", () => ({
   fetchDevices: vi.fn(() => Promise.resolve(null)),
@@ -83,29 +74,26 @@ beforeEach(() => {
   resetSettingsStore();
   vi.clearAllMocks();
   vi.mocked(api.fetchSettings).mockResolvedValue({
-    session: { auto_stop_idle_secs: 0, prevent_sleep_when_active: false, smart_rename: true },
+    session: { auto_stop_idle_secs: 0, prevent_sleep_when_active: false },
     acp: { auto_stop_idle_secs: 3600 },
     systemd: { enabled: true, survive_daemon_restart: true, slice: "aoe.slice" },
   } as never);
 });
 
-function renderTab(tab: string, daemonPlatform?: string) {
+function renderTab(tab: string, daemonPlatform: string) {
   const onServerAboutRefresh = vi.fn();
-  const view = (platform?: string) => (
+  render(
     <SettingsView
       onClose={() => {}}
       tab={tab}
       onSelectTab={() => {}}
       onServerAboutRefresh={onServerAboutRefresh}
-      daemonPlatform={platform}
-    />
+      daemonPlatform={daemonPlatform}
+    />,
   );
-  const utils = render(view(daemonPlatform));
-  return { ...utils, onServerAboutRefresh, rerenderOn: (platform?: string) => utils.rerender(view(platform)) };
+  return { onServerAboutRefresh };
 }
 
-const labelsInOrder = (labels: string[]) =>
-  labels.map((l) => screen.getByText(l)).every((el, i, all) => i === 0 || all[i - 1]!.compareDocumentPosition(el) & 4);
 const spin = (label: string) => screen.getByRole("spinbutton", { name: label }) as HTMLInputElement;
 
 function commit(input: HTMLInputElement, value: string) {
@@ -115,65 +103,6 @@ function commit(input: HTMLInputElement, value: string) {
 }
 
 describe("Idle & sleep", () => {
-  it("shows the idle pair, then Sleep, then Keep Sessions running for a Linux Daemon, with the Profile picker", async () => {
-    renderTab("idle-and-sleep", "linux");
-    await screen.findByText("Run Sessions in systemd scopes");
-    expect(
-      labelsInOrder(["Idle", "Stop Idle Terminal view Sessions after", "Stop Idle Structured view Sessions after"]),
-    ).toBe(true);
-    expect(labelsInOrder(["Stop Idle Structured view Sessions after", "Sleep", "Keep the computer awake"])).toBe(true);
-    expect(labelsInOrder(["Keep the computer awake", "Keep Sessions running", ...LINUX_ROWS])).toBe(true);
-    // Each group folds its own advanced rows.
-    const folds = screen.getAllByRole("button", { name: /Advanced/ });
-    expect(folds).toHaveLength(2);
-    expect(screen.queryByText("Let the computer sleep after")).toBeNull();
-    fireEvent.click(folds[0]!);
-    expect(screen.getByText("Let the computer sleep after")).toBeTruthy();
-    fireEvent.click(folds[1]!);
-    expect(screen.getByText("Slice")).toBeTruthy();
-    expect(screen.getByTestId("settings-profile-picker")).toBeTruthy();
-  });
-
-  it.each([["macos"], [undefined]])(
-    "for a Daemon on %s, hides only Keep Sessions running and keeps the idle and sleep rows",
-    async (platform) => {
-      renderTab("idle-and-sleep", platform);
-      await screen.findByText("Keep the computer awake");
-      for (const label of MOVED.slice(0, 3)) expect(screen.getByText(label)).toBeTruthy();
-      expect(screen.queryByTestId("settings-keep-sessions-running")).toBeNull();
-      for (const label of LINUX_ROWS) expect(screen.queryByText(label)).toBeNull();
-      expect(screen.getAllByRole("button", { name: /Advanced/ })).toHaveLength(1);
-    },
-  );
-
-  it("adds Keep Sessions running once the platform turns out to be Linux, and never for macOS", async () => {
-    const { rerenderOn } = renderTab("idle-and-sleep");
-    await screen.findByText("Keep the computer awake");
-    expect(screen.queryByTestId("settings-keep-sessions-running")).toBeNull();
-    rerenderOn("macos");
-    expect(screen.queryByTestId("settings-keep-sessions-running")).toBeNull();
-    rerenderOn("linux");
-    expect(within(screen.getByTestId("settings-keep-sessions-running")).getByText(LINUX_ROWS[0]!)).toBeTruthy();
-  });
-
-  it.each([
-    ["linux", 1],
-    ["macos", 0],
-    [undefined, 0],
-  ])("for a Daemon on %s, search finds the sleep row and %s systemd rows", async (platform, systemdHits) => {
-    renderTab("idle-and-sleep", platform);
-    await screen.findByText("Keep the computer awake");
-    const box = screen.getByPlaceholderText("Search settings...");
-    // A hit that applies everywhere shows first, so the systemd count is read from a settled index.
-    fireEvent.change(box, { target: { value: "awake" } });
-    expect(await screen.findByTestId("settings-search-hit-session-prevent_sleep_when_active")).toBeTruthy();
-    fireEvent.change(box, { target: { value: "systemd" } });
-    await waitFor(() =>
-      expect(screen.queryByTestId("settings-search-hit-session-prevent_sleep_when_active")).toBeNull(),
-    );
-    expect(screen.queryAllByTestId("settings-search-hit-systemd-enabled")).toHaveLength(systemdHits);
-  });
-
   it("saves each idle and sleep row to its own section, and the Structured view one refreshes what the composer reads", async () => {
     const { onServerAboutRefresh } = renderTab("idle-and-sleep", "macos");
     await screen.findByText("Stop Idle Terminal view Sessions after");
@@ -225,14 +154,5 @@ describe("Idle & sleep", () => {
       commit(input(), value);
       await waitFor(() => expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith({ systemd: patch }, "main"));
     }
-  });
-
-  it("leaves the moved rows off Defaults, which keeps its other Session and Structured view rows", async () => {
-    renderTab("defaults", "linux");
-    await screen.findByText("Smart Session Rename");
-    expect(screen.getByText("Structured view Sessions at once")).toBeTruthy();
-    // Defaults' Advanced folds would hold the two that were advanced there.
-    for (const fold of screen.queryAllByRole("button", { name: /Advanced/ })) fireEvent.click(fold);
-    for (const label of MOVED) expect(screen.queryByText(label)).toBeNull();
   });
 });

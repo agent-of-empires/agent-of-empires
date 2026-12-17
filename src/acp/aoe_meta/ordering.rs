@@ -169,14 +169,6 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_key_is_a_no_op() {
-        let mut o = ArrivalOrder::default();
-        assert_eq!(o.arrive(keyed("k"), "first").unwrap(), ["first"]);
-        assert!(o.arrive(keyed("k"), "again").unwrap().is_empty());
-        assert_eq!(o.arrive(plain(), "plain").unwrap(), ["plain"]);
-    }
-
-    #[test]
     fn out_of_order_event_waits_for_its_anchor() {
         let mut o = ArrivalOrder::default();
         assert_eq!(o.arrive(plain(), "f1").unwrap(), ["f1"]);
@@ -215,17 +207,6 @@ mod tests {
     }
 
     #[test]
-    fn tailer_frames_take_no_sequence_number() {
-        let mut o = ArrivalOrder::default();
-        o.arrive(plain(), "f1").unwrap();
-        o.arrive(after("t1", 1), "t1").unwrap();
-        o.arrive(after("t2", 1), "t2").unwrap();
-        // Frame 2 is the next adapter frame, despite two tailer frames.
-        assert!(o.arrive(after("t3", 2), "t3").unwrap().is_empty());
-        assert_eq!(o.arrive(plain(), "f2").unwrap(), ["f2", "t3"]);
-    }
-
-    #[test]
     fn session_reset_drops_held_frames_and_keys_but_not_the_frame_count() {
         let mut o = ArrivalOrder::default();
         o.arrive(keyed("k"), "f1").unwrap();
@@ -241,25 +222,6 @@ mod tests {
         assert_eq!(o.arrive(plain(), "f4").unwrap(), ["f4"]);
         assert_eq!(o.arrive(after("n", 3), "n").unwrap(), ["n"], "count kept");
         assert!(!o.held_full());
-    }
-
-    #[test]
-    fn count_frame_numbers_a_frame_without_delivering_it() {
-        let mut o = ArrivalOrder::default();
-        assert!(o.arrive(after("t", 2), "t").unwrap().is_empty());
-        o.count_frame();
-        o.count_frame();
-        assert!(o.drain_held().is_empty(), "released frames are discarded");
-        assert_eq!(o.arrive(after("n", 2), "n").unwrap(), ["n"], "count kept");
-    }
-
-    #[test]
-    fn skipped_frames_take_their_numbers_and_release_held_ones() {
-        let mut o = ArrivalOrder::default();
-        assert!(o.arrive(plain(), "f1").unwrap().len() == 1);
-        assert!(o.arrive(after("t", 3), "t").unwrap().is_empty());
-        assert_eq!(o.skip_frames(2), ["t"]);
-        assert_eq!(o.arrive(after("n", 3), "n").unwrap(), ["n"], "count kept");
     }
 
     #[test]

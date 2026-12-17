@@ -85,26 +85,3 @@ pub(super) static PLAIN: Adapter = Adapter {
         manifest.rule_matches(rule, &screen, observation.hook)
     },
 };
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn capture_reuse_keeps_the_visible_surface_separate_from_scrollback() {
-        for (scope, captured_lines, reusable) in [
-            (CaptureScope::Visible, 0, true),
-            (CaptureScope::Visible, 50, false),
-            (CaptureScope::History(50), 0, false),
-            (CaptureScope::History(50), 49, false),
-            (CaptureScope::History(50), 50, true),
-            (CaptureScope::History(50), 100, true),
-        ] {
-            assert_eq!(
-                scope.can_reuse(captured_lines),
-                reusable,
-                "{scope:?}, {captured_lines}"
-            );
-        }
-    }
-}

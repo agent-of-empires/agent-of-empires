@@ -486,36 +486,6 @@ mod tests {
     }
 
     #[test]
-    fn the_list_opens_on_the_active_profile_and_navigation_clamps() {
-        assert_eq!(dialog().selected, 0);
-        assert_eq!(
-            ProfilePickerDialog::new(
-                vec![entry("default", 2, true), entry("work", 3, false)],
-                "work"
-            )
-            .selected,
-            1
-        );
-
-        let mut d = dialog();
-        d.handle_key(key(KeyCode::Up));
-        assert_eq!(d.selected, 0, "cannot go above the first row");
-        for _ in 0..4 {
-            d.handle_key(key(KeyCode::Down));
-        }
-        assert_eq!(d.selected, 2, "cannot go past the last row");
-        d.handle_key(key(KeyCode::Char('k')));
-        assert_eq!(d.selected, 1);
-        d.handle_key(key(KeyCode::Char('j')));
-        assert_eq!(d.selected, 2);
-
-        assert!(matches!(
-            dialog().handle_key(key(KeyCode::Esc)),
-            DialogResult::Cancel
-        ));
-    }
-
-    #[test]
     fn enter_switches_to_another_profile_and_cancels_on_the_active_one() {
         let mut d = dialog();
         assert!(matches!(

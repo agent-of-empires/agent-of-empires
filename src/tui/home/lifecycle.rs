@@ -281,6 +281,7 @@ impl HomeView {
             bundled_ready: false,
             detection: crate::acp::quickstart::Detection::default(),
             plugin_ui: crate::tui::plugin_ui_poller::PluginUiState::default(),
+            suggestion_provider_names: HashMap::new(),
             show_diagnostics: resolved.session.show_diagnostics_pane,
             show_shortcut_bar: resolved.session.show_shortcut_bar,
             preview_link_prefixes: resolved.session.preview_link_prefixes.clone(),

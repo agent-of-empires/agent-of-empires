@@ -1,4 +1,4 @@
-import { Fragment, useId, useState } from "react";
+import { Fragment, useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import {
   Archive,
   ArrowLeftRight,
@@ -190,6 +190,7 @@ export function SingleRowMenuItems({
   actions: a,
   extraItems,
   onClose,
+  menuRef,
 }: {
   model: RowModel;
   readOnly?: boolean;
@@ -199,6 +200,8 @@ export function SingleRowMenuItems({
   extraItems?: React.ReactNode;
   /** Closes the menu after a link item is picked. */
   onClose?: () => void;
+  /** The open menu, for restoring focus when a focused record link unmounts. */
+  menuRef?: RefObject<HTMLDivElement | null>;
 }) {
   const [moreOpen, setMoreOpen] = useState(false);
   const moreId = useId();
@@ -207,6 +210,21 @@ export function SingleRowMenuItems({
   const recordLinks = sessionRecordLinks(pluginEntries, model.firstSession?.id).filter(
     (link) => link.url !== model.sourceLink?.url,
   );
+  const recordRefs = useRef(new Map<string, HTMLAnchorElement>());
+  const focusedRecord = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    const key = focusedRecord.current;
+    if (!key) return;
+    if (recordRefs.current.get(key)?.isConnected) return;
+    focusedRecord.current = null;
+    const active = document.activeElement;
+    if (active && active !== document.body && active.isConnected) return;
+    const root = menuRef?.current;
+    const target =
+      root?.querySelector<HTMLElement>('[data-testid="sidebar-context-menu-open-link"]') ??
+      root?.querySelector<HTMLElement>('[role="menuitem"]:not([aria-disabled="true"]), button:not([disabled])');
+    target?.focus({ preventScroll: true });
+  });
   const { actionTargets: t } = model;
   const write = !readOnly;
   // A targeted item shows only when some sibling is a target and it can `run`, which by default needs write access.
@@ -388,10 +406,18 @@ export function SingleRowMenuItems({
             return (
               <a
                 key={`open-record-${link.key}`}
+                ref={(el) => {
+                  if (el) recordRefs.current.set(link.key, el);
+                  else recordRefs.current.delete(link.key);
+                }}
                 role="menuitem"
                 data-testid="sidebar-context-menu-open-link"
                 className={MENU_ITEM}
                 {...linkProps}
+                onFocus={() => (focusedRecord.current = link.key)}
+                onBlur={() => {
+                  if (focusedRecord.current === link.key) focusedRecord.current = null;
+                }}
                 onClick={(e) => {
                   linkProps.onClick(e);
                   onClose?.();

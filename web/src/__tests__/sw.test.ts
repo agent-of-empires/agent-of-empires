@@ -103,6 +103,17 @@ describe("service worker push handler (#2491)", () => {
     expect(postMessage).toHaveBeenCalledTimes(shows ? 0 : 1);
   });
 
+  it.each<[string, unknown, boolean]>([
+    ["an Apple subscription", { endpoint: "https://web.push.apple.com/QGuQ" }, true],
+    ["an FCM subscription", { endpoint: "https://fcm.googleapis.com/fcm/send/x" }, false],
+  ])("lets the system open the link itself only on %s", async (_label, sub, opens) => {
+    const { handlers, showNotification, getSubscription } = loadSw();
+    getSubscription.mockResolvedValue(sub);
+    const url = "https://aoe.test/plugins/acme.desks/desk?link=c-1";
+    await dispatchPush(handlers, { title: "Ship it?", url, tag: "plugin:acme.desks:c-1", seq: 1 });
+    expect(showNotification.mock.calls[0][1].navigate).toBe(opens ? url : undefined);
+  });
+
   it("closes only notifications older than the clear's seq, for the cleared tag alone", async () => {
     const { handlers, showNotification, getNotifications, matchAll } = loadSw();
     const closes = [vi.fn(), vi.fn(), vi.fn()];
@@ -241,6 +252,23 @@ describe("service worker notification click with focus-mode windows", () => {
 
     matchAll.mockResolvedValue([]);
     await click(handlers, options.data.url);
+    expect(openWindow).toHaveBeenCalledWith(url);
+  });
+
+  it("passes over a window that cannot be navigated, and opens a new one when none is left", async () => {
+    const { handlers, matchAll, openWindow } = loadSw();
+    const url = "https://aoe.test/plugins/acme.desks/desk?link=c-1";
+    const starting = client("/");
+    starting.navigate.mockRejectedValue(new TypeError("navigate failed"));
+    const other = client("/session/s1");
+    matchAll.mockResolvedValue([starting, other]);
+    await click(handlers, url);
+    expect(other.navigate).toHaveBeenCalledWith(url);
+    expect(other.focus).toHaveBeenCalled();
+    expect(openWindow).not.toHaveBeenCalled();
+
+    matchAll.mockResolvedValue([starting]);
+    await click(handlers, url);
     expect(openWindow).toHaveBeenCalledWith(url);
   });
 });
