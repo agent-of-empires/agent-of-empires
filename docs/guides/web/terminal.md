@@ -79,4 +79,4 @@ The phone renders the same live view, tuned for touch:
 
 A "Back to live" pill appears while you are scrolled up; tapping it (or scrolling to the bottom) returns to the live tail. The pane stays mounted while you switch views so the connection and scroll position survive.
 
-Add `?livedebug=1` to the dashboard URL to overlay frame rate, arrival-to-paint latency, and the share of updates that arrived as row patches.
+The terminal debug overlay shows frame rate, arrival-to-paint latency, the share of updates that arrived as row patches, the viewport geometry and an input event trace. Turn it on for one device in Settings > Logs > Terminal debug overlay, which an installed app needs since it has no address bar, or add `?livedebug=1` to the dashboard URL for one page load.

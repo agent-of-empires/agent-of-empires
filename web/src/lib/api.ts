@@ -1010,6 +1010,7 @@ export interface PluginAgentKey {
 export interface PluginAgentLaunch {
   aliases?: string[];
   oneshot_flag?: string;
+  oneshot_flag_takes_prompt?: boolean;
   instruction_flag?: string;
   model_flag?: string;
   yolo?: { kind: "flag"; flag: string } | { kind: "always" } | { kind: "env"; key: string; value: string };
@@ -1357,7 +1358,7 @@ export interface PluginPage {
   deep_link?: boolean;
   /** Where a wide screen lists the page. Absent on older daemons, which list every page in the header. */
   placement?: "header" | "sidebar";
-  /** The page offers split view, showing the session it opens below itself. Absent on older daemons. */
+  /** The page's `openSession` opens a split view with that session. Absent on older daemons. */
   split_view?: boolean;
 }
 

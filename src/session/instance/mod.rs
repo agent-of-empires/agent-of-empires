@@ -373,6 +373,12 @@ impl PendingInitialTurn {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CaptureSpan {
+    base: u64,
+    through: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct FailedPurge {
     lifecycle_generation: u64,
@@ -955,6 +961,9 @@ pub struct Instance {
     /// update lifecycle-owned fields only when they are at least this recent.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub(crate) lifecycle_generation: u64,
+    /// Only authoritative when the span ends at the current lifecycle generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) capture_span: Option<CaptureSpan>,
 
     /// Session ids this row used under a *previous* `tool`, keyed by that
     /// tool's name, so an engine swap back (`claude` -> `pi` -> `claude`)
@@ -1130,7 +1139,8 @@ pub struct Instance {
     pub acp_session_id: Option<String>,
 
     /// Set when this session was imported from an existing Claude Code
-    /// session on disk. While true, the next structured spawn seeds the
+    /// session on disk, or switched to Structured view with its terminal
+    /// conversation. While true, the next structured spawn seeds the
     /// event store from the agent's `session/load` history replay (instead
     /// of suppressing it like a normal reattach does) so the imported
     /// transcript renders. Cleared once the load completes and the history

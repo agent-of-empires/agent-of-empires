@@ -80,6 +80,7 @@ impl Instance {
             sandbox_launch: None,
             omp_capture_generation: None,
             lifecycle_generation: 0,
+            capture_span: None,
             resume_probe_failed_sid: None,
             resume_intent: ResumeIntent::Default,
             force_fresh_next_launch: false,
@@ -1128,6 +1129,27 @@ impl Instance {
             pin.exported_default_store = Some(explicit);
         }
         Some(pin)
+    }
+
+    /// Whether Claude's transcript for `sid` is where this session's agent reads it; `None`
+    /// when that can't be told.
+    pub(crate) fn claude_transcript_on_disk(&self, sid: &str) -> Option<bool> {
+        if self.is_sandboxed() {
+            return crate::session::capture::claude_transcript_lookup_in(
+                &self.sandbox_capture_store_dir()?,
+                &self.container_workdir(),
+                sid,
+            );
+        }
+        let pin = self.selected_claude_store_pin();
+        crate::session::capture::claude_host_transcript_lookup(
+            &self.project_path,
+            sid,
+            &self.resolved_host_environment(),
+            pin.as_ref()
+                .map(|pin| pin.store.as_path())
+                .or(self.declared_agent_config_dir_for(&self.tool).as_deref()),
+        )
     }
 
     /// Attest the store route an observed launch applied onto both bindings

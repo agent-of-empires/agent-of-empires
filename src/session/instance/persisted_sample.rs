@@ -148,7 +148,8 @@ pub(crate) fn instance() -> Value {
             "forced": true,
         },
         "pre_trash_project_path": "/before",
-        "lifecycle_reservation": {"op": "launch", "generation": 5_000_000_000_u64, "at": when},
+        "lifecycle_reservation": {"op": "capture", "generation": 5_000_000_000_u64, "at": when},
+        "capture_span": {"base": 4_999_999_999_u64, "through": 5_000_000_000_u64},
         "terminal_handoff": terminal_handoff,
         "plugin_meta": {"aoe.web": {"key": "value"}},
         "created_by_plugin": "aoe.web",
@@ -184,6 +185,7 @@ pub(crate) fn instance() -> Value {
         "acp_mode_id": "plan",
         "scratch": true,
         "created_without_setup": true,
+        "default_instructions_sent": true,
         "worktree_info": {
             "branch": "b",
             "main_repo_path": "/repo",

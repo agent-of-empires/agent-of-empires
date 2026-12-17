@@ -667,7 +667,7 @@ pub struct UiContribution {
     /// `page` only: where the dashboard lists the page, and how the open page is framed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<PagePlacement>,
-    /// `page` only: the page can show the session it opens in a pane below itself.
+    /// `page` only: the page can show the session it opens in a split pane.
     #[serde(default, skip_serializing_if = "is_false")]
     pub split_view: bool,
     /// `pane` only: the worker pushes a stub and renders the content on `ui.pane.render`.
@@ -2453,6 +2453,20 @@ impl PluginManifest {
                 );
             }
             if let Some(launch) = integration.launch.as_ref() {
+                if launch.oneshot_flag_takes_prompt {
+                    check(
+                        self.api_version >= 48,
+                        format!(
+                            "agent_integrations[{i}].launch.oneshot_flag_takes_prompt requires api_version >= 48"
+                        ),
+                    );
+                    check(
+                        launch.oneshot_flag.is_some(),
+                        format!(
+                            "agent_integrations[{i}].launch.oneshot_flag_takes_prompt requires oneshot_flag"
+                        ),
+                    );
+                }
                 check(
                     launch.ready_markers.is_empty() || self.api_version >= 31,
                     format!(
@@ -2707,6 +2721,15 @@ impl PluginManifest {
                     .iter()
                     .any(|c| c.as_str() == "session.transcript.read"),
                 "the session.transcript.read capability requires api_version >= 32".into(),
+            );
+        }
+        if self.api_version < 47 {
+            check(
+                !self
+                    .capabilities
+                    .iter()
+                    .any(|c| c.as_str() == "session.transcript.provide"),
+                "the session.transcript.provide capability requires api_version >= 47".into(),
             );
         }
         if self.api_version < 20 {

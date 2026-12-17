@@ -88,6 +88,7 @@ fn apply_drained_lifecycle_if_unchanged(
         && live.lifecycle_generation == baseline_generation
     {
         live.lifecycle_generation = drained.lifecycle_generation;
+        live.capture_span = drained.capture_span;
         live.lifecycle_reservation = drained.lifecycle_reservation.clone();
     }
 }

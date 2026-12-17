@@ -9,6 +9,7 @@ import { hasPendingTrash, trashRecoveryTarget } from "../../lib/trashActions";
 import type { TrashRecoveryTarget } from "../../lib/trashActions";
 import { MENU } from "../../lib/surfaces";
 import { ContextMenu, MenuItem } from "../ContextMenu";
+import { CornerCount } from "../CornerCount";
 import { EmptyTrashConfirm } from "../EmptyTrashConfirm";
 import { useContextMenu } from "../useContextMenu";
 import { useOutsideDismiss } from "../useOutsideDismiss";
@@ -129,15 +130,7 @@ export function TrashMenu({
       >
         <span className="relative">
           <Trash2 className="h-4 w-4" />
-          {count > 0 && (
-            <span
-              data-testid="sidebar-trash-count"
-              aria-hidden="true"
-              className="pointer-events-none absolute -top-1.5 -right-2.5 min-w-[1rem] rounded-full border border-surface-600 bg-surface-800 px-1 text-[10px] md:text-meta font-semibold leading-[0.875rem] tabular-nums text-text-secondary text-center"
-            >
-              {count > 99 ? "99+" : count}
-            </span>
-          )}
+          <CornerCount count={count} testId="sidebar-trash-count" />
         </span>
       </button>
       {open &&

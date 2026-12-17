@@ -477,20 +477,22 @@ impl Instance {
         });
         let released = storage.update(|instances, _groups| {
             let Some(stored) = instances.iter_mut().find(|instance| instance.id == self.id) else {
-                return Ok(false);
+                return Ok(None);
             };
             Ok(stored
-                .release_lifecycle_reservation_if_owned(LifecycleOperation::Capture, generation))
+                .release_lifecycle_reservation_if_owned(LifecycleOperation::Capture, generation)
+                .then_some(stored.capture_span))
         });
-        if !matches!(released, Ok(true)) {
+        let Ok(Some(capture_span)) = released else {
             tracing::warn!(
                 target: "session.sync",
                 instance = %self.id,
                 "self-heal capture lost its lifecycle reservation before release",
             );
             return;
-        }
+        };
         self.lifecycle_generation = generation;
+        self.capture_span = capture_span;
         self.lifecycle_reservation = None;
         if let Some(commit) = commit.filter(|commit| commit.outcome == SidWrite::Applied) {
             if let Some(observation) = captured {

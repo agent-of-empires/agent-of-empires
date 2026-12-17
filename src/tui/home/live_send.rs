@@ -8,8 +8,8 @@
 //! encoded to raw terminal bytes and written into the pane socket, bypassing tmux's key
 //! translation, so the encoder honors the pane's DECCKM itself. That is the default:
 //! ordinary batches use the live input channel as their single writer. A batch containing
-//! `Paste` sets `force_tmux` for the entire batch, including other keys, to preserve ordering
-//! through tmux instead of mixing socket writes with `send-keys` on one pty input stream.
+//! `Paste` uses tmux for the entire batch to preserve ordering. Recovery captures and
+//! sends through tmux by pane ID: the session's VT channel may belong to another pane.
 //!
 //! Otherwise each action forks `tmux send-keys`: plain characters literally, every other
 //! key by tmux key name with `C-` / `M-` prefixes. That covers tmux older than 3.8 (where
@@ -494,10 +494,30 @@ pub(super) enum WorkerMsg {
     Resize { cols: u16, rows: u16 },
 }
 
+struct PinnedAgentPane {
+    identity: std::sync::Arc<crate::daemon::AgentPaneIdentity>,
+    lost: std::sync::atomic::AtomicBool,
+}
+
+impl PinnedAgentPane {
+    /// Retry a missed heartbeat once before notifying the UI. This does not authorize input.
+    fn confirm_loss(
+        &self,
+        mut probe: impl FnMut(&crate::daemon::AgentPaneIdentity) -> bool,
+    ) -> bool {
+        if probe(&self.identity) || probe(&self.identity) {
+            return false;
+        }
+        self.lost.store(true, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+}
+
 /// Coalesced one-shot tmux dispatcher. The grant lease is checked before
 /// acquiring size ownership and before each fork, including queued work.
 pub(in crate::tui) struct LiveSendWorker {
     tx: Sender<WorkerMsg>,
+    pinned_pane: Option<std::sync::Arc<PinnedAgentPane>>,
     /// Set (sticky) by the worker when the size-owner lock is seen held by another
     /// surface. The UI loop polls it and exits live mode; the worker never steals back
     /// after entry, so a web "take over" wins instead of ping-ponging.
@@ -514,14 +534,26 @@ impl LiveSendWorker {
         tmux_name: String,
         capture_wake: Option<LiveCaptureWake>,
         lease: crate::tui::session_feed::NativeLease,
+        pinned_pane: Option<crate::daemon::AgentPaneIdentity>,
     ) -> Self {
         let (tx, rx) = channel::<WorkerMsg>();
         let lock_lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_lock_lost = std::sync::Arc::clone(&lock_lost);
         let resize_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_resize_failed = std::sync::Arc::clone(&resize_failed);
+        let pinned_pane = pinned_pane.map(|identity| {
+            std::sync::Arc::new(PinnedAgentPane {
+                identity: std::sync::Arc::new(identity),
+                lost: std::sync::atomic::AtomicBool::new(false),
+            })
+        });
+        let input_pane = pinned_pane.clone();
 
         std::thread::spawn(move || {
+            let mut pinned_sizing = input_pane.as_ref().map(|pane| PinnedWindowSizing {
+                pane: &pane.identity,
+                resized_windows: Vec::new(),
+            });
             use std::sync::atomic::Ordering;
             use std::sync::mpsc::RecvTimeoutError;
 
@@ -541,7 +573,14 @@ impl LiveSendWorker {
                 return;
             }
             let session = crate::tmux::Session::from_name(&tmux_name);
-            let mut input_pane = capture_input_pane(&tmux_name).ok();
+            let observe = || {
+                match input_pane.as_ref() {
+                    Some(pin) => session.observe_input_pane(&pin.identity.pane_id),
+                    None => capture_input_pane(&tmux_name),
+                }
+                .ok()
+            };
+            let mut observed = observe();
             // Entry is explicit user intent, so it forces the lock even over a live
             // holder. False means the session is missing or broken at entry, or another
             // surface won the confirm-read race; the retry on the next resize batch tells
@@ -566,7 +605,11 @@ impl LiveSendWorker {
                         .is_ok_and(|current| current == *pane)
                 });
                 if lost {
-                    thread_lock_lost.store(true, Ordering::Relaxed);
+                    if let Some(pin) = &input_pane {
+                        pin.lost.store(true, Ordering::Relaxed);
+                    } else {
+                        thread_lock_lost.store(true, Ordering::Relaxed);
+                    }
                 }
                 lost
             };
@@ -581,6 +624,7 @@ impl LiveSendWorker {
             // ownership is re-asserted at most once per heartbeat. Resize batches keep the
             // steal-before-dispatch ordering, since geometry must not race another grid.
             let mut last_owner_maintenance = std::time::Instant::now();
+            let mut last_pin_check = last_owner_maintenance;
             // The sender may be revoked while a batch is queued.
             // The dispatch path checks again before every fork.
             loop {
@@ -593,14 +637,14 @@ impl LiveSendWorker {
                         while let Ok(msg) = rx.try_recv() {
                             batch.push(msg);
                         }
-                        if input_pane.is_none() {
-                            input_pane = capture_input_pane(&tmux_name).ok();
+                        if observed.is_none() {
+                            observed = observe();
                             batch.retain(|msg| matches!(msg, WorkerMsg::Resize { .. }));
                         }
                         // Size ownership only gates resize. Input stays tied to the pane.
                         let mut resize_unverified = false;
                         if batch_needs_owner_first(&batch) {
-                            if target_lost(input_pane.as_ref()) {
+                            if target_lost(observed.as_ref()) {
                                 break;
                             }
                             if !owned {
@@ -639,11 +683,12 @@ impl LiveSendWorker {
                         }
                         if !batch.is_empty() {
                             match dispatch_batch(
-                                &tmux_name,
+                                &session,
                                 &owner_id,
                                 batch,
                                 &lease,
-                                input_pane.as_ref(),
+                                observed.as_ref(),
+                                pinned_sizing.as_mut(),
                             ) {
                                 ResizeDispatchResult::Failed => {
                                     owned = false;
@@ -653,7 +698,11 @@ impl LiveSendWorker {
                                     thread_resize_failed.store(false, Ordering::Relaxed);
                                 }
                                 ResizeDispatchResult::TargetLost => {
-                                    thread_lock_lost.store(true, Ordering::Relaxed);
+                                    if let Some(pin) = &input_pane {
+                                        pin.lost.store(true, Ordering::Relaxed);
+                                    } else {
+                                        thread_lock_lost.store(true, Ordering::Relaxed);
+                                    }
                                     break;
                                 }
                                 ResizeDispatchResult::None => {}
@@ -664,7 +713,7 @@ impl LiveSendWorker {
                         }
 
                         if last_owner_maintenance.elapsed() >= crate::tmux::SIZE_OWNER_HEARTBEAT {
-                            if target_lost(input_pane.as_ref()) {
+                            if target_lost(observed.as_ref()) {
                                 break;
                             }
                             if maintain(owned) {
@@ -676,7 +725,7 @@ impl LiveSendWorker {
                         // Idle heartbeat: a failed refresh here is usually the earliest
                         // takeover signal (the web steals while the desktop sits idle), so
                         // `maintain` flags it and the UI exits without waiting for input.
-                        if target_lost(input_pane.as_ref()) {
+                        if target_lost(observed.as_ref()) {
                             break;
                         }
                         if maintain(owned) {
@@ -685,14 +734,55 @@ impl LiveSendWorker {
                     }
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
+                // Detect a replaced foreground process even when nobody types.
+                if let Some(pane) = &input_pane {
+                    if last_pin_check.elapsed() >= crate::tmux::SIZE_OWNER_HEARTBEAT {
+                        if pane.confirm_loss(|identity| {
+                            let deadline = crate::tmux::TmuxCommandDeadline::new();
+                            session
+                                .matches_agent_pane(identity, &deadline)
+                                .unwrap_or(false)
+                        }) {
+                            break;
+                        }
+                        last_pin_check = std::time::Instant::now();
+                    }
+                }
             }
-            session.release_size_owner(&owner_id);
+            if let Some(sizing) = pinned_sizing {
+                if thread_lock_lost.load(Ordering::Relaxed) {
+                    // The successor owns its own window, but a moved pinned
+                    // window would stay manual otherwise.
+                    session.restore_automatic_size_except(&sizing.resized_windows);
+                } else {
+                    session.release_size_owner_for_windows(&owner_id, &sizing.resized_windows);
+                }
+            } else {
+                session.release_size_owner(&owner_id);
+            }
         });
         Self {
             tx,
+            pinned_pane,
             lock_lost,
             resize_failed,
         }
+    }
+
+    pub(super) fn pinned_pane(&self) -> Option<&str> {
+        self.pinned_identity().map(|pane| pane.pane_id.as_str())
+    }
+
+    pub(super) fn pinned_identity(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::daemon::AgentPaneIdentity>> {
+        self.pinned_pane.as_ref().map(|pane| &pane.identity)
+    }
+
+    pub(super) fn pinned_pane_lost(&self) -> bool {
+        self.pinned_pane
+            .as_ref()
+            .is_some_and(|pane| pane.lost.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// Whether this worker lost its pane or size ownership. The UI exits live mode.
@@ -994,16 +1084,30 @@ struct ClipboardFrame {
     text: String,
 }
 
-/// Whether the worker must reset target-scoped dedup and transport state. Generation is
-/// part of the identity: A -> B -> A can happen between cycles, leaving the name unchanged
-/// but the mailbox cleared.
-fn capture_target_changed(
-    last_name: &str,
-    last_generation: u64,
-    name: &str,
+/// An immutable capture destination. A recovered agent uses only its receipt pane;
+/// a normal preview can follow the session's VT channel or composite its window.
+#[derive(Default)]
+struct CaptureTarget {
+    session: String,
+    pane: Option<std::sync::Arc<crate::daemon::AgentPaneIdentity>>,
     generation: u64,
-) -> bool {
-    last_name != name || last_generation != generation
+}
+
+impl CaptureTarget {
+    fn key(&self) -> &str {
+        self.pane
+            .as_ref()
+            .map_or(&self.session, |pane| &pane.pane_id)
+    }
+}
+
+// The lock holds one immutable snapshot, replaced as a whole. Even after an unwind
+// it contains a complete destination; recovering it avoids a panic or a busy retry.
+fn lock_capture_target(
+    cell: &std::sync::Mutex<std::sync::Arc<CaptureTarget>>,
+) -> std::sync::MutexGuard<'_, std::sync::Arc<CaptureTarget>> {
+    cell.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn frame_needs_publish(
@@ -1029,28 +1133,18 @@ pub(in crate::tui) struct LiveCaptureWorker {
     /// Lines the render loop wants captured (height + scrollback + buffer). `0` means not
     /// set yet and the worker captures nothing; `capture_lines_for` never yields 0.
     capture_lines: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    /// tmux session name being captured, swapped in place by `set_target` when the
-    /// displayed pane changes, so one thread serves every view. Empty means idle.
-    target: std::sync::Arc<std::sync::Mutex<String>>,
+    target: std::sync::Arc<CaptureTarget>,
+    thread_target: std::sync::Arc<std::sync::Mutex<std::sync::Arc<CaptureTarget>>>,
     /// Single-slot mailbox holding the newest unconsumed [`CaptureFrame`]. A new frame
     /// overwrites an unconsumed one, since the render only wants the latest, so it cannot
     /// grow unbounded if the render thread stalls.
     latest: std::sync::Arc<std::sync::Mutex<Option<CaptureFrame>>>,
-    /// Bumped on every `set_target` change. Frames carry the value read at capture time
-    /// and consumers drop mismatches, so bytes captured mid-switch never land under a new
-    /// view.
-    generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Sleep between captures, in ms. Adaptive: fast under live-send, idle
     /// otherwise. Read by the worker thread each cycle.
     interval_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    /// Whether live-send is attached to this worker's pane. A failed capture means
-    /// opposite things on the two sides: outside live mode it surfaces as an empty frame,
-    /// during live-send the #1501 kill switch preserves the last-good frame.
+    /// An ordinary live agent preview preserves its last frame on transient tmux failures.
     live: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// Whether an empty capture is forwarded (clearing stale preview text) or dropped
-    /// (the #1501 kill switch). Terminal / container panes forward so a cleared shell
-    /// stops showing stale output; agent / tool panes preserve. Set per target by
-    /// `set_forward_empty`.
+    /// Shell previews forward empty captures even in live mode.
     forward_empty: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Interrupts the inter-capture wait so a cadence or target change takes effect at
     /// once; without it, entering live-send mid-idle-sleep would lag the first fast
@@ -1238,15 +1332,15 @@ fn capture_composited_over_grid(
 /// The default capture transport: one `capture-pane` fork that folds in the
 /// cursor probe. Shared by the worker's non-VT path on all platforms.
 fn capture_via_tmux(
-    name: &str,
+    target: &CaptureTarget,
     lines: usize,
     forward_empty: bool,
     deadline: &crate::tmux::TmuxCommandDeadline,
 ) -> (Option<String>, Option<crate::tmux::PaneCursor>) {
-    let session = crate::tmux::Session::from_name(name);
-    match session.capture_pane_with_cursor_with_deadline(lines, deadline) {
+    let session = crate::tmux::Session::from_name(&target.session);
+    match session.capture_pane_with_cursor_with_deadline(lines, target.pane.as_deref(), deadline) {
         Ok((content, cur)) => (Some(content), cur),
-        Err(_) if forward_empty => (Some(String::new()), None),
+        Err(_) if forward_empty && target.pane.is_none() => (Some(String::new()), None),
         Err(_) => (None, None),
     }
 }
@@ -1314,7 +1408,8 @@ impl LiveCaptureWorker {
         use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
         use std::sync::{Arc, Condvar, Mutex};
         let capture_lines = Arc::new(AtomicUsize::new(0));
-        let target: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let target = Arc::new(CaptureTarget::default());
+        let thread_target = Arc::new(Mutex::new(target.clone()));
         let latest: Arc<Mutex<Option<CaptureFrame>>> = Arc::new(Mutex::new(None));
         let interval_ms = Arc::new(AtomicU64::new(LIVE_CAPTURE_INTERVAL_IDLE_MS));
         let live = Arc::new(AtomicBool::new(false));
@@ -1322,7 +1417,6 @@ impl LiveCaptureWorker {
         let nudge: CaptureWake = Arc::new((Mutex::new(0), Condvar::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let clipboard: Arc<Mutex<Option<ClipboardFrame>>> = Arc::new(Mutex::new(None));
-        let generation = Arc::new(AtomicU64::new(0));
         // Spawned enabled; the render reconcile pushes the real `[tmux] vt_live` value
         // right after spawn and on every config refresh, so the worker never reads config.
         let vt_enabled = Arc::new(AtomicBool::new(true));
@@ -1333,15 +1427,14 @@ impl LiveCaptureWorker {
         let cycles = Arc::new(AtomicU64::new(0));
         let cycles_cell = cycles.clone();
         let lines_cell = capture_lines.clone();
-        let target_cell = target.clone();
         let slot = latest.clone();
+        let target_cell = thread_target.clone();
         let interval_cell = interval_ms.clone();
         let live_cell = live.clone();
         let forward_empty_cell = forward_empty.clone();
         let nudge_thread = nudge.clone();
         let stop_flag = stop.clone();
         let clipboard_cell = clipboard.clone();
-        let generation_cell = generation.clone();
         #[cfg(unix)]
         let vt_enabled_cell = vt_enabled.clone();
         #[cfg(unix)]
@@ -1349,7 +1442,6 @@ impl LiveCaptureWorker {
         #[cfg(unix)]
         let clipboard_capture_enabled_cell = clipboard_capture_enabled.clone();
         let thread = std::thread::spawn(move || {
-            let mut last_target = String::new();
             let mut last_generation = 0;
             let mut observed_wake = 0;
 
@@ -1421,13 +1513,10 @@ impl LiveCaptureWorker {
             while !stop_flag.load(Ordering::Relaxed) {
                 cycles_cell.fetch_add(1, Ordering::Relaxed);
                 let lines = lines_cell.load(Ordering::Relaxed);
-                // Read the target without holding the lock across the fork:
-                // `set_target` must never wait on a `capture-pane`.
-                let name = target_cell
-                    .lock()
-                    .ok()
-                    .map(|g| g.clone())
-                    .unwrap_or_default();
+                // Snapshot the destination and generation together, never locking across tmux.
+                let target = lock_capture_target(&target_cell).clone();
+                let name = target.session.as_str();
+                let pinned = target.pane.is_some();
                 // How long a change deferred this iteration must wait before re-checking
                 // (the sooner of the publish-floor and debounce remainders). `Some` shrinks
                 // the wait below so the held frame goes out as its blockers reopen.
@@ -1435,7 +1524,7 @@ impl LiveCaptureWorker {
                 // The generation this cycle's frames belong to, read once per cycle so a
                 // mid-fork retarget is caught by the still_current recheck and a frame that
                 // slips past still carries the old generation for the consumer to drop.
-                let generation_now = generation_cell.load(Ordering::Relaxed);
+                let generation_now = target.generation;
                 let command_deadline = crate::tmux::TmuxCommandDeadline::new();
                 #[cfg(unix)]
                 let vt_lease_now = vt_lease_cell.lock().ok().and_then(|lease| lease.clone());
@@ -1453,8 +1542,7 @@ impl LiveCaptureWorker {
                 // A retarget resets the dedup so the new generation's first frame always
                 // publishes, even in an A -> B -> A switch between cycles that leaves the
                 // name unchanged.
-                if capture_target_changed(&last_target, last_generation, &name, generation_now) {
-                    last_target = name.clone();
+                if last_generation != generation_now {
                     last_generation = generation_now;
                     last_captured = None;
                     last_published_budget = 0;
@@ -1521,10 +1609,12 @@ impl LiveCaptureWorker {
                 // channel, and resetting the arm latch lets a later re-enable arm afresh for
                 // the same target instead of waiting for a retarget.
                 #[cfg(unix)]
-                let vt_enabled = !scripted_capture && vt_enabled_cell.load(Ordering::Relaxed);
+                let vt_enabled =
+                    !pinned && !scripted_capture && vt_enabled_cell.load(Ordering::Relaxed);
                 #[cfg(unix)]
-                let clipboard_capture_enabled =
-                    !scripted_capture && clipboard_capture_enabled_cell.load(Ordering::Relaxed);
+                let clipboard_capture_enabled = !pinned
+                    && !scripted_capture
+                    && clipboard_capture_enabled_cell.load(Ordering::Relaxed);
                 // The throttle resets even when no channel is armed (a failed
                 // arm attempt), so re-enabling always arms on the next cycle.
                 #[cfg(unix)]
@@ -1554,13 +1644,14 @@ impl LiveCaptureWorker {
                     let forward_empty_policy = forward_empty_cell.load(Ordering::Relaxed);
                     // Keep a lazy count of the target window's panes so a hand-made split
                     // stops being invisible: one tiny fork every couple of seconds.
-                    if !scripted_capture
+                    if !pinned
+                        && !scripted_capture
                         && last_pane_probe.is_none_or(|t| {
                             t.elapsed() >= std::time::Duration::from_millis(PANE_COUNT_PROBE_MS)
                         })
                     {
                         last_pane_probe = Some(std::time::Instant::now());
-                        let seen = probe_pane_count(&name, &command_deadline);
+                        let seen = probe_pane_count(name, &command_deadline);
                         if seen != pane_count {
                             // Layout changed under us; the cached rectangles no
                             // longer describe this window.
@@ -1595,7 +1686,7 @@ impl LiveCaptureWorker {
                     {
                         last_osc52_arm = Some(std::time::Instant::now());
                         pending_osc52_arm = Some(PendingArm::spawn(
-                            name.clone(),
+                            name.to_owned(),
                             generation_now,
                             nudge_thread.clone(),
                             None,
@@ -1627,11 +1718,9 @@ impl LiveCaptureWorker {
                     // this target (cursor and alt/mouse flags come authoritatively from the
                     // grid). Until armed, or if arming fails, one `capture-pane` fork serves
                     // the pane and retries on the `VT_REARM_INTERVAL` throttle.
-                    // Capture-path policy: outside live-send an empty capture is forwarded,
-                    // so a killed pane surfaces as "No output available" rather than stale
-                    // bytes; during live-send the #1501 kill switch preserves the last-good
-                    // frame against transient tmux errors.
-                    let forward_empty = forward_empty_policy || !live_cell.load(Ordering::Relaxed);
+                    // A missing receipt pane must clear the screen, never reveal its neighbour.
+                    let forward_empty =
+                        pinned || forward_empty_policy || !live_cell.load(Ordering::Relaxed);
                     #[cfg(test)]
                     let capture_override = test_capture.as_mut().map(|capture| capture());
                     #[cfg(not(test))]
@@ -1661,7 +1750,7 @@ impl LiveCaptureWorker {
                                 .expect("authorized VT arm must retain its native lease");
                             last_vt_arm = Some(std::time::Instant::now());
                             pending_vt_arm = Some(PendingArm::spawn(
-                                name.clone(),
+                                name.to_owned(),
                                 generation_now,
                                 nudge_thread.clone(),
                                 Some(lease.clone()),
@@ -1717,7 +1806,7 @@ impl LiveCaptureWorker {
                                 clipboard_now = v.take_clipboard();
                                 if composite {
                                     capture_composited_over_grid(
-                                        &name,
+                                        name,
                                         v,
                                         CompositeCaptureState {
                                             layout: &mut composite_layout,
@@ -1744,24 +1833,24 @@ impl LiveCaptureWorker {
                             // No grid for pane 0, so every pane comes from the
                             // fork instead.
                             None if composite => {
-                                capture_composited(&name, lines, forward_empty, &command_deadline)
+                                capture_composited(name, lines, forward_empty, &command_deadline)
                             }
                             None => {
-                                capture_via_tmux(&name, lines, forward_empty, &command_deadline)
+                                capture_via_tmux(&target, lines, forward_empty, &command_deadline)
                             }
                         }
                     } else if composite {
-                        capture_composited(&name, lines, forward_empty, &command_deadline)
+                        capture_composited(name, lines, forward_empty, &command_deadline)
                     } else {
-                        capture_via_tmux(&name, lines, forward_empty, &command_deadline)
+                        capture_via_tmux(&target, lines, forward_empty, &command_deadline)
                     };
                     #[cfg(not(unix))]
                     let (capture, cursor_now) = if let Some(capture) = capture_override {
                         capture
                     } else if composite {
-                        capture_composited(&name, lines, forward_empty, &command_deadline)
+                        capture_composited(name, lines, forward_empty, &command_deadline)
                     } else {
-                        capture_via_tmux(&name, lines, forward_empty, &command_deadline)
+                        capture_via_tmux(&target, lines, forward_empty, &command_deadline)
                     };
                     // Chunk-arrival timing for the repaint-quiescence debounce, only while
                     // sampling a live VT grid; `None` on the capture fallback and non-unix,
@@ -1773,8 +1862,7 @@ impl LiveCaptureWorker {
                     // Recheck the target once for both publishes: a retarget mid-fork means
                     // these bytes belong to the old pane. `set_target` also clears the
                     // mailbox, but the fork may have started before that switch.
-                    let still_current = target_cell.lock().ok().is_some_and(|g| *g == name)
-                        && generation_cell.load(Ordering::Relaxed) == generation_now;
+                    let still_current = Arc::ptr_eq(&lock_capture_target(&target_cell), &target);
                     // Publish an agent clipboard write and wake the render loop even if the
                     // frame dedups, fails or is withheld as half drawn: the read above
                     // already consumed it, and this tap is the agent's only path to the host
@@ -1784,7 +1872,7 @@ impl LiveCaptureWorker {
                             if let Ok(mut guard) = clipboard_cell.lock() {
                                 *guard = Some(ClipboardFrame {
                                     generation: generation_now,
-                                    target: name.clone(),
+                                    target: target.key().to_owned(),
                                     text,
                                 });
                             }
@@ -1842,7 +1930,7 @@ impl LiveCaptureWorker {
                                     if let Ok(mut guard) = slot.lock() {
                                         *guard = Some(CaptureFrame {
                                             generation: generation_now,
-                                            target: name.clone(),
+                                            target: target.key().to_owned(),
                                             budget: lines,
                                             content: content.clone(),
                                             cursor: cursor_now,
@@ -1899,9 +1987,7 @@ impl LiveCaptureWorker {
                 }
                 #[cfg(test)]
                 if let Some(done) = &cycle_done {
-                    if !name.is_empty()
-                        && generation_cell.load(Ordering::Relaxed) == generation_now
-                        && target_cell.lock().is_ok_and(|target| *target == name)
+                    if !name.is_empty() && Arc::ptr_eq(&lock_capture_target(&target_cell), &target)
                     {
                         let _ = done.send((generation_now, lines));
                     }
@@ -1970,7 +2056,7 @@ impl LiveCaptureWorker {
             capture_lines,
             target,
             latest,
-            generation,
+            thread_target,
             interval_ms,
             live,
             forward_empty,
@@ -2050,12 +2136,13 @@ impl LiveCaptureWorker {
             .store(forward, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Current empty-frame policy, re-read by the render consumer after a potentially
-    /// blocking capture. Terminal and container panes always clear; agent and tool panes
-    /// clear only outside live-send, preserving #1501 across a racing live-mode transition.
+    /// Recheck after a potentially blocking capture: ordinary live agent/tool panes
+    /// retain their last frame, even when live mode began mid-capture (#1501).
     pub(in crate::tui) fn should_forward_empty(&self) -> bool {
-        self.forward_empty
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.target.pane.is_some()
+            || self
+                .forward_empty
+                .load(std::sync::atomic::Ordering::Relaxed)
             || !self.live.load(std::sync::atomic::Ordering::Relaxed)
     }
 
@@ -2065,37 +2152,29 @@ impl LiveCaptureWorker {
         signal_capture_wake(&self.nudge);
     }
 
-    /// Point the worker at a different pane (its tmux session name; empty to idle). Cheap:
-    /// swaps the shared name and drops any capture queued from the previous pane, so the
-    /// render never applies stale bytes under the new view, and never blocks on a fork.
-    pub(in crate::tui) fn set_target(&self, name: String) {
-        let changed = if let Ok(mut guard) = self.target.lock() {
-            if *guard != name {
-                *guard = name;
-                // Invalidate every frame the in-flight cycle might publish: it tagged them
-                // with the old generation, so even one that slips past the mailbox clear is
-                // dropped by `frame_is_current`.
-                self.generation
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if let Ok(mut latest) = self.latest.lock() {
-                    *latest = None;
-                }
-                // pane must not land on the host clipboard under the new
-                // view.
-                if let Ok(mut clipboard) = self.clipboard.lock() {
-                    *clipboard = None;
-                }
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if changed {
-            // Capture the new pane now instead of after the current sleep.
-            self.nudge();
+    /// Retarget both the transport and its mailboxes, even for a new pane in the same session.
+    pub(in crate::tui) fn set_target(
+        &mut self,
+        session: &str,
+        pane: Option<&std::sync::Arc<crate::daemon::AgentPaneIdentity>>,
+    ) -> bool {
+        if self.target.session == session && self.target.pane.as_ref() == pane {
+            return false;
         }
+        self.target = std::sync::Arc::new(CaptureTarget {
+            session: session.to_owned(),
+            pane: pane.cloned(),
+            generation: self.target.generation.wrapping_add(1),
+        });
+        if let Ok(mut latest) = self.latest.lock() {
+            *latest = None;
+        }
+        if let Ok(mut clipboard) = self.clipboard.lock() {
+            *clipboard = None;
+        }
+        *lock_capture_target(&self.thread_target) = self.target.clone();
+        self.nudge();
+        true
     }
 
     /// Switch the capture cadence between live-send (fast) and background preview (idle).
@@ -2161,12 +2240,7 @@ impl LiveCaptureWorker {
         target: &str,
         generation: u64,
     ) -> bool {
-        self.generation.load(std::sync::atomic::Ordering::Relaxed) == generation
-            && self
-                .target
-                .lock()
-                .ok()
-                .is_some_and(|current| *current == target)
+        self.target.generation == generation && self.target.key() == target
     }
     #[cfg(test)]
     pub(in crate::tui) fn inject_stale_generation_frame_for_test(
@@ -2178,12 +2252,7 @@ impl LiveCaptureWorker {
         if let Ok(mut latest) = self.latest.lock() {
             *latest = Some(CaptureFrame {
                 generation: generation.wrapping_sub(1),
-                target: self
-                    .target
-                    .lock()
-                    .ok()
-                    .map(|value| value.clone())
-                    .unwrap_or_default(),
+                target: self.target.key().to_owned(),
                 budget,
                 content: content.to_string(),
                 cursor: None,
@@ -2202,7 +2271,7 @@ impl LiveCaptureWorker {
     /// Current target generation for tests that hand-build frames.
     #[cfg(test)]
     pub(in crate::tui) fn current_generation_for_test(&self) -> u64 {
-        self.generation.load(std::sync::atomic::Ordering::Relaxed)
+        self.target.generation
     }
     #[cfg(test)]
     pub(in crate::tui) fn stop_for_test(&mut self) {
@@ -2239,12 +2308,7 @@ impl LiveCaptureWorker {
         if let Ok(mut latest) = self.latest.lock() {
             *latest = Some(CaptureFrame {
                 generation: self.current_generation_for_test(),
-                target: self
-                    .target
-                    .lock()
-                    .ok()
-                    .map(|value| value.clone())
-                    .unwrap_or_default(),
+                target: self.target.key().to_owned(),
                 budget,
                 content: content.to_string(),
                 cursor,
@@ -2252,6 +2316,12 @@ impl LiveCaptureWorker {
         }
     }
 }
+
+struct PinnedWindowSizing<'a> {
+    pane: &'a crate::daemon::AgentPaneIdentity,
+    resized_windows: Vec<u32>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ResizeDispatchResult {
     None,
@@ -2263,11 +2333,12 @@ enum ResizeDispatchResult {
 /// Walk one drained batch and execute it as one-shot tmux subprocesses: coalescing merges
 /// literal runs into one send-keys call, while named keys and resizes dispatch singly.
 fn dispatch_batch(
-    tmux_name: &str,
+    session: &crate::tmux::Session,
     resize_owner: &str,
     batch: Vec<WorkerMsg>,
     lease: &crate::tui::session_feed::NativeLease,
     input_pane: Option<&crate::session::LegacyToolObservation>,
+    mut pinned: Option<&mut PinnedWindowSizing<'_>>,
 ) -> ResizeDispatchResult {
     let mut actions = coalesce(batch).into_iter();
     let mut resize_result = ResizeDispatchResult::None;
@@ -2276,9 +2347,14 @@ fn dispatch_batch(
             break;
         }
         let is_resize = matches!(action, TmuxAction::Resize { .. });
-        match dispatch_input(tmux_name, &action, input_pane, Some(resize_owner), || {
-            lease.is_valid()
-        }) {
+        match dispatch_input(
+            session,
+            &action,
+            input_pane,
+            Some(resize_owner),
+            pinned.as_deref_mut(),
+            || lease.is_valid(),
+        ) {
             Ok(()) if is_resize => resize_result = ResizeDispatchResult::Succeeded,
             Ok(()) => {}
             Err(err) => {
@@ -2289,7 +2365,7 @@ fn dispatch_batch(
                 }
                 if let Some(pane) = input_pane {
                     if err.is::<crate::tmux::InputTargetChanged>()
-                        || !crate::tmux::Session::from_name(tmux_name)
+                        || !session
                             .observe_input_pane(&pane.identity.pane_id)
                             .is_ok_and(|current| current == *pane)
                     {
@@ -2319,24 +2395,39 @@ fn capture_input_pane(tmux_name: &str) -> anyhow::Result<crate::session::LegacyT
 }
 
 fn dispatch_input(
-    tmux_name: &str,
+    session: &crate::tmux::Session,
     action: &TmuxAction,
     pane: Option<&crate::session::LegacyToolObservation>,
     resize_owner: Option<&str>,
+    pinned: Option<&mut PinnedWindowSizing<'_>>,
     lease_valid: impl Fn() -> bool,
 ) -> anyhow::Result<()> {
-    use crate::tmux::Session;
+    use crate::tmux::InputPane;
     if let TmuxAction::Resize { cols, rows } = action {
         let owner =
             resize_owner.ok_or_else(|| anyhow::anyhow!("live-send resize has no owner token"))?;
+        let resized = match pinned {
+            Some(pin) => session.resize_agent_window_if_owner(
+                pin.pane,
+                owner,
+                *cols,
+                *rows,
+                &mut pin.resized_windows,
+            )?,
+            None => session.resize_window_if_owner(owner, *cols, *rows),
+        };
         anyhow::ensure!(
-            Session::from_name(tmux_name).resize_window_if_owner(owner, *cols, *rows),
+            resized,
             "live-send resize lost ownership, failed, or timed out"
         );
         return Ok(());
     }
 
-    let pane = pane.ok_or(crate::session::LifecycleReservationError::Superseded)?;
+    let receipt = pane.ok_or(crate::session::LifecycleReservationError::Superseded)?;
+    let pane = match pinned {
+        Some(pin) => InputPane::Agent(session, pin.pane, receipt),
+        None => InputPane::Observed(receipt),
+    };
     let authorize = || {
         anyhow::ensure!(
             lease_valid(),
@@ -2344,18 +2435,15 @@ fn dispatch_input(
         );
         Ok(())
     };
+    authorize()?;
     match action {
-        TmuxAction::Literal(text) => {
-            Session::send_observed_input_bytes_while(pane, text.as_bytes(), authorize)
-        }
-        TmuxAction::Named(name) => Session::send_observed_named_input(pane, name, 1),
+        TmuxAction::Literal(text) => pane.send_raw_bytes_while(text.as_bytes(), authorize),
+        TmuxAction::Named(name) => pane.send_keys(&[name]),
         TmuxAction::NamedRepeat { name, count } => {
-            Session::send_observed_named_input(pane, name, *count)
+            pane.send_keys(&["-N", &count.to_string(), name])
         }
-        TmuxAction::HexBytes(bytes) => {
-            Session::send_observed_input_bytes_while(pane, bytes, authorize)
-        }
-        TmuxAction::Paste(text) => Session::send_observed_input_body(pane, text, false),
+        TmuxAction::HexBytes(bytes) => pane.send_raw_bytes_while(bytes, authorize),
+        TmuxAction::Paste(text) => pane.paste(text),
         TmuxAction::Resize { .. } => unreachable!("resize handled before input"),
     }
 }
@@ -2392,7 +2480,7 @@ pub(super) fn send_key_oneshot(
         INFLIGHT_ONESHOT.fetch_sub(1, Ordering::AcqRel);
         return false;
     }
-    let tmux_name = tmux_name.to_string();
+    let session = crate::tmux::Session::from_name(tmux_name);
     let action = match key {
         TmuxKey::Literal(s) => TmuxAction::Literal(s),
         TmuxKey::Named(name) => TmuxAction::Named(name),
@@ -2408,11 +2496,10 @@ pub(super) fn send_key_oneshot(
             if !lease.is_valid() {
                 return;
             }
-            let sent = capture_input_pane(&tmux_name).and_then(|pane| {
-                if !lease.is_valid() {
-                    return Ok(());
-                }
-                dispatch_input(&tmux_name, &action, Some(&pane), None, || lease.is_valid())
+            let sent = capture_input_pane(session.name()).and_then(|pane| {
+                dispatch_input(&session, &action, Some(&pane), None, None, || {
+                    lease.is_valid()
+                })
             });
             if let Err(err) = sent {
                 tracing::warn!(
@@ -2569,6 +2656,7 @@ mod tests {
             guard.name().to_owned(),
             None,
             crate::tui::session_feed::NativeLease::valid_for_test(),
+            None,
         );
         wait_until(
             "worker owns the original pane",
@@ -2586,7 +2674,7 @@ mod tests {
         let lease = crate::tui::session_feed::NativeLease::valid_for_test();
         assert_eq!(
             dispatch_batch(
-                guard.name(),
+                &session,
                 "old",
                 vec![
                     WorkerMsg::Send(TmuxKey::Literal("STALE".into())),
@@ -2594,6 +2682,7 @@ mod tests {
                 ],
                 &lease,
                 Some(&original),
+                None,
             ),
             ResizeDispatchResult::TargetLost
         );
@@ -2604,16 +2693,18 @@ mod tests {
             || worker.lock_lost(),
         );
         dispatch_input(
-            guard.name(),
+            &session,
             &TmuxAction::Literal("FRESH".into()),
             Some(&fresh),
+            None,
             None,
             || lease.is_valid(),
         )?;
         dispatch_input(
-            guard.name(),
+            &session,
             &TmuxAction::Named("Enter".into()),
             Some(&fresh),
+            None,
             None,
             || lease.is_valid(),
         )?;
@@ -2661,7 +2752,7 @@ mod tests {
                 count: 3,
             },
         ] {
-            dispatch_input(guard.name(), &action, Some(&receipt), None, || true)?;
+            dispatch_input(&session, &action, Some(&receipt), None, None, || true)?;
         }
         wait_until("raw input received", timeout, || {
             session
@@ -2677,13 +2768,14 @@ mod tests {
         let lease = crate::tui::session_feed::NativeLease::valid_for_test();
         assert_eq!(
             dispatch_batch(
-                "missing-native-session",
+                &crate::tmux::Session::from_name("missing-native-session"),
                 "owner",
                 vec![
                     WorkerMsg::Send(TmuxKey::Literal("not admitted".into())),
                     WorkerMsg::Resize { cols: 80, rows: 24 },
                 ],
                 &lease,
+                None,
                 None,
             ),
             ResizeDispatchResult::Failed,
@@ -2697,10 +2789,11 @@ mod tests {
         lease.cancel_continuation();
         assert_eq!(
             dispatch_batch(
-                "missing-native-session",
+                &crate::tmux::Session::from_name("missing-native-session"),
                 "owner",
                 vec![WorkerMsg::Resize { cols: 80, rows: 24 }],
                 &lease,
+                None,
                 None,
             ),
             ResizeDispatchResult::None,
@@ -3187,14 +3280,14 @@ mod tests {
     fn live_capture_worker_idle_until_geometry_set() {
         let captures = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observed = captures.clone();
-        let (worker, done) = LiveCaptureWorker::spawn_with_capture_for_test(
+        let (mut worker, done) = LiveCaptureWorker::spawn_with_capture_for_test(
             std::sync::Arc::new(tokio::sync::Notify::new()),
             move || {
                 observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 (Some("geometry-ready".into()), None)
             },
         );
-        worker.set_target("aoe_test_capture_no_geometry".into());
+        worker.set_target("aoe_test_capture_no_geometry", None);
         wait_for_capture_cycle(&worker, &done, 0);
         assert_eq!(captures.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert!(worker.take_latest().is_none());
@@ -3209,7 +3302,7 @@ mod tests {
     fn live_capture_worker_skips_empty_captures() {
         let captures = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observed = captures.clone();
-        let (worker, done) = LiveCaptureWorker::spawn_with_capture_for_test(
+        let (mut worker, done) = LiveCaptureWorker::spawn_with_capture_for_test(
             std::sync::Arc::new(tokio::sync::Notify::new()),
             move || {
                 observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3218,7 +3311,7 @@ mod tests {
         );
         worker.set_live(true);
         worker.set_capture_lines(40);
-        worker.set_target("aoe_test_capture_empty".into());
+        worker.set_target("aoe_test_capture_empty", None);
         loop {
             wait_for_capture_cycle(&worker, &done, 40);
             if captures.load(std::sync::atomic::Ordering::Relaxed) > 0 {
@@ -3368,12 +3461,14 @@ mod tests {
 
     #[test]
     fn capture_target_change_detects_aba_generation() {
-        assert!(!capture_target_changed("a", 7, "a", 7));
-        assert!(capture_target_changed("a", 7, "b", 8));
-        assert!(
-            capture_target_changed("a", 7, "a", 9),
-            "A -> B -> A between worker cycles must still reset dedup"
-        );
+        let mut worker = LiveCaptureWorker::spawn(std::sync::Arc::new(tokio::sync::Notify::new()));
+        assert!(worker.set_target("a", None));
+        let before = worker.current_generation_for_test();
+        assert!(!worker.set_target("a", None));
+        let pin = std::sync::Arc::new(crate::tmux::test_helpers::test_agent_identity("%1"));
+        assert!(worker.set_target("a", Some(&pin)));
+        assert!(worker.set_target("a", None));
+        assert!(!worker.capture_identity_is_current("a", before));
     }
 
     #[test]
@@ -3404,7 +3499,7 @@ mod tests {
     fn retarget_invalidates_capture_and_clipboard_mailboxes() {
         // Swapping the target must clear any queued capture so the render
         // never applies the previous pane's bytes under the new view.
-        let worker = LiveCaptureWorker::spawn(std::sync::Arc::new(tokio::sync::Notify::new()));
+        let mut worker = LiveCaptureWorker::spawn(std::sync::Arc::new(tokio::sync::Notify::new()));
         worker.set_capture_lines(40);
         if let Ok(mut latest) = worker.latest.lock() {
             *latest = Some(CaptureFrame {
@@ -3415,7 +3510,7 @@ mod tests {
                 cursor: None,
             });
         }
-        worker.set_target("aoe_test_capture_new_target".into());
+        worker.set_target("aoe_test_capture_new_target", None);
         assert!(
             worker.take_latest().is_none(),
             "retarget must drop the previous pane's queued capture",
@@ -3446,6 +3541,31 @@ mod tests {
             Some("current copy"),
         );
     }
+
+    #[test]
+    fn retarget_after_poisoned_locks_publishes_the_new_pane() {
+        let (mut worker, done) = LiveCaptureWorker::spawn_with_capture_for_test(
+            std::sync::Arc::new(tokio::sync::Notify::new()),
+            || (Some("new pane output".to_owned()), None),
+        );
+        let target = worker.thread_target.clone();
+        let clipboard = worker.clipboard.clone();
+        let unwind = std::panic::catch_unwind(|| {
+            let _target = target.lock().unwrap();
+            let _clipboard = clipboard.lock().unwrap();
+            panic!("poison both locks before switching panes");
+        });
+        assert!(unwind.is_err());
+        worker.set_capture_lines(10);
+        let pin = std::sync::Arc::new(crate::tmux::test_helpers::test_agent_identity("%2"));
+        worker.set_target("session", Some(&pin));
+        wait_for_capture_cycle(&worker, &done, 10);
+        let frame = worker.take_latest().expect("new pane preview");
+        assert!(worker.frame_is_current(&frame));
+        assert_eq!(frame.target, "%2");
+        assert_eq!(frame.content, "new pane output");
+    }
+
     #[test]
     fn capture_wake_before_park_stays_pending() {
         let wake: CaptureWake =
@@ -3629,8 +3749,8 @@ mod tests {
         // Terminal / container panes set `forward_empty`, so a missing or cleared pane must
         // surface as an empty capture rather than being dropped like the agent kill switch.
         // Deterministic without tmux: a missing pane reads empty.
-        let worker = LiveCaptureWorker::spawn(std::sync::Arc::new(tokio::sync::Notify::new()));
-        worker.set_target("aoe_test_capture_forward_empty".into());
+        let mut worker = LiveCaptureWorker::spawn(std::sync::Arc::new(tokio::sync::Notify::new()));
+        worker.set_target("aoe_test_capture_forward_empty", None);
         worker.set_forward_empty(true);
         // Fast cadence so the worker captures during the polling window.
         worker.set_live(true);
@@ -3649,8 +3769,8 @@ mod tests {
         // live-send a failed capture must publish an empty frame, so the preview shows "No
         // output available" instead of the dead pane's last bytes. Live mode keeps the
         // #1501 kill switch.
-        let worker = LiveCaptureWorker::spawn(std::sync::Arc::new(tokio::sync::Notify::new()));
-        worker.set_target("aoe_test_capture_dead_agent".into());
+        let mut worker = LiveCaptureWorker::spawn(std::sync::Arc::new(tokio::sync::Notify::new()));
+        worker.set_target("aoe_test_capture_dead_agent", None);
         worker.set_capture_lines(40);
         assert_eq!(
             wait_for_latest(&worker, std::time::Duration::from_secs(2)),
@@ -3665,8 +3785,8 @@ mod tests {
         // the bytes are identical, or consumers waiting for a deeper capture stall forever.
         // Deterministic without tmux: forward-empty plus a missing pane is empty at every
         // budget.
-        let worker = LiveCaptureWorker::spawn(std::sync::Arc::new(tokio::sync::Notify::new()));
-        worker.set_target("aoe_test_capture_budget_change".into());
+        let mut worker = LiveCaptureWorker::spawn(std::sync::Arc::new(tokio::sync::Notify::new()));
+        worker.set_target("aoe_test_capture_budget_change", None);
         worker.set_forward_empty(true);
         worker.set_live(true);
         worker.set_capture_lines(40);
@@ -3703,11 +3823,176 @@ mod tests {
     }
 
     #[test]
+    fn pinned_heartbeat_tolerates_one_missed_probe_without_signalling_loss() {
+        let pane = PinnedAgentPane {
+            identity: crate::tmux::test_helpers::test_agent_identity("%42").into(),
+            lost: false.into(),
+        };
+        let mut results = [false, true].into_iter();
+        assert!(!pane.confirm_loss(|identity| {
+            assert_eq!(identity.pane_id, "%42");
+            results.next().expect("at most two probes")
+        }));
+        assert!(results.next().is_none(), "must recheck the first miss");
+        assert!(!pane.lost.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn pinned_preview_keeps_the_last_frame_on_timeout_and_clears_a_missing_pane() {
+        use crate::tmux::test_helpers::{
+            only_pane_id, require_tmux, settle_server, split_pane, wait_for_pane_command,
+            TmuxTestSession,
+        };
+        use crate::tmux::TmuxCommandDeadline;
+
+        require_tmux!();
+        settle_server();
+        let fixture = TmuxTestSession::new("aoe_test_pin_preview");
+        assert!(crate::tmux::tmux_command()
+            .args(["new-session", "-d", "-s", fixture.name(), "cat"])
+            .status()
+            .unwrap()
+            .success());
+        let first = only_pane_id(fixture.name());
+        let pane = split_pane(fixture.name(), "echo preview-marker; exec cat");
+        wait_for_pane_command(&pane, "cat");
+        let target = CaptureTarget {
+            session: fixture.name().into(),
+            pane: Some(crate::tmux::test_helpers::observe_test_agent(fixture.name(), &pane).into()),
+            ..Default::default()
+        };
+        let capture = |deadline| capture_via_tmux(&target, 10, true, &deadline).0;
+        assert!(capture(TmuxCommandDeadline::new())
+            .unwrap()
+            .contains("preview-marker"));
+        assert_eq!(
+            capture(TmuxCommandDeadline::until(std::time::Instant::now())),
+            None
+        );
+        assert!(crate::tmux::tmux_command()
+            .args(["kill-pane", "-t", &pane])
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(only_pane_id(fixture.name()), first);
+        assert_eq!(capture(TmuxCommandDeadline::new()).as_deref(), Some(""));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn recovered_live_send_worker_keeps_every_input_on_the_receipt_pane() {
+        use crate::tmux::test_helpers::{
+            only_pane_id, require_tmux, settle_server, split_pane, wait_for_pane_command,
+            TmuxTestSession,
+        };
+        require_tmux!();
+        settle_server();
+        let fixture = TmuxTestSession::new("aoe_test_live_pin");
+        let name = fixture.name();
+        assert!(crate::tmux::tmux_command()
+            .args(["new-session", "-d", "-s", name, "cat"])
+            .status()
+            .unwrap()
+            .success());
+        let first = only_pane_id(name);
+        let pinned = split_pane(name, "exec cat");
+        wait_for_pane_command(&first, "cat");
+        wait_for_pane_command(&pinned, "cat");
+        let session = crate::tmux::Session::from_name(name);
+        for selector in [name, "%", ":^", ""] {
+            assert!(session
+                .agent_pane_identity(selector, &crate::tmux::TmuxCommandDeadline::new())
+                .unwrap()
+                .is_none());
+        }
+
+        let wake = CaptureWake::default();
+        let worker = LiveSendWorker::spawn(
+            name.to_string(),
+            Some(LiveCaptureWake {
+                nudge: wake.clone(),
+            }),
+            crate::tui::session_feed::NativeLease::valid_for_test(),
+            Some(crate::tmux::test_helpers::observe_test_agent(name, &pinned)),
+        );
+        let send = |key| {
+            let before = *wake.0.lock().unwrap();
+            worker.send(key);
+            let mut after = before;
+            wait_for_capture_wake(&wake, &mut after, std::time::Duration::from_secs(5));
+            assert_ne!(before, after, "input worker did not finish its dispatch");
+        };
+        let first_width = crate::tmux::test_helpers::pane_field(&first, "#{window_width}");
+        assert!(crate::tmux::tmux_command()
+            .args(["break-pane", "-d", "-s", &pinned])
+            .status()
+            .unwrap()
+            .success());
+        worker.resize(101, 28);
+        wait_until(
+            "pinned window resized",
+            std::time::Duration::from_secs(5),
+            || crate::tmux::test_helpers::pane_field(&pinned, "#{window_width}") == "101",
+        );
+        assert_eq!(
+            crate::tmux::test_helpers::pane_field(&first, "#{window_width}"),
+            first_width
+        );
+        for key in [
+            TmuxKey::Literal("marker;;".into()),
+            TmuxKey::Named("x".into()),
+            TmuxKey::NamedRepeat {
+                name: "y".into(),
+                count: 2,
+            },
+            TmuxKey::HexBytes(vec![b'z']),
+            TmuxKey::Paste("tail".into()),
+        ] {
+            send(key);
+        }
+        let capture = |pane: &str| {
+            session
+                .capture_pane_at(pane, 10)
+                .expect("capture test pane")
+        };
+        wait_until("pinned input", std::time::Duration::from_secs(5), || {
+            capture(&pinned).contains("marker;;xyyztail")
+        });
+        assert!(crate::tmux::tmux_command()
+            .args(["kill-pane", "-t", &pinned])
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(only_pane_id(name), first);
+        send(TmuxKey::Literal("stale".into()));
+        // An ordinary write fences the observation of the still-live replacement.
+        crate::tmux::InputPane::Resolved(&first)
+            .send_literal("fence")
+            .unwrap();
+        wait_until(
+            "replacement fence",
+            std::time::Duration::from_secs(5),
+            || capture(&first).contains("fence"),
+        );
+        let replacement = capture(&first);
+        assert!(!replacement.contains("stale") && !replacement.contains("marker"));
+    }
+
+    #[test]
     fn live_send_worker_reports_failed_resize() {
         let name = "aoe_test_missing_live_resize";
         let action = TmuxAction::Resize { cols: 80, rows: 24 };
         assert!(
-            dispatch_input(name, &action, None, Some("test-owner"), || true,).is_err(),
+            dispatch_input(
+                &crate::tmux::Session::from_name(name),
+                &action,
+                None,
+                Some("test-owner"),
+                None,
+                || true
+            )
+            .is_err(),
             "the bounded resize path must expose failure"
         );
 
@@ -3715,6 +4000,7 @@ mod tests {
             name.to_string(),
             None,
             crate::tui::session_feed::NativeLease::valid_for_test(),
+            None,
         );
         worker.resize(80, 24);
         wait_until(
@@ -3809,6 +4095,7 @@ mod tests {
             guard.name().to_string(),
             None,
             crate::tui::session_feed::NativeLease::valid_for_test(),
+            None,
         );
         wait_until(
             "worker entry steal",
@@ -3868,6 +4155,7 @@ mod tests {
             guard.name().to_string(),
             None,
             crate::tui::session_feed::NativeLease::valid_for_test(),
+            None,
         );
         wait_until(
             "worker entry steal",
@@ -3898,6 +4186,7 @@ mod tests {
             guard.name().to_string(),
             None,
             crate::tui::session_feed::NativeLease::valid_for_test(),
+            None,
         );
         worker.resize(60, 20);
         wait_until(
@@ -3958,6 +4247,7 @@ mod tests {
             guard.name().to_string(),
             None,
             crate::tui::session_feed::NativeLease::valid_for_test(),
+            None,
         );
         worker.resize(60, 20);
         wait_until(
@@ -3985,21 +4275,25 @@ mod tests {
     fn queued_resize_batch_does_not_dispatch_after_its_native_lease_is_revoked() {
         let lease = crate::tui::session_feed::NativeLease::valid_for_test();
         let queued = vec![WorkerMsg::Resize { cols: 80, rows: 24 }];
-        let missing_target = format!("aoe_absent_lease_probe_{}", uuid::Uuid::new_v4());
+        let missing_target = crate::tmux::Session::from_name(&format!(
+            "aoe_absent_lease_probe_{}",
+            uuid::Uuid::new_v4()
+        ));
         assert_eq!(
             dispatch_batch(
                 &missing_target,
                 "fixture-owner",
                 queued.clone(),
                 &lease,
-                None
+                None,
+                None,
             ),
             ResizeDispatchResult::Failed,
             "positive control reaches real resize dispatch for a valid lease and absent target"
         );
         lease.cancel_continuation();
         assert_eq!(
-            dispatch_batch(&missing_target, "fixture-owner", queued, &lease, None),
+            dispatch_batch(&missing_target, "fixture-owner", queued, &lease, None, None),
             ResizeDispatchResult::None,
             "already queued native work must not reach resize dispatch after revocation"
         );

@@ -388,7 +388,7 @@ fn drain_and_persist_session_ids_inner(
     let mut to_apply: Vec<(&Update, Option<String>)> = Vec::with_capacity(updates.len());
     let mut to_rollback: Vec<Rollback> = Vec::with_capacity(updates.len());
 
-    let mut capture_generations: Vec<(String, u64)> = Vec::with_capacity(updates.len());
+    let mut capture_generations = Vec::with_capacity(updates.len());
     for update in &updates {
         let persisted = stores.with_store(&update.profile, |storage| {
             let ownership = if matches!(stores, CaptureStorage::Scoped(_)) {
@@ -442,7 +442,7 @@ fn drain_and_persist_session_ids_inner(
                 &update.expected_prior,
             );
             if let Some((_lock, generation)) = ownership {
-                storage.update(|instances, _| {
+                let capture_span = storage.update(|instances, _| {
                     let instance = instances
                         .iter_mut()
                         .find(|instance| instance.id == update.id)
@@ -453,9 +453,9 @@ fn drain_and_persist_session_ids_inner(
                     ) {
                         return Err(crate::session::LifecycleReservationError::Superseded.into());
                     }
-                    Ok(())
+                    Ok(instance.capture_span)
                 })?;
-                capture_generations.push((update.id.clone(), generation));
+                capture_generations.push((update.id.clone(), generation, capture_span));
             }
             result
         });
@@ -519,9 +519,10 @@ fn drain_and_persist_session_ids_inner(
             }
         }
     }
-    for (id, generation) in &capture_generations {
+    for (id, generation, capture_span) in &capture_generations {
         if let Some(inst) = instances.iter_mut().find(|instance| instance.id == *id) {
             inst.lifecycle_generation = *generation;
+            inst.capture_span = *capture_span;
             inst.lifecycle_reservation = None;
         }
     }
@@ -579,8 +580,8 @@ fn drain_and_persist_session_ids_inner(
         rolled_back: to_rollback.into_iter().map(|r| r.id).collect(),
         filtered: filtered_ids.into_iter().collect(),
         lifecycle_advanced: capture_generations
-            .iter()
-            .map(|(id, _)| id.clone())
+            .into_iter()
+            .map(|(id, _, _)| id)
             .collect(),
     })
 }
