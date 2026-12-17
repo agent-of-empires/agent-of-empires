@@ -1835,7 +1835,32 @@ pub(crate) fn canonical_agent_name(name: &str) -> Option<&'static str> {
         .map(|agent| agent.name)
 }
 
+/// The native agent `cmd` runs, if its program is named like one. Skips what may stand
+/// before the program: assignments, launchers and their flags.
+fn launched_agent(cmd: &str) -> Option<&'static str> {
+    const LAUNCHERS: &[&str] = &["env", "exec", "command", "nohup", "npx", "bunx"];
+    let words = shell_words::split(cmd).ok()?;
+    let mut launcher = false;
+    for word in &words {
+        let name = std::path::Path::new(word).file_name()?.to_str()?;
+        if LAUNCHERS.contains(&name) {
+            launcher = true;
+        } else if !(word.contains('=') || launcher && word.starts_with('-')) {
+            return canonical_agent_name(name);
+        }
+    }
+    None
+}
+
+/// The program decides, as an argument may name another agent (a model, a path). Any other
+/// program is searched for the longest agent name in the whole command. `None` for an agent
+/// a plugin has taken over.
 pub fn resolve_tool_name(cmd: &str) -> Option<&'static str> {
+    if let Some(launched) = launched_agent(cmd) {
+        return listed_agents()
+            .map(|agent| agent.name)
+            .find(|name| *name == launched);
+    }
     let lower = cmd.to_lowercase();
     if lower.is_empty() {
         return Some("claude");
@@ -2743,6 +2768,19 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
             // Longest token wins: prime-agent contains cursor's "agent" alias.
             ("prime-agent --mode acp", Some("prime-agent")),
             ("unknown-tool", None),
+            // The program wins over an agent named in its path or arguments.
+            ("omp --model anthropic/claude-sonnet-4-6", Some("omp")),
+            ("/opt/claude/bin/omp", Some("omp")),
+            ("HOME='/srv/my claude' omp", Some("omp")),
+            ("env -i A=1 npx -y omp --model claude", Some("omp")),
+            (
+                "claude --append-system-prompt 'use opencode'",
+                Some("claude"),
+            ),
+            // Any other program falls back to the whole command.
+            ("claude-wrapper --mode agent", Some("claude")),
+            ("pipx run claude", Some("claude")),
+            ("cd /tmp && claude", Some("claude")),
         ];
         for (cmd, expected) in cases {
             assert_eq!(resolve_tool_name(cmd), expected, "{cmd:?}");
