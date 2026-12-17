@@ -13,9 +13,9 @@ function oldKey(key: string): string {
   return OLD_PREFIX + key.slice(PREFIX.length);
 }
 
-// The old key's text the sheet opened with, until this page reads a stored draft. A store removes the old key only
-// while it still holds that text, so a draft a v1.28.0 tab writes there later is kept, and shows once this page's
-// draft is empty.
+// The old key's text the sheet opened with, until the sheet opens with a stored draft or another tab writes the old
+// key. A store removes the old key only while it still holds that text, so a draft a v1.28.0 tab writes there later is
+// kept, and shows once this page's draft is empty.
 const shownOld = new Map<string, string>();
 // Old text this page replaced but storage wouldn't remove, hidden for the page's life. Known limit: a reload shows it.
 const replacedOld = new Map<string, string>();
@@ -56,7 +56,11 @@ const unstored = new Map<string, { text: string; over: string | null }>();
 // Registered here rather than in `subscribe`, so it runs with no sheet or Draft button mounted.
 if (typeof window !== "undefined")
   window.addEventListener("storage", (e) => {
-    if (e.key === null) return unstored.clear();
+    if (e.key === null) {
+      shownOld.clear();
+      return unstored.clear();
+    }
+    if (e.key.startsWith(OLD_PREFIX)) shownOld.delete(PREFIX + e.key.slice(OLD_PREFIX.length));
     const refused = e.key.startsWith(PREFIX) ? unstored.get(e.key) : undefined;
     if (refused && (safeGetItem(e.key) !== refused.over || (refused.over === null && e.newValue !== null)))
       unstored.delete(e.key);
@@ -83,16 +87,18 @@ function storedDraft(key: string): string {
   return stored === null ? "" : stored.slice(stored.indexOf(SEP) + 1);
 }
 
-export function getComposeDraft(key: string): string {
+// The draft and whether it came from the old key, from one read of each key.
+function lookup(key: string): { text: string; old: boolean } {
   const refused = unstored.get(key);
-  if (refused) return refused.text;
+  if (refused) return { text: refused.text, old: false };
   const text = storedDraft(key);
-  if (text) {
-    shownOld.delete(key);
-    return text;
-  }
+  if (text) return { text, old: false };
   const old = safeGetItem(oldKey(key));
-  return !old?.trim() || old === replacedOld.get(key) ? "" : old;
+  return !old?.trim() || old === replacedOld.get(key) ? { text: "", old: false } : { text: old, old: true };
+}
+
+export function getComposeDraft(key: string): string {
+  return lookup(key).text;
 }
 
 /** Kept exactly as typed; text that is only whitespace removes the draft. Whether storage took the change. */
@@ -121,10 +127,10 @@ export function clearComposeDraftIfHeld(key: string, text: string): boolean {
 /** The draft the sheet opens with and whether storage holds it. Old-key text it returns is what this page's next
  *  store removes; reading it again is harmless, so a render can call it. */
 export function readComposeDraft(key: string): { text: string; stored: boolean } {
-  const text = getComposeDraft(key);
-  const stored = !unstored.has(key);
-  if (stored && text && !storedDraft(key)) shownOld.set(key, text);
-  return { text, stored };
+  const { text, old } = lookup(key);
+  if (old) shownOld.set(key, text);
+  else if (text) shownOld.delete(key);
+  return { text, stored: !unstored.has(key) };
 }
 
 /** Marks the draft as opened in the sheet, so an Undo from before then no longer applies. Dismisses that Undo's toast,

@@ -251,17 +251,46 @@ describe("terminalComposeDrafts", () => {
     expect(getComposeDraft(key)).toBe("M");
   });
 
-  it("keeps an older tab's draft that returns to the text the sheet opened with after this page read a stored one", () => {
-    const key = composeDraftKey("mixed-aba", "agent", 0);
-    const old = "terminal:compose-draft:mixed-aba:agent:0";
+  // The sheet opens with old text B; the Draft indicator reads another tab's draft A, which that tab then sends.
+  it.each([
+    ["keeps an older tab's draft that returns to the text the sheet opened with", true, "B"],
+    ["clears the old text the sheet still holds, though the Draft indicator read a stored draft", false, null],
+  ])("%s", (_, olderTabRewrites, left) => {
+    const key = composeDraftKey(`mixed-aba-${olderTabRewrites}`, "agent", 0);
+    const old = `terminal:compose-draft:mixed-aba-${olderTabRewrites}:agent:0`;
     window.localStorage.setItem(old, "B");
     expect(readComposeDraft(key).text, "the sheet opens with it").toBe("B");
-    otherTabWrites(key, "A");
-    expect(getComposeDraft(key), "this page reads the other tab's draft").toBe("A");
-    window.localStorage.setItem(old, "C");
-    window.localStorage.setItem(old, "B");
-    expect(clearComposeDraftIfHeld(key, "A"), "this page sends it").toBe(true);
-    expect([window.localStorage.getItem(old), getComposeDraft(key)]).toEqual(["B", "B"]);
+    const saved = renderHook(() => useComposeDraftSaved(key));
+    act(() => deliver(otherTabWrites(key, "A")));
+    expect([saved.result.current, getComposeDraft(key)], "the indicator reads the other tab's draft").toEqual([
+      true,
+      "A",
+    ]);
+    if (olderTabRewrites)
+      for (const text of ["C", "B"]) {
+        window.localStorage.setItem(old, text);
+        deliver(new StorageEvent("storage", { key: old, newValue: text }));
+      }
+    act(() => deliver(otherTabWrites(key, "")));
+    expect(clearComposeDraftIfHeld(key, "B"), "the sheet sends what it holds").toBe(true);
+    expect([window.localStorage.getItem(old), getComposeDraft(key)]).toEqual([left, left ?? ""]);
+  });
+
+  it("keeps the old key when the sheet opens with a stored draft that another tab clears as it opens", () => {
+    const key = composeDraftKey("mixed-source", "agent", 0);
+    const old = "terminal:compose-draft:mixed-source:agent:0";
+    window.localStorage.setItem(old, "A");
+    setComposeDraft(key, "A");
+    const read = Storage.prototype.getItem;
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (this: Storage, k: string) {
+      const value = read.call(this, k);
+      if (k === key) window.localStorage.removeItem(key);
+      return value;
+    });
+    expect(readComposeDraft(key).text, "the sheet opens with the stored draft").toBe("A");
+    vi.restoreAllMocks();
+    setComposeDraft(key, "A, edited");
+    expect(window.localStorage.getItem(old)).toBe("A");
   });
 
   it("hides old text this page replaced but storage wouldn't remove, until a reload", async () => {
