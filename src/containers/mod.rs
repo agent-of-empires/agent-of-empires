@@ -12,8 +12,8 @@ pub mod stats;
 
 use std::collections::{HashMap, HashSet};
 
-use crate::cli::truncate_id;
 use crate::session::{Config, ContainerRuntimeName};
+use crate::util::truncate_id;
 pub(crate) use container_interface::InspectedContainer;
 pub use container_interface::{
     ContainerConfig, EnvEntry, NamedVolumeMount, RunPolicy, VolumeMount,

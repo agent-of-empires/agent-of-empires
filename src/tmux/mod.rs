@@ -959,7 +959,7 @@ fn is_aoe_session(name: &str) -> bool {
 /// carries. Immutable across renames: only the title portion of the name
 /// moves, so this is the durable handle from a session row to its panes.
 fn id_suffix(session_id: &str) -> String {
-    format!("_{}", crate::cli::truncate_id(session_id, 8))
+    format!("_{}", crate::util::truncate_id(session_id, 8))
 }
 
 /// How one kind of aoe tmux session's name is shaped for one session id, so a

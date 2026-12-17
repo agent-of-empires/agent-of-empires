@@ -20,6 +20,7 @@ use reqwest::StatusCode;
 use super::discovery::{resolved_passphrase, session_cache_dir};
 use super::http::HttpError;
 use crate::daemon::DaemonEndpoint;
+use crate::util::binding_secret::{decode_binding_secret, BINDING_SECRET_BYTES};
 
 const DEVICE_BINDING_FILENAME: &str = "cli_device_binding";
 const SESSION_COOKIE_FILENAME: &str = "cli_login_session";
@@ -210,7 +211,7 @@ fn device_binding_secret(endpoint: &DaemonEndpoint) -> String {
     let path = dir.join(DEVICE_BINDING_FILENAME);
     if let Ok(raw) = std::fs::read_to_string(&path) {
         let trimmed = raw.trim();
-        if crate::server::login::decode_binding_secret(trimmed).is_some() {
+        if decode_binding_secret(trimmed).is_some() {
             return trimmed.to_string();
         }
     }
@@ -223,7 +224,7 @@ fn generate_binding_secret() -> String {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
     use rand::RngExt;
-    let mut bytes = [0u8; 32];
+    let mut bytes = [0u8; BINDING_SECRET_BYTES];
     rand::rng().fill(&mut bytes);
     URL_SAFE_NO_PAD.encode(bytes)
 }
@@ -239,7 +240,7 @@ fn load_persisted(endpoint: &DaemonEndpoint) -> Option<PassphraseSession> {
     let dir = session_cache_dir(endpoint)?;
     let binding_secret = std::fs::read_to_string(dir.join(DEVICE_BINDING_FILENAME)).ok()?;
     let binding_secret = binding_secret.trim().to_string();
-    crate::server::login::decode_binding_secret(&binding_secret)?;
+    decode_binding_secret(&binding_secret)?;
     let cookie = std::fs::read_to_string(dir.join(SESSION_COOKIE_FILENAME)).ok()?;
     let cookie = cookie.trim().to_string();
     if cookie.len() <= "aoe_session=".len() || !cookie.starts_with("aoe_session=") {
@@ -461,7 +462,7 @@ mod tests {
     #[test]
     fn generated_binding_secret_round_trips_through_server_decoder() {
         let secret = generate_binding_secret();
-        assert!(crate::server::login::decode_binding_secret(&secret).is_some());
+        assert!(decode_binding_secret(&secret).is_some());
     }
 
     #[test]
@@ -472,7 +473,7 @@ mod tests {
         let first = device_binding_secret(&endpoint);
         let second = device_binding_secret(&endpoint);
         assert_eq!(first, second);
-        assert!(crate::server::login::decode_binding_secret(&first).is_some());
+        assert!(decode_binding_secret(&first).is_some());
     }
 
     #[test]
@@ -486,7 +487,7 @@ mod tests {
         .unwrap();
 
         let secret = device_binding_secret(&endpoint);
-        assert!(crate::server::login::decode_binding_secret(&secret).is_some());
+        assert!(decode_binding_secret(&secret).is_some());
     }
 
     #[test]

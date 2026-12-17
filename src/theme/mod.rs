@@ -1,7 +1,6 @@
-//! TUI theme and styling: builtin TOML embedding, custom theme discovery, and
+//! Themes: builtin TOML embedding, custom theme discovery, and
 //! load/serialize glue. `themes` holds the `Theme` struct and its Empire-mirror
-//! `Default`; `palette` does the 24-bit to xterm-256 downsampling. The public
-//! surface is re-exported here so callers keep `crate::tui::styles::*`.
+//! `Default`; `palette` does the 24-bit to xterm-256 downsampling.
 
 mod contrast;
 mod palette;
@@ -29,47 +28,47 @@ pub const BUILTIN_THEMES: &[BuiltinTheme] = &[
     BuiltinTheme {
         name: "zinc",
         label: Some("dark"),
-        source: include_str!("../../../themes/builtin/zinc.toml"),
+        source: include_str!("../../themes/builtin/zinc.toml"),
     },
     BuiltinTheme {
         name: "light",
         label: Some("light"),
-        source: include_str!("../../../themes/builtin/light.toml"),
+        source: include_str!("../../themes/builtin/light.toml"),
     },
     BuiltinTheme {
         name: "empire",
         label: None,
-        source: include_str!("../../../themes/builtin/empire.toml"),
+        source: include_str!("../../themes/builtin/empire.toml"),
     },
     BuiltinTheme {
         name: "phosphor",
         label: None,
-        source: include_str!("../../../themes/builtin/phosphor.toml"),
+        source: include_str!("../../themes/builtin/phosphor.toml"),
     },
     BuiltinTheme {
         name: "tokyo-night-storm",
         label: None,
-        source: include_str!("../../../themes/builtin/tokyo-night-storm.toml"),
+        source: include_str!("../../themes/builtin/tokyo-night-storm.toml"),
     },
     BuiltinTheme {
         name: "catppuccin-latte",
         label: None,
-        source: include_str!("../../../themes/builtin/catppuccin-latte.toml"),
+        source: include_str!("../../themes/builtin/catppuccin-latte.toml"),
     },
     BuiltinTheme {
         name: "dracula",
         label: None,
-        source: include_str!("../../../themes/builtin/dracula.toml"),
+        source: include_str!("../../themes/builtin/dracula.toml"),
     },
     BuiltinTheme {
         name: "rose-pine",
         label: None,
-        source: include_str!("../../../themes/builtin/rose-pine.toml"),
+        source: include_str!("../../themes/builtin/rose-pine.toml"),
     },
     BuiltinTheme {
         name: "deep-ocean",
         label: None,
-        source: include_str!("../../../themes/builtin/deep-ocean.toml"),
+        source: include_str!("../../themes/builtin/deep-ocean.toml"),
     },
 ];
 
@@ -342,7 +341,7 @@ mod tests {
     #[test]
     fn concurrent_load_theme_does_not_deadlock() {
         if !crate::tui::isolated_test_process(
-            "tui::styles::tests::concurrent_load_theme_does_not_deadlock",
+            "theme::tests::concurrent_load_theme_does_not_deadlock",
             std::time::Duration::from_secs(5),
         ) {
             return;
@@ -385,7 +384,7 @@ mod tests {
     #[test]
     fn default_does_not_recurse_through_load_theme() {
         if !crate::tui::isolated_test_process(
-            "tui::styles::tests::default_does_not_recurse_through_load_theme",
+            "theme::tests::default_does_not_recurse_through_load_theme",
             std::time::Duration::from_secs(5),
         ) {
             return;

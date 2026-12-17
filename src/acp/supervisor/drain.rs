@@ -4078,8 +4078,8 @@ exit 0
     async fn respawn_reinjects_plugin_served_servers() {
         use crate::acp::mcp_rewrite::test_support::SlotGuard;
         use crate::plugin::mcp_serve::test_support::{names, ServingRewriter};
-        use crate::server::daemon_endpoint::{test_support::EndpointGuard, DaemonEndpoint};
-        use crate::server::session_credential::McpSessionSecret;
+        use crate::session::mcp::daemon_endpoint::{test_support::EndpointGuard, DaemonEndpoint};
+        use crate::session::mcp::session_credential::McpSessionSecret;
         use agent_client_protocol::v1::schema::McpServer;
 
         let (_home, temp) = isolate_home();

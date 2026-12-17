@@ -26,17 +26,17 @@ mod sandbox_login_poller;
 mod session_feed;
 pub mod settings;
 pub(crate) mod structured_view;
-pub(crate) mod styles;
 mod suggestions;
 mod telemetry;
 mod worker;
 
+pub(crate) use crate::theme as styles;
 pub use app::*;
 
 /// Re-enter one libtest case in a private, killable process. Output stays off
 /// the terminal, including OSC52 sequences emitted by clipboard tests.
 #[cfg(test)]
-fn isolated_test_process(test: &str, timeout: std::time::Duration) -> bool {
+pub(crate) fn isolated_test_process(test: &str, timeout: std::time::Duration) -> bool {
     use std::process::{Command, Stdio};
     let _env = crate::session::test_support::EnvGuard::read_lock();
     const CHILD: &str = "AOE_TUI_TEST_CHILD";

@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use clap::Subcommand;
 
 use crate::acp::agent_registry::AgentRegistry;
+use crate::acp::command_lookup::{command_present, doctor_environment, find_in_path};
 use crate::acp::install_hints::install_hint_for;
 use crate::acp::node;
 use crate::agents::registry_lifecycle;
@@ -665,52 +666,11 @@ fn check_node() -> NodeStatus {
     }
 }
 
-fn find_in_path(binary: &str) -> Option<String> {
-    which::which(binary)
-        .ok()
-        .map(|p| p.to_string_lossy().into_owned())
-}
-
 fn bundled_adapter_names() -> Vec<&'static str> {
     crate::acp::adapters::BUNDLED_ADAPTERS
         .iter()
         .map(|a| a.binary)
         .collect()
-}
-
-/// The configured `environment`, whose PATH a spawn also searches for an agent CLI.
-fn doctor_environment() -> Vec<(String, String)> {
-    crate::session::environment::resolve_host_environment_pairs(
-        &crate::session::Config::load_or_warn().environment,
-    )
-}
-
-pub(crate) fn command_present(command: &str) -> bool {
-    if command.contains("${aoe_data_dir}") {
-        return crate::session::get_app_dir()
-            .map(|dir| {
-                std::path::Path::new(&command.replace("${aoe_data_dir}", &dir.to_string_lossy()))
-                    .exists()
-            })
-            .unwrap_or(false);
-    }
-    if command.contains("${") {
-        false
-    } else if command.contains('/') || command.contains('\\') {
-        std::path::Path::new(command).exists()
-    } else {
-        if crate::acp::adapters::is_bundled(command) {
-            return crate::acp::adapters::pinned_launch_block(
-                command,
-                &doctor_environment(),
-                crate::session::Config::load_or_warn()
-                    .acp
-                    .auto_install_adapters,
-            )
-            .is_none();
-        }
-        find_in_path(command).is_some()
-    }
 }
 
 fn agents() -> Result<()> {

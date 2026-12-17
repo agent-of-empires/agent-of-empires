@@ -41,6 +41,47 @@ const CLI_USAGE_MIN_GAP: Duration = Duration::from_secs(24 * 60 * 60);
 /// Bounds retries after a failed send while the daily slot stays open.
 const CLI_USAGE_RETRY_GAP: Duration = Duration::from_secs(60 * 60);
 
+/// Every command name `cli_usage` may carry. Tests in `cli` hold it to the clap definition.
+pub const CLI_COMMAND_NAMES: &[&str] = &[
+    "add",
+    "agents",
+    "init",
+    "setup",
+    "list",
+    "ps",
+    "logs",
+    "log_level",
+    "remove",
+    "send",
+    "suggest",
+    "status",
+    "killall",
+    "daemon",
+    "session",
+    "group",
+    "plugin",
+    "profile",
+    "project",
+    "sandbox",
+    "worktree",
+    "tmux",
+    "sounds",
+    "theme",
+    "settings",
+    "cityhall",
+    "telemetry",
+    "mcp",
+    "skill",
+    "hooks",
+    "serve",
+    "url",
+    "acp",
+    "uninstall",
+    "update",
+    "migrate",
+    "completion",
+];
+
 pub const SNAPSHOT_BASE_INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
 
 const SNAPSHOT_JITTER: Duration = Duration::from_secs(30 * 60);
@@ -407,7 +448,7 @@ pub fn build_cli_usage() -> Option<CliUsage> {
     let (counts, window_start) = state::cli_usage_window();
     let command_counts: BTreeMap<String, u32> = counts
         .into_iter()
-        .filter(|(name, _)| crate::cli::CLI_COMMAND_NAMES.contains(&name.as_str()))
+        .filter(|(name, _)| CLI_COMMAND_NAMES.contains(&name.as_str()))
         .collect();
     if command_counts.is_empty() {
         return None;

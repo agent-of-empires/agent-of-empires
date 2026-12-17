@@ -260,68 +260,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sandbox_url_needs_a_wildcard_bind_and_the_allowed_host() {
-        use crate::server::access::resolve_access_policy;
-
-        let none: &[&str] = &[];
-        // (bind host, bound addr, extra allowed hosts, expected)
-        let cases: [(&str, &str, &[&str], Option<&str>); 13] = [
-            ("127.0.0.1", "127.0.0.1:8080", &[SANDBOX_HOST], None),
-            ("::1", "[::1]:8080", &[SANDBOX_HOST], None),
-            ("::", "[::ffff:127.0.0.1]:8080", &[SANDBOX_HOST], None),
-            ("0.0.0.0", "0.0.0.0:8081", &[SANDBOX_HOST], Some("8081")),
-            ("::", "[::]:9000", &[SANDBOX_HOST], Some("9000")),
-            // A specific interface does not accept connections on the container gateway
-            // address `host.containers.internal` resolves to, so only a wildcard bind
-            // gets a URL.
-            ("192.0.2.7", "192.0.2.7:80", &[SANDBOX_HOST], None),
-            ("2001:db8::7", "[2001:db8::7]:80", &[SANDBOX_HOST], None),
-            ("0.0.0.0", "0.0.0.0:8081", none, None),
-            ("192.0.2.7", "192.0.2.7:80", &["example.test"], None),
-            (
-                "0.0.0.0",
-                "0.0.0.0:8081",
-                &["Host.Containers.Internal"],
-                Some("8081"),
-            ),
-            (
-                "0.0.0.0",
-                "0.0.0.0:8081",
-                &["host.containers.internal."],
-                Some("8081"),
-            ),
-            (
-                "0.0.0.0",
-                "0.0.0.0:8081",
-                &["host.containers.internal:8081"],
-                Some("8081"),
-            ),
-            (
-                "0.0.0.0",
-                "0.0.0.0:8081",
-                &["host.containers.internal.evil"],
-                None,
-            ),
-        ];
-        for (bind, addr, extra, want) in cases {
-            let extra: Vec<String> = extra.iter().map(|h| h.to_string()).collect();
-            let addr: SocketAddr = addr.parse().unwrap();
-            let (hosts, _) = resolve_access_policy(bind, addr.port(), &extra, &[], None);
-            let want = want.map(|port| format!("http://{SANDBOX_HOST}:{port}"));
-            assert_eq!(
-                sandbox_url_for(addr, &hosts, true),
-                want,
-                "{bind} {addr} {extra:?}"
-            );
-            assert_eq!(
-                sandbox_url_for(addr, &hosts, false),
-                None,
-                "{bind} {addr} {extra:?}: the plaintext gate rejects a sandbox peer"
-            );
-        }
-    }
-
-    #[test]
     fn plugin_route_prefers_the_socket_then_the_sandbox_url() {
         let dir = tempfile::tempdir().unwrap();
         let secret = Arc::new(McpSessionSecret::load_or_generate(&dir.path().join("s")).unwrap());

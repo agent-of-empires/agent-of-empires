@@ -93,6 +93,24 @@ pub(crate) fn reports_tmux_session_gone(last_error: &LastError) -> bool {
     last_error.absence() == Some(TmuxAbsence::Gone)
 }
 
+/// Confirmed absence only: a gone pane's latch, unless tmux now reports the session present. An
+/// unreachable tmux server leaves a plain `Error`, and a launch that holds the reservation has not
+/// created its pane yet.
+pub(crate) fn is_terminated(
+    status: Status,
+    last_error: &LastError,
+    launching: bool,
+    existence: crate::tmux::SessionExistence,
+) -> bool {
+    !launching
+        && (status == Status::Stopped
+            || (status == Status::Error
+                && existence != crate::tmux::SessionExistence::Present
+                && reports_tmux_session_gone(last_error))
+            // A capture that loses a vanishing pane reads as Idle, so recheck the pane itself.
+            || existence == crate::tmux::SessionExistence::Absent)
+}
+
 /// `last_error` for a sustained unreachable tmux server; not evidence the pane is gone.
 pub const TMUX_SERVER_UNREACHABLE_ERROR: &str =
     "tmux server could not be reached. It may be busy or have crashed.";

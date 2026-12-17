@@ -2216,7 +2216,7 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
             latched.unknown_since = Some(std::time::Instant::now() - Duration::from_secs(60));
             latched.update_status_with_metadata_inner(None, None);
             assert_eq!(latched.last_error.as_deref(), Some(gone.as_str()));
-            assert!(crate::cli::session::is_terminated(
+            assert!(is_terminated(
                 latched.status,
                 &latched.last_error,
                 false,
@@ -2329,7 +2329,7 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
             inst.unknown_since = Some(std::time::Instant::now() - Duration::from_secs(60));
             inst.update_status_with_metadata_inner(None, None);
             assert_eq!(inst.last_error.as_deref(), Some(gone.as_str()));
-            assert!(crate::cli::session::is_terminated(
+            assert!(is_terminated(
                 inst.status,
                 &inst.last_error,
                 false,
@@ -2446,7 +2446,7 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
         // refusing stays Gone. Every row runs before the assertion.
         {
             let terminated = |inst: &Instance| {
-                crate::cli::session::is_terminated(
+                is_terminated(
                     inst.status,
                     &inst.last_error,
                     false,

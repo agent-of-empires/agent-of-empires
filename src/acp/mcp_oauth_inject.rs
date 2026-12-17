@@ -4,14 +4,14 @@ use std::path::Path;
 use tracing::warn;
 
 use crate::acp::mcp_rewrite::McpCredentialVar;
-use crate::server::daemon_endpoint::{NoRoute, PluginRoute};
 use crate::server::mcp_oauth_proxy::forwards_server_header;
 use crate::server::plugin_mcp_socket as socket;
-use crate::server::session_credential::McpSessionSecret;
+use crate::session::mcp::daemon_endpoint::{NoRoute, PluginRoute};
 use crate::session::mcp::mcp_auth::{McpAuthKey, McpAuthKeyId, McpProjectScope};
 use crate::session::mcp::mcp_auth_store::McpAuthStore;
 use crate::session::mcp::mcp_model::{McpProvenance, ResolvedMcpServer};
 use crate::session::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
+use crate::session::mcp::session_credential::McpSessionSecret;
 
 #[derive(Default)]
 pub struct OAuthLogins {

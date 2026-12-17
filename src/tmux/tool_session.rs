@@ -5,7 +5,7 @@ use anyhow::{bail, Result};
 
 use super::utils::{append_session_setup_args, is_pane_dead, sanitize_session_name};
 use super::{refresh_session_cache, TOOL_PREFIX};
-use crate::cli::truncate_id;
+use crate::util::truncate_id;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct LegacyToolScope {

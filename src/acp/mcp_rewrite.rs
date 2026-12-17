@@ -14,7 +14,7 @@ use tracing::warn;
 
 use crate::acp::acp_client::{known_container_workdir, AcpError, SandboxLayout};
 use crate::plugin::mcp_serve::{PluginListing, ServedServer};
-use crate::server::daemon_endpoint::SandboxSocket;
+use crate::session::mcp::daemon_endpoint::SandboxSocket;
 use crate::session::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
 use crate::session::{SandboxInfo, WorkspaceInfo};
 
@@ -170,7 +170,7 @@ impl McpSandbox {
             || known(info),
             session_id,
         );
-        sandbox.plugin_socket = crate::server::daemon_endpoint::daemon_endpoint()
+        sandbox.plugin_socket = crate::session::mcp::daemon_endpoint::daemon_endpoint()
             .and_then(|endpoint| endpoint.sandbox_socket)
             .map_or(SandboxSocket::Unmounted, |reach| match runtime {
                 RuntimeUse::Ask => reach(session_id),
