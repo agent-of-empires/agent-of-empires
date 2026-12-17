@@ -13,6 +13,7 @@ use super::{
     SessionExistence, SESSION_PREFIX,
 };
 use crate::cli::truncate_id;
+use crate::daemon::AgentPaneIdentity;
 use crate::process;
 use crate::session::environment::shell_escape_script_word;
 use crate::session::Status;
@@ -62,6 +63,18 @@ impl PaneEnvMutation {
 /// the web daemon and the native TUI read and write the same state.
 const SIZE_OWNER_OPT: &str = "@aoe_size_owner";
 const SIZE_OWNER_HB_OPT: &str = "@aoe_size_owner_hb";
+
+enum SizeRestore<'a> {
+    None,
+    Current,
+    Windows(&'a [u32]),
+}
+
+struct AgentResize<'a> {
+    window: u32,
+    pane: &'a AgentPaneIdentity,
+    resized_windows: &'a mut Vec<u32>,
+}
 
 /// Outcome of claiming a tmux owner lease. `Held` means a live owner exists;
 /// `Error` means tmux could not answer.
@@ -1554,12 +1567,25 @@ impl Session {
     /// escapes (unlike `capture_pane`, which passes `-e`), so callers match on the
     /// text rather than on embedded SGR sequences. Used to scrape the pane.
     pub fn capture_plain(&self, lines: usize) -> Result<String> {
-        // The existence probe and capture share one deadline.
+        self.capture_plain_for_preview(lines, None)
+    }
+
+    pub(crate) fn capture_plain_for_preview(
+        &self,
+        lines: usize,
+        pinned_pane: Option<&AgentPaneIdentity>,
+    ) -> Result<String> {
         let deadline = crate::tmux::TmuxCommandDeadline::new();
-        if !self.exists_with_deadline(&deadline) {
-            return Ok(String::new());
-        }
-        let target = format!("={}:^", self.name);
+        let target = match pinned_pane {
+            Some(pane) if self.matches_agent_pane(pane, &deadline)? => {
+                std::borrow::Cow::Borrowed(pane.pane_id.as_str())
+            }
+            Some(_) => return Ok(String::new()),
+            None if self.exists_with_deadline(&deadline) => {
+                std::borrow::Cow::Owned(format!("={}:^", self.name))
+            }
+            None => return Ok(String::new()),
+        };
         let mut command = crate::tmux::tmux_command();
         command.args([
             "capture-pane",
@@ -1621,7 +1647,7 @@ impl Session {
     /// agrees and the cursor never blinks.
     pub fn capture_pane_with_cursor(&self, lines: usize) -> Result<(String, Option<PaneCursor>)> {
         let deadline = crate::tmux::TmuxCommandDeadline::new();
-        self.capture_pane_with_cursor_with_deadline(lines, &deadline)
+        self.capture_pane_with_cursor_with_deadline(lines, None, &deadline)
     }
 
     /// The pane a held VT channel owns, which input and capture must keep targeting.
@@ -1649,12 +1675,144 @@ impl Session {
             .ok_or_else(|| anyhow::anyhow!("No agent pane in session {}", self.name))
     }
 
+    /// Sample the foreground identity of a pane while it belongs to this session.
+    pub(crate) fn agent_pane_identity(
+        &self,
+        pane: &str,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Result<Option<AgentPaneIdentity>> {
+        Ok(self
+            .observe_agent_pane(pane, deadline)?
+            .map(|(identity, _)| identity))
+    }
+
+    pub(crate) fn matches_agent_pane(
+        &self,
+        expected: &AgentPaneIdentity,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Result<bool> {
+        Ok(self
+            .agent_pane_identity(&expected.pane_id, deadline)?
+            .as_ref()
+            == Some(expected))
+    }
+
+    fn observe_agent_pane(
+        &self,
+        pane: &str,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Result<Option<(AgentPaneIdentity, u32)>> {
+        if !super::utils::is_pane_id(pane) {
+            return Ok(None);
+        }
+        // Only this pane may contribute command text to the result.
+        const FIELDS: &str =
+            "#{pane_dead}\t#{pane_pid}\t#{window_id}\t#{pane_current_command}\t#{pane_start_command}";
+        let mut command = crate::tmux::tmux_query_command();
+        command.args([
+            "list-panes",
+            "-s",
+            "-t",
+            &format!("={}:", self.name),
+            "-F",
+            &format!("#{{?#{{==:#{{pane_id}},{pane}}},{FIELDS},}}"),
+        ]);
+        let output = deadline.run(&mut command)?;
+        if !output.status.success() {
+            if super::utils::session_confirmed_absent(&output.stderr, &self.name, deadline) {
+                return Ok(None);
+            }
+            bail!(
+                "tmux list-panes failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let fields = std::str::from_utf8(&output.stdout)?.trim_matches('\n');
+        if fields.is_empty() {
+            return Ok(None);
+        }
+        let mut fields = fields.splitn(5, '\t');
+        let dead = fields.next().unwrap_or_default();
+        if dead == "1" {
+            return Ok(None);
+        }
+        let (Some(pane_pid), Some(window), Some(command), Some(start)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            bail!("tmux did not report the state of pane {pane}");
+        };
+        anyhow::ensure!(
+            dead == "0" && !command.is_empty(),
+            "tmux did not report a live command for pane {pane}"
+        );
+        if super::utils::is_pane_running_shell_command(
+            command,
+            start.contains(PANE_ENV_FILE_PREFIX),
+        ) {
+            return Ok(None);
+        }
+        let pane_pid = pane_pid.parse::<u32>()?;
+        let foreground_pid = process::foreground_group_leader(pane_pid)?.ok_or_else(|| {
+            anyhow::anyhow!("Could not identify the foreground process of pane {pane}")
+        })?;
+        let foreground_birth =
+            process::process_birth_identity(foreground_pid)?.ok_or_else(|| {
+                anyhow::anyhow!("The foreground process of pane {pane} changed during inspection")
+            })?;
+        let foreground_image = process::foreground_image_identity(foreground_pid)?;
+        #[cfg(target_os = "linux")]
+        anyhow::ensure!(
+            foreground_image.is_some(),
+            "The foreground executable of pane {pane} is unavailable"
+        );
+        anyhow::ensure!(
+            process::foreground_group_leader(pane_pid)? == Some(foreground_pid),
+            "The foreground process of pane {pane} changed during inspection"
+        );
+        Ok(Some((
+            AgentPaneIdentity {
+                pane_id: pane.to_owned(),
+                pane_pid,
+                foreground_pid,
+                foreground_birth,
+                foreground_image,
+                foreground_command: command.to_owned(),
+            },
+            window
+                .strip_prefix('@')
+                .ok_or_else(|| anyhow::anyhow!("tmux did not report the window for pane {pane}"))?
+                .parse()?,
+        )))
+    }
+
+    fn confirmed_agent_window(
+        &self,
+        expected: &AgentPaneIdentity,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Result<u32> {
+        self.observe_agent_pane(&expected.pane_id, deadline)?
+            .filter(|(current, _)| current == expected)
+            .map(|(_, window)| window)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "The confirmed agent process changed before input could be delivered"
+                )
+            })
+    }
+
     pub(crate) fn capture_pane_with_cursor_with_deadline(
         &self,
         lines: usize,
+        pinned_pane: Option<&AgentPaneIdentity>,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Result<(String, Option<PaneCursor>)> {
-        let target = self.live_pane_target_with_deadline(deadline)?;
+        let target = match pinned_pane {
+            Some(pane) if self.matches_agent_pane(pane, deadline)? => {
+                std::borrow::Cow::Borrowed(pane.pane_id.as_str())
+            }
+            Some(_) => return Ok((String::new(), None)),
+            None => std::borrow::Cow::Owned(self.live_pane_target_with_deadline(deadline)?),
+        };
         let start = format!("-{}", lines);
         const HEADER_FMT: &str = CURSOR_FMT;
         let joined_mark = crate::tmux::wraps::sentinel();
@@ -1702,6 +1860,12 @@ impl Session {
         let output = deadline.run(&mut command)?;
 
         if !output.status.success() {
+            if pinned_pane.is_some() {
+                bail!(
+                    "tmux capture failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
             return Ok((String::new(), None));
         }
 
@@ -1760,23 +1924,7 @@ impl Session {
     pub fn send_raw_bytes(&self, bytes: &[u8]) -> Result<()> {
         let target =
             self.live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())?;
-        Self::send_raw_bytes_to(&target, bytes)
-    }
-
-    fn send_raw_bytes_to(target: &str, bytes: &[u8]) -> Result<()> {
-        for batch in raw_byte_batches(bytes) {
-            let output = crate::tmux::tmux_command()
-                .args(["send-keys", "-t", target, "-H"])
-                .args(&batch)
-                .output()?;
-            if !output.status.success() {
-                anyhow::bail!(
-                    "tmux send-keys -H exited non-zero for {} bytes",
-                    bytes.len()
-                );
-            }
-        }
-        Ok(())
+        InputPane::Resolved(&target).send_raw_bytes(bytes)
     }
 
     /// Paste `text` into the session's first pane through tmux's own paste
@@ -1786,13 +1934,11 @@ impl Session {
     /// and simple REPLs that never asked for them, which render the leftovers
     /// as literal `00~` / `01~` text on the live-send paste path.
     ///
-    /// See `send_via_paste_buffer` for the buffer-naming and cleanup
-    /// contract. tmux translates LF to CR in the buffer by default, matching
-    /// the raw-byte encoding this replaces.
+    /// tmux translates LF to CR by default.
     pub fn paste_text(&self, text: &str) -> Result<()> {
         let target =
             self.live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())?;
-        Self::send_via_paste_buffer(&target, text)
+        InputPane::Resolved(&target).paste(text)
     }
 
     pub fn get_pane_pid(&self) -> Option<u32> {
@@ -1815,8 +1961,7 @@ impl Session {
     /// Short single-line text is delivered via `send-keys -l`; multi-line or
     /// long payloads route through `paste-buffer -p` (bracketed paste) so the
     /// receiving agent ingests the whole block as a paste rather than
-    /// submitting per line. See `send_keys_with_delay` for the threshold and
-    /// `send_via_paste_buffer` for the bracketed-paste contract.
+    /// submitting per line.
     pub fn send_keys(&self, text: &str) -> Result<()> {
         self.send_keys_with_delay(text, 0)
     }
@@ -1833,7 +1978,7 @@ impl Session {
 
         let target =
             self.live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())?;
-        Self::send_keys_to(&target, text, enter_delay_ms, None)
+        Self::send_keys_to(InputPane::Resolved(&target), text, enter_delay_ms, None)
     }
 
     /// [`Self::send_keys_with_delay`] to exactly `pane`, a `#{pane_id}`: text and Enter
@@ -1844,7 +1989,17 @@ impl Session {
         if !self.holds_pane(pane) {
             bail!("tmux pane '{pane}' is no longer in session {}", self.name);
         }
-        Self::send_keys_to(pane, text, enter_delay_ms, Some(self))
+        Self::send_keys_to(InputPane::Resolved(pane), text, enter_delay_ms, Some(self))
+    }
+
+    /// Submit only while the receipt's pane still holds a live agent, including after the delay.
+    pub(crate) fn send_keys_to_agent_pane(
+        &self,
+        pane: &AgentPaneIdentity,
+        text: &str,
+        enter_delay_ms: u64,
+    ) -> Result<()> {
+        Self::send_keys_to(InputPane::Agent(self, pane), text, enter_delay_ms, None)
     }
 
     fn holds_pane(&self, pane: &str) -> bool {
@@ -1858,11 +2013,12 @@ impl Session {
 
     /// `checked`, when set, is the session `target` must still be in for Enter.
     fn send_keys_to(
-        target: &str,
+        input: InputPane<'_>,
         text: &str,
         enter_delay_ms: u64,
         checked: Option<&Self>,
     ) -> Result<()> {
+        let target = input.id();
         let delivery = submit_text(text);
         tracing::debug!(target: "tmux.command",
             "send_keys_with_delay: bytes={} lines={} paste={} target={}",
@@ -1873,17 +2029,8 @@ impl Session {
         );
 
         match delivery {
-            SubmitText::Paste(text) => Self::send_via_paste_buffer(target, text)?,
-            SubmitText::Literal(payload) => {
-                let (head, semis) = peel_trailing_semicolons(&payload);
-                if !head.is_empty() {
-                    // `--` so lines starting with `-` are not read as tmux flags.
-                    Self::tmux_send(target, &["-l", "--", head])?;
-                }
-                if semis > 0 {
-                    Self::send_raw_bytes_to(target, &vec![b';'; semis])?;
-                }
-            }
+            SubmitText::Paste(text) => input.paste(text)?,
+            SubmitText::Literal(payload) => input.send_literal(&payload)?,
         }
 
         if enter_delay_ms > 0 {
@@ -1901,10 +2048,7 @@ impl Session {
             }
         }
 
-        // Enter to submit
-        Self::tmux_send(target, &["Enter"])?;
-
-        Ok(())
+        input.send_keys(&["Enter"])
     }
 
     /// Send exactly these tokens, with no implicit Enter, to answer an agent's own
@@ -1919,10 +2063,10 @@ impl Session {
         for token in tokens {
             match token {
                 crate::agents::KeyToken::Literal(text) => {
-                    Self::tmux_send(&target, &["-l", "--", text])?;
+                    InputPane::Resolved(&target).send_keys(&["-l", "--", text])?;
                 }
                 crate::agents::KeyToken::Named(name) => {
-                    Self::tmux_send(&target, &[name])?;
+                    InputPane::Resolved(&target).send_keys(&[name])?;
                 }
             }
         }
@@ -1943,15 +2087,51 @@ impl Session {
         if !self.exists() {
             return;
         }
-        let mut command = crate::tmux::tmux_command();
-        command.args([
-            "set-option",
+        Self::reset_window_size(
+            &format!("={}:", self.name),
+            &crate::tmux::TmuxCommandDeadline::new(),
+        );
+    }
+
+    /// Restore automatic sizing for `windows`, except the session's current
+    /// window: a surface that took over sizes that one and must keep it.
+    pub(crate) fn restore_automatic_size_except(&self, windows: &[u32]) {
+        let deadline = crate::tmux::TmuxCommandDeadline::new();
+        let mut probe = crate::tmux::tmux_command();
+        probe.args([
+            "display-message",
+            "-p",
             "-t",
             &format!("={}:", self.name),
+            "-F",
+            "#{window_id}",
+        ]);
+        let Some(current) = deadline
+            .run(&mut probe)
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        else {
+            // The successor's window is unknown, so leaving the moved window
+            // manual beats stomping a live owner's geometry.
+            return;
+        };
+        for window in windows {
+            if current != format!("@{window}") {
+                Self::reset_window_size(&format!("={}:@{window}", self.name), &deadline);
+            }
+        }
+    }
+
+    fn reset_window_size(target: &str, deadline: &crate::tmux::TmuxCommandDeadline) {
+        let _ = deadline.run(crate::tmux::tmux_command().args([
+            "set-option",
+            "-w",
+            "-t",
+            target,
             "window-size",
             "latest",
-        ]);
-        let _ = crate::tmux::run_tmux_command_with_timeout(&mut command);
+        ]));
     }
 
     /// Read the live vertical chrome (status-bar rows) for pane_target from
@@ -2089,25 +2269,41 @@ impl Session {
         hb_opt: &str,
         owner_id: &str,
         heartbeat: u64,
-        restore_window_size: bool,
+        restore: SizeRestore<'_>,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) {
         let condition = Self::owner_pair_condition(opt, hb_opt, owner_id, &heartbeat.to_string());
-        let target = Self::tmux_command_string_literal(&format!("={}:", self.name));
+        self.release_owner_matching_with_deadline(opt, hb_opt, &condition, restore, deadline);
+    }
+
+    fn release_owner_matching_with_deadline(
+        &self,
+        opt: &str,
+        hb_opt: &str,
+        condition: &str,
+        restore: SizeRestore<'_>,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) {
+        use std::fmt::Write as _;
+
+        let session = format!("={}:", self.name);
+        let target = Self::tmux_command_string_literal(&session);
         let mut release =
             format!("set-option -u -t {target} {opt} ; set-option -u -t {target} {hb_opt}");
-        if restore_window_size {
-            release.push_str(&format!(" ; set-option -t {target} window-size latest"));
+        match restore {
+            SizeRestore::None => {}
+            SizeRestore::Current => {
+                let _ = write!(release, " ; set-option -w -t {target} window-size latest");
+            }
+            SizeRestore::Windows(windows) => {
+                for window in windows {
+                    let target = Self::tmux_command_string_literal(&format!("{session}@{window}"));
+                    let _ = write!(release, " ; set-option -qw -t {target} window-size latest");
+                }
+            }
         }
         let mut command = crate::tmux::tmux_command();
-        command.args([
-            "if-shell",
-            "-t",
-            &format!("={}:", self.name),
-            "-F",
-            &condition,
-            &release,
-        ]);
+        command.args(["if-shell", "-t", &session, "-F", condition, &release]);
         if let Err(error) = deadline.run(&mut command) {
             tracing::debug!(target: "tmux.command", %error, "owner release failed");
         }
@@ -2221,7 +2417,12 @@ impl Session {
         }
         if replaced.is_err() {
             self.release_owner_pair_at_with_deadline(
-                opt, hb_opt, owner_id, heartbeat, false, deadline,
+                opt,
+                hb_opt,
+                owner_id,
+                heartbeat,
+                SizeRestore::None,
+                deadline,
             );
             return OwnerClaim::Error;
         }
@@ -2368,6 +2569,7 @@ impl Session {
     fn resize_window_if_format_with_deadline(
         &self,
         condition: &str,
+        pinned: Option<(u32, &AgentPaneIdentity)>,
         cols: u16,
         rows: u16,
         deadline: &crate::tmux::TmuxCommandDeadline,
@@ -2375,7 +2577,32 @@ impl Session {
         if cols == 0 || rows == 0 {
             return None;
         }
-        let pane_target = format!("={}:^", self.name);
+        let (pane_target, window_target, guard_target, condition) = match pinned {
+            Some((window, pane)) => {
+                let window = format!("={}:@{window}", self.name);
+                let target = format!("{window}.{}", pane.pane_id);
+                let pane_matches = format!(
+                    "#{{&&:#{{==:#{{pane_id}},{}}},#{{==:#{{pane_pid}},{}}}}}",
+                    pane.pane_id, pane.pane_pid,
+                );
+                let guard = format!("#{{&&:{condition},{pane_matches}}}");
+                (
+                    target.clone(),
+                    window,
+                    target,
+                    std::borrow::Cow::Owned(guard),
+                )
+            }
+            None => {
+                let first = format!("={}:^", self.name);
+                (
+                    first.clone(),
+                    first,
+                    format!("={}:", self.name),
+                    std::borrow::Cow::Borrowed(condition),
+                )
+            }
+        };
         let window_rows = self
             .pane_chrome_rows_with_deadline(&pane_target, deadline)
             .map(|chrome| rows.saturating_add(chrome))
@@ -2383,26 +2610,12 @@ impl Session {
         // if-shell -F evaluates the owner/attachment guard and inserts this
         // branch in the same tmux command queue. No other client can replace
         // the guarded state between the check and resize-window.
-        //
-        // Target the FIRST window (`:^`) explicitly: a bare session target
-        // resolves to the session's current window, so on a session where the
-        // user created more windows the resize would land on the wrong one
-        // while the chrome probe above and the preview capture both use the
-        // first. The observed-size reconcile also reads the first window, so
-        // resizing any other would loop forever chasing a mismatch.
-        let target = Self::tmux_command_string_literal(&format!("={}:^", self.name));
+        let target = Self::tmux_command_string_literal(&window_target);
         let resize = format!(
             "resize-window -t {target} -x {cols} -y {window_rows} ; display-message -p aoe-resize-applied"
         );
         let mut command = crate::tmux::tmux_command();
-        command.args([
-            "if-shell",
-            "-t",
-            &format!("={}:", self.name),
-            "-F",
-            condition,
-            &resize,
-        ]);
+        command.args(["if-shell", "-t", &guard_target, "-F", &condition, &resize]);
         deadline
             .run(&mut command)
             .is_ok_and(|output| {
@@ -2419,29 +2632,12 @@ impl Session {
         opt: &str,
         hb_opt: &str,
         owner_id: &str,
-        restore_window_size: bool,
+        restore: SizeRestore<'_>,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) {
         let owner_id = Self::tmux_format_literal(owner_id);
         let condition = format!("#{{==:#{{{opt}}},{owner_id}}}");
-        let target = Self::tmux_command_string_literal(&format!("={}:", self.name));
-        let mut release =
-            format!("set-option -u -t {target} {opt} ; set-option -u -t {target} {hb_opt}");
-        if restore_window_size {
-            release.push_str(&format!(" ; set-option -t {target} window-size latest"));
-        }
-        let mut command = crate::tmux::tmux_command();
-        command.args([
-            "if-shell",
-            "-t",
-            &format!("={}:", self.name),
-            "-F",
-            &condition,
-            &release,
-        ]);
-        if let Err(error) = deadline.run(&mut command) {
-            tracing::debug!(target: "tmux.command", %error, "owner release failed");
-        }
+        self.release_owner_matching_with_deadline(opt, hb_opt, &condition, restore, deadline);
     }
 
     pub fn release_vt_owner(&self, owner_id: &str) {
@@ -2458,7 +2654,7 @@ impl Session {
             VT_OWNER_OPT,
             VT_OWNER_HB_OPT,
             owner_id,
-            false,
+            SizeRestore::None,
             deadline,
         );
     }
@@ -2598,6 +2794,40 @@ impl Session {
         rows: u16,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> bool {
+        self.resize_at_if_owner_with_deadline(owner_id, cols, rows, None, deadline)
+    }
+
+    pub(crate) fn resize_agent_window_if_owner(
+        &self,
+        pane: &AgentPaneIdentity,
+        owner_id: &str,
+        cols: u16,
+        rows: u16,
+        resized_windows: &mut Vec<u32>,
+    ) -> Result<bool> {
+        let deadline = crate::tmux::TmuxCommandDeadline::new();
+        let window = self.confirmed_agent_window(pane, &deadline)?;
+        Ok(self.resize_at_if_owner_with_deadline(
+            owner_id,
+            cols,
+            rows,
+            Some(AgentResize {
+                window,
+                pane,
+                resized_windows,
+            }),
+            &deadline,
+        ))
+    }
+
+    fn resize_at_if_owner_with_deadline(
+        &self,
+        owner_id: &str,
+        cols: u16,
+        rows: u16,
+        mut pinned: Option<AgentResize<'_>>,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> bool {
         loop {
             let Ok(Some((observed_owner, heartbeat))) =
                 self.owner_at_result_with_deadline(SIZE_OWNER_OPT, SIZE_OWNER_HB_OPT, deadline)
@@ -2613,13 +2843,23 @@ impl Session {
                 owner_id,
                 &heartbeat.to_string(),
             );
+            let target = pinned.as_mut().map(|resize| {
+                // A timed-out tmux client may already have applied the resize.
+                if cols != 0 && rows != 0 && !resize.resized_windows.contains(&resize.window) {
+                    resize.resized_windows.push(resize.window);
+                }
+                (resize.window, resize.pane)
+            });
             if self
-                .resize_window_if_format_with_deadline(&condition, cols, rows, deadline)
+                .resize_window_if_format_with_deadline(&condition, target, cols, rows, deadline)
                 .is_some()
             {
                 return true;
             }
 
+            let restore = pinned.as_ref().map_or(SizeRestore::Current, |resize| {
+                SizeRestore::Windows(resize.resized_windows)
+            });
             match self.owner_at_result_with_deadline(SIZE_OWNER_OPT, SIZE_OWNER_HB_OPT, deadline) {
                 Ok(Some((id, refreshed_heartbeat))) if id == owner_id => {
                     if refreshed_heartbeat != heartbeat {
@@ -2630,7 +2870,7 @@ impl Session {
                         SIZE_OWNER_HB_OPT,
                         owner_id,
                         refreshed_heartbeat,
-                        true,
+                        restore,
                         deadline,
                     );
                 }
@@ -2641,7 +2881,7 @@ impl Session {
                         SIZE_OWNER_HB_OPT,
                         owner_id,
                         heartbeat,
-                        true,
+                        restore,
                         deadline,
                     );
                 }
@@ -2681,7 +2921,7 @@ impl Session {
             Err(_) => return None,
         };
         let condition = format!("#{{&&:#{{==:#{{session_attached}},0}},{owner_condition}}}");
-        self.resize_window_if_format_with_deadline(&condition, cols, rows, deadline)
+        self.resize_window_if_format_with_deadline(&condition, None, cols, rows, deadline)
     }
 
     /// Whether at least one tmux client is attached to this session, from
@@ -2755,12 +2995,20 @@ impl Session {
     /// lock is vacant so a later out-of-band `tmux attach` from a real terminal
     /// sizes the window to itself instead of staying pinned at our grid.
     pub fn release_size_owner(&self, owner_id: &str) {
+        self.release_size_owner_and_restore(owner_id, SizeRestore::Current);
+    }
+
+    pub(crate) fn release_size_owner_for_windows(&self, owner_id: &str, windows: &[u32]) {
+        self.release_size_owner_and_restore(owner_id, SizeRestore::Windows(windows));
+    }
+
+    fn release_size_owner_and_restore(&self, owner_id: &str, restore: SizeRestore<'_>) {
         let deadline = crate::tmux::TmuxCommandDeadline::new();
         self.release_owner_at_with_deadline(
             SIZE_OWNER_OPT,
             SIZE_OWNER_HB_OPT,
             owner_id,
-            true,
+            restore,
             &deadline,
         );
     }
@@ -2805,26 +3053,62 @@ impl Session {
             .map(|output| output.status.success())
             .unwrap_or(false)
     }
+}
 
-    /// Deliver `text` to `target` via tmux's load-buffer + paste-buffer.
-    /// Buffer names are scoped by pid + a per-call counter so concurrent
-    /// senders (and retries) cannot clobber each other. `-p` enables
-    /// bracketed-paste markers when the receiving pane has DECSET 2004 set;
-    /// `-d` deletes the buffer after the paste. If paste-buffer fails after
-    /// load-buffer succeeded we issue an explicit `delete-buffer` so a
-    /// partial failure cannot leak a buffer.
-    ///
-    /// Bracketed-paste assumption: this replaces the old per-line `send-keys
-    /// -l` + `ESC+CR` (Shift+Enter) encoding. The old path worked against any
-    /// pane regardless of paste-mode support. The new path relies on the
-    /// receiving agent enabling DECSET 2004 (claude-code, codex, opencode,
-    /// gemini, and most modern TUI agent CLIs do). For panes that do *not*
-    /// enable bracketed paste (raw shells, simple REPLs), embedded newlines
-    /// will arrive as literal CRs and submit per line. If a future agent
-    /// integration hits this, the fallback is to short-circuit
-    /// [`SubmitText::Paste`] for that agent and keep the per-line
-    /// Shift+Enter path.
-    fn send_via_paste_buffer(target: &str, text: &str) -> Result<()> {
+/// One physical destination for every write, including the parts of a split payload.
+#[derive(Clone, Copy)]
+pub(crate) enum InputPane<'a> {
+    Resolved(&'a str),
+    Agent(&'a Session, &'a AgentPaneIdentity),
+}
+
+impl<'a> InputPane<'a> {
+    fn id(self) -> &'a str {
+        match self {
+            Self::Resolved(id) => id,
+            Self::Agent(_, pane) => &pane.pane_id,
+        }
+    }
+
+    pub(crate) fn checked_id(self) -> Result<&'a str> {
+        if let Self::Agent(session, pane) = self {
+            anyhow::ensure!(
+                session.matches_agent_pane(pane, &crate::tmux::TmuxCommandDeadline::new())?,
+                "The confirmed agent process changed before input could be delivered"
+            );
+        }
+        Ok(self.id())
+    }
+
+    pub(crate) fn send_literal(self, text: &str) -> Result<()> {
+        if matches!(self, Self::Agent(_, _)) {
+            // Hex bytes keep the payload out of tmux command parsing and carry
+            // any `;` or newline verbatim through the guarded write.
+            return self.send_raw_bytes(text.as_bytes());
+        }
+        let (head, semis) = peel_trailing_semicolons(text);
+        if !head.is_empty() {
+            self.send_keys(&["-l", "--", head])?;
+        }
+        if semis != 0 {
+            self.send_raw_bytes(&text.as_bytes()[head.len()..])?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn send_raw_bytes(self, bytes: &[u8]) -> Result<()> {
+        for batch in raw_byte_batches(bytes) {
+            let mut argv: Vec<String> = ["send-keys", "-t", self.checked_id()?, "-H"]
+                .map(String::from)
+                .to_vec();
+            argv.extend(batch);
+            self.apply(&argv)?;
+        }
+        Ok(())
+    }
+
+    /// The named buffer belongs to this paste; delete it even if the agent is lost after loading.
+    pub(crate) fn paste(self, text: &str) -> Result<()> {
         static SEND_COUNTER: AtomicU64 = AtomicU64::new(0);
         let seq = SEND_COUNTER.fetch_add(1, Ordering::Relaxed);
         let buf_name = format!("aoe-send-{}-{}", std::process::id(), seq);
@@ -2842,34 +3126,146 @@ impl Session {
             bail!("tmux load-buffer failed (status={:?})", status.code());
         }
 
-        let output = crate::tmux::tmux_command()
-            .args(["paste-buffer", "-d", "-p", "-b", &buf_name, "-t", target])
-            .output()?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            // `-d` only deletes on success.
+        let result = self.checked_id().and_then(|pane| {
+            self.apply(&[
+                "paste-buffer".into(),
+                "-d".into(),
+                "-p".into(),
+                "-b".into(),
+                buf_name.clone(),
+                "-t".into(),
+                pane.to_owned(),
+            ])
+        });
+        if result.is_err() {
             let _ = crate::tmux::tmux_command()
                 .args(["delete-buffer", "-b", &buf_name])
                 .output();
-            bail!("tmux paste-buffer failed: {}", stderr);
         }
+        result
+    }
 
+    pub(crate) fn send_keys(self, args: &[&str]) -> Result<()> {
+        let mut argv: Vec<String> = ["send-keys", "-t", self.checked_id()?]
+            .map(String::from)
+            .to_vec();
+        argv.extend(args.iter().map(|arg| (*arg).to_owned()));
+        self.apply(&argv)
+    }
+
+    /// Run one tmux write. For a receipt pane a shell check re-reads the
+    /// foreground process and executable, and tmux compares the pane, its leader
+    /// and its foreground command on both sides of that check, the second time in
+    /// the command queue step before the write.
+    ///
+    /// A pane cannot be written atomically with a process check: a handoff after
+    /// that last comparison, or one during the shell check to a process with the
+    /// same command name, still receives the write.
+    fn apply(self, argv: &[String]) -> Result<()> {
+        let Some(pane) = self.receipt_pane() else {
+            let output = crate::tmux::tmux_command().args(argv).output()?;
+            if !output.status.success() {
+                bail!(
+                    "Failed to send keys: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return Ok(());
+        };
+        let mut send = String::new();
+        for (index, word) in argv.iter().enumerate() {
+            if index > 0 {
+                send.push(' ');
+            }
+            send.push_str(&Self::word(word));
+        }
+        send.push_str(" ; display-message -p aoe-input-applied");
+        let guard = format!(
+            "#{{&&:#{{==:#{{pane_id}},{}}},#{{&&:#{{==:#{{pane_pid}},{}}},#{{==:#{{pane_current_command}},{}}}}}}}",
+            pane.pane_id,
+            pane.pane_pid,
+            Session::tmux_format_literal(&pane.foreground_command)
+        );
+        // The shell check runs outside tmux's command queue, so a stopped agent can
+        // hand the terminal back to its shell meanwhile and still pass the check.
+        let guarded_send = format!(
+            "if-shell -t {} -F {} {}",
+            Self::word(self.id()),
+            Self::quoted(&guard),
+            Self::quoted(&send)
+        );
+        let branch = format!(
+            "if-shell {} {}",
+            Session::tmux_command_string_literal(&Self::foreground_check(pane)),
+            Self::quoted(&guarded_send)
+        );
+        let output = crate::tmux::tmux_command()
+            .args(["if-shell", "-t", self.id(), "-F", &guard, &branch])
+            .output()?;
+        if !output.status.success()
+            || !String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .any(|line| line.trim() == "aoe-input-applied")
+        {
+            bail!("The confirmed agent process changed before input could be delivered");
+        }
         Ok(())
     }
 
-    fn tmux_send(target: &str, args: &[&str]) -> Result<()> {
-        let output = crate::tmux::tmux_command()
-            .arg("send-keys")
-            .args(["-t", target])
-            .args(args)
-            .output()?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            bail!("Failed to send keys: {}", stderr);
+    fn receipt_pane(self) -> Option<&'a crate::daemon::AgentPaneIdentity> {
+        match self {
+            Self::Resolved(_) => None,
+            Self::Agent(_, pane) => Some(pane),
         }
+    }
 
-        Ok(())
+    /// Shell check run by tmux before the write: the probed process must still
+    /// exist, on Linux with the probed executable, and own the terminal's
+    /// foreground. Ownership comes last because it can change while the process
+    /// and its executable stay the same.
+    fn foreground_check(pane: &crate::daemon::AgentPaneIdentity) -> String {
+        let leader = pane.pane_pid;
+        let foreground = pane.foreground_pid;
+        let mut check = format!("test -n \"$(ps -o pid= -p {foreground})\"");
+        if let Some(image) = &pane.foreground_image {
+            check.push_str(&format!(
+                " && test \"$(stat -Lc '%d:%i' /proc/{foreground}/exe 2>/dev/null)\" = \"{image}\""
+            ));
+        }
+        check.push_str(&format!(
+            " && test \"$(ps -o tpgid= -p {leader} | tr -d ' ')\" = \"{foreground}\""
+        ));
+        #[cfg(test)]
+        check.push_str(&crate::tmux::test_helpers::foreground_check_step(
+            &pane.pane_id,
+        ));
+        check
+    }
+
+    /// Quote for command parsing only. `if-shell` branches and `-F` conditions nest
+    /// without a format pass between the levels, so `#` must not be doubled.
+    fn quoted(word: &str) -> String {
+        Session::tmux_command_format_string(word)
+    }
+
+    /// Quote only words tmux would split or expand. Hex batches and key names
+    /// stay bare, so a guarded write stays well under the command limit.
+    fn word(word: &str) -> String {
+        if word.chars().all(|ch| {
+            ch.is_ascii_alphanumeric()
+                || matches!(ch, '-' | '_' | '.' | '/' | ':' | '@' | '%' | '+' | '=')
+        }) {
+            word.to_owned()
+        } else {
+            Self::quoted(word)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn send_guarded_for_test(self, args: &[&str]) -> Result<()> {
+        let mut argv: Vec<String> = ["send-keys", "-t", self.id()].map(String::from).to_vec();
+        argv.extend(args.iter().map(|arg| (*arg).to_owned()));
+        self.apply(&argv)
     }
 }
 
@@ -2888,9 +3284,10 @@ fn sanitize_session_name(name: &str) -> String {
 
 /// Max bytes per `send-keys -H` fork. Each byte becomes one two-char
 /// argv entry, so a bound well under ARG_MAX keeps the spawn safe on
-/// every platform (macOS caps argv+envp at 256KB). Matches the TUI
-/// live-send chunking bound.
-const MAX_RAW_BYTES_PER_SEND: usize = 4096;
+/// every platform (macOS caps argv+envp at 256KB). A guarded write also
+/// serializes the batch into one `if-shell` command, which tmux caps at
+/// 16 KiB; 3000 bare hex words stay under it.
+const MAX_RAW_BYTES_PER_SEND: usize = 3000;
 
 /// Split a raw byte payload into per-fork hex argument batches for
 /// [`Session::send_raw_bytes`]. Pure so the chunk bound and byte order
@@ -3124,7 +3521,7 @@ pub(crate) fn submit_text(text: &str) -> SubmitText<'_> {
 /// tmux drops a trailing `;` from a `send-keys -l` payload, reading it as a command
 /// separator even after `--` (#1942), so callers send `head` literally and the
 /// semicolons as raw bytes. Embedded and leading semicolons survive untouched.
-pub(crate) fn peel_trailing_semicolons(s: &str) -> (&str, usize) {
+fn peel_trailing_semicolons(s: &str) -> (&str, usize) {
     let head = s.trim_end_matches(';');
     (head, s.len() - head.len())
 }
@@ -4161,6 +4558,328 @@ mod tests {
         refresh_session_cache();
         let session = Session::from_name(guard.name());
         (guard, session)
+    }
+
+    #[test]
+    #[serial_test::serial]
+    #[cfg(unix)]
+    fn recovered_composed_send_rechecks_the_foreground_before_enter() {
+        super::super::test_helpers::require_tmux!();
+        super::super::test_helpers::settle_server();
+        let fixture = TmuxTestSession::new("aoe_test_send_pin");
+        let session = start_composite_session(
+            fixture.name(),
+            80,
+            24,
+            "exec /bin/bash --noprofile --norc -c 'set -m; cat; echo SECOND_FOREGROUND; cat; :'",
+        );
+        let pane = only_pane_id(fixture.name());
+        wait_for_pane_command(&pane, "cat");
+
+        let identity = super::super::test_helpers::observe_test_agent(fixture.name(), &pane);
+        let original_pid = pane_field(&pane, "#{pane_pid}");
+        let target = pane.clone();
+        let name = fixture.name().to_owned();
+        super::super::test_helpers::on_text_typed(&pane, move || {
+            super::InputPane::Resolved(&target)
+                .send_keys(&["C-u"])
+                .unwrap();
+            super::InputPane::Resolved(&target)
+                .send_keys(&["C-d"])
+                .unwrap();
+            let session = Session::from_name(&name);
+            wait_for_pane_text(&session, "SECOND_FOREGROUND");
+            wait_for_pane_command(&target, "cat");
+            assert_eq!(pane_field(&target, "#{pane_pid}"), original_pid);
+        });
+        let error = session
+            .send_keys_to_agent_pane(&identity, "marker", 0)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("confirmed agent process changed"),
+            "{error}"
+        );
+        assert_eq!(only_pane_id(fixture.name()), pane);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    #[cfg(unix)]
+    fn guarded_receipt_write_accepts_a_payload_over_four_kib() {
+        super::super::test_helpers::require_tmux!();
+        super::super::test_helpers::settle_server();
+        let fixture = TmuxTestSession::new("aoe_test_input_batch");
+        // Canonical mode would cap the line the tty holds for `cat`.
+        let session =
+            start_composite_session(fixture.name(), 80, 24, "stty -icanon -echo; exec cat");
+        let pane = only_pane_id(fixture.name());
+        wait_for_pane_command(&pane, "cat");
+        let identity = super::super::test_helpers::observe_test_agent(fixture.name(), &pane);
+
+        let mut sent = 0;
+        // One full batch, then a payload split over two.
+        for bytes in [super::MAX_RAW_BYTES_PER_SEND, 4500] {
+            super::InputPane::Agent(&session, &identity)
+                .send_literal(&"A".repeat(bytes))
+                .expect("a guarded batch must stay under tmux's command limit");
+            sent += bytes;
+            wait_for_text(&session, &"A".repeat(sent), "unwrapped pane", |s| {
+                Ok(s.capture_pane(200)?.split_whitespace().collect())
+            });
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    #[cfg(unix)]
+    fn guarded_receipt_write_refuses_a_same_name_foreground_replacement() {
+        super::super::test_helpers::require_tmux!();
+        super::super::test_helpers::settle_server();
+        let fixture = TmuxTestSession::new("aoe_test_foreground_guard");
+        let session = start_composite_session(
+            fixture.name(),
+            80,
+            24,
+            "exec /bin/bash --noprofile --norc -c 'set -m; cat; echo SECOND_FOREGROUND; cat; :'",
+        );
+        let pane = only_pane_id(fixture.name());
+        wait_for_pane_command(&pane, "cat");
+        // The probe accepted this foreground `cat`; a second `cat` replaces it
+        // under the same pane leader and command name.
+        let identity = super::super::test_helpers::observe_test_agent(fixture.name(), &pane);
+        super::InputPane::Resolved(&pane)
+            .send_keys(&["C-u"])
+            .unwrap();
+        super::InputPane::Resolved(&pane)
+            .send_keys(&["C-d"])
+            .unwrap();
+        wait_for_pane_text(&session, "SECOND_FOREGROUND");
+        wait_for_pane_command(&pane, "cat");
+
+        let error = super::InputPane::Agent(&session, &identity)
+            .send_guarded_for_test(&["-l", "--", "stale"])
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("confirmed agent process changed"),
+            "{error}"
+        );
+        super::InputPane::Resolved(&pane)
+            .send_literal("fence")
+            .unwrap();
+        wait_for_pane_text(&session, "fence");
+        assert!(
+            !session
+                .capture_pane(10)
+                .unwrap_or_default()
+                .contains("stale"),
+            "input reached the replacement foreground process"
+        );
+    }
+
+    /// A stopped agent keeps its PID and executable while its shell takes the
+    /// terminal back, here after the shell check has passed.
+    #[test]
+    #[serial_test::serial]
+    #[cfg(unix)]
+    fn guarded_receipt_write_refuses_a_shell_that_resumed_during_the_check() {
+        use super::InputPane;
+
+        super::super::test_helpers::require_tmux!();
+        type Write = fn(InputPane<'_>) -> anyhow::Result<()>;
+        let writes: [(&str, Write); 3] = [
+            ("text", |input| input.send_literal("stale")),
+            ("paste", |input| input.paste("stale")),
+            ("Enter", |input| input.send_keys(&["Enter"])),
+        ];
+        for (case, write) in writes {
+            super::super::test_helpers::settle_server();
+            let fixture = TmuxTestSession::new("aoe_test_resumed_shell");
+            let session = start_composite_session(
+                fixture.name(),
+                80,
+                24,
+                "exec env PS1='READY> ' HISTFILE=/dev/null INPUTRC=/dev/null \
+                 /bin/bash --noprofile --norc -i",
+            );
+            let pane = only_pane_id(fixture.name());
+            wait_for_pane_text(&session, "READY>");
+            let shell = InputPane::Resolved(&pane);
+            shell.send_literal("cat").unwrap();
+            shell.send_keys(&["Enter"]).unwrap();
+            wait_for_pane_command(&pane, "cat");
+            let identity = super::super::test_helpers::observe_test_agent(fixture.name(), &pane);
+
+            // Ends once the shell owns the terminal. A handoff that never comes
+            // leaves the check passing, so the write goes through and the test fails.
+            super::super::test_helpers::on_foreground_checked(
+                &pane,
+                &format!(
+                    "{{ kill -STOP {agent}; n=0; \
+                     until test \"$(ps -o tpgid= -p {leader} | tr -d ' ')\" = {leader}; do \
+                     n=$((n + 1)); test $n -lt 500 || break; sleep 0.01; done; }}",
+                    agent = identity.foreground_pid,
+                    leader = identity.pane_pid,
+                ),
+            );
+            let result = write(InputPane::Agent(&session, &identity));
+
+            assert!(
+                crate::process::process_birth_is_live(
+                    identity.foreground_pid,
+                    &identity.foreground_birth
+                )
+                .unwrap(),
+                "{case}: the stopped agent must outlive the write"
+            );
+            assert_eq!(
+                crate::process::foreground_image_identity(identity.foreground_pid).unwrap(),
+                identity.foreground_image,
+                "{case}"
+            );
+            wait_for_text(&session, "READY>READY>", "prompts", |s| {
+                let screen = s.capture_pane(20)?;
+                Ok("READY>".repeat(screen.matches("READY>").count()))
+            });
+            shell.send_literal("fence").unwrap();
+            wait_for_pane_text(&session, "fence");
+            let screen = session.capture_pane(20).unwrap();
+            assert!(
+                screen.trim_end().ends_with("READY> fence")
+                    && screen.matches("READY>").count() == 2,
+                "{case}: input reached the resumed shell:\n{screen}"
+            );
+            let error = result.expect_err(case);
+            assert!(
+                error
+                    .to_string()
+                    .contains("confirmed agent process changed"),
+                "{case}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    #[cfg(unix)]
+    fn guarded_receipt_write_refuses_a_pane_respawned_after_the_probe() {
+        super::super::test_helpers::require_tmux!();
+        super::super::test_helpers::settle_server();
+        let fixture = TmuxTestSession::new("aoe_test_input_guard");
+        let session = start_composite_session(fixture.name(), 80, 24, "exec cat");
+        let pane = only_pane_id(fixture.name());
+        wait_for_pane_command(&pane, "cat");
+        let identity = super::super::test_helpers::observe_test_agent(fixture.name(), &pane);
+
+        // The probe already accepted `identity`; the replacement arrives before the write.
+        assert!(crate::tmux::tmux_command()
+            .args(["respawn-pane", "-k", "-t", &pane, "exec cat"])
+            .status()
+            .unwrap()
+            .success());
+        wait_for_pane_command(&pane, "cat");
+        let error = super::InputPane::Agent(&session, &identity)
+            .send_guarded_for_test(&["-l", "--", "stale"])
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("confirmed agent process changed"),
+            "{error}"
+        );
+        super::InputPane::Resolved(&pane)
+            .send_literal("fence")
+            .unwrap();
+        wait_for_pane_text(&session, "fence");
+        assert!(
+            !session
+                .capture_pane(10)
+                .unwrap_or_default()
+                .contains("stale"),
+            "input reached the replacement after its probe"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn takeover_restores_the_moved_window_but_not_the_successor() {
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let guard = TmuxTestSession::new("aoe_test_takeover_size");
+        let name = guard.name();
+        assert!(crate::tmux::tmux_command()
+            .args([
+                "new-session",
+                "-d",
+                "-s",
+                name,
+                "-x",
+                "80",
+                "-y",
+                "24",
+                "exec cat"
+            ])
+            .status()
+            .unwrap()
+            .success());
+        refresh_session_cache();
+        let session = Session::from_name(name);
+        let first = only_pane_id(name);
+        let moved = String::from_utf8(
+            crate::tmux::tmux_command()
+                .args([
+                    "new-window",
+                    "-d",
+                    "-t",
+                    &format!("={name}:"),
+                    "-P",
+                    "-F",
+                    "#{pane_id}",
+                    "exec cat",
+                ])
+                .output()
+                .expect("new-window")
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        assert_ne!(moved, first);
+        for pane in [&first, &moved] {
+            assert!(crate::tmux::tmux_command()
+                .args(["resize-window", "-t", pane, "-x", "90", "-y", "30"])
+                .status()
+                .unwrap()
+                .success());
+            assert_eq!(pane_field(pane, "#{window-size}"), "manual");
+        }
+        let moved_window = pane_field(&moved, "#{window_id}")
+            .trim_start_matches('@')
+            .parse()
+            .unwrap();
+
+        session.restore_automatic_size_except(&[moved_window]);
+        assert_eq!(pane_field(&moved, "#{window-size}"), "latest");
+        assert_eq!(pane_field(&first, "#{window-size}"), "manual");
+
+        // The successor's current window must keep its own geometry.
+        assert!(crate::tmux::tmux_command()
+            .args(["select-window", "-t", &moved])
+            .status()
+            .unwrap()
+            .success());
+        assert!(crate::tmux::tmux_command()
+            .args(["resize-window", "-t", &moved, "-x", "90", "-y", "30"])
+            .status()
+            .unwrap()
+            .success());
+        session.restore_automatic_size_except(&[moved_window]);
+        assert_eq!(pane_field(&moved, "#{window-size}"), "manual");
     }
 
     #[test]

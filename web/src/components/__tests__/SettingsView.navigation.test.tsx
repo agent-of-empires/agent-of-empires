@@ -5,6 +5,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { SettingsView } from "../SettingsView";
 import { NavigationType } from "react-router-dom";
 import * as api from "../../lib/api";
+import { setServerDown } from "../../lib/connectionState";
 import type { SuggestionsSnapshot } from "../../lib/types";
 
 const { SETTINGS } = vi.hoisted(() => ({
@@ -340,7 +341,19 @@ describe("SettingsView navigation", () => {
       renderView("logs", undefined, { readOnly });
       await screen.findByText("level");
       expect(heading()).toBe("Logs");
+      expect(screen.getByRole("switch", { name: "Terminal debug overlay" })).toBeTruthy();
       expect(!!screen.queryByTestId("logs-viewer")).toBe(viewer);
+    });
+
+    it("keeps only the debug overlay switch usable on Logs while the server is down", async () => {
+      setServerDown(true);
+      onTestFinished(() => setServerDown(false));
+      renderView("logs");
+      const level = await screen.findByText("level");
+      expect(level.closest("fieldset[disabled]")).not.toBeNull();
+      expect(screen.getByTestId("logs-viewer").closest("fieldset[disabled]")).not.toBeNull();
+      const toggle = screen.getByRole("switch", { name: "Terminal debug overlay" });
+      expect(toggle.closest("fieldset[disabled]")).toBeNull();
     });
 
     it.each(["agents", "agent-access", "hooks", "tui-keys-and-live-send"])(

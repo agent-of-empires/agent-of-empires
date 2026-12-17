@@ -685,6 +685,16 @@ const requestCases: RequestCase[] = [
     { body: { method: "m", params: {}, session_id: null }, respond: json({}), result: { baselineRevision: null } },
   ],
   [
+    "POST /api/plugins/p/provider-calls/picture.get",
+    () => api.callPluginWorker("p", "picture.get", { id: 7 }),
+    { body: { id: 7 }, respond: json({ data: "AA==" }), result: { ok: true, result: { data: "AA==" } } },
+  ],
+  [
+    "POST /api/plugins/p/provider-calls/picture.get",
+    () => api.callPluginWorker("p", "picture.get", {}),
+    { body: {}, respond: json(null), result: { ok: true, result: null } },
+  ],
+  [
     "POST /api/plugins/acme.cron/settings/options/resolve",
     () => api.resolvePluginOptions("acme.cron", "acp_agents", ["x"]),
     {
@@ -989,6 +999,7 @@ const failureCases: [string, () => Promise<unknown>, unknown][] = [
   ["attachSessionProject", () => api.attachSessionProject("s1", "p", { epoch: "boot" }), { ok: false }],
   ["resolveMcpConflict", () => api.resolveMcpConflict("n", "a", "aoe", "fp"), "error"],
   ["invokePluginAction", () => api.invokePluginAction("p", "m"), null],
+  ["callPluginWorker", () => api.callPluginWorker("p", "picture", {}), { ok: false }],
   ["resolvePluginOptions", () => api.resolvePluginOptions("p", "s", []), []],
   ["fetchSound", () => api.fetchSound("idle"), null],
   ["fetchProfileAgents", () => api.fetchProfileAgents("work"), null],
@@ -1004,6 +1015,36 @@ describe("failure fallbacks", () => {
     offline();
     expect(await call()).toEqual(fallback);
   });
+});
+
+it("callPluginWorker keeps the Daemon's reason for a refused or failed call", async () => {
+  fetchSpy.mockResolvedValueOnce(
+    new Response(JSON.stringify({ error: "provider_timeout", message: "timed out" }), { status: 504 }),
+  );
+  expect(await api.callPluginWorker("p", "picture", {})).toEqual({ ok: false, message: "timed out" });
+});
+
+it("callPluginWorker gives up on a reply whose body stalls, later than any declared call may run", async () => {
+  const deadline = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+  let reading = () => {};
+  const read = new Promise<void>((resolve) => (reading = resolve));
+  fetchSpy.mockImplementationOnce(async (_url, init) => {
+    const body = new ReadableStream({
+      start: (c) => init?.signal?.addEventListener("abort", () => c.error(init.signal?.reason)),
+      pull: () => reading(),
+    });
+    return new Response(body);
+  });
+  try {
+    const call = api.callPluginWorker("p", "picture", {});
+    await read;
+    deadline.abort();
+    expect(await call).toEqual({ ok: false });
+    expect(timeout.mock.calls[0]![0]).toBeGreaterThan(60_000);
+  } finally {
+    timeout.mockRestore();
+  }
 });
 
 describe("queue Clear receipts", () => {

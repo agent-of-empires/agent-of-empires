@@ -106,6 +106,7 @@ function contextPush(readOnly: boolean, cityhall: boolean, pluginId: string, pag
     inputBridge: true,
     headerTabs: true,
     inlineMedia: true,
+    workerRequests: true,
   });
 }
 
@@ -301,6 +302,7 @@ export function PluginPageView({
   const menuResolve = useRef<((picked: string | null) => void) | null>(null);
   const menuKey = useRef(0);
   const [host] = useState(() => ({
+    workerRequests: { running: 0 },
     setTabs: (list: PageTabList) => setTabs(list),
     openSession: (id: string, newTab: boolean) => (newTab ? openSessionTab(id) : openSessionRef.current(id)),
     openMenu: ({ x, y, ...rest }: MenuArgs): Promise<string | null> => {
@@ -381,6 +383,7 @@ export function PluginPageView({
       }
       // A call that outlives its frame must not open a menu over the next one.
       const live: PageHost = {
+        workerRequests: host.workerRequests,
         openSession: host.openSession,
         openMenu: (r) =>
           port.current === channel ? host.openMenu({ ...r, source: page.title }) : Promise.resolve(null),

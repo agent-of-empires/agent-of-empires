@@ -558,6 +558,7 @@ test.describe("Plugin pages (#4460)", () => {
           inputBridge: true,
           headerTabs: true,
           inlineMedia: true,
+          workerRequests: true,
         },
       },
       { aoeBridge: 1, event: "theme", data: { appearance: "light", cssVars: { "--color-surface-900": "#ffffff" } } },
@@ -579,6 +580,20 @@ test.describe("Plugin pages (#4460)", () => {
       'POST /api/sessions/sess-a/trash {"kill_pane":true}',
     ]);
 
+    const frame = page.frames().find((f) => new URL(f.url()).pathname === PAGE.url)!;
+    // Far over the 64 KiB a page's pushed state may hold.
+    const picture = { data: "A".repeat(2 * 1024 * 1024) };
+    const workerCalls: unknown[] = [];
+    await page.route("**/api/plugins/*/provider-calls/*", (r) => {
+      workerCalls.push({ url: new URL(r.request().url()).pathname, body: r.request().postDataJSON() });
+      return r.fulfill({ json: picture });
+    });
+    const answer = await frame.evaluate<{ result: typeof picture }>(
+      "call('request', { name: 'picture', params: { id: 7 } })",
+    );
+    expect(answer.result.data.length).toBe(picture.data.length);
+    expect(workerCalls).toEqual([{ url: "/api/plugins/acme.kit/provider-calls/picture", body: { id: 7 } }]);
+
     await page.evaluate(() =>
       window.dispatchEvent(new CustomEvent("aoe:theme-picker-changed", { detail: { name: "night" } })),
     );
@@ -589,7 +604,6 @@ test.describe("Plugin pages (#4460)", () => {
 
     // On a phone there is no room for the split, so openSession leaves the page.
     await page.setViewportSize({ width: 390, height: 844 });
-    const frame = page.frames().find((f) => new URL(f.url()).pathname === PAGE.url)!;
     await expect
       .poll(() => frame.evaluate("pushes.filter((m) => m.event === 'selection').at(-1).data"))
       .toEqual({ sessionId: null, splitView: false });
