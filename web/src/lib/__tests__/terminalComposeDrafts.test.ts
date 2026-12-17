@@ -131,7 +131,10 @@ describe("terminalComposeDrafts", () => {
     const old = (id: string) => `terminal:compose-draft:${id}:agent:0`;
     window.localStorage.setItem(old("read-a"), "typed in v1.28.0");
     window.localStorage.setItem(old("read-b"), "cleared later");
-    expect([a, b].map(getComposeDraft)).toEqual(["typed in v1.28.0", "cleared later"]);
+    expect(
+      [a, b].map((key) => readComposeDraft(key).text),
+      "the sheet opens with them",
+    ).toEqual(["typed in v1.28.0", "cleared later"]);
     setComposeDraft(a, "edited");
     setComposeDraft(b, "");
     expect([a, b].map(getComposeDraft)).toEqual(["edited", ""]);
@@ -162,6 +165,33 @@ describe("terminalComposeDrafts", () => {
     window.localStorage.setItem(old, "B");
     expect(getComposeDraft(key), "this page's draft wins while it has one").toBe("A");
     clear(key);
+    expect([window.localStorage.getItem(old), getComposeDraft(key)]).toEqual(["B", "B"]);
+  });
+
+  it("keeps an older tab's edit made while the sheet is open, though the Draft indicator read it", () => {
+    const key = composeDraftKey("mixed-open", "agent", 0);
+    const old = "terminal:compose-draft:mixed-open:agent:0";
+    window.localStorage.setItem(old, "L");
+    expect(readComposeDraft(key).text, "the sheet opens with it").toBe("L");
+    window.localStorage.setItem(old, "M");
+    const saved = renderHook(() => useComposeDraftSaved(key));
+    expect(saved.result.current).toBe(true);
+    setComposeDraft(key, "L, edited");
+    expect(window.localStorage.getItem(old)).toBe("M");
+    setComposeDraft(key, "");
+    expect(getComposeDraft(key)).toBe("M");
+  });
+
+  it("keeps an older tab's draft that returns to the text the sheet opened with after this page read a stored one", () => {
+    const key = composeDraftKey("mixed-aba", "agent", 0);
+    const old = "terminal:compose-draft:mixed-aba:agent:0";
+    window.localStorage.setItem(old, "B");
+    expect(readComposeDraft(key).text, "the sheet opens with it").toBe("B");
+    otherTabWrites(key, "A");
+    expect(getComposeDraft(key), "this page reads the other tab's draft").toBe("A");
+    window.localStorage.setItem(old, "C");
+    window.localStorage.setItem(old, "B");
+    expect(clearComposeDraftIfHeld(key, "A"), "this page sends it").toBe(true);
     expect([window.localStorage.getItem(old), getComposeDraft(key)]).toEqual(["B", "B"]);
   });
 

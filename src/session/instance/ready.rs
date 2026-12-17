@@ -279,11 +279,14 @@ impl Instance {
             .then_some(status)
     }
 
-    /// Keystrokes into a live pane are refused for an archived or trashed session, like a start.
-    /// Rechecks the stored row under the lifecycle lock, which CLI archive and trash also take;
-    /// hold the returned guard until the send lands. `ensure_pane_ready` takes the same lock, so
-    /// call this after it.
-    pub(crate) fn lock_for_input(&self) -> Result<crate::session::storage::StorageFlock> {
+    /// Locks the stored row until input is delivered. Archived or trashed rows
+    /// refuse input. With `Some(expected_generation)`, a replacement run is
+    /// refused too; `None` checks only that the row still accepts input.
+    /// Acquire this after `ensure_pane_ready`, which takes the same lock.
+    pub(crate) fn lock_for_input(
+        &self,
+        expected_generation: Option<u64>,
+    ) -> Result<crate::session::storage::StorageFlock> {
         let storage = crate::session::storage::Storage::new(
             &self.effective_profile(),
             self.resolve_file_watch(),
@@ -296,6 +299,10 @@ impl Instance {
         anyhow::ensure!(
             row.unproven_native_birth_generation.is_none(),
             LaunchIndeterminateCause::OwnershipUnproven
+        );
+        anyhow::ensure!(
+            expected_generation.is_none_or(|generation| generation == row.lifecycle_generation),
+            crate::session::LifecycleReservationError::Superseded
         );
         Ok(lock)
     }
