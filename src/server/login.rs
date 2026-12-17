@@ -1619,6 +1619,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn expired_sessions_and_page_tickets_are_not_valid() {
+        let mgr = LoginManager::new(Some("pass"));
+        let secret = binding(0x31);
+        let past = Instant::now() - Duration::from_secs(1);
+        let id = session(&mgr, &secret).await;
+        let ticket = mgr.mint_page_ticket(&id, "plug", "page").await;
+        assert!(mgr.page_ticket_valid(&ticket, &id, "plug", "page").await);
+
+        for t in mgr.page_tickets.write().await.values_mut() {
+            t.expires_at = past;
+        }
+        assert!(mgr.session_live(&id).await);
+        assert!(!mgr.page_ticket_valid(&ticket, &id, "plug", "page").await);
+
+        let fresh = mgr.mint_page_ticket(&id, "plug", "page").await;
+        mgr.sessions.write().await.get_mut(&id).unwrap().expires_at = past;
+        assert!(!mgr.page_ticket_valid(&fresh, &id, "plug", "page").await);
+        assert!(!mgr.session_live(&id).await);
+        assert!(!mgr.validate_session(&id, &secret).await);
+    }
+
+    #[tokio::test]
     async fn device_snapshot_reports_metadata_and_current() {
         let mgr = LoginManager::new(Some("pass"));
         let secret = binding(0x17);
