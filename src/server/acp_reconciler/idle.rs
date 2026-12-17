@@ -721,6 +721,7 @@ mod tests {
         use crate::process::worker_registry;
         const MIN: i64 = 60_000;
         const UNREADABLE: &str = "a failed lookup counts as waiting";
+        const UPDATED: &str = "a monitor armed before the update its runner outlived";
         let monitor = |timeout_min: i64| Event::MonitorArmed {
             description: Some("watch the job".into()),
             timeout_ms: Some((timeout_min * MIN) as u64),
@@ -764,10 +765,11 @@ mod tests {
             (UNREADABLE, vec![monitor(1), end()], 60, false),
             (
                 "a monitor with no known end",
-                vec![unlimited, end()],
+                vec![unlimited.clone(), end()],
                 60,
                 false,
             ),
+            (UPDATED, vec![unlimited, end()], 60, false),
             (
                 "a failed one-minute wakeup after a pending one",
                 vec![wakeup(20), wakeup(-9), end()],
@@ -824,6 +826,9 @@ mod tests {
             }
             if name == UNREADABLE {
                 store.test_fail_wait_reads();
+            }
+            if name == UPDATED {
+                store.test_rebuild_waits();
             }
             let sup = &state.acp_supervisor;
             sup.test_insert_worker(id).await;

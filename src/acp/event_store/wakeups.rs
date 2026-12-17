@@ -239,6 +239,44 @@ pub(super) fn ensure_waits(conn: &Connection) -> rusqlite::Result<()> {
     ))
 }
 
+/// Rebuild the waits from the log, for a log older than their table. Returns the events read.
+pub(crate) fn rebuild_waits(conn: &mut Connection) -> rusqlite::Result<usize> {
+    let tx = conn.transaction()?;
+    tx.execute_batch(&format!("DROP TABLE IF EXISTS {WAITS_TABLE}"))?;
+    ensure_waits(&tx)?;
+    let rows: Vec<(String, i64, i64, String)> = tx
+        .prepare(LOGGED_WAITS_SQL)?
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for (session_id, seq, created_at, json) in &rows {
+        if let Some(event) = decode_logged(json, session_id, "rebuild_waits") {
+            track_waits(&tx, session_id, *seq as u64, &event, *created_at)?;
+        }
+    }
+    tx.commit()?;
+    Ok(rows.len())
+}
+
+/// What may still wake each session's agent since its last clear, reset or agent switch. Steps
+/// from session to session, so the index serves it without reading the log.
+const LOGGED_WAITS_SQL: &str = "
+    WITH RECURSIVE sessions(id) AS (
+        SELECT MIN(session_id) FROM acp_events
+        UNION ALL
+        SELECT (SELECT MIN(session_id) FROM acp_events WHERE session_id > sessions.id)
+        FROM sessions WHERE sessions.id IS NOT NULL
+    )
+    SELECT armed.session_id, armed.seq, armed.created_at, armed.event_json
+    FROM sessions JOIN acp_events AS armed ON armed.session_id = sessions.id
+    WHERE armed.discriminant IN ('MonitorArmed', 'WakeupScheduled', 'BackgroundTaskFinished')
+      AND armed.seq > COALESCE((
+          SELECT MAX(seq) FROM acp_events
+          WHERE session_id = sessions.id
+            AND discriminant IN ('SessionCleared', 'SessionContextReset', 'AgentSwitched')), 0)
+    ORDER BY armed.session_id, armed.seq";
+
 /// Every wait stands until it is due: a later one may have failed, so it replaces none. A
 /// timeout runs from the end of the turn, as the arm is logged before any approval.
 pub(super) fn track_waits(

@@ -93,6 +93,7 @@ mod v078_auto_start_attribution;
 mod v079_agent_hooks_setting;
 mod v080_projects_more_options;
 mod v081_cursor_agent_command;
+mod v083_acp_waits;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -133,7 +134,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 81;
+const CURRENT_VERSION: u32 = 83;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -389,6 +390,7 @@ const MIGRATIONS: &[Migration] = &[
     (79, "agent_hooks_setting", v079_agent_hooks_setting::run),
     (80, "projects_more_options", v080_projects_more_options::run),
     (81, "cursor_agent_command", v081_cursor_agent_command::run),
+    (83, "acp_waits", v083_acp_waits::run),
 ];
 
 /// The data-schema version this build targets, i.e. the version every install

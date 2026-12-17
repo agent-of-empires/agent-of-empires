@@ -14,6 +14,8 @@ mod transcript_checkpoint;
 mod turns;
 mod wakeups;
 
+pub(crate) use wakeups::rebuild_waits;
+
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -388,6 +390,12 @@ impl EventStore {
         self.conn()
             .execute_batch(&format!("DROP TABLE {}", wakeups::WAITS_TABLE))
             .unwrap();
+    }
+
+    /// Forget the waits and read them back from the log, as the update to their table does.
+    #[cfg(test)]
+    pub(crate) fn test_rebuild_waits(&self) {
+        rebuild_waits(&mut self.conn()).unwrap();
     }
 
     /// Make the replay floor read fail while the bounds and row scans keep working.
