@@ -1856,6 +1856,11 @@ fn session_name_flag_and_cheap_model_require_api_52() {
             declaration.replace("model_flag = \"--model\"\n", ""),
             "oneshot_cheap_model requires model_flag and oneshot_flag",
         ),
+        (
+            52,
+            declaration.replace("\"haiku\"", "\"-x\""),
+            "oneshot_cheap_model must be one shell-safe token",
+        ),
     ] {
         let errors = invalid(version, &declaration);
         assert!(

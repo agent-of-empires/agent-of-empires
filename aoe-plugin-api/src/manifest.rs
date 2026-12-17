@@ -2493,9 +2493,9 @@ impl PluginManifest {
                 }
                 if let Some(model) = &launch.oneshot_cheap_model {
                     check(
-                        declaration_word_ok(model),
+                        declaration_word_ok(model) && model.len() <= 128 && !model.starts_with('-'),
                         format!(
-                            "agent_integrations[{i}].launch.oneshot_cheap_model must be one shell-safe token"
+                            "agent_integrations[{i}].launch.oneshot_cheap_model must be one shell-safe token of at most 128 bytes, not starting with '-'"
                         ),
                     );
                     check(
