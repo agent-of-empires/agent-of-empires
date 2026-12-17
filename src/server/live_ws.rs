@@ -803,7 +803,7 @@ pub async fn live_terminal_ws(
             .on_upgrade(move |socket| async move {
                 let read_only =
                     daemon_read_only || (instance.is_archived() && !instance.is_trashed());
-                let wake = (!read_only).then(|| (state, id));
+                let wake = (!read_only).then_some((state, id));
                 let _ = work
                     .run(
                         "server.live_terminal",
