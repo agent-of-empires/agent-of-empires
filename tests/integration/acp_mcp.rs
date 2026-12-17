@@ -13,7 +13,7 @@ use agent_of_empires::acp::acp_client::{AcpClient, SpawnConfig};
 use agent_of_empires::acp::agent_registry::AgentSpec;
 use agent_of_empires::acp::mcp_config;
 use agent_of_empires::acp::state::AcpSessionId;
-use agent_of_empires::session::mcp::mcp_model::{self, McpProvenance, ResolvedMcpServer};
+use agent_of_empires::session::mcp::mcp_model::{McpProvenance, ResolvedMcpServer};
 use agent_of_empires::session::mcp::project_mcp::parse_standard_mcp_servers;
 
 use crate::common::{shim_path, shim_ready};

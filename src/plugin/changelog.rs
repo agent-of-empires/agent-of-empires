@@ -294,14 +294,4 @@ mod tests {
             "a blank body becomes None"
         );
     }
-
-    fn commit(sha: &str, message: &str, url: &str) -> GitHubCompareCommit {
-        GitHubCompareCommit {
-            sha: sha.to_string(),
-            html_url: url.to_string(),
-            commit: crate::github::client::GitHubCommitInner {
-                message: message.to_string(),
-            },
-        }
-    }
 }

@@ -1075,7 +1075,7 @@ mod tests {
     use crate::cli::runtime_read::dto::{
         parse_hello, parse_snapshot, validate_cross_message, validate_hello, validate_snapshot,
     };
-    use crate::session::{Group, Status, WorkspaceInfo, WorkspaceRepo as StoredRepo, WorktreeInfo};
+    use crate::session::{Group, WorkspaceInfo, WorkspaceRepo as StoredRepo, WorktreeInfo};
 
     #[test]
     #[serial_test::serial]

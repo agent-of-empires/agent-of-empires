@@ -1554,7 +1554,7 @@ fn supervisor_with_prompt_in_flight(
 ) {
     use agent_of_empires::acp::event_store::EventStore;
     use agent_of_empires::acp::state::Event;
-    use agent_of_empires::acp::supervisor::{ChannelSink, Supervisor};
+    use agent_of_empires::acp::supervisor::{BroadcastSink, ChannelSink, Supervisor};
     let store = Arc::new(EventStore::open(&held.scratch.0.join("consumer.db"), 1000).unwrap());
     let (tx, rx) = tokio::sync::broadcast::channel(64);
     let sink = Arc::new(ChannelSink::new(

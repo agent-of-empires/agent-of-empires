@@ -1153,7 +1153,6 @@ mod tests {
     use crate::session::instance::test_helpers::*;
     use crate::session::test_support::EnvGuard;
     use serial_test::serial;
-    use tempfile::tempdir;
 
     #[test]
     fn acquire_reuses_stored_and_pinned_ids_unless_cleared() {

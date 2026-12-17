@@ -490,7 +490,6 @@ mod tests {
     use super::*;
     use crate::session::instance::test_helpers::*;
     use crate::session::test_support::EnvGuard;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     #[serial_test::serial]

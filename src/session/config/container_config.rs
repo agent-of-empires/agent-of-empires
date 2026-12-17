@@ -4141,7 +4141,7 @@ mod tests {
 
     struct IsolatedHome {
         _home: crate::session::test_support::HomeGuard,
-        home: TempDir,
+        _home_dir: TempDir,
         _base_dir: TempDir,
         _base: BaseGuard,
     }
@@ -4154,14 +4154,10 @@ mod tests {
             let home_guard = crate::session::test_support::isolate_home(home.path());
             Self {
                 _home: home_guard,
-                home,
+                _home_dir: home,
                 _base_dir: base_dir,
                 _base: base,
             }
-        }
-
-        fn path(&self) -> &Path {
-            self.home.path()
         }
     }
 

@@ -2,7 +2,7 @@
 //! the repo layer against saved profile config.
 
 use agent_of_empires::session::config::repo_config::{
-    check_repo_trust, load_repo_config, resolve_config_with_repo, trust_repo, TrustSurface,
+    check_repo_trust, resolve_config_with_repo, trust_repo, TrustSurface,
 };
 use serial_test::serial;
 use std::fs;

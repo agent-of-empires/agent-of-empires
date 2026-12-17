@@ -1332,20 +1332,6 @@ mod tests {
         );
     }
 
-    /// A row as the producer builds it: the path as stored, and the key the
-    /// store's own rule computes for it on the producer's filesystem.
-    fn project(name: &str, path: &Path, scope: ProjectScope) -> ProjectRead {
-        ProjectRead {
-            name: name.into(),
-            path: path.to_string_lossy().to_string(),
-            merge_key: crate::session::projects::canonical_key(path.to_string_lossy()),
-            scope,
-            default_base_branch: None,
-            default_tool: None,
-            registered: true,
-        }
-    }
-
     #[test]
     fn alias_selection_preserves_display_and_excludes_unlisted_profiles_from_aggregate_reads() {
         let mut value = snapshot(vec![session("canonical", WireStatus::Idle)]);

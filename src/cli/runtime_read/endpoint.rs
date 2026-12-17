@@ -319,7 +319,6 @@ fn validate_path(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser as _;
 
     #[test]
     #[serial_test::serial]

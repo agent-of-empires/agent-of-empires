@@ -208,13 +208,6 @@ mod tests {
         }
     }
 
-    fn cursor(revision: u64) -> RuntimeCursor {
-        RuntimeCursor {
-            epoch: "boot".to_string(),
-            revision,
-        }
-    }
-
     #[tokio::test]
     async fn cityhall_drops_a_native_sessions_cue_and_keeps_a_structured_one() {
         let mut native = crate::session::Instance::new("n", "/tmp/aoe-ws-n");

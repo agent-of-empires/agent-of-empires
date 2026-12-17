@@ -938,7 +938,7 @@ pub async fn update_project(
 mod tests {
     use super::{
         create_project, projects, update_project, AppState, Arc, CreateProjectBody, Json, Path,
-        ProjectQuery, ProjectScope, Query, Response, State, StatusCode,
+        ProjectQuery, Query, Response, State, StatusCode,
     };
     use crate::session::ProjectOverrides;
     use serde_json::json;

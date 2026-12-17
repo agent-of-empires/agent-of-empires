@@ -198,12 +198,6 @@ impl PollerRepairBackoff {
         self.delay
     }
 
-    /// The instant the next attempt is armed for (tests assert where a deadline comes from).
-    #[cfg(test)]
-    pub(crate) fn armed_at(&self) -> Option<Instant> {
-        self.next_attempt
-    }
-
     /// Make the next attempt due immediately without clearing the schedule
     /// (tests simulate elapsed time with this).
     #[cfg(test)]
