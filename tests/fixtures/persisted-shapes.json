@@ -1765,6 +1765,7 @@
           "string"
         ],
         "legacy_mode_fallback": "boolean",
+        "own_command": "boolean",
         "yolo_mode_id": "string"
       },
       "generation": "number",
