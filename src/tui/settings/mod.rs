@@ -1394,6 +1394,23 @@ mod categories_for_scope_tests {
         assert!(!has_tab(&profile, SettingsCategory::TUI_KEYS_AND_LIVE_SEND));
         assert!(!has_tab(&repo, SettingsCategory::TUI_KEYS_AND_LIVE_SEND));
     }
+
+    #[test]
+    #[serial_test::serial]
+    fn repo_scope_rebuilds_fields_with_the_repo_policy() {
+        let (_temp, _guard, mut view) = super::test_util::fresh_view();
+        view.scope = SettingsScope::Repo;
+        view.rebuild_categories_for_scope();
+        view.selected_category = view
+            .categories
+            .iter()
+            .position(|row| row.as_tab() == Some(SettingsCategory::DEFAULTS))
+            .expect("Defaults is visible in Repo scope");
+        view.rebuild_fields();
+        let idents: Vec<String> = view.fields.iter().map(|field| field.ident()).collect();
+        assert!(idents.contains(&"session.agent_detect_as".to_string()));
+        assert!(!idents.contains(&"session.agent_command_override".to_string()));
+    }
 }
 
 #[cfg(test)]
