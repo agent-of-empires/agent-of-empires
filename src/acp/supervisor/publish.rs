@@ -876,7 +876,9 @@ mod tests {
             .execution
             .clone();
         execution.clear_aliases = vec!["/reset".into()];
-        assert!(worker_registry::pin_execution("s-recorded", 0, &execution).unwrap());
+        let mut record = worker_registry::load("s-recorded").unwrap().unwrap();
+        record.execution = Some(execution.clone());
+        worker_registry::save(&record).unwrap();
         let executed = sup.execution_for_session("s-recorded", "/reset").await;
         assert!(executed.drives_reset("/reset") && !executed.is_clear_command("/clear"));
         assert_eq!(
