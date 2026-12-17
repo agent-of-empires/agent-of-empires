@@ -65,7 +65,7 @@ impl SettingsView {
         // The Plugins category hosts the plugin manager above the active
         // plugins' fields. Tab toggles sub-focus; the manager owns every key
         // while it holds it, otherwise keys fall through to field handling.
-        if self.current_category() == SettingsCategory::Plugins
+        if self.current_category() == SettingsCategory::PLUGINS
             && self.focus == SettingsFocus::Fields
         {
             // Scope keys still switch scope here, except while the manager
@@ -803,7 +803,7 @@ impl SettingsView {
             self.selected_field = idx;
             // On the Plugins tab the click must also move sub-focus, or the
             // keyboard would keep driving the manager above.
-            if self.current_category() == SettingsCategory::Plugins {
+            if self.current_category() == SettingsCategory::PLUGINS {
                 self.plugins_fields_focus = true;
             }
             // A checkbox row toggles on click; other types stay select-only,

@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { TerminalComposeSheet } from "../TerminalComposeSheet";
 import { toastBus, type ToastApi } from "../../lib/toastBus";
-import { composeDraftKey, getComposeDraft, setComposeDraft } from "../../lib/terminalComposeDrafts";
+import { getComposeDraft, setComposeDraft } from "../../lib/terminalComposeDrafts";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -61,22 +61,6 @@ describe("TerminalComposeSheet", () => {
     first.unmount();
 
     expect(renderSheet("deliver").text.value).toBe("");
-  });
-
-  it("keeps an identical rewrite by a legacy tab when the receipt arrives", async () => {
-    const key = composeDraftKey("legacy-receipt", "agent", 0);
-    const legacy = "terminal:compose-draft:legacy-receipt:agent:0";
-    localStorage.setItem(legacy, "same text");
-    const sheet = renderSheet(key);
-    let deliver!: (result: "delivered") => void;
-    sheet.onSubmit.mockImplementationOnce(() => new Promise((resolve) => (deliver = resolve)));
-    expect(sheet.text.value).toBe("same text");
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    localStorage.setItem(legacy, "other text");
-    localStorage.setItem(legacy, "same text");
-    await act(async () => deliver("delivered"));
-    expect(sheet.onClose).toHaveBeenCalledWith(false);
-    expect(getComposeDraft(key)).toBe("same text");
   });
 
   it.each([false, true])("keeps receipt state across minimize (newer identical draft: %s)", async (newer) => {

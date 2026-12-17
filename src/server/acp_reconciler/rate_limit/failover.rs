@@ -92,8 +92,16 @@ pub(super) struct PoolAccount {
 
 /// The account a host session currently runs as. `None` for a sandboxed session or an
 /// unresolvable root, which never take part in failover or the limit table.
-pub(super) fn account_key(row: &Instance) -> Option<String> {
-    crate::session::conversation_carry::host_account_root(row, &row.effective_profile(), &row.tool)
+pub(crate) fn account_key(row: &Instance) -> Option<String> {
+    account_key_for(
+        row,
+        crate::session::conversation_carry::running_account(row),
+    )
+}
+
+/// The account `row` runs on once moved to `tool`.
+pub(crate) fn account_key_for(row: &Instance, tool: &str) -> Option<String> {
+    crate::session::conversation_carry::host_account_root(row, &row.effective_profile(), tool)
         .as_deref()
         .map(path_key)
 }
@@ -137,8 +145,9 @@ fn fold_tail(mut key: std::path::PathBuf, tail: &std::path::Path) -> std::path::
 pub(super) fn resolve_pool(row: &Instance, accounts: &[String]) -> Vec<PoolAccount> {
     let profile = &row.source_profile;
     let mut pool = Vec::new();
+    let running = crate::session::conversation_carry::running_account(row);
     for tool in accounts {
-        if *tool == row.tool {
+        if tool == running {
             // The session's own account is the one that is limited.
             continue;
         }
@@ -184,26 +193,112 @@ pub(super) fn select_target<'a>(
     now_ms: i64,
     state_of: impl Fn(&str) -> rusqlite::Result<Option<AccountState>>,
 ) -> Option<&'a PoolAccount> {
-    pool.iter().find(|account| {
-        account.key != current_key
-            && match state_of(&account.key) {
-                Ok(state) => {
-                    STATE_UNREADABLE.store(false, Ordering::Relaxed);
-                    state.is_none_or(|state| state.has_headroom(now_ms))
-                }
-                Err(error) => {
-                    if begin_outage(&STATE_UNREADABLE) {
-                        tracing::error!(
-                            target: "acp.supervisor",
-                            account = %account.tool,
-                            %error,
-                            "rate-limit failover: account state unreadable; no account is a target until it reads again"
-                        );
-                    }
-                    false
-                }
+    pool.iter()
+        .find(|account| account.key != current_key && has_headroom(account, now_ms, &state_of))
+}
+
+/// The account a session belongs on when the pool is a preference order: the first one with
+/// headroom. `None` when no account has headroom.
+pub(super) fn first_free(
+    pool: &[PoolAccount],
+    now_ms: i64,
+    state_of: impl Fn(&str) -> rusqlite::Result<Option<AccountState>>,
+) -> Option<&PoolAccount> {
+    pool.iter()
+        .find(|account| has_headroom(account, now_ms, &state_of))
+}
+
+fn has_headroom(
+    account: &PoolAccount,
+    now_ms: i64,
+    state_of: &impl Fn(&str) -> rusqlite::Result<Option<AccountState>>,
+) -> bool {
+    match state_of(&account.key) {
+        Ok(state) => {
+            STATE_UNREADABLE.store(false, Ordering::Relaxed);
+            state.is_none_or(|state| state.has_headroom(now_ms))
+        }
+        Err(error) => {
+            if begin_outage(&STATE_UNREADABLE) {
+                tracing::error!(
+                    target: "acp.supervisor",
+                    account = %account.tool,
+                    %error,
+                    "rate-limit failover: account state unreadable; no account is a target until it reads again"
+                );
             }
+            false
+        }
+    }
+}
+
+/// The pool in its configured order with the session's own account in its place, or `None`
+/// when the session does not run on a pool account.
+fn preference_pool(row: &Instance, accounts: &[String]) -> Option<Vec<PoolAccount>> {
+    let running = crate::session::conversation_carry::running_account(row);
+    if !accounts.iter().any(|tool| tool == running) {
+        return None;
+    }
+    let current_key = account_key(row)?;
+    let others = resolve_pool(row, accounts);
+    // Like any other entry, the session's own account counts only with a declared directory.
+    let declared =
+        crate::session::conversation_carry::declared_account_dir(&row.source_profile, running)
+            .is_some();
+    let pool = accounts
+        .iter()
+        .filter_map(|tool| {
+            if tool == running {
+                declared.then(|| PoolAccount {
+                    tool: tool.clone(),
+                    key: current_key.clone(),
+                })
+            } else {
+                others.iter().find(|account| account.tool == *tool).cloned()
+            }
+        })
+        .collect();
+    Some(pool)
+}
+
+/// The pool account a structured host session on a pool account should start on instead of
+/// its own, when `acp.rate_limit_prefer_first_account` makes the pool a preference order.
+pub(crate) async fn preferred_account(state: &Arc<AppState>, row: &Instance) -> Option<String> {
+    if !row.is_structured() || in_flight(&row.id) {
+        return None;
+    }
+    let row = row.clone();
+    let store = Arc::clone(&state.acp_event_store);
+    tokio::task::spawn_blocking(move || preferred_account_blocking(&store, &row))
+        .await
+        .ok()
+        .flatten()
+}
+
+fn preferred_account_blocking(
+    store: &crate::acp::event_store::EventStore,
+    row: &Instance,
+) -> Option<String> {
+    let running = crate::session::conversation_carry::running_account(row);
+    first_free_account_blocking(store, row).filter(|tool| tool != running)
+}
+
+/// The first account of `row`'s pool with headroom, `row`'s own included, for a caller off the
+/// async runtime. `None` when `row` is not managed by the pool or no account has headroom.
+pub(crate) fn first_free_account_blocking(
+    store: &crate::acp::event_store::EventStore,
+    row: &Instance,
+) -> Option<String> {
+    let config =
+        crate::session::config::profile_config::resolve_config_or_warn(&row.effective_profile());
+    if !crate::session::account_pool::is_pool_managed(&config, row) {
+        return None;
+    }
+    let pool = preference_pool(row, &config.acp.rate_limit_failover_accounts)?;
+    first_free(&pool, Timestamp::now().as_millis(), |key| {
+        store.account_state_checked(key)
     })
+    .map(|account| account.tool.clone())
 }
 
 /// The account a park observed through `row` belongs to. A swap's failed launch leaves the row
@@ -221,16 +316,22 @@ async fn observed_account_key(state: &Arc<AppState>, row: &Instance) -> Option<S
     (live.as_deref() == Some(key.as_str())).then_some(key)
 }
 
-/// Writes what this park says about the session's current account.
+/// Writes what this park says about the account it hit; a park recorded without its account is
+/// taken as the session's current one.
 pub(super) async fn record_limit(
     state: &Arc<AppState>,
     row: &Instance,
+    park: &crate::acp::event_store::RateLimitPark,
     info: &RateLimitInfo,
     limited_until: Timestamp,
     observed_at_ms: i64,
 ) {
-    let Some(key) = observed_account_key(state, row).await else {
-        return;
+    let key = match &park.account {
+        Some(account) => account.clone(),
+        None => match observed_account_key(state, row).await {
+            Some(key) => key,
+            None => return,
+        },
     };
     let store = Arc::clone(&state.acp_event_store);
     let kind = info.kind.clone();
@@ -514,6 +615,76 @@ fn in_flight_target(id: &str) -> Option<String> {
     lock(&IN_FLIGHT).get(id).cloned()
 }
 
+/// Ends the recorded limits of accounts that just served a turn: a session on a limited account
+/// that finished a turn with model output there proves the limit is over.
+pub(crate) async fn clear_served_accounts(state: &Arc<AppState>) {
+    let rows: Vec<Instance> = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .filter(|row| row.is_structured())
+        .cloned()
+        .collect();
+    let store = Arc::clone(&state.acp_event_store);
+    let now_ms = Timestamp::now().as_millis();
+    let _ = tokio::task::spawn_blocking(move || note_served_turns(&store, &rows, now_ms)).await;
+}
+
+/// Per session on a limited account: that account and the newest event seq seen at the last
+/// pass. A turn counts for the account only when the passes around it saw the same one.
+static WATCHED: LazyLock<Mutex<HashMap<String, (String, u64)>>> = LazyLock::new(Mutex::default);
+
+fn note_served_turns(store: &crate::acp::event_store::EventStore, rows: &[Instance], now_ms: i64) {
+    let limited: HashSet<String> = store.limited_accounts(now_ms).into_iter().collect();
+    let mut watched = lock(&WATCHED);
+    if limited.is_empty() {
+        watched.clear();
+        return;
+    }
+    let mut seen = HashSet::new();
+    for row in rows {
+        let Some(key) = account_key(row).filter(|key| limited.contains(key)) else {
+            continue;
+        };
+        if in_flight(&row.id) {
+            continue;
+        }
+        seen.insert(row.id.clone());
+        let newest = store.highest_seq(&row.id);
+        let served = watched
+            .get(&row.id)
+            .filter(|(watched_key, _)| *watched_key == key)
+            .and_then(|(_, after)| store.model_turn_completed_after(&row.id, *after));
+        if let Some(at_ms) = served {
+            store.record_account_success(&key, at_ms);
+        }
+        watched.insert(row.id.clone(), (key, newest));
+    }
+    watched.retain(|id, _| seen.contains(id));
+}
+
+/// Records what a user's account swap to `tool` that failed and rolled back learned about the
+/// target, as a failed failover attempt does.
+pub(crate) async fn note_failed_swap(
+    state: &Arc<AppState>,
+    row: &Instance,
+    tool: &str,
+    error: &FailoverError,
+    attempt_ms: i64,
+) {
+    let store = Arc::clone(&state.acp_event_store);
+    let row = row.clone();
+    let tool = tool.to_owned();
+    let error = error.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Some(key) = account_key_for(&row, &tool) {
+            note_failed_attempt(&store, &key, &row.id, &error, attempt_ms);
+        }
+    })
+    .await;
+}
+
 /// What a session's failed failover attempts allow next.
 #[derive(Debug, PartialEq, Eq)]
 enum Gate {
@@ -743,6 +914,34 @@ mod tests {
             }],
             unusable_until_ms,
         }
+    }
+
+    #[test]
+    fn the_preferred_account_is_the_first_with_headroom_in_pool_order() {
+        let pool = [account("a", "/a"), account("b", "/b"), account("c", "/c")];
+        let known: HashMap<&str, AccountState> =
+            [("/a", state(2_000, 0)), ("/b", state(0, 2_000))].into();
+        let pick = |now: i64| {
+            first_free(&pool, now, |key| Ok(known.get(key).cloned())).map(|a| a.tool.as_str())
+        };
+        assert_eq!(
+            pick(1_000),
+            Some("c"),
+            "limited and logged-out accounts are skipped"
+        );
+        assert_eq!(pick(2_000), Some("a"), "an earlier account freed up");
+
+        let all_limited: HashMap<&str, AccountState> = [
+            ("/a", state(5_000, 0)),
+            ("/b", state(5_000, 0)),
+            ("/c", state(5_000, 0)),
+        ]
+        .into();
+        assert_eq!(
+            first_free(&pool, 1_000, |key| Ok(all_limited.get(key).cloned())),
+            None,
+            "nothing free keeps the session where it is"
+        );
     }
 
     #[test]

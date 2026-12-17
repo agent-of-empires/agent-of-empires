@@ -205,6 +205,9 @@ agent_detect_as = { offline-probe = "omp" }"#,
         "exit touched the unrelated window"
     );
 
+    // The status comes from the first pane. Wait until the Daemon has read the other one,
+    // so that the next error can only come from the agent back in front.
+    wait_for_persisted_status(&h, TITLE, "unknown");
     tmux_ok(&["swap-window", "-d", "-s", agent, "-t", other]);
     tmux_ok(&["select-window", "-t", agent]);
     wait_for_persisted_status(&h, TITLE, "error");
@@ -234,7 +237,7 @@ agent_detect_as = { offline-probe = "omp" }"#,
     h.send_keys_unfenced("d");
     h.wait_for_terminal_resume(resume);
     h.send_keys("Enter");
-    h.wait_for_timeout("LIVE", Duration::from_secs(10));
+    h.wait_for_timeout("Pinned", Duration::from_secs(10));
 
     // Same pane ID, same live session, but no agent. Live mode must end without
     // requiring the user to type a probe into what is now a shell.

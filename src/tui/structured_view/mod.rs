@@ -34,13 +34,14 @@ use self::state::{
     ToastBanner, ToastKind,
 };
 use crate::acp::client::{
-    ensure_daemon, ws_connect_with, HttpClient, HttpError, ManagerError, PluginCommandView,
-    WsMessage, REPLAY_PAGE_SIZE,
+    ws_connect_with, HttpClient, HttpError, ManagerError, PluginCommandView, WsMessage,
+    REPLAY_PAGE_SIZE,
 };
 use crate::acp::elicitations::ElicitationResolution;
 use crate::acp::protocol::ApprovalDecisionWire;
 use crate::acp::state::ConfigOptionSwitchFailure;
 use crate::acp::transcript::TranscriptRow;
+use crate::cli::daemon_start::ensure_daemon;
 use crate::daemon::{DaemonEndpoint, QueuedPromptView, WsError};
 use crate::plugin::ui_state::{Tone, UiSnapshot};
 use crate::session::config::{resolve_theme_name, resolve_theme_palette_mode};

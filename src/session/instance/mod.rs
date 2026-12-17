@@ -750,6 +750,11 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_at: Option<Timestamp>,
 
+    /// The user named this account, so `acp.rate_limit_prefer_first_account` leaves the
+    /// session on it. Choosing the pool's plain agent clears it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub account_pinned: bool,
+
     /// Trash marker: the session is soft-deleted. A trashed row is hidden
     /// from every normal and archived view (trash is its own bucket, see
     /// `effective_bucket()`), its live processes are stopped, but its

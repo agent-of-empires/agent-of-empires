@@ -533,6 +533,7 @@ async fn build_spawn_request(
     )
     .await
     .map_err(|_| PrepFailure::Raced)?;
+    let account = super::launch_account(&instance);
     let (sandbox_info, _exclusion) = match crate::server::acp_sandbox::ensure_container_for_session(
         native.clone(),
         instance,
@@ -600,6 +601,7 @@ async fn build_spawn_request(
         prior_conversation,
         claude_store_pin,
         proxy: None,
+        account,
     })
 }
 

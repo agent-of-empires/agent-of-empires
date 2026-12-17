@@ -1,6 +1,7 @@
 //! Test hooks and fixtures for driving supervisor lifecycles without real runners.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::{broadcast, mpsc};
@@ -9,13 +10,24 @@ use super::{
     lock_recover, BroadcastSink, ChannelSink, Launcher, Persisted, ResumeKind, ResumeReservation,
     ResumeReservationOutcome, SpawnRequest, Supervisor, SupervisorError, WorkerHandle, WorkerKind,
 };
-use crate::acp::acp_client::{AcpClient, SpawnConfig, TurnTracker};
+use crate::acp::acp_client::{AcpClient, AcpError, SpawnConfig, TurnTracker};
 use crate::acp::agent_registry::AgentSpec;
 use crate::acp::approvals::Nonce;
 use crate::acp::event_store::EventStore;
 use crate::acp::runner_lifecycle::{Lease, ProcessControl, RunnerIdentity, Settlement};
 use crate::acp::state::{AcpSessionId, Event};
 use crate::process::worker_registry::{self, WorkerRecord};
+
+/// A launcher that counts its calls and fails every launch.
+pub(crate) fn counting_failing_launcher() -> (Launcher, Arc<AtomicUsize>) {
+    let launches = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&launches);
+    let launcher: Launcher = Arc::new(move |_config, _id| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Err::<AcpClient, _>(AcpError::Spawn("test launcher".into())) })
+    });
+    (launcher, launches)
+}
 
 pub(crate) struct AgentKeyGate {
     pub(crate) before_read: Arc<tokio::sync::Barrier>,
@@ -626,6 +638,7 @@ pub(crate) fn spawn_request(session_id: &str) -> SpawnRequest {
         agent_command_override: None,
         claude_store_pin: None,
         proxy: None,
+        account: None,
     }
 }
 

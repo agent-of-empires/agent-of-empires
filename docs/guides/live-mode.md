@@ -8,7 +8,7 @@ Live mode is a "feels attached" alternative to a full tmux attach: the home view
 
 Control chords reach the agent: `Ctrl+C` interrupts it rather than quitting AoE, and the banner flashes a brief reminder on each press. To quit AoE, leave live mode first.
 
-Live send works for the Terminal and Tool views too, not just the agent pane: whichever pane is on screen is what your keystrokes reach. Turning on **Live-send when switching view** (Interaction settings, off by default) starts the relay as soon as you switch views.
+Live send works for the Terminal and Tool views too, not just the agent pane: whichever pane is on screen is what your keystrokes reach. Turning on **Live-send when switching view** (Defaults settings, off by default) starts the relay as soon as you switch views.
 
 A structured session has no agent pane to relay into, so its live form is the native structured view: `Tab` opens that view instead of relaying keystrokes, and so does `Enter` when live mode is your default. Its Terminal and Tool views are still relayed, since those panes are real tmux targets. A single click only selects such a row while Structured view is on screen, where there is no pane to relay into; every other row or view starts the relay as usual.
 
@@ -80,7 +80,7 @@ a pending arm from the old connection.
 
 ## Configuration
 
-Both chords are editable under Settings (Interaction) and in `config.toml`:
+Both chords are editable under Settings > Global > Defaults and in `config.toml`:
 
 ```toml
 [session]

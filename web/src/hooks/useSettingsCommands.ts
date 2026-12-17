@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { fetchProfiles, fetchSettings, getSettingsSchema, updateSettings } from "../lib/api";
 import { reportError, reportInfo } from "../lib/toastBus";
 import type { CommandAction } from "../components/command-palette/types";
-import { fieldShownOn, pageForTabId, tabOf } from "../components/settings/settingsRoutes";
+import { fieldShownOn, pageForTabId, settingsPage, tabOf } from "../components/settings/settingsRoutes";
 import type { SettingsFieldDescriptor } from "../lib/types";
 
 interface Args {
@@ -96,7 +96,7 @@ export function useSettingsCommands({ open, readOnly, daemonPlatform, onOpenSett
       actions.push({
         id,
         title: f.label,
-        subtitle: `Opens settings · ${f.category}`,
+        subtitle: `Opens settings · ${settingsPage(tab).label}`,
         group: "Settings",
         keywords,
         perform: () => onOpenSettingsTab(tab),

@@ -480,6 +480,13 @@ pub struct AgentLaunchDeclaration {
     pub instruction_flag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_flag: Option<String>,
+    /// Requires API 52: flag naming the agent's own session at launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_name_flag: Option<String>,
+    /// Requires API 52: model alias for cheap one-shot calls such as titles.
+    /// Needs `model_flag` and `oneshot_flag`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oneshot_cheap_model: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub container_env: BTreeMap<String, String>,
     /// Environment this provider's launch adds on the host and in a container.

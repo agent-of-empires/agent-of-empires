@@ -602,6 +602,7 @@ async fn admit_and_create(
         agent_name: None,
         agent_model: req.model_id.clone(),
         agent_effort: None,
+        account_pinned: false,
         import_acp_session_id: None,
         import_binding: None,
         fork_seed: None,

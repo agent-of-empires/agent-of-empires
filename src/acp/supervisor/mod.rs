@@ -595,6 +595,8 @@ pub struct SpawnRequest {
     pub claude_store_pin: Option<crate::session::capture::ClaudeStorePin>,
     /// Plugin proxy to launch ahead of the adapter.
     pub proxy: Option<crate::acp::acp_client::ProxySpec>,
+    /// The account (config-root key) the launch runs on, recorded with any limit it hits.
+    pub account: Option<String>,
 }
 
 impl SpawnRequest {

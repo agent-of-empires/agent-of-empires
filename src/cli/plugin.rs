@@ -137,14 +137,14 @@ pub async fn run(command: PluginCommands) -> Result<()> {
         PluginCommands::Update { id, yes } => run_update(&id, yes).await,
         PluginCommands::Uninstall { id } => run_uninstall(&id).await,
         PluginCommands::Job { id } => {
-            let endpoint = crate::acp::client::require_daemon().await?;
+            let endpoint = crate::cli::daemon_start::require_daemon().await?;
             observe_job(&HttpClient::new(endpoint)?, &id).await
         }
         PluginCommands::Hash { path } => run_hash(&path),
         PluginCommands::Discover { query } => run_discover(query.as_deref()).await,
         PluginCommands::Outdated => run_outdated().await,
         PluginCommands::Call { id, name, params } => {
-            let endpoint = crate::acp::client::require_daemon().await?;
+            let endpoint = crate::cli::daemon_start::require_daemon().await?;
             let result = HttpClient::new(endpoint)?
                 .call_plugin_provider(&id, &name, &params)
                 .await?;
@@ -253,7 +253,7 @@ fn run_info(id: &str) -> Result<()> {
 
 async fn run_set_enabled(id: &str, enabled: bool) -> Result<()> {
     let result = async {
-        let endpoint = crate::acp::client::require_daemon().await?;
+        let endpoint = crate::cli::daemon_start::require_daemon().await?;
         crate::acp::client::HttpClient::new(endpoint)?
             .set_plugin_enabled(id, enabled)
             .await?;
@@ -315,7 +315,7 @@ fn disclose(
 async fn run_install(source: &str, yes: bool, dev: bool) -> Result<()> {
     use crate::plugin::source::PluginSource;
 
-    let endpoint = crate::acp::client::require_daemon().await?;
+    let endpoint = crate::cli::daemon_start::require_daemon().await?;
     let source = match PluginSource::parse(source)? {
         PluginSource::Local(path) => {
             anyhow::ensure!(
@@ -369,7 +369,7 @@ async fn run_install(source: &str, yes: bool, dev: bool) -> Result<()> {
 }
 
 async fn run_update(id: &str, yes: bool) -> Result<()> {
-    let endpoint = crate::acp::client::require_daemon().await?;
+    let endpoint = crate::cli::daemon_start::require_daemon().await?;
     let client = HttpClient::new(endpoint)?;
     let preview = match client.preview_plugin_update(id).await {
         Ok(preview) => preview,
@@ -434,7 +434,7 @@ async fn run_update(id: &str, yes: bool) -> Result<()> {
 }
 
 async fn run_uninstall(id: &str) -> Result<()> {
-    let endpoint = crate::acp::client::require_daemon().await?;
+    let endpoint = crate::cli::daemon_start::require_daemon().await?;
     let client = HttpClient::new(endpoint)?;
     let accepted = submission(client.uninstall_plugin(id).await)?;
     observe_job(&client, &accepted.job_id).await
@@ -656,7 +656,7 @@ mod tests {
                 .downcast_ref::<PluginJobFailed>()
                 .expect("the CLI must observe a terminal job failure");
             let client =
-                HttpClient::new(crate::acp::client::require_daemon().await.unwrap()).unwrap();
+                HttpClient::new(crate::cli::daemon_start::require_daemon().await.unwrap()).unwrap();
             assert!(matches!(
                 client.plugin_job(&failed.id).await.unwrap().job.status,
                 PluginJobStatus::Failed { .. }

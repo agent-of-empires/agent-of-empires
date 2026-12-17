@@ -426,12 +426,13 @@ pub struct AgentDef<'a> {
     /// A plugin's declaration that `oneshot_flag` takes the prompt as its value.
     pub oneshot_flag_takes_prompt: bool,
     pub model_flag: Option<&'a str>,
+    pub session_name_flag: Option<&'a str>,
+    pub oneshot_cheap_model: Option<&'a str>,
     pub set_default_command: bool,
     pub detect_status: fn(&str) -> Status,
     pub container_env: &'a [(&'a str, &'a str)],
     pub hook_config: Option<AgentHookConfig<'a>>,
-    /// Declared folder trust, written for plugin declarations only; native agents, the
-    /// bundled Claude fallback included, write theirs through `trust_host_project`.
+    /// Declared folder trust table, written by `ensure_host_folder_trust`.
     pub trust: Option<&'a aoe_plugin_api::agent_integration::AgentTrustDeclaration>,
     pub sidecar_hooks: Option<SidecarHooks>,
     pub session_support: Option<SessionSupport<'a>>,
@@ -624,6 +625,8 @@ const fn agent(
         oneshot_flag: None,
         oneshot_flag_takes_prompt: false,
         model_flag: None,
+        session_name_flag: None,
+        oneshot_cheap_model: None,
         set_default_command: false,
         detect_status: status_detection::detect_hook_only_status,
         container_env: &[],
@@ -1027,18 +1030,15 @@ impl AgentDef<'_> {
 
     pub fn oneshot_model_flag(&self) -> Option<&str> {
         self.model_flag.or(match self.name {
-            "claude" | "copilot" | "prime-agent" | "vibe" => Some("--model"),
+            "copilot" | "prime-agent" | "vibe" => Some("--model"),
             "codex" | "gemini" | "opencode" | "kimi" => Some("-m"),
             _ => None,
         })
     }
 
     /// Stable, non-dated aliases only: AoE pins no CLI version.
-    pub fn oneshot_cheap_model(&self) -> Option<&'static str> {
-        match self.name {
-            "claude" => Some("haiku"),
-            _ => None,
-        }
+    pub fn oneshot_cheap_model(&self) -> Option<&str> {
+        self.oneshot_cheap_model
     }
 
     /// Value-binding `-p` (copilot, gemini, kimi, vibe, or as a plugin declares) takes the prompt as its
@@ -1048,21 +1048,13 @@ impl AgentDef<'_> {
             || matches!(self.name, "copilot" | "gemini" | "kimi" | "vibe")
     }
 
-    /// Documented flag naming the agent's own session at launch. Gated by
-    /// [`Self::supported_session_name_flag`], since an older install rejects it and exits.
-    fn session_name_flag(&self) -> Option<&'static str> {
-        match self.name {
-            "claude" => Some("--name"),
-            _ => None,
-        }
-    }
-
-    /// The launch's help must advertise a session-name flag before injection.
+    /// The declared flag naming the agent's own session, injected only when the launch's help
+    /// advertises it: an older install rejects it and exits.
     pub(crate) fn supported_session_name_flag(
         &self,
         command: &std::process::Command,
-    ) -> Option<&'static str> {
-        let flag = self.session_name_flag()?;
+    ) -> Option<&str> {
+        let flag = self.session_name_flag?;
         with_agent_help(command, false, |help| help_advertises_flag(help, flag)).then_some(flag)
     }
 
@@ -1267,10 +1259,15 @@ impl AgentDef<'_> {
 
 fn help_advertises_flag(help: &str, flag: &str) -> bool {
     help.match_indices(flag).any(|(index, _)| {
-        help[index + flag.len()..]
+        let before_ok = help[..index]
+            .chars()
+            .next_back()
+            .is_none_or(|prev| !prev.is_alphanumeric() && prev != '-');
+        let after_ok = help[index + flag.len()..]
             .chars()
             .next()
-            .is_none_or(|next| next.is_whitespace() || next == '=' || next == ',')
+            .is_none_or(|next| next.is_whitespace() || next == '=' || next == ',');
+        before_ok && after_ok
     })
 }
 
@@ -1505,14 +1502,6 @@ pub(crate) fn native_agents() -> impl Iterator<Item = &'static AgentDef<'static>
 /// Whether `agent` is a native definition, not one built from a plugin declaration.
 pub(crate) fn is_native(agent: &AgentDef<'_>) -> bool {
     native_agents().any(|native| std::ptr::eq(native, agent))
-}
-
-/// The trust table a plugin declaration writes. Native agents, the bundled Claude
-/// fallback included, write theirs by name through `trust_host_project`.
-pub(crate) fn declared_trust<'a>(
-    agent: &AgentDef<'a>,
-) -> Option<&'a aoe_plugin_api::agent_integration::AgentTrustDeclaration> {
-    agent.trust.filter(|_| !is_native(agent))
 }
 
 /// Names of the built-in tools. Bundled fallbacks are deliberately excluded: a
@@ -1996,7 +1985,10 @@ mod tests {
             if agent.oneshot_flag == Some("-p") && !matches!(name, "claude" | "prime-agent") {
                 assert!(agent.oneshot_flag_binds_prompt(), "{name}");
             }
-            assert_eq!(agent.oneshot_cheap_model().is_some(), name == "claude");
+            assert_eq!(
+                agent.oneshot_cheap_model(),
+                (name == "claude").then_some("haiku")
+            );
 
             let expected = match agent.name {
                 "claude" | "codex" => Some(HookIdentityField::SessionId),
@@ -2318,6 +2310,9 @@ mod tests {
                 "--extension",
                 true,
             ),
+            ("  --name <title>\n", "--name", true),
+            ("  --top-n <N>\n", "-n", false),
+            ("  -n, --name <title>\n", "-n", true),
         ];
         for (help, flag, expected) in cases {
             assert_eq!(help_advertises_flag(help, flag), expected, "{help:?}");

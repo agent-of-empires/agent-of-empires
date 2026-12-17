@@ -63,8 +63,9 @@ pub trait BroadcastSink: Send + Sync + 'static {
     }
     /// Drop all stored events for a session (import retry).
     fn clear_session_events(&self, _session_id: &str) {}
-    /// A launch of the session begins, so whatever it records replaces its last start error.
-    fn launch_started(&self, _session_id: &str) {}
+    /// A launch of the session begins on `account`, so whatever it records replaces its last
+    /// start error and a limit it hits is that account's.
+    fn launch_started(&self, _session_id: &str, _account: Option<&str>) {}
     /// Delete a removed session's events after every earlier write; with `retired_life`, refuse
     /// later publications from that counter life. `checked` reports a failed delete.
     fn delete_session_events(
@@ -179,6 +180,8 @@ struct Persister {
     /// counter life holds it from its check through its store, and a topic delete from the delete
     /// through retiring the life, so the two never interleave, on the writer or inline.
     retired_lives: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    /// The account each session's latest launch runs on, stamped on the `RateLimit`s it records.
+    launch_accounts: std::sync::Mutex<std::collections::HashMap<String, String>>,
     /// Runs transcript rung builds off the writer thread; none outside a runtime.
     runtime: Option<tokio::runtime::Handle>,
 }
@@ -304,6 +307,7 @@ impl ChannelSink {
             event_store,
             control_cache,
             retired_lives: Default::default(),
+            launch_accounts: Default::default(),
             runtime: tokio::runtime::Handle::try_current().ok(),
         });
         let (jobs, mut queue) = mpsc::channel(WRITE_QUEUE_CAPACITY);
@@ -497,11 +501,16 @@ impl BroadcastSink for ChannelSink {
     }
 
     /// Flushes first, so a queued error from the previous launch cannot land after this.
-    fn launch_started(&self, session_id: &str) {
+    fn launch_started(&self, session_id: &str, account: Option<&str>) {
         self.flush();
         self.persister
             .control_cache
             .supersede_start_error(session_id);
+        let mut accounts = super::lock_recover(&self.persister.launch_accounts);
+        match account {
+            Some(account) => accounts.insert(session_id.to_owned(), account.to_owned()),
+            None => accounts.remove(session_id),
+        };
     }
 
     fn delete_session_events(
@@ -753,6 +762,7 @@ impl Persister {
                     Ok(())
                 };
                 self.control_cache.forget(&session_id);
+                super::lock_recover(&self.launch_accounts).remove(&session_id);
                 // Retired even when the delete failed: the counter is already forgotten.
                 if let Some(life) = retired_life {
                     let entry = retired.entry(session_id).or_default();
@@ -827,17 +837,31 @@ impl Persister {
         let event = inherited.as_ref().map_or(event, |(event, _)| event);
         let diagnosed = event;
         let failure;
-        let (event, persisted) = match blocking_io(|| match (&inherited, &provenance) {
-            (Some((_, source_window)), Some(provenance)) => {
-                self.event_store.record_inherited_rate_limit(
+        let account = matches!(event, Event::RateLimit { .. })
+            .then(|| {
+                super::lock_recover(&self.launch_accounts)
+                    .get(session_id)
+                    .cloned()
+            })
+            .flatten();
+        let (event, persisted) = match blocking_io(|| {
+            let inherited = match (&inherited, &provenance) {
+                (Some((_, source_window)), Some(provenance)) => {
+                    Some((provenance.observed_at_ms, source_window.as_str()))
+                }
+                _ => None,
+            };
+            if inherited.is_some() || account.is_some() {
+                self.event_store.record_rate_limit(
                     session_id,
                     seq,
                     event,
-                    provenance.observed_at_ms,
-                    source_window,
+                    inherited,
+                    account.as_deref(),
                 )
+            } else {
+                self.event_store.record(session_id, seq, event)
             }
-            _ => self.event_store.record(session_id, seq, event),
         }) {
             Ok(()) => (event, true),
             Err(e) => {
@@ -986,7 +1010,7 @@ mod tests {
         assert_eq!(start_error(), Some(rich.clone()));
 
         // A Retry that rolls back before recording anything still reports the diagnosis.
-        sink.launch_started("s-1");
+        sink.launch_started("s-1", None);
         assert_eq!(start_error(), Some(rich));
         sink.publish_persisted("s-1", 3, &Event::startup_error("node missing"));
         assert_eq!(
@@ -1000,6 +1024,28 @@ mod tests {
         };
         sink.publish_persisted("s-1", 4, &assigned);
         assert_eq!(start_error(), None);
+    }
+
+    /// A limit is recorded with the account of the launch that hit it; a launch on no known
+    /// account records none.
+    #[test]
+    fn a_rate_limit_carries_the_account_of_its_launch() {
+        let (sink, store, _rx, _tmp) = channel_sink();
+        let limit = Event::RateLimit {
+            info: RateLimitInfo {
+                status: "limited".into(),
+                resets_at: Some(crate::time::Timestamp::now()),
+                kind: "five_hour".into(),
+            },
+        };
+        let account = |seq| {
+            sink.publish_persisted("s-1", seq, &limit);
+            store.rate_limit_park("s-1").and_then(|park| park.account)
+        };
+        sink.launch_started("s-1", Some("/home/u/.claude-a"));
+        assert_eq!(account(1).as_deref(), Some("/home/u/.claude-a"));
+        sink.launch_started("s-1", None);
+        assert_eq!(account(2), None);
     }
 
     /// With no writer thread, a purge that runs while a publication from the purged life is between

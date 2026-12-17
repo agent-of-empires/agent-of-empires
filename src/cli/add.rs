@@ -346,7 +346,8 @@ fn prompt_too_large() -> String {
 
 #[tracing::instrument(target = "cli.add", skip_all, fields(profile = %profile))]
 pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
-    use crate::acp::client::{require_daemon, HttpClient};
+    use crate::acp::client::HttpClient;
+    use crate::cli::daemon_start::require_daemon;
     if args.interactive && !std::io::stdin().is_terminal() {
         bail!("--interactive requires a terminal; pass --title for non-interactive naming");
     }

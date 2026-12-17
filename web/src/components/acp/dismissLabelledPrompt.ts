@@ -1,0 +1,4 @@
+import { createContext } from "react";
+
+/** Removes a Not sent or Not confirmed message from the transcript; absent where there is nothing to dismiss. */
+export const DismissLabelledPromptContext = createContext<((id: string) => void) | null>(null);

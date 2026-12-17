@@ -101,7 +101,7 @@ export function WarningStrip({
     <div
       role={role}
       data-testid={testId}
-      className="flex items-center gap-3 border-y border-status-warning/30 bg-status-warning/10 px-4 py-2 text-[13px] md:text-body leading-snug text-status-warning"
+      className="flex items-center gap-3 border-y border-status-warning/30 bg-status-warning/10 px-4 py-2 text-[13px] md:text-body leading-snug text-status-warning-text"
     >
       <span className="min-w-0 flex-1 break-words">
         <span className="font-medium">{title}</span>

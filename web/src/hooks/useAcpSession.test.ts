@@ -920,28 +920,29 @@ describe("sendPrompt outcomes", () => {
       () => json({ disposition: "sent" }, 202),
       (outcome) => {
         const { prompt_id: sent } = JSON.parse(posts("/acp/prompt")[0]!.body!) as { prompt_id: string };
-        expect(outcome).toEqual({ status: "accepted", promptId: sent, queued: false });
+        expect(outcome).toEqual({ kind: "accepted", promptId: sent, queued: false });
       },
     ],
     [
       "a parked prompt",
       () => json({ disposition: "queued", queued_id: "q-parked" }, 202),
-      (outcome) => expect(outcome).toEqual({ status: "accepted", promptId: "q-parked", queued: true }),
+      (outcome) => expect(outcome).toEqual({ kind: "accepted", promptId: "q-parked", queued: true }),
     ],
     [
       "a refused prompt",
       () => new Response("no", { status: 400 }),
-      (outcome) => expect(outcome).toEqual({ status: "refused", message: "Could not send prompt (400). no" }),
+      (outcome) =>
+        expect(outcome).toMatchObject({ kind: "unsent", text: "hello", message: "Could not send prompt (400). no" }),
     ],
     [
       "a failed prompt",
       () => new Response("boom", { status: 500 }),
-      (outcome) => expect(outcome).toEqual({ status: "refused", message: "Could not send prompt (500). boom" }),
+      (outcome) => expect(outcome).toMatchObject({ kind: "uncertain", message: "Could not send prompt (500). boom" }),
     ],
   ])("reports the outcome for %s", async (_label, respond, check) => {
     calls = installAcpFakes(({ url }) => (url.includes("/acp/prompt") ? respond() : undefined));
     const { result, unmount } = await openSession("s-1");
-    let outcome: PromptSendOutcome = { status: "refused", message: null };
+    let outcome: PromptSendOutcome = { kind: "refused", message: null };
     await act(async () => {
       outcome = await result.current.sendPrompt("hello");
     });
@@ -956,11 +957,11 @@ describe("sendPrompt outcomes", () => {
       url.includes("/acp/prompt") ? json({ disposition: "replayed", outcome: "cleared" }, 202) : undefined,
     );
     const { result, unmount } = await openSession("s-1");
-    let outcome: PromptSendOutcome = { status: "refused", message: null };
+    let outcome: PromptSendOutcome = { kind: "refused", message: null };
     await act(async () => {
       outcome = await result.current.sendPrompt("hello");
     });
-    expect(outcome).toEqual({ status: "refused", message: "This message was removed before it was sent." });
+    expect(outcome).toEqual({ kind: "refused", message: "This message was removed before it was sent." });
     unmount();
   });
 
@@ -971,11 +972,11 @@ describe("sendPrompt outcomes", () => {
       return undefined;
     });
     const { result, unmount } = await openSession("s-1");
-    let outcome: PromptSendOutcome = { status: "refused", message: null };
+    let outcome: PromptSendOutcome = { kind: "refused", message: null };
     await act(async () => {
       outcome = await result.current.sendPrompt("hello");
     });
-    expect(outcome).toEqual({ status: "refused", message: "This message was removed before it was sent." });
+    expect(outcome).toEqual({ kind: "refused", message: "This message was removed before it was sent." });
     unmount();
   });
 
@@ -986,11 +987,11 @@ describe("sendPrompt outcomes", () => {
       return undefined;
     });
     const { result, unmount } = await openSession("s-1");
-    let outcome: PromptSendOutcome = { status: "refused", message: null };
+    let outcome: PromptSendOutcome = { kind: "refused", message: null };
     await act(async () => {
       outcome = await result.current.sendPrompt("hello");
     });
-    expect(outcome.status).toBe("refused");
+    expect(outcome.kind).toBe("refused");
     unmount();
   });
 
@@ -1032,6 +1033,179 @@ describe("sendPrompt outcomes", () => {
     expect(result.current.state.turnActive).toBe(false);
     unmount();
     expect(sockets.every((s) => s.readyState === FakeWebSocket.CLOSED)).toBe(true);
+  });
+
+  // Only a refused send names its row for the caller to drop or label. One that may have reached the Daemon (no
+  // answer after the same-id retry, or a 5xx) keeps its row, labelled unconfirmed, and nothing goes back.
+  it.each([
+    ["dispatched", "accepted", () => json({ disposition: "sent" }, 202)],
+    ["refused with a 400", "unsent", () => new Response("no", { status: 400 })],
+    ["a 500", "uncertain", () => new Response("boom", { status: 500 })],
+    [
+      "a network exception",
+      "uncertain",
+      () => {
+        throw new TypeError("Failed to fetch");
+      },
+    ],
+  ])("reports a prompt that was %s as %s", async (_label, kind, respond) => {
+    calls = installAcpFakes(({ url }) => (url.includes("/acp/prompt") ? respond() : undefined));
+    const { result, unmount } = await openSession("s-1");
+    let outcome: PromptSendOutcome | undefined;
+    await act(async () => {
+      outcome = await result.current.sendPrompt("hello");
+    });
+    expect(outcome?.kind).toBe(kind);
+    if (outcome?.kind === "unsent") {
+      const rowId = JSON.parse(posts("/acp/prompt")[0]!.body!).prompt_id;
+      expect(outcome).toEqual({
+        kind: "unsent",
+        text: "hello",
+        attachments: undefined,
+        rowId,
+        message: "Could not send prompt (400). no",
+        reason: "Refused (400): no",
+      });
+      expect(result.current.state.optimisticRows.map((r) => r.id)).toContain(rowId);
+    }
+    if (outcome?.kind === "uncertain") {
+      const rowId = JSON.parse(posts("/acp/prompt")[0]!.body!).prompt_id;
+      expect(outcome).toMatchObject({ kind: "uncertain", rowId });
+      expect(result.current.state.optimisticRows.find((r) => r.id === rowId)).toMatchObject({
+        text: "hello",
+        unconfirmed: true,
+      });
+    }
+    unmount();
+  });
+
+  it("drops an unsent prompt's row, or keeps it labelled Not sent", async () => {
+    calls = installAcpFakes(({ url }) =>
+      url.includes("/acp/prompt") ? new Response("no", { status: 400 }) : undefined,
+    );
+    const { result, unmount } = await openSession("s-1");
+    const unsentRow = async (text: string) => {
+      let outcome: PromptSendOutcome | undefined;
+      await act(async () => {
+        outcome = await result.current.sendPrompt(text);
+      });
+      return outcome?.kind === "unsent" ? outcome.rowId! : "";
+    };
+    const dropped = await unsentRow("one");
+    act(() => result.current.forgetUnsentPrompt(dropped));
+    expect(result.current.state.optimisticRows.map((r) => r.id)).not.toContain(dropped);
+    const labelled = await unsentRow("two");
+    act(() => result.current.markPromptNotSent(labelled, "two"));
+    expect(result.current.state.optimisticRows.find((r) => r.id === labelled)).toMatchObject({
+      text: "two",
+      notSent: true,
+    });
+    unmount();
+  });
+
+  const SHOT = { kind: "image" as const, mimeType: "image/png", name: "shot.png", dataB64: "AQID" };
+
+  it("keeps a send refused before it had a row as a Not sent row, with its attachments, sending nothing", async () => {
+    calls = installAcpFakes(() => undefined);
+    const { result, unmount } = await openSession("s-1");
+    act(() => result.current.keepNotSent("wake me up", [SHOT]));
+    const kept = result.current.state.optimisticRows.find((r) => r.text === "wake me up");
+    expect(kept).toMatchObject({ kind: "user_prompt", notSent: true, attachments: [{ name: "shot.png" }] });
+    expect(result.current.state.inflightPromptIds).not.toContain(kept!.id);
+    expect(posts("/acp/prompt")).toHaveLength(0);
+    unmount();
+  });
+
+  // With persistent views off, a send can outlive its view, and the view's cached state can go 32 Sessions later.
+  it.each([
+    ["Not sent", 400, { notSent: true }],
+    ["Not confirmed", null, { unconfirmed: true }],
+  ] as const)(
+    "keeps a send as %s when its view is gone and its state was evicted before the answer",
+    async (_label, status, label) => {
+      const id = `s-evicted-${status ?? "lost"}`;
+      let answer: () => void = () => {};
+      const answered = new Promise<void>((resolve) => (answer = resolve));
+      calls = installAcpFakes(async ({ url }) => {
+        if (!url.includes("/acp/prompt")) return undefined;
+        await answered;
+        if (status) return new Response("refused", { status });
+        throw new TypeError("network down");
+      });
+      const hook = await openSession(id);
+      let sending: Promise<PromptSendOutcome> = Promise.resolve({ kind: "refused", message: null });
+      act(() => {
+        sending = hook.result.current.sendPrompt("ship it", [SHOT]);
+      });
+      await flushAsync();
+      const { markPromptNotSent } = hook.result.current;
+      hook.unmount();
+      for (let i = 0; i < 32; i++) cacheSet(`s-evicted-other-${i}`, emptyAcpState());
+      answer();
+      const outcome = await act(() => sending);
+      // As AcpRuntime does with no composer mounted.
+      if (outcome.kind === "unsent") markPromptNotSent(outcome.rowId!, outcome.text, outcome.attachments);
+      const row = cacheGet(id)?.optimisticRows.find((r) => r.text === "ship it");
+      expect(row).toMatchObject({ ...label, attachments: [{ name: "shot.png" }] });
+      // A reload keeps its text and says its attachment wasn't kept.
+      expect(loadPersistedState(id)?.optimisticRows.find((r) => r.id === row!.id)).toMatchObject({
+        ...label,
+        text: "ship it",
+        attachmentsNotKept: 1,
+      });
+    },
+  );
+
+  // A marked send says why on its row, not in the strip, and keeps it across the next send and a leave and reopen.
+  it.each(["next send", "leave and reopen"] as const)(
+    "a send that may have reached the Daemon says why on its row after the %s, and the strip stays clear",
+    async (after) => {
+      const id = `s-failed-send-${after.replaceAll(" ", "-")}`;
+      calls = installAcpFakes(({ url, body }) => {
+        if (!url.includes("/acp/prompt")) return undefined;
+        if (JSON.parse(body!).text === "hello") return new Response("boom", { status: 500 });
+        return json({ disposition: "sent" }, 202);
+      });
+      let hook = await openSession(id);
+      const outcome = await act(() => hook.result.current.sendPrompt("hello"));
+      const rowId = "rowId" in outcome ? outcome.rowId! : "";
+      expect(hook.result.current.state.interactionError).toBeNull();
+      if (after === "next send") await act(async () => void (await hook.result.current.sendPrompt("next")));
+      if (after === "leave and reopen") {
+        hook.unmount();
+        hook = await openSession(id);
+      }
+      expect(hook.result.current.state.interactionError).toBeNull();
+      expect(hook.result.current.state.optimisticRows.find((r) => r.id === rowId)).toMatchObject({
+        text: "hello",
+        unconfirmed: true,
+        sendFailure: "Error 500: boom",
+      });
+      hook.unmount();
+    },
+  );
+
+  it.each([
+    ["after a first attempt that got no answer", "uncertain", true],
+    ["with no earlier attempt", "unsent", false],
+  ] as const)("reports a 401 %s as %s", async (_label, want, lostFirst) => {
+    let attempts = 0;
+    calls = installAcpFakes(({ url }) => {
+      if (!url.includes("/acp/prompt")) return undefined;
+      attempts += 1;
+      if (lostFirst && attempts === 1) throw new TypeError("response lost");
+      return new Response("device revoked", { status: 401 });
+    });
+    const hook = await openSession(`s-retry-401-${want}`);
+    let outcome: PromptSendOutcome | undefined;
+    await act(async () => {
+      outcome = await hook.result.current.sendPrompt("hello");
+    });
+    expect(outcome?.kind).toBe(want);
+    expect(attempts).toBe(lostFirst ? 2 : 1);
+    const sent = hook.result.current.state.optimisticRows.find((r) => r.text === "hello");
+    expect(sent?.unconfirmed ?? false).toBe(want === "uncertain");
+    hook.unmount();
   });
 
   it("keeps a queued reset visible when a fresh submission replays an uncertain handoff", async () => {
@@ -1183,22 +1357,41 @@ describe("sendPrompt outcomes", () => {
       calls = installAcpFakes(queuedPrompt);
       const { result } = render("sess-archived", "absent", "2026-01-01T00:00:00Z", snoozed);
       await flushAsync();
-      await act(() => result.current.sendPrompt("wake me up"));
+      let outcome: PromptSendOutcome | undefined;
+      await act(async () => {
+        outcome = await result.current.sendPrompt("wake me up");
+      });
+      expect(outcome).toEqual({
+        kind: "unsent",
+        text: "wake me up",
+        attachments: undefined,
+        rowId: null,
+        message: "session is archived; unarchive it first",
+        reason: "This session is archived",
+      });
       await flushAsync();
       expect(calls.filter((c) => c.method === "PATCH")).toHaveLength(0);
       expect(posts("/acp/prompt")).toHaveLength(0);
-      expect(result.current.state.interactionError?.message).toBe("session is archived; unarchive it first");
     });
 
     it("sends nothing when the snooze wake fails", async () => {
       calls = installAcpFakes(failingWake("/snooze"));
       const { result } = render("sess-wake-fail", "absent", null, "2099-01-01T00:00:00Z");
       await flushAsync();
-      await act(() => result.current.sendPrompt("wake me up"));
+      let outcome: PromptSendOutcome | undefined;
+      await act(async () => {
+        outcome = await result.current.sendPrompt("wake me up");
+      });
+      expect(outcome).toMatchObject({
+        kind: "unsent",
+        text: "wake me up",
+        rowId: null,
+        message: expect.stringMatching(/wake/i),
+      });
       await flushAsync();
       expect(posts("/acp/prompt")).toHaveLength(0);
       expect(result.current.state.queuedPrompts).toHaveLength(0);
-      expect(result.current.state.interactionError?.message).toMatch(/wake/i);
+      expect(outcome).toMatchObject({ reason: "Could not wake this session" });
     });
   });
 
@@ -1274,11 +1467,13 @@ describe("sendPrompt outcomes", () => {
     await act(() => result.current.sendPrompt("no room at the inn"));
     await flushAsync();
     expect(posts("/queue")).toHaveLength(0);
-    expect(result.current.state.interactionError?.message).toMatch(/capacity/i);
+    expect(result.current.state.optimisticRows.find((r) => r.text === "no room at the inn")?.sendFailure).toMatch(
+      /capacity/i,
+    );
   });
 
-  // A newer stop refused the prompt's start: a non-retryable 409, so the prompt is rejected with
-  // its banner and is never re-queued, where it could be delivered after a later start.
+  // A newer stop refused the prompt's start: a non-retryable 409, so the prompt is refused, saying why, and is never
+  // re-queued, where it could be delivered after a later start.
   it("rejects a 409 resume_failed prompt without queueing it", async () => {
     calls = installAcpFakes(({ url, method }) => {
       if (url.includes("/acp/replay")) return json({ frames: [], lost: false, highest_seq: 0 });
@@ -1293,10 +1488,13 @@ describe("sendPrompt outcomes", () => {
     });
     const { result } = render("sess-stop-fenced", "absent", null, null);
     await flushAsync();
-    await act(() => result.current.sendPrompt("too late"));
+    let outcome: PromptSendOutcome | undefined;
+    await act(async () => {
+      outcome = await result.current.sendPrompt("too late");
+    });
     await flushAsync();
     expect(posts("/queue")).toHaveLength(0);
-    expect(result.current.state.interactionError?.message).toMatch(/stop_fenced/);
+    expect(outcome).toMatchObject({ kind: "unsent", reason: expect.stringMatching(/^Refused \(409\): stop_fenced/) });
   });
 
   // The armed park is the one a weekly limit produces (#3688 covers only the redelivery cap).
@@ -1670,7 +1868,7 @@ describe("server queue", () => {
     hook.result.current.state.queuedPrompts.filter((prompt) => prompt.waiting).map((prompt) => prompt.text);
 
   function sendingFrom(hook: Awaited<ReturnType<typeof openSession>>) {
-    const sends: Promise<void>[] = [];
+    const sends: Promise<PromptSendOutcome>[] = [];
     return {
       send: (text: string, attachments?: PromptAttachmentInput[]) => {
         act(() => {
@@ -1704,6 +1902,7 @@ describe("server queue", () => {
           first.resolve();
           await settled();
         }),
+      settled,
     };
   }
 
@@ -1714,21 +1913,32 @@ describe("server queue", () => {
     dataB64: "A".repeat(characters),
   });
 
+  // Why the earlier one failed is its outcome's to say (refused) or its labelled row's (may have run), not the strip's.
   it.each([
-    { answer: "accepted", setup: () => void (serverBusy = true), onServer: ["first", "second"], error: null },
-    { answer: "refused with a 4xx", setup: () => void promptFailures.set("first", 422), onServer: [], error: "422" },
-    { answer: "failed with a 5xx", setup: () => void promptFailures.set("first", 500), onServer: [], error: "500" },
+    { answer: "accepted", setup: () => void (serverBusy = true), onServer: ["first", "second"], why: null },
+    {
+      answer: "refused with a 4xx",
+      setup: () => void promptFailures.set("first", 422),
+      onServer: [],
+      why: "Refused (422): rejected",
+    },
+    {
+      answer: "failed with a 5xx",
+      setup: () => void promptFailures.set("first", 500),
+      onServer: [],
+      why: "Error 500: rejected",
+    },
     {
       answer: "lost to a network error",
       setup: () => void promptFailures.set("first", "network"),
       onServer: [],
-      error: "Network error",
+      why: "No answer from the Daemon",
       posted: ["first", "first", "second"],
     },
-  ])("holds the next prompt as a waiting row until the earlier one is $answer, and keeps its error", async (row) => {
+  ])("holds the next prompt as a waiting row until the earlier one is $answer, and says why", async (row) => {
     row.setup();
     const hook = await openSession(`sess-ordered-${row.answer.replace(/\W+/g, "-")}`);
-    const { answerFirst, finish } = await holdFirstWhileSecondWaits(hook);
+    const { answerFirst, finish, settled } = await holdFirstWhileSecondWaits(hook);
     try {
       await answerFirst();
       await waitFor(() => expect(promptTexts()).toEqual(row.posted ?? ["first", "second"]));
@@ -1737,9 +1947,11 @@ describe("server queue", () => {
       await finish();
     }
     expect(textsOnServer()).toEqual(row.onServer);
-    expect(hook.result.current.state.interactionError?.message ?? null).toEqual(
-      row.error && expect.stringContaining(row.error),
-    );
+    const [first] = await settled();
+    const outcome = first?.status === "fulfilled" ? first.value : null;
+    const labelled = hook.result.current.state.optimisticRows.find((r) => r.text === "first");
+    expect(outcome?.kind === "unsent" ? outcome.reason : (labelled?.sendFailure ?? null)).toBe(row.why);
+    expect(hook.result.current.state.interactionError).toBeNull();
   });
 
   it("holds the next prompt until the earlier one's /queue fallback commits", async () => {
@@ -1762,7 +1974,7 @@ describe("server queue", () => {
     expect(textsOnServer()).toEqual(["first", "second"]);
   });
 
-  it("sends the next prompt and keeps the error when the earlier one can't wake a snoozed session", async () => {
+  it("sends the next prompt when the earlier one can't wake a snoozed session, and says why for that one", async () => {
     serverBusy = true;
     const wake = Promise.withResolvers<SessionResponse | null>();
     vi.mocked(setSessionSnooze)
@@ -1776,7 +1988,11 @@ describe("server queue", () => {
       await waitFor(() => expect(waitingTexts(hook)).toEqual(["second"]));
       await act(async () => wake.resolve(null));
       await waitFor(() => expect(promptTexts()).toEqual(["second"]));
-      expect(hook.result.current.state.interactionError?.message).toContain("Could not wake this session");
+      const [first] = await act(settled);
+      expect(first).toMatchObject({
+        status: "fulfilled",
+        value: { kind: "unsent", reason: "Could not wake this session" },
+      });
     } finally {
       await act(async () => {
         wake.resolve(null);
@@ -1940,7 +2156,7 @@ describe("server queue", () => {
 
   it.each([
     { outcome: "sends it", failure: undefined },
-    { outcome: "shows its failure in the reopened view", failure: 500 },
+    { outcome: "marks its failure in the reopened view", failure: 500 },
   ])("a waiting prompt posts once to /acp/prompt after a leave and reopen and $outcome", async ({ failure }) => {
     serverBusy = true;
     const id = `sess-waiting-reopen-${failure}`;
@@ -1958,7 +2174,12 @@ describe("server queue", () => {
       await waitFor(() => expect(promptTexts()).toEqual(["first", "second"]));
       expect(posts("/queue")).toEqual([]);
       if (failure) {
-        await waitFor(() => expect(reopened.result.current.state.interactionError?.message).toContain(String(failure)));
+        await waitFor(() =>
+          expect(reopened.result.current.state.optimisticRows.find((r) => r.text === "second")).toMatchObject({
+            unconfirmed: true,
+            sendFailure: `Error ${failure}: rejected`,
+          }),
+        );
       } else {
         expect(textsOnServer()).toEqual(["first", "second"]);
       }
@@ -3046,6 +3267,18 @@ describe("server queue", () => {
       expect(result.current.state.queuedPrompts.map((q) => q.id)).toEqual(["w1"]);
     });
 
+    it.each([
+      [500, "Could not send prompt (500). rejected"],
+      [400, "Could not send prompt (400). rejected"],
+    ])("says why in the strip when a %s fails it, since no row is labelled", async (status, error) => {
+      serverQueue.set("f1", row("f1", "failing"));
+      const result = await sendNow("f1", () => promptFailures.set("failing", status));
+      expect(result.current.state.interactionError?.message).toBe(error);
+      expect(result.current.state.optimisticRows.filter((r) => r.notSent || r.unconfirmed)).toEqual([]);
+      await act(() => result.current.sendPrompt("next"));
+      expect(result.current.state.interactionError).toBeNull();
+    });
+
     it("drops the row quietly when the drain claimed it first", async () => {
       serverQueue.set("r1", row("r1", "raced"));
       const result = await sendNow("r1", () => serverQueue.delete("r1"));
@@ -3067,8 +3300,10 @@ describe("retryRejectedPrompt (#5662)", () => {
     return res;
   }
 
-  async function rejectedThenRetry(text: string, blob: () => Response) {
-    calls = installAcpFakes(({ url }) => (url.includes("/acp/attachments/") ? blob() : undefined));
+  async function rejectedThenRetry(text: string, blob: () => Response, prompt?: () => Response) {
+    calls = installAcpFakes(({ url }) =>
+      url.includes("/acp/attachments/") ? blob() : url.endsWith("/acp/prompt") ? prompt?.() : undefined,
+    );
     const { result } = await openSession("s-retry");
     lastSocket().message({
       session_id: "s-retry",
@@ -3093,6 +3328,15 @@ describe("retryRejectedPrompt (#5662)", () => {
       text,
       attachments: [{ kind: "image", mime_type: "image/png", name: "shot.png", data: "cG5n" }],
     });
+  });
+
+  it("says why in the strip and drops its row when the Daemon refuses the Retry", async () => {
+    const png = () => blobResponse(new Uint8Array([112, 110, 103]));
+    const result = await rejectedThenRetry("look at this", png, () => new Response("too long", { status: 400 }));
+    expect(posts("/acp/prompt")).toHaveLength(1);
+    expect(result.current.state.interactionError?.message).toBe("Could not send prompt (400). too long");
+    expect(result.current.state.optimisticRows).toEqual([]);
+    expect(result.current.state.rejectedPrompts).toHaveLength(1);
   });
 
   it("does not resend without an attachment it cannot reload", async () => {

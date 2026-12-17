@@ -75,7 +75,7 @@ async function render(overrides: Partial<Parameters<typeof useSettingsCommands>[
   const action = (id: string) => hook.result.current.find((a) => a.id === id);
   await waitFor(() =>
     expect(action("setting:worktree.auto_cleanup")?.subtitle).toBe(
-      overrides.readOnly ? "Opens settings · worktree" : "On · Global",
+      overrides.readOnly ? "Opens settings · Worktrees" : "On · Global",
     ),
   );
   return { ...hook, onOpenSettingsTab, action };
@@ -101,7 +101,7 @@ describe("useSettingsCommands", () => {
       }
       await waitFor(() => expect(fetchSettings).toHaveBeenCalledTimes(fetchCount + 1));
       expect(fetchSettings).toHaveBeenLastCalledWith();
-      expect(action("setting:session.live_send")?.subtitle).toBe("Opens settings · session");
+      expect(action("setting:session.live_send")?.subtitle).toBe("Opens settings · Defaults");
       const saveCount = vi.mocked(updateSettings).mock.calls.length;
       action("setting:session.live_send")?.perform();
       expect(onOpenSettingsTab).toHaveBeenCalledWith("defaults");

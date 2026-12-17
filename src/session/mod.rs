@@ -1,5 +1,6 @@
 //! Session management module
 
+pub(crate) mod account_pool;
 pub(crate) mod anchored_fs;
 pub mod artifacts;
 pub mod attach_project;

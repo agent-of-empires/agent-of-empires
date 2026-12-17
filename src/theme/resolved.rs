@@ -312,17 +312,21 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
         "--color-text-on-status-error".into(),
         hex(readable_on(theme.error)),
     );
-    // Some theme reds are a hue, not readable text, on the surfaces below. The
-    // last is the startup error banner's `bg-status-error/10` tint.
-    css.insert(
-        "--color-status-error-text".into(),
-        hex(lift_until(
-            theme.error,
-            bg,
-            &[bg, elevated_1, composite(theme.error, bg, 0.1)],
-            TEXT_CONTRAST_RATIO,
-        )),
-    );
+    // Error and warning hues lifted to read as text on these surfaces and their banner's `/10` tint.
+    for (key, hue) in [
+        ("--color-status-error-text", theme.error),
+        ("--color-status-warning-text", theme.waiting),
+    ] {
+        css.insert(
+            key.into(),
+            hex(lift_until(
+                hue,
+                bg,
+                &[bg, elevated_1, composite(hue, bg, 0.1)],
+                TEXT_CONTRAST_RATIO,
+            )),
+        );
+    }
     css.insert(
         "--color-status-starting".into(),
         hex(mix(theme.waiting, BLACK, 0.1)),
@@ -674,6 +678,16 @@ mod tests {
             contrast_ratio(fg, composite(bg, surface, 0.4)) >= 4.5,
             "catppuccin-latte: text-brand-100 must remain readable on bg-brand-900/40"
         );
+        // A warning hue too pale to read is lifted; one that reads stays, as index.css's zinc default.
+        for (name, lifted) in [("catppuccin-latte", true), ("zinc", false)] {
+            let vars = resolve_theme(name).web.css_vars;
+            assert_eq!(
+                vars["--color-status-warning-text"] != vars["--color-status-warning"],
+                lifted,
+                "{name}: status-warning-text {} lifted off status-warning",
+                if lifted { "was not" } else { "was" }
+            );
+        }
 
         for name in builtin_theme_names() {
             let theme = resolve_theme(name);
@@ -710,10 +724,10 @@ mod tests {
                 segment >= TEXT_CONTRAST_RATIO,
                 "{name}: --color-text-primary on --color-surface-950 is {segment:.2}, below body-text AA"
             );
-            // Status error text, and the session notices strip's body text, sit on
-            // these solid surfaces.
+            // Status error and warning text, and the notices strip's body text, sit on these surfaces.
             for fg in [
                 "--color-status-error-text",
+                "--color-status-warning-text",
                 "--color-text-primary",
                 "--color-text-subtle",
             ] {
@@ -731,6 +745,15 @@ mod tests {
                 ("--color-text-primary", tint, "bg-status-error/10"),
                 ("--color-text-subtle", tint, "bg-status-error/10"),
                 ("--color-status-error-text", tint, "bg-status-error/10"),
+                (
+                    "--color-status-warning-text",
+                    composite(
+                        var("--color-status-warning"),
+                        var("--color-surface-900"),
+                        0.1,
+                    ),
+                    "bg-status-warning/10",
+                ),
                 (
                     "--color-text-primary",
                     var("--color-surface-950"),

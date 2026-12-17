@@ -695,7 +695,7 @@
         "web/src/lib/arrowJoystick.ts",
         "web/src/components/TerminalTypingBar.tsx"
       ],
-      "notes": "Compose opens from a button beside the typing bar, with the keyboard open or closed; Return adds a line, and Send or Ctrl or Cmd+Enter sends. It keeps one draft per Session terminal in this browser's storage, across Session switches and reloads, never shared between Sessions and swept only once its Session is gone: minimizing (the chevron, a swipe down, the backdrop, Escape) closes the sheet and the keyboard together and keeps it and the bar's button and a row's Compose key say Draft with a dot; a delivered Send clears it; the bin discards it with an Undo toast that restores the exact text until the draft is opened or written again, which also dismisses the toast. With the draft open in two tabs, Send or the bin in a sheet whose text another tab has since replaced leaves that newer draft, offering no Undo (\"Send from a sheet left open in another tab keeps the newer draft that tab saved\" and its Discard row), including when this tab's copy was one storage refused. If storage refuses the draft, the sheet keeps it until a reload and says so, even when another tab's earlier writes are announced after the refusal; another tab's write after the refusal replaces it, even one its clear then removed. Drafts stored before ids (v1.28.0) are read while this page has no draft stored, and nothing copies them. A store removes the old key only while it holds the text the Compose sheet opened with, until this page reads a stored draft, so a v1.28.0 tab's later draft is kept and shows once this page's draft is sent, discarded or cleared, also when storage refuses writes. The default key row no longer has a Compose key, and since revision 2 it is Esc, Tab and Paste. While the keyboard is open the row also shows a Ctrl toggle, after Tab when the saved row has none, and a saved Ctrl keeps its place; while the keyboard is closed that toggle is hidden, unless the saved row lists Ctrl and Key bar is Always. A full row gives up its last key to Ctrl: if that is Tab, Ctrl goes first, and if it is Compose, the bar's Compose button shows while the keyboard is open. Tab and Shift+Tab pressed in the terminal's input go to the pane, keep focus there and leave a latched Ctrl for the next key. A row stored at an earlier revision that equals that revision's default follows the new one, and a changed row keeps its keys. A row that adds the key leaves the bar without one while the row is shown; with Key bar on Only with keyboard and the row hidden, the bar keeps its button. The bar's button is hidden before the socket opens and at a password prompt, where a row's Compose key is disabled. If the socket drops while the sheet is open, Send keeps the sheet and its draft and says in the sheet, until the next edit or until Send would work again, that the terminal isn't connected or is still connecting, queueing nothing. A repeat-key or scrollbar-arrow hold, or a scrollbar drag, ends when its terminal is deselected and doesn't resume, and the scroll notches the scrollbar has queued (a page's, for one) are dropped; a right or middle button never holds."
+      "notes": "Compose opens from a button beside the typing bar, with the keyboard open or closed; Return adds a line, and Send or Ctrl or Cmd+Enter sends. It keeps one draft per Session terminal in this browser's storage, across Session switches and reloads, never shared between Sessions and swept only once its Session is gone: minimizing (the chevron, a swipe down, the backdrop, Escape) closes the sheet and the keyboard together and keeps it and the bar's button and a row's Compose key say Draft with a dot; a delivered Send clears it; the bin discards it with an Undo toast that restores the exact text until the draft is opened or written again, which also dismisses the toast. With the draft open in two tabs, Send or the bin in a sheet whose text another tab has since replaced leaves that newer draft, offering no Undo (\"Send from a sheet left open in another tab keeps the newer draft that tab saved\" and its Discard row), including when this tab's copy was one storage refused. If storage refuses the draft, the sheet keeps it until a reload and says so, even when another tab's earlier writes are announced after the refusal; another tab's write after the refusal replaces it, even one its clear then removed. A draft stored before ids (v1.28.0) moves to the new key when the page loads, unless that key already holds a draft, which wins; one storage refuses to copy stays for the next load. The default key row no longer has a Compose key, and since revision 2 it is Esc, Tab and Paste. While the keyboard is open the row also shows a Ctrl toggle, after Tab when the saved row has none, and a saved Ctrl keeps its place; while the keyboard is closed that toggle is hidden, unless the saved row lists Ctrl and Key bar is Always. A full row gives up its last key to Ctrl: if that is Tab, Ctrl goes first, and if it is Compose, the bar's Compose button shows while the keyboard is open. Tab and Shift+Tab pressed in the terminal's input go to the pane, keep focus there and leave a latched Ctrl for the next key. A row stored at an earlier revision that equals that revision's default follows the new one, and a changed row keeps its keys. A row that adds the key leaves the bar without one while the row is shown; with Key bar on Only with keyboard and the row hidden, the bar keeps its button. The bar's button is hidden before the socket opens and at a password prompt, where a row's Compose key is disabled. If the socket drops while the sheet is open, Send keeps the sheet and its draft and says in the sheet, until the next edit or until Send would work again, that the terminal isn't connected or is still connecting, queueing nothing. A repeat-key or scrollbar-arrow hold, or a scrollbar drag, ends when its terminal is deselected and doesn't resume, and the scroll notches the scrollbar has queued (a page's, for one) are dropped; a right or middle button never holds."
     },
     {
       "id": "terminal.arrow-joystick-gesture",
@@ -1381,9 +1381,10 @@
       "components": [
         "web/src/components/settings/settingsRoutes.ts",
         "web/src/components/settings/SettingsRedirect.tsx",
-        "web/src/components/SettingsView.tsx"
+        "web/src/components/SettingsView.tsx",
+        "web/src/lib/generated/settingsLayout.ts"
       ],
-      "notes": "One route table drives the sidebar, the phone list, CityHall's nav, search locations and the redirects from earlier tab ids and ?field=. #5303. The fallback page in use stays when the remembered page changes (another window's pick), through a Profile switch, until a navigation. An empty /api/suggestions answer moves focus from Suggestions to the fallback page's button. #6997."
+      "notes": "One route table drives the sidebar, the phone list, CityHall's nav, search locations and the redirects from earlier tab ids and ?field=. #5303. The fallback page in use stays when the remembered page changes (another window's pick), through a Profile switch, until a navigation. An empty /api/suggestions answer moves focus from Suggestions to the fallback page's button. #6997. The page hierarchy, aliases, default section placement, Sleep fields, and Trash fields come from the generated TypeScript projection of the Rust layout also read by the TUI, preventing cross-interface navigation drift."
     },
     {
       "id": "suggestions.review-and-start",
@@ -5051,6 +5052,35 @@
       "notes": "#4475: notice_timeout_secs is capped at 2147483 so its millisecond delay fits a browser setTimeout, and PromptStrips clamps the delay for older configs above the cap. SessionNoticesStrip.test.tsx covers the boundary: a timeout past the timer limit does not dismiss at once and fires only after the clamped delay. reducer.test.ts covers the adapter-setup notice: a worker assignment retires a failed install's notice and keeps a finished one."
     },
     {
+      "id": "acp.unsent-prompt-kept",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": [
+        "tests/acp-unsent-prompt.spec.ts",
+        "src/components/acp/__tests__/AcpRuntime.test.tsx",
+        "src/components/acp/ThreadMessages.test.tsx",
+        "src/hooks/useAcpSession.test.ts",
+        "src/hooks/acpSession/stateCache.test.ts",
+        "src/components/acp/Composer.test.tsx",
+        "src/hooks/__tests__/useOrphanSweep.test.tsx",
+        "src/hooks/acpSession/reducer.test.ts"
+      ],
+      "components": [
+        "web/src/components/acp/AcpRuntime.tsx",
+        "web/src/components/acp/Composer.tsx",
+        "web/src/components/acp/composerField.ts",
+        "web/src/components/acp/dismissLabelledPrompt.ts",
+        "web/src/components/acp/optimisticRows.ts",
+        "web/src/components/acp/ThreadMessages.tsx",
+        "web/src/components/panelParts.tsx",
+        "web/src/hooks/useAcpSession.ts",
+        "web/src/hooks/acpSession/reducer.ts",
+        "web/src/hooks/acpSession/stateCache.ts",
+        "web/src/hooks/useOrphanSweep.ts"
+      ],
+      "notes": "A send nothing kept (a POST the Daemon refused with a 4xx, an archived Session, a failed snooze wake) no longer stays in the transcript looking sent until a reload. It goes back into the Session's composer on screen when the send settles (one reopened meanwhile included) if that holds nothing, with its attachments, and its transcript row goes. Otherwise it stays in the transcript labelled Not sent: over newer text, a recalled queued message (even with its text cleared) or staged files, and with no composer mounted, where nothing writes the stored draft, even once its view's cached state was dropped meanwhile. A send refused before it had a row gets a Not sent row with its attachments. A send that may have reached the Daemon (a 5xx, no answer after the same-id retry, or a 4xx on that retry) stays in the transcript labelled Not confirmed, and nothing goes back, since a resend would be a new prompt; its server row replaces it if it ran. While a reopened Session's stored files are still loading, the composer counts as holding something. A labelled row stays right after the row it was sent after, so later messages and replies land below it, and is hidden while that row is above the loaded history. It has a Dismiss, which removes it (a Not confirmed prompt's server row still shows if it ran), and a polite status says each time a message is marked, a repeated label included. Each labelled row is kept in this browser's storage until dismissed, for up to 7 days like a queued prompt, so a reload shows it again in place, with how many attachments weren't kept (their bytes are not stored). Past 20 in a Session the oldest go, Not sent or Not confirmed alike, and deleting the Session, here or from elsewhere (found when the dashboard loads), drops them; a failed removal is retried on the next save. A Not confirmed row also goes once its server row is in the transcript; one whose server row lands above the loaded history stays until dismissed. A labelled message says why under its label (the Daemon's status and trimmed detail, as plain text) and raises no strip error; a send that goes back into the composer, or a queued message the drain couldn't send, says why in the strip as before. A history reset keeps labelled rows; one whose row isn't loaded is hidden while older history can load, and one sent before any history loaded goes last. A dispatched, queued or Daemon-rejected send is untouched. Dismiss is a 44 px target on a touch screen. The Not confirmed label and the warning strip use the theme's warning text colour, which the projection lifts to 4.5:1 where the warning hue is too pale to read."
+    },
+    {
       "id": "acp.lost-queued-response",
       "kind": "mocked-playwright",
       "risk": "medium",
@@ -5254,7 +5284,7 @@
         "web/src/components/acp/PromptStrips.tsx",
         "web/src/components/acp/ComposerControls.tsx"
       ],
-      "notes": "A new Session shows one startup line naming the Agent with an elapsed count, switching to a neutral line at 15s with no duration or delivery promise; the queued strip and Send button say what they wait for. Reduced motion holds one breathe frame. First-dial backoff keeps the startup line; exhausted retries stop it and expose Reconnect even before the first successful connection. The disconnected new-Session Send and Queue follow-up labels and titles use Pending until the Agent is ready; connected Send and resumed-Session copy remain unchanged. A Session that already has an acp_session_id (an older one) never shows the startup line, including before its replay loads; an import still pending its history does show it. A running Worker never shows it while the first connection or replay loads; its disconnected Send, follow-up and queue strip copy say \"while disconnected\" instead of \"until session resumes\", and its queue strip says \"Queued\" unless a row is unconfirmed. A running Worker whose session/new hasn't answered (no AcpSessionAssigned yet, even past initialize's events) keeps the line; one assigned only before the 1,000-frame replay tail (no stored id) shows no line and keeps Stop and run. Past the 30s handshake bound the line offers Restart <Agent>, which posts {} to /acp/restart and starts the count again; a failure while the line is up keeps the button and says why, and one after the restart's stop unmounted the line, or any server error, shows the reason on the stopped-worker banner until the next restart, assignment or prompt; both banners tell you to send a message again, since a failed replacement stops what the restart carried. While prompts are queued, a caption under Restart says they are sent once the Agent is ready. After Restart the line stays (the restart's own stop doesn't read as a stopped Worker) and offers Restart again if the replacement stalls too. A restart acknowledged after its replacement was assigned or failed to start doesn't hide a later Stop. Read-only and CityHall dashboards keep the elapsed line without Restart or the caption. Restart after a stalled start, and again after a stalled replacement; a prompt sent during the stall is delivered once after Restart with no resend, counted after its turn completes."
+      "notes": "A new Session shows one startup line naming the Agent with an elapsed count, switching to a neutral line at 15s with no duration or delivery promise; the queued strip and Send button say what they wait for. Reduced motion holds one breathe frame. First-dial backoff keeps the startup line; exhausted retries stop it, and the offline card offers Reconnect even before the first successful connection (acp.state-card-offline). The disconnected new-Session Send and Queue follow-up labels and titles use Pending until the Agent is ready; connected Send and resumed-Session copy remain unchanged. A Session that already has an acp_session_id (an older one) never shows the startup line, including before its replay loads; an import still pending its history does show it. A running Worker never shows it while the first connection or replay loads; its disconnected Send, follow-up and queue strip copy say \"while disconnected\" instead of \"until session resumes\", and its queue strip says \"Queued\" unless a row is unconfirmed. A running Worker whose session/new hasn't answered (no AcpSessionAssigned yet, even past initialize's events) keeps the line; one assigned only before the 1,000-frame replay tail (no stored id) shows no line and keeps Stop and run. Past the 30s handshake bound the line offers Restart <Agent>, which posts {} to /acp/restart and starts the count again; a failure while the line is up keeps the button and says why, and one after the restart's stop unmounted the line, or any server error, shows the reason on the stopped-worker banner until the next restart, assignment or prompt; both banners tell you to send a message again, since a failed replacement stops what the restart carried. While prompts are queued, a caption under Restart says they are sent once the Agent is ready. After Restart the line stays (the restart's own stop doesn't read as a stopped Worker) and offers Restart again if the replacement stalls too. A restart acknowledged after its replacement was assigned or failed to start doesn't hide a later Stop. Read-only and CityHall dashboards keep the elapsed line without Restart or the caption. Restart after a stalled start, and again after a stalled replacement; a prompt sent during the stall is delivered once after Restart with no resend, counted after its turn completes."
     },
     {
       "id": "acp.queued-strip-reason",
@@ -5343,7 +5373,7 @@
         "web/src/components/acp/StructuredView.tsx",
         "web/src/components/acp/SessionBanners.tsx"
       ],
-      "notes": "A line under the composer says what Send does when it won't simply send: a new Session starting, a Worker restarting, and a stopped Session (Send starts it, then sends). The line is the field's description, Send's accessible name and, once there is text, its tooltip, and sits in a polite status region that stays mounted. A blocking reason (a container that is gone, then a read-only Daemon) wins and shows as the placeholder, Send's name and tooltip, with no line; then the state cards' order (#6872). A rate-limit park is not read as stopped and has no line: Send tries again now. Once a failed session list read marks the Daemon unreachable, only a blocking reason shows, since a send that fails then is not kept; until then a stopped Session keeps its line. Unreachable, Send keeps its plain name with \"Can't reach the Daemon right now.\" as its tooltip, in place of its own promise to send on resume or reconnect, idle or mid-turn. The browser's offline event is not used: a loopback Daemon stays reachable offline. While a Clear holds Send off, Send is named plainly, connected or not. The line and the card at the end of the transcript come from one picker, so they never disagree (acp.state-card-stopped)."
+      "notes": "A line under the composer says what Send does when it won't simply send: a new Session starting, a Worker restarting, and a stopped Session (Send starts it, then sends). The line is the field's description, Send's accessible name and, once there is text, its tooltip, and sits in a polite status region that stays mounted. A blocking reason (a container that is gone, then a read-only Daemon) wins and shows as the placeholder, Send's name and tooltip, with no line; then the state cards' order (#6872). A rate-limit park is not read as stopped and has no line: Send tries again now. Once a failed session list read marks the Daemon unreachable, a blocking reason still wins; otherwise the line, Send's name and its tooltip say \"Can't reach the Daemon right now. If a message doesn't go through, it will be marked in the transcript.\" in place of Starting or Stopped, since a send that fails then stays in the transcript, marked (acp.unsent-prompt-kept); until then a stopped Session keeps its line. The browser's offline event is not used: a loopback Daemon stays reachable offline. While a Clear holds Send off, Send is named plainly, connected or not. The line and the card at the end of the transcript come from one picker, so they never disagree (acp.state-card-stopped)."
     },
     {
       "id": "acp.state-cards-phone",
@@ -5357,6 +5387,24 @@
         "web/src/components/acp/StructuredView.tsx"
       ],
       "notes": "On the iPhone 13 profile the stopped and out-of-date adapter cards each show as the transcript's last item, below the floating header and above the composer, with no sideways scroll, and Start spawns the Worker there. The adapter card, installable or not, shows its title and both actions in one row between header and composer on arrival without scrolling, and its steps open under Details and scroll into view. A refused Start still says so when the card comes back (#6872)."
+    },
+    {
+      "id": "acp.state-card-offline",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": [
+        "tests/acp-offline-card.spec.ts",
+        "src/components/acp/sessionState.test.ts",
+        "src/components/acp/__tests__/StateCard.test.tsx",
+        "src/components/acp/SystemNotices.test.tsx"
+      ],
+      "components": [
+        "web/src/components/acp/sessionState.ts",
+        "web/src/components/acp/StateCard.tsx",
+        "web/src/components/acp/StructuredView.tsx",
+        "web/src/components/acp/SystemNotices.tsx"
+      ],
+      "notes": "Once this view's connection runs out of retries while the Daemon still answers, the transcript ends in a card titled \"Connection lost\" (\"Couldn't connect\" before the first connection) whose Reconnect redials; the banner strip says \"Connection lost.\" (\"Could not connect.\") only while the card's Reconnect is scrolled off screen, without a Reconnect of its own, so the two never say it at once. While the app's Daemon-down banner shows, there is no card. It sits after the adapter and gone-container cards and before Stopped, and shows over a start under way; the order is one list in the picker (#6872). While one of those two cards shows, the banner strip keeps \"Connection lost.\" with Reconnect instead, since neither card reopens the socket. It adds no line under the composer, since a send still goes over HTTP."
     },
     {
       "id": "acp.state-card-stopped",
@@ -5626,7 +5674,8 @@
       "kind": "vitest",
       "risk": "medium",
       "specs": ["src/hooks/__tests__/useSettingsCommands.test.tsx"],
-      "components": ["web/src/hooks/useSettingsCommands.ts", "web/src/App.tsx"]
+      "components": ["web/src/hooks/useSettingsCommands.ts", "web/src/App.tsx"],
+      "notes": "Non-editing entries name the resolved destination page label, rather than the legacy field category, so their subtitle agrees with the page they open."
     },
     {
       "id": "story.cmdk-cheat-codes",

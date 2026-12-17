@@ -2461,7 +2461,237 @@ pub async fn start_session(
         axum::extract::rejection::JsonRejection,
     >,
 ) -> impl IntoResponse {
+    let asleep_generation = crate::server::api::find_instance(&state, &id)
+        .await
+        .filter(is_asleep)
+        .map(|row| row.lifecycle_generation);
+    if let Some(asleep_generation) = asleep_generation {
+        if let Some((tool, generation)) = preferred_account_move(&state, &id)
+            .await
+            .filter(|(_, generation)| *generation == asleep_generation)
+        {
+            let size = match body {
+                Ok(Some(Json(body))) => body.size,
+                Ok(None) => None,
+                Err(rejection) => return rejection.into_response(),
+            };
+            let response = restart_on_account(
+                state.clone(),
+                id.clone(),
+                tool.clone(),
+                size.as_ref().map(|size| crate::daemon::TerminalSize {
+                    cols: size.cols,
+                    rows: size.rows,
+                }),
+                Some(generation),
+            )
+            .await;
+            if preferred_move_settled(&response) {
+                return response;
+            }
+            tracing::warn!(target: "http.api.sessions", session = %id, to = %tool, status = %response.status(), "could not move a starting session to its preferred account");
+            let body = Ok(Some(Json(crate::daemon::StartSessionBody { size })));
+            return prepare_agent_session(state, id, body, AgentPreparation::Start, None).await;
+        }
+    }
     prepare_agent_session(state, id, body, AgentPreparation::Start, None).await
+}
+
+/// `expected_generation` makes the restart stand down when another lifecycle operation moved
+/// the session on since it was observed.
+async fn restart_on_account(
+    state: Arc<AppState>,
+    id: String,
+    tool: String,
+    size: Option<crate::daemon::TerminalSize>,
+    expected_generation: Option<u64>,
+) -> axum::response::Response {
+    explicit_restart(
+        state,
+        id,
+        crate::daemon::RestartSessionBody {
+            size,
+            tool: Some(tool),
+            require_account_carry: true,
+            ..Default::default()
+        },
+        expected_generation,
+    )
+    .await
+}
+
+/// A user restart. One that requires the conversation to move with the account and fails puts
+/// the account it found back, so the session never sits on an account without its transcript.
+async fn explicit_restart(
+    state: Arc<AppState>,
+    id: String,
+    body: crate::daemon::RestartSessionBody,
+    expected_generation: Option<u64>,
+) -> axum::response::Response {
+    let swap = body
+        .require_account_carry
+        .then(|| (body.tool.clone(), Arc::new(FailoverClaim::default())));
+    let attempt_ms = crate::time::Timestamp::now().as_millis();
+    // Boxed so callers do not inline this future: it is large enough to overflow a 2 MiB
+    // thread stack in a debug build.
+    let response = Box::pin(prepare_agent_session_inner(
+        state.clone(),
+        id.clone(),
+        Ok(None),
+        AgentPreparation::Restart,
+        Some(Arc::new(body)),
+        expected_generation,
+        RestartOrigin::Explicit,
+        swap.as_ref().map(|(_, claim)| claim.clone()),
+    ))
+    .await;
+    if response.status().is_success() {
+        return response;
+    }
+    let Some((Some(tool), claim)) = swap else {
+        return response;
+    };
+    let found = claim.found.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let Some(before) = found else {
+        return response;
+    };
+    let (parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, usize::MAX)
+        .await
+        .unwrap_or_default();
+    let error = FailoverError::from_response(
+        parts.status,
+        serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .as_ref(),
+    );
+    if let Some(row) = crate::server::api::find_instance(&state, &id).await {
+        crate::server::acp_reconciler::note_failed_swap(&state, &row, &tool, &error, attempt_ms)
+            .await;
+    }
+    let owned = claim
+        .owned_generation
+        .load(std::sync::atomic::Ordering::Acquire);
+    restore_account(&state, &id, &tool, before, owned).await;
+    axum::response::Response::from_parts(parts, axum::body::Body::from(bytes))
+}
+
+/// A session whose next start launches a new worker.
+fn is_asleep(row: &Instance) -> bool {
+    row.ensure_startable().is_ok()
+        && !row.is_ignored()
+        && (row.status == Status::Stopped || row.is_idle_dormant())
+}
+
+/// `row` moved onto `tool` with its conversation carried there, for a prompt wake to commit.
+/// Runs under the wake's lifecycle lock. `None` leaves the session on its account.
+pub(crate) fn wake_account_move(row: &Instance, tool: &str) -> Option<Instance> {
+    use crate::session::conversation_carry;
+    let body = crate::daemon::RestartSessionBody {
+        tool: Some(tool.to_owned()),
+        require_account_carry: true,
+        ..Default::default()
+    };
+    if let Some(reason) = account_swap_refusal(row, &body) {
+        tracing::debug!(target: "http.api.sessions", session = %row.id, to = %tool, %reason, "preferred account not taken");
+        return None;
+    }
+    let conversation_carry::ToolSwap::KeepConversation(carry) =
+        conversation_carry::classify(row, &row.source_profile, tool)
+    else {
+        return None;
+    };
+    let mut moved = row.clone();
+    moved.swap_account_from(tool, conversation_carry::launched_account(row).is_some());
+    if let Some(mut carry) = carry {
+        carry.require();
+        if let Err(error) = carry.run_for(&mut moved) {
+            tracing::warn!(target: "http.api.sessions", session = %row.id, to = %tool, error = %format_args!("{error:#}"), "could not move a waking session to its preferred account");
+            return None;
+        }
+    }
+    Some(moved)
+}
+
+/// Commits a [`wake_account_move`] onto the stored `row`.
+pub(crate) fn apply_wake_account_move(row: &mut Instance, moved: &Instance) {
+    let launched = crate::session::conversation_carry::launched_account(row).is_some();
+    row.swap_account_from(&moved.tool, launched);
+    row.agent_session_binding
+        .clone_from(&moved.agent_session_binding);
+    row.resume_binding.clone_from(&moved.resume_binding);
+}
+
+/// The pool account a start or plain restart moves the session to under
+/// `acp.rate_limit_prefer_first_account`, when the move keeps its conversation, and the
+/// lifecycle generation it was chosen at.
+async fn preferred_account_move(state: &Arc<AppState>, id: &str) -> Option<(String, u64)> {
+    let row = crate::server::api::find_instance(state, id).await?;
+    let tool = crate::server::acp_reconciler::preferred_account(state, &row).await?;
+    let carry = crate::daemon::RestartSessionBody {
+        tool: Some(tool.clone()),
+        require_account_carry: true,
+        ..Default::default()
+    };
+    let refusal = account_swap_refusal(&row, &carry);
+    if let Some(reason) = &refusal {
+        tracing::debug!(target: "http.api.sessions", session = %id, to = %tool, %reason, "preferred account not taken");
+    }
+    refusal
+        .is_none()
+        .then_some((tool, row.lifecycle_generation))
+}
+
+/// What a restart's `tool` means under `acp.rate_limit_prefer_first_account`.
+enum PoolChoice {
+    /// The tool names one pool account, so the session stays on it.
+    Pin { on_pool: bool },
+    /// The tool names the pool's agent as a whole, so the order picks the account.
+    Automatic { on_pool: bool },
+    /// The tool is not governed by the pool.
+    AsRequested,
+}
+
+/// A restart's [`PoolChoice`] and the account the session runs on now. `on_pool`: that account
+/// is one of the pool's.
+struct PoolSession {
+    choice: PoolChoice,
+    running: String,
+}
+
+async fn pool_choice(row: &Instance, body: &crate::daemon::RestartSessionBody) -> PoolSession {
+    use crate::session::account_pool;
+    let as_requested = || PoolSession {
+        choice: PoolChoice::AsRequested,
+        running: row.tool.clone(),
+    };
+    let Some(tool) = body.tool.clone() else {
+        return as_requested();
+    };
+    if !row.is_structured() || row.is_sandboxed() {
+        return as_requested();
+    }
+    let profile = body
+        .profile
+        .clone()
+        .unwrap_or_else(|| row.effective_profile());
+    let fallback = as_requested();
+    let row = row.clone();
+    tokio::task::spawn_blocking(move || {
+        let config = crate::session::config::profile_config::resolve_config_or_warn(&profile);
+        let running = crate::session::conversation_carry::running_account(&row).to_owned();
+        let on_pool = account_pool::is_pooled(&config, &running);
+        let choice = if account_pool::pins(&config, &tool) {
+            PoolChoice::Pin { on_pool }
+        } else if account_pool::is_pooled(&config, &tool) {
+            PoolChoice::Automatic { on_pool }
+        } else {
+            PoolChoice::AsRequested
+        };
+        PoolSession { choice, running }
+    })
+    .await
+    .unwrap_or(fallback)
 }
 
 pub async fn restart_session(
@@ -2475,7 +2705,7 @@ pub async fn restart_session(
     if let Some(response) = crate::server::api::cityhall_block(&state) {
         return response;
     }
-    let body = match body {
+    let mut body = match body {
         Ok(body) => body.map(|Json(body)| body).unwrap_or_default(),
         Err(error) => return error.into_response(),
     };
@@ -2487,16 +2717,87 @@ pub async fn restart_session(
     )]) {
         return api_error(StatusCode::BAD_REQUEST, "validation_failed", message);
     }
-    // Boxed so callers do not inline this future: it is large enough to overflow a 2 MiB
-    // thread stack in a debug build.
-    Box::pin(prepare_agent_session(
-        state,
-        id,
-        Ok(None),
-        AgentPreparation::Restart,
-        Some(Arc::new(body)),
-    ))
-    .await
+    if let Some(row) = crate::server::api::find_instance(&state, &id).await {
+        let PoolSession { choice, running } = pool_choice(&row, &body).await;
+        // A move within the pool keeps the conversation or does not happen; with no
+        // conversation there is nothing to keep, so the move cannot be refused for it.
+        let has_conversation =
+            !crate::session::conversation_carry::conversation_ids(&row).is_empty();
+        let moves_on_pool = |body: &crate::daemon::RestartSessionBody, on_pool: bool| {
+            on_pool
+                && body.command_override.is_none()
+                && body.tool.as_deref().is_some_and(|tool| tool != running)
+        };
+        match choice {
+            PoolChoice::Pin { on_pool } => {
+                body.account_pin = Some(true);
+                body.require_account_carry = has_conversation
+                    && (body.require_account_carry || moves_on_pool(&body, on_pool));
+            }
+            PoolChoice::Automatic { on_pool } => {
+                body.account_pin = Some(false);
+                if let Some(requested) = body.tool.clone() {
+                    let profile = body
+                        .profile
+                        .clone()
+                        .unwrap_or_else(|| row.effective_profile());
+                    match super::first_free_pool_account(
+                        &state,
+                        &requested,
+                        &profile,
+                        &row.project_path,
+                    )
+                    .await
+                    {
+                        Some(tool) => body.tool = Some(tool),
+                        // Nothing is free: a session already on the pool stays where it is.
+                        None if on_pool => body.tool = Some(running.clone()),
+                        None => {}
+                    }
+                }
+                body.require_account_carry = has_conversation
+                    && (body.require_account_carry || moves_on_pool(&body, on_pool));
+                // Already on the account the order picks: the restart only unpins.
+                if body.tool.as_deref() == Some(running.as_str()) {
+                    body.tool = None;
+                    body.require_account_carry = false;
+                }
+            }
+            PoolChoice::AsRequested => {
+                if body.tool.is_some() && row.account_pinned {
+                    body.account_pin = Some(false);
+                }
+            }
+        }
+    }
+    if body.tool.is_none()
+        && body.profile.is_none()
+        && body.command_override.is_none()
+        && !body.require_account_carry
+    {
+        if let Some((tool, generation)) = preferred_account_move(&state, &id).await {
+            let stay = body.clone();
+            body.tool = Some(tool.clone());
+            body.require_account_carry = true;
+            let response =
+                explicit_restart(state.clone(), id.clone(), body, Some(generation)).await;
+            if preferred_move_settled(&response) {
+                return response;
+            }
+            tracing::warn!(target: "http.api.sessions", session = %id, to = %tool, status = %response.status(), "could not move a restarting session to its preferred account");
+            return explicit_restart(state, id, stay, None).await;
+        }
+    }
+    explicit_restart(state, id, body, None).await
+}
+
+/// Whether a preferred-account move answered for the operation: it succeeded, or another lifecycle
+/// operation moved the session on first. Anything else falls back to the current account.
+fn preferred_move_settled(response: &axum::response::Response) -> bool {
+    let refused =
+        crate::daemon::ApiErrorCode::from_headers(response.status(), response.headers(), false)
+            == Some(crate::daemon::ApiErrorCode::AccountSwapUnavailable);
+    response.status().is_success() || (response.status() == StatusCode::CONFLICT && !refused)
 }
 
 /// Restart a sandboxed session on a new container, created from the current local image. The
@@ -2896,6 +3197,9 @@ fn admit_restart(
         } else if row.tool != *tool {
             row.swap_tool(tool);
         }
+    }
+    if let Some(pin) = body.account_pin {
+        row.account_pinned = pin;
     }
     if let Some(command) = &body.command_override {
         row.command.clone_from(command);
@@ -3655,7 +3959,7 @@ pub(super) async fn failover_account_swap_with(
     Err(FailoverError::from_response(status, body.as_ref()))
 }
 
-/// What a failover's restart records under its own locks, for the rollback to read: the row's
+/// What an account swap's restart records under its own locks, for the rollback to read: the row's
 /// account as the restart found it, and the newest generation the restart reserved (0 when none).
 #[derive(Default)]
 struct FailoverClaim {
@@ -3668,6 +3972,7 @@ struct AccountIdentity {
     tool: String,
     detect_as: String,
     agent_name: Option<String>,
+    account_pinned: bool,
     agent_session_binding: Option<crate::session::ConversationBinding>,
     resume_binding: Option<crate::session::ConversationBinding>,
 }
@@ -3678,6 +3983,7 @@ impl AccountIdentity {
             tool: row.tool.clone(),
             detect_as: row.detect_as.clone(),
             agent_name: row.agent_name.clone(),
+            account_pinned: row.account_pinned,
             agent_session_binding: row.agent_session_binding.clone(),
             resume_binding: row.resume_binding.clone(),
         }
@@ -3738,6 +4044,7 @@ async fn restore_account(
                 row.tool = before.tool;
                 row.detect_as = before.detect_as;
                 row.agent_name = before.agent_name;
+                row.account_pinned = before.account_pinned;
                 row.agent_session_binding = before.agent_session_binding;
                 row.resume_binding = before.resume_binding;
             }
@@ -3891,12 +4198,12 @@ async fn prepare_agent_session_inner(
                 "The session moved on since the failover was decided".to_string(),
             );
         }
-        // The account the rollback returns to is the one found under these locks: a restart
-        // that changed it since the decision was made is not this swap's to undo.
-        if let Some(claim) = &failover_claim {
-            *claim.found.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(AccountIdentity::of(&instance));
-        }
+    }
+    // The account the rollback returns to is the one found under these locks: a restart
+    // that changed it since the swap was decided is not this swap's to undo.
+    if let Some(claim) = &failover_claim {
+        *claim.found.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(AccountIdentity::of(&instance));
     }
     if state.cityhall_mode && !instance.is_structured() {
         return crate::server::api::cityhall_response();
@@ -4148,6 +4455,9 @@ async fn prepare_agent_session_inner(
             if !account_swap {
                 let tool = body.tool.as_deref().unwrap_or_default();
                 return Err(LifecycleTargetError::AccountSwapRefused(park_refusal(tool)).into());
+            }
+            if let Some(carry) = conversation_carry.as_mut() {
+                carry.require();
             }
         }
         let mut replaced = ReplacedLaunch::default();
@@ -4533,7 +4843,7 @@ async fn prepare_agent_session_inner(
                     account_swap: carry.0,
                     carry: carry.1,
                     reason,
-                    defers_rate_limit: matches!(restart_origin, RestartOrigin::Failover { .. }),
+                    defers_rate_limit: failover_claim.is_some(),
                 },
             )
             .await;

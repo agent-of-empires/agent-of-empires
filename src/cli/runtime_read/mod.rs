@@ -260,7 +260,7 @@ async fn acquire_local_read(
     command: ScopedCommand<'_>,
     source: &ReadRequestSource,
 ) -> Result<render::Projection, ReadFailure> {
-    crate::acp::client::daemon_manager::require_local_read_daemon()
+    crate::cli::daemon_start::require_local_read_daemon()
         .await
         .map_err(|error| {
             ReadFailure::pre_exact(

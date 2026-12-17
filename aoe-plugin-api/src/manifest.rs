@@ -1717,6 +1717,7 @@ fn validate_agent_declaration(
         for (field, flag) in [
             ("oneshot_flag", &launch.oneshot_flag),
             ("model_flag", &launch.model_flag),
+            ("session_name_flag", &launch.session_name_flag),
         ] {
             if let Some(flag) = flag {
                 check(
@@ -2479,6 +2480,31 @@ impl PluginManifest {
                 );
             }
             if let Some(launch) = integration.launch.as_ref() {
+                for (field, set) in [
+                    ("session_name_flag", launch.session_name_flag.is_some()),
+                    ("oneshot_cheap_model", launch.oneshot_cheap_model.is_some()),
+                ] {
+                    check(
+                        !set || self.api_version >= 52,
+                        format!(
+                            "agent_integrations[{i}].launch.{field} requires api_version >= 52"
+                        ),
+                    );
+                }
+                if let Some(model) = &launch.oneshot_cheap_model {
+                    check(
+                        declaration_word_ok(model) && model.len() <= 128 && !model.starts_with('-'),
+                        format!(
+                            "agent_integrations[{i}].launch.oneshot_cheap_model must be one shell-safe token of at most 128 bytes, not starting with '-'"
+                        ),
+                    );
+                    check(
+                        launch.model_flag.is_some() && launch.oneshot_flag.is_some(),
+                        format!(
+                            "agent_integrations[{i}].launch.oneshot_cheap_model requires model_flag and oneshot_flag"
+                        ),
+                    );
+                }
                 if launch.oneshot_flag_takes_prompt {
                     check(
                         self.api_version >= 48,

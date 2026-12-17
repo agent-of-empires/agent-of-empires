@@ -343,7 +343,7 @@ pub async fn run(profile: &str, startup_warning: Option<String>) -> Result<()> {
     }
 
     // A connection that fails after the Daemon is reached is retried, and shown, by the feed.
-    let prepared = match crate::acp::client::daemon_manager::ensure_native_daemon(profile).await {
+    let prepared = match crate::cli::daemon_start::ensure_native_daemon(profile).await {
         Ok(endpoint) => session_feed::prepare(endpoint, profile).await.ok(),
         Err(error) if opens_despite_startup_error(&error) => None,
         Err(error) => return Err(error.context("aoe needs its Daemon and could not reach one")),

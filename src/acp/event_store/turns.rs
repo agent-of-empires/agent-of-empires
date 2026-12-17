@@ -438,6 +438,36 @@ impl EventStore {
         }))
     }
 
+    /// When the newest turn ending after `after_seq` finished cleanly with model output (usage,
+    /// thinking or a tool call): proof its account served a request. A local command that ends
+    /// a turn without reaching the model is no such proof.
+    pub fn model_turn_completed_after(&self, session_id: &str, after_seq: u64) -> Option<i64> {
+        logged(
+            self.conn()
+                .query_row(
+                    "SELECT e.created_at FROM acp_events e
+                     WHERE e.session_id = ?1 AND e.seq > ?2 AND e.discriminant = 'Stopped'
+                       AND json_extract(e.event_json, '$.Stopped.reason')
+                           IN ('prompt_complete', 'inferred_prompt_complete')
+                       AND EXISTS(
+                         SELECT 1 FROM acp_events w
+                         WHERE w.session_id = ?1 AND w.seq < e.seq
+                           AND w.discriminant IN ('UsageUpdated', 'AgentThoughtChunk', 'ToolCallStarted')
+                           AND w.seq > COALESCE((
+                             SELECT MAX(b.seq) FROM acp_events b
+                             WHERE b.session_id = ?1 AND b.seq < e.seq
+                               AND b.discriminant IN ('Stopped', 'AgentStartupError')), 0))
+                     ORDER BY e.seq DESC LIMIT 1",
+                    params![session_id, after_seq as i64],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional(),
+            "model_turn_completed_after",
+            session_id,
+        )
+        .flatten()
+    }
+
     /// Nonces of `ApprovalRequested` events with no later `ApprovalResolved`.
     pub fn unresolved_approval_nonces(&self, session_id: &str) -> Vec<Nonce> {
         query_strings(
