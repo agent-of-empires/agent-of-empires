@@ -69,11 +69,12 @@ reviews:
 
   path_filters: []
 
-  # Intentionally empty. AGENTS.md and CLAUDE.md are loaded as
-  # knowledge_base.code_guidelines below; restating rules here would create
-  # two sources of truth that drift. Add entries only when CodeRabbit needs
-  # signal that AGENTS.md cannot express.
-  path_instructions: []
+  # AGENTS.md and CLAUDE.md are loaded as knowledge_base.code_guidelines below;
+  # restating rules here would create two sources of truth that drift. Add
+  # entries only to point CodeRabbit at a rule it misses.
+  path_instructions:
+    - path: "**"
+      instructions: "Ask for a test only under AGENTS.md, 'When a test is worth having', and name the rule. Point out added tests that section excludes."
 
   abort_on_close: true
   disable_cache: false
@@ -100,8 +101,9 @@ reviews:
   finishing_touches:
     docstrings:
       enabled: true
+    # AGENTS.md says when a test is worth having; generated ones rarely are.
     unit_tests:
-      enabled: true
+      enabled: false
     simplify:
       enabled: true
 

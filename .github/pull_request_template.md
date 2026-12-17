@@ -19,21 +19,19 @@
 ## Test Coverage Analysis
 
 <!--
-For user-facing changes we prefer to land the test alongside the code rather
-than file a follow-up issue. Think of each new behavior or bug fix as a "user
-story" that deserves a regression test. Pick one option per surface; if you
-think a test isn't warranted, say why so reviewers can sanity-check.
+Not every change needs a test. AGENTS.md, "When a test is worth having", says
+which do. Pick one option per surface.
 -->
 
-**Web dashboard / structured view (Playwright user story)**
+**Web dashboard / structured view**
 - [ ] N/A: this PR doesn't change a user-facing dashboard flow
-- [ ] Added or updated a Playwright spec under `web/tests/` and updated `web/tests/coverage-matrix.json`
-- [ ] Skipped a test, because: <!-- explain (e.g. pure styling tweak, copy change) -->
+- [ ] Added, changed or removed a test
+- [ ] No test needed, because: <!-- one sentence -->
 
-**TUI / CLI (e2e test)**
+**TUI / CLI**
 - [ ] N/A: this PR doesn't change TUI rendering, a CLI subcommand, or session lifecycle
-- [ ] Added or updated an e2e test under `tests/e2e/`
-- [ ] Skipped a test, because: <!-- explain -->
+- [ ] Added, changed or removed a test
+- [ ] No test needed, because: <!-- one sentence -->
 
 ## AI Usage
 
