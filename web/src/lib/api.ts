@@ -1455,6 +1455,28 @@ export async function invokePluginAction(
   }
 }
 
+/** A declared call may run for 60 s; the rest is for moving up to 16 MiB each way. */
+const PLUGIN_WORKER_CALL_TIMEOUT_MS = 180_000;
+
+/** Calls a worker method the plugin's manifest lists in `provider_calls` and returns its reply. A failure carries
+ *  the Daemon's reason, or none when the Daemon gave no readable answer. */
+export async function callPluginWorker(
+  pluginId: string,
+  name: string,
+  params: Record<string, unknown>,
+): Promise<{ ok: true; result: unknown } | { ok: false; message?: string }> {
+  try {
+    const res = await fetch(`/api/plugins/${encodeURIComponent(pluginId)}/provider-calls/${encodeURIComponent(name)}`, {
+      ...jsonInit("POST", params),
+      signal: AbortSignal.timeout(PLUGIN_WORKER_CALL_TIMEOUT_MS),
+    });
+    if (res.ok) return { ok: true, result: await res.json() };
+    return { ok: false, message: stringField((await res.json()) as Payload | null, "message") };
+  } catch {
+    return { ok: false };
+  }
+}
+
 /**
  * Invoke an action-less plugin command (`POST /api/plugins/commands/{fqid}/invoke`).
  * These commands (e.g. the GitHub plugin's `status` / `refresh`) carry no client

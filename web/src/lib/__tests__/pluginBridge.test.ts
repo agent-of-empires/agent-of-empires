@@ -117,6 +117,16 @@ describe("resolveRequest", () => {
     { method: "action", params: {}, grants: {}, error: "invalid_params" },
     { method: "action", params: { method: "move", params: "x" }, grants: {}, error: "invalid_params" },
     { method: "action", params: { method: "move", sessionId: 3 }, grants: {}, error: "invalid_params" },
+    { method: "request", params: { name: "picture.get_1-a" }, grants: { capabilities: [] }, error: null },
+    { method: "request", params: { name: "picture" }, grants: { readOnly: true }, error: "read_only" },
+    { method: "request", params: { name: "picture" }, grants: { cityhall: true }, error: "cityhall_mode" },
+    { method: "request", params: {}, grants: {}, error: "invalid_params" },
+    { method: "request", params: { name: "" }, grants: {}, error: "invalid_params" },
+    { method: "request", params: { name: "." }, grants: {}, error: "invalid_params" },
+    { method: "request", params: { name: ".." }, grants: {}, error: "invalid_params" },
+    { method: "request", params: { name: "../action" }, grants: {}, error: "invalid_params" },
+    { method: "request", params: { name: "Picture" }, grants: {}, error: "invalid_params" },
+    { method: "request", params: { name: "picture", params: [1] }, grants: {}, error: "invalid_params" },
     { method: "openSession", params: { id: "s" }, grants: { readOnly: true, cityhall: true }, error: null },
     { method: "openSession", params: {}, grants: {}, error: "invalid_params" },
     {
@@ -240,6 +250,15 @@ describe("resolveRequest", () => {
         roomRight: false,
         selection: true,
       },
+    });
+  });
+
+  it("maps a worker request to the call, dropping any other field and defaulting params", () => {
+    expect(resolve("request", { name: "picture", params: { id: 7 }, pluginId: "other.kit" })).toEqual({
+      call: { method: "request", name: "picture", params: { id: 7 } },
+    });
+    expect(resolve("request", { name: "picture" })).toEqual({
+      call: { method: "request", name: "picture", params: {} },
     });
   });
 
