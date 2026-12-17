@@ -85,7 +85,7 @@ pub use sandbox_login::{
     start_sandbox_login, submit_sandbox_login_code,
 };
 pub use sessions::{
-    abandon_purge, attach_session_project, cancel_creation, create_session,
+    abandon_purge, attach_session_project, cancel_creation, create_session, create_session_entry, delete_session_entry, list_session_dir, move_session_entry,
     create_session_progress, creation_outcome, delete_session, delete_workspace, empty_trash,
     ensure_container_terminal, ensure_session, ensure_terminal, ensure_tool, force_smart_rename,
     get_recent_projects, kill_terminal, list_sessions, paste_image, preview_volume_ignores_globs,

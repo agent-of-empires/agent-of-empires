@@ -20,8 +20,8 @@ use crate::server::AppState;
 use crate::session::anchored_fs::{FileExchange, FileExchangeResult, FileExchangeUncertain};
 use crate::session::{AnchoredDir, Instance};
 
-// Serialize dashboard saves even when two Sessions share a Working directory.
-static SAVES: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+// Serialize dashboard file writes even when two Sessions share a Working directory.
+pub(super) static SAVES: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 type FileError = (StatusCode, &'static str);
 const EXCHANGE_UNSUPPORTED: &str = "This filesystem does not support atomic file replacement";
 
@@ -120,7 +120,14 @@ fn inspect_container(id: &str, cached: bool) -> Option<InspectedContainer> {
     inspected
 }
 
-fn sandbox_reason(instance: &Instance, canonical: &FsPath, cached: bool) -> Option<&'static str> {
+/// `entries_inside` checks a folder as the parent of new or moved entries, which
+/// may be a bind mount's own root.
+pub(super) fn sandbox_reason(
+    instance: &Instance,
+    canonical: &FsPath,
+    cached: bool,
+    entries_inside: bool,
+) -> Option<&'static str> {
     if !instance.is_sandboxed() {
         return None;
     }
@@ -135,12 +142,13 @@ fn sandbox_reason(instance: &Instance, canonical: &FsPath, cached: bool) -> Opti
     {
         return Some("Cannot verify this Sandbox's shared files");
     }
-    sandbox_mount_reason(&container, canonical)
+    sandbox_mount_reason(&container, canonical, entries_inside)
 }
 
 fn sandbox_mount_reason(
     container: &InspectedContainer,
     canonical: &FsPath,
+    entries_inside: bool,
 ) -> Option<&'static str> {
     let bind = container
         .bind_mounts
@@ -154,7 +162,7 @@ fn sandbox_mount_reason(
     let Some((bind, relative, _)) = bind else {
         return Some("This file is not shared with the Sandbox");
     };
-    if relative.as_os_str().is_empty() {
+    if relative.as_os_str().is_empty() && !entries_inside {
         return Some("This file is mounted separately in the Sandbox");
     }
     let container_path = FsPath::new(&bind.container_path).join(relative);
@@ -308,7 +316,7 @@ fn snapshot(
         probe_exchange,
         kind,
         read.metadata.permissions().readonly(),
-        || instance.and_then(|inst| sandbox_reason(inst, &confined.canonical, false)),
+        || instance.and_then(|inst| sandbox_reason(inst, &confined.canonical, false, false)),
     );
     let version = kind
         .editable()
@@ -435,7 +443,7 @@ fn poll_snapshot(
         false,
         polled.kind,
         metadata.permissions().readonly(),
-        || instance.and_then(|inst| sandbox_reason(inst, &confined.canonical, true)),
+        || instance.and_then(|inst| sandbox_reason(inst, &confined.canonical, true, false)),
     );
     Ok(SessionFileResponse {
         content: String::new(),
@@ -503,7 +511,7 @@ fn save_file(
     let confined = project_file(roots, path)?;
     // Outside `SAVES`: a runtime probe can take a minute. The caller's instance
     // lock keeps the container from being replaced before publication.
-    if let Some(reason) = sandbox_reason(instance, &confined.canonical, false) {
+    if let Some(reason) = sandbox_reason(instance, &confined.canonical, false, false) {
         return Err((StatusCode::FORBIDDEN, reason).into());
     }
     let _save = SAVES.lock();
@@ -1208,10 +1216,16 @@ mod tests {
             ordinary_mounts: vec![],
             opaque_mounts: vec![],
         };
-        assert_eq!(sandbox_mount_reason(&container, &path), None);
+        assert_eq!(sandbox_mount_reason(&container, &path, false), None);
+        // The mount root takes new entries but is not itself shared as one.
+        assert_eq!(sandbox_mount_reason(&container, &roots[0], true), None);
+        assert_eq!(
+            sandbox_mount_reason(&container, &roots[0], false),
+            Some("This file is mounted separately in the Sandbox")
+        );
         container.bind_mounts[0].read_only = true;
         assert_eq!(
-            sandbox_mount_reason(&container, &path),
+            sandbox_mount_reason(&container, &path, false),
             Some("The Sandbox mounts this folder read-only")
         );
         container.bind_mounts[0].read_only = false;
@@ -1229,7 +1243,7 @@ mod tests {
                 container.ordinary_mounts.push(mount);
             }
             assert_eq!(
-                sandbox_mount_reason(&container, &path),
+                sandbox_mount_reason(&container, &path, false),
                 Some("The Sandbox uses a separate volume for this folder")
             );
             container.ordinary_mounts.clear();
@@ -1241,7 +1255,7 @@ mod tests {
             read_only: false,
         });
         assert_eq!(
-            sandbox_mount_reason(&container, &path),
+            sandbox_mount_reason(&container, &path, false),
             Some("This file is mounted separately in the Sandbox")
         );
     }
