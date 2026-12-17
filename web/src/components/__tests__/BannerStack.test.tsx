@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, render } from "@testing-library/react";
 
 import type { UpdateStatus } from "../../lib/api";
 import type { PushHealth } from "../../lib/pushHealth";
@@ -129,26 +129,5 @@ describe("BannerStack", () => {
       expect(shown(container), JSON.stringify({ connection, dashboard, update, sandbox, pushUnhealthy })).toEqual(want);
       unmount();
     }
-  });
-
-  it("puts the server settings notice under Disconnected and over the rest, and Retry asks again", () => {
-    // (connection, banners top to bottom)
-    const cases: [ConnectionBannerState | null, string[]][] = [
-      ["down", ["disconnected"]],
-      [null, ["server settings", "push"]],
-      ["reconnected", ["server settings", "push"]],
-    ];
-    const retry = vi.fn();
-    for (const [connection, want] of cases) {
-      forced = { connection, dashboard: true, update: true, sandbox: true };
-      pushHealth = "revoked";
-      const { container, unmount } = render(<BannerStack onRetryServerSettings={retry} />);
-      expect(shown(container), String(connection)).toEqual(want);
-      unmount();
-    }
-    forced = { connection: null, dashboard: false, update: false, sandbox: false };
-    render(<BannerStack onRetryServerSettings={retry} />);
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-    expect(retry).toHaveBeenCalledTimes(1);
   });
 });

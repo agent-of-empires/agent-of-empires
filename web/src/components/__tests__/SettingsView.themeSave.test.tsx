@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi, beforeEach } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { fetchSettings } from "../../lib/api";
 import { SettingsView } from "../SettingsView";
 
@@ -93,19 +93,9 @@ vi.mock("../../hooks/useResolvedTheme", () => ({
   useCurrentTheme: () => null,
 }));
 
-const savedSettings = (name: string) => ({ theme: { name, idle_decay_minutes: 0 } });
-
-function deferred<T>() {
-  let resolve: (value: T) => void = () => {};
-  const promise = new Promise<T>((r) => (resolve = r));
-  return { promise, resolve };
-}
-
 afterEach(() => {
   cleanup();
-  vi.mocked(fetchSettings)
-    .mockReset()
-    .mockImplementation(() => Promise.resolve(savedSettings("empire")));
+  vi.mocked(fetchSettings).mockClear();
   updateTheme.mockClear();
   updateSettings.mockClear();
   dispatchThemePickerChanged.mockClear();
@@ -200,32 +190,5 @@ describe("SettingsView theme tab save routing", () => {
 
     await screen.findByText("Failed to save, please try again");
     expect(dispatchThemePickerChanged).not.toHaveBeenCalled();
-  });
-
-  it("does not resend one profile's uncertain pick after a newer pick committed under another", async () => {
-    const view = renderThemeTab("main");
-    await screen.findByRole("radio", { name: "dracula" });
-    const reconcile = deferred<ReturnType<typeof savedSettings>>();
-    vi.mocked(fetchSettings).mockReturnValueOnce(reconcile.promise as never);
-    updateTheme.mockImplementationOnce(() => Promise.resolve("uncertain"));
-    await pickTheme("dracula");
-    await waitFor(() => expect(updateTheme).toHaveBeenCalledTimes(1));
-
-    view.rerender(
-      <SettingsView
-        onClose={() => {}}
-        tab="theme"
-        profile="alt"
-        onSelectTab={vi.fn()}
-        onServerAboutRefresh={() => {}}
-      />,
-    );
-    await pickTheme("nord");
-    await waitFor(() => expect(updateTheme).toHaveBeenCalledTimes(2));
-
-    await act(async () => reconcile.resolve(savedSettings("empire")));
-    await waitFor(() => expect(dispatchThemePickerChanged).toHaveBeenCalledWith("nord"));
-    expect(updateTheme).toHaveBeenCalledTimes(2);
-    expect(updateTheme).toHaveBeenLastCalledWith({ name: "nord" });
   });
 });

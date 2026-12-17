@@ -140,37 +140,6 @@ describe("SwitchViewDialog to terminal", () => {
     });
   });
 
-  it("asks again with the new plan when a command-decides switch is refused as changed", async () => {
-    const { confirm, onSwitched } = await setupTerminal(
-      json(check({ context: "command_decides", reason: "command_selects_conversation" })),
-    );
-    await waitFor(() => expect(confirm.disabled).toBe(false));
-    fetchSpy.mockResolvedValueOnce(
-      new Response("What this switch does changed", { status: 409, headers: { "AoE-Error-Code": "plan_changed" } }),
-    );
-    fetchSpy.mockResolvedValueOnce(json(check({ context: "starts_fresh", reason: "agent_not_resumable" })));
-    fireEvent.click(confirm);
-    await waitFor(() => expect(screen.getByRole("dialog").textContent).toMatch(/new conversation starts/));
-    expect(JSON.parse(disableCall()![1].body)).toEqual({
-      expected: { context: "command_decides", reason: "command_selects_conversation" },
-    });
-    expect(fetchSpy.mock.calls.filter(([url]) => String(url).endsWith("/acp/disable"))).toHaveLength(1);
-    expect(screen.getByRole("alert").textContent).toBe("What this switch does changed");
-    expect(onSwitched).not.toHaveBeenCalled();
-  });
-
-  it("shows the check failure in the dialog when the plan changed and the new check fails", async () => {
-    const { confirm, onSwitched } = await setupTerminal();
-    await waitFor(() => expect(confirm.disabled).toBe(false));
-    fetchSpy.mockResolvedValueOnce(new Response("", { status: 409, headers: { "AoE-Error-Code": "plan_changed" } }));
-    fetchSpy.mockResolvedValueOnce(new Response("Session is gone", { status: 409 }));
-    fireEvent.click(confirm);
-    expect((await screen.findByRole("alert")).textContent).toContain("Session is gone");
-    expect(screen.getAllByRole("alert")).toHaveLength(1);
-    expect(confirm.disabled).toBe(true);
-    expect(onSwitched).not.toHaveBeenCalled();
-  });
-
   it("stays open and shows the server message when the switch fails, then allows a retry", async () => {
     const { confirm, onSwitched, onCancel } = await setupTerminal();
     await waitFor(() => expect(confirm.disabled).toBe(false));

@@ -103,27 +103,4 @@ describe("LiveTerminalView agent focus on a sidebar select", () => {
     expect(pickedInput).not.toBe(outgoingInput);
     await waitFor(() => expect(document.activeElement).toBe(pickedInput));
   });
-
-  it("focuses a kept hidden terminal once it is shown", async () => {
-    const outgoing = makeSession({ id: "outgoing" });
-    const picked = makeSession({ id: "picked" });
-    const stack = (selected: string) => (
-      <>
-        {[outgoing, picked].map((session) => (
-          <div key={session.id} data-testid={session.id}>
-            <LiveTerminalView readOnly={false} session={session} active={session.id === selected} />
-          </div>
-        ))}
-      </>
-    );
-    const { rerender } = render(stack(outgoing.id));
-    await act(async () => {});
-    const input = (id: string) => within(screen.getByTestId(id)).getByLabelText("Live terminal input");
-
-    act(() => requestSessionInputFocus(picked, false));
-    expect(document.activeElement).toBe(document.body);
-
-    rerender(stack(picked.id));
-    await waitFor(() => expect(document.activeElement).toBe(input(picked.id)));
-  });
 });

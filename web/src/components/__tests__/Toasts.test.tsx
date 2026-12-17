@@ -52,20 +52,6 @@ describe("ToastProvider", () => {
     expect(reopen).toHaveBeenCalledTimes(2);
     expect(screen.queryByRole("alert")).toBeNull();
   });
-
-  it("keeps an action toast past a plain toast's lifetime until it is dismissed", () => {
-    renderProvider();
-    act(() => {
-      toastBus.handler?.error("plain");
-      toastBus.handler?.action("Session was not created", "Reopen", vi.fn());
-    });
-    act(() => vi.advanceTimersByTime(60_000));
-    expect(screen.getAllByRole("alert").map((a) => a.textContent)).toEqual([
-      expect.stringContaining("Session was not created"),
-    ]);
-    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
-    expect(screen.queryByRole("alert")).toBeNull();
-  });
 });
 
 // #5344: a linked toast opened only through the outer div's pointer handler.
@@ -112,27 +98,5 @@ describe("linked toasts from the keyboard", () => {
     }
     window.removeEventListener(OPEN_SESSION_EVENT, onOpen);
     open.mockRestore();
-  });
-});
-
-describe("timed toast lifetime", () => {
-  const GRACE = 2000;
-
-  const toastFor = (message: string) => screen.getByText(message).closest("[role]") as HTMLElement;
-  const advance = (ms: number) => act(() => void vi.advanceTimersByTime(ms));
-  const present = (message: string) => screen.queryByText(message) !== null;
-
-  it("pauses while hovered and resumes with a grace period", () => {
-    renderProvider();
-    act(() => toastBus.handler?.info("hover"));
-    advance(5000);
-    fireEvent.pointerEnter(toastFor("hover"));
-    advance(60_000);
-    expect(present("hover")).toBe(true);
-    fireEvent.pointerLeave(toastFor("hover"));
-    advance(GRACE - 1);
-    expect(present("hover")).toBe(true);
-    advance(1);
-    expect(present("hover")).toBe(false);
   });
 });

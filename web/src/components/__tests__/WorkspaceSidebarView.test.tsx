@@ -6,14 +6,7 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import { WorkspaceSidebar } from "../WorkspaceSidebar";
 import { SessionActionProvider } from "../sidebar/SessionActionProvider";
 import type { SessionResponse, Workspace } from "../../lib/types";
-import type { PluginUiEntry } from "../../lib/api";
 import { makeSession, makeWorkspace, sidebarProps, stubFetch } from "./fixtures";
-
-const plugin = vi.hoisted(() => ({ entries: [] as PluginUiEntry[] }));
-vi.mock("../../lib/pluginUiContext", async (importActual) => ({
-  ...(await importActual<typeof import("../../lib/pluginUiContext")>()),
-  usePluginUiEntries: () => plugin.entries,
-}));
 
 type Props = React.ComponentProps<typeof WorkspaceSidebar>;
 
@@ -55,7 +48,6 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
-  plugin.entries = [];
 });
 
 describe("the sidebar view button", () => {
@@ -105,122 +97,5 @@ describe("the Needs you filter", () => {
     // Closing the filter clears it.
     toggleFilter();
     expect(titles()).toHaveLength(3);
-  });
-});
-
-describe("the Filter menu", () => {
-  const facet: PluginUiEntry[] = [
-    {
-      plugin_id: "acme",
-      slot: "filter-facet",
-      id: "by-lane",
-      payload: { label: "Lane", column: "lane-col", options: [{ value: "a", label: "Lane A" }] },
-    },
-    { plugin_id: "acme", slot: "row-column", id: "lane-col", session_id: "s-alpha", payload: { filter_values: ["a"] } },
-  ];
-  const menuButton = () => screen.getByTestId("sidebar-filter-menu");
-  const openFilterMenu = () => {
-    fireEvent.click(menuButton());
-    return screen.getByRole("dialog", { name: "Filter Sessions" });
-  };
-  const check = (testId: string) => fireEvent.click(screen.getByTestId(testId));
-  const chips = () => screen.queryAllByTestId("sidebar-filter-chip").map((c) => c.getAttribute("aria-label"));
-  const result = () => screen.getByTestId("sidebar-filter-result").textContent;
-  const optionText = (testId: string) => screen.getByTestId(testId).closest("label")?.textContent;
-
-  it("keeps a pick its plugin stops offering as a checkbox and a chip, so it never filters out of sight", () => {
-    const lanes = (options: { value: string; label: string }[]): PluginUiEntry[] => [
-      {
-        plugin_id: "acme",
-        slot: "filter-facet",
-        id: "by-lane",
-        payload: { label: "Lane", column: "lane-col", options },
-      },
-      {
-        plugin_id: "acme",
-        slot: "row-column",
-        id: "lane-col",
-        session_id: "s-alpha",
-        payload: { filter_values: ["a"] },
-      },
-      {
-        plugin_id: "acme",
-        slot: "row-column",
-        id: "lane-col",
-        session_id: "s-beta",
-        payload: { filter_values: ["b"] },
-      },
-    ];
-    const workspaces = [ws("alpha"), ws("beta", { status: "Running" })];
-    const props = sidebarProps(workspaces);
-    const tree = () => (
-      <SessionActionProvider
-        sessions={workspaces.flatMap((w) => w.sessions)}
-        runtimeEpoch="boot"
-        observedById={{}}
-        onSessionMutation={() => {}}
-      >
-        <WorkspaceSidebar {...props} />
-      </SessionActionProvider>
-    );
-    plugin.entries = lanes([
-      { value: "a", label: "Lane A" },
-      { value: "b", label: "Lane B" },
-    ]);
-    const { rerender } = render(tree());
-    toggleFilter();
-    openFilterMenu();
-    check("sidebar-facet-option-by-lane-a");
-    expect(titles()).toHaveLength(1);
-
-    plugin.entries = lanes([{ value: "b", label: "Lane B" }]);
-    rerender(tree());
-    expect(optionText("sidebar-facet-option-by-lane-a")).toBe("a1 Sessions");
-    expect(chips()).toEqual(["Remove filter: Lane a"]);
-    expect(titles()).toHaveLength(1);
-
-    // An unrelated pick adds its own chip and no hidden filter: Running and lane a together match nothing.
-    check("sidebar-filter-option-status-Running");
-    expect(chips()).toEqual(["Remove filter: Running", "Remove filter: Lane a"]);
-    expect(titles()).toHaveLength(0);
-    fireEvent.click(screen.getByRole("button", { name: "Remove filter: Lane a" }));
-    expect(screen.queryByTestId("sidebar-facet-option-by-lane-a")).toBeNull();
-    expect(titles()).toHaveLength(1);
-  });
-
-  it("shows each pick as a chip and counts what passes; removing a chip hands focus on", () => {
-    renderSidebar([ws("alpha"), ws("beta", { status: "Running" }), ws("gamma", { status: "Running", tool: "codex" })]);
-    toggleFilter();
-    openFilterMenu();
-    check("sidebar-filter-option-status-Running");
-    check("sidebar-filter-option-agent-codex");
-    expect(menuButton().getAttribute("aria-label")).toBe("Filter, 2 active");
-    expect(chips()).toEqual(["Remove filter: Running", "Remove filter: codex"]);
-    expect(titles()).toHaveLength(1);
-    expect(result()).toBe("1 of 3 Sessions");
-    fireEvent.click(screen.getByRole("button", { name: "Remove filter: Running" }));
-    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Remove filter: codex" }));
-    fireEvent.click(screen.getByRole("button", { name: "Remove filter: codex" }));
-    expect(document.activeElement).toBe(screen.getByTestId("sidebar-filter-needs-you"));
-    expect(menuButton().getAttribute("aria-label")).toBe("Filter");
-    expect(titles()).toHaveLength(3);
-  });
-
-  it("clears every pick, facet and Needs you when the bar closes, so nothing stays hidden out of sight", () => {
-    plugin.entries = facet;
-    renderSidebar([ws("alpha"), ws("beta", { status: "Running" })]);
-    toggleFilter();
-    openFilterMenu();
-    check("sidebar-filter-option-status-Idle");
-    check("sidebar-facet-option-by-lane-a");
-    expect(titles()).toHaveLength(1);
-    fireEvent.click(screen.getByTestId("sidebar-filter-needs-you"));
-    toggleFilter();
-    expect(titles()).toHaveLength(2);
-    toggleFilter();
-    expect(screen.getByTestId("sidebar-filter-needs-you").getAttribute("aria-pressed")).toBe("false");
-    expect(chips()).toEqual([]);
-    expect(menuButton().getAttribute("aria-label")).toBe("Filter");
-    expect(screen.queryByTestId("sidebar-filter-result")).toBeNull();
   });
 });

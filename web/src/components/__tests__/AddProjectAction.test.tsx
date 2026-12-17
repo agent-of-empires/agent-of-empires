@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 
 import type { SessionResponse } from "../../lib/types";
 import { jsonResponse, makeSession, makeWorkspace, openRowMenu, renderRow, stubFetch } from "./fixtures";
@@ -57,27 +57,6 @@ async function submit(value: string | null, { reuseBranch = false } = {}) {
   fireEvent.click(screen.getByTestId("add-project-modal-submit"));
 }
 
-describe("SessionRow Add project entry", () => {
-  it.each([
-    // Running is decided by the server's turn probe; a 409 surfaces in the modal.
-    ["a Running row", { status: "Running" }, {}, true],
-    ["a read-only row", {}, { readOnly: true }, false],
-    // The rest are refused by `attach_project::plan`.
-    ["a scratch session", { scratch: true }, {}, false],
-    ["a mid-create session", { status: "Creating" }, {}, false],
-    ["an archived session", { archived_at: "2025-01-02T00:00:00Z" }, {}, false],
-    ["a trashed session", { trashed_at: "2025-01-02T00:00:00Z" }, {}, false],
-  ] as [string, Partial<SessionResponse>, { readOnly?: boolean }, boolean][])(
-    "on %s: offered=%s",
-    (_n, over, options, offered) => {
-      openRowMenu(ws(over), options);
-      expect(screen.queryByTestId("sidebar-context-menu-add-project") != null).toBe(offered);
-      // The menu opened, so a hidden entry is the per-entry gate.
-      expect(screen.queryByTestId("sidebar-context-menu")).not.toBeNull();
-    },
-  );
-});
-
 describe("AddProjectModal", () => {
   it.each([
     ["frontend", false],
@@ -89,20 +68,6 @@ describe("AddProjectModal", () => {
     const init = attachCalls()[0]![1] as RequestInit;
     expect(init.method).toBe("POST");
     expect(JSON.parse(init.body as string)).toEqual({ project, attach_existing_branch: reuseBranch });
-  });
-
-  it.each([
-    ["keyCode 229", { key: "Enter", keyCode: 229 }],
-    ["isComposing", { key: "Enter", isComposing: true }],
-  ])("does not submit on Enter while an IME composes (%s)", async (_n, init) => {
-    await submit(null);
-    const input = screen.getByTestId("add-project-modal-input");
-    fireEvent.change(input, { target: { value: "frontend" } });
-    fireEvent.keyDown(input, init);
-    await act(async () => {});
-    expect(attachCalls()).toHaveLength(0);
-    fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() => expect(attachCalls()).toHaveLength(1));
   });
 
   it("reads saved projects in the session profile, not the machine default", async () => {

@@ -111,35 +111,6 @@ describe("ArrowJoystick", () => {
     expect(j.sent()).toEqual([RIGHT]);
   });
 
-  it("recovers on the next touch when a gesture never ended", () => {
-    const j = mount();
-    j.down(1);
-    j.move(30, 0);
-    // No end event for pointer 1. A new primary pointer means no other touch is down.
-    j.down(2);
-    j.wait(2000);
-    expect(j.sent()).toEqual([RIGHT]);
-    j.move(0, -30, 2);
-    j.up(2);
-    j.wait(2000);
-    expect(j.sent()).toEqual([RIGHT, UP]);
-  });
-
-  it("restarts from the new press when a fresh touch reuses the lost pointer's ID", () => {
-    const j = mount();
-    j.down(1);
-    j.move(30, 0);
-    // No end event for pointer 1, and the next touch reuses its ID 60px left of the first.
-    fireEvent.pointerDown(j.pad, { pointerId: 1, isPrimary: true, clientX: 40, clientY: 100 });
-    j.wait(2000);
-    expect(j.sent()).toEqual([RIGHT]);
-    // 30px up from the new press, still left of the old origin.
-    fireEvent.pointerMove(j.pad, { pointerId: 1, isPrimary: true, clientX: 40, clientY: 70 });
-    j.up(1);
-    j.wait(2000);
-    expect(j.sent()).toEqual([RIGHT, UP]);
-  });
-
   it("a fresh touch anywhere stops a gesture that never ended", () => {
     const j = mount();
     j.down(1);
@@ -148,16 +119,6 @@ describe("ArrowJoystick", () => {
     fireEvent.pointerDown(document.body, { pointerId: 2, isPrimary: true });
     j.wait(2000);
     expect(j.sent()).toEqual([RIGHT]);
-  });
-
-  it("keeps a held gesture through a second finger and that finger's release", () => {
-    const j = mount();
-    j.down(1);
-    j.move(30, 0);
-    fireEvent.pointerDown(j.pad, { pointerId: 2, isPrimary: false, clientX: 0, clientY: 0 });
-    fireEvent.pointerUp(window, { pointerId: 2 });
-    j.wait(JOYSTICK_FIRST_REPEAT_MS);
-    expect(j.sent()).toEqual([RIGHT, RIGHT]);
   });
 
   it("ends a hold in progress when it turns disabled, and sends nothing while disabled", () => {

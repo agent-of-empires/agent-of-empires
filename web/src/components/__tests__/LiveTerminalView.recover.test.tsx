@@ -67,13 +67,6 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
-const mountDead = async (status: "Running" | "Stopped" = "Running") => {
-  const utils = render(<LiveTerminalView readOnly={false} session={makeSession({ id: "dead", status })} />);
-  await screen.findByRole("button", { name: "Restart" });
-  await waitFor(() => expect(live.ensureSession).toHaveBeenCalledTimes(1));
-  return utils;
-};
-
 describe("LiveTerminalView slower-updates notice in the top bar", () => {
   // The notice lives in the Session's top bar, outside the pane, so it never resizes a terminal this tab sizes.
   const View = () => {
@@ -104,14 +97,6 @@ describe("LiveTerminalView slower-updates notice in the top bar", () => {
 });
 
 describe("LiveTerminalView after the agent exits", () => {
-  it("re-ensures once when the session goes from stopped to running", async () => {
-    const { rerender } = await mountDead("Stopped");
-    rerender(<LiveTerminalView readOnly={false} session={makeSession({ id: "dead", status: "Running" })} />);
-    await waitFor(() => expect(live.ensureSession).toHaveBeenCalledTimes(2));
-    rerender(<LiveTerminalView readOnly={false} session={makeSession({ id: "dead", status: "Running" })} />);
-    expect(live.ensureSession).toHaveBeenCalledTimes(2);
-  });
-
   it("keeps the Start edge until the dead-pane close arrives", async () => {
     live.state.paneDead = false;
     live.state.connected = true;

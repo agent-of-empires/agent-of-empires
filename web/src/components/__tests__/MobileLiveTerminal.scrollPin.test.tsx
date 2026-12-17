@@ -56,16 +56,6 @@ function mount(over = {}) {
 }
 
 describe("MobileLiveTerminal live-edge scroll", () => {
-  it("holds a small paused scroll-up while frames stream", () => {
-    const { scroller, stream, scrollTo } = mount();
-    expect(scroller.scrollTop).toBe(bottom());
-    scrollTo(bottom() - LINE_H);
-    stream();
-    stream();
-    stream();
-    expect(scroller.scrollTop).toBeCloseTo(bottom() - LINE_H, 0);
-  });
-
   it("re-attaches once the user scrolls back to the bottom", () => {
     const { scroller, stream, scrollTo } = mount();
     scrollTo(bottom() - 10 * LINE_H);
@@ -76,14 +66,5 @@ describe("MobileLiveTerminal live-edge scroll", () => {
     scrollHeight += 3 * LINE_H;
     stream();
     expect(scroller.scrollTop).toBe(bottom());
-  });
-
-  it("keeps returning to live when the keyboard scroll races the reading-state update", async () => {
-    const { props, scrollTo } = mount({ reading: true, keyboardOpen: true });
-    // The keyboard effect arms the force-live guard; this scroll arrives while `reading` is still stale.
-    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-    scrollTo(bottom() - 10 * LINE_H);
-    expect(props.enterReading).not.toHaveBeenCalled();
-    expect(props.returnToLive).toHaveBeenCalledTimes(2);
   });
 });

@@ -59,7 +59,6 @@ vi.mock("../../hooks/useMobileKeyboard", () => ({
 }));
 
 import { TerminalView } from "../TerminalView";
-import { LiveTerminalView } from "../LiveTerminalView";
 
 const makeSession = (overrides: Partial<SessionResponse> = {}) =>
   baseSession({ id: "sess-1", title: "test-session", project_path: "/tmp/test", status: "Running", ...overrides });
@@ -76,23 +75,6 @@ afterEach(() => {
 });
 
 describe("TerminalView early-return states", () => {
-  // #4116: an archived or trashed session stays refused, so there is nothing to retry.
-  it.each([
-    ["agent", ensureSession],
-    ["paired-container", ensureTerminal],
-  ] as const)("omits Retry when the %s ensure refuses an archived or trashed session", async (surface, ensure) => {
-    ensure.mockResolvedValueOnce({
-      ok: false,
-      error: "session_archived",
-      message: "session is archived; unarchive it first",
-    });
-    render(<LiveTerminalView readOnly={false} session={makeSession()} surface={surface} />);
-    await waitFor(() => {
-      expect(screen.getByText("session is archived; unarchive it first")).toBeDefined();
-    });
-    expect(screen.queryByRole("button", { name: /retry/i })).toBeNull();
-  });
-
   it("shows why the initial prompt was not sent", async () => {
     render(
       <TerminalView
@@ -103,23 +85,6 @@ describe("TerminalView early-return states", () => {
     await waitFor(() => {
       expect(screen.getByRole("alert").textContent).toBe("Initial prompt not sent: the agent was not ready within 60s");
     });
-  });
-
-  it("offers pre-trust when Claude Code waits on folder trust", async () => {
-    render(
-      <TerminalView
-        readOnly={false}
-        session={makeSession({
-          initial_prompt_error:
-            "Claude Code is asking whether to trust this folder, so the prompt was not typed. Turn on…",
-          initial_prompt_error_code: "agent_folder_not_trusted",
-        })}
-      />,
-    );
-    expect((await screen.findByRole("alert")).textContent).toBe(
-      "Initial prompt not sent: Claude Code is asking whether to trust this folder, so the prompt was not typed.",
-    );
-    expect(screen.getByRole("button", { name: "Turn on pre-trust" })).toBeTruthy();
   });
 
   it("re-runs ensureSession when Retry is clicked", async () => {

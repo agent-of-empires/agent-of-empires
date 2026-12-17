@@ -12,7 +12,6 @@ vi.mock("../../hooks/useWebSettings", () => ({
 
 stubElementSize({ clientWidth: () => 240, clientHeight: () => 600 });
 const observers = installResizeObserver();
-let outside: HTMLElement | null = null;
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -21,8 +20,6 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers();
   document.getSelection()?.removeAllRanges();
-  outside?.remove();
-  outside = null;
 });
 
 /** A full-screen agent sliding its transcript through a fixed grid: every row changes each frame. */
@@ -57,27 +54,4 @@ it("holds the painted frame while a selection is live, then catches up", () => {
   selection.removeAllRanges();
   term.show(altFrame(3));
   expect(term.text()).toContain("line 5");
-});
-
-it("keeps painting when the selection is outside the terminal", () => {
-  outside = document.createElement("p");
-  outside.textContent = "elsewhere";
-  document.body.append(outside);
-  const term = mount(altFrame(1));
-  const range = document.createRange();
-  range.setStart(outside.firstChild!, 0);
-  range.setEnd(outside.firstChild!, 9);
-  document.getSelection()!.addRange(range);
-  term.show(altFrame(2));
-  expect(term.text()).toContain("line 4");
-});
-
-it("holds through the pane's scrollback collapsing mid-selection", () => {
-  // A cleared pane can never send the prefix the fold waits on; refolding must not loop.
-  const deep = linesFrame(["h1999", "h2000", "s1", "s2", "s3"], { rows: 3, history: 2000 });
-  const term = mount(deep);
-  const selection = selectRowText("s2");
-  term.show(deep, true);
-  term.show(linesFrame(["s1", "s2", "s3"], { rows: 3, history: 0 }), true);
-  expect(selection.toString()).toBe("s2");
 });

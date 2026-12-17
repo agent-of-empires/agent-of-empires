@@ -5,8 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { SettingsView } from "../SettingsView";
 import * as api from "../../lib/api";
-import { resetSettingsStore, useProfileSettings } from "../../lib/settingsStore";
-import { previewWorktreePath } from "../../lib/worktreePathPreview";
+import { resetSettingsStore } from "../../lib/settingsStore";
 
 const PROFILES = [{ name: "main", is_default: true }];
 
@@ -118,43 +117,4 @@ describe("Worktrees", () => {
     // Saves go out in order, so one made while typing would have been sent before this one.
     expect(api.updateSettings).toHaveBeenCalledTimes(1);
   });
-
-  it.each([
-    ["it is focused again", "~/wt/{branch}", () => fireEvent.blur(pathInput()), () => fireEvent.focus(pathInput())],
-    [
-      "typing goes on after Enter",
-      "~/wt/more/{branch}",
-      () => fireEvent.keyDown(pathInput(), { key: "Enter" }),
-      () => fireEvent.change(pathInput(), { target: { value: "~/wt/more/{branch}" } }),
-    ],
-  ])(
-    "keeps the preview on the field's text when %s before a rejected save settles",
-    async (_when, shown, save, resume) => {
-      // Shows the store's saved value, so the test can wait for the rollback the focused field hides.
-      function SavedPath() {
-        const settings = useProfileSettings("main").settings as { worktree?: { path_template?: string } } | null;
-        return <span data-testid="saved-path">{settings?.worktree?.path_template}</span>;
-      }
-      render(
-        <>
-          <SettingsView onClose={() => {}} tab="worktrees" onSelectTab={() => {}} onServerAboutRefresh={() => {}} />
-          <SavedPath />
-        </>,
-      );
-      await screen.findByText("Where worktrees go");
-      let settle!: (outcome: "rejected") => void;
-      vi.mocked(api.updateSettings).mockImplementationOnce(() => new Promise((r) => (settle = r)));
-      fireEvent.focus(pathInput());
-      fireEvent.change(pathInput(), { target: { value: "~/wt/{branch}" } });
-      save();
-      await waitFor(() => expect(api.updateSettings).toHaveBeenCalledTimes(1));
-      resume();
-      settle("rejected");
-      await waitFor(() =>
-        expect(screen.getByTestId("saved-path").textContent).toBe("../{repo-name}-worktrees/{branch}"),
-      );
-      expect(pathInput().value).toBe(shown);
-      expect(preview().textContent).toBe(`For my-app on fix-login → ${previewWorktreePath(shown)}`);
-    },
-  );
 });

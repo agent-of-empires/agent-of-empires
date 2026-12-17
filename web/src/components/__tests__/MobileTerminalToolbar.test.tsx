@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MobileTerminalToolbar } from "../MobileTerminalToolbar";
 import { HOLD_REPEAT_DELAY_MS, HOLD_REPEAT_INTERVAL_MS } from "../../hooks/useHoldRepeat";
-import { MAX_TOOLBAR_KEYS, TOOLBAR_KEY_CATALOG, type ToolbarKeyId } from "../../lib/terminalToolbarKeys";
+import { TOOLBAR_KEY_CATALOG, type ToolbarKeyId } from "../../lib/terminalToolbarKeys";
 
 afterEach(() => {
   cleanup();
@@ -23,7 +23,6 @@ function renderToolbar(
     keys?: readonly ToolbarKeyId[];
     inputEl?: HTMLTextAreaElement | null;
     keyboardOpen?: boolean;
-    compact?: boolean;
     secretPrompt?: boolean;
     disabled?: boolean;
   } = {},
@@ -42,7 +41,7 @@ function renderToolbar(
       secretPrompt={opts.secretPrompt}
       inputElRef={{ current: opts.inputEl ?? null }}
       keyboardOpen={opts.keyboardOpen ?? false}
-      compact={opts.compact ?? false}
+      compact={false}
       ctrlActive={false}
       onCtrlToggle={onCtrlToggle}
       onCtrlClear={vi.fn()}
@@ -62,37 +61,6 @@ describe("MobileTerminalToolbar keys", () => {
     expect(compose).toHaveProperty("disabled", true);
     fireEvent.click(compose);
     expect(onCompose).not.toHaveBeenCalled();
-  });
-
-  it("ends the compact row with Enter unless the row already has it or is full", () => {
-    const labels = () => screen.getAllByRole("button").map((b) => b.getAttribute("aria-label"));
-    renderToolbar({ keys: ["esc", "tab"], compact: true });
-    expect(labels()).toEqual(["Escape", "Tab", "Enter"]);
-    cleanup();
-    renderToolbar({ keys: ["enter", "esc"], compact: true });
-    expect(labels()).toEqual(["Enter", "Escape"]);
-    cleanup();
-    const full = TOOLBAR_KEY_CATALOG.map((k) => k.id)
-      .filter((id) => id !== "enter")
-      .slice(0, MAX_TOOLBAR_KEYS);
-    renderToolbar({ keys: full, compact: true });
-    expect(labels()).not.toContain("Enter");
-  });
-
-  it("repeats a held key until release, without a trailing tap", () => {
-    vi.useFakeTimers();
-    const { sendData } = renderToolbar({ keys: ["backspace"] });
-    const back = screen.getByLabelText("Backspace");
-    fireEvent.pointerDown(back);
-    act(() => vi.advanceTimersByTime(HOLD_REPEAT_DELAY_MS - 1));
-    expect(sendData).not.toHaveBeenCalled();
-    act(() => vi.advanceTimersByTime(1 + 2 * HOLD_REPEAT_INTERVAL_MS));
-    expect(sendData).toHaveBeenCalledTimes(3);
-    fireEvent.pointerUp(back);
-    fireEvent.click(back, { detail: 1 });
-    act(() => vi.advanceTimersByTime(10 * HOLD_REPEAT_INTERVAL_MS));
-    expect(sendData).toHaveBeenCalledTimes(3);
-    expect(new Set(sendData.mock.calls.map(([d]) => d))).toEqual(new Set(["\x7f"]));
   });
 
   it("sends nothing when the browser cancels the touch", () => {

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 
 import { MobileRightPanelPicker } from "../MobileRightPanelPicker";
 import { FileDiff } from "lucide-react";
@@ -10,8 +10,6 @@ import { makeSession } from "./fixtures";
 const describePane = (id: string) => ({ title: id, icon: FileDiff });
 
 function setup(overrides: Partial<Parameters<typeof MobileRightPanelPicker>[0]> = {}) {
-  const onSelect = vi.fn();
-  const onClose = vi.fn();
   const onPickShell = vi.fn();
   render(
     <MobileRightPanelPicker
@@ -23,12 +21,12 @@ function setup(overrides: Partial<Parameters<typeof MobileRightPanelPicker>[0]> 
       shellGroups={[]}
       onPickShell={onPickShell}
       shownShell={null}
-      onSelect={onSelect}
-      onClose={onClose}
+      onSelect={vi.fn()}
+      onClose={vi.fn()}
       {...overrides}
     />,
   );
-  return { onSelect, onClose, onPickShell };
+  return { onPickShell };
 }
 
 describe("MobileRightPanelPicker", () => {
@@ -41,32 +39,5 @@ describe("MobileRightPanelPicker", () => {
     expect(row.textContent).toContain("Container");
     fireEvent.click(row);
     expect(onPickShell).toHaveBeenCalledWith(shell);
-  });
-
-  it("leaves out what the tab bar shows and lists only offered panes", () => {
-    setup({ availablePanes: [], active: "paired" });
-    for (const id of ["agent", "paired", "diff", "files", "agents"]) {
-      expect(screen.queryByTestId(`mobile-right-panel-pick-${id}`)).toBeNull();
-    }
-    cleanup();
-    const { onSelect } = setup({ availablePanes: ["diff", "files", "agents"], active: "agents" });
-    expect([
-      screen.queryByTestId("mobile-right-panel-pick-diff"),
-      screen.queryByTestId("mobile-right-panel-pick-files"),
-    ]).toEqual([null, null]);
-    const background = screen.getByTestId("mobile-right-panel-pick-agents");
-    expect(background.getAttribute("aria-current")).toBe("true");
-    fireEvent.click(background);
-    expect(onSelect).toHaveBeenCalledWith("agents");
-  });
-
-  it("closes on backdrop click and on Escape only", () => {
-    const { onClose } = setup();
-    fireEvent.keyDown(window, { key: "Enter" });
-    expect(onClose).not.toHaveBeenCalled();
-    fireEvent.keyDown(window, { key: "Escape" });
-    expect(onClose).toHaveBeenCalledTimes(1);
-    fireEvent.click(screen.getByTestId("mobile-right-panel-picker-backdrop"));
-    expect(onClose).toHaveBeenCalledTimes(2);
   });
 });

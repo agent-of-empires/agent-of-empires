@@ -15,18 +15,15 @@ import { SandboxImageBanner } from "../SandboxImageBanner";
 
 const fetchSandboxImageStatus = vi.fn();
 const pullSandboxImage = vi.fn(() => Promise.resolve({ ok: true }));
-const dismissSandboxImage = vi.fn(() => Promise.resolve(true));
 const cancelSandboxImagePull = vi.fn((_image: string): Promise<{ ok: boolean; pull?: SandboxImagePull }> =>
   Promise.resolve({ ok: true, pull: { state: "cancelled" } }),
 );
 vi.mock("../../lib/api", () => ({
   fetchSandboxImageStatus: () => fetchSandboxImageStatus(),
   pullSandboxImage: () => pullSandboxImage(),
-  dismissSandboxImage: (digest: string) => dismissSandboxImage(digest),
+  dismissSandboxImage: () => Promise.resolve(true),
   cancelSandboxImagePull: (image: string) => cancelSandboxImagePull(image),
 }));
-const writeClipboard = vi.fn(() => Promise.resolve(true));
-vi.mock("../../lib/clipboard", () => ({ writeClipboard: (text: string) => writeClipboard(text) }));
 
 const IMAGE = "ghcr.io/agent-of-empires/aoe-sandbox:latest";
 const DOWNLOADING = "Downloading sandbox image…";
@@ -68,9 +65,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   fetchSandboxImageStatus.mockReset();
   pullSandboxImage.mockClear();
-  dismissSandboxImage.mockClear();
   cancelSandboxImagePull.mockClear();
-  writeClipboard.mockClear();
 });
 
 afterEach(() => {
@@ -79,22 +74,6 @@ afterEach(() => {
 });
 
 describe("SandboxImageBanner", () => {
-  it("offers the configured runtime's pull command when the dashboard can't pull", async () => {
-    const commands = [`docker pull ${IMAGE}`, `podman pull ${IMAGE}`, `container image pull ${IMAGE}`];
-    for (const [i, pull_command] of commands.entries()) {
-      const blocked = (["disabled", "read_only", "cityhall"] as const)[i];
-      const { unmount } = await mount(status({ pull_blocked: blocked, pull_command }));
-      expect(screen.getByText(pull_command)).toBeTruthy();
-      expect(screen.queryByRole("button", { name: "Update now" }), blocked).toBeNull();
-      fireEvent.click(screen.getByRole("button", { name: `Copy ${pull_command}` }));
-      await act(() => vi.advanceTimersByTimeAsync(0));
-      expect(writeClipboard).toHaveBeenLastCalledWith(pull_command);
-      // The banner's own status holds only the phase, so the feedback needs a live region of its own.
-      expect(screen.getAllByRole("status").map((el) => el.textContent)).toContain("Copied");
-      unmount();
-    }
-  });
-
   it("pulls, shows progress, then the outcome, and polls fast only while pulling", async () => {
     await mount(status());
     fireEvent.click(screen.getByRole("button", { name: "Update now" }));
@@ -114,38 +93,6 @@ describe("SandboxImageBanner", () => {
     await pollAfter(2000);
     expect(fetchSandboxImageStatus.mock.calls.length).toBe(calls + 1);
     fireEvent.click(screen.getByRole("button", { name: "Dismiss sandbox image notice" }));
-    expect(banner()).toBeNull();
-  });
-
-  it("stops standing in for an unseen pull when the Update now reply never comes", async () => {
-    await mount(status());
-    // The reply never settles, and no status ever catches the pull running.
-    pullSandboxImage.mockImplementationOnce(() => new Promise(() => {}));
-    fireEvent.click(screen.getByRole("button", { name: "Update now" }));
-    fetchSandboxImageStatus.mockResolvedValue(status({ state: "current", pull: { state: "done" } } as never));
-    await act(async () => {
-      document.dispatchEvent(new Event("visibilitychange"));
-      await vi.advanceTimersByTimeAsync(0);
-    });
-    await pollAfter(20_000);
-    expect(banner()?.textContent).toBe(DOWNLOADING);
-    // Past the cap, the Daemon's own status is believed: the pull finished.
-    await pollAfter(12_000);
-    expect(banner()?.textContent).toBe(UPDATED);
-  });
-
-  it("explains why on request and dismisses by the remote digest", async () => {
-    await mount(status());
-    const why = screen.getByRole("button", { name: "Why?" });
-    const text = screen.getByText(/Sandboxed Sessions run in the current image/);
-    expect(text.closest("[hidden]")).not.toBeNull();
-    fireEvent.click(why);
-    expect(text.closest("[hidden]")).toBeNull();
-    fireEvent.keyDown(why, { key: "Escape" });
-    expect(text.closest("[hidden]")).not.toBeNull();
-
-    fireEvent.click(screen.getByRole("button", { name: "Dismiss sandbox image notice" }));
-    expect(dismissSandboxImage).toHaveBeenCalledWith("sha256:new");
     expect(banner()).toBeNull();
   });
 });

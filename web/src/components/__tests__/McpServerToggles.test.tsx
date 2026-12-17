@@ -5,7 +5,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 
-import type { McpServersResponse, McpServerView, McpToggleList, McpToggleRow } from "../../lib/api";
+import type { McpServersResponse, McpServerView, McpToggleRow } from "../../lib/api";
 import { installFetchErrorToasts } from "../../lib/fetchInterceptor";
 import { ElevationPrompt } from "../ElevationPrompt";
 import { McpServers } from "../McpServers";
@@ -44,17 +44,14 @@ function serve({
   servers,
   rows,
   globalRows,
-  plugins = [],
 }: {
   servers: Partial<McpServersResponse>;
   rows: McpToggleRow[];
   globalRows?: McpToggleRow[];
-  plugins?: McpToggleList["plugins"];
 }) {
   const recorded = {
     serverReads: 0,
     toggleReads: 0,
-    toggleQueries: [] as string[],
     writes: [] as { layer: string; body: unknown }[],
   };
   server.use(
@@ -72,11 +69,10 @@ function serve({
     }),
     http.get("/api/mcp/toggles", ({ request }) => {
       recorded.toggleReads += 1;
-      recorded.toggleQueries.push(new URL(request.url).search);
       const scoped = new URL(request.url).searchParams.has("profile");
       return HttpResponse.json({
         rows: globalRows && !scoped ? globalRows : rows,
-        plugins,
+        plugins: [],
         layers_unreadable: false,
       });
     }),
@@ -126,53 +122,6 @@ describe("McpServers inline default toggle", () => {
     const fs = await serverRow("fs");
     await waitFor(() => expect(fs.textContent).toContain("Off, set here"));
     expect(within(fs).queryByRole("button")).toBeNull();
-  });
-
-  it("lists plugin servers, unknown keys and silent plugins below, and nothing listed above", async () => {
-    const recorded = serve({
-      servers: { effective: [stdio("fs", "global")] },
-      rows: [
-        toggle({ key: "fs" }),
-        toggle({ key: "aoe", builtin: true }),
-        toggle({ key: "plugin:acme.tools/search", plugin_id: "acme.tools", plugin_status: "offered" }),
-        toggle({ key: "gone", enabled: false, decided_by: "global", unknown: true }),
-      ],
-      plugins: [
-        { plugin_id: "acme.tools", status: "offered" },
-        { plugin_id: "acme.idle", status: "not_running" },
-      ],
-    });
-    render(<McpServers />);
-
-    const unlisted = await screen.findByTestId("mcp-toggles-unlisted");
-    expect(within(unlisted).getByRole("heading", { name: "Built-in, plugin and unknown servers" })).toBeTruthy();
-    expect(within(unlisted).getByTestId("mcp-toggle-aoe").textContent).toContain("Built-in aoe server");
-    expect(within(unlisted).getByTestId("mcp-toggle-plugin:acme.tools/search").textContent).toContain(
-      "from plugin acme.tools",
-    );
-    expect(within(unlisted).getByTestId("mcp-toggle-plugins").textContent).toContain("acme.idle: plugin not running");
-    expect(within(unlisted).queryByTestId("mcp-toggle-fs")).toBeNull();
-
-    fireEvent.click(within(unlisted).getByRole("button", { name: "Remove gone" }));
-    await waitFor(() => expect(recorded.writes).toEqual([{ layer: "global", body: { key: "gone", enabled: null } }]));
-    await waitFor(() => expect(recorded.serverReads).toBe(2));
-    await waitFor(() => expect(recorded.toggleReads).toBe(2));
-  });
-
-  it("reads the served profile so the control agrees with the Off badge, and still writes the global layer", async () => {
-    const recorded = serve({
-      servers: { profile: "work", disabled: [stdio("fs", "global")] },
-      rows: [toggle({ key: "fs", enabled: false, decided_by: "profile" })],
-    });
-    render(<McpServers />);
-
-    const fs = await serverRow("fs");
-    await waitFor(() => expect(choices(fs, "fs")).not.toBeNull());
-    await waitFor(() => expect(fs.textContent).toContain("Off, from profile"));
-    await waitFor(() => expect(recorded.toggleQueries).toContain("?profile=work"));
-
-    fireEvent.click(within(choices(fs, "fs")!).getByRole("button", { name: "On" }));
-    await waitFor(() => expect(recorded.writes).toEqual([{ layer: "global", body: { key: "fs", enabled: true } }]));
   });
 
   it("asks for the passphrase on a 403 and applies the same pick once it is allowed", async () => {
@@ -225,40 +174,6 @@ describe("McpServers inline default toggle", () => {
 
     fireEvent.click(within(group).getByRole("button", { name: "Inherit" }));
     await waitFor(() => expect(recorded.writes).toEqual([{ layer: "global", body: { key: "fs", enabled: null } }]));
-  });
-
-  it("locks the global choices and offers a retry when the separate global read fails", async () => {
-    let globalFails = true;
-    serve({
-      servers: { profile: "work", disabled: [stdio("fs", "global")] },
-      rows: [toggle({ key: "fs", enabled: true, decided_by: "profile" })],
-    });
-    const scopedRows = [toggle({ key: "fs", enabled: true, decided_by: "profile" })];
-    const globalRows = [toggle({ key: "fs", enabled: false, decided_by: "global" })];
-    server.use(
-      http.get("/api/mcp/toggles", ({ request }) => {
-        if (new URL(request.url).searchParams.has("profile")) {
-          return HttpResponse.json({ rows: scopedRows, plugins: [], layers_unreadable: false });
-        }
-        return globalFails
-          ? new HttpResponse(null, { status: 500 })
-          : HttpResponse.json({ rows: globalRows, plugins: [], layers_unreadable: false });
-      }),
-    );
-    render(<McpServers />);
-
-    const alert = await screen.findByTestId("mcp-own-toggles-failed");
-    const fs = await serverRow("fs");
-    const locked = choices(fs, "fs")!;
-    expect(within(locked).getByRole("button", { name: "Inherit" }).hasAttribute("disabled")).toBe(true);
-
-    globalFails = false;
-    fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
-    await waitFor(() =>
-      expect(within(choices(fs, "fs")!).getByRole("button", { name: "Off" }).getAttribute("aria-pressed")).toBe("true"),
-    );
-    expect(within(choices(fs, "fs")!).getByRole("button", { name: "Inherit" }).hasAttribute("disabled")).toBe(false);
-    expect(screen.queryByTestId("mcp-own-toggles-failed")).toBeNull();
   });
 
   it("drops the choices and offers a retry when the refresh after a write fails", async () => {

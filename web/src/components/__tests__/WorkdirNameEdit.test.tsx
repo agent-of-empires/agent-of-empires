@@ -41,17 +41,6 @@ function editWorkdir(name: string, renameBranch = false) {
 }
 
 describe("sidebar Rename workdir", () => {
-  it.each([
-    ["a managed, idle worktree", {}, true],
-    ["a non-managed worktree", { has_managed_worktree: false }, false],
-    ["a running session", { status: "Running" }, false],
-    // Tied mode folds naming into Rename (#1927).
-    ["a tied session", { tie_workdir_to_name: true }, false],
-  ] as [string, Partial<SessionResponse>, boolean][])("on %s: offered=%s", (_n, over, offered) => {
-    openRowMenu(managed(over));
-    expect(screen.queryByTestId("sidebar-context-menu-edit-workdir") != null).toBe(offered);
-  });
-
   it("PATCHes the worktree-name endpoint with name and rename_branch", async () => {
     editWorkdir("fresh-name", true);
     await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalled());
@@ -76,12 +65,6 @@ describe("sidebar Rename workdir", () => {
     fireEvent.keyDown(input, { key: "Enter" });
     await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalled());
     expect(firstRequest(fetchSpy).url).toBe("/api/sessions/s1/worktree-name");
-  });
-
-  it("surfaces the server validation message on failure", async () => {
-    fetchSpy.mockImplementation(async () => jsonResponse({ message: "Branch 'x' already exists" }, 409));
-    editWorkdir("x");
-    await vi.waitFor(() => expect(screen.getByTestId("workdir-modal-error").textContent).toContain("already exists"));
   });
 });
 

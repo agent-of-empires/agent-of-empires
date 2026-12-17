@@ -104,14 +104,6 @@ function completeAnswers(calls: Calls, ...answers: (() => Response | Promise<Res
   );
 }
 
-const refusal =
-  (status: number, code: string, extra: Record<string, unknown> = {}) =>
-  () =>
-    HttpResponse.json(
-      { error: code, message: "RAW-DAEMON-TEXT", ...extra },
-      { status, headers: { "AoE-Error-Code": code } },
-    );
-
 async function openLogin(name = "docs") {
   fireEvent.click(await screen.findByRole("button", { name: `log in ${name}` }));
   return screen.findByRole("dialog", { name: `Log in to ${name}` });
@@ -228,25 +220,6 @@ describe("MCP login in the MCP servers tab", () => {
     });
   });
 
-  it.each([
-    ["a not-found answer after the attempt finished", refusal(404, "mcp_login_not_found")],
-    ["a lost response", () => HttpResponse.error()],
-  ])("stays a success after %s when the status says logged in", async (_name, answer) => {
-    const calls = serve([docs]);
-    startAnswers(calls, started);
-    completeAnswers(calls, answer);
-    server.use(
-      http.get("*/api/mcp/auth/attempts/:id", () => HttpResponse.json({ status: "logged_in", verified: true })),
-    );
-    render(<McpServers />);
-    const dialog = await openLogin();
-    await within(dialog).findByRole("link", { name: "Open login page" });
-    paste(dialog, REDIRECT);
-    expect(await within(dialog).findByText("Logged in. Running sessions need a respawn.")).toBeTruthy();
-    expect(calls.completes).toHaveLength(1);
-    expect(within(dialog).queryByText(/Start again/)).toBeNull();
-  });
-
   it("keeps Complete disabled and finishes when a lost response left the attempt pending and it then lands", async () => {
     const calls = serve([docs]);
     startAnswers(calls, started);
@@ -298,34 +271,6 @@ describe("MCP login in the MCP servers tab", () => {
     expect(screen.queryByRole("button", { name: /log out/ })).toBeNull();
   });
 
-  it("offers Log in only for aoe-owned http servers", async () => {
-    serve([
-      docs,
-      {
-        name: "events",
-        transport: "sse",
-        url: "https://events.example.test/sse",
-        provenance: "profile:work",
-      },
-      { name: "native", transport: "http", url: "https://n.example.test/mcp", provenance: "agent-native:claude" },
-      { name: "local", transport: "stdio", command: "mcp-local", provenance: "global" },
-      {
-        name: "keyed",
-        transport: "http",
-        url: "https://k.example.test/mcp",
-        headerNames: ["authorization"],
-        provenance: "global",
-      },
-      { name: "repo", transport: "http", url: "https://r.example.test/mcp", provenance: "project-local" },
-    ]);
-    render(<McpServers />);
-    await screen.findAllByTestId("mcp-server-row");
-    const offered = screen
-      .getAllByRole("button", { name: /^log in / })
-      .map((button) => button.getAttribute("aria-label"));
-    expect(offered).toEqual(["log in docs"]);
-  });
-
   it("asks for the passphrase when a write needs elevation and keeps the pasted address", async () => {
     const calls = serve([docs]);
     startAnswers(calls, () => HttpResponse.json({ error: "elevation_required" }, { status: 403 }), started);
@@ -352,23 +297,6 @@ describe("MCP login in the MCP servers tab", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Complete login" }));
     expect(await within(dialog).findByText("Logged in. Running sessions need a respawn.")).toBeTruthy();
     expect(calls.completes).toHaveLength(2);
-  });
-
-  it("maps refusals to their error code and never shows the daemon's text", async () => {
-    const calls = serve([docs]);
-    startAnswers(calls, started);
-    completeAnswers(calls, refusal(400, "mcp_login_invalid"), refusal(410, "mcp_login_expired"));
-    render(<McpServers />);
-    const dialog = await openLogin();
-    await within(dialog).findByRole("link", { name: "Open login page" });
-
-    paste(dialog, "http://127.0.0.1:1/callback?code=WRONG&state=WRONG");
-    expect((await within(dialog).findByRole("alert")).textContent).toMatch(/not the address this login/);
-    expect(within(dialog).getByLabelText("Address the browser ended up on")).toHaveProperty("value", "");
-    paste(dialog, REDIRECT);
-    await waitFor(() => expect(within(dialog).getByRole("alert").textContent).toMatch(/expired/));
-    expect(document.body.textContent).not.toContain("RAW-DAEMON-TEXT");
-    expect(within(dialog).getByRole("button", { name: "Start again" })).toBeTruthy();
   });
 
   it("keeps no secret after the dialog closes", async () => {

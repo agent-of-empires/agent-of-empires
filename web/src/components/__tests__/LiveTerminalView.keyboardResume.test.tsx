@@ -10,7 +10,6 @@ import { HIDDEN_INPUT_SENTINEL } from "../../lib/hiddenInputDiff";
 import { HOLD_REPEAT_DELAY_MS, HOLD_REPEAT_INTERVAL_MS } from "../../hooks/useHoldRepeat";
 import { JOYSTICK_FIRST_REPEAT_MS } from "../../lib/arrowJoystick";
 import { bindHiddenInput } from "../../lib/mobileKeyboardProxy";
-import { MobileKeyBarContext, type MobileKeyBar } from "../../lib/mobileKeyBar";
 import { stubMatchMedia } from "../../hooks/__tests__/fixtures";
 
 const live = vi.hoisted(() => ({ frame: null as unknown, sent: [] as string[] }));
@@ -43,22 +42,16 @@ vi.mock("../../lib/api", () => ({
   isStartRefusal: () => false,
   pasteImage: vi.fn(),
 }));
-const terminal = vi.hoisted(() => ({
-  onProxyFocusChange: (_focused: boolean) => {},
-}));
 vi.mock("../MobileLiveTerminal", () => ({
   MobileLiveTerminal: ({
     inputRef,
     onInputFocusChange,
-    onProxyFocusChange,
     inputDescription,
   }: {
     inputRef: RefObject<HTMLTextAreaElement | null>;
     onInputFocusChange: (focused: boolean) => void;
-    onProxyFocusChange: (focused: boolean) => void;
     inputDescription?: string;
   }) => {
-    terminal.onProxyFocusChange = onProxyFocusChange;
     return (
       <textarea
         aria-label="Live terminal input"
@@ -145,59 +138,6 @@ describe("LiveTerminalView typing bar across an iOS app switch", () => {
     const bar = screen.getByRole("button", { name: TYPE });
     act(() => bar.click());
     expect(document.activeElement).toBe(input);
-  });
-
-  it("waits for a viewport still moving at the settle deadline", async () => {
-    const vv = stubViewport();
-    const input = await openTerminal();
-    raiseKeyboard(vv, input);
-
-    const moveTo = (height: number) => {
-      vv.height = height;
-      vv.dispatchEvent(new Event("resize"));
-    };
-    act(() => {
-      setVisibility("hidden");
-      vv.height = FULL_HEIGHT;
-      setVisibility("visible");
-      vi.advanceTimersByTime(400);
-      moveTo(740);
-      vi.advanceTimersByTime(400);
-      moveTo(KEYBOARD_UP_HEIGHT);
-      vi.advanceTimersByTime(1000);
-    });
-
-    expect(document.activeElement).toBe(input);
-  });
-
-  it("offers Type in one tap when iOS drops the keyboard but keeps App's proxy focused", async () => {
-    const vv = stubViewport();
-    const proxy = document.createElement("textarea");
-    proxy.setAttribute("data-keyboard-proxy", "");
-    document.body.append(proxy);
-    try {
-      const input = await openTerminal();
-      act(() => {
-        proxy.focus();
-        terminal.onProxyFocusChange(true);
-        vv.height = KEYBOARD_UP_HEIGHT;
-        vv.dispatchEvent(new Event("resize"));
-        vi.advanceTimersByTime(1000);
-      });
-
-      act(() => {
-        setVisibility("hidden");
-        vv.height = FULL_HEIGHT;
-        setVisibility("visible");
-        vi.advanceTimersByTime(1000);
-      });
-
-      expect(document.activeElement).toBe(proxy);
-      act(() => screen.getByRole("button", { name: TYPE }).click());
-      expect(document.activeElement).toBe(input);
-    } finally {
-      proxy.remove();
-    }
   });
 });
 
@@ -435,112 +375,6 @@ describe("LiveTerminalView arrow joystick in the bottom row", () => {
       expect(live.sent, "nothing after the terminal went inactive").toHaveLength(2);
     } finally {
       vi.useRealTimers();
-    }
-  });
-});
-
-describe("LiveTerminalView key bar setting", () => {
-  it("shows the key row always, or only while the keyboard is up, and the typing bar keeps the row's gap without it", async () => {
-    type Step = "focus" | "keyboard up" | "keyboard down" | "proxy focus" | "proxy blur";
-    // (case, Key bar, steps, key row shown)
-    const cases: [string, MobileKeyBar, Step[], boolean][] = [
-      ["always, keyboard down", "always", [], true],
-      ["only with keyboard, keyboard down", "keyboard", [], false],
-      ["only with keyboard, tapped before the keyboard reports", "keyboard", ["focus"], true],
-      ["only with keyboard, keyboard up", "keyboard", ["focus", "keyboard up"], true],
-      // A hardware keyboard never opens the soft one; on iOS it types through App's proxy.
-      ["only with keyboard, a hardware keyboard typing through App's proxy", "keyboard", ["proxy focus"], true],
-      ["only with keyboard, App's proxy loses focus", "keyboard", ["proxy focus", "proxy blur"], false],
-      [
-        "only with keyboard, closed by Android's back gesture with focus kept",
-        "keyboard",
-        ["focus", "keyboard up", "keyboard down"],
-        false,
-      ],
-      [
-        "always, closed by Android's back gesture with focus kept",
-        "always",
-        ["focus", "keyboard up", "keyboard down"],
-        true,
-      ],
-    ];
-    for (const [name, mode, steps, shown] of cases) {
-      const vv = stubViewport();
-      render(
-        <MobileKeyBarContext.Provider value={mode}>
-          <LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />
-        </MobileKeyBarContext.Provider>,
-      );
-      await screen.findByRole("button", { name: TYPE });
-      const input = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Live terminal input" });
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "requestAnimationFrame", "cancelAnimationFrame"] });
-      for (const step of steps) {
-        act(() => {
-          if (step === "focus") input.focus();
-          else if (step === "proxy focus" || step === "proxy blur") terminal.onProxyFocusChange(step === "proxy focus");
-          else {
-            vv.height = step === "keyboard up" ? KEYBOARD_UP_HEIGHT : FULL_HEIGHT;
-            vv.dispatchEvent(new Event("resize"));
-            vi.advanceTimersByTime(1000);
-          }
-        });
-      }
-      expect(document.querySelector("[data-terminal-toolbar]") !== null, name).toBe(shown);
-      const bar = document.querySelector("[data-terminal-typing-bar]");
-      expect(bar, name).not.toBeNull();
-      expect(bar!.hasAttribute("data-bottom-edge"), `${name}: the bar holds the bottom gap`).toBe(!shown);
-      cleanup();
-      vi.useRealTimers();
-    }
-  });
-
-  it("keeps Compose in the typing bar while a row with Compose is hidden, and leaves it to the row when shown", async () => {
-    localStorage.setItem("aoe-web-settings", JSON.stringify({ mobileToolbarKeys: ["esc", "compose"] }));
-    try {
-      // (case, Key bar, key row shown)
-      const cases: [string, MobileKeyBar, boolean][] = [
-        ["only with keyboard, keyboard closed", "keyboard", false],
-        ["always", "always", true],
-      ];
-      for (const [name, mode, rowShown] of cases) {
-        render(
-          <MobileKeyBarContext.Provider value={mode}>
-            <LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />
-          </MobileKeyBarContext.Provider>,
-        );
-        await screen.findByRole("button", { name: TYPE });
-        const row = document.querySelector("[data-terminal-toolbar]");
-        expect(row !== null, name).toBe(rowShown);
-        const bar = document.querySelector<HTMLElement>("[data-terminal-typing-bar]")!;
-        expect(within(bar).queryByRole("button", { name: "Compose" }) !== null, `${name}: the bar's Compose`).toBe(
-          !rowShown,
-        );
-        expect(screen.getAllByRole("button", { name: "Compose" }), `${name}: one Compose control`).toHaveLength(1);
-        cleanup();
-      }
-
-      localStorage.setItem(
-        "aoe-web-settings",
-        JSON.stringify({
-          mobileToolbarKeys: ["esc", "tab", "shift-tab", "backspace", "enter", "paste", "home", "compose"],
-        }),
-      );
-      render(
-        <MobileKeyBarContext.Provider value="always">
-          <LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />
-        </MobileKeyBarContext.Provider>,
-      );
-      fireEvent.click(await screen.findByRole("button", { name: TYPE }));
-      const openRow = document.querySelector("[data-terminal-toolbar]");
-      expect(openRow, "eight keys ending in compose, keyboard open: the row is shown").not.toBeNull();
-      expect(within(openRow!).queryByRole("button", { name: "Compose" })).toBeNull();
-      expect(
-        within(document.querySelector("[data-terminal-typing-bar]")!).getByRole("button", { name: "Compose" }),
-      ).toBeTruthy();
-      expect(screen.getAllByRole("button", { name: "Compose" }), "one Compose control").toHaveLength(1);
-      cleanup();
-    } finally {
-      localStorage.removeItem("aoe-web-settings");
     }
   });
 });

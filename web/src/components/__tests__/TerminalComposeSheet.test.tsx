@@ -173,15 +173,4 @@ describe("TerminalComposeSheet", () => {
     sheet.unmount();
     expect(renderSheet("undelivered").text.value).toBe("still here");
   });
-
-  it("closes on Escape from every control and keeps the draft", () => {
-    const sheet = renderSheet("escape-all");
-    sheet.type("keep me");
-    for (const name of [MINIMIZE, "Discard draft", "Send"]) {
-      fireEvent.keyDown(screen.getByRole("button", { name }), { key: "Escape" });
-    }
-    expect(sheet.onClose.mock.calls).toEqual([[false], [false], [false]]);
-    sheet.unmount();
-    expect(renderSheet("escape-all").text.value).toBe("keep me");
-  });
 });

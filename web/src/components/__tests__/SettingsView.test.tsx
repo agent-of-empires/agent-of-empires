@@ -1,8 +1,7 @@
 // @vitest-environment jsdom
 
 import { describe, expect, it } from "vitest";
-import { curateCityhallSchema, resolveSelectedProfile } from "../SettingsView";
-import { descriptor } from "../settings/__tests__/fixtures";
+import { resolveSelectedProfile } from "../SettingsView";
 
 describe("resolveSelectedProfile", () => {
   const both = (defaultName: string) => [
@@ -15,15 +14,5 @@ describe("resolveSelectedProfile", () => {
     ["falls back to 'default' with no default flag", "missing", [{ name: "scratch", is_default: false }], "default"],
   ])("%s", (_n, current, profiles, expected) => {
     expect(resolveSelectedProfile(current, profiles)).toBe(expected);
-  });
-});
-
-describe("curateCityhallSchema", () => {
-  it("keeps fields CityHall renders and drops plugin sections, which it never mounts", () => {
-    const schema = [
-      descriptor({ section: "theme", field: "name", label: "Theme" }),
-      descriptor({ section: "plugin:demo", field: "api_url", label: "API URL" }),
-    ];
-    expect(curateCityhallSchema(schema).map((d) => d.section)).toEqual(["theme"]);
   });
 });

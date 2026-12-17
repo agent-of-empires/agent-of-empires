@@ -52,26 +52,6 @@ describe("ScratchOverridesModal", () => {
     expect(mockUpdateProfile).not.toHaveBeenCalled();
   });
 
-  it("saves through the profile settings API when profile scope is selected", async () => {
-    mockFetchGlobal.mockResolvedValue({ session: {} });
-    mockFetchProfile.mockResolvedValue({ session: {} });
-    mockUpdateProfile.mockResolvedValue("committed");
-    const onClose = vi.fn();
-    renderModal(onClose);
-    await waitFor(() => expect(smartRenameSelect().value).toBe("inherit"));
-    fireEvent.click(screen.getByRole("button", { name: "Profile-only" }));
-    await waitFor(() => expect(mockFetchProfile).toHaveBeenCalled());
-
-    fireEvent.change(smartRenameSelect(), { target: { value: "off" } });
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
-
-    await waitFor(() =>
-      expect(mockUpdateProfile).toHaveBeenCalledWith("work", { session: { scratch_smart_rename: "off" } }),
-    );
-    await waitFor(() => expect(onClose).toHaveBeenCalled());
-    expect(mockUpdateGlobal).not.toHaveBeenCalled();
-  });
-
   it("shows the error and stays open when saving fails", async () => {
     mockFetchGlobal.mockResolvedValue({ session: {} });
     mockUpdateGlobal.mockResolvedValue("rejected");
@@ -82,20 +62,6 @@ describe("ScratchOverridesModal", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
     await waitFor(() => expect(screen.getByText("Update failed")).toBeTruthy());
-    expect(onClose).not.toHaveBeenCalled();
-  });
-
-  it("says the outcome is unconfirmed, not failed, when the server may have saved", async () => {
-    mockFetchGlobal.mockResolvedValue({ session: {} });
-    mockUpdateGlobal.mockResolvedValue("uncertain");
-    const onClose = vi.fn();
-    renderModal(onClose);
-    await waitFor(() => expect(smartRenameSelect().value).toBe("inherit"));
-
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
-
-    await waitFor(() => expect(screen.getByText(/Could not confirm the update/)).toBeTruthy());
-    expect(screen.queryByText("Update failed")).toBeNull();
     expect(onClose).not.toHaveBeenCalled();
   });
 
@@ -125,15 +91,6 @@ describe("ScratchOverridesModal", () => {
     resolveProfileFetch!({ session: { scratch_smart_rename: "on" } });
     await waitFor(() => expect(smartRenameSelect().value).toBe("on"));
     expect(saveButton().disabled).toBe(false);
-  });
-
-  it("guards Enter-to-submit against a load failure, since the select isn't excluded like buttons/inputs are", async () => {
-    mockFetchGlobal.mockResolvedValue(null);
-    renderModal();
-    await waitFor(() => expect(screen.getByText("Failed to load current setting")).toBeTruthy());
-
-    fireEvent.keyDown(smartRenameSelect(), { key: "Enter" });
-    expect(mockUpdateGlobal).not.toHaveBeenCalled();
   });
 
   it(

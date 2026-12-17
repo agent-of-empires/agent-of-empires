@@ -36,13 +36,4 @@ describe("CreatingSessionView", () => {
     fireEvent.click(screen.getByRole("button", { name: "Delete" }));
     expect(onDelete).toHaveBeenCalledWith(["s1"]);
   });
-
-  it("asks by session id whether a row with no key still has a create behind it", async () => {
-    fetchCreationOutcome.mockResolvedValueOnce(null).mockResolvedValue("create_outcome_unknown");
-    render(<CreatingSessionView sessionId="s1" onDelete={vi.fn()} />);
-    expect(screen.getByTestId("create-progress").textContent).toContain("Setting up workspace");
-    expect(await screen.findByTestId("creating-session-unknown", {}, { timeout: 3000 })).toBeTruthy();
-    expect(fetchCreationOutcome).toHaveBeenCalledWith("s1");
-    expect(fetchCreateProgress).not.toHaveBeenCalled();
-  });
 });

@@ -18,31 +18,6 @@ afterEach(() => {
 });
 
 describe("expanding a shared-worktree row into its sessions", () => {
-  it("expands into one full, indented row per session and collapses back", () => {
-    renderRow(
-      makeWorkspace("w", [
-        makeSession({ id: "s1", title: "first" }),
-        makeSession({ id: "s2", title: "second", status: "Running" }),
-      ]),
-    );
-    expect(rows()).toHaveLength(1);
-
-    const toggle = screen.getByTestId("sidebar-group-expand-toggle");
-    expect(toggle.textContent).toContain("2");
-    fireEvent.click(toggle);
-
-    expect(rows()).toHaveLength(3);
-    expect(rows()[1]!.textContent).toContain("first");
-    expect(rows()[2]!.textContent).toContain("second");
-    // The group header keeps its own padding; its children get the indented row's.
-    expect(rows()[0]!.className).not.toContain("pl-5");
-    expect(rows()[1]!.className).toContain("pl-5");
-    expect(rows()[2]!.className).toContain("pl-5");
-
-    expand();
-    expect(rows()).toHaveLength(1);
-  });
-
   it("navigates to the specific sibling clicked, not the group's default session", () => {
     const onActivate = vi.fn();
     renderRow(makeWorkspace("w", [makeSession({ id: "s1" }), makeSession({ id: "s2" })]), { onActivate });

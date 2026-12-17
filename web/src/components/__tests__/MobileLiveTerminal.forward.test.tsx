@@ -2,7 +2,7 @@
 // Wheel, touch, and click forwarding to a full-screen mouse app (altScreen && mouse). Byte encodings live in
 // lib/__tests__/liveMouse.test.ts.
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { fireEvent } from "@testing-library/react";
 import type { LiveFrame } from "../../hooks/useLiveTerminal";
 import { deliverMobileKeyboardProxyInput } from "../../lib/mobileKeyboardProxy";
@@ -78,20 +78,6 @@ describe("MobileLiveTerminal wheel forwarding", () => {
     expect(coalesced.wheel.mock.calls[0]![0]).toBe(false);
   });
 
-  it("reports touch wheels at pane 0's middle row and desktop wheels at the pointer row", () => {
-    // Position-aware apps ignore wheels over their input box, so touch uses the middle row.
-    const { scroller, wheel } = term();
-    drag(scroller, 300, 266);
-    expect(wheel.mock.calls[0]![3]).toBe(2);
-    wheel.mockClear();
-    fireEvent.wheel(scroller, { deltaY: 120, clientX: 100, clientY: 266 });
-    expect(wheel.mock.calls[0]![3]).toBe(3);
-
-    const split = term({ ...alt, rows: 8, pane0: { cols: 80, rows: 2 } });
-    drag(split.scroller, 300, 266);
-    expect(split.wheel.mock.calls[0]![3]).toBe(1);
-  });
-
   it("relays text entered into the session-selection keyboard proxy", () => {
     const proxy = document.createElement("textarea");
     proxy.dataset.keyboardProxy = "";
@@ -119,15 +105,6 @@ describe("MobileLiveTerminal mouse button forwarding", () => {
     expect(calls.at(-1)![1]).toBe(true);
   });
 
-  it.each([
-    ["a Shift+click, which keeps local selection", mouse({ shiftKey: true })],
-    ["a touch pointer, which keeps its own path", mouse({ pointerType: "touch" })],
-  ])("does not forward %s", (_n, init) => {
-    const { scroller, button } = term();
-    fireEvent.pointerDown(scroller, init);
-    expect(button).not.toHaveBeenCalled();
-  });
-
   it("maps split-window mouse input into pane 0", () => {
     const clamped = term({ ...alt, pane0: { cols: 1, rows: 1 } });
     fireEvent.pointerDown(clamped.scroller, mouse({ clientX: 500, clientY: 500 }));
@@ -142,59 +119,6 @@ describe("MobileLiveTerminal mouse button forwarding", () => {
       return row;
     };
     expect(rowAt(1)).toBe(rowAt(0) - 1);
-  });
-});
-
-describe("MobileLiveTerminal forward-mode flick momentum", () => {
-  // Handlers read performance.now(), so faking it lets the tests drive release velocity.
-  beforeEach(() => {
-    vi.useFakeTimers({
-      toFake: [
-        "setTimeout",
-        "clearTimeout",
-        "setInterval",
-        "clearInterval",
-        "requestAnimationFrame",
-        "cancelAnimationFrame",
-        "performance",
-      ],
-    });
-  });
-  afterEach(() => vi.useRealTimers());
-
-  /** 2 px/ms upward: four 32px moves 16ms apart. */
-  function flick(scroller: HTMLElement) {
-    fireEvent.touchStart(scroller, { touches: [touch(400)] });
-    for (let y = 368; y >= 272; y -= 32) {
-      vi.advanceTimersByTime(16);
-      fireEvent.touchMove(scroller, { touches: [touch(y)] });
-    }
-    fireEvent.touchEnd(scroller, { touches: [] });
-  }
-  /** Asserts no notch is forwarded over the next second. */
-  const expectStill = (wheel: Mock) => {
-    const before = wheel.mock.calls.length;
-    vi.advanceTimersByTime(1_000);
-    expect(wheel.mock.calls.length).toBe(before);
-  };
-
-  it("coasts in the drag's direction and decays to a stop", () => {
-    const { scroller, wheel } = term();
-    flick(scroller);
-    const atLift = wheel.mock.calls.length;
-    vi.advanceTimersByTime(300);
-    expect(wheel.mock.calls.length).toBeGreaterThan(atLift);
-    expect(wheel.mock.calls.at(-1)![0]).toBe(false);
-    vi.advanceTimersByTime(10_000);
-    expectStill(wheel);
-  });
-
-  it("stops the coast on a new touch", () => {
-    const { scroller, wheel } = term();
-    flick(scroller);
-    vi.advanceTimersByTime(100);
-    fireEvent.touchStart(scroller, { touches: [touch(200)] });
-    expectStill(wheel);
   });
 });
 

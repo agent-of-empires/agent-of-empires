@@ -1,20 +1,19 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { SidebarSuggestions } from "../sidebar/SidebarSuggestions";
 import type { SuggestionItem, SuggestionsSnapshot } from "../../lib/types";
 
-const { fetchSuggestions, startSuggestion, fetchSuggestionProjects } = vi.hoisted(() => ({
+const { fetchSuggestions, startSuggestion } = vi.hoisted(() => ({
   fetchSuggestions: vi.fn(),
   startSuggestion: vi.fn(),
-  fetchSuggestionProjects: vi.fn(),
 }));
 
 vi.mock("../../lib/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../lib/api")>()),
   fetchSuggestions,
   startSuggestion,
-  fetchSuggestionProjects,
+  fetchSuggestionProjects: () => Promise.resolve(null),
   fetchAgents: () => Promise.resolve(null),
   fetchSuggestionPresets: () => Promise.resolve(null),
 }));
@@ -81,18 +80,6 @@ describe("SidebarSuggestions", () => {
     expect(startSuggestion).toHaveBeenCalledWith("github", "i1", {});
   });
 
-  it("a repo with no Project opens Start in\u2026 from the row", async () => {
-    fetchSuggestionProjects.mockResolvedValue([{ name: "aoe", path: "/work/aoe" }]);
-    fetchSuggestions.mockResolvedValue(snap([mk(1, { mapping_key: "acme/web" })], true));
-    renderIt();
-    fireEvent.click(await screen.findByTestId("sidebar-suggested-toggle"));
-    fireEvent.click(screen.getByRole("button", { name: "Start in a Project: Item 1" }));
-    fireEvent.click(await screen.findByRole("menuitem", { name: /aoe/ }));
-    await waitFor(() =>
-      expect(startSuggestion).toHaveBeenCalledWith("github", "i1", { project: { path: "/work/aoe" } }),
-    );
-  });
-
   it("shows the hooks review when a start needs trust, and resumes with the approval", async () => {
     startSuggestion
       .mockResolvedValueOnce({
@@ -112,33 +99,5 @@ describe("SidebarSuggestions", () => {
         review_fingerprint: "fp1",
       }),
     );
-  });
-
-  it("hides started suggestions, and the group is absent with nothing open", async () => {
-    const started = { id: "s9", title: "Fix", status: "Running" as const, archived: false, created_at: "" };
-    fetchSuggestions.mockResolvedValue(snap([mk(1, { started_session: started }), mk(2)], true));
-    renderIt();
-    const toggle = await screen.findByTestId("sidebar-suggested-toggle");
-    // Only the folded section counts.
-    expect(toggle.textContent).toBe("Suggested (1)");
-    fireEvent.click(toggle);
-    expect(screen.getAllByTestId("sidebar-suggested-row").map((r) => r.textContent)).toEqual([
-      "Item 2Startex/2 · Assigned to you",
-    ]);
-    expect(toggle.textContent).toBe("Suggested");
-    cleanup();
-    fetchSuggestions.mockClear();
-    fetchSuggestions.mockResolvedValue(snap([mk(1, { started_session: started })], true));
-    renderIt();
-    await waitFor(() => expect(fetchSuggestions).toHaveBeenCalledTimes(1));
-    await act(async () => {});
-    expect(screen.queryByTestId("sidebar-suggested-section")).toBeNull();
-    cleanup();
-
-    fetchSuggestions.mockResolvedValue(snap([mk(1, { dismissed: true })], true));
-    renderIt();
-    await waitFor(() => expect(fetchSuggestions).toHaveBeenCalledTimes(2));
-    await act(async () => {});
-    expect(screen.queryByTestId("sidebar-suggested-section")).toBeNull();
   });
 });

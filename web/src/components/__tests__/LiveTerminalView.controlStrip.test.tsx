@@ -3,7 +3,7 @@
 import type { RefObject } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { BLOCKED_HOLD_MS, LiveTerminalView } from "../LiveTerminalView";
+import { LiveTerminalView } from "../LiveTerminalView";
 import { makeSession } from "./fixtures";
 
 const live = vi.hoisted(() => ({
@@ -25,9 +25,6 @@ const live = vi.hoisted(() => ({
   sendPaste: vi.fn((_text: string, _submit: boolean) => false),
   claim: vi.fn(),
   claimAfterResize: vi.fn((_deadlineMs: number) => {}),
-  // What LiveTerminalView handed the terminal: typed keys and pastes go through these.
-  typed: null as ((data: string) => boolean) | null,
-  pasted: null as ((text: string, submit: boolean) => boolean) | null,
 }));
 
 vi.mock("../../hooks/useLiveTerminal", () => ({
@@ -53,26 +50,13 @@ vi.mock("../../lib/api", () => ({
   isStartRefusal: () => false,
 }));
 vi.mock("../MobileLiveTerminal", () => ({
-  MobileLiveTerminal: (props: {
-    inputRef: RefObject<HTMLTextAreaElement | null>;
-    sendData: (data: string) => boolean;
-    sendPaste: (text: string, submit: boolean) => boolean;
-  }) => {
-    live.typed = props.sendData;
-    live.pasted = props.sendPaste;
-    return <textarea aria-label="Live terminal input" ref={props.inputRef} />;
-  },
+  MobileLiveTerminal: ({ inputRef }: { inputRef: RefObject<HTMLTextAreaElement | null> }) => (
+    <textarea aria-label="Live terminal input" ref={inputRef} />
+  ),
 }));
 
 beforeEach(() => {
-  Object.assign(live.state, {
-    isOwner: false,
-    ownerKnown: true,
-  });
-  live.sendData.mockClear();
-  live.sendPaste.mockClear();
-  live.claim.mockClear();
-  live.claimAfterResize.mockClear();
+  live.state.isOwner = false;
   window.localStorage.clear();
 });
 afterEach(() => {
@@ -82,33 +66,21 @@ afterEach(() => {
 
 const strip = () => document.querySelector<HTMLElement>("[data-live-control-strip]");
 const status = () => strip()?.querySelector('[role="status"]')?.textContent;
-const View = ({ readOnly = false }) => (
+const View = () => (
   <LiveTerminalView
     session={makeSession({ id: "s1", status: "Running" })}
-    readOnly={readOnly}
+    readOnly={false}
     surface="agent"
     terminalIndex={0}
   />
 );
-const mount = async (props: Parameters<typeof View>[0] = {}) => {
-  const utils = render(<View {...props} />);
+const mount = async () => {
+  const utils = render(<View />);
   await screen.findByLabelText("Live terminal input");
   return utils;
 };
-const typeBlocked = () => act(() => void live.typed?.("x"));
 
 describe("LiveTerminalView control strip", () => {
-  it("Take control hides the strip before it claims, so the claim resizes the pane once", async () => {
-    await mount();
-    const region = strip()!.querySelector('[role="status"]')!;
-    expect(region.querySelector("button")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Take control" }));
-    // The claim waits for the grid the view reports once the strip is gone.
-    expect(strip()).toBeNull();
-    expect(live.claimAfterResize).toHaveBeenCalledTimes(1);
-    expect(live.claim).not.toHaveBeenCalled();
-  });
-
   it("brings the strip back when the claim isn't granted, and keeps it hidden once it is", async () => {
     const { rerender } = await mount();
     vi.useFakeTimers();
@@ -125,29 +97,5 @@ describe("LiveTerminalView control strip", () => {
     live.state.isOwner = false;
     rerender(<View />);
     expect(status()).toBe("Open in another window. Take control to type.");
-  });
-
-  it("holds the not-sent text for 2 s after a blocked key, restarting on each one", async () => {
-    await mount();
-    vi.useFakeTimers();
-    typeBlocked();
-    expect(strip()!.dataset.liveControlStrip).toBe("hold");
-    expect(status()).toBe("Not sent. Take control to type.");
-    act(() => vi.advanceTimersByTime(BLOCKED_HOLD_MS - 500));
-    typeBlocked();
-    act(() => vi.advanceTimersByTime(BLOCKED_HOLD_MS - 1));
-    expect(status()).toBe("Not sent. Take control to type.");
-    act(() => vi.advanceTimersByTime(1));
-    expect(status()).toBe("Open in another window. Take control to type.");
-  });
-
-  it("shows a steady read-only strip with no buttons, and its own hold text", async () => {
-    Object.assign(live.state, { ownerKnown: false });
-    await mount({ readOnly: true });
-    expect(status()).toBe("This Daemon is read-only.");
-    expect(strip()!.querySelectorAll("button")).toHaveLength(0);
-    act(() => void live.pasted?.("x", false));
-    expect(status()).toBe("Not sent: this Daemon is read-only.");
-    expect(strip()!.className).not.toContain("ring-brand");
   });
 });

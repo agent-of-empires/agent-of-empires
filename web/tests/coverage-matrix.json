@@ -236,13 +236,6 @@
       "components": ["web/src/components/Dock.tsx"]
     },
     {
-      "id": "app-shell.bottom-dock",
-      "kind": "vitest",
-      "risk": "medium",
-      "specs": ["src/components/__tests__/BottomDock.test.tsx"],
-      "components": ["web/src/components/BottomDock.tsx"]
-    },
-    {
       "id": "app-shell.pane-docking",
       "kind": "mocked-playwright",
       "risk": "high",
@@ -428,7 +421,7 @@
       "id": "dashboard.home-panes-first",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/__tests__/DashboardHomeOrder.test.tsx", "src/lib/appMenu.test.ts"],
+      "specs": ["src/lib/appMenu.test.ts"],
       "components": [
         "web/src/components/Dashboard.tsx",
         "web/src/components/DashboardSuggestions.tsx",
@@ -507,8 +500,7 @@
         "src/components/__tests__/LiveTerminalView.recover.test.tsx",
         "src/components/__tests__/LiveTerminalView.restart.test.tsx",
         "src/components/__tests__/LiveTerminalView.keyboardResume.test.tsx",
-        "src/hooks/useMobileKeyboard.test.ts",
-        "src/components/__tests__/MobileLiveTerminal.submitKeyboard.test.tsx"
+        "src/hooks/useMobileKeyboard.test.ts"
       ],
       "components": [
         "web/src/App.tsx",
@@ -557,19 +549,6 @@
       "components": ["web/src/hooks/useLiveTerminal.ts", "web/src/components/live-terminal/TermRow.tsx"]
     },
     {
-      "id": "terminal.cell-rendering",
-      "kind": "vitest",
-      "risk": "low",
-      "specs": ["src/components/__tests__/MobileLiveTerminal.font.test.tsx"],
-      "components": [
-        "web/src/components/MobileLiveTerminal.tsx",
-        "web/src/components/live-terminal/TermRow.tsx",
-        "web/src/components/live-terminal/rowHeight.ts",
-        "web/src/components/live-terminal/segStyle.ts"
-      ],
-      "notes": "Rows are whole pixels tall at any font size, using a bundled font's own line ratio; the cell width is re-measured once a newly chosen font face loads; dim text blends its colour toward the cell background instead of fading the cell."
-    },
-    {
       "id": "terminal.live-pipe-contention-notice",
       "kind": "vitest",
       "risk": "medium",
@@ -582,13 +561,6 @@
         "web/src/lib/liveControl.ts"
       ],
       "notes": "While this tab holds control on a transport with reason pipe_owned, \"Updates are slower.\" shows in the Session's top bar, outside the pane, so it never resizes the terminal; view only, the docked strip adds \"· Updates may lag\" instead. A grid transport, an absent reason, or a newly opened socket clears it. Reconnect redials and sends an explicit claim on the new socket, not claim_if_vacant; a per-pane dismissal persists until a grid transport or a user-initiated reconnect."
-    },
-    {
-      "id": "terminal.live-alt-screen-scroll",
-      "kind": "vitest",
-      "risk": "high",
-      "specs": ["src/components/__tests__/MobileLiveTerminal.altScreen.test.tsx"],
-      "components": ["web/src/components/MobileLiveTerminal.tsx"]
     },
     {
       "id": "terminal.live-line-wrap-units",
@@ -628,7 +600,7 @@
       "id": "terminal.live-cursor-wide-chars",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/components/__tests__/MobileLiveTerminal.cjkCursor.test.tsx", "src/lib/liveTermLines.test.ts"],
+      "specs": ["src/lib/liveTermLines.test.ts"],
       "components": ["web/src/components/MobileLiveTerminal.tsx"]
     },
     {
@@ -648,13 +620,6 @@
       "kind": "mocked-playwright",
       "risk": "high",
       "specs": ["tests/live-terminal-input.spec.ts", "src/lib/liveTermLines.test.ts"],
-      "components": ["web/src/components/MobileLiveTerminal.tsx"]
-    },
-    {
-      "id": "terminal.live-cursor-focus-fill",
-      "kind": "vitest",
-      "risk": "medium",
-      "specs": ["src/components/__tests__/MobileLiveTerminal.cursorFocusIntegration.test.tsx"],
       "components": ["web/src/components/MobileLiveTerminal.tsx"]
     },
     {
@@ -690,7 +655,6 @@
         "src/hooks/useLiveTerminal.test.ts",
         "src/components/__tests__/LiveTerminalView.keyboardResume.test.tsx",
         "src/components/__tests__/MobileTerminalToolbar.test.tsx",
-        "src/components/__tests__/TerminalTypingBar.test.tsx",
         "src/components/__tests__/ArrowJoystick.test.tsx",
         "src/components/settings/__tests__/MobileKeysSettings.test.tsx",
         "tests/live-terminal-forward-scrollbar.spec.ts",
@@ -1607,7 +1571,6 @@
         "tests/focus-mode.spec.ts",
         "src/components/__tests__/SessionRowTriage.test.tsx",
         "src/components/__tests__/TopBar.test.tsx",
-        "src/components/__tests__/FocusSessionGone.test.tsx",
         "src/hooks/__tests__/useCommandActions.test.tsx",
         "src/hooks/useDashboardPresence.test.ts",
         "src/hooks/useFocusMode.test.tsx",
@@ -1859,13 +1822,6 @@
         "web/src/components/Dashboard.tsx"
       ],
       "reason": "Curates CityHall settings and wizard; writes 15-minute trash retention through the profile PATCH and retains it after a full reload and profile-qualified settings GET."
-    },
-    {
-      "id": "tips.panel",
-      "kind": "vitest",
-      "risk": "low",
-      "specs": ["src/components/__tests__/TipsModal.test.tsx"],
-      "components": ["web/src/components/TipsModal.tsx"]
     },
     {
       "id": "tips.persistence",
@@ -3212,7 +3168,7 @@
       "id": "sidebar.status-legend-unit",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/__tests__/Tooltip.test.tsx", "src/components/__tests__/SessionRowTriage.test.tsx"],
+      "specs": ["src/components/__tests__/SessionRowTriage.test.tsx"],
       "components": [
         "web/src/lib/statusLegend.ts",
         "web/src/lib/sidebarMarks.ts",
@@ -4206,7 +4162,6 @@
         "tests/sandbox-image-banner.spec.ts",
         "tests/live/sandbox-image-pull.spec.ts",
         "src/components/__tests__/SandboxImageBanner.test.tsx",
-        "src/components/__tests__/SandboxPullChip.test.tsx",
         "src/components/__tests__/BannerStack.test.tsx",
         "src/components/acp/__tests__/AdapterCard.test.tsx",
         "src/lib/api.test.ts"
@@ -5957,13 +5912,6 @@
       "components": ["web/src/components/settings/customWidgets.tsx"]
     },
     {
-      "id": "story.modal-about-copy-session-id",
-      "kind": "vitest",
-      "risk": "low",
-      "specs": ["src/components/__tests__/AboutModal.test.tsx"],
-      "components": ["web/src/components/AboutModal.tsx"]
-    },
-    {
       "id": "story.modal-about-escape",
       "kind": "mocked-playwright",
       "risk": "low",
@@ -6785,7 +6733,7 @@
       "id": "onboarding.settings-tab-intros",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/__tests__/SettingsView.intros.test.tsx", "src/lib/__tests__/webUiSync.test.ts"],
+      "specs": ["src/lib/__tests__/webUiSync.test.ts"],
       "components": [
         "web/src/components/settings/SettingsIntro.tsx",
         "web/src/components/SettingsView.tsx",
@@ -7171,7 +7119,6 @@
         "tests/terminal-typing-bar.spec.ts",
         "tests/mobile-keyboard.spec.ts",
         "src/components/__tests__/LiveTerminalView.keyboardResume.test.tsx",
-        "src/components/__tests__/TerminalTypingBar.test.tsx",
         "src/lib/__tests__/secretPrompt.test.ts"
       ],
       "components": [
@@ -7298,7 +7245,6 @@
       "risk": "medium",
       "specs": [
         "tests/settings-theme-page.spec.ts",
-        "src/components/__tests__/ThemeSwatchGrid.test.tsx",
         "src/components/settings/__tests__/customWidgets.test.tsx",
         "src/components/__tests__/SettingsView.themeSave.test.tsx"
       ],

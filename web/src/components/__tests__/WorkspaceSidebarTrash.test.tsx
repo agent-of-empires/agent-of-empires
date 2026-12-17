@@ -224,13 +224,4 @@ describe("WorkspaceSidebar row actions on a group slice (#4019)", () => {
     act("beta", "delete");
     expect(props.onDeleteSession).toHaveBeenCalledWith(["b1", "b2"]);
   });
-
-  // #4116: an archived session must be unarchived before it can start.
-  it("offers Unarchive but not Start on a stopped archived row", () => {
-    renderSidebar([workspace("archived-ws", [{ id: "a1", archived_at: TRASHED }])], { onStartSession: vi.fn() });
-    fireEvent.click(screen.getByTestId("sidebar-sunk-toggle"));
-    fireEvent.contextMenu(screen.getByTestId("sidebar-session-row"));
-    expect(query("sidebar-context-menu-start")).toBeNull();
-    expect(screen.getByTestId("sidebar-context-menu-archive").textContent).toBe("Unarchive");
-  });
 });

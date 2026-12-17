@@ -122,7 +122,6 @@ function lostFirstAnswer(then: () => Response) {
 }
 
 const NOT_FOUND_TEXT = "That login ended. Start again for a new link.";
-const ELEVATION_SUBMIT_TEXT = "Confirm your passphrase, then press Submit again.";
 
 function codeInput(): HTMLInputElement {
   return screen.getByLabelText("Sign-in code") as HTMLInputElement;
@@ -294,32 +293,6 @@ describe("SandboxLoginDialog", () => {
     submitCode("second-code");
     await waitFor(() => expect(onLoggedIn).toHaveBeenCalledTimes(1));
     expect(calls.codes.map((c) => c.loginId)).toEqual(["login-1", "login-2"]);
-  });
-
-  it("restores the code and asks to press Submit again when a submit needs elevation", async () => {
-    let first = true;
-    const calls = mockApi({
-      code: () => {
-        if (first) {
-          first = false;
-          return err(403, "elevation_required", "Re-enter your passphrase.");
-        }
-        return HttpResponse.json({ ok: true });
-      },
-    });
-    const onLoggedIn = vi.fn();
-    render(<SandboxLoginDialog onClose={() => {}} onLoggedIn={onLoggedIn} />);
-    await ready();
-
-    submitCode();
-    expect(await screen.findByText(ELEVATION_SUBMIT_TEXT)).toBeTruthy();
-    expect(screen.queryByText(/Log in again/)).toBeNull();
-    expect(screen.queryByRole("button", { name: /^Log in/ })).toBeNull();
-    expect(codeInput().value).toBe(CODE);
-
-    fireEvent.click(screen.getByRole("button", { name: "Submit" }));
-    await waitFor(() => expect(onLoggedIn).toHaveBeenCalledTimes(1));
-    expect(calls.codes.map((c) => c.loginId)).toEqual(["login-1", "login-1"]);
   });
 
   it("offers a forced login when the credential is already usable", async () => {

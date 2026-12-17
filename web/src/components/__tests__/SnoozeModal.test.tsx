@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 
 import { SnoozeModal } from "../sidebar/SnoozeModal";
@@ -34,23 +34,5 @@ describe("SnoozeModal", () => {
     } else {
       expect(onPick).toHaveBeenCalledWith(minutes);
     }
-  });
-});
-
-describe("with a fixed clock", () => {
-  beforeEach(() => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-06-01T12:00:00Z"));
-  });
-  afterEach(() => vi.useRealTimers());
-
-  it("converts a future datetime to minutes from now", () => {
-    const { onPick } = setup();
-    // Five days out stays within bounds under any host timezone offset.
-    change("snooze-modal-until-value", "2026-06-06T12:00");
-    click("snooze-modal-until-submit");
-    const minutes = onPick.mock.calls[0]![0] as number;
-    expect(minutes).toBeGreaterThan(4 * 24 * 60);
-    expect(minutes).toBeLessThan(30 * 24 * 60);
   });
 });

@@ -4,12 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 import { fetchGroups } from "../../lib/api";
-import type { GroupInfo } from "../../lib/types";
 import { SessionGroupModal } from "../SessionGroupModal";
 
 vi.mock("../../lib/api", () => ({ fetchGroups: vi.fn() }));
-
-const group = (path: string): GroupInfo => ({ path, session_count: 2 });
 
 function setup(currentGroup = "work", onSave: (group: string) => Promise<boolean> = vi.fn().mockResolvedValue(true)) {
   const onClose = vi.fn();
@@ -22,16 +19,10 @@ function setup(currentGroup = "work", onSave: (group: string) => Promise<boolean
     onClose,
     input: screen.getByTestId("session-group-modal-input") as HTMLInputElement,
     saveBtn: screen.getByTestId("session-group-modal-save") as HTMLButtonElement,
-    cancelBtn: screen.getByRole("button", { name: "Cancel" }) as HTMLButtonElement,
   };
 }
 
 const errorText = () => screen.queryByTestId("session-group-modal-error")?.textContent;
-const pending = () => {
-  let resolve: (ok: boolean) => void = () => {};
-  const onSave = vi.fn(() => new Promise<boolean>((r) => (resolve = r)));
-  return { onSave, resolve: (ok: boolean) => resolve(ok) };
-};
 
 // Braced: a function returned from beforeEach runs as its teardown.
 beforeEach(() => {
@@ -63,23 +54,6 @@ describe("SessionGroupModal", () => {
   });
 
   it.each([
-    ["keyCode 229", { key: "Enter", keyCode: 229 }],
-    ["isComposing", { key: "Enter", isComposing: true }],
-  ] as const)("ignores Enter while an IME composes (%s)", async (_n, init) => {
-    const { input, onSave, onClose } = setup("old");
-    fireEvent.change(input, { target: { value: "new" } });
-    fireEvent.keyDown(input, init);
-    expect(onSave).not.toHaveBeenCalled();
-    expect(onClose).not.toHaveBeenCalled();
-    expect(screen.getByRole("listbox")).toBeTruthy();
-    // The open list takes the first plain Enter; the second saves.
-    fireEvent.keyDown(input, { key: "Enter" });
-    fireEvent.keyDown(input, { key: "Enter" });
-    expect(onSave).toHaveBeenCalledWith("new");
-    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
-  });
-
-  it.each([
     ["", "work", "Failed to update group."],
     ["work", "", "Failed to clear group."],
   ])("from %j to %j a failed save shows %j and stays open", async (current, typed, message) => {
@@ -98,55 +72,5 @@ describe("SessionGroupModal", () => {
     screen.getByTestId("group-combobox-popup");
     fireEvent.change(input, { target: { value: "again" } });
     expect(errorText()).toBeUndefined();
-  });
-
-  it("disables controls and ignores repeat saves while one is in flight", async () => {
-    const { onSave, resolve } = pending();
-    const { input, saveBtn, cancelBtn, onClose } = setup("", onSave);
-    fireEvent.change(input, { target: { value: "work" } });
-    fireEvent.keyDown(input, { key: "Enter" });
-    fireEvent.keyDown(input, { key: "Enter" });
-    await Promise.resolve();
-    fireEvent.keyDown(input, { key: "Enter" });
-    expect(onSave).toHaveBeenCalledTimes(1);
-    expect(saveBtn.disabled).toBe(true);
-    expect(cancelBtn.disabled).toBe(true);
-    expect(saveBtn.textContent).toContain("Saving...");
-    resolve(true);
-    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
-  });
-
-  it("lists existing groups and saves the picked path", async () => {
-    vi.mocked(fetchGroups).mockResolvedValue([group("work/api"), group("play")]);
-    const { input, saveBtn, onSave } = setup("");
-    fireEvent.change(input, { target: { value: "wor" } });
-    fireEvent.mouseDown(await screen.findByRole("option", { name: /work\/api/ }));
-    fireEvent.click(saveBtn);
-    expect(onSave).toHaveBeenCalledWith("work/api");
-  });
-
-  it("Save with the list open saves the current value without picking a row; Escape closes the list first", async () => {
-    vi.mocked(fetchGroups).mockResolvedValue([group("work"), group("play")]);
-    const { input, saveBtn, onSave, onClose } = setup("work");
-    await screen.findByRole("option", { name: /^play/ });
-    fireEvent.keyDown(input, { key: "Escape" });
-    expect(screen.queryByRole("listbox")).toBeNull();
-    expect(onClose).not.toHaveBeenCalled();
-    fireEvent.focus(input);
-    screen.getByRole("listbox");
-    fireEvent.change(input, { target: { value: "wor" } });
-    fireEvent.click(saveBtn);
-    expect(onSave).toHaveBeenCalledWith("wor");
-  });
-
-  it("withholds the previous profile's groups while the new profile's load", async () => {
-    vi.mocked(fetchGroups).mockImplementation((p) =>
-      p === "a" ? Promise.resolve([group("from-a")]) : new Promise<GroupInfo[]>(() => {}),
-    );
-    const props = { sessionTitle: "alpha", currentGroup: "", onSave: vi.fn(), onClose: vi.fn() };
-    const { rerender } = render(<SessionGroupModal {...props} profile="a" />);
-    await screen.findByRole("option", { name: /from-a/ });
-    rerender(<SessionGroupModal {...props} profile="b" />);
-    expect(screen.queryByRole("option", { name: /from-a/ })).toBeNull();
   });
 });

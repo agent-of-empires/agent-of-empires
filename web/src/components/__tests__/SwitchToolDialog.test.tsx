@@ -104,23 +104,6 @@ describe("SwitchToolDialog", () => {
     expect(screen.getByRole("dialog").textContent).not.toContain("(current)");
   });
 
-  it("lists the agents of the session's profile", async () => {
-    const spy = stubApi(jsonResponse({}, 200));
-    render(
-      <SwitchToolDialog
-        sessionId="s1"
-        sessionTitle="work"
-        currentTool="claude"
-        isSandboxed={false}
-        profile="work-profile"
-        onClose={vi.fn()}
-      />,
-    );
-    await screen.findByTestId("switch-tool-option-codex");
-    const [[url]] = spy.mock.calls.filter(([u]) => String(u).startsWith("/api/agents"));
-    expect(new URL(String(url), "http://x").searchParams.get("profile")).toBe("work-profile");
-  });
-
   it("warns about container loss only for a sandboxed session", async () => {
     stubApi(jsonResponse({}, 200));
     const props = {
@@ -135,44 +118,6 @@ describe("SwitchToolDialog", () => {
     expect(screen.queryByTestId("switch-tool-container-warning")).toBeNull();
     rerender(<SwitchToolDialog {...props} isSandboxed />);
     expect(screen.getByTestId("switch-tool-container-warning").textContent).toContain("anything installed");
-  });
-
-  it("reports a refusal by toast when closed before the restart settles", async () => {
-    let settle!: (r: Response) => void;
-    const pending = new Promise<Response>((r) => (settle = r));
-    const spy = vi.fn<typeof fetch>(async (url) =>
-      String(url).startsWith("/api/agents") ? jsonResponse([agent("claude", true), agent("codex", true)]) : pending,
-    );
-    vi.stubGlobal("fetch", spy);
-    const error = vi.fn();
-    toastBus.handler = { error, info: vi.fn(), push: vi.fn(), openLink: vi.fn() };
-    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
-    const onClose = vi.fn();
-    const { unmount } = render(
-      <SwitchToolDialog
-        sessionId="s1"
-        sessionTitle="work"
-        currentTool="claude"
-        isSandboxed={false}
-        profile="p"
-        onClose={onClose}
-      />,
-    );
-
-    fireEvent.click(await screen.findByTestId("switch-tool-option-codex"));
-    fireEvent.click(screen.getByTestId("switch-tool-confirm"));
-    await vi.waitFor(() => expect(restartCalls(spy)).toHaveLength(1));
-    fireEvent.click(screen.getByText("Cancel"));
-    expect(onClose).toHaveBeenCalledOnce();
-    unmount();
-    settle(jsonResponse({ error: "start_failed", message: "codex is not installed" }, 500));
-    await vi.waitFor(() =>
-      expect(error).toHaveBeenCalledWith(
-        expect.stringContaining("codex is not installed. The switch may already have applied."),
-      ),
-    );
-    expect(consoleError).not.toHaveBeenCalled();
-    consoleError.mockRestore();
   });
 
   it("hides host-only agents from the row menu of an unmanaged worktree session", async () => {

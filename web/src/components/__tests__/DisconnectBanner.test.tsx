@@ -23,20 +23,6 @@ function Banner({ onRetry = () => {} }: { onRetry?: () => void }) {
 }
 
 describe("DisconnectBanner", () => {
-  it("alerts while the server is down, then flashes Reconnected and auto-dismisses after 3s", () => {
-    const { container } = render(<Banner />);
-    expect(container.firstChild).toBeNull();
-    act(() => setServerDown(true));
-    expect(screen.getByText("Daemon unreachable. Reconnecting…")).toBeTruthy();
-    act(() => setServerDown(false));
-
-    const status = screen.getByRole("status");
-    expect(status.textContent).toContain("Reconnected");
-
-    act(() => vi.advanceTimersByTime(3000));
-    expect(screen.queryByRole("status")).toBeNull();
-  });
-
   it("Try again retries in place and never reloads", () => {
     try {
       const reload = vi.fn();

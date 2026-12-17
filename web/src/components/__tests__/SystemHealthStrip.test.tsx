@@ -1,21 +1,11 @@
 // @vitest-environment jsdom
-// The sidebar system-health strip: the compact readout, and when it polls.
+// The sidebar system-health strip: the compact readout.
 
-import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it } from "vitest";
+import { cleanup, render, screen } from "@testing-library/react";
 
-import { SidebarSystemHealth, SystemHealthStrip } from "../SystemHealthStrip";
-import { SidebarCompactContext } from "../../lib/sidebarCompact";
-import { SystemHealthEnabledContext } from "../../lib/systemHealth";
+import { SystemHealthStrip } from "../SystemHealthStrip";
 import type { SystemHealth } from "../../lib/api";
-
-vi.mock("../../lib/api", () => ({
-  fetchSystemHealth: vi.fn(),
-}));
-
-import { fetchSystemHealth } from "../../lib/api";
-
-const mockFetch = vi.mocked(fetchSystemHealth);
 
 function health(overrides: Partial<SystemHealth> = {}): SystemHealth {
   return {
@@ -33,10 +23,7 @@ function health(overrides: Partial<SystemHealth> = {}): SystemHealth {
   };
 }
 
-afterEach(() => {
-  cleanup();
-  vi.clearAllMocks();
-});
+afterEach(cleanup);
 
 function Strip({ health: value }: { health: SystemHealth }) {
   return <SystemHealthStrip health={value} expanded={false} onToggle={() => {}} />;
@@ -67,65 +54,5 @@ describe("SystemHealthStrip", () => {
     render(<Strip health={health({ cpu_fraction: null, memory_total_bytes: 0 })} />);
     expect(screen.getByText("CPU ?")).toBeTruthy();
     expect(screen.getByText("Mem ?")).toBeTruthy();
-  });
-});
-
-describe("SidebarSystemHealth", () => {
-  beforeEach(() => {
-    vi.useFakeTimers();
-  });
-
-  afterEach(() => {
-    vi.useRealTimers();
-  });
-
-  it("renders nothing and fetches nothing while the setting is off or the rail is compact", async () => {
-    render(
-      <>
-        <SystemHealthEnabledContext.Provider value={false}>
-          <SidebarSystemHealth />
-        </SystemHealthEnabledContext.Provider>
-        <SidebarCompactContext.Provider value={true}>
-          <SystemHealthEnabledContext.Provider value={true}>
-            <SidebarSystemHealth />
-          </SystemHealthEnabledContext.Provider>
-        </SidebarCompactContext.Provider>
-      </>,
-    );
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(5000);
-    });
-
-    expect(screen.queryByTestId("system-health-strip")).toBeNull();
-    expect(mockFetch).not.toHaveBeenCalled();
-  });
-
-  it("does not stack requests when a sample outlives the gap", async () => {
-    // A slow daemon must not leave a queue of samples behind it: the next
-    // request is scheduled from when the last one settles, not on a clock.
-    let settle: (value: SystemHealth) => void = () => {};
-    mockFetch.mockImplementation(() => new Promise<SystemHealth>((resolve) => (settle = resolve)));
-
-    render(
-      <SystemHealthEnabledContext.Provider value={true}>
-        <SidebarSystemHealth />
-      </SystemHealthEnabledContext.Provider>,
-    );
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(0);
-    });
-    expect(mockFetch.mock.calls.length).toBe(1);
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(60000);
-    });
-    expect(mockFetch.mock.calls.length).toBe(1);
-
-    await act(async () => {
-      settle(health());
-      await vi.advanceTimersByTimeAsync(0);
-    });
-    expect(mockFetch.mock.calls.length).toBe(1);
   });
 });

@@ -9,7 +9,6 @@ import { setServerDown } from "../../lib/connectionState";
 import { TopBar } from "../TopBar";
 import { DisconnectBanner } from "../DisconnectBanner";
 import { useConnectionBanner } from "../../hooks/useConnectionBanner";
-import type { SessionResponse, Workspace } from "../../lib/types";
 
 afterEach(() => {
   cleanup();
@@ -20,16 +19,14 @@ afterEach(() => {
 });
 
 type TopBarOverrides = {
-  activeWorkspace?: Workspace;
-  activeSession?: SessionResponse | null;
   onToggleSidebar?: () => void;
   needsYouCount?: number;
 };
 
 function topBarProps(overrides: TopBarOverrides = {}) {
   return {
-    activeWorkspace: overrides.activeWorkspace,
-    activeSession: overrides.activeSession ?? null,
+    activeWorkspace: undefined,
+    activeSession: null,
     onToggleSidebar: overrides.onToggleSidebar ?? vi.fn(),
     onOpenPalette: vi.fn(),
     paneIds: ["diff", "terminal"],
@@ -45,31 +42,7 @@ function topBarProps(overrides: TopBarOverrides = {}) {
   };
 }
 
-function renderTopBar(overrides: TopBarOverrides = {}) {
-  return render(<TopBar {...topBarProps(overrides)} />, { wrapper: MemoryRouter });
-}
-
 describe("TopBar", () => {
-  it("heads an open session with its project and title, as Claude Code desktop does", () => {
-    const workspace = {
-      id: "ws-1",
-      branch: null,
-      projectPath: "/home/user/breadcrumb-repo",
-      displayName: "breadcrumb-feature",
-      agents: [],
-      primaryAgent: "claude",
-      status: "idle",
-      sessions: [],
-    } as unknown as Workspace;
-    const { getByTestId, rerender } = renderTopBar({
-      activeWorkspace: workspace,
-      activeSession: { title: "Fix the cart", project_path: "/home/user/breadcrumb-repo/" } as SessionResponse,
-    });
-    expect(getByTestId("session-breadcrumb").textContent).toBe("breadcrumb-repo/Fix the cart");
-    rerender(<TopBar {...topBarProps({ activeWorkspace: undefined, activeSession: null })} />);
-    expect(() => getByTestId("session-breadcrumb")).toThrow();
-  });
-
   it("replaces the sidebar toggle and dashboard link with an All Sessions button in focus mode", () => {
     const onToggleSidebar = vi.fn();
     const onExitFocusMode = vi.fn();

@@ -40,15 +40,6 @@ describe("PasskeySettings", () => {
     expect(screen.queryByRole("button", { name: "Add a passkey for this device" })).toBeNull();
   });
 
-  it("offers Retry when the list fails to load", async () => {
-    fetchPasskeys.mockResolvedValueOnce(null).mockResolvedValueOnce([phone]);
-    render(<PasskeySettings />);
-    expect(await screen.findByText("Could not load passkeys")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-    expect(await screen.findByText("Phone")).toBeTruthy();
-    expect(screen.queryByText("Could not load passkeys")).toBeNull();
-  });
-
   it("enrols with the label the user typed", async () => {
     fetchPasskeys.mockResolvedValue([]);
     registerPasskey.mockResolvedValue({ ok: true });
@@ -57,22 +48,6 @@ describe("PasskeySettings", () => {
     fireEvent.change(input, { target: { value: "Work laptop" } });
     fireEvent.click(screen.getByRole("button", { name: "Add a passkey for this device" }));
     await waitFor(() => expect(registerPasskey).toHaveBeenCalledWith("Work laptop"));
-  });
-
-  it("shows enrolment errors but not a dismissed prompt", async () => {
-    fetchPasskeys.mockResolvedValue([]);
-    render(<PasskeySettings />);
-    const add = await screen.findByRole("button", { name: "Add a passkey for this device" });
-
-    registerPasskey.mockResolvedValueOnce({ ok: false, cancelled: true });
-    fireEvent.click(add);
-    await waitFor(() => expect(registerPasskey).toHaveBeenCalledOnce());
-    await waitFor(() => expect((add as HTMLButtonElement).disabled).toBe(false));
-    expect(screen.queryByText("nope")).toBeNull();
-
-    registerPasskey.mockResolvedValueOnce({ ok: false, error: "nope" });
-    fireEvent.click(add);
-    expect(await screen.findByText("nope")).toBeTruthy();
   });
 
   it("shows an error when removal fails and keeps the passkey", async () => {

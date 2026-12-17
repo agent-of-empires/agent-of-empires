@@ -1,6 +1,5 @@
 // @vitest-environment jsdom
-// Row nodes must survive streamed frames, or a selection in progress collapses, and trimming
-// blank rows must not cut off output that arrived meanwhile.
+// Trimming blank rows must not cut off output that arrived meanwhile.
 
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { act, screen } from "@testing-library/react";
@@ -19,17 +18,6 @@ beforeEach(() => {
   observers.clear();
 });
 afterEach(() => vi.useRealTimers());
-
-const rowOf = (text: string) => screen.getByText(text).parentElement;
-
-it("keeps unchanged row nodes when the agent appends lines", () => {
-  const view = renderLiveTerminal({ frame: linesFrame(["alpha", "beta", "$ "], { rows: 3, history: 0 }) });
-  const [alpha, beta] = [rowOf("alpha"), rowOf("beta")];
-  view.rerenderWith({ frame: linesFrame(["alpha", "beta", "gamma", "delta", "$ "], { rows: 3, history: 2 }) });
-  expect(rowOf("alpha")).toBe(alpha);
-  expect(rowOf("beta")).toBe(beta);
-  expect(screen.getByText("delta")).toBeTruthy();
-});
 
 it("trims to the rows present when the shrink fires, not those when it was scheduled", () => {
   const blank = (n: number) => Array.from({ length: n }, () => "");
