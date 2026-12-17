@@ -35,7 +35,7 @@ document.getElementById("export").onclick = () => {
   a.click();
 };
 const probe = (f) => { try { return String(f()); } catch (e) { return "blocked:" + e.name; } };
-const report = { storage: probe(() => localStorage.getItem("aoe_auth_token")), cookie: probe(() => document.cookie), href: location.href };
+const report = { kind: "reach", storage: probe(() => localStorage.getItem("aoe_auth_token")), cookie: probe(() => document.cookie), href: location.href };
 fetch("/api/sessions").then(() => "reached", (e) => "blocked:" + e.name).then((api) => parent.postMessage({ ...report, api }, "*"));
 </script>`;
 
@@ -217,7 +217,7 @@ test.describe("Plugin pages (#4460)", () => {
     expect(saved.suggestedFilename()).toBe("board.json");
     expect(readFileSync((await saved.path())!, "utf8")).toBe('{"ok":true}');
     // The page fills the screen on a click, never by itself.
-    expect(await latestReport(page, "unasked")).toEqual({ kind: "unasked", unasked: "TypeError" });
+    await expect.poll(() => latestReport(page, "unasked")).toEqual({ kind: "unasked", unasked: "TypeError" });
     await frame.contentFrame().getByRole("button", { name: "Full screen" }).click();
     await expect.poll(() => latestReport(page, "fill")).toEqual({ kind: "fill", clicked: "full" });
     const filled = () => page.evaluate(() => document.fullscreenElement?.getAttribute("data-testid") ?? null);
@@ -229,10 +229,8 @@ test.describe("Plugin pages (#4460)", () => {
     await expect.poll(filled).toBeNull();
     expect(order.slice(0, 2)).toEqual([`POST ${PAGE.url}/ticket`, `GET ${PAGE.url}`]);
 
-    const report = await page.waitForFunction(
-      () => (window as typeof window & { __frameReports: unknown[] }).__frameReports[0],
-    );
-    const { storage, cookie, api, href } = (await report.jsonValue()) as Record<string, string>;
+    await expect.poll(() => latestReport(page, "reach")).toBeTruthy();
+    const { storage, cookie, api, href } = (await latestReport(page, "reach")) as Record<string, string>;
     expect(storage).toMatch(/^blocked:/);
     expect(cookie).toMatch(/^blocked:/);
     expect(api).toMatch(/^blocked:/);
