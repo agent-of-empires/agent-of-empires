@@ -331,6 +331,14 @@ home_seed_files = [{ name = ".claude.json", seed = "claude_onboarding" }]
 - `copy_files` refresh from the host each launch. `copy_dirs` seed only while individually absent in the store. `preserve_files` is a subset of `copy_files` that is not overwritten once present. `native_state` holds guarded globs relative to the mount, where `*` is the only wildcard. `host_process_markers` and `follow_imports_in` (files whose imports are followed, such as `CLAUDE.md`) are plain names. `retains_native_resume = true` on any row keeps native resume for the agent.
 - `home_seed_files` names a host-owned seed, `claude_onboarding` (`.claude.json`) or `github_credential_gitconfig` (`.sandbox-gitconfig`). `name` must be that seed's file name; the plugin never supplies content.
 
+Current limits of a takeover's rows, which core does not yet apply:
+
+- `retains_native_resume` is ignored. The resume check reads only the bundled fallback's rows.
+- The first fill of a new store uses the fallback's copy lists. An explicit array replaces the lists for later refreshes, but cannot leave a fallback file out of a new store's first fill.
+- The managed environment check reads only the fallback's rows, so a differing `config_dir_env_var` is not enforced.
+
+The install and update consent prompt lists each declared row: its source, its destination and the files copied.
+
 ### Report and reply files
 
 The provider writes `integration-<plugin id>.json` in the session's private hook directory, `/tmp/aoe-hooks-<effective uid>/<instance id>/`. A sandboxed session has only that one directory bind-mounted, at `/tmp/aoe-hooks/<instance id>`, and the launch sets `AOE_INTEGRATION_DIR` to that path so a provider inside the container writes where the host reads. AoE reads that report and writes `integration-<plugin id>.reply.json` in the same directory after the user responds.

@@ -1031,6 +1031,44 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             trust.sandbox
         ));
     }
+    for mount in &integration.sandbox_mounts {
+        let list = |label: &str, names: &[String]| {
+            (!names.is_empty()).then(|| {
+                format!(
+                    "{label}: {}",
+                    names
+                        .iter()
+                        .map(|name| display_command(name))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })
+        };
+        let home: Vec<String> = mount
+            .home_seed_files
+            .iter()
+            .map(|file| file.name.clone())
+            .collect();
+        let parts: Vec<String> = [
+            list("refreshed each launch", &mount.copy_files),
+            list("seeded when absent", &mount.copy_dirs),
+            list("kept once present", &mount.preserve_files),
+            list("home files", &home),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let detail = if parts.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", parts.join("; "))
+        };
+        lines.push(format!(
+            "  sandbox mount: copies ~/{} into the sandbox at /root/{}{detail}",
+            display_command(&mount.host_dir),
+            display_command(&mount.container_dir)
+        ));
+    }
     if let Some(acp) = &integration.acp {
         let inherited = takes_over
             .then(|| crate::acp::AgentRegistry::builtin_env_for(&integration.tool))
@@ -4086,6 +4124,43 @@ api_version = 36
         let lines = consent_lines("acme.helper", &integration).join("\n");
         assert!(!lines.contains('\u{202e}') && !lines.contains('\u{1b}'));
         assert!(lines.contains("\\u{202e}") && lines.contains("\\u{1b}"));
+    }
+
+    /// A declared sandbox mount is host config copied into the sandbox, so the prompt names it.
+    #[test]
+    fn consent_lines_disclose_sandbox_mounts() {
+        use aoe_plugin_api::agent_integration::{AgentHomeSeedFile, AgentSandboxMount, HomeSeed};
+        let mut integration = AgentIntegrationContribution {
+            tool: "helper".into(),
+            command: Some("helper".into()),
+            ..Default::default()
+        };
+        let without = consent_lines("acme.helper", &integration).join("\n");
+        assert!(!without.contains("sandbox mount"), "{without}");
+
+        integration.sandbox_mounts = vec![AgentSandboxMount {
+            host_dir: ".helper".into(),
+            container_dir: ".helper".into(),
+            config_dir_env_var: None,
+            copy_files: vec!["settings.json".into(), "a\u{1b}b".into()],
+            copy_dirs: vec!["skills".into()],
+            preserve_files: vec!["settings.json".into()],
+            native_state: vec![],
+            host_process_markers: vec![],
+            follow_imports_in: vec![],
+            retains_native_resume: false,
+            home_seed_files: vec![AgentHomeSeedFile {
+                name: ".claude.json".into(),
+                seed: HomeSeed::ClaudeOnboarding,
+            }],
+        }];
+        let lines = consent_lines("acme.helper", &integration).join("\n");
+        assert!(
+            lines.contains(
+                "  sandbox mount: copies ~/.helper into the sandbox at /root/.helper (refreshed each launch: settings.json, a\\u{1b}b; seeded when absent: skills; kept once present: settings.json; home files: .claude.json)"
+            ),
+            "{lines}"
+        );
     }
 
     /// A launch applies `launch.env`, so the prompt has to show that map.
