@@ -135,6 +135,27 @@ pub(crate) struct Classified {
     pub(crate) execution: crate::acp::agent_profiles::Execution,
 }
 
+impl Classified {
+    /// This pin with [`crate::acp::agent_profiles::live_execution`] applied under the session's
+    /// configuration from `profile` and `project_path`. A built-in agent skips the read.
+    pub(crate) async fn live(self, profile: &str, project_path: &Path) -> Classified {
+        if crate::acp::agent_profiles::is_builtin(&self.agent) {
+            return self;
+        }
+        let fallback = self.clone();
+        with_resolved_config(profile, project_path, move |cfg| Classified {
+            execution: crate::acp::agent_profiles::live_execution(
+                self.execution,
+                &cfg.session,
+                &self.agent,
+            ),
+            agent: self.agent,
+        })
+        .await
+        .unwrap_or(fallback)
+    }
+}
+
 impl SessionAgent {
     /// The agent and its execution under resolved configuration, with any declared reset alias.
     pub(crate) fn classify_with(

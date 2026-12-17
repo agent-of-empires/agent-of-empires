@@ -321,9 +321,20 @@ impl<S: BroadcastSink> Supervisor<S> {
         session_id: &str,
         text: &str,
     ) -> crate::acp::agent_profiles::Execution {
-        use crate::acp::agent_profiles::resolve;
+        use crate::acp::agent_profiles::{could_be_declared_alias, resolve};
         if let Some(pinned) = self.pinned(session_id).await {
-            return pinned.execution;
+            if !could_be_declared_alias(text) {
+                return pinned.execution;
+            }
+            return match self.worker_agent(session_id).await {
+                Some((_, profile, cwd)) => {
+                    pinned
+                        .live(&profile.unwrap_or_default(), &cwd)
+                        .await
+                        .execution
+                }
+                None => pinned.execution,
+            };
         }
         let Some((agent_key, source_profile, cwd)) = self.worker_agent(session_id).await else {
             return resolve("claude").execution.clone();
@@ -377,11 +388,11 @@ impl<S: BroadcastSink> Supervisor<S> {
         .flatten()
     }
 
-    /// [`Self::pinned`]'s execution for each of `session_ids` that has one.
+    /// [`Self::pinned`] for each of `session_ids` that has one.
     pub(crate) async fn pinned_executions(
         &self,
         session_ids: Vec<String>,
-    ) -> std::collections::HashMap<String, crate::acp::agent_profiles::Execution> {
+    ) -> std::collections::HashMap<String, super::Classified> {
         let mut pins = std::collections::HashMap::new();
         let mut unresolved = Vec::new();
         {
@@ -390,7 +401,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 match workers.get(&id) {
                     Some(handle) => {
                         if let Some(pin) = &handle.pinned {
-                            pins.insert(id, pin.execution.clone());
+                            pins.insert(id, pin.clone());
                         }
                     }
                     None => unresolved.push(id),
@@ -402,7 +413,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 .into_iter()
                 .filter_map(|id| {
                     let record = live_record_agent(&id)?;
-                    Some((id, super::launch::record_pin(&record).execution))
+                    Some((id, super::launch::record_pin(&record)))
                 })
                 .collect::<Vec<_>>()
         })
@@ -869,7 +880,7 @@ mod tests {
         let executed = sup.execution_for_session("s-recorded", "/reset").await;
         assert!(executed.drives_reset("/reset") && !executed.is_clear_command("/clear"));
         assert_eq!(
-            sup.pinned_executions(vec!["s-recorded".into()]).await["s-recorded"],
+            sup.pinned_executions(vec!["s-recorded".into()]).await["s-recorded"].execution,
             execution
         );
         worker_registry::delete("s-recorded").ok();
