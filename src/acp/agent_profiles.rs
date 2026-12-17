@@ -699,17 +699,19 @@ impl SessionProfile {
 
 /// The execution prompts run with, given the one `agent` was pinned with: a custom agent on its
 /// own `agent_acp_cmd` takes the reset alias `session` configures now, since the daemon drives
-/// that reset itself and no adapter can disagree with it. Every other agent keeps its pin.
+/// that reset itself and no adapter can disagree with it. Every other field, and every other
+/// agent, keeps its pin.
 pub(crate) fn live_execution(
-    pinned: Execution,
+    mut pinned: Execution,
     session: &crate::session::config::SessionConfig,
     agent: &str,
 ) -> Execution {
     if session.runs_own_acp_cmd(agent) {
-        resolve_with_config(agent, session).execution.clone()
-    } else {
-        pinned
+        let live = &resolve_with_config(agent, session).execution;
+        pinned.clear_aliases.clone_from(&live.clear_aliases);
+        pinned.clear_requires_driven_reset = live.clear_requires_driven_reset;
     }
+    pinned
 }
 
 /// Resolve the picked ACP agent name `agent` for admission and prompt execution: core's profile
