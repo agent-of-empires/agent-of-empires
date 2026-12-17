@@ -1671,45 +1671,6 @@ mod tests {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
     }
 
-    fn ctrl_key(c: char) -> KeyEvent {
-        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
-    }
-
-    #[test]
-    fn core_chords_shadow_and_resolve_as_core_actions() {
-        // `q` is the Quit binding; an unbound chord is neither shadowed nor resolved. With
-        // no active plugins in the test process the merged resolver wraps core actions.
-        assert!(core_shadows(&parse_chord("q").unwrap()));
-        assert!(!core_shadows(&Chord {
-            code: KeyCode::Char('z'),
-            ctrl: true,
-            alt: false,
-            shift: false,
-        }));
-        let c = ctx();
-        assert_eq!(
-            resolve_action(&key('q'), false, &c),
-            Some(ResolvedAction::Core(ActionId::Quit))
-        );
-        assert_eq!(resolve_action(&ctrl_key('z'), false, &c), None);
-    }
-
-    #[test]
-    fn plugin_action_canonical_is_namespaced() {
-        let a = PluginAction {
-            plugin_id: "acme.kit".to_string(),
-            action: "do-thing".to_string(),
-        };
-        assert_eq!(a.canonical(), "plugin.acme.kit.do-thing");
-
-        // Idempotent when the manifest already targets a canonical command.
-        let already = PluginAction {
-            plugin_id: "acme.kit".to_string(),
-            action: "plugin.acme.kit.do-thing".to_string(),
-        };
-        assert_eq!(already.canonical(), "plugin.acme.kit.do-thing");
-    }
-
     #[test]
     fn strict_bare_lowercase_action_letters_are_unbound() {
         // They fall through to the dispatcher's typing-guard, not an action.

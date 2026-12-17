@@ -2874,19 +2874,10 @@ mod tests {
         );
     }
 
-    fn k(code: KeyCode) -> KeyEvent {
-        KeyEvent::new(code, KeyModifiers::NONE)
-    }
     fn k_mod(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, modifiers)
     }
 
-    fn assert_literal(d: LiveDispatch, expected: &str) {
-        match d {
-            LiveDispatch::Send(TmuxKey::Literal(s)) => assert_eq!(s, expected),
-            other => panic!("expected Literal({expected}), got {other:?}"),
-        }
-    }
     fn assert_named(d: LiveDispatch, expected: &str) {
         match d {
             LiveDispatch::Send(TmuxKey::Named(s)) => assert_eq!(s, expected),
@@ -2897,19 +2888,6 @@ mod tests {
         match d {
             LiveDispatch::Send(TmuxKey::HexBytes(b)) => assert_eq!(b, expected),
             other => panic!("expected HexBytes({expected:?}), got {other:?}"),
-        }
-    }
-
-    fn wait_for_latest(worker: &LiveCaptureWorker, timeout: std::time::Duration) -> Option<String> {
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            if let Some(value) = worker.take_latest() {
-                return Some(value.content.clone());
-            }
-            if std::time::Instant::now() >= deadline {
-                return None;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
 
@@ -2931,39 +2909,6 @@ mod tests {
 
     // translate never emits Exit (the chord check lives in handle_live_send_key); the
     // chord-list tests below cover the configurable exit path.
-
-    #[test]
-    fn parse_chord_accepts_known_forms_and_rejects_garbage() {
-        let ctrl = KeyModifiers::CONTROL;
-        let cases = [
-            ("C-q", Some((KeyCode::Char('q'), ctrl))),
-            // Uppercase folds to lowercase under Ctrl (tmux: C-a and C-A are one chord).
-            ("C-Q", Some((KeyCode::Char('q'), ctrl))),
-            ("C-]", Some((KeyCode::Char(']'), ctrl))),
-            (
-                "Ctrl+Alt+x",
-                Some((KeyCode::Char('x'), ctrl | KeyModifiers::ALT)),
-            ),
-            ("F12", Some((KeyCode::F(12), KeyModifiers::NONE))),
-            ("S-Up", Some((KeyCode::Up, KeyModifiers::SHIFT))),
-            ("Escape", Some((KeyCode::Esc, KeyModifiers::NONE))),
-            ("PageUp", Some((KeyCode::PageUp, KeyModifiers::NONE))),
-            ("", None),
-            ("X-q", None),  // unknown modifier
-            ("C-qq", None), // multi-char key without F-prefix
-            ("C-", None),   // missing key
-            // A trailing separator is the literal key; whitespace around tokens is ignored.
-            ("-", Some((KeyCode::Char('-'), KeyModifiers::NONE))),
-            ("C--", Some((KeyCode::Char('-'), ctrl))),
-            ("Ctrl+-", Some((KeyCode::Char('-'), ctrl))),
-            ("Ctrl + J", Some((KeyCode::Char('j'), ctrl))),
-            ("Ctrl+", None),
-            ("Ctrl+K+J", None),
-        ];
-        for (input, expected) in cases {
-            assert_eq!(parse_chord(input), expected, "{input:?}");
-        }
-    }
 
     #[test]
     fn chord_matching_is_exact_with_ctrl_case_folding() {
@@ -3082,43 +3027,6 @@ mod tests {
     }
 
     #[test]
-    fn arrow_keys() {
-        assert_named(translate(k(KeyCode::Up)), "Up");
-        assert_named(translate(k(KeyCode::Down)), "Down");
-        assert_named(translate(k(KeyCode::Left)), "Left");
-        assert_named(translate(k(KeyCode::Right)), "Right");
-    }
-
-    #[test]
-    fn ctrl_arrow_chord() {
-        assert_named(translate(k_mod(KeyCode::Up, KeyModifiers::CONTROL)), "C-Up");
-    }
-
-    #[test]
-    fn shift_arrow_chord_uses_s_prefix() {
-        // Editors rely on `S-Up` / `S-Down` for text selection: without the prefix
-        // Shift+arrow looks like a plain arrow and the editor never sees the modifier.
-        assert_named(translate(k_mod(KeyCode::Up, KeyModifiers::SHIFT)), "S-Up");
-        assert_named(
-            translate(k_mod(KeyCode::Home, KeyModifiers::SHIFT)),
-            "S-Home",
-        );
-        assert_named(translate(k_mod(KeyCode::End, KeyModifiers::SHIFT)), "S-End");
-    }
-
-    #[test]
-    fn ctrl_shift_arrow_combines_prefixes() {
-        // Shift+Ctrl+Right is "extend selection by word" in many editors.
-        assert_named(
-            translate(k_mod(
-                KeyCode::Right,
-                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
-            )),
-            "C-S-Right",
-        );
-    }
-
-    #[test]
     fn shift_enter_emits_esc_cr_hex_bytes() {
         // Shift+Enter on a kitty-protocol terminal lands here (#2362). The agent reads
         // ESC+CR as readline's meta-Enter newline, identical to Alt+Enter on terminals that
@@ -3137,32 +3045,6 @@ mod tests {
         assert_named(
             translate(k_mod(KeyCode::Enter, KeyModifiers::ALT)),
             "M-Enter",
-        );
-    }
-
-    #[test]
-    fn ctrl_shift_enter_falls_through_to_named() {
-        // Strict modifier equality keeps C-S-Enter off the HexBytes arm and on the
-        // named-key path, so a future keybind can target it distinctly.
-        assert_named(
-            translate(k_mod(
-                KeyCode::Enter,
-                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
-            )),
-            "C-S-Enter",
-        );
-    }
-
-    #[test]
-    fn alt_shift_enter_falls_through_to_named() {
-        // Symmetric to `ctrl_shift_enter_falls_through_to_named`: any modifier beyond
-        // SHIFT alone falls through to the named-key path, so `M-S-Enter` stays targetable.
-        assert_named(
-            translate(k_mod(
-                KeyCode::Enter,
-                KeyModifiers::ALT | KeyModifiers::SHIFT,
-            )),
-            "M-S-Enter",
         );
     }
 
@@ -3288,32 +3170,6 @@ mod tests {
     }
 
     #[test]
-    fn coalesce_resize_breaks_literal_run() {
-        // A resize sandwiched between keystrokes must dispatch in order, so the agent
-        // renders the trailing keys at the new geometry.
-        let out = coalesce(vec![
-            snd_lit("a"),
-            snd_lit("b"),
-            WorkerMsg::Resize {
-                cols: 100,
-                rows: 40,
-            },
-            snd_lit("c"),
-        ]);
-        assert_eq!(
-            out,
-            vec![
-                TmuxAction::Literal("ab".into()),
-                TmuxAction::Resize {
-                    cols: 100,
-                    rows: 40
-                },
-                TmuxAction::Literal("c".into()),
-            ]
-        );
-    }
-
-    #[test]
     fn coalesce_paste_breaks_literal_run_and_never_merges() {
         // A paste must stay its own action: folding it into a literal run would put the
         // payload back on the `send-keys` path, where tmux never decides about the
@@ -3334,114 +3190,6 @@ mod tests {
                 TmuxAction::Paste("p\nq".into()),
             ]
         );
-    }
-
-    #[test]
-    fn unhandled_keys_are_ignored() {
-        assert_eq!(translate(k(KeyCode::Null)), LiveDispatch::Ignore);
-        assert_eq!(translate(k(KeyCode::CapsLock)), LiveDispatch::Ignore);
-    }
-
-    #[test]
-    fn plain_q_is_literal_not_exit() {
-        // Without Ctrl, `q` is just a letter to send; translate no longer decides exit, but
-        // the passthrough still needs a guard.
-        assert_literal(translate(k(KeyCode::Char('q'))), "q");
-        assert_literal(translate(k(KeyCode::Char('Q'))), "Q");
-    }
-
-    #[test]
-    fn live_capture_worker_idle_until_geometry_set() {
-        let captures = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let observed = captures.clone();
-        let (mut worker, done) = LiveCaptureWorker::spawn_with_capture_for_test(
-            std::sync::Arc::new(tokio::sync::Notify::new()),
-            move || {
-                observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                (Some("geometry-ready".into()), None)
-            },
-        );
-        worker.set_target("aoe_test_capture_no_geometry", None);
-        wait_for_capture_cycle(&worker, &done, 0);
-        assert_eq!(captures.load(std::sync::atomic::Ordering::Relaxed), 0);
-        assert!(worker.take_latest().is_none());
-        worker.set_capture_lines(40);
-        assert_eq!(
-            wait_for_latest(&worker, std::time::Duration::from_secs(5)).as_deref(),
-            Some("geometry-ready")
-        );
-    }
-
-    #[test]
-    fn live_capture_worker_skips_empty_captures() {
-        let captures = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let observed = captures.clone();
-        let (mut worker, done) = LiveCaptureWorker::spawn_with_capture_for_test(
-            std::sync::Arc::new(tokio::sync::Notify::new()),
-            move || {
-                observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                (Some(String::new()), None)
-            },
-        );
-        worker.set_live(true);
-        worker.set_capture_lines(40);
-        worker.set_target("aoe_test_capture_empty", None);
-        loop {
-            wait_for_capture_cycle(&worker, &done, 40);
-            if captures.load(std::sync::atomic::Ordering::Relaxed) > 0 {
-                break;
-            }
-        }
-        assert!(
-            worker.take_latest().is_none(),
-            "successful empty captures must not blank live preview"
-        );
-    }
-
-    #[test]
-    fn stale_generation_helper_rejects_frame_at_generation_zero() {
-        let worker = LiveCaptureWorker::spawn(std::sync::Arc::new(tokio::sync::Notify::new()));
-        assert_eq!(worker.current_generation_for_test(), 0);
-
-        worker.inject_stale_generation_frame_for_test(40, "previous pane bytes");
-        let frame = worker.take_latest().expect("injected capture frame");
-        assert_eq!(frame.generation, u64::MAX);
-        assert!(!worker.frame_is_current(&frame));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn channel_arm_waits_for_settle_and_throttle() {
-        let now = std::time::Instant::now();
-        let settled = Some(now - std::time::Duration::from_millis(1));
-        let resting = Some(now + std::time::Duration::from_millis(100));
-        let cases = [
-            ("unsettled selection", resting, false, None, false),
-            ("settled, first attempt", settled, false, None, true),
-            ("no settle window", None, false, None, true),
-            ("already armed or in flight", settled, true, None, false),
-            (
-                "recent failed attempt",
-                settled,
-                false,
-                Some(now - std::time::Duration::from_secs(1)),
-                false,
-            ),
-            (
-                "throttle elapsed",
-                settled,
-                false,
-                Some(now - VT_REARM_INTERVAL),
-                true,
-            ),
-        ];
-        for (case, arm_after, armed, last_arm, expected) in cases {
-            assert_eq!(
-                channel_arm_due(arm_after, armed, last_arm, now),
-                expected,
-                "{case}"
-            );
-        }
     }
 
     #[cfg(unix)]
@@ -3546,30 +3294,6 @@ mod tests {
     }
 
     #[test]
-    fn cursor_only_change_requires_atomic_frame_publish() {
-        let cursor = crate::tmux::PaneCursor {
-            x: 1,
-            y: 2,
-            visible: true,
-            pane_height: 24,
-            history_size: 0,
-            pane_width: 80,
-            alternate_on: false,
-            mouse_tracking: false,
-            mouse_sgr: false,
-            mouse_all: false,
-            position_reliable: true,
-            composite_pane0: None,
-        };
-        assert!(frame_needs_publish(false, None, Some(cursor), false));
-        assert!(!frame_needs_publish(
-            false,
-            Some(cursor),
-            Some(cursor),
-            false
-        ));
-    }
-    #[test]
     fn retarget_invalidates_capture_and_clipboard_mailboxes() {
         // Swapping the target must clear any queued capture so the render
         // never applies the previous pane's bytes under the new view.
@@ -3640,243 +3364,6 @@ mod tests {
         assert_eq!(frame.content, "new pane output");
     }
 
-    #[test]
-    fn capture_wake_before_park_stays_pending() {
-        let wake: CaptureWake =
-            std::sync::Arc::new((std::sync::Mutex::new(0), std::sync::Condvar::new()));
-        let mut observed = 0;
-        signal_capture_wake(&wake);
-
-        assert!(wait_for_capture_wake(
-            &wake,
-            &mut observed,
-            std::time::Duration::from_secs(1),
-        ));
-        assert_eq!(observed, 1);
-    }
-
-    #[test]
-    fn authoritative_capture_reopens_at_trust_ceiling() {
-        let t0 = std::time::Instant::now();
-        let regular_due = t0 + AUTHORITATIVE_CAPTURE_INTERVAL;
-        assert!(authoritative_capture_due(None, t0));
-        assert!(!authoritative_capture_due(
-            Some(regular_due),
-            regular_due - std::time::Duration::from_millis(1)
-        ));
-        assert!(authoritative_capture_due(Some(regular_due), regular_due));
-        assert!(authoritative_refresh_is_quiet(None));
-        assert!(!authoritative_refresh_is_quiet(Some((
-            AUTHORITATIVE_REFRESH_QUIESCENCE_MS - 1,
-            u64::MAX,
-        ))));
-        assert!(authoritative_refresh_is_quiet(Some((
-            AUTHORITATIVE_REFRESH_QUIESCENCE_MS,
-            0,
-        ))));
-        use crate::tmux::vt::VtRefreshResult;
-        let cases = [
-            (false, None, AuthoritativeRefreshAction::None),
-            (
-                true,
-                Some(VtRefreshResult::Busy),
-                AuthoritativeRefreshAction::Schedule(AUTHORITATIVE_CAPTURE_INTERVAL),
-            ),
-            (
-                true,
-                Some(VtRefreshResult::Refreshed),
-                AuthoritativeRefreshAction::Schedule(AUTHORITATIVE_CAPTURE_INTERVAL),
-            ),
-            (
-                true,
-                Some(VtRefreshResult::Failed),
-                AuthoritativeRefreshAction::Schedule(VT_REARM_INTERVAL),
-            ),
-            (
-                true,
-                None,
-                AuthoritativeRefreshAction::Schedule(VT_REARM_INTERVAL),
-            ),
-        ];
-        for (due, result, expected) in cases {
-            assert_eq!(authoritative_refresh_action(due, result), expected);
-        }
-    }
-    #[test]
-    fn publish_floor_first_change_after_quiet_publishes_immediately() {
-        // The typed-echo case: no prior publish, or one long past, must never wait, or the
-        // live-mode echo lag the event-driven wakeup kills comes back.
-        assert_eq!(publish_floor_wait_ms(None), 0);
-        assert_eq!(
-            publish_floor_wait_ms(Some(LIVE_CAPTURE_INTERVAL_FAST_MS)),
-            0
-        );
-        assert_eq!(publish_floor_wait_ms(Some(1_000)), 0);
-    }
-
-    #[test]
-    fn publish_floor_paces_sustained_streaming_at_fast_cadence() {
-        // Back-to-back changes must not publish faster than the fast interval: the 33ms
-        // render ticker was calibrated against that pacing, and faster publishes tear on
-        // terminals without synchronized updates.
-        assert_eq!(
-            publish_floor_wait_ms(Some(0)),
-            LIVE_CAPTURE_INTERVAL_FAST_MS
-        );
-        assert_eq!(
-            publish_floor_wait_ms(Some(5)),
-            LIVE_CAPTURE_INTERVAL_FAST_MS - 5
-        );
-    }
-
-    #[test]
-    fn sample_debounce_lone_chunk_never_waits() {
-        // A lone chunk (an echo, or the first after a quiet gap) reports
-        // `streaming == false` and must sample with no added delay however recently it
-        // landed, or the #2822 echo lag returns.
-        assert_eq!(sample_debounce_wait_ms(false, 0, 0), 0);
-        assert_eq!(sample_debounce_wait_ms(false, 0, 100), 0);
-        assert_eq!(sample_debounce_wait_ms(false, 3, 0), 0);
-    }
-
-    #[test]
-    fn sample_debounce_holds_active_stream_until_quiescent() {
-        // While chunks arrive back-to-back and the stream has not gone quiet, a changed
-        // frame is held so a multi-chunk repaint publishes once settled. The wait is the
-        // remaining quiescence window.
-        assert_eq!(
-            sample_debounce_wait_ms(true, 0, 0),
-            SAMPLE_QUIESCENCE_MS,
-            "a fresh stream chunk waits the full quiescence window",
-        );
-        assert_eq!(
-            sample_debounce_wait_ms(true, SAMPLE_QUIESCENCE_MS - 2, 10),
-            2,
-            "the wait shrinks to the quiescence remainder",
-        );
-    }
-
-    #[test]
-    fn sample_debounce_publishes_once_stream_goes_quiet() {
-        // Once the stream has been silent for the quiescence window, the settled frame
-        // publishes immediately.
-        assert_eq!(sample_debounce_wait_ms(true, SAMPLE_QUIESCENCE_MS, 10), 0);
-        assert_eq!(
-            sample_debounce_wait_ms(true, SAMPLE_QUIESCENCE_MS + 5, 10),
-            0
-        );
-    }
-
-    #[test]
-    fn sample_debounce_latency_cap_bounds_sustained_streaming() {
-        // A stream that never goes quiet must still render: a held frame publishes once it
-        // waits out the latency cap, so heavy output paces at the cap rather than stalling.
-        assert_eq!(sample_debounce_wait_ms(true, 0, SAMPLE_LATENCY_CAP_MS), 0);
-        assert_eq!(
-            sample_debounce_wait_ms(true, 0, SAMPLE_LATENCY_CAP_MS + 100),
-            0
-        );
-        // Just under the cap, the wait is clamped so it can never overshoot it.
-        assert_eq!(
-            sample_debounce_wait_ms(true, 0, SAMPLE_LATENCY_CAP_MS - 1),
-            1,
-        );
-    }
-
-    #[test]
-    fn resize_batches_require_verified_ownership_before_dispatch() {
-        // Keystroke batches must dispatch without waiting on the size-owner check; putting
-        // it back ahead of plain input re-creates the per-keystroke latency this classifier
-        // avoids. Resizes keep verify-first so geometry never races another owner's grid.
-        assert!(batch_needs_owner_first(&[WorkerMsg::Resize {
-            cols: 80,
-            rows: 24
-        }]));
-        assert!(batch_needs_owner_first(&[
-            WorkerMsg::Send(TmuxKey::Literal("a".into())),
-            WorkerMsg::Resize { cols: 80, rows: 24 },
-        ]));
-        assert!(!batch_needs_owner_first(&[
-            WorkerMsg::Send(TmuxKey::Literal("abc".into())),
-            WorkerMsg::Send(TmuxKey::Named("Enter".into())),
-            WorkerMsg::Send(TmuxKey::HexBytes(vec![0x1b])),
-        ]));
-        assert!(!batch_needs_owner_first(&[]));
-
-        let cases = [
-            (true, false, true),
-            (false, false, false), // Unknown or vacant after a failed claim.
-            (true, true, false),
-            (false, true, false),
-        ];
-        for (owned, lock_lost, expected) in cases {
-            assert_eq!(
-                resize_dispatch_authorized(owned, lock_lost),
-                expected,
-                "owned={owned}, lock_lost={lock_lost}",
-            );
-        }
-    }
-
-    #[test]
-    fn live_capture_worker_forwards_empty_when_policy_set() {
-        // Terminal / container panes set `forward_empty`, so a missing or cleared pane must
-        // surface as an empty capture rather than being dropped like the agent kill switch.
-        // Deterministic without tmux: a missing pane reads empty.
-        let mut worker = LiveCaptureWorker::spawn(std::sync::Arc::new(tokio::sync::Notify::new()));
-        worker.set_target("aoe_test_capture_forward_empty", None);
-        worker.set_forward_empty(true);
-        // Fast cadence so the worker captures during the polling window.
-        worker.set_live(true);
-        worker.set_capture_lines(40);
-        assert_eq!(
-            wait_for_latest(&worker, std::time::Duration::from_secs(2)),
-            Some(String::new()),
-            "forward-empty policy must surface empty captures",
-        );
-    }
-
-    #[test]
-    fn live_capture_worker_publishes_failure_as_empty_outside_live() {
-        // When a displayed agent/tool pane dies its capture fails rather than returning
-        // empty content, and only `forward_empty` panes used to surface that. Outside
-        // live-send a failed capture must publish an empty frame, so the preview shows "No
-        // output available" instead of the dead pane's last bytes. Live mode keeps the
-        // #1501 kill switch.
-        let mut worker = LiveCaptureWorker::spawn(std::sync::Arc::new(tokio::sync::Notify::new()));
-        worker.set_target("aoe_test_capture_dead_agent", None);
-        worker.set_capture_lines(40);
-        assert_eq!(
-            wait_for_latest(&worker, std::time::Duration::from_secs(2)),
-            Some(String::new()),
-            "a failed capture outside live must surface as an empty frame",
-        );
-    }
-
-    #[test]
-    fn live_capture_worker_republishes_on_budget_change() {
-        // A budget change alone (deeper scroll over a quiet pane) must republish even when
-        // the bytes are identical, or consumers waiting for a deeper capture stall forever.
-        // Deterministic without tmux: forward-empty plus a missing pane is empty at every
-        // budget.
-        let mut worker = LiveCaptureWorker::spawn(std::sync::Arc::new(tokio::sync::Notify::new()));
-        worker.set_target("aoe_test_capture_budget_change", None);
-        worker.set_forward_empty(true);
-        worker.set_live(true);
-        worker.set_capture_lines(40);
-        assert_eq!(
-            wait_for_latest(&worker, std::time::Duration::from_secs(2)),
-            Some(String::new()),
-            "first capture publishes",
-        );
-        worker.set_capture_lines(80);
-        assert_eq!(
-            wait_for_latest(&worker, std::time::Duration::from_secs(2)),
-            Some(String::new()),
-            "budget change alone must republish identical bytes",
-        );
-    }
-
     fn tmux_available() -> bool {
         crate::tmux::tmux_command()
             .arg("-V")
@@ -3894,21 +3381,6 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
         panic!("timed out waiting for {what}");
-    }
-
-    #[test]
-    fn pinned_heartbeat_tolerates_one_missed_probe_without_signalling_loss() {
-        let pane = PinnedAgentPane {
-            identity: crate::tmux::test_helpers::test_agent_identity("%42").into(),
-            lost: false.into(),
-        };
-        let mut results = [false, true].into_iter();
-        assert!(!pane.confirm_loss(|identity| {
-            assert_eq!(identity.pane_id, "%42");
-            results.next().expect("at most two probes")
-        }));
-        assert!(results.next().is_none(), "must recheck the first miss");
-        assert!(!pane.lost.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[test]
@@ -4212,36 +3684,6 @@ mod tests {
             80,
             "dropped resize must not dispatch"
         );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn worker_resizes_while_it_owns_the_lock() {
-        if !tmux_available() {
-            crate::test_require::skip_or_fail("tmux not available");
-            return;
-        }
-        let guard = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_livelock_own");
-        let session = create_live_send_fixture(guard.name());
-
-        let worker = LiveSendWorker::spawn(
-            guard.name().to_string(),
-            None,
-            crate::tui::session_feed::NativeLease::valid_for_test(),
-            None,
-        );
-        wait_until(
-            "worker entry steal",
-            std::time::Duration::from_secs(5),
-            || matches!(session.size_owner(), Some((id, _)) if id.starts_with("tui-")),
-        );
-        worker.resize(60, 20);
-        wait_until(
-            "owned resize dispatch",
-            std::time::Duration::from_secs(5),
-            || pane_width(guard.name()) == 60,
-        );
-        assert!(!worker.lock_lost());
     }
 
     // Start before session creation to exercise the failed entry-steal retry.

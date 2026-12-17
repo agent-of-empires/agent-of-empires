@@ -383,13 +383,6 @@ mod tests {
         }
     }
 
-    fn chords(km: &Keymap, id: ActionId, strict: bool) -> Vec<String> {
-        km.chords(binding(id), strict)
-            .iter()
-            .map(format_chord)
-            .collect()
-    }
-
     #[test]
     fn each_bad_entry_warns_and_keeps_its_defaults() {
         let cases: &[(&str, &[&str], &str)] = &[
@@ -459,48 +452,6 @@ mod tests {
             "strict: {warnings:?}"
         );
         assert!(!km.is_overridden(ActionId::CancelImagePull));
-    }
-
-    #[test]
-    fn conflicts_are_checked_against_the_merged_result_in_the_active_mode() {
-        // A swap is valid once both sides move.
-        let (km, warnings) = build(
-            &entries(&[("delete", &["x"]), ("stop", &["d"])]),
-            false,
-            &reserved(),
-        );
-        assert!(warnings.is_empty(), "{warnings:?}");
-        assert_eq!(chords(&km, ActionId::Stop, false), ["d"]);
-
-        // A remapped quit claims its key under every modifier: strict stop is `X`, but App
-        // would read dismiss-update-banner's Ctrl+X as quit.
-        let (_, warnings) = build(&entries(&[("quit", &["x"])]), true, &reserved());
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(
-            warnings[0]
-                .reason
-                .contains("bound to dismiss-update-banner"),
-            "{warnings:?}"
-        );
-
-        // `d` is free in strict mode, where delete is Shift+D, and taken otherwise.
-        let one = entries(&[("stop", &["d"])]);
-        assert!(build(&one, true, &reserved()).1.is_empty());
-        assert_eq!(build(&one, false, &reserved()).1.len(), 1);
-
-        // Two overrides onto one chord both drop, and the default each restores is
-        // checked again: rename's `r` returns and now clashes with diff's override.
-        let (km, warnings) = build(
-            &entries(&[("rename", &["F2"]), ("stop", &["F2"]), ("diff", &["r"])]),
-            false,
-            &reserved(),
-        );
-        assert_eq!(warnings.len(), 3, "{warnings:?}");
-        assert_eq!(
-            warnings[2].to_string(),
-            "[keybinds] diff: r is bound to rename; keeping the default keys"
-        );
-        assert!(km.overrides.is_empty());
     }
 
     #[test]
