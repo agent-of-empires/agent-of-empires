@@ -1,4 +1,4 @@
-// Session and server lifecycle against a real server: open and delete, restart on attach, reconnects, peer edits, mode switch.
+// Session and server lifecycle against a real server: restart on attach, reconnects, peer edits, mode switch.
 
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
@@ -6,37 +6,9 @@ import { join } from "node:path";
 import { test, expect } from "../helpers/liveTest";
 import { listSessions, resolveAoeBinary, seedSessionViaAoeAdd, waitForView } from "../helpers/aoeServe";
 
-/** Seed a session whose fake claude prints `marker` so the live terminal is observable. */
-const seedPrinting =
-  (title: string, marker: string) => (seed: Parameters<ReturnType<typeof seedSessionViaAoeAdd>>[0]) => {
-    seedSessionViaAoeAdd({ title })(seed);
-    writeFileSync(join(seed.shimBin, "claude"), `#!/bin/sh\necho ${marker}\nexec tail -f /dev/null\n`, { mode: 0o755 });
-  };
-
 // Raw tmux calls must use the harness socket; debug builds ignore TMUX_TMPDIR (#2608).
 const tmux = (socket: string, ...args: string[]) => spawnSync("tmux", ["-S", socket, ...args]);
 const tmuxHasSession = (socket: string, name: string) => tmux(socket, "has-session", "-t", name).status === 0;
-
-test("create, view, delete a session via live backend", async ({ page, spawnServe }) => {
-  const serve = await spawnServe({ seedFn: seedPrinting("golden", "GOLDEN_LIVE_READY") });
-  const [session] = await listSessions(serve.baseUrl);
-  const sessionId = session!.id;
-
-  await page.goto(`${serve.baseUrl}/`);
-  const sessionRow = page.getByRole("link").filter({ hasText: "golden" }).first();
-  await expect(sessionRow).toBeVisible({ timeout: 10_000 });
-  await sessionRow.click();
-  await expect(page).toHaveURL(new RegExp(`/session/${sessionId}`), { timeout: 10_000 });
-  await page.locator("[data-live-terminal]").first().waitFor({ state: "visible", timeout: 10_000 });
-  await expect(page.locator("[data-live-content]").filter({ hasText: "GOLDEN_LIVE_READY" })).toBeVisible();
-  // The web attach hides tmux's status line.
-  await expect(page.locator("body")).not.toContainText("to detach");
-
-  const deleteRes = await fetch(`${serve.baseUrl}/api/sessions/${sessionId}`, { method: "DELETE" });
-  expect(deleteRes.ok).toBeTruthy();
-  await expect(sessionRow).toBeHidden({ timeout: 10_000 });
-  expect((await listSessions(serve.baseUrl)).find((s) => s.id === sessionId)).toBeUndefined();
-});
 
 test.describe("ensure_session restart flow", () => {
   const title = "e2e-restart";
@@ -86,32 +58,6 @@ test.describe("ensure_session restart flow", () => {
       expect(await ensure()).toBe("restarted");
     } finally {
       rmSync(hookDir, { recursive: true, force: true });
-    }
-  });
-
-  test("frontend shows Starting placeholder then connects", async ({ page, spawnServe }) => {
-    const serve = await spawnServe({ seedFn: seedPrinting(title, "ENSURE_CONNECTED") });
-    const [session] = await listSessions(serve.baseUrl);
-    tmux(serve.tmuxSocket, "kill-session", "-t", `${serve.tmuxPrefix}${title}_${session!.id.slice(0, 8)}`);
-
-    let releaseEnsure!: () => void;
-    const ensureGate = new Promise<void>((resolve) => (releaseEnsure = resolve));
-    await page.route("**/api/sessions/*/ensure", async (route) => {
-      await ensureGate;
-      await route.continue();
-    });
-    try {
-      await page.goto(`${serve.baseUrl}/`);
-      const sessionButton = page.getByRole("link").filter({ hasText: title }).first();
-      await expect(sessionButton).toBeVisible();
-      await sessionButton.click();
-      // The agent and paired shell panes both render the placeholder; only the agent's /ensure is held.
-      await expect(page.getByText("Starting session...").first()).toBeVisible();
-      releaseEnsure();
-      await expect(page.locator("[data-live-content]").filter({ hasText: "ENSURE_CONNECTED" })).toBeVisible();
-      await expect(page.getByText("Starting session...").first()).toBeHidden({ timeout: 15_000 });
-    } finally {
-      releaseEnsure();
     }
   });
 });

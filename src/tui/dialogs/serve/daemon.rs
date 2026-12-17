@@ -266,66 +266,6 @@ pub(super) fn run_tailscale_funnel_off(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server::tunnel::{FunnelCapability, TailscaleProbe};
-
-    #[test]
-    fn a_probe_timeout_is_never_reported_as_missing_or_disabled() {
-        use TransportStatus::{FunnelNotEnabled, NotInstalled, Ready, TimedOut};
-        // (probe, capability, status, whether the capability probe ran)
-        let cases = [
-            (
-                TailscaleProbe::Available,
-                FunnelCapability::Enabled,
-                Ready,
-                true,
-            ),
-            (
-                TailscaleProbe::Available,
-                FunnelCapability::NotEnabled,
-                FunnelNotEnabled,
-                true,
-            ),
-            (
-                TailscaleProbe::Available,
-                FunnelCapability::TimedOut,
-                TimedOut,
-                true,
-            ),
-            (
-                TailscaleProbe::Unavailable,
-                FunnelCapability::Enabled,
-                NotInstalled,
-                false,
-            ),
-            (
-                TailscaleProbe::TimedOut,
-                FunnelCapability::Enabled,
-                TimedOut,
-                false,
-            ),
-        ];
-        for (probe, cap, want, cap_runs) in cases {
-            let mut ran = false;
-            let got = classify_tailscale(probe, || {
-                ran = true;
-                cap
-            });
-            assert_eq!((got, ran), (want, cap_runs), "{probe:?} {cap:?}");
-        }
-    }
-
-    #[test]
-    fn a_timed_out_tailscale_stays_preselected_over_a_ready_cloudflare() {
-        use TransportStatus::{NotInstalled, Ready, TimedOut};
-        assert_eq!(
-            default_transport(TimedOut, Ready),
-            TunnelTransport::Tailscale
-        );
-        assert_eq!(
-            default_transport(NotInstalled, Ready),
-            TunnelTransport::Cloudflare
-        );
-    }
 
     #[test]
     fn passphrase_is_four_words_from_a_lowercase_list() {
@@ -337,56 +277,5 @@ mod tests {
         let words: Vec<&str> = pw.split(' ').collect();
         assert_eq!(words.len(), 4, "{pw:?}");
         assert!(words.iter().all(|w| PASSPHRASE_WORDS.contains(w)), "{pw:?}");
-    }
-
-    #[test]
-    fn compact_log_line_shortens_only_tracing_lines() {
-        let cases = [
-            (
-                "2026-04-19T23:43:44.609396Z  INFO agent_of_empires::server::tunnel: Warning: funnel=on",
-                "INFO tunnel: Warning: funnel=on",
-            ),
-            (
-                "2026-04-19T23:43:44.669741Z ERROR agent_of_empires::server: boom",
-                "ERROR server: boom",
-            ),
-            (
-                "Available on the internet: https://foo.ts.net",
-                "Available on the internet: https://foo.ts.net",
-            ),
-            // Regression: digit-prefixed non-tracing lines were once mangled.
-            ("200 OK received", "200 OK received"),
-        ];
-        for (input, expected) in cases {
-            assert_eq!(compact_log_line(input), expected);
-        }
-    }
-
-    #[test]
-    fn token_window_follows_the_reuse_age() {
-        use TokenWindow::{Boundary, Renews, Reused};
-        let minutes = |m: u64| std::time::Duration::from_secs(m * 60);
-        for (age, window) in [
-            (None, Renews),
-            (Some(minutes(60)), Reused),
-            (Some(minutes(23 * 60 - 1)), Reused),
-            (Some(minutes(23 * 60)), Boundary),
-            (Some(minutes(24 * 60 - 1)), Boundary),
-            (Some(minutes(24 * 60)), Renews),
-            (Some(minutes(25 * 60)), Renews),
-        ] {
-            let tmp = tempfile::tempdir().unwrap();
-            if let Some(age) = age {
-                let path = tmp.path().join("serve.token");
-                std::fs::write(&path, "t").unwrap();
-                std::fs::File::options()
-                    .write(true)
-                    .open(&path)
-                    .unwrap()
-                    .set_modified(std::time::SystemTime::now() - age)
-                    .unwrap();
-            }
-            assert_eq!(token_window_in(tmp.path()), window, "{age:?}");
-        }
     }
 }

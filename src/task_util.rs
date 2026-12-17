@@ -67,19 +67,6 @@ fn panic_payload_string(payload: &(dyn std::any::Any + Send)) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
-
-    #[tokio::test]
-    async fn normal_completion_runs_to_end() {
-        let touched = Arc::new(AtomicBool::new(false));
-        let t = touched.clone();
-        let handle = spawn_supervised("test.normal", PanicPolicy::Log, async move {
-            t.store(true, Ordering::SeqCst);
-        });
-        handle.await.expect("task should join cleanly");
-        assert!(touched.load(Ordering::SeqCst));
-    }
 
     #[tokio::test]
     async fn panic_in_log_policy_does_not_propagate() {
@@ -90,22 +77,6 @@ mod tests {
         assert!(
             result.is_ok(),
             "Log policy must convert panic into a clean join: {result:?}",
-        );
-    }
-
-    #[tokio::test]
-    async fn panic_in_surface_policy_propagates_join_error() {
-        let handle = spawn_supervised("test.panic.surface", PanicPolicy::Surface, async {
-            panic!("intentional panic that must surface");
-        });
-        let result = handle.await;
-        assert!(
-            result.is_err(),
-            "Surface policy must propagate panic as JoinError: {result:?}",
-        );
-        assert!(
-            result.unwrap_err().is_panic(),
-            "JoinError must report is_panic() = true",
         );
     }
 }

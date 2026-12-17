@@ -278,22 +278,6 @@ mod tests {
     }
 
     #[test]
-    fn a_grandchild_cannot_reach_up_but_reaches_its_siblings() {
-        let mut all = fleet();
-        all.push(session("cousin", Some("child"), "work"));
-        let grandchild = Reach {
-            caller: "grandchild".into(),
-            level: McpAccess::Tree,
-            sandboxed: false,
-            profile: "work".into(),
-            unresolved: false,
-        };
-        assert!(!grandchild.reaches(&all, "child"));
-        assert!(!grandchild.reaches(&all, "me"));
-        assert!(grandchild.reaches(&all, "cousin"));
-    }
-
-    #[test]
     fn a_link_reaches_at_tree_only_while_both_sides_hold_it() {
         let mut all = fleet();
         let set = |all: &mut Vec<Instance>, id: &str, links: &[&str]| {

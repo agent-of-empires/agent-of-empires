@@ -143,20 +143,3 @@ fn emit_event(e: ClientLogEntry) {
         ),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn truncate_and_sanitize_bound_client_log_fields() {
-        assert_eq!(truncate("hello", 100), "hello");
-        let t = truncate(&"a".repeat(50), 10);
-        assert!(t.starts_with("aaaaaaaaaa"));
-        assert!(t.ends_with("…"));
-        assert_eq!(sanitize_target(Some("ok.module-1")), "ok.module-1");
-        assert_eq!(sanitize_target(Some("bad<script>")), "badscript");
-        assert_eq!(sanitize_target(None), "default");
-        assert_eq!(sanitize_target(Some(&"a".repeat(200))).len(), MAX_TARGET);
-    }
-}

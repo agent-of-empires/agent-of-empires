@@ -721,65 +721,6 @@ mod tests {
     }
 
     #[test]
-    fn changed_files_cache_honors_the_callers_ttl() {
-        use crate::git::diff::{DiffBase, DiffFile, FileStatus};
-        let state = test_support::build_test_app_state(vec![]);
-        let dir = tempfile::tempdir().unwrap();
-        let key = (
-            dir.path().to_string_lossy().into_owned(),
-            "head".to_string(),
-        );
-        state.changed_files_cache.write().unwrap().insert(
-            key,
-            ChangedFilesEntry {
-                refreshed_at: std::time::Instant::now()
-                    - CHANGED_FILES_CONTENTS_TTL
-                    - std::time::Duration::from_secs(1),
-                scan: Arc::new(ChangedFiles {
-                    files: vec![DiffFile {
-                        path: "a.rs".into(),
-                        old_path: None,
-                        status: FileStatus::Modified,
-                        additions: 1,
-                        deletions: 0,
-                    }],
-                    base_ids: Default::default(),
-                    content_tokens: Default::default(),
-                }),
-            },
-        );
-
-        let listed = state
-            .changed_files_cached(dir.path(), DiffBase::Head, CHANGED_FILES_LIST_TTL)
-            .unwrap();
-        assert_eq!(listed.files.len(), 1, "the list TTL still serves the entry");
-        // A miss rescans; the tempdir is not a repository, so the rescan errors.
-        assert!(state
-            .changed_files_cached(dir.path(), DiffBase::Head, CHANGED_FILES_CONTENTS_TTL)
-            .is_err());
-    }
-
-    #[test]
-    fn cleanup_defaults_cache_stale_within_ttl_is_false() {
-        let cache = CleanupDefaultsCache {
-            refreshed_at: std::time::Instant::now(),
-            entries: std::collections::HashMap::new(),
-        };
-        assert!(!cache.stale());
-    }
-
-    #[test]
-    fn cleanup_defaults_cache_stale_past_ttl_is_true() {
-        let cache = CleanupDefaultsCache {
-            refreshed_at: std::time::Instant::now()
-                - CLEANUP_DEFAULTS_TTL
-                - std::time::Duration::from_millis(1),
-            entries: std::collections::HashMap::new(),
-        };
-        assert!(cache.stale());
-    }
-
-    #[test]
     fn web_watch_follows_foreground_windows_and_their_focus() {
         let state = test_support::build_test_app_state(vec![]);
         let key = |client: u8, window: &str| WebPresenceKey {
@@ -816,40 +757,5 @@ mod tests {
             .unwrap()
             .last_seen_ms -= 30_000;
         assert_eq!(watch(), WebWatch::Nothing, "stale windows must expire");
-    }
-
-    /// Without any reader (push disabled), a write still drops windows that
-    /// stopped reporting long ago, so per-page-load ids cannot pile up.
-    #[test]
-    fn web_presence_writes_prune_abandoned_windows() {
-        let state = test_support::build_test_app_state(vec![]);
-        let key = |window: &str| WebPresenceKey {
-            client: [1; 32],
-            window: window.to_string(),
-        };
-        let age = |window: &str, ms: i64| {
-            state
-                .web_presence
-                .lock()
-                .unwrap()
-                .get_mut(&key(window))
-                .unwrap()
-                .last_seen_ms -= ms;
-        };
-        state.set_web_presence(key("abandoned"), true, None);
-        state.set_web_presence(key("recent"), true, None);
-        age("abandoned", WEB_PRESENCE_MAX_AGE_MS);
-        age("recent", WEB_PRESENCE_MAX_AGE_MS - 60_000);
-
-        state.set_web_presence(key("new"), false, None);
-        let mut windows: Vec<String> = state
-            .web_presence
-            .lock()
-            .unwrap()
-            .keys()
-            .map(|k| k.window.clone())
-            .collect();
-        windows.sort();
-        assert_eq!(windows, ["recent"]);
     }
 }

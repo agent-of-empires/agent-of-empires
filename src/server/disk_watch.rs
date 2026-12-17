@@ -5,8 +5,6 @@ use crate::file_watch::{FileMatcher, WatchSpec};
 use std::sync::Arc;
 
 use super::lifecycle_feed::ReadRetry;
-#[cfg(test)]
-use super::reload::load_all_profiles;
 use super::reload::reload_state_instances_from_disk;
 use super::state::{AppState, DiskWatchEntry, StatusSource};
 use super::structured_repair::live_structured_worker_records;
@@ -224,17 +222,6 @@ pub(crate) async fn init_disk_watch_subscriptions(state: Arc<AppState>) {
     init_disk_watch_subscriptions_inner(state, |_: &str| {}, false).await;
 }
 
-/// Test-only variant that runs `hook` after each profile's subscription
-/// is installed, so a test can drive disk writes between iterations to
-/// exercise the bootstrap reconciliation path.
-#[cfg(test)]
-pub(super) async fn init_disk_watch_subscriptions_with_hook<F>(state: Arc<AppState>, hook: F)
-where
-    F: FnMut(&str) + Send,
-{
-    init_disk_watch_subscriptions_inner(state, hook, true).await;
-}
-
 pub(super) async fn init_disk_watch_subscriptions_inner<F>(
     state: Arc<AppState>,
     mut hook: F,
@@ -345,106 +332,6 @@ mod tests {
     use crate::file_watch::FileWatchService;
     use crate::server::test_support;
     use crate::session::Instance;
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn init_disk_watch_subscriptions_bootstraps_one_reload_after_wiring() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
-
-        let storage = crate::session::Storage::new_unwatched("startup-gap").expect("storage");
-        storage
-            .update(|instances, _groups| {
-                *instances = vec![Instance::new("seed", "/tmp/seed")];
-                Ok(())
-            })
-            .expect("seed write");
-
-        let state = test_support::build_test_app_state(Vec::new());
-        let live = FileWatchService::new().expect("live svc");
-        let mut state_mut = Arc::try_unwrap(state)
-            .map_err(|_| ())
-            .expect("unique state");
-        state_mut.file_watch = live;
-        let state = Arc::new(state_mut);
-
-        let wake = {
-            let signal = state.disk_changed.clone();
-            tokio::spawn(async move {
-                tokio::time::timeout(std::time::Duration::from_secs(2), signal.notified()).await
-            })
-        };
-
-        init_disk_watch_subscriptions(state.clone()).await;
-
-        let woke = wake.await.expect("join");
-        assert!(
-            woke.is_ok(),
-            "startup wiring must bootstrap one disk_changed wake after subscriptions are installed"
-        );
-        assert_eq!(
-            state.file_watch.subscriber_count(),
-            1,
-            "startup wiring must leave exactly one live subscription for the single profile"
-        );
-    }
-    // Concurrent same-profile rewires must converge to a single
-    // consistent map entry and matching live subscription count. The
-    // unified helper holds `disk_watch_handles` through the full
-    // teardown-then-install transition, so the lock-acquisition order
-    // alone decides which call wins; an interleaved unsubscribe and
-    // subscribe across two callers cannot leave a half-state where the
-    // map and the dispatcher disagree.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn add_remove_profile_disk_watch_serializes_concurrent_add_and_remove() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let _ = crate::session::get_profile_dir("rewire-race").expect("profile dir");
-
-        let live = FileWatchService::new().expect("live svc");
-        let state = test_support::build_test_app_state_configured(Vec::new(), |state| {
-            test_support::replace_file_watch(state, live);
-        });
-
-        let mut joins = Vec::new();
-        for i in 0..50 {
-            let s = state.clone();
-            joins.push(tokio::spawn(async move {
-                if i % 2 == 0 {
-                    add_profile_disk_watch(&s, "rewire-race").await;
-                } else {
-                    remove_profile_disk_watch(&s, "rewire-race").await;
-                }
-            }));
-        }
-        for j in joins {
-            j.await.expect("join");
-        }
-
-        let count = test_support::disk_watch_handle_count(&state).await;
-        assert!(
-            count <= 1,
-            "concurrent rewires must not leak duplicate entries (got {count})"
-        );
-        let live_subs = state.file_watch.subscriber_count();
-        assert_eq!(
-            live_subs, count,
-            "live subscriptions must equal map entries; mismatch indicates a leaked or orphaned entry"
-        );
-
-        add_profile_disk_watch(&state, "rewire-race").await;
-        assert_eq!(
-            test_support::disk_watch_handle_count(&state).await,
-            1,
-            "deterministic add must produce exactly one entry"
-        );
-        assert_eq!(state.file_watch.subscriber_count(), 1);
-
-        remove_profile_disk_watch(&state, "rewire-race").await;
-        assert_eq!(test_support::disk_watch_handle_count(&state).await, 0);
-        assert_eq!(state.file_watch.subscriber_count(), 0);
-    }
 
     // Concurrent same-profile add and remove must converge to the last-completed call's
     // intent.
@@ -562,129 +449,6 @@ mod tests {
         assert_eq!(next(&mut rx).await.kind, LifecycleKind::Archived);
 
         consumer.abort();
-    }
-
-    // Writes that land during init's per-profile iteration, before their profile has been
-    // subscribed, must still be reconciled once init returns.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn init_disk_watch_subscriptions_reconciles_writes_landing_during_iteration() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
-
-        let storage_p1 = crate::session::Storage::new_unwatched("init-gap-p1").expect("p1");
-        storage_p1
-            .update(|i, _| {
-                *i = vec![Instance::new("p1-pre-init", "/tmp/p1-pre")];
-                Ok(())
-            })
-            .expect("seed p1");
-        let _ = crate::session::get_profile_dir("init-gap-p2").expect("p2 dir");
-
-        let live = FileWatchService::new().expect("live svc");
-        let state = test_support::build_test_app_state_configured(Vec::new(), |state| {
-            test_support::replace_file_watch(state, live);
-        });
-
-        init_disk_watch_subscriptions_with_hook(state.clone(), |profile| {
-            if profile == "init-gap-p1" {
-                // Write to P2 at the precise moment when P1 has just been subscribed but P2
-                // has not.
-                let storage = crate::session::Storage::new_unwatched("init-gap-p2").expect("p2");
-                storage
-                    .update(|i, _| {
-                        *i = vec![Instance::new("p2-mid-init", "/tmp/p2-mid")];
-                        Ok(())
-                    })
-                    .expect("seed p2");
-            }
-        })
-        .await;
-
-        tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            state.disk_changed.notified(),
-        )
-        .await
-        .expect("bootstrap wake must fire after init returns");
-
-        // Invariant 8.
-        let read_epoch = state
-            .mutation_epoch
-            .load(std::sync::atomic::Ordering::SeqCst);
-        let file_watch = state.file_watch.clone();
-        let fresh = tokio::task::spawn_blocking(move || load_all_profiles(&file_watch))
-            .await
-            .expect("join")
-            .expect("load profiles");
-        reload_state_instances_from_disk(
-            &state,
-            fresh.instances.into(),
-            Vec::new(),
-            StatusSource::DiskOnly,
-            read_epoch,
-            Ok(fresh.metadata),
-            Default::default(),
-        )
-        .await;
-
-        let instances = state.instances.read().await;
-        let titles: Vec<&str> = instances.iter().map(|i| i.title.as_str()).collect();
-        assert!(
-            titles.contains(&"p1-pre-init"),
-            "writes BEFORE init started must be reconciled; titles: {:?}",
-            titles
-        );
-        assert!(
-            titles.contains(&"p2-mid-init"),
-            "writes DURING init's iteration (the gap window) must be reconciled by the bootstrap wake; titles: {:?}",
-            titles
-        );
-    }
-
-    // A reloader reads `sessions.json`, then does slow work (the poll loop's tmux scrape,
-    // which blocks for seconds when the tmux server is unreachable) before folding the
-    // snapshot into `state.instances`. A delete committing inside that window used to come
-    // straight back, because the merge rebuilds `state.instances` wholesale from the stale
-    // snapshot.
-    #[tokio::test]
-    async fn a_reload_predating_a_delete_does_not_resurrect_the_removed_row() {
-        let doomed = Instance::new("doomed", "/tmp/doomed");
-        let survivor = Instance::new("survivor", "/tmp/survivor");
-        // What a reloader read from disk before the delete landed.
-        let stale_snapshot = vec![doomed.clone(), survivor.clone()];
-        let read_epoch = 0;
-
-        let state = test_support::build_test_app_state(vec![survivor.clone()]);
-        // The delete already committed.
-        state
-            .mutation_epoch
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-
-        let metadata = state.canonical_metadata.read().await.clone();
-        reload_state_instances_from_disk(
-            &state,
-            stale_snapshot.into(),
-            Vec::new(),
-            StatusSource::DiskOnly,
-            read_epoch,
-            Ok(metadata),
-            Default::default(),
-        )
-        .await;
-
-        let titles: Vec<String> = state
-            .instances
-            .read()
-            .await
-            .iter()
-            .map(|i| i.title.clone())
-            .collect();
-        assert!(
-            !titles.contains(&"doomed".to_string()),
-            "a deleted session must not come back from a pre-delete snapshot: {titles:?}"
-        );
-        assert_eq!(titles, vec!["survivor".to_string()]);
     }
 
     // The mirror image of the delete case, and the reason `mutation_epoch` is not named

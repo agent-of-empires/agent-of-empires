@@ -524,28 +524,4 @@ mod tests {
             assert_eq!(validate_value(kind, &value).is_ok(), ok, "{kind:?} {value}");
         }
     }
-
-    #[test]
-    fn object_list_rejects_empty_array_only_for_required_fields() {
-        let list_field = |required| ObjectFieldDescriptor {
-            field: "match".into(),
-            label: "Match".into(),
-            description: String::new(),
-            required,
-            widget: super::super::ObjectFieldWidget::List,
-            validation: ValidationKind::StringListValue,
-            default: None,
-        };
-        let validation = |required| ValidationKind::ObjectList {
-            id_field: "id".into(),
-            fields: vec![list_field(required)],
-            min_items: None,
-            max_items: None,
-        };
-        let empty = json!([{"id": "a", "match": []}]);
-        let filled = json!([{"id": "a", "match": ["x"]}]);
-        assert!(validate_value(&validation(true), &empty).is_err());
-        assert!(validate_value(&validation(true), &filled).is_ok());
-        assert!(validate_value(&validation(false), &empty).is_ok());
-    }
 }

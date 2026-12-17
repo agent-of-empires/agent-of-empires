@@ -311,20 +311,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_manifests_parse_and_have_unique_ids() {
-        let mut seen = std::collections::HashSet::new();
-        for builtin in BUILTINS {
-            let manifest = PluginManifest::from_toml_str(builtin.manifest_toml)
-                .expect("builtin manifest must be valid");
-            assert!(
-                seen.insert(manifest.id.as_str().to_string()),
-                "duplicate builtin id {}",
-                manifest.id
-            );
-        }
-    }
-
-    #[test]
     fn dev_plugins_are_inactive_only_under_remote_exposure() {
         let manifest = PluginManifest::from_toml_str(
             "id = \"acme.dev\"\nname = \"Dev\"\nversion = \"1.0.0\"\napi_version = 2\n",

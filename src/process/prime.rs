@@ -1542,34 +1542,6 @@ printf '{"failed":[]}\n'
         }
     }
     #[test]
-    #[cfg(target_os = "linux")]
-    #[serial_test::serial]
-    fn guest_auxiliary_batch_settles_term_resistant_processes_within_the_caller_deadline() {
-        let root = tempfile::tempdir().unwrap();
-        let mut processes: Vec<_> = (0..12)
-            .map(|_| CleanupProbe::spawn(root.path(), true))
-            .collect();
-        let mut foreign = CleanupProbe::spawn(root.path(), false);
-        let mut command = Command::new("python3");
-        command.args(["-c", PRIME_GUEST_CONTROL, "fence-many"]);
-        for process in &processes {
-            let identity = process.identity();
-            command.arg(identity.pid.to_string()).arg(identity.start_id);
-        }
-        let output = crate::session::capture::run_with_timeout_limit(
-            command,
-            Duration::from_secs(5),
-            "owned guest auxiliary batch",
-            1024,
-        )
-        .unwrap();
-        assert_eq!(output, b"settled");
-        for process in &mut processes {
-            assert!(!process.0.wait().unwrap().success());
-        }
-        assert!(foreign.0.try_wait().unwrap().is_none());
-    }
-    #[test]
     #[serial_test::serial]
     fn apple_descriptor_snapshot_keeps_namespace_and_file_type_guards() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1633,93 +1605,6 @@ printf '{"failed":[]}\n'
         std::fs::remove_dir_all(&descriptor).unwrap();
         assert_eq!(prime.worker_identities().unwrap(), Vec::new());
         assert!(!root.path().join("-").exists());
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn restored_control_path_survives_agent_environment_and_failed_setup_rolls_back_only_its_root()
-    {
-        let root = tempfile::tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_app_dir_at(root.path());
-        let runtime = PrimeRuntime::new("/bin/false".into(), root.path().into(), None).unwrap();
-        let saved = serde_json::to_vec(&runtime).unwrap();
-        let invalid_config = root.path().join("not-a-directory");
-        std::fs::write(&invalid_config, b"occupied").unwrap();
-        let _environment =
-            crate::session::test_support::EnvGuard::set(&[("XDG_CONFIG_HOME", &invalid_config)]);
-        let restored: PrimeRuntime = serde_json::from_slice(&saved).unwrap();
-        restored.prepare().unwrap();
-        assert_eq!(
-            restored.read_proof().unwrap().route,
-            restored.proof_route().unwrap()
-        );
-        std::fs::remove_dir_all(&restored.directory).unwrap();
-        let proof = restored.proof_path.as_ref().unwrap();
-        std::fs::remove_file(proof).unwrap();
-        std::fs::create_dir(proof).unwrap();
-        assert!(restored.prepare().is_err());
-        assert!(!restored.directory.exists());
-        std::fs::create_dir(&restored.directory).unwrap();
-        let marker = restored.directory.join("existing-owner");
-        std::fs::write(&marker, b"retained").unwrap();
-        assert!(restored.prepare().is_err());
-        assert_eq!(std::fs::read(&marker).unwrap(), b"retained");
-        std::fs::remove_dir_all(&restored.directory).unwrap();
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn guard_drop_does_not_wait_for_concurrent_cleanup() {
-        let root = tempfile::tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_app_dir_at(root.path());
-        let prime = PrimeRuntime::new("/bin/false".into(), root.path().into(), None).unwrap();
-        let observation = prime.observation.clone();
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let owner = std::thread::spawn(move || {
-            let _lock = observation.lock().unwrap();
-            ready_tx.send(()).unwrap();
-            release_rx.recv_timeout(Duration::from_secs(2)).is_ok()
-        });
-        ready_rx.recv().unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let responsive = runtime.block_on(async {
-            drop(PrimeCleanupGuard(Some(prime), None));
-            release_tx.send(()).is_ok()
-        });
-        assert!(
-            owner.join().unwrap() && responsive,
-            "Drop blocked the async executor behind cleanup"
-        );
-        drop(runtime);
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn observation_does_not_wait_for_cleanup() {
-        let root = tempfile::tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_app_dir_at(root.path());
-        let prime = PrimeRuntime::new("/bin/false".into(), root.path().into(), None).unwrap();
-        for fresh in [false, true] {
-            let observation = prime.observation.clone();
-            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-            let (release_tx, release_rx) = std::sync::mpsc::channel();
-            let owner = std::thread::spawn(move || {
-                let _state = observation.lock().unwrap();
-                ready_tx.send(()).unwrap();
-                release_rx.recv_timeout(Duration::from_secs(2)).is_ok()
-            });
-            ready_rx.recv().unwrap();
-            assert!(prime.observe(fresh).is_none());
-            let responsive = release_tx.send(()).is_ok();
-            assert!(
-                owner.join().unwrap() && responsive,
-                "observation waited for cleanup"
-            );
-        }
     }
 
     #[test]

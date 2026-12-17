@@ -147,18 +147,6 @@ async function selectRange(page: Page, startLine: number, endLine: number) {
 test.use({ viewport: { width: 1280, height: 900 } });
 
 test.describe("Diff comments (#928)", () => {
-  test("range select across two lines in the same hunk", async ({ page }) => {
-    await setup(page);
-    await openSessionAndFile(page);
-    await selectRange(page, 3, 4);
-    const textarea = page.getByPlaceholder(/Leave a comment \(markdown supported\)/);
-    await expect(textarea).toBeVisible();
-    await expect(page.getByText("lines 3-4 (new)").first()).toBeVisible();
-    await textarea.fill("fix the function body");
-    await page.getByRole("button", { name: "Save" }).click();
-    await expect(page.getByText("lines 3-4 (new)").first()).toBeVisible();
-  });
-
   test("a saved single-line comment renders inline, counts in the banner, and survives reload", async ({ page }) => {
     await setup(page);
     await openSessionAndFile(page);

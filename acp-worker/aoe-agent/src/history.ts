@@ -219,6 +219,7 @@ export function elideOldToolOutput<T extends StoredMessage>(
       };
     }
     if (message.role === "assistant" && elideCallAssistants.has(index)) {
+      if (!Array.isArray(message.content)) return message;
       const parts = message.content as AssistantHistoryPart[];
       if (!parts.some((part) => part.type === "tool-call")) return message;
       return {

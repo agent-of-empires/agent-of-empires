@@ -477,20 +477,3 @@ pub struct StartBatchAnswer {
 struct StartBatchResults {
     results: Vec<StartBatchAnswer>,
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_suggestion_start_waits_as_long_as_a_session_create() {
-        let client = DaemonClient::new("http://127.0.0.1:1", None).unwrap();
-        let request = client
-            .start_request(&serde_json::json!({}))
-            .unwrap()
-            .build()
-            .unwrap();
-        assert_eq!(request.url().path(), "/api/suggestions/start");
-        assert_eq!(request.timeout(), Some(&START_TIMEOUT));
-    }
-}

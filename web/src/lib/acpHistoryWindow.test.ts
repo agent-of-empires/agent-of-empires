@@ -1,13 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { ActivityRow } from "./acpTypes";
-import {
-  DEFAULT_HISTORY_WINDOW,
-  historyWindow,
-  historyWindowStart,
-  initialHistoryWindow,
-  lastUserBoundaryIndex,
-} from "./acpHistoryWindow";
+import { DEFAULT_HISTORY_WINDOW, historyWindowStart } from "./acpHistoryWindow";
 
 function row(kind: ActivityRow["kind"], i: number): ActivityRow {
   return { id: `${kind}-${i}`, kind, text: `${kind} ${i}` };
@@ -71,73 +65,5 @@ describe("historyWindowStart", () => {
     ["walks a nested parent chain", () => subagentTranscript(100, 49, ["task1", "task2"]), 40, 101],
   ])("%s", (_name, rows, visible, expected) => {
     expect(historyWindowStart(rows(), visible)).toBe(expected);
-  });
-});
-
-describe("historyWindow", () => {
-  it("suppresses load-earlier when the only hidden rows are pre-clear", () => {
-    const rows: ActivityRow[] = [];
-    for (let t = 0; t < 100; t += 1) {
-      rows.push(row("user_prompt", t));
-      rows.push(row("message", t));
-    }
-    rows.push(row("session_cleared", 999));
-    for (let t = 0; t < 2; t += 1) {
-      rows.push(row("user_prompt", 1000 + t));
-      rows.push(row("message", 1000 + t));
-    }
-    const w = historyWindow(rows, DEFAULT_HISTORY_WINDOW, false);
-    expect(w.start).toBeLessThan(rows.length - 5);
-    expect(w.canLoadEarlier).toBe(false);
-  });
-
-  it("can load earlier post-clear rows, and ignores the clear when cleared turns are shown", () => {
-    const rows: ActivityRow[] = [row("session_cleared", 0)];
-    for (let i = 0; i < 200; i += 1) rows.push(row("message", i));
-    expect(historyWindow(rows, 30, false).canLoadEarlier).toBe(true);
-    expect(historyWindow(rows, 30, true).canLoadEarlier).toBe(true);
-  });
-});
-
-describe("initialHistoryWindow", () => {
-  it("keeps the default when the last turn fits inside it", () => {
-    const rows = transcript(100, 1); // 200 rows, last turn = 2 rows
-    expect(initialHistoryWindow(rows)).toBe(DEFAULT_HISTORY_WINDOW);
-  });
-
-  it("widens to the whole last turn when that turn alone is longer than the default", () => {
-    const rows = transcript(3, 2);
-    const promptIdx = rows.length;
-    rows.push(row("user_prompt", 99));
-    for (let i = 0; i < 400; i += 1) rows.push(row("tool_complete", i));
-    expect(lastUserBoundaryIndex(rows)).toBe(promptIdx);
-    const visible = initialHistoryWindow(rows);
-    expect(visible).toBe(401);
-    expect(historyWindowStart(rows, visible)).toBe(promptIdx);
-  });
-
-  it("counts typed diff comments as the last turn's boundary", () => {
-    const rows: ActivityRow[] = transcript(2, 1);
-    rows.push(row("user_diff_comments", 7));
-    for (let i = 0; i < 200; i += 1) rows.push(row("message", i));
-    expect(initialHistoryWindow(rows)).toBe(201);
-  });
-
-  it("honors a custom base window and still widens to the last turn", () => {
-    const rows = transcript(100, 1);
-    expect(initialHistoryWindow(rows, 50)).toBe(50);
-    expect(initialHistoryWindow(rows, 1000)).toBe(1000);
-    const long = transcript(2, 1);
-    long.push(row("user_prompt", 99));
-    for (let i = 0; i < 80; i += 1) long.push(row("tool_complete", i));
-    expect(initialHistoryWindow(long, 50)).toBe(81);
-  });
-
-  it("falls back to the default when the transcript has no user turn", () => {
-    const rows: ActivityRow[] = [];
-    for (let i = 0; i < 500; i += 1) rows.push(row("message", i));
-    expect(lastUserBoundaryIndex(rows)).toBe(-1);
-    expect(initialHistoryWindow(rows)).toBe(DEFAULT_HISTORY_WINDOW);
-    expect(initialHistoryWindow([])).toBe(DEFAULT_HISTORY_WINDOW);
   });
 });

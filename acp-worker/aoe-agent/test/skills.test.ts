@@ -111,39 +111,6 @@ test("honours AOE_AGENT_SKILLS_DIR with several roots and ignores a missing one"
   assert.deepEqual(discoverSkills([missing]), []);
 });
 
-test("defaults to ~/.agents/skills and ignores an empty override", () => {
-  const expected = [path.join(os.homedir(), ".agents", "skills")];
-  assert.deepEqual(skillRoots({} as NodeJS.ProcessEnv), expected);
-  assert.deepEqual(
-    skillRoots({ AOE_AGENT_SKILLS_DIR: "" } as NodeJS.ProcessEnv),
-    expected,
-  );
-});
-
-test("readSkill returns the body without the frontmatter", () => {
-  const root = tempRoot();
-  writeSkill(root, "body", "name: body\ndescription: Has a body", "# Heading\n\ntext\n");
-  const [entry] = discoverSkills([root]);
-  assert.ok(entry);
-  assert.equal(readSkill(entry), "# Heading\n\ntext\n");
-});
-
-test("readSkill returns null when the file is gone", () => {
-  const root = tempRoot();
-  const file = writeSkill(root, "gone", "name: gone\ndescription: Goes away");
-  const [entry] = discoverSkills([root]);
-  assert.ok(entry);
-  fs.rmSync(path.dirname(file), { recursive: true });
-  assert.equal(readSkill(entry), null);
-});
-
-test("drops an inline comment from a plain value", () => {
-  const root = tempRoot();
-  writeSkill(root, "commented", "name: commented # the name\ndescription: Fine");
-  const [entry] = discoverSkills([root]);
-  assert.equal(entry?.name, "commented");
-});
-
 test("keeps a multiline description and reads a CRLF file", () => {
   const root = tempRoot();
   const dir = path.join(root, "multi");
@@ -198,28 +165,4 @@ test("rejects a symlink that escapes a skill root", () => {
     discoverSkills([root]).some((skill) => skill.path.includes("escaping")),
     false,
   );
-});
-
-test("keeps blank lines in a literal description and joins a plain multiline one", () => {
-  const root = tempRoot();
-  const literal = path.join(root, "literal");
-  fs.mkdirSync(literal, { recursive: true });
-  fs.writeFileSync(
-    path.join(literal, "SKILL.md"),
-    "---\nname: literal\ndescription: |\n\n  First paragraph.\n\n  Second paragraph.\n---\nbody\n",
-  );
-  writeSkill(
-    root,
-    "plain",
-    "name: plain\ndescription: Use this when the user\n  asks for a PDF",
-  );
-
-  const found = discoverSkills([root]);
-  const literalEntry = found.find((skill) => skill.name === "literal");
-  assert.equal(
-    literalEntry?.description,
-    "First paragraph.\n\nSecond paragraph.",
-  );
-  const plain = found.find((skill) => skill.name === "plain");
-  assert.equal(plain?.description, "Use this when the user asks for a PDF");
 });

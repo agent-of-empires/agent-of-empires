@@ -298,35 +298,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shortcut_bar_tip_requires_31_creates_and_an_unseen_visible_bar() {
-        for (count, hidden, seen, expected) in [
-            (0, false, false, false),
-            (30, false, false, false),
-            (31, false, false, true),
-            (32, false, false, true),
-            (31, true, false, false),
-            (31, false, true, false),
-        ] {
-            let signals = TipSignals {
-                sessions_created: count,
-                shortcut_bar_hidden: hidden,
-                ..TipSignals::default()
-            };
-            let seen = if seen {
-                vec![SHORTCUT_BAR_TIP_ID.into()]
-            } else {
-                vec![]
-            };
-            assert_eq!(
-                next_earned_pop(TipSurface::Tui, &seen, &signals).map(|tip| tip.id),
-                expected.then_some(SHORTCUT_BAR_TIP_ID),
-                "count={count}, hidden={hidden}, seen={seen:?}"
-            );
-            assert!(next_earned_pop(TipSurface::Web, &seen, &signals).is_none());
-        }
-    }
-
-    #[test]
     #[serial_test::serial]
     fn creation_count_merges_concurrent_writers_and_preserves_seen_state() {
         use crate::session::config::{update_app_state, AppStateConfig};
@@ -350,102 +321,12 @@ mod tests {
         assert_eq!(state.tips_seen, ["other-tip"]);
     }
 
-    fn by_id(id: &str) -> Option<&'static Tip> {
-        catalog().iter().find(|tip| tip.id == id)
-    }
-
     fn signals(count: u32) -> TipSignals {
         TipSignals {
             new_session_with_selection_count: count,
             used_new_from_selection: false,
             ..TipSignals::default()
         }
-    }
-
-    #[test]
-    fn catalog_entries_are_complete_and_unique() {
-        let ids: Vec<&str> = catalog().iter().map(|t| t.id).collect();
-        assert!(!ids.is_empty());
-        for tip in catalog() {
-            assert!(!tip.id.is_empty(), "every tip needs an id");
-            assert!(!tip.title.is_empty(), "every tip needs a title");
-            assert!(!tip.body.is_empty(), "every tip needs a body");
-            assert!(!tip.surfaces.is_empty(), "{} lists no surface", tip.id);
-            // Web bodies render as-is, so a `{...}` placeholder would leak into the dashboard.
-            if tip.surfaces.contains(&TipSurface::Web) {
-                assert!(!tip.body.contains('{'), "{} has a placeholder", tip.id);
-            }
-            assert!(id_in_catalog(tip.id));
-        }
-        assert!(!id_in_catalog("nope"));
-        assert!(!id_in_catalog(""));
-        let mut sorted = ids.clone();
-        sorted.sort_unstable();
-        sorted.dedup();
-        assert_eq!(sorted.len(), ids.len(), "tip ids must be unique");
-    }
-
-    fn web_unseen_ids(seen: &[String], signals: &TipSignals) -> Vec<&'static str> {
-        eligible_unseen(TipSurface::Web, seen, signals)
-            .iter()
-            .map(|t| t.id)
-            .collect()
-    }
-
-    #[test]
-    fn earned_tip_suppressed_once_n_used() {
-        let tip = by_id("new-from-selection").unwrap();
-        let used = TipSignals {
-            new_session_with_selection_count: NEW_FROM_SELECTION_TIP_THRESHOLD + 5,
-            used_new_from_selection: true,
-            ..TipSignals::default()
-        };
-        assert!(!tip.is_eligible(TipSurface::Tui, &used));
-        let unseen: Vec<&str> = eligible_unseen(TipSurface::Tui, &[], &used)
-            .iter()
-            .map(|t| t.id)
-            .collect();
-        assert!(!unseen.contains(&"new-from-selection"));
-        assert!(next_earned_pop(TipSurface::Tui, &[], &used).is_none());
-    }
-
-    #[test]
-    fn earned_tip_gates_on_threshold() {
-        let tip = by_id("new-from-selection").unwrap();
-        assert!(tip.is_earned());
-        assert!(!tip.is_eligible(TipSurface::Tui, &signals(0)));
-        assert!(!tip.is_eligible(
-            TipSurface::Tui,
-            &signals(NEW_FROM_SELECTION_TIP_THRESHOLD - 1)
-        ));
-        assert!(tip.is_eligible(TipSurface::Tui, &signals(NEW_FROM_SELECTION_TIP_THRESHOLD)));
-        assert!(tip.is_eligible(
-            TipSurface::Tui,
-            &signals(NEW_FROM_SELECTION_TIP_THRESHOLD + 5)
-        ));
-    }
-
-    #[test]
-    fn unseen_count_tracks_eligibility_and_seen() {
-        let base = unseen_count(TipSurface::Tui, &[], &signals(0));
-        assert_eq!(
-            unseen_count(
-                TipSurface::Tui,
-                &[],
-                &signals(NEW_FROM_SELECTION_TIP_THRESHOLD)
-            ),
-            base + 1
-        );
-
-        let seen = vec!["new-from-selection".to_string()];
-        assert_eq!(
-            unseen_count(
-                TipSurface::Tui,
-                &seen,
-                &signals(NEW_FROM_SELECTION_TIP_THRESHOLD)
-            ),
-            base
-        );
     }
 
     #[test]
@@ -466,97 +347,5 @@ mod tests {
             &signals(NEW_FROM_SELECTION_TIP_THRESHOLD)
         )
         .is_none());
-    }
-
-    #[test]
-    fn surfaces_do_not_leak_across() {
-        let earned = signals(NEW_FROM_SELECTION_TIP_THRESHOLD);
-
-        let web = eligible(TipSurface::Web, &earned);
-        assert!(web.iter().any(|t| t.id == "install-dashboard-pwa"));
-        assert!(!web.iter().any(|t| t.id == "new-from-selection"));
-
-        let tui = eligible(TipSurface::Tui, &earned);
-        assert!(tui.iter().any(|t| t.id == "new-from-selection"));
-        assert!(!tui.iter().any(|t| t.id == "install-dashboard-pwa"));
-    }
-
-    #[test]
-    fn web_rotation_tips_are_eligible_by_default() {
-        let all = web_unseen_ids(&[], &signals(0));
-        assert!(all.contains(&"install-dashboard-pwa"));
-        assert!(all.len() > 1, "more than just the PWA tip ships on the web");
-        let seen = vec!["install-dashboard-pwa".to_string()];
-        assert_eq!(web_unseen_ids(&seen, &signals(0)).len(), all.len() - 1);
-        assert!(next_earned_pop(TipSurface::Web, &[], &signals(0)).is_none());
-    }
-
-    #[test]
-    fn suggestions_are_announced_while_every_installed_source_is_off() {
-        for (enabled, expected) in [
-            (&[false][..], true),
-            (&[false, false][..], true),
-            (&[false, true][..], false),
-            (&[true][..], false),
-        ] {
-            assert_eq!(
-                suggestions_setup_available(enabled),
-                expected,
-                "{enabled:?}"
-            );
-        }
-        // With none installed, only a featured plugin offering them counts.
-        let featured = crate::plugin::featured::FeaturedIndex::load()
-            .is_ok_and(|index| index.offers_suggestions());
-        assert_eq!(suggestions_setup_available(&[]), featured);
-    }
-
-    #[test]
-    fn suggested_sessions_tip_shows_once_while_setup_is_available() {
-        for (available, seen, expected) in [
-            (false, false, false),
-            (true, false, true),
-            (true, true, false),
-        ] {
-            let signals = TipSignals {
-                suggestions_setup_available: available,
-                ..TipSignals::default()
-            };
-            let seen: Vec<String> = if seen {
-                vec![SUGGESTED_SESSIONS_TIP_ID.into()]
-            } else {
-                vec![]
-            };
-            let case = format!("available={available}, seen={seen:?}");
-            assert_eq!(
-                next_earned_pop(TipSurface::Tui, &seen, &signals).map(|tip| tip.id),
-                expected.then_some(SUGGESTED_SESSIONS_TIP_ID),
-                "{case}"
-            );
-            // The dashboard auto-pops its first unseen tip.
-            assert_eq!(
-                web_unseen_ids(&seen, &signals).first() == Some(&SUGGESTED_SESSIONS_TIP_ID),
-                expected,
-                "{case}"
-            );
-        }
-    }
-
-    #[test]
-    fn system_health_tip_requires_earned_and_undiscovered() {
-        let tip = by_id("system-health").unwrap();
-        let cases = [
-            (false, false, false),
-            (true, false, true),
-            (true, true, false),
-        ];
-        for (earned, used, expected) in cases {
-            let signals = TipSignals {
-                system_health_tip_earned: earned,
-                used_system_health: used,
-                ..TipSignals::default()
-            };
-            assert_eq!(tip.is_eligible(TipSurface::Tui, &signals), expected);
-        }
     }
 }

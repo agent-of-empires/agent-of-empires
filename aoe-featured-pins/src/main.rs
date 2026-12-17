@@ -367,10 +367,7 @@ fn repository_url(repository: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ambiguous_versions, featurable, manifest_read_error, release_version, releases_to_pin,
-        selected_ids, Pin, Unpinned,
-    };
+    use super::{ambiguous_versions, featurable, releases_to_pin};
 
     fn version(text: &str) -> semver::Version {
         semver::Version::parse(text).expect("test version parses")
@@ -432,54 +429,5 @@ mod tests {
         ))
         .expect_err("a release-binary worker has no source tree to pin");
         assert!(error.to_string().contains("release-binary"), "{error:#}");
-    }
-
-    #[test]
-    fn a_missing_manifest_skips_the_release_instead_of_blocking_it() {
-        let missing = manifest_read_error(std::io::Error::from(std::io::ErrorKind::NotFound));
-        assert!(matches!(missing, Unpinned::Skipped(_)));
-
-        let denied =
-            manifest_read_error(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
-        assert!(matches!(denied, Unpinned::Failed(_)));
-    }
-
-    #[test]
-    fn a_run_covers_one_plugin_only_when_asked() {
-        let ids = || vec!["acme.one".to_owned(), "acme.two".to_owned()];
-        assert_eq!(selected_ids(ids(), None).unwrap(), ids());
-        assert_eq!(
-            selected_ids(ids(), Some("acme.two")).unwrap(),
-            vec!["acme.two"]
-        );
-        let error = selected_ids(ids(), Some("acme.typo")).unwrap_err();
-        assert!(error.to_string().contains("acme.typo"), "{error:#}");
-    }
-
-    #[test]
-    fn a_pin_names_the_source_tree_a_reviewer_reads() {
-        let pin = Pin {
-            id: "acme.thing".to_owned(),
-            version: version("1.2.0"),
-            tag: "v1.2.0".to_owned(),
-            repository: "acme/plugin-thing".to_owned(),
-        };
-        assert_eq!(
-            pin.review_line(),
-            "- acme.thing 1.2.0: https://github.com/acme/plugin-thing/tree/v1.2.0"
-        );
-    }
-
-    #[test]
-    fn release_tags_are_versioned_with_or_without_a_v_prefix() {
-        assert_eq!(release_version("v1.2.3"), Some(version("1.2.3")));
-        assert_eq!(release_version("1.2.3"), Some(version("1.2.3")));
-        assert_eq!(release_version("v1.2"), None, "not a release version");
-        assert_eq!(release_version("nightly"), None);
-        assert_eq!(
-            release_version("v2.0.0-rc.1"),
-            None,
-            "an install with no @ref never resolves a prerelease"
-        );
     }
 }

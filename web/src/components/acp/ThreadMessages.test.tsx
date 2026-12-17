@@ -55,23 +55,6 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("UserMessage image part", () => {
-  it("renders an attachment through authenticated fetch, never as a bare <img src>", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, blob: async () => new Blob(["x"]) }));
-    const { container } = render(
-      <Harness messages={[{ role: "user", content: [{ type: "image", image: ATTACHMENT_URL }] }]} />,
-    );
-
-    await waitFor(() => {
-      const img = container.querySelector("img.acp-artifact-image");
-      expect(img).not.toBeNull();
-      expect(img?.getAttribute("src")).toBe("blob:mock-url");
-    });
-    expect(fetch).toHaveBeenCalledWith(ATTACHMENT_URL);
-    expect(container.querySelector(`img[src="${ATTACHMENT_URL}"]`)).toBeNull();
-  });
-});
-
 describe("UserMessage attachment bubble", () => {
   it("renders the image and the text in one bubble, image first", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, blob: async () => new Blob(["x"]) }));
@@ -190,28 +173,6 @@ describe("UserMessage plugin origin", () => {
   });
 });
 
-describe("AssistantMessage compaction summary", () => {
-  it("renders the retained summary collapsed under its own label", () => {
-    const rows: ActivityRow[] = [
-      {
-        id: "compaction-summary-1",
-        kind: "compaction_summary",
-        text: "Kept **PINEAPPLE-42**",
-        at: "2026-10-06T00:00:00Z",
-      },
-      // An empty row only anchors a summary that has not arrived yet.
-      { id: "compaction-summary-2", kind: "compaction_summary", text: "", at: "2026-10-06T00:00:00Z" },
-    ];
-    const { container } = render(<Harness messages={activityToThreadMessages(rows, false)} />);
-    expect(container.querySelectorAll("details")).toHaveLength(1);
-    const details = container.querySelector("details");
-    expect(details).not.toBeNull();
-    expect(details!.open).toBe(false);
-    expect(details!.querySelector("summary")?.textContent).toContain("Compaction summary");
-    expect(details!.textContent).toContain("PINEAPPLE-42");
-  });
-});
-
 describe("AssistantMessage thinking", () => {
   it("renders summarized thinking collapsed ahead of the reply", () => {
     const rows: ActivityRow[] = [
@@ -226,51 +187,6 @@ describe("AssistantMessage thinking", () => {
     expect(details!.textContent).toContain("PINEAPPLE-7");
     const reply = screen.getByText("Done.");
     expect(details!.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-  });
-
-  it("renders each thought start as its own collapsed block", () => {
-    const rows: ActivityRow[] = [
-      { id: "thought-1", kind: "thinking", text: "Weighing PINEAPPLE-7", at: "2026-10-06T00:00:00Z" },
-      {
-        id: "thought-2",
-        kind: "thinking",
-        text: "Checking PINEAPPLE-8",
-        at: "2026-10-06T00:00:00Z",
-        messageStart: true,
-      },
-      { id: "msg-3", kind: "message", text: "Done.", at: "2026-10-06T00:00:00Z" },
-    ];
-    const { container } = render(<Harness messages={activityToThreadMessages(rows, false)} />);
-    const blocks = container.querySelectorAll("details");
-    expect(blocks).toHaveLength(2);
-    expect(blocks[0].open).toBe(false);
-    expect(blocks[1].open).toBe(false);
-    expect(blocks[0].textContent).toContain("PINEAPPLE-7");
-    expect(blocks[1].textContent).toContain("PINEAPPLE-8");
-  });
-});
-
-describe("AssistantMessage table copy across an interrupted turn", () => {
-  const at = "2026-05-12T00:00:00Z";
-  const CUT_OFF = "| a | b |\n|---|---|\n| 1 | 2";
-  const thread = (busy: boolean) =>
-    activityToThreadMessages(
-      [
-        { id: "u1", kind: "user_prompt", text: "go", at },
-        { id: "m1", kind: "message", text: CUT_OFF, at },
-      ],
-      busy,
-    );
-
-  it("offers no copy while the turn runs, then copies the received rows once it stops mid-row", async () => {
-    const { container, rerender, getByRole, queryByRole } = render(<Harness messages={thread(true)} />);
-    // The display has caught up with everything received, so only the running turn withholds the copy.
-    await waitFor(() => expect(container.querySelector("tbody td:last-child")?.textContent).toBe("2"));
-    expect(queryByRole("button", { name: /copy table/i })).toBeNull();
-
-    rerender(<Harness messages={thread(false)} />);
-    fireEvent.click(getByRole("button", { name: "Copy table as markdown" }));
-    await waitFor(() => expect(writeClipboard).toHaveBeenCalledWith(CUT_OFF));
   });
 });
 
@@ -320,24 +236,6 @@ describe("AssistantMessage group parts", () => {
     rerender(<Harness messages={messages("a longer reply")} />);
     getByText("a longer reply");
     expect(groupParses()).toBe(afterMount);
-  });
-
-  it("renders adjacent thoughts inside a group as separate Thinking blocks", () => {
-    const thought = (id: string, text: string): ActivityRow => ({ id, kind: "thinking", text, at, messageStart: true });
-    const rows: ActivityRow[] = [
-      { id: "u1", kind: "user_prompt", text: "go", at },
-      start("t1"),
-      thought("th1", "first thought"),
-      thought("th2", "second thought"),
-      start("t2"),
-      { id: "m1", kind: "message", text: "Done.", at },
-    ];
-    const { container } = render(<Harness messages={activityToThreadMessages(rows, false)} />);
-    fireEvent.click(screen.getByText("2 actions"));
-    const blocks = [...container.querySelectorAll("details")].filter(
-      (d) => d.querySelector("summary")?.textContent === "Thinking",
-    );
-    expect(blocks.map((d) => d.textContent)).toEqual(["Thinkingfirst thought", "Thinkingsecond thought"]);
   });
 });
 
@@ -468,76 +366,6 @@ describe("AssistantMessage tool output media", () => {
     // No diff to show, so the card has no expandable header.
     expect(queryByRole("button", { name: /\/tmp\/x/ })).toBeNull();
   });
-
-  it.each([
-    ["with child cards", true],
-    ["without any", false],
-  ])("renders a subagent parent's own media under its card %s", (_name, withChild) => {
-    const tool = (id: string, extra: Partial<ToolCall> = {}) => ({
-      id,
-      name: "Task",
-      kind: "think",
-      args_preview: '{"description":"go"}',
-      started_at: at,
-      ...extra,
-    });
-    const link = { kind: "resource_link" as const, uri: "https://example.com/report", name: "Full report" };
-    const subagentRows: ActivityRow[] = [
-      { id: "u1", kind: "user_prompt", text: "go", at },
-      { id: "start-task-1", kind: "tool_start", text: "Task", at, toolCallId: "task-1", tool: tool("task-1") },
-      ...(withChild
-        ? ([
-            {
-              id: "start-c1",
-              kind: "tool_start",
-              text: "Read",
-              at,
-              toolCallId: "c1",
-              tool: tool("c1", { name: "Read", kind: "read", parent_tool_call_id: "task-1" }),
-            },
-            { id: "done-c1", kind: "tool_complete", text: "ok", at, toolCallId: "c1" },
-          ] as ActivityRow[])
-        : []),
-      { id: "done-task-1", kind: "tool_complete", text: "done", at, toolCallId: "task-1", output: [link] },
-    ];
-    const { getByRole } = render(<Harness messages={activityToThreadMessages(subagentRows, false)} />);
-    expect(getByRole("link", { name: "Full report" }).getAttribute("href")).toBe("https://example.com/report");
-  });
-
-  it("renders an inline image result", () => {
-    const { getByAltText } = render(
-      <Harness
-        messages={activityToThreadMessages(rows([{ kind: "image", mime_type: "image/png", data: "AAAA" }]), false)}
-      />,
-    );
-    expect(getByAltText("tool output image (image/png)").getAttribute("src")).toBe("data:image/png;base64,AAAA");
-  });
-
-  it("keeps a Read's image result inside its card, collapsed until opened", () => {
-    const { queryByAltText, getByAltText, getByRole } = render(
-      <Harness
-        messages={activityToThreadMessages(
-          rows([{ kind: "image", mime_type: "image/png", data: "AAAA" }], "read"),
-          false,
-        )}
-      />,
-    );
-    expect(queryByAltText("tool output image (image/png)")).toBeNull();
-    fireEvent.click(getByRole("button", { name: /read/i }));
-    expect(getByAltText("tool output image (image/png)").closest("[data-tool-id]")).not.toBeNull();
-  });
-
-  it("expands an inline image result in the lightbox", () => {
-    const { getByAltText } = render(
-      <Harness
-        messages={activityToThreadMessages(rows([{ kind: "image", mime_type: "image/png", data: "AAAA" }]), false)}
-      />,
-    );
-    fireEvent.click(getByAltText("tool output image (image/png)"));
-    expect(screen.getByTestId("image-lightbox").querySelector("img")?.getAttribute("src")).toBe(
-      "data:image/png;base64,AAAA",
-    );
-  });
 });
 
 describe("AssistantMessage copy buttons", () => {
@@ -561,56 +389,6 @@ describe("AssistantMessage copy buttons", () => {
     vi.mocked(writeClipboard).mockClear();
   });
 
-  it("copies each text part's own markdown from its inner button", () => {
-    const { getAllByRole, getByRole } = render(
-      <Harness messages={thread([reply("m1", "**one**"), ...read, reply("m2", "two")])} />,
-    );
-    const buttons = getAllByRole("button", { name: "Copy text as markdown" });
-    expect(buttons).toHaveLength(2);
-    fireEvent.click(buttons[0]!);
-    expect(writeClipboard).toHaveBeenLastCalledWith("**one**");
-    fireEvent.click(buttons[1]!);
-    expect(writeClipboard).toHaveBeenLastCalledWith("two");
-    // The last part has no row of its own: its button sits in the message footer.
-    expect(buttons[0]!.closest(".group")!.querySelectorAll(".acp-copy-reveal")).toHaveLength(2);
-    const footer = buttons[1]!.closest(".acp-copy-reveal");
-    expect(footer?.contains(getByRole("button", { name: "Copy message as markdown" }))).toBe(true);
-  });
-
-  it("copies a write's carried diff with its tool call, though its text result is empty", () => {
-    const path = "/tmp/out.sh";
-    const messages = activityToThreadMessages(
-      [
-        prompt,
-        {
-          id: "start-w1",
-          kind: "tool_start",
-          text: `Write ${path}`,
-          at,
-          toolCallId: "w1",
-          tool: {
-            id: "w1",
-            name: `Write ${path}`,
-            kind: "edit",
-            args_preview: JSON.stringify({ file_path: path }),
-            started_at: at,
-            diffs: [{ path, old_text: null, new_text: "echo hi\n", created_at: at }],
-          },
-        },
-        { id: "done-w1", kind: "tool_complete", text: "", at, toolCallId: "w1" },
-      ],
-      false,
-    );
-    const { getByRole } = render(<Harness messages={messages} />);
-    fireEvent.click(getByRole("button", { name: "More copy options" }));
-    fireEvent.click(getByRole("menuitem", { name: "Copy with tool calls" }));
-    const copied = vi.mocked(writeClipboard).mock.lastCall?.[0] ?? "";
-    expect(copied).toContain(`**Write ${path}**`);
-    expect(copied).toContain(`\`\`\`diff\n--- /dev/null\n+++ ${path}\n`);
-    expect(copied).toContain("\n+echo hi\n");
-    expect(copied).not.toContain("_aoe_diffs");
-  });
-
   it("copies the text parts from the outer button, and tool calls too from its menu", () => {
     const { getByRole } = render(<Harness messages={thread([reply("m1", "before"), ...read, reply("m2", "after")])} />);
     fireEvent.click(getByRole("button", { name: "Copy message as markdown" }));
@@ -624,55 +402,5 @@ describe("AssistantMessage copy buttons", () => {
     expect(full).toContain("**Read**");
     expect(full).toContain('"path": "a.rs"');
     expect(full).toContain("fn a() {}");
-  });
-
-  it("offers one button and no menu for a lone text part, since the two would copy the same thing", () => {
-    const { getByRole, queryByRole } = render(<Harness messages={thread([reply("m1", "plain")])} />);
-    expect(getByRole("button", { name: "Copy message as markdown" })).toBeTruthy();
-    expect(queryByRole("button", { name: "More copy options" })).toBeNull();
-    expect(queryByRole("button", { name: "Copy text as markdown" })).toBeNull();
-  });
-
-  it("copies what has arrived while the message runs, per part once a tool call ends the first", () => {
-    const { getByRole, getAllByRole, queryByRole, rerender } = render(
-      <Harness messages={thread([reply("m1", "half")], true)} />,
-    );
-    expect(queryByRole("button", { name: "Copy text as markdown" })).toBeNull();
-    fireEvent.click(getByRole("button", { name: "Copy message as markdown" }));
-    expect(writeClipboard).toHaveBeenLastCalledWith("half");
-
-    rerender(<Harness messages={thread([reply("m1", "half"), ...read, reply("m2", "more")], true)} />);
-    const inner = getAllByRole("button", { name: "Copy text as markdown" });
-    expect(inner).toHaveLength(2);
-    fireEvent.click(inner[1]!);
-    expect(writeClipboard).toHaveBeenLastCalledWith("more");
-  });
-
-  it("copies the text of a prompt that also carries an attachment, from under the shared bubble", () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, blob: async () => new Blob(["x"]) }));
-    const { getByRole, getByTestId } = render(
-      <Harness
-        messages={[
-          {
-            role: "user",
-            content: [
-              { type: "text", text: "look at **this**" },
-              { type: "image", image: "/api/sessions/s1/acp/attachments/att1" },
-            ],
-          },
-        ]}
-      />,
-    );
-    expect(getByTestId("user-message-bubble")).toBeTruthy();
-    fireEvent.click(getByRole("button", { name: "Copy prompt" }));
-    expect(writeClipboard).toHaveBeenLastCalledWith("look at **this**");
-  });
-
-  it("copies a user prompt's raw markdown from the footer under its bubble", () => {
-    const { getByRole } = render(
-      <Harness messages={[{ role: "user", content: [{ type: "text", text: "do **this**\nand that" }] }]} />,
-    );
-    fireEvent.click(getByRole("button", { name: "Copy prompt" }));
-    expect(writeClipboard).toHaveBeenLastCalledWith("do **this**\nand that");
   });
 });

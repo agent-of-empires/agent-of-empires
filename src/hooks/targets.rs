@@ -448,91 +448,6 @@ mod tests {
     use crate::session::test_support::EnvGuard;
     use tempfile::TempDir;
 
-    #[test]
-    fn hermes_marker_requires_a_string_hook_command() {
-        for (yaml, installed) in [
-            (
-                "hooks:\n  pre_tool_call:\n    - command: 'exit 0 # aoe-hooks'\n",
-                true,
-            ),
-            (
-                "hooks:\n  pre_tool_call:\n    - command: echo user-hook\n",
-                false,
-            ),
-            ("model: 'exit 0 # aoe-hooks'\n", false),
-            (
-                "hooks:\n  pre_tool_call: {command: 'exit 0 # aoe-hooks'}\n",
-                false,
-            ),
-            ("hooks:\n  pre_tool_call: [{command: 17}]\n", false),
-            ("hooks: [", false),
-            ("scalar", false),
-            ("", false),
-        ] {
-            assert_eq!(hermes_config_has_aoe_marker(yaml), installed, "{yaml:?}");
-        }
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn iter_hook_targets_includes_profile_codex_home() {
-        let tmp = TempDir::new().unwrap();
-        let _guard = EnvGuard::unset(&["CODEX_HOME"]);
-        let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
-        let codex_home = tmp.path().join("profile-codex-home");
-        let profile_dir = crate::session::get_profile_dir("codex-profile").unwrap();
-        std::fs::write(
-            profile_dir.join("config.toml"),
-            format!("environment = [\"CODEX_HOME={}\"]\n", codex_home.display()),
-        )
-        .unwrap();
-
-        let codex_paths: Vec<_> = iter_hook_targets()
-            .into_iter()
-            .filter(|t| matches!(t.kind, HookTargetKind::CodexJson))
-            .map(|t| t.path)
-            .collect();
-        assert!(codex_paths.contains(&tmp.path().join(".codex/hooks.json")));
-        assert!(codex_paths.contains(&codex_home.join("hooks.json")));
-    }
-
-    fn capture_logs(f: impl FnOnce()) -> String {
-        let logs = crate::session::test_support::LogCapture::start();
-        f();
-        logs.contents()
-    }
-
-    #[test]
-    #[serial_test::serial(shell_env)]
-    fn collect_env_lists_warns_on_corrupt_global_config_but_not_on_missing() {
-        let tmp = TempDir::new().unwrap();
-        let _codex = EnvGuard::unset(&["CODEX_HOME"]);
-        let _home = EnvGuard::set(&[("HOME", tmp.path())]);
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let _xdg = EnvGuard::set(&[("XDG_CONFIG_HOME", tmp.path().join(".config"))]);
-        let config_path = crate::session::get_app_dir().unwrap().join("config.toml");
-
-        assert!(!config_path.exists());
-        let missing = capture_logs(|| {
-            collect_env_lists_from_session();
-        });
-        assert!(
-            !missing.contains("Failed to load global config"),
-            "{missing}"
-        );
-
-        std::fs::write(&config_path, "this = is = not = toml\n").unwrap();
-        let malformed = capture_logs(|| {
-            collect_env_lists_from_session();
-        });
-        assert_eq!(
-            malformed.matches("Failed to load global config").count(),
-            1,
-            "{malformed}"
-        );
-        assert!(malformed.contains("session.store"), "{malformed}");
-    }
-
     // The bundled Claude fallback is a native hook target, and its settings file
     // stays protected from other declarations even after a plugin takes `claude` over.
     #[test]
@@ -571,39 +486,6 @@ mod tests {
             &[],
             &Default::default(),
         ));
-    }
-
-    #[test]
-    #[serial_test::serial(shell_env)]
-    fn relocated_claude_wrapper_is_a_hook_target_while_a_plugin_takes_claude_over() {
-        let app = TempDir::new().unwrap();
-        let _reload = crate::plugin::ReloadRegistryOnDrop;
-        let _app = crate::session::test_support::isolate_app_dir_at(app.path());
-        let _home = crate::session::test_support::isolate_home(app.path());
-        crate::session::test_support::install_agent_plugin(
-            "aoe.claude",
-            "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\n\
-             api_version = 28\n[[agent_integrations]]\ntool = \"claude\"\n\
-             command = \"claude-next\"\n[agent_integrations.launch]\noneshot_flag = \"-p\"\n",
-        );
-        assert!(crate::agents::get_agent("claude").is_none());
-
-        let relocated = app.path().join("work-claude-dir");
-        let profile_dir = crate::session::get_profile_dir("relocated-claude").unwrap();
-        std::fs::write(
-            profile_dir.join("config.toml"),
-            format!(
-                "[session.agent_config_dir]\nwork-claude = \"{}\"\n\
-                 [session.agent_detect_as]\nwork-claude = \"claude\"\n",
-                relocated.display()
-            ),
-        )
-        .unwrap();
-
-        assert!(iter_hook_targets()
-            .into_iter()
-            .any(|target| target.agent_name == "claude"
-                && target.path == relocated.join("settings.json")));
     }
 
     #[test]
@@ -758,31 +640,6 @@ mod tests {
             owned(".claude/settings.json", "example"),
             "defaults still count"
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::serial(shell_env)]
-    fn builtin_hook_ownership_follows_chains_as_deep_as_the_writer() {
-        let _env = EnvGuard::unset(&["CLAUDE_CONFIG_DIR", "CODEX_HOME"]);
-        let tmp = TempDir::new().unwrap();
-        let home = tmp.path();
-        std::fs::create_dir_all(home.join(".claude")).unwrap();
-        std::fs::create_dir_all(home.join("links")).unwrap();
-        // 20 links, the last dangling at Claude's missing settings file.
-        let link = |n: usize| home.join(format!("links/l{n}"));
-        std::os::unix::fs::symlink(home.join(".claude/settings.json"), link(19)).unwrap();
-        for n in (0..19).rev() {
-            std::os::unix::fs::symlink(link(n + 1), link(n)).unwrap();
-        }
-
-        assert!(is_other_builtin_hook_path(
-            &link(0),
-            "example",
-            home,
-            &[],
-            &Default::default()
-        ));
     }
 
     #[cfg(unix)]

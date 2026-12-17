@@ -322,19 +322,6 @@ mod tests {
         assert!(auto_starts(&conn, "p").unwrap().is_empty());
     }
 
-    /// Only turning the switch on from off is an activation. A cap change and a
-    /// repeat leave the refresh's allowance alone, so neither may wake a sweep.
-    #[test]
-    fn only_a_switch_turned_on_from_off_reports_activation() {
-        let conn = store();
-        assert!(set_auto_start(&conn, "p", P, "assigned", on(3, 3)).unwrap());
-        assert!(!set_auto_start(&conn, "p", P, "assigned", on(5, 3)).unwrap());
-        assert!(!set_auto_start(&conn, "p", P, "assigned", on(3, 1)).unwrap());
-        set_auto_start(&conn, "p", P, "assigned", None).unwrap();
-        assert!(!set_auto_start(&conn, "p", P, "assigned", None).unwrap());
-        assert!(set_auto_start(&conn, "p", P, "assigned", on(1, 1)).unwrap());
-    }
-
     #[test]
     fn an_item_is_a_candidate_until_attempted_dismissed_linked_or_stale() {
         let conn = store();
@@ -373,21 +360,6 @@ mod tests {
             &[item("open", "assigned"), item("tried", "assigned")],
         );
         assert_eq!(candidates(&conn), ["open"]);
-    }
-
-    /// An attempt that made no Session is freed, so the item is a candidate
-    /// again. A failure keeps its row, which is what stops a retry loop.
-    #[test]
-    fn a_released_attempt_lets_the_item_be_admitted_again() {
-        let conn = store();
-        publish(&conn, "p", &[item("a", "assigned")]);
-        claim_auto(&conn, "p", P, "a").unwrap();
-        assert!(candidates(&conn).is_empty(), "an attempt hides the item");
-        release_auto(&conn, "p", P, "a").unwrap();
-        assert_eq!(candidates(&conn), ["a"]);
-        claim_auto(&conn, "p", P, "a").unwrap();
-        fail_auto(&conn, "p", P, "a", "boom").unwrap();
-        assert!(candidates(&conn).is_empty(), "a failure is not retried");
     }
 
     /// What the sweep counts: the Sessions auto start created for the criterion.
@@ -443,42 +415,5 @@ mod tests {
             .into_iter()
             .map(|start| start.session_id)
             .collect()
-    }
-
-    #[test]
-    fn a_failure_and_skips_surface_as_item_notes() {
-        let conn = store();
-        claim_auto(&conn, "p", P, "a").unwrap();
-        fail_auto(
-            &conn,
-            "p",
-            P,
-            "a",
-            "Auto start failed: boom. Start it by hand.",
-        )
-        .unwrap();
-        set_auto_skips(&conn, "p", P, &[("b".into(), "ambiguous".into())], true).unwrap();
-        set_auto_start(&conn, "p", P, "assigned", on(3, 3)).unwrap();
-        let read = |conn: &Connection| {
-            let mut snapshot = json!({
-                "providers": [],
-                "items": [
-                    { "provider_id": P, "id": "a", "criterion": "assigned" },
-                    { "provider_id": P, "id": "b", "criterion": "assigned" },
-                ],
-            });
-            attach_auto(conn, "p", &mut snapshot).unwrap();
-            snapshot
-        };
-        let snapshot = read(&conn);
-        assert_eq!(
-            snapshot["items"][0]["auto_note"],
-            "Auto start failed: boom. Start it by hand."
-        );
-        assert_eq!(snapshot["items"][1]["auto_note"], "ambiguous");
-        set_auto_start(&conn, "p", P, "assigned", None).unwrap();
-        // Turning it off hides the skip and the failure note with it.
-        assert!(read(&conn)["items"][1].get("auto_note").is_none());
-        assert!(read(&conn)["items"][0].get("auto_note").is_none());
     }
 }

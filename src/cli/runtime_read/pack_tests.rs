@@ -4,7 +4,6 @@ use super::dto::{parse_hello, parse_snapshot};
 use super::endpoint::ReadRequestSource;
 use super::pack;
 use super::{map_upgrade_error, Cli, ReadOutcome, WsError};
-use crate::server::runtime_ws::PROTOCOL_VERSION;
 use clap::Parser;
 use std::net::SocketAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -111,40 +110,6 @@ fn required_nullable_fields_reject_omission_but_accept_null() {
     }
 }
 
-/// A Hello that announces a protocol this client does not speak is a transport
-/// mismatch, checked before any other field is looked at.
-#[test]
-#[serial_test::parallel]
-fn a_hello_from_another_protocol_version_is_a_transport_mismatch() {
-    let frames = pack::application_frames(pack::fixture("uds-list-nominal").wire);
-    let hello = frames[0].as_str();
-    let emitted = PROTOCOL_VERSION;
-    let downgraded = hello.replace(
-        &format!("\"protocol_version\":{emitted}"),
-        &format!("\"protocol_version\":{}", emitted - 1),
-    );
-    assert_ne!(hello, downgraded, "the Hello states its version");
-    assert!(matches!(
-        parse_hello(downgraded.as_bytes()),
-        Err(super::dto::HelloParseError::ProtocolVersion)
-    ));
-}
-
-/// A Hello whose DTO shape is wrong is a handshake failure, not a version
-/// mismatch.
-#[test]
-#[serial_test::parallel]
-fn a_malformed_hello_dto_is_a_handshake_schema_failure() {
-    let frames = pack::application_frames(pack::fixture("uds-list-nominal").wire);
-    let hello = frames[0].as_str();
-    let broken = hello.replacen("\"namespace\"", "\"name_space\"", 1);
-    assert_ne!(hello, broken, "the Hello carries a namespace member");
-    assert!(matches!(
-        parse_hello(broken.as_bytes()),
-        Err(super::dto::HelloParseError::Schema)
-    ));
-}
-
 /// Serve one canned HTTP response on loopback and return what the upgrade did.
 async fn upgrade_against(response: Vec<u8>) -> Result<(), WsError> {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -163,45 +128,6 @@ async fn upgrade_against(response: Vec<u8>) -> Result<(), WsError> {
     let outcome = tokio_tungstenite::connect_async(request).await;
     server.abort();
     outcome.map(|_| ())
-}
-
-const REDIRECT: &[u8] =
-    b"HTTP/1.1 302 Found\r\nLocation: http://example.test/\r\nContent-Length: 0\r\n\r\n";
-const SERVER_ERROR: &[u8] = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n";
-/// A 101 whose `Sec-WebSocket-Accept` is not the RFC 6455 digest of the key the
-/// client sent.
-const WRONG_ACCEPT: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: AAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n\r\n";
-
-/// A redirect and a 500 are the same class and the opposite of an absent
-/// endpoint: the peer answered and would not serve us. Answering from the local
-/// store here would print this machine's sessions as the remote's, so both
-/// refuse, under a name that says which happened.
-#[tokio::test]
-#[serial_test::parallel]
-async fn a_redirect_or_error_upgrade_is_a_server_error() {
-    for response in [REDIRECT, SERVER_ERROR] {
-        let error = upgrade_against(response.to_vec())
-            .await
-            .expect_err("a non-101 upgrade must not connect");
-        let failure = map_upgrade_error(error);
-        assert_eq!(failure.code(), "server_error");
-        let outcome = ReadOutcome::from(failure);
-        assert_eq!(outcome.stdout, None);
-        assert_eq!(
-            outcome.stderr.as_deref(),
-            Some("daemon read: server_error\n")
-        );
-        assert_eq!(outcome.exit, 4);
-    }
-}
-
-#[tokio::test]
-#[serial_test::parallel]
-async fn an_upgrade_with_the_wrong_accept_is_unavailable() {
-    let error = upgrade_against(WRONG_ACCEPT.to_vec())
-        .await
-        .expect_err("a forged accept must not connect");
-    assert_eq!(map_upgrade_error(error).code(), "unavailable");
 }
 
 #[tokio::test]

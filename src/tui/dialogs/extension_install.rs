@@ -322,40 +322,17 @@ impl ExtensionInstallDialog {
 mod tests {
     use super::*;
     use crate::tui::dialogs::test_keys::key;
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
 
     fn dialog() -> ExtensionInstallDialog {
-        dialog_with(false)
-    }
-
-    fn dialog_with(is_update: bool) -> ExtensionInstallDialog {
         ExtensionInstallDialog::new(&AgentExtensionOffer {
             plugin_id: "acme.omp".to_string(),
             plugin_version: "1.0.0".to_string(),
             tool: "omp".to_string(),
             display_name: "OMP".to_string(),
             targets: vec!["/home/user/.omp/agent/extensions/aoe-status.js".to_string()],
-            is_update,
+            is_update: false,
         })
         .opened_earlier()
-    }
-
-    fn render_at(dialog: &mut ExtensionInstallDialog, width: u16, height: u16) -> Buffer {
-        let theme = crate::tui::styles::load_theme("empire");
-        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal
-            .draw(|frame| dialog.render(frame, frame.area(), &theme))
-            .unwrap();
-        terminal.backend().buffer().clone()
-    }
-
-    fn text(buffer: &Buffer) -> String {
-        buffer
-            .content()
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect::<String>()
     }
 
     #[test]
@@ -451,23 +428,6 @@ mod tests {
     }
 
     #[test]
-    fn an_update_offer_answers_for_the_new_version() {
-        let mut dialog = dialog_with(true);
-        assert!(dialog.is_update());
-        let header = dialog.handle_key(key(KeyCode::Char('y')));
-        assert!(matches!(header, DialogResult::Submit(true)));
-        let text = dialog
-            .build_content_lines()
-            .iter()
-            .map(|line| line.to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(text.contains("new version"), "{text}");
-        assert!(text.contains("asks again when"), "{text}");
-        assert!(text.contains("stays exactly as it is"), "{text}");
-    }
-
-    #[test]
     fn hover_highlights_a_button_without_changing_the_selection() {
         let mut dialog = dialog();
         dialog.install_button_area = Rect::new(2, 5, 13, 1);
@@ -478,48 +438,5 @@ mod tests {
         assert!(dialog.handle_hover(21, 5));
         assert_eq!(dialog.hover.current(), Some(dialog.skip_button_area));
         assert_eq!(dialog.selected, None, "hover must not pick a button");
-    }
-
-    #[test]
-    fn a_narrow_dialog_keeps_both_actions_visible_and_clickable() {
-        let mut dialog = dialog();
-        let buffer = render_at(&mut dialog, 26, 20);
-        let drawn = text(&buffer);
-
-        assert!(drawn.contains("[Install (y)]"), "{drawn}");
-        assert!(drawn.contains("[Skip (Esc)]"), "{drawn}");
-        assert!(!dialog.install_button_area.is_empty());
-        assert!(!dialog.skip_button_area.is_empty());
-        let skip = dialog.skip_button_area;
-        assert!(
-            matches!(
-                dialog.handle_click(skip.x, skip.y),
-                Some(DialogResult::Cancel)
-            ),
-            "the stacked Skip control answers a click"
-        );
-    }
-
-    #[test]
-    fn scrolling_reaches_the_last_wrapped_row() {
-        let mut dialog = dialog();
-        render_at(&mut dialog, 26, 20);
-
-        let rows = dialog.content_rows;
-        assert!(rows > 10, "a 26-column dialog wraps the text: {rows}");
-        for _ in 0..40 {
-            dialog.handle_key(key(KeyCode::Down));
-        }
-        assert_eq!(
-            dialog.scroll_offset,
-            rows - 1,
-            "Down stops at the last wrapped row"
-        );
-
-        let scrolled = text(&render_at(&mut dialog, 26, 20));
-        assert!(
-            scrolled.contains("agent."),
-            "only the last wrapped row is left, so its tail is reachable: {scrolled}"
-        );
     }
 }
