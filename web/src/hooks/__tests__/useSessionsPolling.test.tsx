@@ -30,6 +30,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  Reflect.deleteProperty(document, "visibilityState");
   vi.clearAllTimers();
   vi.useRealTimers();
   setServerDown(false);
@@ -224,6 +225,37 @@ describe("useSessions polling", () => {
     expect(result.current.error).toBe(false);
     expect(isServerDown()).toBe(false);
   });
+
+  it.each(["visibilitychange", "pageshow"])(
+    "a returning page (%s) drops a hanging read and reads now, before any banner shows",
+    async (wake) => {
+      vi.mocked(fetchSessions)
+        .mockResolvedValueOnce(envelope(["initial"], 1n))
+        .mockImplementationOnce(() => new Promise(() => {}))
+        .mockResolvedValue(envelope(["fresh"], 3n));
+      const { result } = renderHook(() => useSessions());
+      await settle();
+      await settle(GAP);
+      expect(fetchSessions).toHaveBeenCalledTimes(2);
+      expect(isServerDown()).toBe(false);
+
+      act(() => {
+        if (wake === "visibilitychange") {
+          Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+          document.dispatchEvent(new Event("visibilitychange"));
+          Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+          document.dispatchEvent(new Event("visibilitychange"));
+        } else {
+          window.dispatchEvent(new Event("pageshow"));
+        }
+      });
+      expect(fetchSessions).toHaveBeenCalledTimes(3);
+      expect(vi.mocked(fetchSessions).mock.calls[1]![0]!.aborted).toBe(true);
+      await settle();
+      expect(ids(result)).toEqual(["fresh"]);
+      expect(isServerDown()).toBe(false);
+    },
+  );
 
   it("a returning network drops a hanging read and reads now, before any banner shows", async () => {
     vi.mocked(fetchSessions)

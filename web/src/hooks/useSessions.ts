@@ -483,9 +483,28 @@ export function useSessions() {
     retryList.current = retry;
     // A read sent before the network dropped may never answer, so its return retries at once, banner shown or not.
     const stopOnline = listen(retry, [window, "online"]);
+    // A read still in flight through a suspend is the same: drop it on return before its deadline marks offline.
+    let hiddenAt = 0;
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        hiddenAt = Date.now();
+        return;
+      }
+      if (document.visibilityState !== "visible") return;
+      const hidden = hiddenAt !== 0;
+      hiddenAt = 0;
+      if (hidden) retry();
+    };
+    const onPageshow = () => {
+      if (document.visibilityState === "visible") retry();
+    };
+    const stopVisibility = listen(onVisibility, [document, "visibilitychange"]);
+    const stopPageshow = listen(onPageshow, [window, "pageshow"]);
     void readList(true);
     return () => {
       stopOnline();
+      stopVisibility();
+      stopPageshow();
       refreshList.current = null;
       retryList.current = null;
       clearTimeout(timer);

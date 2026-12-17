@@ -67,6 +67,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  Reflect.deleteProperty(document, "visibilityState");
   vi.useRealTimers();
   vi.unstubAllGlobals();
   clearAcpCache();
@@ -249,6 +250,28 @@ describe("reconnect (#1130)", () => {
     await act(() => vi.advanceTimersByTimeAsync(acpRetryDelayMs(1)));
     await flushAsync();
     expect(sockets).toHaveLength(2);
+  });
+
+  it.each([
+    ["OPEN", true],
+    ["CONNECTING", false],
+  ])("redials a socket still %s when the page returns from hidden", async (_state, openFirst) => {
+    if (openFirst) await openSession("sess-resume-open");
+    else {
+      render("sess-resume-connecting");
+      await flushAsync();
+    }
+    const before = sockets.length;
+    const first = lastSocket();
+    act(() => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+      document.dispatchEvent(new Event("visibilitychange"));
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await flushAsync();
+    expect(first.readyState).toBe(FakeWebSocket.CLOSED);
+    expect(sockets.length).toBe(before + 1);
   });
 
   it("does not show a stale retry count while redialing after resume", async () => {
