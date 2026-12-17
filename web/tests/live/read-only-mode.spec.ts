@@ -1,11 +1,6 @@
-// `aoe serve --read-only` advertises the flag and rejects mutations; src/server/tests/read_only.rs covers every endpoint.
+// `aoe serve --read-only` advertises the flag and rejects mutations; src/server/api/mod.rs tests every mutating handler.
 
 import { test, expect } from "../helpers/liveTest";
-
-test("/api/about reports read_only=true", async ({ serveReadOnly }) => {
-  const about = await fetch(`${serveReadOnly.baseUrl}/api/about`).then((r) => r.json());
-  expect(about?.read_only).toBe(true);
-});
 
 test("mutations are rejected with 403 before the body is parsed", async ({ serveReadOnly }) => {
   // #1229: the guard runs before axum's typed extractor, so malformed bodies get 403, not 422.

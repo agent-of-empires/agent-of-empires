@@ -12,6 +12,7 @@ use super::command::{hook_command, is_aoe_hook_command};
 use super::config_io::{
     log_installed, log_removed, log_unchanged, with_config_lock_policy, SymlinkPolicy,
 };
+use super::json_settings::install_hooks_without_owner_check;
 use super::HookInstallTarget;
 
 pub(super) const CODEX_HOOK_EVENT_NAMES: &[&str] = &[
@@ -80,7 +81,8 @@ pub(crate) fn install_codex_json_hooks(
         super::install_hooks(hooks_path, &[], target)?;
         return Ok(false);
     }
-    super::install_hooks(hooks_path, events, target)?;
+    // Codex stops running an approved hook whose text changes.
+    install_hooks_without_owner_check(hooks_path, events, target)?;
     Ok(true)
 }
 

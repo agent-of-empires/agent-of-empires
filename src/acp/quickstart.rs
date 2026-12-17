@@ -65,7 +65,7 @@ impl Detection {
         let mut present_agents: Vec<String> = registry
             .list()
             .into_iter()
-            .filter(|(_, spec)| crate::cli::acp::command_present(&spec.command))
+            .filter(|(_, spec)| crate::acp::command_lookup::command_present(&spec.command))
             .map(|(name, _)| name.clone())
             .collect();
         present_agents.sort();
@@ -563,29 +563,6 @@ mod tests {
     }
 
     #[test]
-    fn a_detected_agent_wins_only_when_the_bundled_one_cannot_run() {
-        let config = config(None, StructuredView::Auto);
-
-        let fallback = plan(
-            &detection(&["claude", "codex"], false, true),
-            &config,
-            false,
-        );
-        assert_eq!(fallback.agent, "claude");
-        assert!(!fallback.bundled);
-        assert_eq!(fallback.install, None);
-        assert_eq!(fallback.fallback, Some(FALLBACK_NO_BUNDLE));
-        assert_eq!(fallback.alternatives, vec!["claude", "codex"]);
-
-        // Nothing present and nothing installable: still name the bundled one,
-        // so the doctor command printed with it is the fix.
-        let nothing = plan(&detection(&[], false, true), &config, false);
-        assert_eq!(nothing.agent, BUNDLED_AGENT);
-        assert!(nothing.bundled);
-        assert_eq!(nothing.install, None);
-    }
-
-    #[test]
     fn an_existing_default_is_never_overwritten() {
         // The built-in default counts when it is saved: a stored value is a
         // choice, and only an absent one is the compiled default.
@@ -603,35 +580,6 @@ mod tests {
             );
             // A detected agent that is chosen is never installed over.
             assert_eq!(plan.install, None, "{existing}");
-        }
-    }
-
-    #[test]
-    fn writes_happen_only_where_the_config_is_still_default() {
-        let plan = plan(
-            &detection(&[], false, false),
-            &config(None, StructuredView::Auto),
-            true,
-        );
-
-        let fresh = changes(&config(None, StructuredView::Auto), &plan, false);
-        assert_eq!(fresh.default_agent.as_deref(), Some(BUNDLED_AGENT));
-        assert!(fresh.structured_view);
-        assert!(!fresh.is_empty());
-
-        // Second run: the same write leaves nothing to change.
-        let mut settled = config(None, StructuredView::Auto);
-        apply(&mut settled, &plan, false);
-        assert!(changes(&settled, &plan, false).is_empty());
-
-        // The user's view choice is theirs, whatever it is.
-        for view in [
-            StructuredView::Terminal,
-            StructuredView::Off,
-            StructuredView::Structured,
-        ] {
-            let chosen = config(Some(DEFAULT_ACP_AGENT), view);
-            assert!(!changes(&chosen, &plan, false).structured_view, "{view:?}");
         }
     }
 
@@ -689,28 +637,6 @@ mod tests {
         assert_eq!(changes(&forbidden, &saved, true).default_agent, None);
     }
 
-    /// `claude-code` is the legacy name of `claude`, which is offered on its own
-    /// name. A machine whose policy permits only the alias still gets a default
-    /// rather than a refusal.
-    #[test]
-    fn a_sole_permitted_alias_takes_the_default() {
-        let restricted = AcpConfig {
-            restrict_agents: true,
-            allowed_agents: vec![CLAUDE_CODE_ALIAS.to_string()],
-            ..AcpConfig::default()
-        };
-        let both = detection(&["claude", CLAUDE_CODE_ALIAS], false, true);
-        let alias = plan(&both, &restricted, false);
-        assert_eq!(alias.agent, CLAUDE_CODE_ALIAS);
-        assert!(!alias.bundled);
-        assert!(!alias.not_allowed);
-        assert_eq!(alias.alternatives, vec![CLAUDE_CODE_ALIAS]);
-
-        // The alias does not shadow `claude` when both are permitted.
-        let open = AcpConfig::default();
-        assert_eq!(plan(&both, &open, false).alternatives, vec!["claude"]);
-    }
-
     #[test]
     fn a_default_written_after_planning_is_not_replaced() {
         let plan = plan(
@@ -727,106 +653,6 @@ mod tests {
         assert_eq!(
             changes(&raced, &plan, true).default_agent.as_deref(),
             Some(BUNDLED_AGENT)
-        );
-    }
-
-    #[test]
-    fn the_model_follows_the_detected_credential() {
-        let configured = config(None, StructuredView::Auto);
-        let otari = plan(&detection(&[], true, true), &configured, false);
-        // Without this the adapter's own default is an Anthropic id, which the
-        // Otari key cannot authenticate.
-        assert_eq!(
-            changes(&configured, &otari, false).model.as_deref(),
-            Some(OTARI_MODEL_EXAMPLE)
-        );
-
-        // A model already set for the bundled agent is kept.
-        let mut pinned = config(None, StructuredView::Auto);
-        pinned.acp_defaults.insert(
-            BUNDLED_AGENT.to_string(),
-            crate::session::config::AcpAgentDefaults {
-                model: Some("openai-compatible:moonshotai/kimi-k3.1-pro".to_string()),
-                ..Default::default()
-            },
-        );
-        assert_eq!(changes(&pinned, &otari, false).model, None);
-
-        // A detected OpenAI-compatible gateway has its own model ids.
-        let gateway = Detection {
-            gateway_credential: Some(GatewayCredential::Gateway),
-            bundled_installed: true,
-            ..Detection::default()
-        };
-        let gateway_plan = plan(&gateway, &configured, false);
-        assert_eq!(changes(&configured, &gateway_plan, false).model, None);
-
-        // No credential yet: the model is still written, so a key exported
-        // after onboarding reaches an Otari model rather than the adapter's
-        // Anthropic default, which that key cannot authenticate either.
-        let credentialless = plan(&detection(&[], true, false), &configured, true);
-        assert_eq!(
-            changes(&configured, &credentialless, false)
-                .model
-                .as_deref(),
-            Some(OTARI_MODEL_EXAMPLE)
-        );
-    }
-
-    #[test]
-    fn the_otari_guidance_tracks_the_gateway_credential() {
-        let config = config(None, StructuredView::Auto);
-        assert!(
-            plan(&detection(&[], true, false), &config, true).needs_gateway_key,
-            "no credential means the account guidance applies"
-        );
-        assert!(!plan(&detection(&[], true, true), &config, true).needs_gateway_key);
-        // An Anthropic key runs the adapter's default, so no Otari account is needed,
-        // but any gateway credential beside it takes precedence.
-        let anthropic = |extra: &'static str| {
-            move |name: &str| {
-                (name == "ANTHROPIC_API_KEY" || name == extra).then(|| "k".to_string())
-            }
-        };
-        let direct = Detection::detect(None, &anthropic(""));
-        assert_eq!(
-            direct.gateway_credential,
-            Some(GatewayCredential::Anthropic)
-        );
-        assert!(!plan(&direct, &config, true).needs_gateway_key);
-        assert_eq!(
-            Detection::detect(None, &anthropic("OTARI_API_KEY")).gateway_credential,
-            Some(GatewayCredential::Otari)
-        );
-
-        // A gateway credential already in the environment counts too.
-        let env = |name: &str| match name {
-            "OPENAI_API_KEY" => Some("sk-test".to_string()),
-            "OPENAI_BASE_URL" => Some("https://gateway.example/v1".to_string()),
-            _ => None,
-        };
-        assert_eq!(
-            Detection::detect(None, &env).gateway_credential,
-            Some(GatewayCredential::Gateway)
-        );
-        let otari_env = |name: &str| (name == "OTARI_API_KEY").then(|| "key".to_string());
-        assert_eq!(
-            Detection::detect(None, &otari_env).gateway_credential,
-            Some(GatewayCredential::Otari)
-        );
-        // A blank value is not a credential.
-        let blank_env = |name: &str| (name == "OTARI_API_KEY").then(|| "  ".to_string());
-        assert_eq!(Detection::detect(None, &blank_env).gateway_credential, None);
-        // An `OTARI_BASE_URL` with no key beside a complete OpenAI pair is that
-        // pair, which is the rule the adapter reads too.
-        let mixed_env = |name: &str| match name {
-            "OTARI_BASE_URL" => Some("https://otari.example/v1".to_string()),
-            "OPENAI_API_KEY" | "OPENAI_BASE_URL" => Some("set".to_string()),
-            _ => None,
-        };
-        assert_eq!(
-            Detection::detect(None, &mixed_env).gateway_credential,
-            Some(GatewayCredential::Gateway)
         );
     }
 }

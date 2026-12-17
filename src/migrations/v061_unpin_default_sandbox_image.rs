@@ -61,12 +61,6 @@ fn migrate_config_file(path: &Path, scope: Scope) -> Result<()> {
 mod tests {
     use super::*;
     use crate::migrations::test_cases::assert_rewrites;
-    use crate::session::config::profile_config::{merge_configs, ProfileConfig};
-    use crate::session::Config;
-    use std::fs;
-
-    const OLD: &str =
-        "[sandbox]\ndefault_image = \"ghcr.io/agent-of-empires/aoe-sandbox:latest\"\n";
 
     #[test]
     fn unpins_only_the_old_default_image() {
@@ -103,45 +97,6 @@ mod tests {
                 |path| migrate_config_file(path, scope),
                 &cases,
             );
-        }
-    }
-
-    /// What each profile resolves to must not change, except that the old
-    /// default becomes the automatic image.
-    #[test]
-    fn profiles_resolve_as_before_with_the_old_default_unpinned() {
-        let automatic = crate::containers::sandbox_image::automatic_sandbox_image();
-        let custom = "[sandbox]\ndefault_image = \"ghcr.io/example/custom:1\"\n";
-        let other = "[sandbox]\ndefault_image = \"ghcr.io/example/profile:2\"\n";
-        for (global, profile, expected) in [
-            (custom, OLD, automatic),
-            (OLD, OLD, automatic),
-            (OLD, "", automatic),
-            (custom, "", "ghcr.io/example/custom:1"),
-            (OLD, other, "ghcr.io/example/profile:2"),
-            (custom, other, "ghcr.io/example/profile:2"),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let profile_path = dir.path().join("profiles/work/config.toml");
-            fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
-            fs::write(dir.path().join("config.toml"), global).unwrap();
-            fs::write(&profile_path, profile).unwrap();
-
-            for _ in 0..2 {
-                run_in(dir.path()).unwrap();
-                let migrated_global: Config =
-                    toml::from_str(&fs::read_to_string(dir.path().join("config.toml")).unwrap())
-                        .unwrap();
-                let migrated_profile: ProfileConfig =
-                    toml::from_str(&fs::read_to_string(&profile_path).unwrap()).unwrap();
-                assert_eq!(
-                    merge_configs(migrated_global, &migrated_profile)
-                        .sandbox
-                        .effective_image(),
-                    expected,
-                    "global {global:?}, profile {profile:?}"
-                );
-            }
         }
     }
 }

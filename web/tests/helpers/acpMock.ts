@@ -29,16 +29,12 @@ export interface AcpSessionMockOptions {
   archivedAt?: string;
   /** Report the worker as still starting. */
   workerStarting?: boolean;
-  /** The starting Session's `acp_agent`; defaults to claude. */
-  startingAgent?: string;
   /** Overrides the reported `acp_worker_state`. */
   workerState?: "absent" | "resuming" | "running" | "stopping";
   /** The Session's `acp_session_id`, set once its Agent session exists. Defaults to one, so the Session is ready. */
   acpSessionId?: string;
   /** No Agent session yet, as a new or `/new`-cleared Session: the client reads a running Worker as starting. */
   unassigned?: boolean;
-  /** An import whose history hasn't loaded yet; its `acp_session_id` is set from creation. */
-  importPending?: boolean;
   /** The profile's rate-limit auto-resume setting; omitted means unknown. */
   rateLimitAutoResume?: boolean;
   /** Daemon control state sent on connect, over idle defaults; the only way a rate limit reaches the client. */
@@ -253,11 +249,10 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
             acp_worker_state:
               opts.workerState ??
               (opts.trashedAt || opts.archivedAt ? "stopped" : opts.workerStarting ? "resuming" : "running"),
-            ...(opts.workerStarting ? { acp_agent: opts.startingAgent ?? "claude" } : {}),
+            ...(opts.workerStarting ? { acp_agent: "claude" } : {}),
             ...(opts.acpSessionId || !(opts.unassigned || opts.workerStarting)
               ? { acp_session_id: opts.acpSessionId ?? "acp-mock" }
               : {}),
-            ...(opts.importPending ? { import_pending: true } : {}),
             ...(opts.rateLimitAutoResume === undefined ? {} : { rate_limit_auto_resume: opts.rateLimitAutoResume }),
             agent_profile: CLAUDE_PROFILE,
             ...opts.sessionFields,

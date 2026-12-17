@@ -8,12 +8,17 @@ export function pluginPagePath(page: Pick<PluginPage, "plugin_id" | "id">): stri
   return `/plugins/${encodeURIComponent(page.plugin_id)}/${encodeURIComponent(page.id)}`;
 }
 
+/** The pages a list offers: all but those whose setting is off. Resolve a URL against the full list instead. */
+export function listedPluginPages(pages: PluginPage[] | null): PluginPage[] {
+  return pages?.filter((page) => !page.hidden) ?? [];
+}
+
 export const inSidebar = (page: PluginPage) => page.placement === "sidebar";
 
 /** The pages the TopBar shows: sidebar pages join the header ones while the sidebar is hidden, so none is left only
  *  in the palette. */
 export function headerPages(pages: PluginPage[] | null, sidebarVisible: boolean): PluginPage[] {
-  return (pages ?? []).filter((page) => !sidebarVisible || !inSidebar(page));
+  return listedPluginPages(pages).filter((page) => !sidebarVisible || !inSidebar(page));
 }
 
 /** The count a page's pushed state carries under its reserved `aoe` key. `label` says it in words. */
@@ -33,8 +38,8 @@ export function pageName(entries: PluginUiEntry[], page: PluginPage): string {
   return count ? `${page.title}, ${count.label}` : page.title;
 }
 
-export function buildPluginPageActions(pages: PluginPage[]): CommandAction[] {
-  return pages.map((page) => ({
+export function buildPluginPageActions(pages: PluginPage[] | null): CommandAction[] {
+  return listedPluginPages(pages).map((page) => ({
     id: `plugin-page:${page.plugin_id}:${page.id}`,
     title: page.title,
     subtitle: page.plugin_id,

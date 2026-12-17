@@ -2758,6 +2758,17 @@ pub struct WebConfig {
     )]
     pub notify_wait_for_response_secs: u64,
 
+    /// Ids of plugins that may not send push notifications to the user's devices. Their messages
+    /// in AoE itself still show.
+    #[serde(default)]
+    #[setting(
+        label = "Notifications from plugins",
+        widget = "custom:plugin-notifications",
+        global_only,
+        summary = "Turn a plugin off to silence it on your devices. Its messages in the dashboard still show."
+    )]
+    pub notify_muted_plugins: Vec<String>,
+
     /// Show the diff pane when a Session opens whose pane layout the user has
     /// not changed in this browser.
     #[serde(default)]
@@ -2828,6 +2839,7 @@ impl Default for WebConfig {
             notify_on_error: true,
             notify_on_wake_fire: true,
             notify_wait_for_response_secs: default_attention_wait_secs(),
+            notify_muted_plugins: Vec::new(),
             auto_open_diff_pane: false,
             auto_open_terminal_pane: false,
             auto_open_plugin_panes: false,
@@ -3152,9 +3164,8 @@ pub struct ThemeConfig {
     pub color_mode: ColorMode,
     /// Off by default (0). Set a positive value to opt in: a freshly-stopped
     /// Idle session keeps a fresh-idle tint and an animated breathe icon for
-    /// this many minutes before snapping back to the static look, and is
-    /// treated as actionable by the `w` keybind. The time-since-stop column
-    /// is the separate "Show Session age" setting.
+    /// this many minutes before snapping back to the static look. The
+    /// time-since-stop column is the separate "Show Session age" setting.
     #[serde(default = "default_idle_decay_minutes")]
     #[setting(
         label = "Highlight Sessions that just finished",
@@ -3162,7 +3173,7 @@ pub struct ThemeConfig {
         min = 0,
         tui_only,
         web_tab = "layout",
-        summary = "In the terminal app, newly Idle Sessions keep a soft highlight and a breathing icon for the set time, and w jumps to them."
+        summary = "In the terminal app, newly Idle Sessions keep a soft highlight and a breathing icon for the set time."
     )]
     pub idle_decay_minutes: u64,
 }

@@ -1043,6 +1043,7 @@ export interface PluginAgentProfile {
   skills?: boolean;
   subagent_tool_names?: string[];
   mcp_prefixes?: string[];
+  mcp_title_separator?: string | null;
   card_aliases?: Partial<Record<"execute" | "read" | "edit" | "delete" | "search" | "fetch" | "think", string[]>>;
   special_titles?: Partial<Record<"skill_names" | "schedule_names" | "harness_names" | "workflow_names", string[]>>;
   memory_path_regex?: string | null;
@@ -1360,6 +1361,8 @@ export interface PluginPage {
   placement?: "header" | "sidebar";
   /** The page's `openSession` opens a split view with that session. Absent on older daemons. */
   split_view?: boolean;
+  /** The page's `visible_when` setting is off: no list shows it, and its URL still opens it. Absent on older daemons. */
+  hidden?: boolean;
 }
 
 export interface PluginUiState {
@@ -1452,6 +1455,28 @@ export async function invokePluginAction(
     return { baselineRevision: typeof revision === "number" ? revision : null };
   } catch {
     return null;
+  }
+}
+
+/** A declared call may run for 60 s; the rest is for moving up to 16 MiB each way. */
+const PLUGIN_WORKER_CALL_TIMEOUT_MS = 180_000;
+
+/** Calls a worker method the plugin's manifest lists in `provider_calls` and returns its reply. A failure carries
+ *  the Daemon's reason, or none when the Daemon gave no readable answer. */
+export async function callPluginWorker(
+  pluginId: string,
+  name: string,
+  params: Record<string, unknown>,
+): Promise<{ ok: true; result: unknown } | { ok: false; message?: string }> {
+  try {
+    const res = await fetch(`/api/plugins/${encodeURIComponent(pluginId)}/provider-calls/${encodeURIComponent(name)}`, {
+      ...jsonInit("POST", params),
+      signal: AbortSignal.timeout(PLUGIN_WORKER_CALL_TIMEOUT_MS),
+    });
+    if (res.ok) return { ok: true, result: await res.json() };
+    return { ok: false, message: stringField((await res.json()) as Payload | null, "message") };
+  } catch {
+    return { ok: false };
   }
 }
 
@@ -1651,12 +1676,22 @@ export async function markVolumeIgnoresGlobsAcknowledged(): Promise<boolean> {
 
 // --- Profile management ---
 
-export async function createProfile(name: string): Promise<boolean> {
+/** A Profile Create or rename: taken, or why not, as the Daemon said it (trimmed), its bare status, or no answer. */
+export type ProfileWrite = { ok: true } | { ok: false; message?: string; status?: number };
+
+async function profileWrite(url: string, init: RequestInit): Promise<ProfileWrite> {
   try {
-    return await fetchOk("/api/profiles", jsonInit("POST", { name }));
+    const reply = await send(url, init);
+    if (reply.ok) return { ok: true };
+    const message = stringField(reply.payload, "message")?.trim().slice(0, 200);
+    return { ok: false, message: message || undefined, status: reply.status };
   } catch {
-    return false;
+    return { ok: false };
   }
+}
+
+export function createProfile(name: string): Promise<ProfileWrite> {
+  return profileWrite("/api/profiles", jsonInit("POST", { name }));
 }
 
 export async function deleteProfile(name: string): Promise<boolean> {
@@ -1667,12 +1702,8 @@ export async function deleteProfile(name: string): Promise<boolean> {
   }
 }
 
-export async function renameProfile(name: string, newName: string): Promise<boolean> {
-  try {
-    return await fetchOk(`/api/profiles/${encodeURIComponent(name)}/rename`, jsonInit("PATCH", { new_name: newName }));
-  } catch {
-    return false;
-  }
+export function renameProfile(name: string, newName: string): Promise<ProfileWrite> {
+  return profileWrite(`/api/profiles/${encodeURIComponent(name)}/rename`, jsonInit("PATCH", { new_name: newName }));
 }
 
 export function setDefaultProfile(name: string): Promise<boolean> {

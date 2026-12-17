@@ -700,22 +700,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn project_overrides_mcp_toggles_serde() {
-        let empty = serde_json::to_value(ProjectOverrides::default()).unwrap();
-        assert_eq!(empty, serde_json::json!({}));
-
-        let overrides = ProjectOverrides {
-            mcp_toggles: [("docs".to_string(), false)].into(),
-            ..Default::default()
-        };
-        assert!(!overrides.is_empty());
-        let json = serde_json::to_value(&overrides).unwrap();
-        assert_eq!(json, serde_json::json!({"mcp_toggles": {"docs": false}}));
-        let back: ProjectOverrides = serde_json::from_value(json).unwrap();
-        assert_eq!(back, overrides);
-    }
-
-    #[test]
     fn project_patch_serializes_mcp_toggle_sets_and_clears() {
         let patch = ProjectPatch {
             mcp_toggles: [

@@ -285,9 +285,9 @@ export function ToastProvider({ children }: { children: ReactNode }) {
               }}
               className={`flex items-start gap-2 px-3 py-2 rounded-md border shadow-lg animate-slide-up text-sm ${
                 t.kind === "error"
-                  ? "bg-status-error/10 border-status-error/40 text-status-error"
+                  ? "bg-surface-850 border-status-error/40 text-status-error-text"
                   : "bg-surface-800 border-surface-700 text-text-primary"
-              } ${clickable ? "cursor-pointer hover:bg-surface-700 transition-colors" : ""}`}
+              } ${clickable ? `cursor-pointer transition-colors ${t.kind === "error" ? "hover:bg-surface-900" : "hover:bg-surface-700"}` : ""}`}
             >
               {clickable ? (
                 // The message is the toast's own control, so the keyboard can follow its link; a click on the

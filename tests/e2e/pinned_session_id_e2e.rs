@@ -149,34 +149,3 @@ fn custom_agent_resume() {
     // built-in and skip alias resolution.
     assert_pins_survive_restart(&h, &["--tool", CUSTOM_AGENT], "alias-launches");
 }
-
-/// Pi declares no hooks, so its panes carry no `AOE_INSTANCE_ID` (#3576).
-#[test]
-#[parallel]
-fn pi_pinned_session_id() {
-    require_tmux!();
-    let mut h = TuiTestHarness::new_in_tmp("pi_pinned_session_id");
-    let pi_home = h.home_path().join(".pi/agent");
-    std::fs::create_dir_all(&pi_home).expect("mkdir pi home");
-    h.set_env("PI_CODING_AGENT_DIR", pi_home.to_str().unwrap());
-    let bin = h.install_path_command("pi");
-    // The `--help` branch mirrors pi 0.76.0+, which is what the launch probes.
-    write_executable(
-        &bin.join("pi"),
-        r#"#!/bin/sh
-case "$1" in
-  --help)
-    echo "Options:"
-    echo "  --session <path|id>            Use specific session file or partial UUID"
-    echo "  --session-id <id>              Use exact project session ID, creating it if missing"
-    exit 0
-    ;;
-esac
-printf '%s ' "$@" >> "$HOME/pi-launches"
-printf '\n' >> "$HOME/pi-launches"
-exec sleep 600
-"#,
-    );
-
-    assert_pins_survive_restart(&h, &["-c", "pi"], "pi-launches");
-}

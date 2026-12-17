@@ -54,6 +54,8 @@ const FLICK_VELOCITY_WINDOW_MS = 100;
 const TAP_SLOP_PX = 8;
 const TAP_MAX_MS = 350;
 
+const isLink = (target: EventTarget) => !!(target as Element).closest?.("a[href]");
+
 export interface MobileLiveTerminalProps {
   readOnly: boolean;
   frame: LiveFrame | null;
@@ -398,17 +400,21 @@ export function MobileLiveTerminal({
   });
 
   // A tap raises the keyboard; focus() must stay synchronous for iOS. A click ending a selection is left alone.
-  const focusInputOnTap = useCallback(() => {
-    if (readOnly) return;
-    if (suppressTouchClickRef.current) {
-      suppressTouchClickRef.current = false;
-      return;
-    }
-    if (document.activeElement === inputRef.current) return;
-    const sel = window.getSelection();
-    if (sel && !sel.isCollapsed) return;
-    inputRef.current?.focus();
-  }, [inputRef, readOnly]);
+  const focusInputOnTap = useCallback(
+    (e: React.MouseEvent) => {
+      if (readOnly) return;
+      if (suppressTouchClickRef.current) {
+        suppressTouchClickRef.current = false;
+        return;
+      }
+      if (coarse && isLink(e.target)) return;
+      if (document.activeElement === inputRef.current) return;
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed) return;
+      inputRef.current?.focus();
+    },
+    [inputRef, readOnly, coarse],
+  );
 
   // A viewport point as a 1-based pane-0 cell, measured from the (possibly bottom-aligned) rendered content.
   const pointerCell = useCallback(
@@ -573,7 +579,7 @@ export function MobileLiveTerminal({
         !suppressTouchClickRef.current &&
         Math.hypot(finalTouch.clientX - start.x, finalTouch.clientY - start.y) <= TAP_SLOP_PX &&
         performance.now() - start.t < TAP_MAX_MS &&
-        !(e.target as Element | null)?.closest?.("a[href]")
+        !isLink(e.target)
           ? finalTouch
           : null;
       if (tap) {
@@ -786,6 +792,10 @@ export function MobileLiveTerminal({
         onScroll={onScrollerScroll}
         onWheel={forward.onWheel}
         onClick={focusInputOnTap}
+        // A tap on a link moves no focus, so the keyboard stays open or closed as it was.
+        onMouseDown={(e) => {
+          if (coarse && isLink(e.target)) e.preventDefault();
+        }}
         onPointerDown={(e) => shiftSelect.onPointerDown(e) || forward.onPointerDown(e)}
         onPointerMove={(e) => shiftSelect.onPointerMove(e) || forward.onPointerMove(e)}
         onPointerUp={(e) => shiftSelect.onPointerUp(e) || forward.endPointerForward(e)}

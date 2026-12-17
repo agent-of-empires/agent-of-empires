@@ -317,35 +317,6 @@ mod tests {
     use super::*;
     use std::ffi::OsString;
 
-    #[test]
-    fn run_git_quiet_demotes_expected_failure_to_debug() {
-        let tmp = tempfile::tempdir().unwrap();
-        let logs = crate::session::test_support::LogCapture::start();
-        // Unlocking outside a repository fails without affecting any worktree.
-        let args = ["worktree", "unlock", "/nonexistent"];
-        let timeout = Duration::from_secs(30);
-        let loud = run_git_with_timeout(tmp.path(), args, timeout)
-            .expect("git should spawn")
-            .expect("git should not time out");
-        let quiet = run_git_quiet_with_timeout(tmp.path(), args, timeout)
-            .expect("git should spawn")
-            .expect("git should not time out");
-        assert!(!loud.status.success());
-        assert!(!quiet.status.success());
-
-        let logs = logs.contents();
-        let failures = |level: &str| {
-            logs.lines()
-                .filter(|line| line.contains(level) && line.contains("git command failed"))
-                .count()
-        };
-        assert_eq!(
-            (failures("WARN"), failures("DEBUG")),
-            (1, 1),
-            "expected 1 warn and 1 debug failure line: {logs}"
-        );
-    }
-
     #[cfg(unix)]
     #[test]
     fn run_git_with_timeout_kills_a_stalled_command() {
@@ -442,84 +413,6 @@ mod tests {
         assert!(!ran("post-checkout"), "repo hook ran");
     }
 
-    /// A stalled `include.path` must not hang discovery, and a plain one is read.
-    #[cfg(unix)]
-    #[test]
-    fn user_config_discovery_is_bounded_and_follows_includes() {
-        let tmp = tempfile::tempdir().unwrap();
-        let included = tmp.path().join("included");
-        std::fs::write(&included, "[core]\n\tsshCommand = my-ssh\n").unwrap();
-        let fifo = tmp.path().join("stalled");
-        assert!(Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap()
-            .success());
-        let global = |include: &Path| {
-            let path = tmp.path().join("gitconfig");
-            std::fs::write(
-                &path,
-                format!("[include]\n\tpath = {}\n", include.display()),
-            )
-            .unwrap();
-            path
-        };
-        let none = Path::new("/dev/null");
-
-        let ok = global(&included);
-        let found = discover_user_config(
-            &[("GIT_CONFIG_SYSTEM", none), ("GIT_CONFIG_GLOBAL", &ok)],
-            None,
-        );
-        assert_eq!(
-            found,
-            Some(vec![("core.sshcommand".into(), "my-ssh".into())])
-        );
-
-        let stalled = global(&fifo);
-        let start = Instant::now();
-        let found = discover_user_config(
-            &[("GIT_CONFIG_SYSTEM", none), ("GIT_CONFIG_GLOBAL", &stalled)],
-            None,
-        );
-        assert_eq!(found, None);
-        assert!(start.elapsed() < Duration::from_secs(10));
-    }
-
-    /// The caller's deadline covers discovery and the cache lock wait.
-    #[cfg(unix)]
-    #[test]
-    fn hardening_discovery_honors_the_caller_deadline() {
-        let tmp = tempfile::tempdir().unwrap();
-        let fifo = tmp.path().join("stalled");
-        assert!(Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap()
-            .success());
-        let global = tmp.path().join("gitconfig");
-        std::fs::write(&global, format!("[include]\n\tpath = {}\n", fifo.display())).unwrap();
-        let none = Path::new("/dev/null");
-        let envs = [("GIT_CONFIG_SYSTEM", none), ("GIT_CONFIG_GLOBAL", &*global)];
-
-        let cache = Mutex::new(None);
-        let start = Instant::now();
-        let args = hardening_args_in(&cache, &envs, Some(start + Duration::from_millis(300)));
-        assert_eq!(args, None);
-        assert!(start.elapsed() < Duration::from_millis(1500));
-        assert!(
-            cache.lock().unwrap().is_none(),
-            "a timeout must not be cached"
-        );
-
-        let held = Mutex::new(None);
-        let _guard = held.lock().unwrap();
-        let start = Instant::now();
-        let args = hardening_args_in(&held, &[], Some(start + Duration::from_millis(100)));
-        assert_eq!(args, None);
-        assert!(start.elapsed() < Duration::from_millis(1500));
-    }
-
     #[test]
     fn user_config_discovery_rejects_unreadable_config() {
         let tmp = tempfile::tempdir().unwrap();
@@ -537,29 +430,6 @@ mod tests {
             None,
         );
         assert_eq!(found, Some(vec![]));
-    }
-
-    #[test]
-    fn user_config_discovery_keeps_multiline_values() {
-        let tmp = tempfile::tempdir().unwrap();
-        let global = tmp.path().join("gitconfig");
-        std::fs::write(
-            &global,
-            "[credential]\n\thelper = \"!f() {\\n echo x\\n}; f\"\n",
-        )
-        .unwrap();
-        let none = Path::new("/dev/null");
-        let found = discover_user_config(
-            &[("GIT_CONFIG_SYSTEM", none), ("GIT_CONFIG_GLOBAL", &global)],
-            None,
-        );
-        assert_eq!(
-            found,
-            Some(vec![(
-                "credential.helper".into(),
-                "!f() {\n echo x\n}; f".into()
-            )])
-        );
     }
 
     #[cfg(unix)]

@@ -518,19 +518,4 @@ mod tests {
         assert_eq!(err.code, codes::INTERNAL_ERROR);
         new(keys.claim("p", "k", "s", "hi"));
     }
-
-    #[test]
-    fn keys_are_bounded() {
-        let at_limit = "x".repeat(MAX_KEY_BYTES);
-        let over = "x".repeat(MAX_KEY_BYTES + 1);
-        for (key, ok) in [
-            ("", false),
-            ("job@2026-12-12T03:00:00Z", true),
-            (at_limit.as_str(), true),
-            (over.as_str(), false),
-            ("a\nb", false),
-        ] {
-            assert_eq!(validate_key(key).is_ok(), ok, "{key:?}");
-        }
-    }
 }

@@ -7,8 +7,6 @@
 use crate::session::CaptureStorage;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use crate::time::Timestamp;
@@ -115,7 +113,7 @@ pub(crate) use sid_persist::{
 pub use start::{LaunchSidOutcome, StartOutcome};
 pub(crate) use status::PassiveStatusPatch;
 pub(crate) use status::{
-    reports_tmux_session_gone, REFUSED_RESTART, TMUX_SERVER_UNREACHABLE_LEAD,
+    is_terminated, reports_tmux_session_gone, REFUSED_RESTART, TMUX_SERVER_UNREACHABLE_LEAD,
     TMUX_SESSION_GONE_LEAD,
 };
 pub use status::{

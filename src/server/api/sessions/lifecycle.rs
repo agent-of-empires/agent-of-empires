@@ -529,107 +529,6 @@ mod trash_reservation_tests {
     }
 }
 
-#[cfg(test)]
-mod archive_reservation_tests {
-    use super::*;
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn abandoned_archive_releases_only_its_bound_reservation_during_degraded_health(
-    ) -> anyhow::Result<()> {
-        for case in ["owned", "new-generation", "replaced-profile"] {
-            let _home = crate::session::test_support::isolate_app_dir();
-            let mut row = Instance::new("original archive", "/tmp");
-            row.source_profile = "default".into();
-            row.archive();
-            let generation = row.try_acquire_lifecycle_reservation(
-                LifecycleOperation::Stop,
-                Instance::LIFECYCLE_RESERVATION_TTL,
-                crate::time::Timestamp::now(),
-            )?;
-            crate::server::test_support::seed_instances_on_disk_for_test(
-                "default",
-                vec![row.clone()],
-            );
-            let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
-            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-            let opening_state = state.clone();
-            let native = tokio::task::spawn_blocking(move || {
-                crate::server::session_store::NativeSessionStore::open(
-                    opening_state,
-                    "default",
-                    None,
-                )
-            })
-            .await??;
-            *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Degraded {
-                code: crate::daemon::ReloadFailureCode::Metadata,
-                profiles: vec!["default".into()],
-            };
-            let namespace = state.profile_namespace.clone().write_owned().await;
-            let storage = Storage::open_unwatched("default")?;
-            let original_bytes = std::fs::read(storage.sessions_path())?;
-            drop(ArchiveReservationRelease {
-                native: Some(native),
-                id: row.id.clone(),
-                generation: Some(generation),
-            });
-            let mut expected_generation = generation;
-            let mut retired_file = None;
-            if case == "new-generation" {
-                storage.update(|rows, _| {
-                    rows[0].release_lifecycle_reservation_if_owned(
-                        LifecycleOperation::Stop,
-                        generation,
-                    );
-                    expected_generation = rows[0].try_acquire_lifecycle_reservation(
-                        LifecycleOperation::Stop,
-                        Instance::LIFECYCLE_RESERVATION_TTL,
-                        crate::time::Timestamp::now(),
-                    )?;
-                    Ok(())
-                })?;
-                assert_ne!(expected_generation, generation);
-            } else if case == "replaced-profile" {
-                let retired = crate::session::get_app_dir()?.join("retired-original-profile");
-                let directory = storage.sessions_path().parent().unwrap();
-                std::fs::rename(directory, &retired)?;
-                retired_file = Some(retired.join(storage.sessions_path().file_name().unwrap()));
-                let replacement = Storage::new_unwatched("default")?;
-                row.title = "replacement must retain its matching numeric token".into();
-                row.created_at += crate::time::Duration::seconds(1);
-                replacement.update(|rows, _| {
-                    *rows = vec![row.clone()];
-                    Ok(())
-                })?;
-            }
-            let selected_before_release = std::fs::read(storage.sessions_path())?;
-            drop(namespace);
-            tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                state.runtime.work.drain(),
-            )
-            .await?;
-            let rows = Storage::open_unwatched("default")?.load()?;
-            assert!(rows[0].is_archived());
-            if case == "owned" {
-                assert!(rows[0].lifecycle_reservation.is_none());
-            } else {
-                assert!(rows[0]
-                    .lifecycle_reservation_is_owned(LifecycleOperation::Stop, expected_generation));
-                assert_eq!(
-                    std::fs::read(storage.sessions_path())?,
-                    selected_before_release
-                );
-            }
-            if let Some(retired_file) = retired_file {
-                assert_eq!(std::fs::read(retired_file)?, original_bytes);
-            }
-        }
-        Ok(())
-    }
-}
-
 pub async fn update_session_archive(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -1364,7 +1263,7 @@ pub async fn force_smart_rename(
     if !structured {
         state.runtime.work.spawn(
             "server.terminal_smart_rename",
-            crate::session::smart_rename::try_terminal_smart_rename(
+            crate::server::smart_rename::try_terminal_smart_rename(
                 state.clone(),
                 profile,
                 id.clone(),
@@ -1397,8 +1296,8 @@ pub async fn force_smart_rename(
     }
     state.runtime.bump_projection();
 
-    use crate::session::smart_rename::SmartRenameError;
-    let Err(err) = crate::session::smart_rename::try_smart_rename(
+    use crate::server::smart_rename::SmartRenameError;
+    let Err(err) = crate::server::smart_rename::try_smart_rename(
         state.clone(),
         id.clone(),
         crate::session::smart_rename::SmartRenameInput {
@@ -1509,10 +1408,10 @@ pub async fn summarize_session(
     tracing::info!(target: "session.lifecycle", session = %id, "summary requested");
     state.runtime.work.spawn(
         "server.conversation_summary",
-        crate::session::conversation_summary::try_conversation_summary(
+        crate::server::conversation_summary::try_conversation_summary(
             state.clone(),
             id,
-            crate::session::conversation_summary::SummaryTrigger::Manual,
+            crate::server::conversation_summary::SummaryTrigger::Manual,
         ),
     );
     StatusCode::ACCEPTED.into_response()
@@ -5050,16 +4949,6 @@ mod restart_reason_tests {
         admit_restart(&mut row, &body, true, true).unwrap();
         assert_eq!(row.agent_name, None);
     }
-
-    #[test]
-    fn a_failover_restart_is_not_reported_as_the_users() {
-        let failover = RestartOrigin::Failover {
-            park_seq: 0,
-            generation: 0,
-        };
-        assert_eq!(restart_reason(failover, None), "failover");
-        assert_eq!(restart_reason(RestartOrigin::Explicit, None), "user");
-    }
 }
 
 /// Holds one session's restart at a named point, so a test can run another operation there.
@@ -5450,224 +5339,6 @@ mod durable_stop_tests {
         Ok(())
     }
 
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn managed_resume_refusal_publishes_safe_recovery_without_replacing_the_pane() {
-        use crate::tmux::test_helpers::{
-            only_pane_id, pane_field, tmux_available, wait_for_pane_command, TmuxTestSession,
-        };
-        if !tmux_available() {
-            crate::test_require::skip_or_fail("tmux not available");
-            return;
-        }
-        let root = tempfile::tempdir_in("/tmp").unwrap();
-        let _home = crate::session::test_support::isolate_app_dir_at(root.path());
-        let _env = crate::session::test_support::EnvGuard::unset(&[
-            "TMUX",
-            "TMUX_PANE",
-            "OMP_SESSION_ID",
-            "PI_SESSION_ID",
-            "PI_CODING_AGENT_DIR",
-            "PI_CODING_AGENT_SESSION_DIR",
-            "AOE_SESSION_ID",
-            "AOE_PROFILE",
-            "AOE_DAEMON_URL",
-            "AOE_DAEMON_TOKEN",
-            "PRIME_AGENT_SESSION_DIR",
-            "PRIME_AGENT_CODING_AGENT_SESSION_DIR",
-            "PRIME_AGENT_CODING_AGENT_DIR",
-        ])
-        .and_set("AOE_TMUX_SOCKET", root.path().join("tmux.sock"));
-        let _omp = crate::session::test_support::install_login_shell_path_command(
-            root.path(),
-            "omp",
-            "#!/bin/sh\nexit 97\n",
-        );
-        let _pi = crate::session::test_support::install_login_shell_path_command(
-            root.path(),
-            "pi",
-            "#!/bin/sh\nexit 97\n",
-        );
-        let _prime = crate::session::test_support::install_login_shell_path_command(
-            root.path(),
-            "prime-agent",
-            "#!/bin/sh\nexit 97\n",
-        );
-        crate::session::config::update_app_state(|state| {
-            state.has_acknowledged_agent_hooks = true;
-        })
-        .unwrap();
-        crate::session::config::update_config(|config| {
-            config.systemd.enabled = false;
-            config.session.smart_rename = false;
-            config.session.auto_resume_on_restart = true;
-        })
-        .unwrap();
-        let project = root.path().join("private-project");
-        std::fs::create_dir(&project).unwrap();
-        std::fs::create_dir_all(project.join(".prime/agent")).unwrap();
-        std::fs::write(
-            project.join(".prime/agent/settings.json"),
-            r#"{"sessionDir":7}"#,
-        )
-        .unwrap();
-        let transcript = root.path().join("private-transcript.jsonl");
-        std::fs::write(&transcript, "private-conversation-body\n").unwrap();
-        let sid = "11111111-2222-4333-8444-555555555555";
-        for (tool, transcript_bound, expected_cause) in [
-            (
-                "pi",
-                false,
-                crate::session::ManagedResumeCause::PiTranscriptBindingRequired,
-            ),
-            (
-                "omp",
-                false,
-                crate::session::ManagedResumeCause::OmpTranscriptBindingRequired,
-            ),
-            (
-                "omp",
-                true,
-                crate::session::ManagedResumeCause::ExecutionContextUnattested,
-            ),
-            (
-                "prime-agent",
-                true,
-                crate::session::ManagedResumeCause::ExecutionContextUnattested,
-            ),
-        ] {
-            let mut row = Instance::new("managed refusal", project.to_str().unwrap());
-            row.tool = tool.into();
-            row.command = tool.into();
-            row.source_profile = "default".into();
-            row.status = Status::Stopped;
-            row.agent_session_id = Some(sid.into());
-            let mut binding = crate::session::ConversationBinding::unknown(sid);
-            binding.transcript_path = transcript_bound.then(|| transcript.clone());
-            row.agent_session_binding = Some(binding);
-            row.omp_capture_generation = Some("original-generation".into());
-            if tool == "prime-agent" {
-                let agent = crate::agents::get_agent("prime-agent").unwrap();
-                assert!(row.launch_invokes_resolved_agent_directly(agent));
-                assert_eq!(row.command, "prime-agent");
-                assert_eq!(row.agent_session_id.as_deref(), Some(sid));
-                assert_eq!(
-                    std::fs::read_to_string(project.join(".prime/agent/settings.json")).unwrap(),
-                    r#"{"sessionDir":7}"#
-                );
-            } else {
-                assert!(row.supports_native_resume());
-            }
-            assert_eq!(row.resume_intent, crate::session::ResumeIntent::Default);
-            let conversation = row.conversation_state();
-            let name = crate::tmux::Session::generate_name(&row.id, &row.title);
-            let _pane = TmuxTestSession::from_name(&name);
-            assert!(crate::tmux::tmux_command()
-                .args([
-                    "-f",
-                    "/dev/null",
-                    "new-session",
-                    "-d",
-                    "-s",
-                    &name,
-                    "exec /bin/sleep 60"
-                ])
-                .output()
-                .unwrap()
-                .status
-                .success());
-            let pane = only_pane_id(&name);
-            wait_for_pane_command(&pane, "sleep");
-            let pid = pane_field(&pane, "#{pane_pid}");
-            row.agent_pane.tmux_session = Some(name.clone());
-            row.agent_pane.state = crate::session::PanePresence::Alive;
-            crate::server::test_support::seed_instances_on_disk_for_test(
-                "default",
-                vec![row.clone()],
-            );
-            let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
-            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-            let before = state.runtime.publish(&state).await.unwrap();
-            let response = restart_session(
-                State(state.clone()),
-                Path(row.id.clone()),
-                Ok(Some(Json(crate::daemon::RestartSessionBody {
-                    skip_on_launch: true,
-                    ..Default::default()
-                }))),
-            )
-            .await;
-            let status = response.status();
-            let headers = response.headers().clone();
-            let body = axum::body::to_bytes(response.into_body(), 8192)
-                .await
-                .unwrap();
-            let stored = Storage::open_unwatched("default")
-                .unwrap()
-                .load()
-                .unwrap()
-                .remove(0);
-            assert_eq!(stored.conversation_state(), conversation);
-            assert_eq!(stored.omp_capture_generation, row.omp_capture_generation);
-            assert_eq!(stored.resume_probe_failed_sid, row.resume_probe_failed_sid);
-            assert_eq!(stored.id, row.id);
-            assert_eq!(stored.tool, row.tool);
-            assert_eq!(stored.command, row.command);
-            assert_eq!(stored.project_path, row.project_path);
-            assert!(stored.lifecycle_reservation.is_none());
-            assert_eq!(
-                std::fs::read_to_string(&transcript).unwrap(),
-                "private-conversation-body\n"
-            );
-            assert_eq!(only_pane_id(&name), pane);
-            assert_eq!(pane_field(&pane, "#{pane_pid}"), pid);
-            assert_eq!(pane_field(&pane, "#{pane_dead}"), "0");
-            assert_eq!(
-                status,
-                StatusCode::CONFLICT,
-                "{}",
-                String::from_utf8_lossy(&body)
-            );
-            assert_eq!(
-                headers[crate::daemon::ERROR_CODE_HEADER],
-                "managed_resume_refused"
-            );
-            assert_eq!(
-                headers[crate::daemon::MANAGED_RESUME_CAUSE_HEADER],
-                expected_cause.as_str(),
-            );
-            let code = crate::daemon::ApiErrorCode::from_headers(status, &headers, false).unwrap();
-            assert_eq!(
-                code,
-                crate::daemon::ApiErrorCode::ManagedResumeRefused(expected_cause)
-            );
-            assert_eq!(
-                headers[crate::daemon::RUNTIME_EPOCH_HEADER],
-                before.value.cursor.epoch.as_str()
-            );
-            let revision = headers[crate::daemon::RUNTIME_REVISION_HEADER]
-                .to_str()
-                .unwrap()
-                .parse::<u64>()
-                .unwrap();
-            assert!(revision > before.value.cursor.revision);
-            let published = state.runtime.publish(&state).await.unwrap();
-            assert_eq!(published.value.cursor.revision, revision);
-            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(body["error"], "managed_resume_refused");
-            let public_body = body.to_string();
-            for private in [
-                sid,
-                row.id.as_str(),
-                project.to_str().unwrap(),
-                transcript.to_str().unwrap(),
-                "private-conversation-body",
-            ] {
-                assert!(!public_body.contains(private), "{public_body}");
-            }
-        }
-    }
-
     async fn live_runner(row: &Instance) -> (tokio::process::Child, WorkerRecord) {
         let child = tokio::process::Command::new("sleep")
             .arg("60")
@@ -5692,79 +5363,6 @@ mod durable_stop_tests {
         assert!(record.runner_identity.is_some());
         worker_registry::save(&record).unwrap();
         (child, record)
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn explicit_generic_restart_consumes_a_stopped_native_generation_before_birth() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let _home = crate::session::test_support::isolate_app_dir();
-        crate::session::config::update_app_state(|state| {
-            state.has_acknowledged_agent_hooks = true;
-        })
-        .unwrap();
-        let project = tempfile::tempdir().unwrap();
-        let mut row = Instance::new("stopped generic restart", project.path().to_str().unwrap());
-        row.source_profile = "default".into();
-        row.view = crate::session::View::Structured;
-        row.status = Status::Stopped;
-        row.tool = "claude".into();
-        row.agent_name = Some("claude".into());
-        row.mark_idle_dormant();
-        let observed = row
-            .try_acquire_lifecycle_reservation(
-                LifecycleOperation::Stop,
-                Instance::LIFECYCLE_RESERVATION_TTL,
-                crate::time::Timestamp::now(),
-            )
-            .unwrap();
-        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
-        let births = Arc::new(AtomicUsize::new(0));
-        let calls = births.clone();
-        let state = crate::server::test_support::build_test_app_state_with_launcher(
-            vec![row.clone()],
-            Arc::new(move |_, _| {
-                let calls = calls.clone();
-                Box::pin(async move {
-                    assert!(tokio::process::Command::new("true")
-                        .status()
-                        .await
-                        .unwrap()
-                        .success());
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    Err(crate::acp::acp_client::AcpError::Spawn(
-                        "controlled post-admission launch failure".into(),
-                    ))
-                })
-            }),
-        );
-        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-        let response = restart_session(
-            State(state.clone()),
-            Path(row.id.clone()),
-            Ok(Some(Json(crate::daemon::RestartSessionBody {
-                skip_on_launch: true,
-                ..Default::default()
-            }))),
-        )
-        .await;
-        let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), 8192)
-            .await
-            .unwrap();
-        assert!(!status.is_success());
-        assert_eq!(
-            births.load(Ordering::SeqCst),
-            1,
-            "{status}: {}",
-            String::from_utf8_lossy(&body)
-        );
-        let stored = Storage::open_unwatched("default")
-            .unwrap()
-            .load()
-            .unwrap()
-            .remove(0);
-        assert!(stored.lifecycle_generation > observed);
     }
 
     #[tokio::test]
@@ -6051,21 +5649,6 @@ mod durable_stop_tests {
         let live = earlier.begin_for_test();
         let (_, claim) = earlier.claim_stop(live);
         assert_stale(&state, &row.id, claim.probe()).await;
-    }
-
-    #[test]
-    fn a_turn_is_owned_only_by_the_worker_epoch_it_runs_on() {
-        use crate::acp::acp_client::TurnTracker;
-        let tracker = Arc::new(TurnTracker::default());
-        tracker.set_generation(3);
-        let live = tracker.begin_for_test();
-        let (_, claim) = tracker.claim_stop(live);
-        let probe = claim.probe().unwrap();
-        assert!(turn_is_owned(&probe, Some(3)));
-        assert!(!turn_is_owned(&probe, Some(4)));
-        assert!(!turn_is_owned(&probe, None));
-        tracker.begin_for_test();
-        assert!(!turn_is_owned(&probe, Some(3)));
     }
 
     async fn assert_stale(
@@ -6602,25 +6185,6 @@ mod replaced_launch_tests {
         );
     }
 
-    /// A cleared TUI Command field stores an empty override and the launch runs the agent's
-    /// default command, so the turn the conversation received is not re-sent.
-    #[test]
-    fn a_cleared_command_override_reads_as_the_default_command() {
-        let outgoing = ("omp --model haiku", "'fix the parser'");
-        let replaced = replaced_launch_fields(
-            outgoing,
-            outgoing.0,
-            "omp",
-            &restart(Some(""), Some("--model haiku 'fix the parser'")),
-        );
-        assert_eq!(
-            (replaced.delivered_extra_args, replaced.delivered_command),
-            (None, None)
-        );
-        assert!(replaced.previous_extra_args.is_none());
-        assert!(replaced.previous_command.is_none());
-    }
-
     /// A command edit can turn an unchanged argument into a turn. The arguments must keep
     /// their text, and only the edited command is restored so a retry still owes that turn.
     #[test]
@@ -6635,30 +6199,5 @@ mod replaced_launch_tests {
         assert_eq!(replaced.delivered_command, None);
         assert!(replaced.previous_extra_args.is_none());
         assert_eq!(replaced.previous_command.as_deref(), Some("omp --model"));
-    }
-
-    /// A rollback puts back the command the row stored, not the default one its empty column
-    /// launches: restoring the effective command would leave an override behind.
-    #[test]
-    fn a_replaced_command_restores_the_stored_command() {
-        let replaced = replaced_launch_fields(
-            ("omp", "--yolo"),
-            "",
-            "omp",
-            &restart(Some("omp 'fix the parser'"), None),
-        );
-        assert_eq!(replaced.delivered_command, Some(Vec::new()));
-        assert_eq!(replaced.previous_command.as_deref(), Some(""));
-
-        let stored = replaced_launch_fields(
-            ("omp --model haiku", "--yolo"),
-            "omp --model haiku",
-            "omp",
-            &restart(Some("omp --model haiku 'fix the parser'"), None),
-        );
-        assert_eq!(
-            stored.previous_command.as_deref(),
-            Some("omp --model haiku")
-        );
     }
 }

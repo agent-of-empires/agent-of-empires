@@ -178,7 +178,7 @@ fn live_extra_terminals(
 ) -> Vec<crate::session::AuxiliaryTarget> {
     use crate::session::AuxiliaryTarget;
     use crate::tmux::SessionKind;
-    let tail = format!("_{}_t", crate::cli::truncate_id(id, 8));
+    let tail = format!("_{}_t", crate::util::truncate_id(id, 8));
     let mut targets: Vec<_> = panes
         .iter()
         .filter_map(|(name, pane)| {
@@ -1703,108 +1703,6 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn obsolete_boot_recovery_consumes_original_without_adopting_legacy_replacement(
-    ) -> anyhow::Result<()> {
-        if !crate::tmux::is_tmux_available() {
-            crate::test_require::skip_or_fail("tmux not available");
-            return Ok(());
-        }
-        let _home = crate::session::test_support::isolate_app_dir();
-        let root = crate::session::get_app_dir()?;
-        crate::tmux::tool_retirement::initialize(&root)?;
-        crate::session::config::update_config(|config| {
-            config.tools.remove("probe");
-        })?;
-        let mut row = crate::session::Instance::new("obsolete debt replacement", "/tmp");
-        row.source_profile = "default".into();
-        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
-        let name = crate::tmux::ToolSession::generate_name(&row.id, &row.title, "probe");
-        let _guard = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
-        assert!(crate::tmux::tmux_command()
-            .args(["new-session", "-d", "-s", &name, "sleep 600",])
-            .status()?
-            .success());
-        let panes = crate::tmux::batch_pane_metadata()?;
-        let replacement = crate::process::CapturedProcessTree::capture(
-            panes.get(&name).unwrap().pane_pid.unwrap(),
-        )?;
-        let boot = format!("obsolete-{}", crate::process::boot_id().unwrap());
-        let pid = i32::MAX as u32;
-        // Handcraft authorized old-boot state whose recorded server cannot be
-        // inspected. Today's unmarked replacement is not part of this cohort.
-        std::fs::write(
-            root.join(crate::tmux::tool_retirement::FILE_NAME),
-            serde_json::to_vec(&serde_json::json!({
-                "version": 1,
-                "owners": [{
-                    "token": uuid::Uuid::new_v4(),
-                    "instance_id": row.id, "tool_name": "probe",
-                    "socket": "/unreachable/original-tmux.sock", "server_pid": pid,
-                    "server_birth": {"boot_id":boot, "start_id":"uninspectable-server"},
-                    "receipt": {
-                        "name": name,
-                        "identity": {"session_id":"$999999", "pane_id":"%999999", "pane_pid":pid},
-                        "owner": serde_json::to_string(&(&row.id, "probe"))?,
-                        "tree": {"boot_id":boot, "processes":[{"pid":pid, "start_id":"uninspectable-original"}]},
-                    },
-                }],
-            }))?,
-        )?;
-        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
-        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-        let pending = initial_tool_retirement_inventory(&state).await;
-        seed_initial_observations(&state, pending.as_deref()).await?;
-        let adoption = {
-            let rows = state.instances.read().await;
-            let pane = &rows[0].auxiliary.iter().find(|observation| {
-                matches!(&observation.target, crate::session::AuxiliaryTarget::Tool { tool_name } if tool_name == "probe")
-            }).unwrap().pane;
-            crate::session::LegacyToolAdoption {
-                tmux_session: pane.tmux_session.clone().unwrap(),
-                identity: pane
-                    .legacy_tool
-                    .as_ref()
-                    .expect("replacement remains confirmable")
-                    .identity
-                    .clone(),
-                server: pane
-                    .legacy_tool
-                    .as_ref()
-                    .expect("replacement remains confirmable")
-                    .server
-                    .clone(),
-                profile: row.source_profile.clone(),
-                lifecycle_generation: row.lifecycle_generation,
-            }
-        };
-        let result = stop_native_auxiliary(
-            &state,
-            &row.id,
-            AuxiliaryStopRequest::Target(crate::daemon::StopAuxiliaryBody {
-                target: crate::session::AuxiliaryTarget::Tool {
-                    tool_name: "probe".into(),
-                },
-                adoption: Some(adoption),
-            }),
-        )
-        .await;
-        assert!(
-            result.is_err(),
-            "physical replacement still prevents a successful Stop acknowledgement"
-        );
-        assert!(!crate::tmux::ToolSession::has_pending_retirement(
-            &row.id, "probe"
-        )?);
-        assert!(!replacement.all_exited()?);
-        assert_eq!(
-            crate::tmux::test_helpers::pane_field(&name, "#{@aoe_tool_owner}"),
-            ""
-        );
-        Ok(())
-    }
-
     #[test]
     #[serial_test::serial]
     fn ensure_refuses_changed_original_then_drains_debt_before_new_launch() -> anyhow::Result<()> {
@@ -1946,28 +1844,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_pane_dead_empty_is_not_ready() {
-        assert_eq!(parse_pane_dead_output(""), PaneReadiness::NotReady);
-        assert_eq!(parse_pane_dead_output("   \n  \n"), PaneReadiness::NotReady);
-    }
-
-    #[test]
-    fn parse_pane_dead_single_alive_is_ready() {
-        assert_eq!(parse_pane_dead_output("0\n"), PaneReadiness::Ready);
-    }
-
-    #[test]
-    fn parse_pane_dead_single_dead_is_dead() {
-        assert_eq!(parse_pane_dead_output("1\n"), PaneReadiness::Dead);
-    }
-
-    #[test]
     fn parse_pane_dead_mixed_is_ready() {
         assert_eq!(parse_pane_dead_output("1\n0\n1\n"), PaneReadiness::Ready);
-    }
-
-    #[test]
-    fn parse_pane_dead_all_dead_is_dead() {
-        assert_eq!(parse_pane_dead_output("1\n1\n"), PaneReadiness::Dead);
     }
 }

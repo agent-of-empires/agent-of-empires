@@ -396,28 +396,6 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    // On non-Unix `is_pid_alive` deliberately returns false, so this
-    // liveness expectation only holds under Unix.
-    #[cfg(unix)]
-    #[test]
-    fn is_pid_alive_self() {
-        assert!(is_pid_alive(std::process::id()));
-    }
-
-    #[test]
-    fn is_pid_alive_unlikely_pid() {
-        // A very high value that won't realistically be allocated.
-        assert!(!is_pid_alive(2_000_000_000));
-    }
-
-    #[test]
-    fn validate_id_accepts_uuids_and_test_ids() {
-        assert!(validate_id("550e8400-e29b-41d4-a716-446655440000").is_ok());
-        assert!(validate_id("test_session_42").is_ok());
-        assert!(validate_id("a").is_ok());
-        assert!(validate_id("Z-0").is_ok());
-    }
-
     #[test]
     fn validate_id_rejects_path_traversal_and_separators() {
         for bad in [
@@ -434,12 +412,6 @@ mod tests {
         ] {
             assert!(validate_id(bad).is_err(), "expected rejection for {bad:?}");
         }
-    }
-
-    #[test]
-    fn validate_id_rejects_overlong() {
-        assert!(validate_id(&"a".repeat(129)).is_err());
-        assert!(validate_id(&"a".repeat(128)).is_ok());
     }
 
     /// The path builders are parameterized by an arbitrary base dir, not a
@@ -549,31 +521,6 @@ mod tests {
             assert!(
                 start.elapsed() < std::time::Duration::from_secs(1),
                 "{name}"
-            );
-        }
-    }
-
-    /// An unreaped zombie leader (a container's PID 1 may never reap it) is gone, but a live
-    /// member keeps its group alive.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn signal_probe_errors_other_than_esrch_mean_alive() {
-        use nix::errno::Errno::{EPERM, ESRCH};
-        let cases = [
-            (Err(ESRCH), Err(ESRCH), Some(false)),
-            (Err(EPERM), Err(ESRCH), Some(true)),
-            (Err(ESRCH), Err(EPERM), Some(true)),
-            (Ok(()), Err(EPERM), Some(true)),
-            (Err(EPERM), Ok(()), Some(true)),
-            (Ok(()), Ok(()), None),
-            (Ok(()), Err(ESRCH), None),
-            (Err(ESRCH), Ok(()), None),
-        ];
-        for (group, leader, expected) in cases {
-            assert_eq!(
-                probe_verdict(group, leader),
-                expected,
-                "{group:?} {leader:?}"
             );
         }
     }

@@ -23,7 +23,11 @@ const PAGE = {
 const WRITE_PAGE = { ...PAGE, capabilities: ["session.read", "session.write"] };
 
 // Reports what the page could reach back to the dashboard.
-const FIXTURE = `<!doctype html><p>board fixture</p><button id="export">Export</button><script>
+const FIXTURE = `<!doctype html><p>board fixture</p><button id="export">Export</button><button id="fill">Full screen</button>
+<video width="320" height="180"></video><script>
+const fill = () => document.querySelector("video").requestFullscreen().then(() => "full", (e) => e.name);
+document.getElementById("fill").onclick = async () => parent.postMessage({ kind: "fill", clicked: await fill() }, "*");
+fill().then((unasked) => parent.postMessage({ kind: "unasked", unasked }, "*"));
 document.getElementById("export").onclick = () => {
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob(['{"ok":true}'], { type: "application/json" }));
@@ -31,7 +35,7 @@ document.getElementById("export").onclick = () => {
   a.click();
 };
 const probe = (f) => { try { return String(f()); } catch (e) { return "blocked:" + e.name; } };
-const report = { storage: probe(() => localStorage.getItem("aoe_auth_token")), cookie: probe(() => document.cookie), href: location.href };
+const report = { kind: "reach", storage: probe(() => localStorage.getItem("aoe_auth_token")), cookie: probe(() => document.cookie), href: location.href };
 fetch("/api/sessions").then(() => "reached", (e) => "blocked:" + e.name).then((api) => parent.postMessage({ ...report, api }, "*"));
 </script>`;
 
@@ -89,7 +93,11 @@ const VIDEO_FIXTURE = `<!doctype html><p>video fixture</p><script>
 const clip = "data:video/webm;base64,${CLIP}";
 const blob = new Blob([Uint8Array.from(atob(clip.split(",")[1]), (c) => c.charCodeAt(0))], { type: "video/webm" });
 const refused = [];
-document.addEventListener("securitypolicyviolation", (e) => refused.push(e.effectiveDirective + " " + e.blockedURI));
+const bothRefused = new Promise((resolve) => {
+  document.addEventListener("securitypolicyviolation", (e) => {
+    if (refused.push(e.effectiveDirective + " " + e.blockedURI) === 2) resolve();
+  });
+});
 const play = (src) => new Promise((resolve) => {
   const v = document.createElement("video");
   v.muted = v.playsInline = true;
@@ -103,6 +111,8 @@ const play = (src) => new Promise((resolve) => {
   const data = await play(clip);
   const object = await play(URL.createObjectURL(blob));
   const network = [await play("https://media.example/clip.webm"), await play(new URL("/plugin-clip.webm", location.href).href)];
+  // The policy's events can come after the video's errors.
+  await bothRefused;
   parent.postMessage({ kind: "video", data, object, network, refused }, "*");
 })();
 </script>`;
@@ -212,12 +222,21 @@ test.describe("Plugin pages (#4460)", () => {
     const saved = await download;
     expect(saved.suggestedFilename()).toBe("board.json");
     expect(readFileSync((await saved.path())!, "utf8")).toBe('{"ok":true}');
+    // The page fills the screen on a click, never by itself.
+    await expect.poll(() => latestReport(page, "unasked")).toEqual({ kind: "unasked", unasked: "TypeError" });
+    await frame.contentFrame().getByRole("button", { name: "Full screen" }).click();
+    await expect.poll(() => latestReport(page, "fill")).toEqual({ kind: "fill", clicked: "full" });
+    const filled = () => page.evaluate(() => document.fullscreenElement?.getAttribute("data-testid") ?? null);
+    expect(await filled()).toBe("plugin-page-frame");
+    await frame
+      .contentFrame()
+      .locator("video")
+      .evaluate(() => document.exitFullscreen());
+    await expect.poll(filled).toBeNull();
     expect(order.slice(0, 2)).toEqual([`POST ${PAGE.url}/ticket`, `GET ${PAGE.url}`]);
 
-    const report = await page.waitForFunction(
-      () => (window as typeof window & { __frameReports: unknown[] }).__frameReports[0],
-    );
-    const { storage, cookie, api, href } = (await report.jsonValue()) as Record<string, string>;
+    await expect.poll(() => latestReport(page, "reach")).toBeTruthy();
+    const { storage, cookie, api, href } = (await latestReport(page, "reach")) as Record<string, string>;
     expect(storage).toMatch(/^blocked:/);
     expect(cookie).toMatch(/^blocked:/);
     expect(api).toMatch(/^blocked:/);
@@ -320,6 +339,47 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(drawer.getByRole("button")).toHaveText(["Board", "Stats"]);
     await expect(drawer.getByRole("button", { name: "Stats" })).toHaveAttribute("aria-current", "page");
     await expect(banner.getByRole("button", { name: /^(Board|Stats)$/ })).toHaveCount(0);
+  });
+
+  test("a page whose setting is off is in no list, opens by its URL, and is listed again once the setting is on", async ({
+    page,
+  }) => {
+    const desk = { ...PAGE, title: "Desk", placement: "sidebar", hidden: true };
+    const other = { ...PAGE, id: "stats", title: "Stats", url: "/api/plugins/acme.kit/pages/stats" };
+    let pages = [desk, other];
+    await mockApis(page, []);
+    await page.route("**/api/plugins/ui-state", (r) => r.fulfill({ json: { entries: [], notifications: [], pages } }));
+    const anyDesk = page.getByRole("button", { name: "Desk", exact: true });
+    const anyStats = page.getByRole("button", { name: "Stats", exact: true });
+
+    await searchPalette(page, "acme.kit");
+    // The listed page first, so the hidden one's absence is not an early read.
+    await expect(page.getByRole("option", { name: /Stats/ })).toBeVisible();
+    await expect(page.getByRole("option", { name: /Desk/ })).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(anyStats).toBeVisible();
+    await expect(anyDesk).toHaveCount(0);
+
+    await page.goto("/plugins/acme.kit/board");
+    await expect(page.frameLocator("[data-testid=plugin-page-frame]").getByText("board fixture")).toBeVisible();
+    await expect(page.getByRole("banner").getByText("Desk", { exact: true })).toBeVisible();
+    await expect(page.getByRole("navigation", { name: "Sessions sidebar" })).toBeVisible();
+    await expect(anyDesk).toHaveCount(0);
+
+    pages = [{ ...desk, hidden: false }, other];
+    const row = page.getByRole("navigation", { name: "Sidebar actions" }).getByRole("button", { name: "Desk" });
+    await expect(row).toBeVisible();
+    await expect(row).toHaveAttribute("aria-current", "page");
+
+    pages = [desk, other];
+    await expect(row).toHaveCount(0);
+    await expect(page.getByTestId("plugin-page-frame")).toBeVisible();
+    // An open sidebar becomes the phone's pushed drawer, whose scrim covers its menu button.
+    await page.getByRole("banner").getByRole("button", { name: "Toggle sidebar" }).click();
+    await expect(page.getByRole("navigation", { name: "Sidebar actions" })).toBeHidden();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByTestId("topbar-menu").click();
+    await expect(page.getByRole("navigation", { name: "Plugin pages" }).getByRole("button")).toHaveText(["Stats"]);
   });
 
   test("a wide deep link shows neither Back nor the page id while ui-state is pending or has failed", async ({
@@ -517,6 +577,7 @@ test.describe("Plugin pages (#4460)", () => {
           inputBridge: true,
           headerTabs: true,
           inlineMedia: true,
+          workerRequests: true,
         },
       },
       { aoeBridge: 1, event: "theme", data: { appearance: "light", cssVars: { "--color-surface-900": "#ffffff" } } },
@@ -538,6 +599,20 @@ test.describe("Plugin pages (#4460)", () => {
       'POST /api/sessions/sess-a/trash {"kill_pane":true}',
     ]);
 
+    const frame = page.frames().find((f) => new URL(f.url()).pathname === PAGE.url)!;
+    // Far over the 64 KiB a page's pushed state may hold.
+    const picture = { data: "A".repeat(2 * 1024 * 1024) };
+    const workerCalls: unknown[] = [];
+    await page.route("**/api/plugins/*/provider-calls/*", (r) => {
+      workerCalls.push({ url: new URL(r.request().url()).pathname, body: r.request().postDataJSON() });
+      return r.fulfill({ json: picture });
+    });
+    const answer = await frame.evaluate<{ result: typeof picture }>(
+      "call('request', { name: 'picture', params: { id: 7 } })",
+    );
+    expect(answer.result.data.length).toBe(picture.data.length);
+    expect(workerCalls).toEqual([{ url: "/api/plugins/acme.kit/provider-calls/picture", body: { id: 7 } }]);
+
     await page.evaluate(() =>
       window.dispatchEvent(new CustomEvent("aoe:theme-picker-changed", { detail: { name: "night" } })),
     );
@@ -548,7 +623,6 @@ test.describe("Plugin pages (#4460)", () => {
 
     // On a phone there is no room for the split, so openSession leaves the page.
     await page.setViewportSize({ width: 390, height: 844 });
-    const frame = page.frames().find((f) => new URL(f.url()).pathname === PAGE.url)!;
     await expect
       .poll(() => frame.evaluate("pushes.filter((m) => m.event === 'selection').at(-1).data"))
       .toEqual({ sessionId: null, splitView: false });
@@ -757,6 +831,34 @@ test.describe("Plugin pages (#4460)", () => {
     await page.keyboard.type("ed");
     await expect.poll(() => Buffer.concat(live.liveInput).toString()).toBe("drafted");
     expect(await page.evaluate(() => (window as typeof window & { __WS_COUNT__: number }).__WS_COUNT__)).toBe(sockets);
+  });
+
+  test("beside a wide sidebar, the split keeps its session usable with Panels open and at its smallest", async ({
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      if (window.origin === "null") return;
+      localStorage.setItem("aoe-sidebar-width", "480");
+      localStorage.setItem("aoe-plugin-page-split-beside:acme.kit/board", "true");
+    });
+    await mockApis(page, [{ ...PAGE, placement: "sidebar" }]);
+    await openPanelsByDefault(page);
+    await page.route(`**${PAGE.url}`, (r) =>
+      r.fulfill({ contentType: "text/html", headers: { "content-security-policy": PAGE_CSP }, body: BRIDGE_FIXTURE }),
+    );
+    await page.goto("/plugins/acme.kit/board?session=sess-a");
+
+    // Half of 800px has no room for the panels' column, so they cover the session until closed.
+    const pane = page.getByTestId("plugin-page-split-session");
+    await expect(pane.getByTestId("right-dock-sheet")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(pane.getByTestId("right-dock-sheet")).toHaveCount(0);
+
+    await page.setViewportSize({ width: 1024, height: 800 });
+    await page.getByRole("separator", { name: "Resize split" }).press("Home");
+    for (const name of ["Show session below", "Close session"]) {
+      await expect(pane.getByRole("button", { name })).toBeInViewport({ ratio: 1 });
+    }
   });
 
   test("split pane offers Retry when the Trash read for the opened session fails", async ({ page }) => {

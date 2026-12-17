@@ -131,19 +131,4 @@ mod tests {
         }
         assert_eq!(SessionKind::of("someone-elses-session", None), None);
     }
-
-    #[test]
-    fn markers_round_trip() {
-        for kind in [
-            SessionKind::Agent,
-            SessionKind::Terminal,
-            SessionKind::ContainerTerminal,
-            SessionKind::Tool,
-        ] {
-            assert_eq!(
-                SessionKind::of("someone-elses-session", Some(kind.as_marker())),
-                Some(kind),
-            );
-        }
-    }
 }

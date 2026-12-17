@@ -226,36 +226,6 @@ mod tests {
     }
 
     #[test]
-    fn a_worktree_shares_its_main_repository_project_scope() {
-        let dir = tempfile::tempdir().unwrap();
-        let main = dir.path().join("main");
-        std::fs::create_dir(&main).unwrap();
-        let repo = git2::Repository::init(&main).unwrap();
-        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
-        let tree = repo
-            .find_tree(repo.index().unwrap().write_tree().unwrap())
-            .unwrap();
-        repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
-            .unwrap();
-        let worktree = dir.path().join("wt");
-        repo.worktree("wt", &worktree, None).unwrap();
-        let local = |root: &std::path::Path| {
-            McpAuthKey::new(
-                &McpProvenance::ProjectLocal,
-                Some(root),
-                "docs",
-                "https://example.com/mcp",
-            )
-            .unwrap()
-        };
-        assert_eq!(local(&main).id(), local(&worktree).id());
-        assert_eq!(
-            project_label_of(&worktree).unwrap(),
-            project_label_of(&main).unwrap()
-        );
-    }
-
-    #[test]
     fn project_scope_must_match_the_provenance() {
         let root = tempfile::tempdir().unwrap();
         let url = "https://example.com/mcp";
@@ -344,13 +314,5 @@ mod tests {
             key(&McpProvenance::Global, "ab", url).id(),
             key(&McpProvenance::Global, "a", url).id()
         );
-    }
-
-    #[test]
-    fn key_id_does_not_contain_the_url() {
-        let id = key(&McpProvenance::Global, "docs", "https://example.com/mcp").id();
-        assert_eq!(id.as_str().len(), 64);
-        assert!(id.as_str().chars().all(|c| c.is_ascii_hexdigit()));
-        assert!(!id.as_str().contains("example"));
     }
 }

@@ -536,31 +536,16 @@ export function LiveTerminalView({
   useEffect(() => {
     const policy = policyRef.current;
     if (policy.readOnly || policy.errorHeld || startRef.current.awaitingStart) return;
-    if (lastEnsuredSessionIdRef.current === policy.sessionId) {
-      if (consumePendingTerminalFocus(focusTarget, focusIndex, focusSession)) focusSelf();
-      return;
-    }
+    if (lastEnsuredSessionIdRef.current === policy.sessionId) return;
     void retryEnsure();
-  }, [
-    session.id,
-    shelved,
-    readOnly,
-    errorHeld,
-    ensureAfterStart,
-    awaitingStart,
-    focusSelf,
-    focusTarget,
-    focusIndex,
-    focusSession,
-    retryEnsure,
-  ]);
+  }, [session.id, shelved, readOnly, errorHeld, ensureAfterStart, awaitingStart, retryEnsure]);
 
   // Drain a pending focus latch once the pane is mounted and shown.
   useEffect(() => {
     // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
-    if (readOnly || !active || ensureState !== "ready") return;
+    if (readOnly || errorHeld || !active || ensureState !== "ready") return;
     if (consumePendingTerminalFocus(focusTarget, focusIndex, focusSession)) focusSelf();
-  }, [ensureState, readOnly, active, focusSelf, focusTarget, focusIndex, focusSession]);
+  }, [ensureState, readOnly, errorHeld, active, focusSelf, focusTarget, focusIndex, focusSession]);
 
   // A focus request (Cmd+`, a sidebar select) for this terminal focuses it. A kept hidden view leaves the latch for its activation.
   useEffect(() => {

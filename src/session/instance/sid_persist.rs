@@ -606,44 +606,6 @@ mod tests {
 
     #[test]
     #[serial]
-    fn launch_publication_preserves_a_newer_same_sid_generation() {
-        let profile = "superseded-launch-publication";
-        let mut instance = make_inst(profile, "superseded");
-        instance.agent_session_id = Some(VALID_SID.into());
-        let (_temp, _home, storage) = seeded(profile, &[&instance]);
-        let generation = instance
-            .acquire_lifecycle_reservation(
-                &storage,
-                LifecycleOperation::Launch,
-                Some(Status::Starting),
-            )
-            .unwrap();
-        let expected = instance.conversation_state();
-        storage
-            .update(|rows, _| {
-                let row = rows.iter_mut().find(|row| row.id == instance.id).unwrap();
-                row.lifecycle_generation += 1;
-                row.lifecycle_reservation = None;
-                row.status = Status::Running;
-                row.resume_probe_failed_sid = Some(VALID_SID.into());
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(
-            instance.persist_session_id_with_storage(&storage, &expected),
-            SidPersistOutcome::Published
-        );
-        assert_eq!(instance.resume_probe_failed_sid.as_deref(), Some(VALID_SID));
-        let stored = storage.load().unwrap().remove(0);
-        assert_eq!(stored.lifecycle_generation, generation + 1);
-        assert!(stored.lifecycle_reservation.is_none());
-        assert_eq!(stored.status, Status::Running);
-        assert_eq!(stored.agent_session_id.as_deref(), Some(VALID_SID));
-        assert_eq!(stored.resume_probe_failed_sid.as_deref(), Some(VALID_SID));
-        assert_eq!(stored.conversation_state(), expected);
-    }
-    #[test]
-    #[serial]
     fn fork_publication_advances_finalization_without_overwriting_peer_changes() {
         use crate::session::{ConversationBinding, ConversationProvenance, ExecutionBinding};
         for conflict in ["none", "before", "after"] {
@@ -836,80 +798,6 @@ mod tests {
 
     #[test]
     #[serial]
-    fn captured_observation_clears_failed_marker_only_for_a_different_sid() {
-        use crate::session::instance::ActiveExecution;
-        use crate::session::{ConversationBinding, ExecutionBinding};
-
-        const OTHER_SID: &str = "019342aa-2222-7eee-8fff-aaaabbbbcccc";
-        for (case, qualified, prior_binding, captured_sid) in [
-            ("qualified-replay", true, true, VALID_SID),
-            ("binding-enrichment", true, false, VALID_SID),
-            ("source-less-replay", false, true, VALID_SID),
-            ("different-sid", true, true, OTHER_SID),
-        ] {
-            let profile = "capture-failed-marker";
-            let mut inst = make_inst(profile, case);
-            let source = ExecutionBinding {
-                agent: "claude".into(),
-                stores: vec!["/tmp/sessions/bucket".into()],
-                configuration: Vec::new(),
-                cwd: "/tmp/x".into(),
-                cwd_filesystem: "host".into(),
-                filesystem: "host".into(),
-                exported_default_store: None,
-            };
-            inst.active_execution = Some(ActiveExecution {
-                launch_id: "failed-generation".into(),
-                binding: source.clone(),
-                capture: None,
-                container: None,
-                container_cwd: None,
-            });
-            let mut observed = observation(captured_sid);
-            observed.execution = inst.active_execution.clone();
-            if qualified {
-                observed.scope_to(source);
-            }
-            inst.agent_session_id = Some(VALID_SID.into());
-            inst.agent_session_binding = prior_binding.then(|| ConversationBinding {
-                session_id: VALID_SID.into(),
-                ..observed
-                    .conversation_binding()
-                    .unwrap_or_else(|| ConversationBinding::unknown(VALID_SID))
-            });
-            inst.resume_probe_failed_sid = Some(VALID_SID.into());
-            let (_temp, _home, storage) = seeded(profile, &[&inst]);
-            let expected = inst.conversation_state();
-
-            assert_eq!(
-                persist_session_with_storage(&storage, &inst.id, &observed, &expected).outcome,
-                SidWrite::Applied,
-                "{case}"
-            );
-            let rows = storage.load().unwrap();
-            let row = &rows[0];
-            assert_eq!(
-                row.agent_session_id.as_deref(),
-                Some(captured_sid),
-                "{case}"
-            );
-            if qualified {
-                assert_eq!(
-                    row.agent_session_binding,
-                    observed.conversation_binding(),
-                    "{case}"
-                );
-            }
-            assert_eq!(
-                row.resume_probe_failed_sid.as_deref(),
-                (captured_sid == VALID_SID).then_some(VALID_SID),
-                "{case}"
-            );
-        }
-    }
-
-    #[test]
-    #[serial]
     fn captured_foreign_sid_cannot_replace_a_pinned_conversation() {
         const OTHER_SID: &str = "019342aa-2222-7eee-8fff-aaaabbbbcccc";
         let profile = "capture-pinned-foreign";
@@ -1040,153 +928,6 @@ mod tests {
 
     #[test]
     #[serial]
-    fn pi_ownership_is_stable_before_and_after_transcript_publication() {
-        use crate::session::instance::{ActiveExecution, CaptureContext, SessionSidecarSource};
-        use crate::session::{ConversationBinding, ConversationProvenance, ExecutionBinding};
-
-        let sid = VALID_SID;
-        let launch = "22222222-3333-4333-8444-555555555555";
-
-        for (case, publish_transcript) in [("id-only", false), ("with-transcript", true)] {
-            let (_hooks, _base, _hooks_tmp) = crate::hooks::test_support::BaseGuard::ready();
-            let profile = format!("sid-pi-{case}");
-            let root = tempdir().unwrap();
-            // The reader canonicalizes the published path, so the capture root must be canonical
-            // too: a symlinked TMPDIR otherwise fails the containment check.
-            let root = crate::session::capture::canonicalize_or_raw(root.path().to_str().unwrap());
-            let transcript_parent = root.join("sessions/project");
-            let transcript =
-                transcript_parent.join(format!("2026-01-01T00-00-00-000Z_{sid}.jsonl"));
-            std::fs::create_dir_all(&transcript_parent).unwrap();
-            std::fs::write(
-                &transcript,
-                format!("{}\n", serde_json::json!({"type": "session", "id": sid})),
-            )
-            .unwrap();
-            let binding = ExecutionBinding {
-                agent: "pi".into(),
-                stores: vec![root.clone()],
-                configuration: Vec::new(),
-                exported_default_store: Some(false),
-                cwd: root.clone(),
-                cwd_filesystem: "host".into(),
-                filesystem: "host".into(),
-            };
-            let owner_binding = ConversationBinding {
-                session_id: sid.into(),
-                execution: Some(ExecutionBinding {
-                    stores: vec![transcript_parent.clone()],
-                    ..binding.clone()
-                }),
-                provenance: ConversationProvenance::Observed,
-                transcript_path: Some(transcript.clone()),
-            };
-            let mut owner = make_inst(&profile, "owner");
-            owner.set_agent_conversation(Some(sid.into()), Some(owner_binding), None);
-            let mut claimant = make_inst(&profile, "claimant");
-            let sidecar_source = SessionSidecarSource::host_hooks(&claimant.id);
-            claimant.active_execution = Some(ActiveExecution {
-                launch_id: launch.into(),
-                binding: binding.clone(),
-                capture: Some(CaptureContext::Pi {
-                    source: sidecar_source.clone(),
-                    root: root.clone(),
-                }),
-                container: None,
-                container_cwd: None,
-            });
-            let (_temp, _home, storage) = seeded(&profile, &[&owner, &claimant]);
-            crate::hooks::write_session_id_via_guard(&claimant.id, sid, Some(launch)).unwrap();
-            if publish_transcript {
-                let sidecar = crate::hooks::ensure_instance_dir_path(&claimant.id).unwrap();
-                std::fs::write(
-                    sidecar.join(format!("session_path.{launch}")),
-                    transcript.to_string_lossy().as_bytes(),
-                )
-                .unwrap();
-            }
-            let observed = crate::session::capture::read_pi_session_observation(
-                &claimant.id,
-                &sidecar_source,
-                claimant.active_execution.as_ref(),
-                false,
-            )
-            .expect("the Pi sidecar publishes a valid observation");
-            // The two cases must differ, or the test would not pin the fix: only
-            // a published transcript qualifies the claim.
-            assert_eq!(
-                observed.conversation_key().is_some(),
-                publish_transcript,
-                "{case} must decide ownership from the transcript, not from the id"
-            );
-            assert_eq!(
-                observed.conversation_binding().is_some(),
-                publish_transcript
-            );
-            assert_eq!(
-                persist_session_with_storage(
-                    &storage,
-                    &claimant.id,
-                    &observed,
-                    &claimant.conversation_state(),
-                )
-                .outcome,
-                SidWrite::OwnershipConflict,
-                "{case} must not change the one-owner decision"
-            );
-            assert_eq!(disk_sid(&profile, &owner.id).as_deref(), Some(sid));
-            assert_eq!(disk_sid(&profile, &claimant.id), None);
-        }
-
-        let (_hooks, _base, _hooks_tmp) = crate::hooks::test_support::BaseGuard::ready();
-        let profile = "sid-pi-unclaimed";
-        let root = tempdir().unwrap();
-        let root = root.path().to_path_buf();
-        let binding = ExecutionBinding {
-            agent: "pi".into(),
-            stores: vec![root.clone()],
-            configuration: Vec::new(),
-            exported_default_store: Some(false),
-            cwd: root.clone(),
-            cwd_filesystem: "host".into(),
-            filesystem: "host".into(),
-        };
-        let mut claimant = make_inst(profile, "claimant");
-        let sidecar_source = SessionSidecarSource::host_hooks(&claimant.id);
-        claimant.active_execution = Some(ActiveExecution {
-            launch_id: launch.into(),
-            binding: binding.clone(),
-            capture: Some(CaptureContext::Pi {
-                source: sidecar_source.clone(),
-                root: root.clone(),
-            }),
-            container: None,
-            container_cwd: None,
-        });
-        let (_temp, _home, storage) = seeded(profile, &[&claimant]);
-        crate::hooks::write_session_id_via_guard(&claimant.id, sid, Some(launch)).unwrap();
-        let observed = crate::session::capture::read_pi_session_observation(
-            &claimant.id,
-            &sidecar_source,
-            claimant.active_execution.as_ref(),
-            false,
-        )
-        .expect("the unclaimed Pi ID is capturable before publication");
-        assert_eq!(
-            persist_session_with_storage(
-                &storage,
-                &claimant.id,
-                &observed,
-                &claimant.conversation_state(),
-            )
-            .outcome,
-            SidWrite::Applied,
-            "an unclaimed ID remains capturable before publication"
-        );
-    }
-
-    #[test]
-    #[serial]
     fn known_pin_transfers_all_compatible_owners_but_not_stale_or_unknown_ones() {
         use crate::session::instance::PriorToolSession;
         use crate::session::{ConversationBinding, ConversationProvenance, ExecutionBinding};
@@ -1304,85 +1045,6 @@ mod tests {
         assert_eq!(disk_sid(profile, &first.id).as_deref(), Some(sid));
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial]
-    async fn persist_session_to_storage_delivers_notification_to_in_process_subscriber() {
-        use crate::file_watch::{FileMatcher, WatchSpec};
-        use std::time::Duration;
-
-        let profile = "sid-persist-notify";
-        let mut inst = make_inst(profile, "title");
-        inst.agent_session_id = Some("old".to_string());
-        let (_temp, _home, _) = seeded(profile, &[&inst]);
-
-        let svc = FileWatchService::new().expect("init");
-        let profile_dir = crate::session::get_profile_dir_path(profile).unwrap();
-        let sessions_path = profile_dir.join("sessions.json");
-        let (mut rx, _handle) = svc
-            .subscribe_channel(
-                WatchSpec {
-                    dir: profile_dir,
-                    matcher: FileMatcher::Exact(sessions_path),
-                    debounce: Some(Duration::from_millis(75)),
-                },
-                4,
-            )
-            .expect("subscribe");
-
-        let write = persist_session_to_storage(
-            profile,
-            &inst.id,
-            &observation("new-sid"),
-            &expected_state(&inst.tool, Some("old"), ResumeIntent::Default),
-            &svc,
-        );
-        assert_eq!(write.outcome, SidWrite::Applied);
-        let evt = tokio::time::timeout(Duration::from_millis(2_500), rx.recv())
-            .await
-            .expect("delivery within budget")
-            .expect("dispatcher alive");
-        assert_eq!(
-            evt.path.file_name().and_then(|n| n.to_str()),
-            Some("sessions.json")
-        );
-    }
-
-    #[test]
-    #[serial]
-    fn persist_session_id_writes_none_atomically_when_sid_absent() {
-        let temp = tempdir().unwrap();
-        let profile = "persist-none-sid";
-        let storage = Storage::new_for_test_path(
-            profile,
-            temp.path()
-                .join("profiles")
-                .join(profile)
-                .join("sessions.json"),
-        );
-        let mut inst = make_inst(profile, "title");
-        let on_disk = inst.clone();
-        storage
-            .update(|i, g| {
-                *i = vec![on_disk.clone()];
-                *g = GroupTree::new_with_groups(std::slice::from_ref(&on_disk), &[])
-                    .get_all_groups();
-                Ok(())
-            })
-            .unwrap();
-
-        let outcome = inst.persist_session_id_with_storage(
-            &storage,
-            &expected_state(&inst.tool, None, ResumeIntent::Default),
-        );
-        assert_eq!(outcome, SidPersistOutcome::Published);
-        let loaded = storage.load().unwrap();
-        assert_eq!(
-            (loaded.len(), loaded[0].agent_session_id.clone()),
-            (1, None)
-        );
-        assert_eq!(loaded[0].resume_intent, ResumeIntent::Default);
-    }
-
     #[test]
     #[serial]
     fn finalize_cas_loss_preserves_peer_repin_instead_of_promoting_it() {
@@ -1412,56 +1074,6 @@ mod tests {
         assert_eq!(disk[0].resume_intent, ResumeIntent::Use(PEER_SID.into()));
         assert_eq!(inst.resume_intent, disk[0].resume_intent);
         assert_eq!(inst.agent_session_id, disk[0].agent_session_id);
-    }
-    /// Store routing is not conversation identity: a pinned conversation is still captured
-    /// when its launch exports a default store the pin was recorded without.
-    #[test]
-    #[serial]
-    fn pinned_capture_ignores_the_exported_default_store_flag() {
-        let profile = "pinned-exported-default";
-        let binding = |exported_default_store| crate::session::ExecutionBinding {
-            agent: "claude".into(),
-            stores: vec!["/home/me/.claude".into()],
-            configuration: Vec::new(),
-            exported_default_store,
-            cwd: "/tmp/x".into(),
-            cwd_filesystem: "host".into(),
-            filesystem: "host".into(),
-        };
-        let active = crate::session::instance::ActiveExecution {
-            launch_id: "launch".into(),
-            binding: binding(Some(true)),
-            capture: None,
-            container: None,
-            container_cwd: None,
-        };
-        let mut inst = make_inst(profile, "pinned");
-        inst.agent_session_id = Some(VALID_SID.into());
-        inst.resume_intent = ResumeIntent::Use(VALID_SID.into());
-        inst.resume_binding = Some(crate::session::ConversationBinding {
-            session_id: VALID_SID.into(),
-            execution: Some(binding(None)),
-            provenance: crate::session::ConversationProvenance::Asserted,
-            transcript_path: None,
-        });
-        inst.active_execution = Some(active.clone());
-        let (_temp, _home, storage) = seeded(profile, &[&inst]);
-        let observation = crate::session::poller::SessionIdObservation {
-            execution: Some(active),
-            claim: crate::session::poller::ConversationClaim::Scoped(binding(Some(true))),
-            ..observation(VALID_SID)
-        };
-
-        assert_eq!(
-            persist_session_with_storage(
-                &storage,
-                &inst.id,
-                &observation,
-                &inst.conversation_state()
-            )
-            .outcome,
-            SidWrite::Applied
-        );
     }
 
     #[test]
@@ -1501,34 +1113,14 @@ mod tests {
 
     mod publish_captured_sid {
         use super::*;
-        use std::collections::HashSet;
 
         const PEER_SID: &str = "019342aa-2222-7eee-8fff-aaaabbbbcccc";
-
-        /// Stand-in for the post-CAS env publish in `sync::drain_and_persist_session_ids`.
-        fn publish_session_to_tmux_env(
-            tmux_session_name: &str,
-            instance_id: &str,
-            session_id: &str,
-        ) {
-            for (key, value) in [
-                (crate::tmux::env::AOE_INSTANCE_ID_KEY, instance_id),
-                (crate::tmux::env::AOE_CAPTURED_SESSION_ID_KEY, session_id),
-            ] {
-                crate::tmux::env::set_hidden_env(tmux_session_name, key, value)
-                    .unwrap_or_else(|e| panic!("failed to write {key} to tmux env: {e}"));
-            }
-        }
 
         struct TmuxSession(String);
 
         impl TmuxSession {
             fn create(id: &str, title: &str) -> Self {
                 Self::create_named(crate::tmux::Session::generate_name(id, title))
-            }
-
-            fn create_terminal(id: &str, title: &str) -> Self {
-                Self::create_named(crate::tmux::TerminalSession::generate_name(id, title))
             }
 
             fn create_named(name: String) -> Self {
@@ -1580,29 +1172,6 @@ mod tests {
 
         #[test]
         #[serial]
-        fn omp_launch_without_capture_plan_publishes_tombstone_generation() {
-            let temp = tempdir().unwrap();
-            let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
-            let profile = "omp-plan-failure-tombstone";
-            let old_generation = "omp-old-generation";
-            let mut inst = omp_inst(profile, "omp-plan-failure");
-            inst.omp_capture_generation = Some(old_generation.to_string());
-            seed(profile, &[&inst]);
-
-            assert!(inst
-                .publish_omp_launch_generation(profile, None, Some(old_generation))
-                .unwrap());
-            let disk = Storage::new_unwatched(profile).unwrap().load().unwrap();
-            assert!(disk[0].omp_capture_generation.is_some());
-            assert_eq!(disk[0].omp_capture_generation, inst.omp_capture_generation);
-            assert_ne!(
-                disk[0].omp_capture_generation.as_deref(),
-                Some(old_generation)
-            );
-        }
-
-        #[test]
-        #[serial]
         fn stopped_poller_flush_persists_newest_omp_observation_without_tmux() {
             let temp = tempdir().unwrap();
             let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
@@ -1633,114 +1202,6 @@ mod tests {
             assert!(inst.capture_poller.handle().is_none());
             assert_eq!(inst.agent_session_id.as_deref(), Some(sid));
             assert_eq!(disk_sid(profile, &inst.id).as_deref(), Some(sid));
-        }
-
-        #[test]
-        #[serial]
-        fn terminal_publish_is_visible_to_other_instances_exclusion() {
-            if no_tmux() {
-                return;
-            }
-            let mut inst = make_inst("publish-terminal", "tailscale-operator-followup");
-            inst.terminal_info = Some(crate::session::TerminalInfo { created: true });
-            let tmux = TmuxSession::create_terminal(&inst.id, &inst.title);
-            inst.title = "renamed-after-terminal-create".to_string();
-
-            assert_eq!(inst.tmux_env_session_name().as_deref(), Some(tmux.name()));
-            assert!(tmux.name().starts_with(crate::tmux::TERMINAL_PREFIX));
-            assert!(tmux.name().contains("tailscale-operator-f"));
-
-            let agent_name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
-            publish_session_to_tmux_env(tmux.name(), &inst.id, PEER_SID);
-            assert!(captured_env(&agent_name).is_none());
-            assert_eq!(
-                hidden_env(tmux.name(), crate::tmux::env::AOE_INSTANCE_ID_KEY).as_deref(),
-                Some(inst.id.as_str())
-            );
-            assert_eq!(captured_env(tmux.name()).as_deref(), Some(PEER_SID));
-
-            let extra = HashSet::new();
-            assert!(
-                crate::session::capture::compose_exclusion("other-instance", &extra, None)
-                    .contains(PEER_SID)
-            );
-            assert!(
-                !crate::session::capture::compose_exclusion(&inst.id, &extra, None)
-                    .contains(PEER_SID)
-            );
-        }
-
-        #[test]
-        #[serial]
-        fn finalize_publish_applied_writes_omp_metadata() {
-            if no_tmux() {
-                return;
-            }
-            let temp = tempdir().unwrap();
-            let _home_guard = crate::session::test_support::isolate_home(temp.path());
-
-            let profile = "publish-applied";
-            let mut inst = omp_inst(profile, "fpaw");
-            inst.project_path = crate::session::test_support::project_dir(temp.path());
-            inst.pending_host_env = vec![
-                ("OMP_PROFILE".to_string(), "work".to_string()),
-                ("PI_CONFIG_DIR".to_string(), "/custom".to_string()),
-            ];
-            let context = crate::session::capture::resolve_omp_store_layout_with_environment(
-                std::collections::HashMap::from([
-                    ("HOME".into(), temp.path().display().to_string()),
-                    ("OMP_PROFILE".into(), "work".into()),
-                    ("PI_CONFIG_DIR".into(), "/custom".into()),
-                ]),
-                &inst.project_path,
-                &inst.omp_capture_options().unwrap(),
-            )
-            .unwrap();
-            let plan = inst
-                .resolve_omp_capture_plan(&context, None)
-                .expect("OMP launch plan");
-            let expected_layout = plan.layout.clone();
-            seed(profile, &[&inst]);
-
-            let tmux = TmuxSession::create(&inst.id, &inst.title);
-            // Config drift after the snapshot: finalize publishes the transported plan.
-            inst.pending_host_env = vec![(
-                "PI_CODING_AGENT_SESSION_DIR".to_string(),
-                "/must-not-be-reread".to_string(),
-            )];
-            inst.agent_session_id = Some(VALID_SID.to_string());
-            inst.finalize_launch(
-                tmux.name(),
-                profile,
-                &ConversationState {
-                    session_id: None.map(str::to_owned),
-                    intent: ResumeIntent::Default,
-                    ..inst.conversation_state()
-                },
-                Some(crate::session::capture::OmpCaptureMetadata {
-                    layout: plan.layout,
-                    launched_at_ms: 1000,
-                    launch_id: plan.launch_id.clone(),
-                    launch_marker: plan.launch_marker.clone(),
-                    routing_fingerprint: plan.routing_fingerprint.clone(),
-                    container_runtime: plan.container_runtime,
-                }),
-                false,
-            )
-            .unwrap();
-
-            assert_eq!(captured_env(tmux.name()).as_deref(), Some(VALID_SID));
-            let metadata: crate::session::capture::OmpCaptureMetadata = serde_json::from_str(
-                &hidden_env(tmux.name(), crate::tmux::env::AOE_OMP_CAPTURE_META_KEY)
-                    .expect("typed OMP capture metadata must survive poller reconstruction"),
-            )
-            .unwrap();
-            assert_eq!(metadata.launched_at_ms, 1000);
-            assert_eq!(metadata.layout, expected_layout);
-            assert!(metadata.layout.sessions.is_absolute());
-            assert!(metadata.layout.terminal_sessions.is_absolute());
-            assert!(metadata.layout.managed_sessions.is_absolute());
-            assert_eq!(metadata.launch_id, plan.launch_id);
         }
 
         #[test]

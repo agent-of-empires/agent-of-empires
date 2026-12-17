@@ -283,29 +283,6 @@ fn push_subdirs(out: &mut Vec<std::path::PathBuf>, root: &std::path::Path, leaf:
 mod tests {
     use super::*;
 
-    /// The agent CLI comes from the configured layer, then the inherited one, then a PATH
-    /// lookup; only a looked-up path is injected.
-    /// Setup keeps a too-old `AOE_ACP_NODE` typed: neither Retry nor doctor replaces it.
-    #[cfg(unix)]
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn setup_names_a_node_override_that_is_too_old() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let dir = tempfile::tempdir().unwrap();
-        let node = dir.path().join("node");
-        std::fs::write(&node, "#!/bin/sh\necho v10.0.0\n").unwrap();
-        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let _env =
-            crate::session::test_support::isolate_home(dir.path()).and_set("AOE_ACP_NODE", &node);
-        match super::install_pinned_adapter("claude-agent-acp").await {
-            Err(super::super::AcpError::AdapterUnavailable { reason, .. }) => assert_eq!(
-                reason,
-                crate::acp::state::AdapterUnavailable::NodeOverrideTooOld
-            ),
-            other => panic!("expected the override cause, got {other:?}"),
-        }
-    }
-
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]

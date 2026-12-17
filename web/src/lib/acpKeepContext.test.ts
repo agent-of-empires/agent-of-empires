@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { switchViewCopy, terminalSwitchPlan } from "./acpKeepContext";
+import { terminalSwitchPlan } from "./acpKeepContext";
 import type { TerminalCheck, TerminalSwitchReason } from "./api";
 
 const check = (context: TerminalCheck["context"], reason: TerminalSwitchReason | null = null): TerminalCheck => ({
@@ -7,17 +7,6 @@ const check = (context: TerminalCheck["context"], reason: TerminalSwitchReason |
   reason,
   agent: "codex",
   container: null,
-});
-
-describe("switchViewCopy", () => {
-  it("non-resumable agents restart with a fresh conversation", () => {
-    expect(switchViewCopy(false).body).toContain("fresh conversation");
-    expect(switchViewCopy(true).body).toContain("when it has a saved transcript, otherwise it starts fresh");
-  });
-
-  it("never names tmux or the daemon", () => {
-    expect(switchViewCopy(true).body + switchViewCopy(false).body).not.toMatch(/tmux|daemon/);
-  });
 });
 
 describe("terminalSwitchPlan", () => {
@@ -49,10 +38,5 @@ describe("terminalSwitchPlan", () => {
     expect(plan.confirmDisabled).toBe(true);
     expect(plan.conversation).toBeUndefined();
     expect(plan.body).toMatch(body);
-  });
-
-  it("names a stopped sandbox", () => {
-    const plan = terminalSwitchPlan({ ...check("blocked", "sandboxed"), container: "stopped" });
-    expect(plan.body).toMatch(/is stopped/);
   });
 });

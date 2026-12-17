@@ -79,10 +79,12 @@ const DEFAULT_SPLIT = 0.5;
 const MIN_SPLIT = 0.2;
 const MAX_SPLIT = 0.8;
 const SPLIT_STEP = 0.05;
+/** The pane header's buttons and some of its title, in pixels. */
+const MIN_BESIDE_WIDTH = 160;
 // A frame still loading after this is shown as failed rather than left blank.
 const FRAME_LOAD_TIMEOUT_MS = 15_000;
 // Rounded so arrow steps land on whole percents.
-const clampSplit = (f: number) => Math.round(Math.min(MAX_SPLIT, Math.max(MIN_SPLIT, f)) * 100) / 100;
+const clampSplit = (f: number, min = MIN_SPLIT) => Math.round(Math.min(MAX_SPLIT, Math.max(min, f)) * 100) / 100;
 
 function loadSplit(side: SplitSide): number {
   const saved = parseFloat(safeGetItem(SPLIT_SIDES[side].storageKey) ?? "");
@@ -106,6 +108,7 @@ function contextPush(readOnly: boolean, cityhall: boolean, pluginId: string, pag
     inputBridge: true,
     headerTabs: true,
     inlineMedia: true,
+    workerRequests: true,
   });
 }
 
@@ -301,6 +304,7 @@ export function PluginPageView({
   const menuResolve = useRef<((picked: string | null) => void) | null>(null);
   const menuKey = useRef(0);
   const [host] = useState(() => ({
+    workerRequests: { running: 0 },
     setTabs: (list: PageTabList) => setTabs(list),
     openSession: (id: string, newTab: boolean) => (newTab ? openSessionTab(id) : openSessionRef.current(id)),
     openMenu: ({ x, y, ...rest }: MenuArgs): Promise<string | null> => {
@@ -381,6 +385,7 @@ export function PluginPageView({
       }
       // A call that outlives its frame must not open a menu over the next one.
       const live: PageHost = {
+        workerRequests: host.workerRequests,
         openSession: host.openSession,
         openMenu: (r) =>
           port.current === channel ? host.openMenu({ ...r, source: page.title }) : Promise.resolve(null),
@@ -485,6 +490,8 @@ export function PluginPageView({
             title={page.title}
             src={`${page.url}#${ticket.nonce}`}
             sandbox="allow-scripts allow-downloads"
+            // For a video's full-screen button. Not `allow="fullscreen"`: WebKit ignores it on this sandboxed frame.
+            allowFullScreen
             // The dashboard URL carries `?link=` and `?session=`, which the page must not read from `document.referrer`.
             referrerPolicy="no-referrer"
             onLoad={onFrameLoad}
@@ -607,6 +614,14 @@ function SplitLayout({
   const dragging = dragged === side;
   const ref = useRef<HTMLDivElement>(null);
 
+  /** `next` within what fits: beside a sidebar the smallest share can be too narrow for the pane's header. */
+  const fit = useCallback(
+    (next: number) => {
+      const width = side === "beside" && ref.current?.clientWidth;
+      return clampSplit(next, width ? Math.max(MIN_SPLIT, MIN_BESIDE_WIDTH / width) : MIN_SPLIT);
+    },
+    [side],
+  );
   const settle = (next: number) => {
     setFractions((f) => ({ ...f, [side]: next }));
     safeSetItem(storageKey, String(next));
@@ -627,7 +642,7 @@ function SplitLayout({
     const onMove = (e: MouseEvent) => {
       const rect = ref.current?.getBoundingClientRect();
       if (!rect?.[size]) return;
-      const next = clampSplit(
+      const next = fit(
         size === "width" ? (rect.right - e.clientX) / rect.width : (rect.bottom - e.clientY) / rect.height,
       );
       latest = next;
@@ -649,7 +664,7 @@ function SplitLayout({
       setDragged(null);
       if (latest !== null) safeSetItem(storageKey, String(latest));
     };
-  }, [dragging, side, size, storageKey, cursor]);
+  }, [dragging, side, size, storageKey, cursor, fit]);
 
   // Terminals re-fit on resize.
   useEffect(() => {
@@ -679,13 +694,16 @@ function SplitLayout({
               const next = keySteps[e.key];
               if (next === undefined) return;
               e.preventDefault();
-              settle(clampSplit(next));
+              settle(fit(next));
             }}
             className={`${side === "below" ? "h-1 cursor-row-resize" : "w-1 cursor-col-resize"} shrink-0 bg-surface-700/60 hover:bg-brand-600/50 transition-colors duration-75 focus-visible:outline-none focus-visible:bg-brand-500`}
           />
           <div
             className="shrink-0 min-h-0 flex flex-col overflow-hidden"
-            style={{ [size]: maximized ? "100%" : `${percent}%` }}
+            style={{
+              [size]: maximized ? "100%" : `${percent}%`,
+              minWidth: side === "beside" ? MIN_BESIDE_WIDTH : undefined,
+            }}
             data-testid="plugin-page-split-session"
           >
             {session}

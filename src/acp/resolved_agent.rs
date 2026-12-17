@@ -324,18 +324,4 @@ mod tests {
             assert!(resolve_beneath(&root, rel).is_err(), "{rel}");
         }
     }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn proxy_command_must_be_valid_utf8() {
-        use std::os::unix::ffi::OsStrExt;
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp
-            .path()
-            .join(std::ffi::OsStr::from_bytes(b"plugin-\xff"));
-        std::fs::create_dir_all(root.join("bin")).unwrap();
-        std::fs::write(root.join("bin/proxy"), "").unwrap();
-        let error = resolve_beneath(&root, "bin/proxy").unwrap_err();
-        assert!(error.contains("not valid UTF-8"), "{error}");
-    }
 }

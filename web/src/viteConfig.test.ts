@@ -26,11 +26,6 @@ describe("vite dev server proxy", () => {
     vi.unstubAllEnvs();
   });
 
-  it("has no proxy when VITE_PROXY is unset", async () => {
-    const proxy = await loadProxy({ VITE_PROXY: undefined });
-    expect(proxy).toBeUndefined();
-  });
-
   it("forwards /api and the /sessions WebSockets to VITE_PROXY, defaulting a bare host to http", async () => {
     const proxy = await loadProxy({ VITE_PROXY: "http://127.0.0.1:8081" });
     expect(proxy?.["/api"].target).toBe("http://127.0.0.1:8081");

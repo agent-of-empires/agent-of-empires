@@ -168,6 +168,19 @@ async function mustShowNotification() {
   }
 }
 
+// Apple revokes after silent pushes, so there a stale notice is shown under its own tag, keeping the newer one, and
+// closed at once.
+async function handleStale(tag, title) {
+  if (!(await mustShowNotification())) return;
+  const staleTag = `${tag}:stale`;
+  await self.registration.showNotification(title, { tag: staleTag, silent: true });
+  try {
+    for (const n of await self.registration.getNotifications({ tag: staleTag })) n.close();
+  } catch {
+    /* getNotifications may be unsupported; the notice then stays until dismissed */
+  }
+}
+
 self.addEventListener("push", (event) => {
   let payload = {};
   if (event.data) {
@@ -207,29 +220,10 @@ self.addEventListener("push", (event) => {
     return;
   }
 
-  // Drop an out-of-order notify that is older than a clear (or newer notify)
-  // already seen for this tag: the request it announces was already handled.
   const tag = payload.tag || "aoe";
-  if (isStaleSeq(tag, payload.seq)) {
-    // Apple revokes after silent pushes, so there the stale notice is shown under its own tag, keeping the newer
-    // one, and closed at once.
-    event.waitUntil(
-      (async () => {
-        if (!(await mustShowNotification())) return;
-        const staleTag = `${tag}:stale`;
-        await self.registration.showNotification(payload.title || "Agent of Empires", { tag: staleTag, silent: true });
-        try {
-          for (const n of await self.registration.getNotifications({ tag: staleTag })) n.close();
-        } catch {
-          /* getNotifications may be unsupported; the notice then stays until dismissed */
-        }
-      })(),
-    );
-    return;
-  }
+  const title = payload.title || "Agent of Empires";
   recordSeq(tag, payload.seq);
 
-  const title = payload.title || "Agent of Empires";
   const options = {
     body: payload.body || "",
     tag,
@@ -251,7 +245,11 @@ self.addEventListener("push", (event) => {
       // A focus-mode window only takes pushes about its own session; others still reach the OS.
       const focusSession = focused ? focusSessionOf(focused) : null;
       const inScope = !focusSession || focusSession === payload.session_id;
-      if (focused && inScope && !(await mustShowNotification())) {
+      const toast = focused && inScope && !(await mustShowNotification());
+      // Drop a notify older than a clear or notify seen for this tag. Checked last: the newer one may come in while
+      // this one waits above.
+      if (isStaleSeq(tag, payload.seq)) return handleStale(tag, title);
+      if (toast) {
         try {
           focused.postMessage({ type: "aoe-push", payload });
         } catch {

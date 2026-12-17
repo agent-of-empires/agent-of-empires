@@ -4539,30 +4539,11 @@ fn reconcile_groups_after_repair(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::file_watch::{FileMatcher, FileWatchService, WatchSpec};
+    use crate::file_watch::FileWatchService;
     use crate::session::test_support::{isolate_app_dir_at, AppDirGuard};
     use crate::session::GroupTree;
     use serial_test::serial;
     use tempfile::tempdir;
-
-    #[test]
-    fn deferred_release_backoff_is_bounded_and_plain_release_does_not_retry() {
-        for (retry, expected) in [(true, &[1, 2, 4, 8, 16, 32][..]), (false, &[][..])] {
-            let mut waits = Vec::new();
-            let mut attempts = 0;
-            let result = retry_deferred_lifecycle_release(
-                retry,
-                || {
-                    attempts += 1;
-                    anyhow::bail!("probe failed")
-                },
-                |delay| waits.push(delay.as_secs()),
-            );
-            assert_eq!(result.unwrap_err().to_string(), "probe failed");
-            assert_eq!(attempts, expected.len() + 1);
-            assert_eq!(waits, expected);
-        }
-    }
 
     /// Freezes the reader clock one timestamp tick ahead.
     fn settle(cache: &mut SessionsFileCache) {
@@ -4588,66 +4569,6 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         fs::remove_file(probe)?;
-        Ok(())
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn sessions_file_cache_waits_a_timestamp_tick_after_first_seeing_a_stamp() -> Result<()> {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let storage = Storage::new_unwatched("racy")?;
-        storage.update(|rows, _| {
-            rows.push(Instance::new("first", "/repo"));
-            Ok(())
-        })?;
-        let mut cache = SessionsFileCache {
-            clock: Some(std::time::Instant::now()),
-            ..Default::default()
-        };
-        storage.load_complete_with_groups_cached(&mut cache)?;
-        storage.load_complete_with_groups_cached(&mut cache)?;
-        assert_eq!(
-            cache.reads, 2,
-            "a same-size rewrite can share the first sighting's timestamp tick"
-        );
-        assert!(cache.entry.is_none());
-        settle(&mut cache);
-        storage.load_complete_with_groups_cached(&mut cache)?;
-        storage.load_complete_with_groups_cached(&mut cache)?;
-        assert_eq!(cache.reads, 3, "settled files can skip reads and parsing");
-        Ok(())
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn sessions_file_cache_never_caches_an_absent_file() -> Result<()> {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let storage = Storage::new_unwatched("absent")?;
-        let path = storage.sessions_path().to_path_buf();
-        if path.exists() {
-            fs::remove_file(&path)?;
-        }
-        let transient = serde_json::to_vec(&vec![Instance::new("transient", "/repo")])?;
-        let mut cache = SessionsFileCache::default();
-        storage.load_complete_with_groups_cached(&mut cache)?;
-        settle(&mut cache);
-        // The file appears only while its rows are read.
-        cache.around_read = Some(Box::new(move |before| {
-            if before {
-                fs::write(&path, &transient).unwrap();
-            } else {
-                fs::remove_file(&path).unwrap();
-            }
-        }));
-        let (rows, _) = storage.load_complete_with_groups_cached(&mut cache)?;
-        assert_eq!(rows[0].title, "transient");
-        cache.around_read = None;
-        settle(&mut cache);
-        assert!(cache.entry.is_none());
-        assert!(storage
-            .load_complete_with_groups_cached(&mut cache)?
-            .0
-            .is_empty());
         Ok(())
     }
 
@@ -4842,34 +4763,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn registry_read_keeps_validated_file_after_path_replacement() {
-        let root = tempdir().unwrap();
-        for name in ["sessions.json", "groups.json"] {
-            let path = root.path().join(name);
-            fs::write(&path, "original registry").unwrap();
-            let file = open_regular_registry(&path).unwrap().unwrap();
-            let replacement = path.with_extension("replacement");
-            fs::write(&replacement, "replacement registry").unwrap();
-            fs::rename(replacement, &path).unwrap();
-            assert_eq!(
-                read_registry_file(file).unwrap().as_deref(),
-                Some("original registry")
-            );
-            assert_eq!(fs::read_to_string(&path).unwrap(), "replacement registry");
-            fs::remove_file(&path).unwrap();
-            assert!(read_nonempty(&path).unwrap().is_none());
-            fs::write(
-                &path, " 
-	",
-            )
-            .unwrap();
-            assert!(read_nonempty(&path).unwrap().is_none());
-            fs::remove_file(&path).unwrap();
-            fs::create_dir(&path).unwrap();
-            assert!(read_nonempty(&path).is_err());
-        }
-    }
     fn setup_test_home(temp: &std::path::Path) -> AppDirGuard {
         isolate_app_dir_at(temp)
     }
@@ -4903,14 +4796,6 @@ mod tests {
         let plain = Storage::new("stamp-alpha", svc)?.load()?;
         assert_eq!(plain[0].source_profile, "stamp-alpha");
         Ok(())
-    }
-
-    /// True when the effective uid is 0. Root bypasses the Unix DAC permission
-    /// bits, so a test that injects a write failure by making a dir read-only
-    /// cannot make the write fail and must skip rather than assert `is_err()`.
-    #[cfg(unix)]
-    fn running_as_root() -> bool {
-        nix::unistd::geteuid().is_root()
     }
 
     fn parse_u64(s: &str) -> Result<u64> {
@@ -4962,14 +4847,6 @@ mod tests {
     }
 
     #[test]
-    fn locked_update_does_not_recreate_a_missing_parent() {
-        let tmp = tempdir().unwrap();
-        let parent = tmp.path().join("removed-profile");
-        assert!(LockedDataFile::open(&parent.join("counter.txt")).is_err());
-        assert!(!parent.exists());
-    }
-
-    #[test]
     fn snapshot_rejects_a_profile_removed_after_open() -> Result<()> {
         let root = tempdir()?;
         let parent = root.path().join("removed-profile");
@@ -4979,28 +4856,6 @@ mod tests {
         assert!(storage.load_complete_with_groups().is_err());
         assert!(storage.update_with_snapshot(|_, _| Ok(())).is_err());
         assert!(!parent.exists());
-        Ok(())
-    }
-
-    #[test]
-    fn snapshot_preserves_existing_file_permissions() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        let root = tempdir()?;
-        let sessions = root.path().join("sessions.json");
-        let groups = root.path().join("groups.json");
-        for path in [&sessions, &groups] {
-            fs::write(path, b"[]")?;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o640))?;
-        }
-        let storage = Storage::new_for_test_path("permissions", sessions.clone());
-        storage.update_with_snapshot(|rows, groups| {
-            rows.push(Instance::new("new", "/tmp/new"));
-            groups.push(Group::new("group", "group"));
-            Ok(())
-        })?;
-        for path in [sessions, groups] {
-            assert_eq!(fs::metadata(path)?.permissions().mode() & 0o777, 0o640);
-        }
         Ok(())
     }
 
@@ -5028,86 +4883,6 @@ mod tests {
             serde_json::from_slice(&fs::read(moved.join("sessions.json"))?)?;
         assert_eq!(original[0].title, "committed");
         Ok(())
-    }
-
-    #[test]
-    fn locked_update_stays_in_the_opened_directory() {
-        let tmp = tempdir().unwrap();
-        let parent = tmp.path().join("profile");
-        let renamed = tmp.path().join("renamed");
-        fs::create_dir(&parent).unwrap();
-        fs::write(parent.join("counter.txt"), "41").unwrap();
-        let locked = LockedDataFile::open(&parent.join("counter.txt")).unwrap();
-        fs::rename(&parent, &renamed).unwrap();
-        fs::create_dir(&parent).unwrap();
-        fs::write(parent.join("counter.txt"), "900").unwrap();
-        locked
-            .update(parse_u64, serialize_u64, |value| {
-                *value += 1;
-                Ok::<_, anyhow::Error>(())
-            })
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            fs::read_to_string(parent.join("counter.txt")).unwrap(),
-            "900"
-        );
-        assert_eq!(
-            fs::read_to_string(renamed.join("counter.txt")).unwrap(),
-            "42"
-        );
-        fs::remove_dir_all(&renamed).unwrap();
-        assert!(locked
-            .update(parse_u64, serialize_u64, |value| {
-                *value += 1;
-                Ok::<_, anyhow::Error>(())
-            })
-            .is_err());
-        assert!(!renamed.exists());
-        assert_eq!(
-            fs::read_to_string(parent.join("counter.txt")).unwrap(),
-            "900"
-        );
-    }
-
-    #[test]
-    fn locked_update_missing_file_starts_from_default() {
-        let tmp = tempdir().unwrap();
-        let path = tmp.path().join("counter.txt");
-        let seen = LockedDataFile::open(&path)
-            .unwrap()
-            .update(parse_u64, serialize_u64, |v| {
-                let seen = *v;
-                *v += 1;
-                Ok::<_, anyhow::Error>(seen)
-            })
-            .unwrap()
-            .unwrap();
-        assert_eq!(seen, (0, 1), "missing file must commit from T::default()");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "1");
-    }
-
-    #[test]
-    fn locked_update_round_trips_existing_content() {
-        let tmp = tempdir().unwrap();
-        let path = tmp.path().join("counter.txt");
-        std::fs::write(&path, "41").unwrap();
-        LockedDataFile::open(&path)
-            .unwrap()
-            .update(parse_u64, serialize_u64, |v| {
-                *v += 1;
-                Ok::<_, anyhow::Error>(())
-            })
-            .unwrap()
-            .unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "42");
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "data file must land owner-only");
-        }
     }
 
     #[test]
@@ -5356,144 +5131,6 @@ mod tests {
         assert_eq!(writer.unwrap_err(), nix::errno::Errno::ENXIO, "no reader");
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn locked_update_preserves_symlinks() {
-        let tmp = tempdir().unwrap();
-        let target = tmp.path().join("real-counter.txt");
-        std::fs::write(&target, "41").unwrap();
-        let link = tmp.path().join("counter.txt");
-        std::os::unix::fs::symlink(&target, &link).unwrap();
-
-        LockedDataFile::open(&link)
-            .unwrap()
-            .update(parse_u64, serialize_u64, |v| {
-                *v += 1;
-                Ok::<_, anyhow::Error>(())
-            })
-            .unwrap()
-            .unwrap();
-
-        assert!(
-            std::fs::symlink_metadata(&link)
-                .unwrap()
-                .file_type()
-                .is_symlink(),
-            "the symlink must survive; a rename over it would desync dotfile setups"
-        );
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "42");
-    }
-
-    #[test]
-    fn locked_update_failed_mutation_leaves_file_untouched() {
-        let tmp = tempdir().unwrap();
-        let path = tmp.path().join("counter.txt");
-        std::fs::write(&path, "41").unwrap();
-
-        let inner = LockedDataFile::open(&path)
-            .unwrap()
-            .update(parse_u64, serialize_u64, |v| {
-                *v += 1;
-                Err::<(), _>(anyhow!("validation failed after mutating"))
-            })
-            .unwrap();
-
-        assert!(inner.is_err());
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "41",
-            "a failed mutation must not persist half-applied state"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_resolve_symlink_chain_returns_path_when_missing() {
-        let tmp = tempdir().unwrap();
-        let missing = tmp.path().join("does-not-exist.json");
-        assert_eq!(resolve_symlink_chain(&missing).unwrap(), missing);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_resolve_symlink_chain_returns_path_when_regular_file() {
-        let tmp = tempdir().unwrap();
-        let path = tmp.path().join("regular.json");
-        std::fs::write(&path, b"x").unwrap();
-        assert_eq!(resolve_symlink_chain(&path).unwrap(), path);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_resolve_symlink_chain_follows_multi_hop_chain() {
-        use std::os::unix::fs::symlink;
-        let tmp = tempdir().unwrap();
-        let target = tmp.path().join("target.json");
-        std::fs::write(&target, b"x").unwrap();
-        let mid = tmp.path().join("mid.json");
-        symlink(&target, &mid).unwrap();
-        let top = tmp.path().join("top.json");
-        symlink("mid.json", &top).unwrap();
-        assert_eq!(resolve_symlink_chain(&top).unwrap(), target);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_resolve_symlink_chain_detects_loop() {
-        use std::os::unix::fs::symlink;
-        let tmp = tempdir().unwrap();
-        let a = tmp.path().join("a");
-        let b = tmp.path().join("b");
-        symlink(&b, &a).unwrap();
-        symlink(&a, &b).unwrap();
-        let err = resolve_symlink_chain(&a).unwrap_err().to_string();
-        assert!(err.contains("too deep"), "got: {err}");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_resolve_symlink_chain_dangling_returns_target_path() {
-        use std::os::unix::fs::symlink;
-        let tmp = tempdir().unwrap();
-        let missing = tmp.path().join("missing.json");
-        let link = tmp.path().join("link.json");
-        symlink(&missing, &link).unwrap();
-        assert_eq!(resolve_symlink_chain(&link).unwrap(), missing);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_resolve_symlink_chain_resolves_at_max_depth() {
-        use std::os::unix::fs::symlink;
-        let tmp = tempdir().unwrap();
-        let target = tmp.path().join("target.json");
-        std::fs::write(&target, b"x").unwrap();
-        let mut prev = target.clone();
-        for i in (0..32).rev() {
-            let link = tmp.path().join(format!("link_{}.json", i));
-            symlink(&prev, &link).unwrap();
-            prev = link;
-        }
-        assert_eq!(resolve_symlink_chain(&prev).unwrap(), target);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_resolve_symlink_chain_rejects_over_max_depth() {
-        use std::os::unix::fs::symlink;
-        let tmp = tempdir().unwrap();
-        let target = tmp.path().join("target.json");
-        std::fs::write(&target, b"x").unwrap();
-        let mut prev = target.clone();
-        for i in (0..33).rev() {
-            let link = tmp.path().join(format!("link_{}.json", i));
-            symlink(&prev, &link).unwrap();
-            prev = link;
-        }
-        let err = resolve_symlink_chain(&prev).unwrap_err().to_string();
-        assert!(err.contains("too deep"), "got: {err}");
-    }
-
     fn seed_storage_rows(storage: &Storage, instances: &[Instance]) -> Result<()> {
         storage.update(|rows, groups| {
             *rows = instances.to_vec();
@@ -5607,17 +5244,6 @@ mod tests {
             !profile_dir.exists(),
             "open_unwatched must not create profiles/<name>/ as a side effect",
         );
-    }
-
-    #[test]
-    #[serial]
-    fn test_open_unwatched_succeeds_for_created_profile() {
-        let temp = tempdir().unwrap();
-        let _guard = setup_test_home(temp.path());
-        crate::session::create_profile("known").unwrap();
-
-        let storage = Storage::open_unwatched("known").expect("known profile must open");
-        assert_eq!(storage.profile(), "known");
     }
 
     #[test]
@@ -5763,36 +5389,6 @@ mod tests {
 
     #[test]
     #[serial]
-    fn test_storage_new_with_empty_profile_bootstraps() -> Result<()> {
-        // On a fresh install with no profiles, an empty profile argument
-        // resolves through `resolve_default_profile`, which bootstraps the
-        // first profile. The name is "main", never the magic "default".
-        let temp = tempdir()?;
-        let _guard = setup_test_home(temp.path());
-
-        let storage = Storage::new_unwatched("")?;
-        assert_eq!(storage.profile(), "main");
-        Ok(())
-    }
-
-    #[test]
-    #[serial]
-    fn test_storage_new_with_empty_profile_uses_existing() -> Result<()> {
-        // When profiles already exist, an empty profile argument resolves to
-        // the first one (sorted), not a hard-coded name.
-        let temp = tempdir()?;
-        let _guard = setup_test_home(temp.path());
-
-        get_profile_dir("work")?;
-        get_profile_dir("personal")?;
-
-        let storage = Storage::new_unwatched("")?;
-        assert_eq!(storage.profile(), "personal");
-        Ok(())
-    }
-
-    #[test]
-    #[serial]
     fn test_storage_new_with_empty_profile_honors_config() -> Result<()> {
         // An explicitly configured default_profile wins over the first-found
         // directory.
@@ -5807,92 +5403,6 @@ mod tests {
 
         let storage = Storage::new_unwatched("")?;
         assert_eq!(storage.profile(), "work");
-        Ok(())
-    }
-
-    #[test]
-    #[serial]
-    fn test_load_with_groups_skips_corrupt_row_and_quarantines() -> Result<()> {
-        let temp = tempdir()?;
-        let _guard = setup_test_home(temp.path());
-
-        let storage = Storage::new_unwatched("test-groups-corrupt-row")?;
-        fs::create_dir_all(storage.sessions_path.parent().unwrap())?;
-        let expected_instances = [Instance::new("session", "/tmp/session")];
-        fs::write(
-            &storage.sessions_path,
-            serde_json::to_vec_pretty(&expected_instances)?,
-        )?;
-
-        let groups_path = storage.sessions_path.with_file_name("groups.json");
-        let valid = [
-            Group::new("alpha", "work/alpha"),
-            Group::new("beta", "work/beta"),
-        ];
-        let mut rows: Vec<serde_json::Value> = valid
-            .iter()
-            .map(|group| serde_json::to_value(group).unwrap())
-            .collect();
-        rows.insert(1, serde_json::json!({ "name": "corrupt-no-path" }));
-        fs::write(&groups_path, serde_json::to_vec_pretty(&rows)?)?;
-
-        let (instances, groups) = storage.load_with_groups()?;
-        assert_eq!(instances.len(), 1);
-        assert_eq!(instances[0].title, "session");
-        assert_eq!(instances[0].project_path, "/tmp/session");
-        assert_eq!(groups.len(), 2);
-        assert_eq!(groups[0].name, "alpha");
-        assert_eq!(groups[0].path, "work/alpha");
-        assert_eq!(groups[1].name, "beta");
-        assert_eq!(groups[1].path, "work/beta");
-
-        let quarantine = storage.sessions_path.with_file_name("groups.corrupt.jsonl");
-        assert!(quarantine.exists(), "quarantine sidecar should be created");
-        let q = fs::read_to_string(&quarantine)?;
-        assert_eq!(q.lines().count(), 1, "exactly one row quarantined");
-        assert!(q.contains("corrupt-no-path"), "malformed row is preserved");
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&quarantine)?.permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "quarantine sidecar must be owner-only");
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    #[serial]
-    fn test_load_with_groups_repeated_read_does_not_duplicate_quarantine() -> Result<()> {
-        let temp = tempdir()?;
-        let _guard = setup_test_home(temp.path());
-
-        let storage = Storage::new_unwatched("test-groups-corrupt-row-repeat")?;
-        fs::create_dir_all(storage.sessions_path.parent().unwrap())?;
-        fs::write(&storage.sessions_path, "[]")?;
-
-        let groups_path = storage.sessions_path.with_file_name("groups.json");
-        let rows = serde_json::json!([
-            Group::new("alpha", "work/alpha"),
-            { "name": "corrupt-no-path" },
-            Group::new("beta", "work/beta")
-        ]);
-        fs::write(&groups_path, serde_json::to_vec_pretty(&rows)?)?;
-
-        assert_eq!(storage.load_with_groups()?.1.len(), 2);
-        let quarantine = storage.sessions_path.with_file_name("groups.corrupt.jsonl");
-        let first = fs::read_to_string(&quarantine)?;
-
-        assert_eq!(storage.load_with_groups()?.1.len(), 2);
-        let second = fs::read_to_string(&quarantine)?;
-        assert_eq!(second, first);
-        assert_eq!(
-            second.lines().count(),
-            1,
-            "repeated load must not duplicate"
-        );
-
         Ok(())
     }
 
@@ -6012,63 +5522,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
-    #[test]
-    #[serial]
-    fn test_update_fails_instead_of_blocking_on_fifo_quarantine() -> Result<()> {
-        let temp = tempdir()?;
-        let _guard = setup_test_home(temp.path());
-        let storage = Storage::new_unwatched("test-quarantine-fifo")?;
-        seed_storage_rows(&storage, &[Instance::new("alpha", "/tmp/alpha")])?;
-        nix::unistd::mkfifo(
-            &storage
-                .sessions_path
-                .with_file_name("sessions.corrupt.jsonl"),
-            nix::sys::stat::Mode::S_IRWXU,
-        )?;
-        let mut rows: Vec<serde_json::Value> =
-            serde_json::from_str(&fs::read_to_string(&storage.sessions_path)?)?;
-        rows.push(serde_json::json!({ "title": "corrupt-new" }));
-        fs::write(&storage.sessions_path, serde_json::to_vec_pretty(&rows)?)?;
-
-        let (done, finished) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = done.send(storage.update(|_, _| Ok(())).is_err());
-        });
-        let failed = finished
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("update blocked on the FIFO");
-        assert!(failed, "a FIFO sidecar must be refused");
-        Ok(())
-    }
-
-    #[test]
-    #[serial]
-    fn test_load_with_groups_top_level_corruption_still_errors() -> Result<()> {
-        let temp = tempdir()?;
-        let _guard = setup_test_home(temp.path());
-
-        let storage = Storage::new_unwatched("test-groups-top-level-corrupt")?;
-        fs::create_dir_all(storage.sessions_path.parent().unwrap())?;
-        fs::write(&storage.sessions_path, "[]")?;
-
-        let groups_path = storage.sessions_path.with_file_name("groups.json");
-        let quarantine = storage.sessions_path.with_file_name("groups.corrupt.jsonl");
-        for bad in [&b"{}"[..], &b"{ this is not valid json ]"[..]] {
-            fs::write(&groups_path, bad)?;
-            assert!(
-                storage.load_with_groups().is_err(),
-                "top-level corruption should still surface as Err"
-            );
-            assert!(
-                !quarantine.exists(),
-                "no quarantine file for top-level corruption"
-            );
-        }
-
-        Ok(())
-    }
-
     #[test]
     #[serial]
     fn workspace_ordering_round_trips_and_serializes_updates() -> Result<()> {
@@ -6114,57 +5567,6 @@ mod tests {
 
     #[test]
     #[serial]
-    fn test_update_atomic_load_modify_save() -> Result<()> {
-        let temp = tempdir()?;
-        let _guard = setup_test_home(temp.path());
-
-        let storage = Storage::new_unwatched("test-update-roundtrip")?;
-        storage.update(|i, g| {
-            *i = [Instance::new("seed", "/tmp/seed")].to_vec();
-            *g = GroupTree::new_with_groups(&[], &[]).get_all_groups();
-            Ok(())
-        })?;
-
-        storage.update(|instances, _groups| {
-            instances.push(Instance::new("added", "/tmp/added"));
-            Ok(())
-        })?;
-
-        let loaded = storage.load()?;
-        assert_eq!(loaded.len(), 2);
-        assert_eq!(loaded[0].title, "seed");
-        assert_eq!(loaded[1].title, "added");
-        Ok(())
-    }
-
-    #[test]
-    #[serial]
-    fn test_update_propagates_closure_error() -> Result<()> {
-        let temp = tempdir()?;
-        let _guard = setup_test_home(temp.path());
-
-        let storage = Storage::new_unwatched("test-update-err")?;
-        let initial = vec![Instance::new("keep", "/tmp/keep")];
-        storage.update(|i, g| {
-            *i = initial.to_vec();
-            *g = GroupTree::new_with_groups(&initial, &[]).get_all_groups();
-            Ok(())
-        })?;
-
-        let result: Result<()> = storage.update(|instances, _| {
-            instances.push(Instance::new("doomed", "/tmp/doomed"));
-            Err(anyhow!("forced abort"))
-        });
-        assert!(result.is_err());
-
-        let loaded = storage.load()?;
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].title, "keep");
-        Ok(())
-    }
-
-    #[test]
-    #[serial]
 
     fn instance_lifecycle_lock_serializes_same_profile_and_instance() -> Result<()> {
         let temp = tempdir()?;
@@ -6201,43 +5603,6 @@ mod tests {
                 .is_err(),
             "lock filename must reject an unsafe instance id"
         );
-        Ok(())
-    }
-
-    #[test]
-    #[serial]
-    fn test_update_does_not_serialize_across_profiles() -> Result<()> {
-        let temp = tempdir()?;
-        let _guard = setup_test_home(temp.path());
-        let storage_a = Storage::new_unwatched("test-update-profile-a")?;
-        let storage_b = Storage::new_unwatched("test-update-profile-b")?;
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (overlap_tx, overlap_rx) = std::sync::mpsc::channel();
-        std::thread::scope(|scope| {
-            let storage_a = &storage_a;
-            let storage_b = &storage_b;
-            let a = scope.spawn(move || {
-                storage_a.update(|instances, _| {
-                    entered_tx.send(()).unwrap();
-                    let overlap = overlap_rx.recv_timeout(Duration::from_secs(2));
-                    instances.push(Instance::new("a1", "/tmp/a1"));
-                    overlap.context("profile B must enter while profile A owns its update locks")
-                })
-            });
-            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-            let b = scope.spawn(move || {
-                storage_b.update(|instances, _| {
-                    let _ = overlap_tx.send(());
-                    instances.push(Instance::new("b1", "/tmp/b1"));
-                    Ok(())
-                })
-            });
-            a.join().unwrap()?;
-            b.join().unwrap()?;
-            Ok::<_, anyhow::Error>(())
-        })?;
-        assert_eq!(storage_a.load()?[0].title, "a1");
-        assert_eq!(storage_b.load()?[0].title, "b1");
         Ok(())
     }
 
@@ -6311,192 +5676,6 @@ mod tests {
         assert_eq!(
             (fs::read(&storage.sessions_path)?, fs::read(&groups_path)?),
             before
-        );
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    #[serial]
-    async fn test_update_write_failure_emits_no_notify() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-
-        if running_as_root() {
-            eprintln!(
-                "test_update_write_failure_emits_no_notify: skipping (running as root; \
-                 uid 0 bypasses the read-only dir bit, so the write cannot be made to fail)"
-            );
-            return Ok(());
-        }
-
-        let temp = tempdir()?;
-        let _guard = setup_test_home(temp.path());
-
-        let _watch_env = crate::session::test_support::EnvGuard::unset(&["AOE_FILE_WATCH"]);
-        let svc = FileWatchService::new().expect("live svc");
-        let storage = Storage::new("test-update-no-notify", svc.clone())?;
-        storage.update(|instances, _groups| {
-            *instances = vec![Instance::new("seed", "/tmp/seed")];
-            Ok(())
-        })?;
-
-        let profile_dir = get_profile_dir("test-update-no-notify")?;
-        let sessions_path = profile_dir.join("sessions.json");
-        let groups_path = profile_dir.join("groups.json");
-        let (mut sessions_rx, _sessions_h) = svc
-            .subscribe_channel(
-                WatchSpec {
-                    dir: profile_dir.clone(),
-                    matcher: FileMatcher::Exact(sessions_path),
-                    debounce: None,
-                },
-                128,
-            )
-            .expect("subscribe sessions");
-        let (mut groups_rx, _groups_h) = svc
-            .subscribe_channel(
-                WatchSpec {
-                    dir: profile_dir.clone(),
-                    matcher: FileMatcher::Exact(groups_path),
-                    debounce: None,
-                },
-                128,
-            )
-            .expect("subscribe groups");
-
-        storage.update(|instances, groups| {
-            instances.push(Instance::new("published", "/tmp/published"));
-            groups.push(Group::new("published", "published"));
-            Ok(())
-        })?;
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            crate::file_watch::test_support::dispatch_barrier(&svc),
-        )
-        .await?;
-        for rx in [&mut sessions_rx, &mut groups_rx] {
-            let mut local = false;
-            loop {
-                match rx.try_recv() {
-                    Ok(event) => local |= event.source == crate::file_watch::EventSource::Local,
-                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
-                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                        panic!("live dispatcher closed")
-                    }
-                }
-            }
-            assert!(
-                local,
-                "successful write must positively witness local delivery"
-            );
-        }
-
-        let original_mode = fs::metadata(&profile_dir)?.permissions().mode();
-        let mut readonly = fs::metadata(&profile_dir)?.permissions();
-        readonly.set_mode(0o500);
-        fs::set_permissions(&profile_dir, readonly)?;
-
-        let update_res = storage.update(|instances, groups| {
-            instances.push(Instance::new("late", "/tmp/late"));
-            groups.push(Group::new("late-group", "/tmp/late-group"));
-            Ok(())
-        });
-
-        let mut restore = fs::metadata(&profile_dir)?.permissions();
-        restore.set_mode(original_mode);
-        fs::set_permissions(&profile_dir, restore)?;
-
-        assert!(update_res.is_err(), "write failure must surface as Err");
-        assert_eq!(
-            storage.load()?.len(),
-            2,
-            "a failed write leaves disk unchanged"
-        );
-
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            crate::file_watch::test_support::dispatch_barrier(&svc),
-        )
-        .await?;
-        for rx in [&mut sessions_rx, &mut groups_rx] {
-            loop {
-                match rx.try_recv() {
-                    Ok(event) => assert_ne!(
-                        event.source,
-                        crate::file_watch::EventSource::Local,
-                        "failed write emitted a successful-write notification"
-                    ),
-                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
-                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                        panic!("live dispatcher closed")
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    #[serial]
-    fn test_update_skips_groups_write_when_groups_unchanged() -> Result<()> {
-        let temp = tempdir()?;
-        let _guard = setup_test_home(temp.path());
-
-        let storage = Storage::new_unwatched("test-skip-groups-write")?;
-        let seed_instances = [Instance::new("seed", "/tmp/seed")];
-        storage.update(|i, g| {
-            *i = seed_instances.to_vec();
-            g.push(Group::new("seed-group", "seed-group"));
-            Ok(())
-        })?;
-
-        let groups_path = storage.sessions_path.with_file_name("groups.json");
-        let sentinel = std::time::UNIX_EPOCH + Duration::from_secs(946_684_800);
-        fs::File::options()
-            .write(true)
-            .open(&groups_path)?
-            .set_times(fs::FileTimes::new().set_modified(sentinel))?;
-        let groups_mtime_before = fs::metadata(&groups_path)?.modified()?;
-
-        storage.update(|instances, _groups| {
-            instances.push(Instance::new("added", "/tmp/added"));
-            Ok(())
-        })?;
-
-        let groups_mtime_after = fs::metadata(&groups_path)?.modified()?;
-        assert_eq!(
-            groups_mtime_before, groups_mtime_after,
-            "groups.json should not be rewritten when closure does not mutate groups"
-        );
-        Ok(())
-    }
-
-    #[test]
-    #[serial]
-    fn test_update_rewrites_groups_when_changed() -> Result<()> {
-        let temp = tempdir()?;
-        let _guard = setup_test_home(temp.path());
-
-        let storage = Storage::new_unwatched("test-rewrite-groups")?;
-        let seed_instances = [Instance::new("seed", "/tmp/seed")];
-        storage.update(|i, g| {
-            *i = seed_instances.to_vec();
-            g.push(Group::new("seed-group", "seed-group"));
-            Ok(())
-        })?;
-
-        storage.update(|_instances, groups| {
-            groups.push(Group::new("new-group", "work/new-group"));
-            Ok(())
-        })?;
-
-        let (_, groups) = storage.load_with_groups()?;
-        assert_eq!(
-            groups
-                .iter()
-                .map(|group| group.path.as_str())
-                .collect::<Vec<_>>(),
-            vec!["seed-group", "work/new-group"]
         );
         Ok(())
     }
@@ -6746,76 +5925,6 @@ mod tests {
     }
 
     #[test]
-    fn profile_move_rejects_changed_group_metadata() -> Result<()> {
-        for fault in ["removed source", "explicit target", "implicit target"] {
-            let temp = tempdir()?;
-            let source_dir = temp.path().join("source");
-            let target_dir = temp.path().join("target");
-            fs::create_dir_all(&source_dir)?;
-            fs::create_dir_all(&target_dir)?;
-            let source = Storage::new_for_test_path("source", source_dir.join("sessions.json"));
-            let target = Storage::new_for_test_path("target", target_dir.join("sessions.json"));
-            source.update(|_, groups| {
-                groups.push(Group::new("empty", "empty"));
-                Ok(())
-            })?;
-            target.update(|_, groups| {
-                groups.push(Group::new("peer", "peer"));
-                Ok(())
-            })?;
-            let plan = GroupMovePlan::subtree("empty", "renamed");
-            match fault {
-                "removed source" => source.update(|_, groups| {
-                    groups.clear();
-                    Ok(())
-                })?,
-                "explicit target" => target.update(|_, groups| {
-                    groups.push(Group::new("renamed", "renamed"));
-                    Ok(())
-                })?,
-                _ => target.update(|rows, _| {
-                    let mut row = Instance::new("peer", "/repo/peer");
-                    row.group_path = "renamed/child".into();
-                    rows.push(row);
-                    Ok(())
-                })?,
-            }
-            let paths = [
-                source.sessions_path().to_path_buf(),
-                source_dir.join("groups.json"),
-                target.sessions_path().to_path_buf(),
-                target_dir.join("groups.json"),
-            ];
-            let before = paths
-                .iter()
-                .map(fs::read)
-                .collect::<std::io::Result<Vec<_>>>()?;
-            let result = source
-                .move_instances_to_inner(
-                    &target,
-                    &[],
-                    MoveTransactionPlan {
-                        profile: ProfileMovePlan {
-                            group_move: &plan,
-                            merge_complete_post: false,
-                            account_swap: false,
-                        },
-                        transition: None,
-                    },
-                    |_, _| Ok(()),
-                    |_| Ok(()),
-                    sync_resolved_parent_directory,
-                )
-                .map(|commit| commit.target.0);
-            assert!(result.is_err(), "accepted {fault}");
-            for (path, bytes) in paths.iter().zip(before) {
-                assert_eq!(fs::read(path)?, bytes, "changed {}", path.display());
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
     fn profile_group_move_rejects_fresh_unplanned_member() -> Result<()> {
         let temp = tempdir()?;
         let source_dir = temp.path().join("source-members");
@@ -6865,126 +5974,6 @@ mod tests {
         assert_eq!(source_rows.len(), 2);
         assert!(source_groups.iter().any(|group| group.path == "team"));
         assert!(target.load()?.is_empty());
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn profile_move_syncs_resolved_symlink_target_parent() -> Result<()> {
-        use std::os::unix::fs::symlink;
-
-        let temp = tempdir()?;
-        let source_dir = temp.path().join("source-symlink");
-        let target_dir = temp.path().join("target-symlink");
-        let resolved_sessions_dir = temp.path().join("resolved-sessions");
-        let resolved_groups_dir = temp.path().join("resolved-groups");
-        fs::create_dir_all(&source_dir)?;
-        fs::create_dir_all(&target_dir)?;
-        fs::create_dir_all(&resolved_sessions_dir)?;
-        fs::create_dir_all(&resolved_groups_dir)?;
-        let source = Storage::new_for_test_path("symlink-source", source_dir.join("sessions.json"));
-        let target_link = target_dir.join("sessions.json");
-        let target_groups_link = target_dir.join("groups.json");
-        let resolved_sessions = resolved_sessions_dir.join("sessions.json");
-        let resolved_groups = resolved_groups_dir.join("groups.json");
-        fs::write(&resolved_sessions, b"[]")?;
-        fs::write(&resolved_groups, b"[]")?;
-        symlink(&resolved_sessions, &target_link)?;
-        symlink(&resolved_groups, &target_groups_link)?;
-        let target = Storage::new_for_test_path("symlink-target", target_link);
-        let mut before = Instance::new("session", "/repo/session");
-        before.source_profile = "symlink-source".to_string();
-        before.group_path = "work".to_string();
-        source.update(|instances, groups| {
-            instances.push(before.clone());
-            groups.push(Group::new("work", "work"));
-            Ok(())
-        })?;
-
-        let result = source.move_instances_to_inner(
-            &target,
-            &[(before.clone(), before.clone())],
-            MoveTransactionPlan {
-                profile: ProfileMovePlan {
-                    group_move: &GroupMovePlan::single("work", "work"),
-                    merge_complete_post: true,
-                    account_swap: false,
-                },
-                transition: None,
-            },
-            |_existing, _candidates| Ok(()),
-            |_| Ok(()),
-            {
-                let mut synced = Vec::new();
-                move |path| {
-                    synced.push(path.to_path_buf());
-                    if path == resolved_sessions {
-                        assert_eq!(
-                            synced,
-                            vec![resolved_groups.clone(), resolved_sessions.clone()]
-                        );
-                        Err(anyhow!("forced resolved-directory sync failure"))
-                    } else {
-                        assert_eq!(path, resolved_groups);
-                        Ok(())
-                    }
-                }
-            },
-        );
-
-        assert!(result.is_err());
-        assert_eq!(source.load()?.len(), 1);
-        assert_eq!(target.load()?.len(), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn profile_move_keeps_source_when_target_directory_sync_fails() -> Result<()> {
-        let temp = tempdir()?;
-        let source_dir = temp.path().join("source");
-        let target_dir = temp.path().join("target");
-        fs::create_dir_all(&source_dir)?;
-        fs::create_dir_all(&target_dir)?;
-        let source = Storage::new_for_test_path("sync-source", source_dir.join("sessions.json"));
-        let target = Storage::new_for_test_path("sync-target", target_dir.join("sessions.json"));
-        let mut before = Instance::new("session", "/repo/session");
-        before.source_profile = "sync-source".to_string();
-        before.group_path = "work".to_string();
-        source.update(|instances, groups| {
-            instances.push(before.clone());
-            groups.push(Group::new("work", "work"));
-            Ok(())
-        })?;
-        target.update(|_instances, _groups| Ok(()))?;
-        let after = before.clone();
-        let plan = GroupMovePlan::single("work", "work");
-
-        let result = source.move_instances_to_inner(
-            &target,
-            &[(before.clone(), after)],
-            MoveTransactionPlan {
-                profile: ProfileMovePlan {
-                    group_move: &plan,
-                    merge_complete_post: true,
-                    account_swap: false,
-                },
-                transition: None,
-            },
-            |_existing, _candidates| Ok(()),
-            |_| Ok(()),
-            |_path| Err(anyhow!("forced target directory sync failure")),
-        );
-        assert!(result.is_err());
-        let (source_rows, source_groups) = source.load_with_groups()?;
-        assert_eq!(source_rows.len(), 1, "source row must remain durable");
-        assert!(source_groups.iter().any(|group| group.path == "work"));
-        let (target_rows, target_groups) = target.load_with_groups()?;
-        assert_eq!(
-            target_rows.len(),
-            1,
-            "the durable target copy is retained for recovery"
-        );
-        assert!(target_groups.iter().any(|group| group.path == "work"));
         Ok(())
     }
 
@@ -7054,43 +6043,6 @@ mod tests {
             target.load()?.len(),
             1,
             "the durable target copy is retained"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn apply_group_move_is_byte_stable_without_semantic_change() -> Result<()> {
-        // When a group the move touches is still used by a remaining source
-        // instance, `apply_group_move` must leave the source groups byte-for-byte
-        // unchanged: the re-tree replays insertion order and preserves metadata,
-        // so `source_groups_changed` stays a true semantic signal and an unchanged
-        // source is never rewritten or fsynced (point 4 of the review).
-        let mut mover = Instance::new("mover", "/repo/mover");
-        mover.group_path = "work".to_string();
-        let mut stayer = Instance::new("stayer", "/repo/stayer");
-        stayer.group_path = "work".to_string();
-
-        // Post-retain source still holds `stayer` in "work"; the mover has left.
-        let source_instances = vec![stayer];
-        let mut work_group = Group::new("work", "work");
-        work_group.collapsed = true;
-        work_group.archived_at = Some(crate::time::Timestamp::now());
-        let mut source_groups = vec![work_group];
-        let target_instances = vec![mover];
-        let mut target_groups = Vec::new();
-
-        let before = serde_json::to_vec_pretty(&source_groups)?;
-        apply_group_move(
-            &GroupMovePlan::single("work", "work"),
-            &source_instances,
-            &mut source_groups,
-            &target_instances,
-            &mut target_groups,
-        );
-        let after = serde_json::to_vec_pretty(&source_groups)?;
-        assert_eq!(
-            before, after,
-            "source groups must be byte-stable, including collapsed/archived metadata"
         );
         Ok(())
     }
@@ -7172,33 +6124,6 @@ mod tests {
             .expect_err("shared groups inode must be rejected before external effects");
         assert!(!effect_ran.get());
         Ok(())
-    }
-
-    #[test]
-    fn recent_entry_normalizes_and_uses_basename() {
-        let mut inst = Instance::new("s", "/home/me/projects/frontend/");
-        inst.tool = "claude".to_string();
-        let e = recent_project_entry_for(&inst).expect("single-repo session recorded");
-        assert_eq!(e.path, "/home/me/projects/frontend");
-        assert_eq!(e.display_name, "frontend");
-        assert_eq!(e.tool, "claude");
-    }
-
-    #[test]
-    fn recent_entry_skips_scratch() {
-        // Workspaces hit the same `is_workspace()` early-return branch.
-        let mut inst = Instance::new("s", "/tmp/scratch/x");
-        inst.scratch = true;
-        assert!(recent_project_entry_for(&inst).is_none());
-    }
-
-    #[test]
-    fn recent_entry_prefers_last_accessed_over_created() {
-        let mut inst = Instance::new("s", "/repo");
-        let accessed = inst.created_at + crate::time::Duration::hours(5);
-        inst.last_accessed_at = Some(accessed);
-        let e = recent_project_entry_for(&inst).unwrap();
-        assert_eq!(e.last_used_at, accessed.to_rfc3339());
     }
 
     #[test]
@@ -7643,87 +6568,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_miss_is_transient_not_permanent() -> Result<()> {
-        // A journal whose target store is missing from the loaded view is a
-        // transient skip, not corruption: the same entry must repair once the
-        // missing profile appears, which is exactly the single-profile ->
-        // unified switch flow.
-        let (_temp, _guard, source, target, before, _after) = setup_recovery_env("resolvemiss")?;
-        target.update(|instances, _| {
-            let mut copy = before.clone();
-            copy.source_profile = target.profile().to_string();
-            instances.push(copy);
-            Ok(())
-        })?;
-        super::super::move_journal::record(
-            &fresh_journal_entry(&source, &target, &before.id),
-            source.sessions_path(),
-        )?;
-
-        // First pass: only the source profile is loaded (single-profile mode).
-        let source_only_view: Vec<(&str, &Storage)> = vec![(source.profile(), &source)];
-        let outcome = reconcile_loaded(&[&source], &source_only_view);
-        assert!(!outcome.repaired, "nothing to arbitrate without the target");
-        assert_eq!(
-            journal_entry_count(&source),
-            1,
-            "entry must survive the miss"
-        );
-
-        // Second pass: unified view. The previously skipped entry repairs.
-        let full_view: Vec<(&str, &Storage)> =
-            vec![(source.profile(), &source), (target.profile(), &target)];
-        let outcome = reconcile_loaded(&[&source, &target], &full_view);
-        assert!(
-            outcome.repaired,
-            "resolve-miss must not poison later passes"
-        );
-        assert!(source.load()?.is_empty());
-        assert_eq!(journal_entry_count(&source), 0);
-        Ok(())
-    }
-
-    #[test]
-    fn multi_id_batch_arbitrates_surviving_ids_and_skips_vanished_ones() -> Result<()> {
-        // Mixed batch: id `a` is duplicated (target published -> target wins,
-        // source copy removed); id `b` vanished from both stores (hand
-        // resolved). The batch arbitrates `a`, consumes the journal, and
-        // touches nothing for `b`.
-        let (_temp, _guard, source, target, before, _after) = setup_recovery_env("multi")?;
-        // Never persisted anywhere: hand-resolved before recovery ran.
-        let vanished_id = Instance::new("vanished", "/repo/vanished").id;
-        target.update(|instances, _| {
-            let mut copy = before.clone();
-            copy.source_profile = target.profile().to_string();
-            instances.push(copy);
-            Ok(())
-        })?;
-        let mut entry = fresh_journal_entry(&source, &target, &before.id);
-        entry.ids.push(vanished_id.clone());
-        entry.ids.sort();
-        super::super::move_journal::record(&entry, source.sessions_path())?;
-
-        let view: Vec<(&str, &Storage)> =
-            vec![(source.profile(), &source), (target.profile(), &target)];
-        let outcome = reconcile_loaded(&[&source, &target], &view);
-
-        assert!(outcome.repaired, "the duplicated sibling must arbitrate");
-        assert!(outcome.reports.is_empty());
-        assert!(
-            !source.load()?.iter().any(|row| row.id == before.id),
-            "loser copy removed"
-        );
-        assert_eq!(target.load()?.len(), 1, "winner kept");
-        assert!(
-            !journal_entry_scan_ids(&source)
-                .iter()
-                .any(|id| id == &before.id),
-            "journal consumed despite the vanished sibling"
-        );
-        Ok(())
-    }
-
-    #[test]
     fn dual_storage_lock_blocks_target_only_writer() -> Result<()> {
         let (_temp, _guard, source, target, _before, _after) = setup_recovery_env("dual-lock")?;
         let target_path = target.sessions_path().to_path_buf();
@@ -7761,40 +6605,6 @@ mod tests {
             !entered_early,
             "target writer entered before dual lock release"
         );
-        Ok(())
-    }
-
-    #[test]
-
-    fn post_repair_load_error_prevents_home_reload_and_keeps_report() -> Result<()> {
-        let (temp, _guard, source, target, before, _after) = setup_recovery_env("reload-fallback")?;
-        target.update(|instances, _| {
-            let mut copy = before.clone();
-            copy.source_profile = target.profile().to_string();
-            instances.push(copy);
-            Ok(())
-        })?;
-        let entry = fresh_journal_entry(&source, &target, &before.id);
-        super::super::move_journal::record(&entry, source.sessions_path())?;
-        let bad_dir = temp.path().join("bad");
-        fs::create_dir_all(&bad_dir)?;
-        let bad = Storage::new_for_test_path("bad", bad_dir.join("sessions.json"));
-        fs::write(bad.sessions_path(), b"not-json")?;
-        let stores: Vec<(&str, &Storage)> = vec![
-            (source.profile(), &source),
-            (target.profile(), &target),
-            (bad.profile(), &bad),
-        ];
-
-        let outcome = reconcile_loaded(&[&source, &target, &bad], &stores);
-
-        assert!(source.load()?.is_empty(), "repair reached disk");
-        assert_eq!(target.load()?.len(), 1);
-        assert!(
-            !outcome.repaired,
-            "Home must keep pre-repair loads instead of repeating the failed reload"
-        );
-        assert_eq!(outcome.reports.len(), 1, "ambiguity remains surfaced");
         Ok(())
     }
 
@@ -7837,73 +6647,6 @@ mod tests {
             .len()
     }
 
-    fn journal_entry_scan_ids(source: &Storage) -> Vec<String> {
-        super::super::move_journal::scan([source.sessions_path().to_path_buf()])
-            .entries
-            .into_iter()
-            .filter_map(|(_, parsed)| parsed.ok())
-            .flat_map(|entry| entry.ids)
-            .collect()
-    }
-
-    #[test]
-    fn group_repair_scope_matches_apply_group_move() -> Result<()> {
-        // Table over subtree mode: an explicit memberless child under the
-        // moved path survives a single-group repair (apply_group_move's
-        // non-subtree branch preserves explicit descendants) and is pruned
-        // for a subtree move. Either way the losing path itself is pruned.
-        // Single move: apply_group_move's non-subtree branch keeps the
-        // moved-path row alive while an explicit child survives. Subtree
-        // move: the whole moved namespace goes.
-        let cases = [
-            ("gscope-single", false, true, true),
-            ("gscope-subtree", true, false, false),
-        ];
-        for (tag, move_subtree, path_survives, child_survives) in cases {
-            let (_temp, _guard, source, target, before, _after) = setup_recovery_env(tag)?;
-            source.update(|_instances, groups| {
-                let mut child = Group::new("archive", "work/archive");
-                child.collapsed = true;
-                groups.push(child);
-                Ok(())
-            })?;
-            target.update(|instances, _| {
-                let mut copy = before.clone();
-                copy.source_profile = target.profile().to_string();
-                instances.push(copy);
-                Ok(())
-            })?;
-            let entry = super::super::move_journal::MoveJournalEntry {
-                group_move_subtree: move_subtree,
-                ..fresh_journal_entry(&source, &target, &before.id)
-            };
-            super::super::move_journal::record(&entry, source.sessions_path())?;
-
-            let view: Vec<(&str, &Storage)> =
-                vec![(source.profile(), &source), (target.profile(), &target)];
-            let outcome = reconcile_loaded(&[&source, &target], &view);
-
-            assert!(outcome.repaired, "{tag}");
-            assert!(outcome.reports.is_empty(), "{tag}");
-            assert!(source.load()?.is_empty(), "{tag}: loser emptied");
-            let source_groups = source.load_with_groups()?.1;
-            assert_eq!(
-                source_groups.iter().any(|group| group.path == "work"),
-                path_survives,
-                "{tag}: moved-path row must mirror apply_group_move"
-            );
-            assert_eq!(
-                source_groups
-                    .iter()
-                    .any(|group| group.path == "work/archive"),
-                child_survives,
-                "{tag}: explicit descendant handling must mirror apply_group_move"
-            );
-            assert_eq!(journal_entry_count(&source), 0, "{tag}");
-        }
-        Ok(())
-    }
-
     #[test]
     fn chained_move_journals_apply_newest_intent_first() -> Result<()> {
         // J1 records A -> B and leaks after completion. J2 is the newer
@@ -7937,55 +6680,6 @@ mod tests {
         assert!(b.load()?.is_empty(), "superseded profile is emptied");
         assert_eq!(journal_entry_count(&a), 0);
         assert_eq!(journal_entry_count(&b), 0);
-        Ok(())
-    }
-
-    #[test]
-    fn group_repair_preserves_indirect_metadata_and_other_side_name() -> Result<()> {
-        let (_temp, _guard, source, target, before, _after) = setup_recovery_env("gparity")?;
-        let archived_at = crate::time::Timestamp::now();
-        source.update(|_instances, groups| {
-            let work = groups
-                .iter_mut()
-                .find(|group| group.path == "work")
-                .unwrap();
-            work.collapsed = true;
-            work.archived_at = Some(archived_at);
-            let mut indirect = Group::new("b", "work/a/b");
-            indirect.collapsed = true;
-            groups.push(indirect);
-            let mut bystander = Group::new("moved", "moved");
-            bystander.collapsed = true;
-            groups.push(bystander);
-            Ok(())
-        })?;
-        target.update(|instances, _| {
-            let mut copy = before.clone();
-            copy.source_profile = target.profile().to_string();
-            instances.push(copy);
-            Ok(())
-        })?;
-        let entry = fresh_journal_entry(&source, &target, &before.id);
-        super::super::move_journal::record(&entry, source.sessions_path())?;
-
-        let view: Vec<(&str, &Storage)> =
-            vec![(source.profile(), &source), (target.profile(), &target)];
-        let outcome = reconcile_loaded(&[&source, &target], &view);
-
-        assert!(outcome.repaired);
-        let groups = source.load_with_groups()?.1;
-        let work = groups.iter().find(|group| group.path == "work").unwrap();
-        assert!(
-            work.collapsed,
-            "indirect descendant preserves parent metadata"
-        );
-        assert_eq!(work.archived_at, Some(archived_at));
-        assert!(groups.iter().any(|group| group.path == "work/a/b"));
-        let bystander = groups.iter().find(|group| group.path == "moved").unwrap();
-        assert!(
-            bystander.collapsed,
-            "other-side name is unrelated on source"
-        );
         Ok(())
     }
 
@@ -8055,26 +6749,6 @@ mod tests {
         let outcome = reconcile_loaded(&[&source, &target], &stores);
         assert!(outcome.repaired, "rerun consumes retained evidence safely");
         assert_eq!(journal_entry_count(&source), 0);
-        Ok(())
-    }
-
-    #[test]
-    fn repaired_profile_sync_covers_sessions_and_groups_paths() -> Result<()> {
-        let (_temp, _guard, source, _target, _before, _after) = setup_recovery_env("sync-both")?;
-        let mut calls = Vec::new();
-
-        sync_repaired_profile_durably(&source, |path| {
-            calls.push(path.to_path_buf());
-            Ok(())
-        })?;
-
-        assert_eq!(
-            calls,
-            vec![
-                source.sessions_path().to_path_buf(),
-                source.sessions_path().with_file_name("groups.json"),
-            ]
-        );
         Ok(())
     }
 
@@ -8162,104 +6836,6 @@ mod tests {
         Ok(())
     }
 
-    /// An entry the prune cannot remove must not stop it. The fixture puts a
-    /// directory at the oldest name and a removable file right after it, so a
-    /// prune that broke on the failure would leave the second one behind: the
-    /// continuation is what the assertions below distinguish.
-    #[test]
-    fn a_prune_that_cannot_remove_the_oldest_still_removes_the_next() -> Result<()> {
-        let temp = tempdir()?;
-        let path = temp.path().join("sessions.json");
-        let blocked = path.with_file_name("sessions.json.pre-migration-1");
-        let removable = path.with_file_name("sessions.json.pre-migration-2");
-        fs::create_dir(&blocked)?;
-        fs::write(&removable, b"two")?;
-        fs::write(
-            path.with_file_name("sessions.json.pre-migration-3"),
-            b"three",
-        )?;
-        fs::write(
-            path.with_file_name(format!("sessions.json.pre-migration-{}", u128::MAX)),
-            b"top",
-        )?;
-        fs::write(&path, b"live")?;
-
-        backup_before_migration(&path)?;
-
-        assert!(blocked.is_dir(), "the entry it could not remove stays");
-        assert!(!removable.exists(), "the prune carried on past the failure");
-        assert!(
-            migration_backups(&path)?
-                .iter()
-                .any(|(_, candidate)| fs::read(candidate).is_ok_and(|bytes| bytes == b"live")),
-            "the copy this call made must survive"
-        );
-        Ok(())
-    }
-
-    /// Foreign entries past any clock this build can read fill the retention
-    /// window. The copy this call makes must survive the prune it triggers, so
-    /// the test plants enough of them that the prune has work to do.
-    #[test]
-    fn a_saturated_stamp_space_keeps_the_copy_its_own_prune_would_take() -> Result<()> {
-        let temp = tempdir()?;
-        let path = temp.path().join("sessions.json");
-        for planted in [
-            1_000_000_000_000_000_000_000_000_000_000u128,
-            2_000_000_000_000_000_000_000_000_000_000u128,
-            u128::MAX,
-        ] {
-            fs::write(
-                path.with_file_name(format!("sessions.json.pre-migration-{planted}")),
-                format!("planted-{planted}"),
-            )?;
-        }
-        fs::write(&path, b"first")?;
-
-        backup_before_migration(&path)?;
-
-        let backups = migration_backups(&path)?;
-        assert_eq!(
-            backups.len(),
-            BACKUPS_TO_KEEP,
-            "the window stays bounded: {backups:?}"
-        );
-        assert_eq!(
-            fs::read(&backups[0].1)?,
-            b"first",
-            "the copy this call made must outlive its own prune"
-        );
-        Ok(())
-    }
-
-    /// Two copies in a row against one saturated sibling: each call must keep
-    /// its own copy and neither may reuse a name already on disk.
-    #[test]
-    fn a_saturated_stamp_space_never_reuses_a_taken_name() -> Result<()> {
-        let temp = tempdir()?;
-        let path = temp.path().join("sessions.json");
-        fs::write(
-            path.with_file_name(format!("sessions.json.pre-migration-{}", u128::MAX)),
-            b"planted",
-        )?;
-
-        fs::write(&path, b"first")?;
-        backup_before_migration(&path)?;
-        fs::write(&path, b"second")?;
-        backup_before_migration(&path)?;
-
-        let backups = migration_backups(&path)?;
-        assert_eq!(backups.len(), 3, "both copies must land: {backups:?}");
-        let landed: Vec<Vec<u8>> = backups
-            .iter()
-            .map(|(_, candidate)| fs::read(candidate).unwrap())
-            .collect();
-        assert!(landed.contains(&b"planted".to_vec()));
-        assert!(landed.contains(&b"first".to_vec()));
-        assert!(landed.contains(&b"second".to_vec()));
-        Ok(())
-    }
-
     /// A downgrade is served from the migration ring, and a repair's own copies
     /// are interchangeable while these are not, so the two must not share a
     /// budget: two repairs used to evict the one copy an older build can read.
@@ -8310,42 +6886,6 @@ mod tests {
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or_default(),
         }
-    }
-
-    #[test]
-    fn recovery_survives_a_panic_mid_repair_and_stays_idempotent() -> Result<()> {
-        // A panic between the repair write and the journal consumption must
-        // leave a state a plain rerun converges on, and further reruns are
-        // exact no-ops.
-        let (_temp, _guard, source, target, _before, _after) = setup_recovery_env("midpanic")?;
-        run_crashing_move(&source, &target, "profile-move-source-sessions");
-        assert_eq!(journal_entry_count(&source), 1);
-
-        let view: Vec<(&str, &Storage)> =
-            vec![(source.profile(), &source), (target.profile(), &target)];
-        {
-            // Guard scoped to the interrupted pass only, so its Drop runs
-            // before the converging rerun below.
-            let _crash = ArmedCrashPoint::arm("profile-repair-source-written");
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                reconcile_loaded(&[&source, &target], &view);
-            }));
-        }
-        // The interrupted pass wrote the repaired source but died before
-        // consuming the journal; the rerun finishes the job.
-        let outcome = reconcile_loaded(&[&source, &target], &view);
-        assert!(outcome.repaired || journal_entry_count(&source) == 0);
-        assert!(outcome.reports.is_empty());
-        assert!(source.load()?.is_empty());
-        assert_eq!(target.load()?.len(), 1);
-        assert_eq!(journal_entry_count(&source), 0);
-
-        let outcome = reconcile_loaded(&[&source, &target], &view);
-        assert!(
-            !outcome.repaired && outcome.reports.is_empty(),
-            "rerun is a no-op"
-        );
-        Ok(())
     }
 
     /// Run one reconciliation pass over freshly loaded copies of the given

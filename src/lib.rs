@@ -20,6 +20,7 @@ pub mod mcp_oauth;
 pub mod migrations;
 pub mod plugin;
 pub mod process;
+pub(crate) mod runtime_work;
 pub mod server;
 pub mod session;
 pub mod sound;
@@ -35,6 +36,7 @@ pub(crate) mod test_diag;
 pub(crate) mod test_env_lock;
 #[doc(hidden)]
 pub mod test_require;
+pub(crate) mod theme;
 pub use aoe_daemon_client::time;
 pub mod tips;
 pub mod tmux;
