@@ -54,10 +54,10 @@ fn migrate_config_file(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
-    #[tokio::test]
+    #[test]
     #[serial_test::serial]
-    async fn quarantined_components_keep_bytes_and_named_retyping_retries_repaired_fields(
-    ) -> Result<()> {
+    fn quarantined_components_keep_bytes_and_named_retyping_retries_repaired_fields() -> Result<()>
+    {
         use crate::process::worker_registry::{self, ScopeOwnership, WorkerRecord};
         let home = tempfile::tempdir()?;
         let _home = crate::session::test_support::isolate_app_dir_at(home.path());
@@ -77,35 +77,6 @@ mod tests {
         crate::migrations::run_migrations()?;
         assert_eq!(std::fs::read(damaged.sessions_path())?, b"{");
         assert_eq!(std::fs::read(&worker_path)?, b"{");
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-        crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
-        assert!(matches!(
-            *state.canonical_health.read().await,
-            crate::daemon::RuntimeHealth::Degraded { .. }
-        ));
-        assert!(state
-            .instances
-            .read()
-            .await
-            .iter()
-            .any(|instance| instance.id == row.id));
-        assert!(state
-            .runtime_read_cache
-            .read()
-            .unwrap()
-            .health
-            .unreadable_profiles
-            .contains("damaged"));
-        assert!(
-            !state
-                .runtime
-                .publish(&state)
-                .await?
-                .value
-                .contents
-                .capabilities
-                .mutations
-        );
         let mut repaired =
             serde_json::to_value(crate::session::Instance::new("repaired", "/tmp/repo"))?;
         repaired.as_object_mut().unwrap().remove("terminal_scopes");

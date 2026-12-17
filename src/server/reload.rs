@@ -2796,4 +2796,64 @@ mod tests {
             }
         }
     }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_profile_that_does_not_parse_degrades_the_daemon_and_refuses_changes() {
+        use axum::response::IntoResponse;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let app = crate::session::get_app_dir().unwrap();
+        std::fs::write(app.join(".schema_version"), "40").unwrap();
+        let row = Instance::new("healthy", "/tmp/repo");
+        Storage::new_unwatched("healthy")
+            .unwrap()
+            .update(|rows, _| {
+                rows.push(row.clone());
+                Ok(())
+            })
+            .unwrap();
+        let damaged = Storage::new_unwatched("damaged").unwrap();
+        let path = damaged.sessions_path();
+        // A damaged row is skipped, so its profile still reads.
+        let inputs: [(&[u8], bool); 3] = [
+            (b"{", true),
+            (b"{}\n", true),
+            (b"[{\"sandbox_info\":{\"enabled\":true}}]\n", false),
+        ];
+        for (bytes, unreadable) in inputs {
+            std::fs::write(path, bytes).unwrap();
+            crate::migrations::run_migrations().unwrap();
+            let state = crate::server::test_support::build_test_app_state(Vec::new());
+            crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+            assert!(matches!(
+                *state.canonical_health.read().await,
+                crate::daemon::RuntimeHealth::Degraded { .. }
+            ));
+            assert!(state.instances.read().await.iter().any(|i| i.id == row.id));
+            let marked = state
+                .runtime_read_cache
+                .read()
+                .unwrap()
+                .health
+                .unreadable_profiles
+                .contains("damaged");
+            assert_eq!(marked, unreadable);
+            let published = state.runtime.publish(&state).await.unwrap();
+            let contents = &published.value.contents;
+            assert!(matches!(
+                contents.health,
+                crate::daemon::RuntimeHealth::Degraded { .. }
+            ));
+            assert!(!contents.capabilities.mutations);
+            let stop = crate::server::api::stop_session(
+                axum::extract::State(state.clone()),
+                axum::extract::Path(row.id.clone()),
+                axum::body::Bytes::new(),
+            )
+            .await
+            .into_response();
+            assert_eq!(stop.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
 }

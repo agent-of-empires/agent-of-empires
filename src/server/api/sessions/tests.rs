@@ -8718,7 +8718,7 @@ async fn create_persists_initial_prompt_as_pending_turn() {
     .unwrap();
     crate::session::Storage::new_unwatched("chosen-default").unwrap();
     let (launcher, _launches) = crate::server::test_support::counting_failing_launcher();
-    let _registry = crate::server::api::suggestions_tests::register_provider();
+    let _registry = crate::plugin::suggestions::test_support::register_provider();
     let host = crate::plugin::host::PluginHost::new(
         &crate::session::get_app_dir().unwrap().join("host"),
         "default",
@@ -8845,7 +8845,7 @@ async fn suggestion_state_in(
     .unwrap();
     crate::session::Storage::new_unwatched("chosen-default").unwrap();
     let (launcher, _launches) = crate::server::test_support::counting_failing_launcher();
-    let registry = crate::server::api::suggestions_tests::register_provider();
+    let registry = crate::plugin::suggestions::test_support::register_provider();
     let host = crate::plugin::host::PluginHost::new(
         &crate::session::get_app_dir().unwrap().join("host"),
         "default",
@@ -8983,7 +8983,7 @@ async fn start_creates_the_session_from_the_preset_and_links_it() {
     .unwrap();
     crate::session::Storage::new_unwatched("chosen-default").unwrap();
     let (launcher, _launches) = crate::server::test_support::counting_failing_launcher();
-    let _registry = crate::server::api::suggestions_tests::register_provider();
+    let _registry = crate::plugin::suggestions::test_support::register_provider();
     let repo = tempfile::tempdir().unwrap();
     crate::session::projects::add(
         "default",
@@ -9173,7 +9173,7 @@ async fn start_approves_reviewed_hooks_and_refuses_a_changed_review() {
 #[tokio::test]
 async fn create_rejects_a_suggestion_that_is_not_published() {
     let _home = crate::session::test_support::isolate_app_dir();
-    let _registry = crate::server::api::suggestions_tests::register_provider();
+    let _registry = crate::plugin::suggestions::test_support::register_provider();
     let host = crate::plugin::host::PluginHost::new(
         &crate::session::get_app_dir().unwrap().join("host"),
         "default",

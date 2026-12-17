@@ -442,9 +442,10 @@ mod tests {
         take_recorded_launches();
         let mut instance = Instance::new("pending hook", "/repo");
         instance.source_profile = "test".into();
-        let state = crate::server::test_support::build_test_app_state(vec![instance.clone()]);
-        let snapshot = state.runtime.publish(&state).await.unwrap();
-        let original = &snapshot.value.contents.sessions;
+        let original: Vec<crate::daemon::SessionResponse> = serde_json::from_value(
+            serde_json::json!([{ "id": instance.id, "profile": instance.source_profile }]),
+        )
+        .unwrap();
         let config = StatusHookConfig {
             enabled: true,
             on_running: Some("notify-running".into()),
@@ -456,7 +457,7 @@ mod tests {
         ]);
         for change in ["disabled", "removed", "moved", "reconfigured", "recreated"] {
             let hooks = StatusHooks::default();
-            hooks.reconcile(original, &configs);
+            hooks.reconcile(&original, &configs);
             let context = StatusHookContext::from_instance(
                 &instance,
                 Status::Idle,
@@ -479,7 +480,7 @@ mod tests {
             }
             hooks.reconcile(&rows, &changed);
             if change == "recreated" {
-                hooks.reconcile(original, &configs);
+                hooks.reconcile(&original, &configs);
                 let replacement = hooks
                     .prepare_transition(context, &config, Default::default())
                     .unwrap();
@@ -495,7 +496,7 @@ mod tests {
                     take_recorded_launches().is_empty(),
                     "pending hook survived {change}"
                 );
-                hooks.reconcile(original, &configs);
+                hooks.reconcile(&original, &configs);
                 hooks
                     .prepare_transition(context, &config, Default::default())
                     .unwrap()

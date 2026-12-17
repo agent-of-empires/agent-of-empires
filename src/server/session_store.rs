@@ -2832,4 +2832,52 @@ mod tests {
         }
         Ok(())
     }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn native_start_requires_a_tracked_row_even_for_a_preexisting_live_pane(
+    ) -> anyhow::Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir()?;
+        let mut row = Instance::new(
+            "native tracked-row admission",
+            project.path().to_str().unwrap(),
+        );
+        row.source_profile = "default".into();
+        let storage = crate::session::Storage::new_unwatched(&row.source_profile)?;
+        assert!(storage.load()?.is_empty());
+        let name = crate::tmux::Session::generate_name(&row.id, &row.title);
+        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(name.clone());
+        row.tmux_session()?.create(
+            project.path().to_str().unwrap(),
+            Some("exec cat"),
+            "default",
+        )?;
+        let before = crate::tmux::test_helpers::pane_field(&name, "#{pane_pid}");
+        assert!(!before.is_empty());
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let result = tokio::task::spawn_blocking(move || {
+            let native =
+                NativeSessionStore::open(state, &row.source_profile, Some(row.id.clone()))?;
+            row.start_with_size_opts_in(None, false, &native, true, None)
+                .map(|_| ())
+        })
+        .await?;
+        let error = result.unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<crate::session::LifecycleReservationError>(),
+                Some(crate::session::LifecycleReservationError::Superseded)
+            ),
+            "{error:#}"
+        );
+        assert_eq!(
+            crate::tmux::test_helpers::pane_field(&name, "#{pane_pid}"),
+            before,
+            "native admission refusal does not respawn the live pane"
+        );
+        assert!(storage.load()?.is_empty());
+        Ok(())
+    }
 }
