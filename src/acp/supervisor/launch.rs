@@ -308,7 +308,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 Ok(guard) => guard,
                 Err(()) => return Err(self.cancelled_spawn(&lease).await),
             };
-        let (mut config, context_reset, mcp_notices) = match await_resume_to_completion(
+        let (mut config, context_reset, mcp_notices, spawn_mode) = match await_resume_to_completion(
             reservation.cancellation(),
             self.spawn_config(&req, lease.epoch()),
         )
@@ -517,20 +517,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 "{session_id}#mode"
             ))
             .await;
-            let mode_id = match req.acp_mode_id.clone() {
-                Some(id) => Some(id),
-                None => {
-                    super::SessionAgent::Worker(req.agent.clone())
-                        .classify(
-                            req.source_profile.as_deref().unwrap_or_default(),
-                            &req.config_path,
-                        )
-                        .await
-                        .execution
-                        .yolo_mode_id
-                }
-            };
-            apply_mode(&client, session_id, mode_id.as_deref(), "spawn").await;
+            apply_mode(&client, session_id, spawn_mode.as_deref(), "spawn").await;
         }
         Ok(())
     }
@@ -564,7 +551,15 @@ impl<S: BroadcastSink> Supervisor<S> {
         &self,
         req: &SpawnRequest,
         generation: u64,
-    ) -> Result<(SpawnConfig, Option<PendingContextReset>, Vec<Event>), SupervisorError> {
+    ) -> Result<
+        (
+            SpawnConfig,
+            Option<PendingContextReset>,
+            Vec<Event>,
+            Option<String>,
+        ),
+        SupervisorError,
+    > {
         let profile = req.source_profile.clone().unwrap_or_default();
         let config_path = req.config_path.clone();
         let (resolved_cfg, policy) = tokio::task::spawn_blocking(move || {
@@ -587,6 +582,20 @@ impl<S: BroadcastSink> Supervisor<S> {
             apply_agent_command_override(&req.agent, spec_from_registry, ovr, &mut spec)?;
         }
         let proxy = req.proxy.clone().or(registry_proxy);
+        // Resolved before the worker is installed, so a queued first prompt runs in this mode.
+        let spawn_mode = req.acp_mode_id.clone().or_else(|| {
+            req.yolo_mode
+                .then(|| {
+                    crate::acp::agent_profiles::resolve_session(
+                        &registry,
+                        &resolved_cfg.session,
+                        &req.agent,
+                    )
+                    .execution
+                    .yolo_mode_id
+                })
+                .flatten()
+        });
         let wrapper_substitution = wrapper_substitution_for(
             &registry,
             &req.tool,
@@ -784,6 +793,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             },
             context_reset,
             mcp_notices,
+            spawn_mode,
         ))
     }
 
@@ -2471,15 +2481,50 @@ time.sleep(60)
 
         let supervisor = Supervisor::new(VecSink::new());
         let mut request = spawn_request("fresh-declared");
-        let (config, _, _) = supervisor.spawn_config(&request, 1).await.unwrap();
+        let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
         assert_eq!(exported(&config), Some(declared));
 
         request.claude_store_pin = Some(crate::session::capture::ClaudeStorePin {
             store: recorded.clone(),
             exported_default_store: Some(false),
         });
-        let (config, _, _) = supervisor.spawn_config(&request, 1).await.unwrap();
+        let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
         assert_eq!(exported(&config), Some(recorded));
+    }
+
+    /// The spawn mode comes back with the config, before any worker is installed.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_featured_plugin_agent_spawns_in_its_declared_yolo_mode() {
+        let (_home, temp) = isolate_home();
+        std::fs::create_dir_all(temp.path().join("bin")).unwrap();
+        std::fs::write(temp.path().join("bin/proxy"), "").unwrap();
+        let manifest = "id = \"aoe.zeta\"\nname = \"Zeta\"\nversion = \"1.0.0\"\n\
+             api_version = 53\ncapabilities = [\"acp.agent.provide\"]\n\
+             [[agent_integrations]]\ntool = \"zeta\"\n\
+             [agent_integrations.profile]\nyolo_mode_id = \"zeta-yolo\"\n\
+             [agent_integrations.acp]\nid = \"zeta\"\ndisplay_name = \"Zeta\"\n\
+             failure_policy = \"neutral_boot\"\n[agent_integrations.acp.proxy]\n\
+             command = \"bin/proxy\"\nprotocol_version = 1\nprimitive_schema_version = 3\n";
+        let _registry = crate::plugin::install_test_registry(vec![crate::plugin::LoadedPlugin {
+            manifest: toml::from_str(manifest).unwrap(),
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Featured,
+            source: None,
+            dir: Some(temp.path().to_path_buf()),
+            manifest_hash: String::new(),
+            granted: true,
+        }]);
+        let supervisor = Supervisor::new(VecSink::new());
+        let mut request = spawn_request("featured-yolo");
+        request.agent = "zeta".into();
+        request.yolo_mode = true;
+        let (.., mode) = supervisor.spawn_config(&request, 1).await.unwrap();
+        assert_eq!(mode.as_deref(), Some("zeta-yolo"));
+        request.acp_mode_id = Some("plan".into());
+        let (.., mode) = supervisor.spawn_config(&request, 1).await.unwrap();
+        assert_eq!(mode.as_deref(), Some("plan"));
     }
 
     /// A supervisor built before a plugin changes still launches against the plugin as it is
@@ -2498,7 +2543,7 @@ time.sleep(60)
         ));
 
         crate::session::test_support::install_zeta_acp_plugin("");
-        let (config, _, _) = supervisor.spawn_config(&request, 1).await.unwrap();
+        let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
         assert!(config.proxy.is_some());
 
         crate::session::update_config(|config| {
@@ -2557,7 +2602,7 @@ time.sleep(60)
                     })
                     .unwrap();
             }
-            let (config, _, _) = supervisor.spawn_config(&request, 1).await.unwrap();
+            let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
 
             assert_eq!(
                 mcp_names(&config.mcp_servers),
@@ -4546,7 +4591,7 @@ time.sleep(60)
         let supervisor = Supervisor::new(VecSink::new());
 
         let plain = spawn_request("launch-plain");
-        let (config, _, _) = supervisor.spawn_config(&plain, 1).await.unwrap();
+        let (config, ..) = supervisor.spawn_config(&plain, 1).await.unwrap();
         assert_eq!(mcp_names(&config.mcp_servers), ["rewritten"]);
 
         let sandbox_info = crate::session::SandboxInfo {
@@ -4583,7 +4628,7 @@ time.sleep(60)
             &sandboxed.cwd,
             &[("alpha", std::path::Path::new(OUTSIDE_MAIN))],
         ));
-        let (config, _, _) = supervisor.spawn_config(&sandboxed, 1).await.unwrap();
+        let (config, ..) = supervisor.spawn_config(&sandboxed, 1).await.unwrap();
         assert_eq!(mcp_names(&config.mcp_servers), ["rewritten"]);
         assert_eq!(
             config.workspace_info.as_ref().map(|w| w.repos.len()),
