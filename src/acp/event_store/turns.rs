@@ -159,17 +159,19 @@ const OPEN_SUBAGENTS_SQL: &str = "SELECT latest.event_json
            IN ('running', 'requires_action')
      ORDER BY latest.seq ASC";
 
-/// Each subagent's latest snapshot, oldest first, after the last `AgentSwitched`.
-const LATEST_SUBAGENTS_SQL: &str = "SELECT latest.event_json
-     FROM (SELECT event_json, MAX(seq) AS seq
+/// Each subagent's latest snapshot, ordered by its first announcement, after
+/// the last `AgentSwitched`.
+const LATEST_SUBAGENTS_SQL: &str = "SELECT e.event_json
+     FROM (SELECT MIN(seq) AS first, MAX(seq) AS last
            FROM acp_events
            WHERE session_id = ?1
              AND discriminant = 'SubagentUpdated'
              AND seq > COALESCE((SELECT MAX(seq) FROM acp_events
                                  WHERE session_id = ?1
                                    AND discriminant = 'AgentSwitched'), 0)
-           GROUP BY json_extract(event_json, '$.SubagentUpdated.subagent.session_id')) AS latest
-     ORDER BY latest.seq ASC";
+           GROUP BY json_extract(event_json, '$.SubagentUpdated.subagent.session_id')) AS g
+     JOIN acp_events e ON e.session_id = ?1 AND e.seq = g.last
+     ORDER BY g.first ASC";
 
 /// The agents of workflow run `run_id` the log has launched, and those of
 /// them it has completed.
@@ -1285,6 +1287,38 @@ mod tests {
             record_from(&store, &id, 1, root_done().into_iter().chain(events));
             assert_eq!(store.holds_live_work(&id), Some(holds), "case {i}");
         }
+    }
+
+    /// A later update to the oldest child does not move it after newer ones.
+    #[test]
+    fn latest_subagents_stay_in_announcement_order() {
+        use crate::acp::state::SubagentState;
+        let (_tmp, store) = open_store(1000);
+        let child = |id: &str, state| Event::SubagentUpdated {
+            subagent: SubagentRecord {
+                session_id: id.into(),
+                parent_session_id: "root".into(),
+                parent_tool_call_id: None,
+                title: None,
+                description: None,
+                state,
+                stop_reason: None,
+                error: None,
+                cancel_capable: true,
+                model: None,
+                background: true,
+                runs: 0,
+            },
+            at: crate::time::Timestamp::now(),
+        };
+        let ids = ["a", "b", "c", "d", "e", "f"];
+        let announced = ids.iter().map(|id| child(id, SubagentState::Running));
+        let events = announced.chain([child("a", SubagentState::Idle)]);
+        record_from(&store, "s", 1, events);
+        let latest = store.latest_subagents("s");
+        let got: Vec<_> = latest.iter().map(|c| c.session_id.as_str()).collect();
+        assert_eq!(got, ids);
+        assert_eq!(latest[0].state, SubagentState::Idle);
     }
 
     /// An agent-initiated turn (a Monitor or background finish waking the
