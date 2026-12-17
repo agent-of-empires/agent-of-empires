@@ -426,6 +426,8 @@ pub struct AgentDef<'a> {
     /// A plugin's declaration that `oneshot_flag` takes the prompt as its value.
     pub oneshot_flag_takes_prompt: bool,
     pub model_flag: Option<&'a str>,
+    pub session_name_flag: Option<&'a str>,
+    pub oneshot_cheap_model: Option<&'a str>,
     pub set_default_command: bool,
     pub detect_status: fn(&str) -> Status,
     pub container_env: &'a [(&'a str, &'a str)],
@@ -624,6 +626,8 @@ const fn agent(
         oneshot_flag: None,
         oneshot_flag_takes_prompt: false,
         model_flag: None,
+        session_name_flag: None,
+        oneshot_cheap_model: None,
         set_default_command: false,
         detect_status: status_detection::detect_hook_only_status,
         container_env: &[],
@@ -1034,11 +1038,8 @@ impl AgentDef<'_> {
     }
 
     /// Stable, non-dated aliases only: AoE pins no CLI version.
-    pub fn oneshot_cheap_model(&self) -> Option<&'static str> {
-        match self.name {
-            "claude" => Some("haiku"),
-            _ => None,
-        }
+    pub fn oneshot_cheap_model(&self) -> Option<&str> {
+        self.oneshot_cheap_model
     }
 
     /// Value-binding `-p` (copilot, gemini, kimi, vibe, or as a plugin declares) takes the prompt as its
@@ -1050,18 +1051,15 @@ impl AgentDef<'_> {
 
     /// Documented flag naming the agent's own session at launch. Gated by
     /// [`Self::supported_session_name_flag`], since an older install rejects it and exits.
-    fn session_name_flag(&self) -> Option<&'static str> {
-        match self.name {
-            "claude" => Some("--name"),
-            _ => None,
-        }
+    fn session_name_flag(&self) -> Option<&str> {
+        self.session_name_flag
     }
 
     /// The launch's help must advertise a session-name flag before injection.
     pub(crate) fn supported_session_name_flag(
         &self,
         command: &std::process::Command,
-    ) -> Option<&'static str> {
+    ) -> Option<&str> {
         let flag = self.session_name_flag()?;
         with_agent_help(command, false, |help| help_advertises_flag(help, flag)).then_some(flag)
     }
@@ -1996,7 +1994,10 @@ mod tests {
             if agent.oneshot_flag == Some("-p") && !matches!(name, "claude" | "prime-agent") {
                 assert!(agent.oneshot_flag_binds_prompt(), "{name}");
             }
-            assert_eq!(agent.oneshot_cheap_model().is_some(), name == "claude");
+            assert_eq!(
+                agent.oneshot_cheap_model(),
+                (name == "claude").then_some("haiku")
+            );
 
             let expected = match agent.name {
                 "claude" | "codex" => Some(HookIdentityField::SessionId),

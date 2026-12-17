@@ -771,6 +771,8 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             ("oneshot", &launch.oneshot_flag),
             ("instruction", &launch.instruction_flag),
             ("model", &launch.model_flag),
+            ("session name", &launch.session_name_flag),
+            ("cheap model", &launch.oneshot_cheap_model),
         ] {
             if let Some(flag) = flag {
                 flags.push(format!("{name} {}", display_command(flag)));
