@@ -10,7 +10,7 @@ import { FoldChevron } from "../icons";
 import { PluginRowLine } from "../plugin/PluginSlots";
 import { contextResumeBadgeTitle } from "./contextResume";
 import { workspaceQueuedReason } from "./sessionQueuedReason";
-import { formatDurationSecondsShort, formatSnoozeRemainingShort } from "./format";
+import { formatDurationSecondsShort, formatSnoozeRemainingShort, subagentSummaryId } from "./format";
 import type { RowModel } from "./rowModel";
 
 const CHIP = "inline-flex shrink-0 items-center rounded border px-1 py-0 md:text-meta max-md:text-[12px]";
@@ -286,15 +286,31 @@ function PlanProgressMini({ summary }: { summary: NonNullable<SessionResponse["p
 }
 
 /** The newest working subagents as display-only rows; the Session row stays the only control.
- *  Hidden from the accessibility tree, since they sit inside the Session link and would join its name. */
-function SubagentRows({ subagents, total }: { subagents: SubagentSummary[]; total: number }) {
+ *  The rows are hidden from the accessibility tree so they stay out of the link's name; a hidden
+ *  summary describes the link instead. */
+function SubagentRows({
+  sessionId,
+  subagents,
+  total,
+}: {
+  sessionId: string;
+  subagents: SubagentSummary[];
+  total: number;
+}) {
   const hidden = Math.max(0, total - subagents.length);
+  const summary = [
+    ...subagents.map((c) => `${c.title}, ${c.state === "requires_action" ? "needs input" : "working"}`),
+    ...(hidden > 0 ? [`${hidden} more`] : []),
+  ].join("; ");
   return (
     <div
       aria-hidden="true"
       className="mt-0.5 ml-3 border-l border-surface-700/50 pl-2 text-meta text-text-secondary"
       data-testid="sidebar-subagent-rows"
     >
+      <span id={subagentSummaryId(sessionId)} hidden>
+        {summary}
+      </span>
       {subagents.map((child) => (
         <span key={child.id} data-testid="sidebar-subagent-row" className="flex items-center gap-1.5">
           <span className="shrink-0 font-mono">{child.state === "requires_action" ? "!" : "●"}</span>
@@ -319,7 +335,11 @@ export function RowSubRows({ first }: { first: SessionResponse | undefined }) {
       <PluginRowLine sessionId={first.id} />
       {showPlan && <PlanProgressMini summary={plan} />}
       {first.subagents && first.subagents.length > 0 && (
-        <SubagentRows subagents={first.subagents} total={first.subagents_total ?? first.subagents.length} />
+        <SubagentRows
+          sessionId={first.id}
+          subagents={first.subagents}
+          total={first.subagents_total ?? first.subagents.length}
+        />
       )}
       {(first.workspace_repos?.length ?? 0) > 1 && (
         <span
