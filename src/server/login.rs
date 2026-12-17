@@ -1577,6 +1577,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn elevate_refuses_a_locked_ip_or_session_even_with_the_right_passphrase() {
+        use crate::server::rate_limit::AuthBudget;
+        let secret = binding(2);
+        let elevate = |state: Arc<AppState>, id: String, pw: &'static str| {
+            let secret = secret.clone();
+            async move {
+                let body = serde_json::json!({ "passphrase": pw });
+                post_json(&state, "/api/login/elevate", Some((&id, &secret)), body).await
+            }
+        };
+
+        let state = login_state();
+        let id = session(&state.login_manager, &secret).await;
+        let res = elevate(state, id, "wrong").await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(error_code(res).await, "unauthorized");
+
+        for session_lock in [false, true] {
+            let state = login_state();
+            let id = session(&state.login_manager, &secret).await;
+            if session_lock {
+                for _ in 0..MAX_ELEVATION_FAILURES {
+                    state.login_manager.record_elevation_failure(&id).await;
+                }
+            } else {
+                let ip = IpAddr::from(PEER_IP);
+                state
+                    .rate_limiter
+                    .lock_for_test(ip, AuthBudget::Passphrase)
+                    .await;
+            }
+            let res = elevate(state, id, "pw").await;
+            assert_eq!(
+                res.status(),
+                StatusCode::TOO_MANY_REQUESTS,
+                "{session_lock}"
+            );
+            assert!(retry_after(&res) > 0, "{session_lock}");
+        }
+    }
+
+    #[tokio::test]
     async fn device_snapshot_reports_metadata_and_current() {
         let mgr = LoginManager::new(Some("pass"));
         let secret = binding(0x17);
