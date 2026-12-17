@@ -750,6 +750,25 @@ fn quoted(value: &str) -> String {
     )
 }
 
+/// The quoted `launch.env` map, or `None` when it is empty. The value is quoted
+/// as well as escaped: unquoted, one entry whose value holds `, KEY=` reads as
+/// two, and the approval prompt is the only place the user sees what they approve.
+pub fn launch_env_line(
+    launch: &aoe_plugin_api::agent_integration::AgentLaunchDeclaration,
+) -> Option<String> {
+    (!launch.env.is_empty()).then(|| {
+        format!(
+            "  launch environment: {}",
+            launch
+                .env
+                .iter()
+                .map(|(key, value)| format!("{}={value:?}", display_command(key)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })
+}
+
 /// Display every declaration without interpreting its contents as terminal control sequences.
 pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution) -> Vec<String> {
     let mut lines = vec![format!(
@@ -852,20 +871,7 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
                     .join(", ")
             ));
         }
-        if !launch.env.is_empty() {
-            // The value is quoted as well as escaped: unquoted, one entry whose
-            // value holds `, KEY=` reads as two, and this prompt is the only
-            // place the user sees what they are approving.
-            lines.push(format!(
-                "  launch environment: {}",
-                launch
-                    .env
-                    .iter()
-                    .map(|(key, value)| format!("{}={value:?}", display_command(key)))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-        }
+        lines.extend(launch_env_line(launch));
         if let Some(resume) = &launch.resume {
             let resume = match resume {
                 AgentResumeDeclaration::Flag { flag } => format!("flag {}", display_command(flag)),
@@ -4095,7 +4101,7 @@ api_version = 36
         assert!(lines.contains("\\u{202e}") && lines.contains("\\u{1b}"));
     }
 
-    /// #6062 applies `launch.env` at launch, so the prompt has to show that map.
+    /// A launch applies `launch.env`, so the prompt has to show that map.
     #[test]
     fn consent_lines_disclose_the_launch_environment() {
         use aoe_plugin_api::agent_integration::AgentLaunchDeclaration;

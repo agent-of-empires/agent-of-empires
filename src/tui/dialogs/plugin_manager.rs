@@ -22,7 +22,7 @@ use crate::plugin::install::{
 };
 use crate::plugin::update_check::UpdateStatus;
 use crate::tui::components::hint_buttons::ListMouse;
-use crate::tui::components::text::wrapped_line_count;
+use crate::tui::components::text::{wrapped_line_count, wrapped_line_count_with};
 use crate::tui::styles::Theme;
 
 /// An open update review popup. Every update shows its changelog; `consent` is
@@ -1999,7 +1999,15 @@ impl PluginManagerDialog {
             .border_style(Style::default().fg(theme.accent))
             .padding(Padding::horizontal(1));
         let text_width = block.inner(Rect { width, ..area }).width.max(1);
-        let body_rows = wrapped_rows_total(&body, text_width);
+        // The body keeps its spaces: trimming one at a wrap point would change
+        // a quoted value the user is approving.
+        let body_wrap = Wrap { trim: false };
+        let body_rows = u16::try_from(
+            body.iter()
+                .map(|line| wrapped_line_count_with(line, text_width, body_wrap))
+                .sum::<usize>(),
+        )
+        .unwrap_or(u16::MAX);
         // The footer is pinned in full but never starves the body.
         let footer_rows =
             wrapped_rows_total(&footer, text_width).min((area.height.saturating_sub(2) / 2).max(1));
@@ -2034,7 +2042,7 @@ impl PluginManagerDialog {
                 ..inner
             };
             let body = Paragraph::new(body)
-                .wrap(Wrap { trim: true })
+                .wrap(body_wrap)
                 .scroll((self.popup_scroll.get(), 0));
             f.render_widget(body, body_area);
         }

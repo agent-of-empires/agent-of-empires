@@ -308,6 +308,13 @@ fn disclose(
                 .as_deref()
                 .unwrap_or("No launch command declared"),
         );
+        if let Some(line) = integration
+            .launch
+            .as_ref()
+            .and_then(crate::plugin::agent_integration::launch_env_line)
+        {
+            println!("{line}");
+        }
     }
     println!("Only install plugins you trust. Workers and build steps are not contained by capability checks or OS sandboxing.");
 }
