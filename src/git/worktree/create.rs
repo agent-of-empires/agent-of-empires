@@ -599,7 +599,7 @@ pub(super) mod tests {
                 single_flight_fetch(slots, key("main"), || {
                     runs.fetch_add(1, Ordering::SeqCst);
                     started_tx.send(()).unwrap();
-                    release_rx.recv().unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
                     FetchOutcome::Ok
                 })
             });
