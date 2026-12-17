@@ -8,7 +8,8 @@
 //! same underlying state, so both views stay consistent; neither owns the
 //! other, which avoids an `AppState`/`PluginHost` reference cycle.
 
-use std::collections::{BTreeMap, HashMap};
+use indexmap::IndexMap;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use tokio::sync::RwLock;
@@ -100,7 +101,7 @@ struct MirroredFields {
     pending_turn_failure: Option<(u64, String, String, Option<String>)>,
     queued_prompts: Vec<crate::daemon::QueuedPromptEntry>,
     queued_prompt_next_seq: u64,
-    prompt_receipts: Option<BTreeMap<String, PromptReceipt>>,
+    prompt_receipts: Option<IndexMap<String, PromptReceipt>>,
     idle_dormant_since: Option<crate::time::Timestamp>,
     /// Mirrored as `disk || memory`: the flag only ever turns on.
     default_instructions_sent: bool,
@@ -251,6 +252,8 @@ impl Drop for PromptHandoffGuard<'_> {
     }
 }
 
+const PROMPT_RECEIPT_CAP: usize = 1_000;
+
 fn prompt_receipt_key(id: &str) -> String {
     use sha2::{Digest, Sha256};
     use std::fmt::Write;
@@ -261,6 +264,25 @@ fn prompt_receipt_key(id: &str) -> String {
         let _ = write!(key, "{byte:02x}");
     }
     key
+}
+
+fn evict_oldest_settled(receipts: &mut IndexMap<String, PromptReceipt>) {
+    let is_settled = |receipt: &PromptReceipt| {
+        matches!(receipt, PromptReceipt::Delivered | PromptReceipt::Cleared)
+    };
+    let settled = receipts.values().filter(|r| is_settled(r)).count();
+    let mut excess = settled.saturating_sub(PROMPT_RECEIPT_CAP);
+    if excess == 0 {
+        return;
+    }
+    receipts.retain(|_, receipt| {
+        if excess > 0 && is_settled(receipt) {
+            excess -= 1;
+            false
+        } else {
+            true
+        }
+    });
 }
 
 fn prompt_receipt(inst: &Instance, id: &str) -> Option<PromptReceipt> {
@@ -2854,18 +2876,23 @@ impl SessionService {
         let outcome = self
             .mutate_instance_persisted_with(id, false, |inst| {
                 let prior_queue = inst.queued_prompts.clone();
-                let receipts = inst.prompt_receipts.get_or_insert_with(BTreeMap::new);
-                let mut prior_receipts = Vec::with_capacity(ids.len());
+                let prior_receipts = inst.prompt_receipts.clone();
+                let receipts = inst.prompt_receipts.get_or_insert_with(IndexMap::new);
                 for id in ids {
                     let key = prompt_receipt_key(id);
-                    let previous = match receipt {
+                    match receipt {
                         // Clear may retire a held row, but cannot change an earlier outcome.
                         Some(PromptReceipt::Cleared) if receipts.contains_key(&key) => continue,
-                        Some(receipt) => receipts.insert(key.clone(), receipt),
-                        None => receipts.remove(&key),
-                    };
-                    prior_receipts.push((key, previous));
+                        Some(receipt) => {
+                            receipts.shift_remove(&key);
+                            receipts.insert(key, receipt);
+                        }
+                        None => {
+                            receipts.shift_remove(&key);
+                        }
+                    }
                 }
+                evict_oldest_settled(receipts);
                 if receipts.is_empty() {
                     inst.prompt_receipts = None;
                 }
@@ -2884,17 +2911,7 @@ impl SessionService {
                     });
                 }
                 let undo: Undo = Box::new(move |inst| {
-                    let receipts = inst.prompt_receipts.get_or_insert_with(BTreeMap::new);
-                    for (key, previous) in prior_receipts.into_iter().rev() {
-                        if let Some(previous) = previous {
-                            receipts.insert(key, previous);
-                        } else {
-                            receipts.remove(&key);
-                        }
-                    }
-                    if receipts.is_empty() {
-                        inst.prompt_receipts = None;
-                    }
+                    inst.prompt_receipts = prior_receipts;
                     inst.queued_prompts = prior_queue;
                 });
                 (removed, Some(undo))
@@ -8258,5 +8275,99 @@ blocked_markers = ["reached the concurrent session limit"]
             );
         }
         assert_eq!(std::fs::read_to_string(&calls).unwrap_or_default(), "");
+    }
+
+    async fn receipt_service(id: &str) -> Arc<crate::server::AppState> {
+        let row = structured_idle_row(id, "claude");
+        crate::server::test_support::build_native_test_app_state(vec![row]).await
+    }
+
+    fn receipt_keys(inst: &Instance) -> Vec<String> {
+        inst.prompt_receipts
+            .as_ref()
+            .map(|receipts| receipts.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn ids(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    fn numbered(range: std::ops::Range<usize>) -> Vec<String> {
+        range.map(|n| format!("id-{n}")).collect()
+    }
+
+    fn keys_of(ids: &[String]) -> Vec<String> {
+        ids.iter().map(|id| prompt_receipt_key(id)).collect()
+    }
+
+    async fn record(
+        service: &Arc<SessionService>,
+        id: &str,
+        prompt_ids: &[String],
+        receipt: Option<PromptReceipt>,
+    ) {
+        service
+            .persist_prompt_receipts(id, prompt_ids, receipt)
+            .await
+            .unwrap();
+    }
+
+    const UNKNOWN: Option<PromptReceipt> = Some(PromptReceipt::DeliveryUnknown);
+    const DELIVERED: Option<PromptReceipt> = Some(PromptReceipt::Delivered);
+
+    #[tokio::test]
+    async fn receipts_keep_the_newest_thousand_settled_and_never_evict_unconfirmed() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let state = receipt_service("receipt-cap").await;
+        let (service, id) = (&state.session_service, "receipt-cap");
+
+        record(service, id, &ids(&["stuck", "held"]), UNKNOWN).await;
+        record(service, id, &numbered(0..999), DELIVERED).await;
+        record(service, id, &ids(&["held"]), DELIVERED).await;
+        record(service, id, &ids(&["new-1", "new-2"]), DELIVERED).await;
+
+        let mut expected = ids(&["stuck"]);
+        expected.extend(numbered(2..999));
+        expected.extend(ids(&["held", "new-1", "new-2"]));
+        let stored = crate::session::Storage::new_unwatched("default")
+            .unwrap()
+            .load()
+            .unwrap();
+        assert_eq!(receipt_keys(&stored[0]), keys_of(&expected));
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_restores_evicted_receipts_in_order_with_the_queue_row() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let state = receipt_service("receipt-rollback").await;
+        let (service, id) = (&state.session_service, "receipt-rollback");
+        service
+            .enqueue_prompt(
+                id,
+                "held".into(),
+                "follow-up".into(),
+                vec![],
+                None,
+                QueueSender::default(),
+            )
+            .await
+            .unwrap();
+        record(service, id, &ids(&["held"]), UNKNOWN).await;
+        record(service, id, &numbered(0..1_000), DELIVERED).await;
+
+        let _fail = crate::server::test_support::fail_session_writes_for_test("default");
+        let settled = service
+            .persist_prompt_receipts(id, &ids(&["held"]), DELIVERED)
+            .await;
+
+        assert!(settled.is_err());
+        let mut expected = ids(&["held"]);
+        expected.extend(numbered(0..1_000));
+        let keys = receipt_keys(&service.instances.read().await[0]);
+        assert_eq!(keys, keys_of(&expected));
+        let rows = service.queued_prompts_snapshot(id).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "held");
     }
 }
