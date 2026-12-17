@@ -1566,6 +1566,20 @@ impl SessionService {
                     return Err(SendTurnError::AgentChanged);
                 }
                 // The next drain cuts the rows again against the worker's pin.
+                let pinned = match pinned {
+                    Some(execution) => Some(
+                        self.live_pin(
+                            id,
+                            crate::acp::supervisor::Classified {
+                                agent: receiving.clone(),
+                                execution,
+                            },
+                        )
+                        .await
+                        .execution,
+                    ),
+                    None => None,
+                };
                 if pinned.is_some_and(|pinned| pinned != cut.execution) {
                     tracing::info!(
                         target: "acp.queue",
@@ -3624,7 +3638,10 @@ impl SessionService {
             )
         };
         if let Some(pinned) = self.acp_supervisor.pinned(id).await {
-            return Some(pinned);
+            if text.is_some_and(|t| !crate::acp::agent_profiles::could_be_declared_alias(t)) {
+                return Some(pinned);
+            }
+            return Some(pinned.live(&source_profile, &project_path).await);
         }
         let agent = match self.acp_supervisor.worker_agent_key(id).await {
             Some(key)
@@ -3641,6 +3658,27 @@ impl SessionService {
             None => next,
         };
         Some(agent.classify(&source_profile, &project_path).await)
+    }
+
+    /// `pinned` under the session's configuration, as [`Self::agent_profile`] reads a pin.
+    async fn live_pin(
+        &self,
+        id: &str,
+        pinned: crate::acp::supervisor::Classified,
+    ) -> crate::acp::supervisor::Classified {
+        let config = {
+            let instances = self.instances.read().await;
+            instances.iter().find(|i| i.id == id).map(|inst| {
+                (
+                    inst.source_profile.clone(),
+                    std::path::PathBuf::from(&inst.project_path),
+                )
+            })
+        };
+        match config {
+            Some((profile, project_path)) => pinned.live(&profile, &project_path).await,
+            None => pinned,
+        }
     }
 
     /// The session's container is gone, so it waits for an explicit start or for the container
@@ -5208,6 +5246,40 @@ mod tests {
             ),
         )
         .unwrap();
+    }
+
+    /// A custom agent's configured reset alias reaches a running worker: the daemon drives that
+    /// reset itself, so the pin does not freeze it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_custom_agent_alias_configured_while_it_runs_resets() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let id = "bridge-runs";
+        let service = crate::server::test_support::build_test_app_state(vec![structured_idle_row(
+            id, "bridge",
+        )])
+        .session_service
+        .clone();
+        service
+            .acp_supervisor
+            .test_insert_worker_cmd_recording(id)
+            .await;
+        let _live = save_agent_record(id, "bridge", true);
+        let pin = crate::acp::agent_profiles::resolve("bridge")
+            .execution
+            .clone();
+        service.acp_supervisor.test_pin(id, "bridge", pin).await;
+        assert!(!service.is_solo_command(id, "/new").await);
+        declare_custom_reset("/new");
+        assert!(service.is_solo_command(id, "/new").await);
+        let classified = service.agent_profile(id, Some("/new")).await.unwrap();
+        assert!(classified.execution.drives_reset("/new"));
+        let executed = service
+            .acp_supervisor
+            .execution_for_session(id, "/new")
+            .await;
+        assert!(executed.drives_reset("/new"));
+        crate::process::worker_registry::delete(id).ok();
     }
 
     fn persisted_queue_service(row: Instance) -> Arc<SessionService> {

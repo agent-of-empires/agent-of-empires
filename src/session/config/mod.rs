@@ -2534,12 +2534,19 @@ impl SessionConfig {
         &self,
         agent: &str,
     ) -> Option<&'static crate::acp::agent_profiles::AgentProfile> {
-        if crate::acp::agent_profiles::is_builtin(agent) {
+        if !self.runs_own_acp_cmd(agent) {
             return None;
         }
-        let cmd = self.agent_acp_cmd.get(agent)?;
-        crate::acp::AgentSpec::from_acp_cmd(agent, cmd).ok()?;
         crate::acp::agent_profiles::alias_profile(self.agent_clear_alias.get(agent)?)
+    }
+
+    /// `agent` is a custom agent launched through its own valid `agent_acp_cmd`.
+    pub fn runs_own_acp_cmd(&self, agent: &str) -> bool {
+        !crate::acp::agent_profiles::is_builtin(agent)
+            && self
+                .agent_acp_cmd
+                .get(agent)
+                .is_some_and(|cmd| crate::acp::AgentSpec::from_acp_cmd(agent, cmd).is_ok())
     }
 
     /// Log warnings for misconfigured custom agent entries.

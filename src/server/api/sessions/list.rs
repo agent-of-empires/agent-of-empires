@@ -242,11 +242,21 @@ pub(crate) async fn project_sessions(
                     )
                 }
             };
-            // A live worker executes what it was pinned with.
+            // A live worker executes what it was pinned with, under a custom agent's live alias.
             let profile = match pinned_executions.get(&inst.id) {
-                Some(execution) => {
+                Some(pin) => {
                     let mut pinned = (*profile).clone();
-                    pinned.execution = execution.clone();
+                    pinned.execution = if crate::acp::agent_profiles::is_builtin(&pin.agent) {
+                        pin.execution.clone()
+                    } else {
+                        let (session_cfg, _) = session_cfg_cache
+                            .profile_config(&inst.source_profile, &inst.project_path);
+                        crate::acp::agent_profiles::live_execution(
+                            pin.execution.clone(),
+                            session_cfg,
+                            &pin.agent,
+                        )
+                    };
                     std::sync::Arc::new(pinned)
                 }
                 None => profile,
