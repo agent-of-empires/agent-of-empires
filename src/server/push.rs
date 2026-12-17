@@ -1428,24 +1428,20 @@ pub struct StatusQuery {
 pub async fn get_status(
     State(state): State<Arc<AppState>>,
     auth: Option<Extension<AuthenticatedTokenHash>>,
-    headers: HeaderMap,
+    device: Option<Extension<super::auth::AuthenticatedDeviceClient>>,
     axum::extract::Query(query): axum::extract::Query<StatusQuery>,
 ) -> Json<serde_json::Value> {
     let Some(push) = state.push.as_ref() else {
         return Json(serde_json::json!({ "enabled": state.push_enabled }));
     };
     let owner = auth.map(|a| a.0 .0);
-    if let (Some(endpoint), Some(owner), Some(secret)) = (
+    let client = device.map(|Extension(device)| device.0);
+    if let (Some(endpoint), Some(owner), Some(client)) = (
         query.endpoint.as_deref().filter(|e| !e.is_empty()),
         owner.filter(|_| !state.read_only),
-        headers
-            .get("x-aoe-device-binding")
-            .and_then(|value| value.to_str().ok()),
+        client,
     ) {
-        let _ = push
-            .store
-            .bind_client(endpoint, &owner, sha256_token(secret))
-            .await;
+        let _ = push.store.bind_client(endpoint, &owner, client).await;
     }
     let mut body = serde_json::json!({
         "enabled": state.push_enabled,
@@ -1495,6 +1491,7 @@ pub async fn subscribe(
     State(state): State<Arc<AppState>>,
     peer: super::peer::ConnectionPeer,
     auth: Option<Extension<AuthenticatedTokenHash>>,
+    device: Option<Extension<super::auth::AuthenticatedDeviceClient>>,
     headers: HeaderMap,
     body: Result<Json<SubscribeBody>, axum::extract::rejection::JsonRejection>,
 ) -> Result<StatusCode, axum::response::Response> {
@@ -1544,11 +1541,7 @@ pub async fn subscribe(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let client = headers
-        .get("x-aoe-device-binding")
-        .and_then(|value| value.to_str().ok())
-        .map(sha256_token)
-        .unwrap_or(auth.0);
+    let client = device.map(|Extension(device)| device.0).unwrap_or(auth.0);
 
     let externally_secure = state.ingress(peer, &headers).externally_secure;
     let origin = extract_request_origin(&headers, externally_secure).unwrap_or_default();
