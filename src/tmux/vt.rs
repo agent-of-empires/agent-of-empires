@@ -2805,9 +2805,8 @@ impl VtChannel {
             %target,
             cols,
             rows,
-            flags,
             pid = std::process::id(),
-            "vt channel armed (pipe-pane <-> vt100 grid)"
+            "vt output channel armed"
         );
 
         Ok(Self {

@@ -510,6 +510,7 @@ fn retry_pending_resync(
 /// `send-keys -H` delivered those verbatim and tmux never translated them,
 /// so arrows misfired in vim-like apps. Modified forms (`CSI 1;5A`) are left
 /// alone: they carry no mode-dependent encoding.
+#[cfg(any(unix, test))]
 fn translate_cursor_keys(bytes: &[u8], app_cursor: bool) -> std::borrow::Cow<'_, [u8]> {
     if !app_cursor || !bytes.contains(&0x1b) {
         return std::borrow::Cow::Borrowed(bytes);

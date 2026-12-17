@@ -2208,6 +2208,11 @@ impl Session {
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Result<()> {
         let (target, mut condition) = Self::input_scope(receipt)?;
+        // A key consumed by a tmux mode or copied to sibling panes is not a receipt-bound write.
+        if verb == "send-keys" {
+            let exclusive = "#{&&:#{==:#{pane_in_mode},0},#{==:#{synchronize-panes},0}}";
+            condition = format!("#{{&&:{condition},{exclusive}}}");
+        }
         let mut effect = format!("{verb} -t {}", InputPane::word(&target));
         for arg in args {
             effect.push(' ');
@@ -5803,6 +5808,47 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn guarded_input_refuses_tmux_modes_that_do_not_write_only_to_the_receipt() -> Result<()> {
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let guard = TmuxTestSession::new("aoe_test_native_input_modes");
+        let session = Session::from_name(guard.name());
+        let reader = r#"sh -c 'stty -echo; printf "reader-ready\n"; IFS= read -r line; printf "received:<%s>\n" "$line"; exec sleep 30'"#;
+        session.create("/tmp", Some(reader), "default")?;
+        let pane = only_pane_id(guard.name());
+        let command = |args: &[&str]| -> Result<()> {
+            let output = crate::tmux::tmux_command().args(args).output()?;
+            anyhow::ensure!(output.status.success(), "{:?}", output.stderr);
+            Ok(())
+        };
+        command(&["split-window", "-t", &pane, "-d", reader])?;
+        wait_for_text(&session, "reader-ready", "raw reader", |s| {
+            s.capture_pane(20)
+        });
+        let receipt = session.observe_input_pane(&pane)?;
+
+        command(&["set-window-option", "-t", &pane, "synchronize-panes", "on"])?;
+        assert!(Session::send_observed_input_bytes(&receipt, b"wrong-pane")
+            .unwrap_err()
+            .is::<InputTargetChanged>());
+        command(&["set-window-option", "-t", &pane, "synchronize-panes", "off"])?;
+        command(&["copy-mode", "-t", &pane])?;
+        assert!(Session::send_observed_input_bytes(&receipt, b"wrong-mode")
+            .unwrap_err()
+            .is::<InputTargetChanged>());
+        command(&["send-keys", "-t", &pane, "-X", "cancel"])?;
+
+        Session::send_observed_input_bytes(&receipt, b"fresh\r")?;
+        wait_for_text(&session, "received:<fresh>", "guarded receiver", |s| {
+            s.capture_pane(20)
+        });
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn guarded_input_uses_the_admitted_session_for_a_linked_pane() -> Result<()> {
         if !tmux_available() {
             crate::test_require::skip_or_fail("tmux not available");
@@ -5861,9 +5907,9 @@ mod tests {
         let guard = TmuxTestSession::new("aoe_test_native_chunk_authority");
         let session = Session::from_name(guard.name());
         session.create("/tmp", Some(&format!(
-            "stty raw -echo; printf 'wire-ready'; head -c {} > '{}'; printf 'wire-done'; exec sleep 30",
+            "stty raw -echo; printf 'wire-ready'; head -c {} > {}; printf 'wire-done'; exec sleep 30",
             MAX_RAW_BYTES_PER_SEND + 1,
-            sink.display()
+            crate::session::environment::shell_escape(&sink.to_string_lossy())
         )), "default")?;
         wait_for_text(&session, "wire-ready", "raw reader", |s| s.capture_pane(20));
         let receipt = session.observe_input_pane(&only_pane_id(guard.name()))?;
@@ -5932,7 +5978,7 @@ mod tests {
         let session = Session::from_name(guard.name());
         let command = format!(
             "stty raw -echo; printf 'wire-ready\\n'; head -c 4098 > {}; printf 'wire-done\\n'; exec sleep 30",
-            file.display()
+            crate::session::environment::shell_escape(&file.to_string_lossy())
         );
         session.create("/tmp", Some(&command), "default")?;
         let pane = only_pane_id(guard.name());
