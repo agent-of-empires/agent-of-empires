@@ -718,7 +718,7 @@ fn restore_refusal(error: DaemonClientError) -> anyhow::Error {
 
 async fn start_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     use crate::acp::client::{daemon_manager::require_config_daemon, HttpClient};
-    use crate::daemon::{StartSessionBody, TerminalSize};
+    use crate::daemon::{StartSessionBody, TerminalSize, TerminalStartOutcome};
 
     anyhow::ensure!(
         !matches!(
@@ -730,6 +730,7 @@ async fn start_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     let endpoint = require_config_daemon()
         .await
         .map_err(|error| sanitize_start_error(error.into()))?;
+    let local = endpoint.unix_path().is_some();
     let client = HttpClient::new(endpoint).map_err(|error| sanitize_start_error(error.into()))?;
     let daemon = client
         .daemon_client()
@@ -742,19 +743,33 @@ async fn start_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     bail_if_structured(row.view == crate::daemon::View::Structured, "start")?;
     anyhow::ensure!(
         info.cli_terminal_start,
-        "Daemon does not support CLI Terminal start; upgrade the Daemon"
+        "Daemon does not support CLI Terminal start; upgrade it if needed, then run `aoe serve --restart` on the Daemon host, or restart its foreground process or service"
     );
+    if local {
+        verify_terminal_socket(info.tmux_socket.as_deref(), "started")?;
+    }
     let size = crate::terminal::get_size().and_then(|(cols, rows)| {
         Some(TerminalSize {
             cols: std::num::NonZeroU16::new(cols)?,
             rows: std::num::NonZeroU16::new(rows)?,
         })
     });
-    daemon
+    let receipt = daemon
         .start_terminal_session(&row.id, StartSessionBody { size }, row.profile, &info.epoch)
         .await
         .map_err(|error| start_refusal(error, &row.id))?;
-    println!("✓ Started session: {}", super::terminal_text(&row.title));
+    let title = super::terminal_text(&row.title);
+    match receipt.outcome {
+        TerminalStartOutcome::AlreadyReady | TerminalStartOutcome::Resumed => {
+            println!("✓ Started session: {title}");
+        }
+        TerminalStartOutcome::Fresh => println!("✓ Started session: {title} (new conversation)"),
+        TerminalStartOutcome::FreshAfterFailedResume => {
+            println!(
+                "✓ Started session: {title} (new conversation after a previous resume failure)"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -768,6 +783,25 @@ fn start_refusal(error: DaemonClientError, id: &str) -> anyhow::Error {
             code: Some(ApiErrorCode::StaleTarget),
             ..
         } => anyhow::anyhow!("The selected Terminal session changed; nothing was started"),
+        DaemonClientError::Status {
+            code: Some(ApiErrorCode::BeforeStartHookFailed),
+            ..
+        } => refusal(error),
+        DaemonClientError::Status {
+            code: Some(ApiErrorCode::StartFailed | ApiErrorCode::SandboxLoginRequired),
+            ref body,
+            ..
+        } => {
+            #[derive(serde::Deserialize)]
+            struct Message {
+                message: String,
+            }
+            if let Ok(Message { message }) = serde_json::from_str(body) {
+                anyhow::anyhow!("{}", super::terminal_text(&message))
+            } else {
+                refusal(error)
+            }
+        }
         DaemonClientError::Status { status, .. }
             if status.is_server_error()
                 || status.is_redirection()
@@ -779,6 +813,8 @@ fn start_refusal(error: DaemonClientError, id: &str) -> anyhow::Error {
         | DaemonClientError::UnixTransport
         | DaemonClientError::Timeout
         | DaemonClientError::InvalidMutationReceipt
+        | DaemonClientError::AuthenticatedDecode
+        | DaemonClientError::Decode(_)
         | DaemonClientError::ResponseTooLarge { .. } => unknown_start_outcome(error, id),
         error => refusal(error),
     }
@@ -1095,23 +1131,7 @@ async fn stop_session(profile: &str, args: SessionIdArgs) -> Result<()> {
         "Daemon does not support CLI Terminal stop; upgrade the Daemon"
     );
     if local {
-        let socket = info
-            .tmux_socket
-            .as_deref()
-            .context("The Daemon's tmux socket is unknown")?;
-        let expected = std::path::Path::new(socket);
-        let matches = crate::tmux::native_socket_locator().is_some_and(|local| {
-            local == expected
-                || local.canonicalize().is_ok_and(|local| {
-                    expected
-                        .canonicalize()
-                        .is_ok_and(|expected| local == expected)
-                })
-        });
-        anyhow::ensure!(
-            matches,
-            "The CLI and Daemon use different tmux sockets or the CLI socket could not be verified; nothing was stopped"
-        );
+        verify_terminal_socket(info.tmux_socket.as_deref(), "stopped")?;
     }
     let result = daemon
         .stop_terminal_session(
@@ -1141,6 +1161,23 @@ async fn stop_session(profile: &str, args: SessionIdArgs) -> Result<()> {
         }
         StopTerminalOutcome::Stopped => println!("✓ Stopped session: {}", row.title),
     }
+    Ok(())
+}
+
+fn verify_terminal_socket(socket: Option<&str>, action: &str) -> Result<()> {
+    let expected = std::path::Path::new(socket.context("The Daemon's tmux socket is unknown")?);
+    let matches = crate::tmux::native_socket_locator().is_some_and(|local| {
+        local == expected
+            || local.canonicalize().is_ok_and(|local| {
+                expected
+                    .canonicalize()
+                    .is_ok_and(|expected| local == expected)
+            })
+    });
+    anyhow::ensure!(
+        matches,
+        "The CLI and Daemon use different tmux sockets or the CLI socket could not be verified; nothing was {action}"
+    );
     Ok(())
 }
 

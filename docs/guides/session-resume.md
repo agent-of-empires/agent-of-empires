@@ -142,7 +142,7 @@ AoE reports this fresh result only after the new association, or the cleared ass
 
 To retry the original conversation through the restart cascade, first restore its original configuration and store, then run `aoe session set-session-id <session> <native-id>`, using `--store` with the exact store or transcript where required. That assertion clears the failure marker. An intentional configured-fresh restart remains available; use the empty-ID command below for a one-shot fresh conversation.
 
-Direct `aoe session start` keeps its separate policy: it may retry a previously failed ID when native execution and target validation succeed. It performs that shared preflight before replacing an ordinary dead pane, but does not run the cascade's final resume probe. A successful start therefore does not prove that the native conversation loaded.
+`aoe session start` reuses a ready Terminal pane without relaunching it. When it launches a pane, it uses the restart resume policy and runs the final resume probe. Under `Default`, a matching failure marker or `auto_resume_on_restart = false` selects a new conversation, which Start reports. To retry the original conversation, restore its execution context and assert its ID with `set-session-id` as described above before running Start.
 
 If AoE cannot prove that a switch to Terminal launched its own pane, it leaves the switch pending and preserves the existing pane and conversation.
 

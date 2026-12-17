@@ -942,6 +942,15 @@ pub struct StartSessionRequest {
     pub expected_terminal_profile: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalStartOutcome {
+    AlreadyReady,
+    Resumed,
+    Fresh,
+    FreshAfterFailedResume,
+}
+
 /// Explicit relaunch; omitted launch settings preserve the authoritative values.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

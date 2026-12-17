@@ -2080,6 +2080,7 @@ async fn lifecycle_requests_reject_a_peer_reservation_without_acknowledging_it(
                 State(state.clone()),
                 Path(id.clone()),
                 HeaderMap::new(),
+                None,
                 Ok(None),
             )
             .await
@@ -2631,6 +2632,80 @@ async fn terminal_start_fixture(
     Ok((state, storage))
 }
 
+async fn start_response_json(response: axum::response::Response) -> serde_json::Value {
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn guarded_start_only_shares_launch_failure_details_with_the_local_owner(
+) -> anyhow::Result<()> {
+    if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return Ok(());
+    }
+    let home = crate::session::test_support::isolate_app_dir();
+    let missing = home.path().join("private-missing-workdir");
+    let mut row = Instance::new("known start failure", missing.to_str().unwrap());
+    row.source_profile = "receipt".into();
+    row.command = "sleep 60".into();
+    row.status = Status::Stopped;
+    let id = row.id.clone();
+    let (state, storage) = terminal_start_fixture(row).await?;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        crate::daemon::RUNTIME_EPOCH_HEADER,
+        state
+            .runtime
+            .snapshot(&state)
+            .await?
+            .value
+            .cursor
+            .epoch
+            .parse()?,
+    );
+    use crate::server::principal::Principal;
+    for (principal, local) in [
+        (Principal::LocalPeer { uid: 1000 }, true),
+        (Principal::TokenHolder, false),
+    ] {
+        let response = assert_response_status(
+            start_session(
+                State(state.clone()),
+                Path(id.clone()),
+                headers.clone(),
+                Some(axum::Extension(principal)),
+                Ok(Some(Json(crate::daemon::StartSessionRequest {
+                    expected_terminal_profile: Some("receipt".into()),
+                    ..Default::default()
+                }))),
+            )
+            .await
+            .into_response(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "launch without its working directory",
+        )
+        .await;
+        assert_eq!(
+            response.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "start_failed"
+        );
+        let body = start_response_json(response).await;
+        let message = body["message"].as_str().unwrap();
+        assert_eq!(
+            message.contains("private-missing-workdir"),
+            local,
+            "{message}"
+        );
+        assert!(crate::tmux::unique_agent_session_name(&id)?.is_none());
+        assert!(storage.load()?[0].lifecycle_reservation.is_none());
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial]
@@ -2732,12 +2807,28 @@ async fn terminal_start_repairs_stale_running_status_and_reuses_the_pane() -> an
     settle_server();
     assert!(crate::tmux::unique_agent_session_name(&id)?.is_none());
 
-    assert_response_status(
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        crate::daemon::RUNTIME_EPOCH_HEADER,
+        state
+            .runtime
+            .snapshot(&state)
+            .await?
+            .value
+            .cursor
+            .epoch
+            .parse()?,
+    );
+    let response = assert_response_status(
         start_session(
             State(state.clone()),
             Path(id.clone()),
-            HeaderMap::new(),
-            Ok(None),
+            headers,
+            None,
+            Ok(Some(Json(crate::daemon::StartSessionRequest {
+                expected_terminal_profile: Some("receipt".into()),
+                ..Default::default()
+            }))),
         )
         .await
         .into_response(),
@@ -2745,6 +2836,7 @@ async fn terminal_start_repairs_stale_running_status_and_reuses_the_pane() -> an
         "start with a stale Running row",
     )
     .await;
+    assert_eq!(start_response_json(response).await["outcome"], "fresh");
     assert_eq!(
         crate::tmux::unique_agent_session_name(&id)?.as_deref(),
         Some(pane.name()),
@@ -2757,7 +2849,7 @@ async fn terminal_start_repairs_stale_running_status_and_reuses_the_pane() -> an
 
     let no_write = storage.fail_writes_for_test();
     assert_response_status(
-        start_session(State(state), Path(id), HeaderMap::new(), Ok(None))
+        start_session(State(state), Path(id), HeaderMap::new(), None, Ok(None))
             .await
             .into_response(),
         StatusCode::OK,
@@ -2817,6 +2909,7 @@ async fn terminal_start_refuses_an_unproven_agent_pane_without_effect() -> anyho
             State(state.clone()),
             Path(id.clone()),
             HeaderMap::new(),
+            None,
             Ok(None),
         )
         .await
@@ -2852,7 +2945,7 @@ async fn terminal_start_refuses_an_unproven_agent_pane_without_effect() -> anyho
     assert_eq!(pane_field(&pane_id, "#{pane_index}"), "1");
     let identity = pane_field(&pane_id, "#{pane_id}:#{pane_pid}");
     let response = assert_response_status(
-        start_session(State(state), Path(id), HeaderMap::new(), Ok(None))
+        start_session(State(state), Path(id), HeaderMap::new(), None, Ok(None))
             .await
             .into_response(),
         StatusCode::CONFLICT,
@@ -2905,7 +2998,7 @@ async fn terminal_start_shares_the_launch_reservation_with_start_and_restart() -
                 if restart {
                     restart_session(State(state), Path(id), Ok(None)).await
                 } else {
-                    start_session(State(state), Path(id), HeaderMap::new(), Ok(None))
+                    start_session(State(state), Path(id), HeaderMap::new(), None, Ok(None))
                         .await
                         .into_response()
                 }
@@ -2982,11 +3075,13 @@ async fn running_restart_respawns_while_start_remains_idempotent() -> anyhow::Re
         State(state.clone()),
         Path(id.clone()),
         HeaderMap::new(),
+        None,
         Ok(None),
     )
     .await
     .into_response();
     assert_eq!(started.status(), StatusCode::OK);
+    assert!(start_response_json(started).await.get("outcome").is_none());
     assert_eq!(pane_field(&name, "#{pane_pid}"), original_pid);
     assert_eq!(
         storage
@@ -3038,6 +3133,7 @@ async fn running_restart_respawns_while_start_remains_idempotent() -> anyhow::Re
         State(state.clone()),
         Path(id.clone()),
         headers,
+        None,
         Ok(Some(Json(crate::daemon::StartSessionRequest {
             expected_terminal_profile: Some("receipt".into()),
             ..Default::default()
@@ -3046,6 +3142,10 @@ async fn running_restart_respawns_while_start_remains_idempotent() -> anyhow::Re
     .await
     .into_response();
     assert_eq!(guarded.status(), StatusCode::OK);
+    assert_eq!(
+        start_response_json(guarded).await["outcome"],
+        "already_ready"
+    );
     assert_eq!(pane_field(&name, "#{pane_pid}"), respawned_pid);
     let published = state.runtime.snapshot(&state).await?;
     let published = published
@@ -3090,6 +3190,7 @@ async fn archived_session_cannot_be_started_or_ensured() -> anyhow::Result<()> {
         State(state.clone()),
         Path(id.clone()),
         HeaderMap::new(),
+        None,
         Ok(None),
     )
     .await
@@ -3146,6 +3247,7 @@ async fn structured_stop_start_receipts_include_the_committed_peer_bundle() -> a
                 State(state.clone()),
                 Path(id.clone()),
                 HeaderMap::new(),
+                None,
                 Ok(None),
             )
             .await
@@ -9859,6 +9961,7 @@ async fn start_session_notifies_plugins() {
         State(std::sync::Arc::clone(&state)),
         Path(id),
         HeaderMap::new(),
+        None,
         Ok(None),
     )
     .await;
@@ -10699,6 +10802,7 @@ async fn start_paths_refuse_archived_and_trashed_sessions() {
                     State(state.clone()),
                     Path(id.clone()),
                     HeaderMap::new(),
+                    None,
                     Ok(None),
                 )
                 .await
@@ -10779,12 +10883,21 @@ async fn sandbox_login_gate_tmux_start_ensure_and_send_are_409() {
         let session = inst.tmux_session().unwrap();
         let state = crate::server::test_support::build_test_app_state(vec![inst]);
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            crate::daemon::RUNTIME_EPOCH_HEADER,
+            "test-epoch".parse().unwrap(),
+        );
         let response = match which {
             "start" => start_session(
                 State(state.clone()),
                 Path(id.clone()),
-                HeaderMap::new(),
-                Ok(None),
+                headers,
+                None,
+                Ok(Some(Json(crate::daemon::StartSessionRequest {
+                    expected_terminal_profile: Some("default".into()),
+                    ..Default::default()
+                }))),
             )
             .await
             .into_response(),
@@ -10806,6 +10919,12 @@ async fn sandbox_login_gate_tmux_start_ensure_and_send_are_409() {
         let spawned = session.exists();
         let _ = session.kill();
         assert_eq!(response.status(), StatusCode::CONFLICT, "{which}");
+        if which == "start" {
+            assert_eq!(
+                response.headers()[crate::daemon::ERROR_CODE_HEADER],
+                "sandbox_login_required"
+            );
+        }
         let body: serde_json::Value =
             serde_json::from_slice(&to_bytes(response.into_body(), 1024).await.unwrap()).unwrap();
         assert_eq!(
@@ -10862,6 +10981,7 @@ async fn structured_start_and_prompt_wake_recheck_the_stored_row() {
                     State(state.clone()),
                     Path(id.clone()),
                     HeaderMap::new(),
+                    None,
                     Ok(None),
                 )
                 .await
@@ -10951,6 +11071,7 @@ async fn start_rechecks_the_stored_row() {
             State(state.clone()),
             Path(id.clone()),
             HeaderMap::new(),
+            None,
             Ok(None),
         )
         .await

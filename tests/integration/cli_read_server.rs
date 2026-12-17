@@ -265,6 +265,7 @@ async fn a_served_read_still_runs_the_shared_preflight() {
 
 struct CliRun {
     exit: i32,
+    stdout: String,
     stderr: String,
 }
 
@@ -290,6 +291,7 @@ fn run_cli(
         .expect("the aoe binary runs");
     CliRun {
         exit: output.status.code().expect("normal child exit"),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     }
 }
@@ -317,7 +319,7 @@ async fn terminal_start_checks_capability_and_never_replays_a_lost_receipt() -> 
     let decoy = br#"[{"id":"local-decoy","title":"Shared"}]"#;
     std::fs::write(&local, decoy)?;
     for (old, view, outcome, expected, posts) in [
-        (true, "terminal", "ok", "upgrade the Daemon", 0),
+        (true, "terminal", "ok", "aoe serve --restart", 0),
         (false, "structured", "ok", "cannot `aoe session start`", 0),
         (false, "terminal", "lost", "Start outcome unconfirmed", 1),
         (
@@ -334,7 +336,30 @@ async fn terminal_start_checks_capability_and_never_replays_a_lost_receipt() -> 
             "session is in trash",
             1,
         ),
+        (false, "terminal", "start_failed", "Session start failed", 1),
+        (
+            false,
+            "terminal",
+            "sandbox_login_required",
+            "aoe sandbox login",
+            1,
+        ),
+        (
+            false,
+            "terminal",
+            "before_start_hook_failed",
+            "host_hooks.before_start",
+            1,
+        ),
+        (
+            false,
+            "terminal",
+            "malformed",
+            "Start outcome unconfirmed",
+            1,
+        ),
         (false, "terminal", "ok", "", 1),
+        (false, "terminal", "fresh_after_failed_resume", "", 1),
     ] {
         let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
         let requests = captured.clone();
@@ -381,13 +406,22 @@ async fn terminal_start_checks_capability_and_never_replays_a_lost_receipt() -> 
                             Err::<Bytes, _>(std::io::Error::other("lost response"))
                         }))
                     }
-                    "ok" => {
+                    "ok" | "fresh_after_failed_resume" | "malformed" => {
                         response = response.header(RUNTIME_EPOCH_HEADER, "epoch")
                             .header(RUNTIME_REVISION_HEADER, "2");
-                        Body::empty()
+                        match outcome {
+                            "malformed" => Body::from("{}"),
+                            "ok" => Body::from(r#"{"outcome":"already_ready"}"#),
+                            code => Body::from(json!({ "outcome": code }).to_string()),
+                        }
                     }
                     code => {
-                        response = response.status(StatusCode::CONFLICT)
+                        let status = match code {
+                            "start_failed" => StatusCode::INTERNAL_SERVER_ERROR,
+                            "before_start_hook_failed" => StatusCode::BAD_GATEWAY,
+                            _ => StatusCode::CONFLICT,
+                        };
+                        response = response.status(status)
                             .header(agent_of_empires::daemon::ERROR_CODE_HEADER, code);
                         Body::empty()
                     }
@@ -411,6 +445,21 @@ async fn terminal_start_checks_capability_and_never_replays_a_lost_receipt() -> 
         task.abort();
         assert_eq!(result.exit == 0, expected.is_empty(), "{}", result.stderr);
         assert!(result.stderr.contains(expected), "{}", result.stderr);
+        if matches!(
+            outcome,
+            "start_failed" | "sandbox_login_required" | "before_start_hook_failed"
+        ) {
+            assert!(
+                !result.stderr.contains("outcome unconfirmed"),
+                "{}",
+                result.stderr
+            );
+        }
+        if outcome == "fresh_after_failed_resume" {
+            assert!(result
+                .stdout
+                .contains("new conversation after a previous resume failure"));
+        }
         let requests = captured.lock().unwrap();
         assert_eq!(requests.len(), posts, "{outcome}: {}", result.stderr);
         if let Some((id, epoch, body)) = requests.first() {

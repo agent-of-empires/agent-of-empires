@@ -1449,13 +1449,18 @@ fn cli_terminal_stop_never_falls_back_and_uses_the_selected_profile() {
 
     let default_path = app_dir_in(h.home_path()).join("profiles/default/sessions.json");
     let before = std::fs::read(&default_path).unwrap();
-    let mismatch = h
-        .cli_command(&["session", "stop", &default_id])
-        .env("AOE_TMUX_SOCKET", h.home_path().join("unrelated.sock"))
-        .output()
-        .unwrap();
-    assert_eq!(mismatch.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("different tmux sockets"));
+    for verb in ["start", "stop"] {
+        let mismatch = h
+            .cli_command(&["session", verb, &default_id])
+            .env("AOE_TMUX_SOCKET", h.home_path().join("unrelated.sock"))
+            .output()
+            .unwrap();
+        assert_eq!(mismatch.status.code(), Some(1), "{verb}");
+        assert!(
+            String::from_utf8_lossy(&mismatch.stderr).contains("different tmux sockets"),
+            "{verb}"
+        );
+    }
     assert_eq!(std::fs::read(&default_path).unwrap(), before);
     assert!(h.tmux_has_session(&other));
 }

@@ -2338,6 +2338,7 @@ mod tests {
                 State(Arc::clone(&state)),
                 Path(id.to_string()),
                 axum::http::HeaderMap::new(),
+                None,
                 Ok(None),
             )
             .await

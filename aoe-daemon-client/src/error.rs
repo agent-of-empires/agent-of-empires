@@ -44,6 +44,8 @@ pub enum ApiErrorCode {
     LaunchIndeterminate,
     ManagedResumeRefused(ManagedResumeCause),
     StartFailed,
+    SandboxLoginRequired,
+    BeforeStartHookFailed,
     SandboxMigrationDeferred,
     SandboxMigrationFailed,
     PurgeFailed,
@@ -163,6 +165,8 @@ impl ApiErrorCode {
             Self::WorkerNotReady => "worker_not_ready",
             Self::LaunchIndeterminate => "launch_indeterminate",
             Self::ManagedResumeRefused(_) => "managed_resume_refused",
+            Self::SandboxLoginRequired => "sandbox_login_required",
+            Self::BeforeStartHookFailed => "before_start_hook_failed",
             Self::NoRevive => "no_revive",
             Self::CreationTrustChanged => "creation_trust_changed",
             Self::CreationCancelled => "creation_cancelled",
@@ -280,6 +284,7 @@ impl ApiErrorCode {
             | Self::HostOnlyAgentWorkerStopped
             | Self::ModelPinned
             | Self::PullReplaced
+            | Self::SandboxLoginRequired
             | Self::WorktreeRestoreFailed => StatusCode::CONFLICT,
             Self::PendingTargetGone => StatusCode::NOT_FOUND,
             Self::ProviderPluginInactive | Self::ProviderCallUndeclared => StatusCode::NOT_FOUND,
@@ -320,6 +325,7 @@ impl ApiErrorCode {
             | Self::PluginReservedNamespace
             | Self::PluginVersionUnpinned
             | Self::PluginTreeHashMismatch
+            | Self::BeforeStartHookFailed
             | Self::McpAuthFailed => StatusCode::BAD_GATEWAY,
             Self::SmartRenameTimeout => StatusCode::GATEWAY_TIMEOUT,
             Self::StartFailed | Self::SandboxMigrationFailed | Self::QueueClearNotSaved => {
@@ -400,6 +406,8 @@ impl ApiErrorCode {
             b"creation_trust_changed" => Self::CreationTrustChanged,
             b"creation_cancelled" => Self::CreationCancelled,
             b"start_failed" => Self::StartFailed,
+            b"sandbox_login_required" => Self::SandboxLoginRequired,
+            b"before_start_hook_failed" => Self::BeforeStartHookFailed,
             b"sandbox_migration_deferred" => Self::SandboxMigrationDeferred,
             b"sandbox_migration_failed" => Self::SandboxMigrationFailed,
             b"purge_failed" => Self::PurgeFailed,
@@ -1192,6 +1200,8 @@ mod tests {
             ProfileMismatch,
             PendingTargetGone,
             StartFailed,
+            SandboxLoginRequired,
+            BeforeStartHookFailed,
             SandboxMigrationDeferred,
             SandboxMigrationFailed,
             PurgeFailed,

@@ -2558,6 +2558,7 @@ pub async fn start_session(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     headers: HeaderMap,
+    principal: Option<axum::Extension<crate::server::principal::Principal>>,
     body: Result<
         Option<Json<crate::daemon::StartSessionRequest>>,
         axum::extract::rejection::JsonRejection,
@@ -2573,10 +2574,18 @@ pub async fn start_session(
             "An epoch is required for guarded Terminal start",
         );
     }
-    let mut expected_terminal_profile = None;
+    let mut guarded_start = None;
     let body = body.map(|body| {
         body.map(|Json(request)| {
-            expected_terminal_profile = request.expected_terminal_profile;
+            guarded_start = request
+                .expected_terminal_profile
+                .map(|profile| GuardedStart {
+                    profile,
+                    local_owner: crate::server::principal::authorize(
+                        principal.as_deref(),
+                        crate::server::principal::Capability::OwnerDiagnostics,
+                    ),
+                });
             Json(request.start)
         })
     });
@@ -2584,7 +2593,7 @@ pub async fn start_session(
         state,
         id,
         body,
-        expected_terminal_profile,
+        guarded_start,
         AgentPreparation::Start,
         None,
         None,
@@ -3927,6 +3936,11 @@ fn check_terminal_start_target(
     Ok(())
 }
 
+struct GuardedStart {
+    profile: String,
+    local_owner: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn prepare_agent_session_inner(
     state: Arc<AppState>,
@@ -3935,13 +3949,18 @@ async fn prepare_agent_session_inner(
         Option<Json<crate::daemon::StartSessionBody>>,
         axum::extract::rejection::JsonRejection,
     >,
-    expected_terminal_profile: Option<String>,
+    guarded_start: Option<GuardedStart>,
     preparation: AgentPreparation,
     restart: Option<Arc<crate::daemon::RestartSessionBody>>,
     expected_generation: Option<u64>,
     restart_origin: RestartOrigin,
     failover_claim: Option<Arc<FailoverClaim>>,
 ) -> axum::response::Response {
+    let report_start = guarded_start.is_some();
+    let local_start_owner = guarded_start
+        .as_ref()
+        .is_some_and(|start| start.local_owner);
+    let expected_terminal_profile = guarded_start.map(|start| start.profile);
     if preparation == AgentPreparation::Ensure && state.cityhall_mode {
         return crate::server::api::cityhall_response();
     }
@@ -4814,8 +4833,10 @@ async fn prepare_agent_session_inner(
     };
     #[cfg(all(test, unix))]
     durable_stop_tests::pause_before_adoption(&id).await;
+    let mut launch_failed_before_pane = false;
     let outcome = match result {
         Ok(Ok(Some((generation, started, outcome, ownership, panes)))) => {
+            let no_pane_created = !started.launch_created_pane;
             let adopted = {
                 let _publication = state.publication.write().await;
                 let metadata = state.canonical_metadata.read().await;
@@ -4858,6 +4879,7 @@ async fn prepare_agent_session_inner(
             };
             drop(ownership);
             if adopted {
+                launch_failed_before_pane = no_pane_created && outcome.is_err();
                 outcome.map(Some)
             } else {
                 // Adoption fences runtime replacement, not the migration failure result.
@@ -4886,7 +4908,22 @@ async fn prepare_agent_session_inner(
                 error.downcast_ref::<crate::session::LaunchIndeterminateCause>()
             {
                 super::ensure::indeterminate_launch_response(cause)
-            } else if let Some(response) = lifecycle_rejection(&state, &error) {
+            } else if let Some(mut response) = lifecycle_rejection(&state, &error) {
+                if report_start {
+                    let code = if error.is::<crate::session::SandboxLoginRequired>() {
+                        Some(ApiErrorCode::SandboxLoginRequired)
+                    } else if error.is::<crate::session::BeforeStartHookError>() {
+                        Some(ApiErrorCode::BeforeStartHookFailed)
+                    } else {
+                        None
+                    };
+                    if let Some(code) = code {
+                        response.headers_mut().insert(
+                            crate::daemon::ERROR_CODE_HEADER,
+                            axum::http::HeaderValue::from_static(code.as_str()),
+                        );
+                    }
+                }
                 response
             } else if error.is::<crate::session::NativeStoreUnavailable>()
                 || error.is::<crate::session::LaunchFinalizationPending>()
@@ -4920,11 +4957,24 @@ async fn prepare_agent_session_inner(
                 )
             } else {
                 tracing::warn!(target: "http.api.sessions", session = %id, %error, "session start failed");
-                api_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "start_failed",
-                    "Session start failed",
-                )
+                let message = "Session start failed; check the Daemon logs for the cause";
+                if report_start && launch_failed_before_pane {
+                    let message = if local_start_owner {
+                        format!("Session start failed: {error:#}")
+                    } else {
+                        message.to_owned()
+                    };
+                    crate::server::api::api_error_with_code_header(
+                        ApiErrorCode::StartFailed,
+                        message,
+                    )
+                } else {
+                    api_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "start_failed",
+                        "Session start failed",
+                    )
+                }
             };
             if restart_identity.is_some() || migration_failure {
                 drop(guard);
@@ -5030,7 +5080,24 @@ async fn prepare_agent_session_inner(
         if outcome.is_some() || structured {
             tracing::info!(target: "session.start", session = %id, ?outcome, "session started");
         }
-        crate::server::runtime::session_mutation_response(&state, &id, None::<()>).await
+        let outcome = if report_start {
+            use crate::daemon::TerminalStartOutcome;
+            use crate::session::StartOutcome;
+            Some(match outcome {
+                None => TerminalStartOutcome::AlreadyReady,
+                Some(StartOutcome::Resumed) => TerminalStartOutcome::Resumed,
+                Some(StartOutcome::Fresh) => TerminalStartOutcome::Fresh,
+                Some(StartOutcome::FreshAfterFailedResume { .. }) => {
+                    TerminalStartOutcome::FreshAfterFailedResume
+                }
+                Some(StartOutcome::Indeterminate { .. } | StartOutcome::ResumeFailed { .. }) => {
+                    unreachable!("failed launch already returned a refusal")
+                }
+            })
+        } else {
+            None
+        };
+        crate::server::runtime::session_mutation_response(&state, &id, outcome).await
     }
 }
 
@@ -5292,7 +5359,13 @@ mod durable_stop_tests {
                 release: Some(release_tx),
             };
             *ADOPTION_GATE.lock().unwrap() = Some((id.clone(), entered_tx, release_rx));
-            let request = start_session(State(request_state), Path(id), HeaderMap::new(), Ok(None));
+            let request = start_session(
+                State(request_state),
+                Path(id),
+                HeaderMap::new(),
+                None,
+                Ok(None),
+            );
             tokio::pin!(request);
             tokio::time::timeout(std::time::Duration::from_secs(20), async {
                 tokio::select! {
@@ -5406,6 +5479,7 @@ mod durable_stop_tests {
                     State(state.clone()),
                     Path(row.id.clone()),
                     HeaderMap::new(),
+                    None,
                     Ok(None),
                 )
                 .await

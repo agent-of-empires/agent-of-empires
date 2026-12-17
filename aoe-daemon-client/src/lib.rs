@@ -191,7 +191,15 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
         Some(ApiErrorCode::ResumeFailed) => {
             "Resume failed; the conversation is preserved for explicit retry".into()
         }
-        Some(ApiErrorCode::StartFailed) => "Session start failed".into(),
+        Some(ApiErrorCode::StartFailed) => {
+            "Session start failed; check the Daemon logs for the cause".into()
+        }
+        Some(ApiErrorCode::SandboxLoginRequired) => {
+            "Sandbox login required; run `aoe sandbox login` on the Daemon host".into()
+        }
+        Some(ApiErrorCode::BeforeStartHookFailed) => {
+            "The `host_hooks.before_start` hook failed; check the Daemon logs".into()
+        }
         // The body names the path or branch when this client may read it.
         Some(ApiErrorCode::WorkingDirMissing) if body.is_empty() => {
             "A project or repository path does not exist where the Daemon runs".into()
@@ -770,16 +778,24 @@ impl DaemonClient {
         start: StartSessionBody,
         expected_profile: String,
         epoch: &str,
-    ) -> Result<RuntimeCursor, DaemonClientError> {
+    ) -> Result<MutationReceipt<TerminalStartOutcome>, DaemonClientError> {
+        #[derive(serde::Deserialize)]
+        struct Body {
+            outcome: TerminalStartOutcome,
+        }
+
         let request = StartSessionRequest {
             start,
             expected_terminal_profile: Some(expected_profile),
         };
-        self.request_mutation(
-            self.preparation_request(session_id, "start", &request)?,
-            epoch,
-        )
-        .await
+        let request = self.preparation_request(session_id, "start", &request)?;
+        let receipt = self
+            .request_mutation_with_outcome::<Body>(request, epoch)
+            .await?;
+        Ok(MutationReceipt {
+            cursor: receipt.cursor,
+            outcome: receipt.outcome.outcome,
+        })
     }
 
     fn preparation_request(
@@ -1284,6 +1300,8 @@ impl DaemonClient {
                     code,
                     Some(
                         ApiErrorCode::CreateHookFailed
+                            | ApiErrorCode::StartFailed
+                            | ApiErrorCode::SandboxLoginRequired
                             | ApiErrorCode::WorktreeRestoreFailed
                             | ApiErrorCode::AgentExtensionRefused
                     )
