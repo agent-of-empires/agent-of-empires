@@ -179,8 +179,8 @@ contains = [
 # footer), a `Press Enter to continue` page, the Bypass Permissions warning,
 # where Enter exits Claude. A box at column 0 means the text is quoted; an open
 # menu hides that box, so the sign-in heading needs its first option after it.
-# The menu must also be the last dialog: only its own `2.`+ rows may follow, or a
-# menu quoted above `/config` or another picker would match.
+# The menu must also be the last dialog: only its own `2.`+ rows may follow, and
+# a second `1.` is another list, or a menu quoted above a picker would match.
 [[rules]]
 id = "setup_screen"
 state = "waiting"
@@ -189,7 +189,7 @@ region = "whole_recent"
 visible = true
 any = [
   { region = "bottom_non_empty_lines(3)", regex = ['(?i)\benter\s+to\s+continue\b'] },
-  { region = "collapsed_recent", regex = ['(?i)select login method:\s+(?:\x{276F}\s*)?1\.[^\x{276F}]*(?:\x{276F}\s*[2-9]\d*\.[^\x{276F}]*)*$'] },
+  { region = "collapsed_recent", regex = ['(?i)select login method:\s+(?:\x{276F}\s*)?1\.[^\x{276F}]*(?:\x{276F}\s*[2-9]\d*\.[^\x{276F}]*)*$'], not = [{ regex = ['(?i)select login method:.*\b1\..*\b1\.'] }] },
   { region = "collapsed_recent", contains = ["running in bypass permissions mode", "yes, i accept"] },
 ]
 not = [{ region = "prompt_box_body", line_regex = ['^\x{276F}'] }]

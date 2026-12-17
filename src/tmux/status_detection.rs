@@ -2962,8 +2962,15 @@ Allow once
             assert_eq!(detect_claude_status(&screen), status, "{screen}");
         }
         // A menu left above another numbered picker is not the active dialog.
-        let stale_menu = format!("{CLAUDE_LOGIN_SETUP}\n Pick one\n \u{276f} 1. Foo\n   2. Bar\n");
-        assert_ne!(claude_rule(&stale_menu), "setup_screen", "{stale_menu}");
+        for picked in ["\u{276f} 1. Foo\n   2. Bar", "1. Foo\n \u{276f} 2. Bar"] {
+            let stale_menu = format!("{CLAUDE_LOGIN_SETUP}\n Pick one\n {picked}\n");
+            assert_ne!(claude_rule(&stale_menu), "setup_screen", "{stale_menu}");
+            assert_ne!(
+                detect_claude_status(&stale_menu),
+                Status::Waiting,
+                "{stale_menu}"
+            );
+        }
         assert_hook_all("claude", stale_wait(), Status::Idle, &[&pasted]);
     }
 
