@@ -66,7 +66,7 @@ pub(crate) fn classify_mode(
         .inherited_base(agent_key, &session.agent_detect_as)
         .is_some_and(|base| base != agent_key && own.as_deref() == Some(base.as_str()));
     let reviewed = own.is_some() && !inherited && resolved.reviewed();
-    classify_mode_with(declared, resolved.profile, reviewed, mode_id, catalog)
+    classify_mode_with(declared, &resolved, reviewed, mode_id, catalog)
 }
 
 /// [`classify_mode`] given the modes the agent's plugin declared. A declared class outranks
@@ -74,7 +74,7 @@ pub(crate) fn classify_mode(
 /// cannot relabel `yolo` or `bypassPermissions` as safer.
 fn classify_mode_with(
     declared: &[aoe_plugin_api::agent_integration::AcpMode],
-    profile: &crate::acp::agent_profiles::AgentProfile,
+    resolved: &crate::acp::agent_profiles::SessionProfile,
     reviewed: bool,
     mode_id: Option<&str>,
     catalog: Option<&AgentOptionEntry>,
@@ -83,7 +83,7 @@ fn classify_mode_with(
         // The adapter starts in a mode of its own choosing, so a plugin's omission is as risky
         // as the riskiest mode it declares, after the static unattended floors.
         let effective = |mode: &aoe_plugin_api::agent_integration::AcpMode| {
-            let floored = profile.yolo_mode_id.as_deref() == Some(mode.id.as_str())
+            let floored = resolved.is_yolo_mode(&mode.id)
                 || TRUSTED_MODE_TABLE
                     .iter()
                     .any(|(id, class)| *id == mode.id && *class == ApprovalClass::Unattended);
@@ -105,7 +105,7 @@ fn classify_mode_with(
             ApprovalClass::Unattended
         });
     };
-    if profile.yolo_mode_id.as_deref() == Some(mode_id) {
+    if resolved.is_yolo_mode(mode_id) {
         return ModeDecision::Class(ApprovalClass::Unattended);
     }
     let trusted = TRUSTED_MODE_TABLE.iter().find(|(id, _)| *id == mode_id);
@@ -322,12 +322,12 @@ mod tests {
         catalog: Option<&AgentOptionEntry>,
     ) -> ModeDecision {
         let profile = crate::acp::agent_profiles::resolve(agent);
-        let reviewed = crate::acp::agent_profiles::SessionProfile {
+        let resolved = crate::acp::agent_profiles::SessionProfile {
             profile,
+            execution: profile.execution.clone(),
             provenance: crate::acp::resolved_agent::Provenance::Builtin,
-        }
-        .reviewed();
-        classify_mode_with(declared, profile, reviewed, mode_id, catalog)
+        };
+        classify_mode_with(declared, &resolved, resolved.reviewed(), mode_id, catalog)
     }
 
     fn registry_of(plugins: Vec<crate::plugin::LoadedPlugin>) -> crate::acp::AgentRegistry {

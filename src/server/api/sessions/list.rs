@@ -211,7 +211,7 @@ pub(crate) async fn project_sessions(
                 },
             };
             let undeclared = match &agent {
-                SessionAgent::Worker(key) if crate::acp::agent_profiles::is_builtin(key) => {
+                SessionAgent::Worker(key) if acp_registry.builtin_row(key).is_some() => {
                     crate::acp::agent_profiles::resolve_undeclared(key)
                 }
                 _ => None,
@@ -226,6 +226,7 @@ pub(crate) async fn project_sessions(
                         .agent;
                     crate::acp::agent_profiles::client_profile(
                         crate::plugin::registry(),
+                        &acp_registry,
                         &key,
                         session_cfg,
                     )
@@ -240,6 +241,7 @@ pub(crate) async fn project_sessions(
                 session_cfg_cache.profile_config(&inst.source_profile, &inst.project_path);
             let profile = crate::acp::agent_profiles::client_profile(
                 crate::plugin::registry(),
+                &acp_registry,
                 agent_key,
                 session_cfg,
             );
@@ -402,18 +404,16 @@ pub(crate) async fn project_sessions(
     );
 
     // Sessions whose daemon queue holds messages, with what decides why it waits.
-    let queue_probes: Vec<(usize, String, String, String, bool)> = scoped_instances
+    let queue_probes: Vec<(usize, String, String, bool)> = scoped_instances
         .iter()
         .enumerate()
         .filter(|(_, inst)| inst.is_structured() && !inst.is_archived() && !inst.is_trashed())
         .filter_map(|(i, inst)| {
             let first = inst.queued_prompts.first()?;
-            let agent_key = inst.agent_name.clone().unwrap_or_else(|| inst.tool.clone());
             Some((
                 i,
                 inst.id.clone(),
                 first.text.clone(),
-                agent_key,
                 inst.is_idle_dormant(),
             ))
         })
@@ -480,7 +480,7 @@ pub(crate) async fn project_sessions(
 
     // After the park overlay, which is one of its inputs, and unlocked, because the fold
     // takes the registry lock itself.
-    for (i, id, first, agent_key, idle_dormant) in queue_probes {
+    for (i, id, first, idle_dormant) in queue_probes {
         use crate::daemon::AcpWorkerState::{Resuming, Running};
         let worker = crate::acp::dispatch::WorkerLiveness {
             running: matches!(sessions[i].acp_worker_state, Resuming | Running),
@@ -488,7 +488,8 @@ pub(crate) async fn project_sessions(
             rate_limit_parked: sessions[i].rate_limit.is_some(),
         };
         let control = state.session_service.fold_control_state(&id).await;
-        let solo = crate::acp::agent_profiles::resolve(&agent_key).is_solo_command(&first);
+        // The structured row's profile carries the aliases its prompts execute with.
+        let solo = crate::acp::agent_profiles::wire_is_solo(&sessions[i].agent_profile, &first);
         sessions[i].queue_reason = crate::acp::dispatch::queue_hold(&control, worker, solo);
     }
 

@@ -4934,15 +4934,16 @@ api_version = 36
         assert_eq!(custom.source, ProfileSource::Default);
         assert!(custom.profile.subagent_tool_names.is_empty());
 
+        let agents = crate::acp::AgentRegistry::with_snapshot(&registry);
         let mut session = crate::session::config::SessionConfig::default();
         assert_eq!(
-            client_profile(registry.clone(), "fresh", &session).subagent_tool_names,
+            client_profile(registry.clone(), &agents, "fresh", &session).subagent_tool_names,
             ["Reset"]
         );
         session
             .custom_agents
             .insert("fresh".into(), "my-fresh".into());
-        assert!(client_profile(registry.clone(), "fresh", &session)
+        assert!(client_profile(registry.clone(), &agents, "fresh", &session)
             .subagent_tool_names
             .is_empty());
 
@@ -4951,8 +4952,9 @@ api_version = 36
         let wire = |session: &crate::session::config::SessionConfig| {
             crate::acp::agent_profiles::wire_for(
                 registry.clone(),
+                &agents,
                 "fresh",
-                crate::acp::agent_profiles::custom_agent_names(session),
+                session,
                 &probes,
             )
         };

@@ -517,12 +517,20 @@ impl<S: BroadcastSink> Supervisor<S> {
                 "{session_id}#mode"
             ))
             .await;
-            let mode_id = req.acp_mode_id.as_deref().or_else(|| {
-                crate::acp::agent_profiles::resolve(&req.agent)
-                    .yolo_mode_id
-                    .as_deref()
-            });
-            apply_mode(&client, session_id, mode_id, "spawn").await;
+            let mode_id = match req.acp_mode_id.clone() {
+                Some(id) => Some(id),
+                None => {
+                    super::SessionAgent::Worker(req.agent.clone())
+                        .classify(
+                            req.source_profile.as_deref().unwrap_or_default(),
+                            &req.config_path,
+                        )
+                        .await
+                        .execution
+                        .yolo_mode_id
+                }
+            };
+            apply_mode(&client, session_id, mode_id.as_deref(), "spawn").await;
         }
         Ok(())
     }
