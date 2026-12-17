@@ -1835,37 +1835,21 @@ pub(crate) fn canonical_agent_name(name: &str) -> Option<&'static str> {
         .map(|agent| agent.name)
 }
 
-/// The native agent `cmd` runs, if its program is named like one. Skips what may stand
-/// before the program: assignments, launchers and their options.
+/// The native agent whose name or alias is the file name of `cmd`'s first word after any
+/// variable assignments.
 fn launched_agent(cmd: &str) -> Option<&'static str> {
-    const LAUNCHERS: &[&str] = &["env", "exec", "command", "nohup", "npx", "bunx"];
+    let is_assignment = |word: &str| {
+        word.split_once('=')
+            .is_some_and(|(key, _)| crate::session::environment::is_valid_env_key(key))
+    };
     let words = shell_words::split(cmd).ok()?;
-    let mut words = words.iter();
-    let mut launcher = "";
-    while let Some(word) = words.next() {
-        let name = std::path::Path::new(word).file_name()?.to_str()?;
-        if LAUNCHERS.contains(&name) {
-            launcher = name;
-        } else if !launcher.is_empty() && word.starts_with('-') {
-            // These take the next word as their value.
-            if matches!(
-                (launcher, word.as_str()),
-                ("env", "-u" | "--unset" | "-C" | "--chdir")
-                    | ("exec", "-a")
-                    | ("npx" | "bunx", "-p" | "--package")
-            ) {
-                words.next();
-            }
-        } else if !word.contains('=') {
-            return canonical_agent_name(name);
-        }
-    }
-    None
+    let program = words.iter().find(|word| !is_assignment(word))?;
+    canonical_agent_name(std::path::Path::new(program).file_name()?.to_str()?)
 }
 
-/// The program decides, as an argument may name another agent (a model, a path). Any other
-/// program is searched for the longest agent name in the whole command. `None` for an agent
-/// a plugin has taken over.
+/// A program named like an agent decides, as an argument may name another (a model, a path).
+/// With any other program, such as `env` or `npx`, the longest agent name in `cmd` wins.
+/// `None` for an agent a plugin has taken over.
 pub fn resolve_tool_name(cmd: &str) -> Option<&'static str> {
     if let Some(launched) = launched_agent(cmd) {
         return listed_agents()
@@ -2784,18 +2768,16 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
             ("omp --model anthropic/claude-sonnet-4-6", Some("omp")),
             ("/opt/claude/bin/omp", Some("omp")),
             ("HOME='/srv/my claude' omp", Some("omp")),
-            ("env -i A=1 npx -y omp --model claude", Some("omp")),
-            ("env -u claude omp", Some("omp")),
-            ("exec -a pi claude", Some("claude")),
-            ("npx -p opencode omp", Some("omp")),
-            ("command -p omp --model claude", Some("omp")),
+            ("PROJECT_ROOT=/tmp/.. omp --model claude", Some("omp")),
+            ("/opt/a=b/omp --model claude", Some("omp")),
             (
                 "claude --append-system-prompt 'use opencode'",
                 Some("claude"),
             ),
             // Any other program falls back to the whole command.
             ("claude-wrapper --mode agent", Some("claude")),
-            ("pipx run claude", Some("claude")),
+            ("env -u claude opencode", Some("opencode")),
+            ("npx -y @openai/codex", Some("codex")),
             ("cd /tmp && claude", Some("claude")),
         ];
         for (cmd, expected) in cases {
