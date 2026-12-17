@@ -899,7 +899,6 @@ pub async fn live_paired_terminal_ws(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Query(q): Query<TerminalIndexQuery>,
-    device: Option<axum::extract::Extension<super::auth::AuthenticatedDeviceClient>>,
 ) -> impl IntoResponse {
     live_shell_ws(
         ws,
@@ -907,7 +906,6 @@ pub async fn live_paired_terminal_ws(
         id,
         q.index,
         "paired-live",
-        device.map(|axum::extract::Extension(device)| device.0),
         |state, id, inst, index| {
             Box::pin(super::pane::respawn_paired_if_dead(state, id, inst, index))
         },
@@ -921,7 +919,6 @@ pub async fn live_container_terminal_ws(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Query(q): Query<TerminalIndexQuery>,
-    device: Option<axum::extract::Extension<super::auth::AuthenticatedDeviceClient>>,
 ) -> impl IntoResponse {
     live_shell_ws(
         ws,
@@ -929,7 +926,6 @@ pub async fn live_container_terminal_ws(
         id,
         q.index,
         "container-live",
-        device.map(|axum::extract::Extension(device)| device.0),
         |state, id, inst, index| {
             Box::pin(super::pane::respawn_container_if_dead(
                 state, id, inst, index,
@@ -954,7 +950,6 @@ async fn live_shell_ws(
     id: String,
     index: u32,
     kind: &'static str,
-    client: Option<[u8; 32]>,
     respawn: RespawnFn,
 ) -> axum::response::Response {
     debug!(target: "terminal.ws", session = %id, kind = %kind, index, "ws route entered");
@@ -1028,7 +1023,7 @@ async fn live_shell_ws(
                         LiveInput {
                             read_only,
                             wake,
-                            client,
+                            client: None,
                         },
                         shutdown,
                         LiveTransport::Snapshot,

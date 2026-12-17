@@ -1317,11 +1317,8 @@ where
         return;
     }
     let path = format!("/sessions/{session_id}/acp");
-    let subs = if silent {
-        push.store.snapshot().await
-    } else {
-        super::push::subscriptions_for_session(state, push, session_id).await
-    };
+    // Approval and question alerts bypass active-device targeting.
+    let subs = push.store.snapshot().await;
     if subs.is_empty() {
         return;
     }

@@ -1041,18 +1041,6 @@ async fn fire_due_pushes(
             continue;
         }
 
-        let subs = subscriptions_for_session(&app_state, &push, &instance_id).await;
-        if subs.is_empty() {
-            continue;
-        }
-        tracing::info!(
-            target: "push",
-            session = %instance_id,
-            event = ?event,
-            subs = subs.len(),
-            "status push fired"
-        );
-
         let (title, body_prefix) = status_push_text(event, agent_display_name(instance).as_deref());
         let body = if instance_title.is_empty() {
             body_prefix.to_string()
@@ -1061,31 +1049,46 @@ async fn fire_due_pushes(
         };
         let path = format!("/session/{}", instance_id);
         let tag = format!("session-{}", instance_id);
-
-        for sub in subs {
-            let Some(url) = build_push_url(&sub, &path) else {
-                continue;
-            };
-            let permit_sem = semaphore.clone();
-            let client = client.clone();
-            let push = push.clone();
-            let payload_clone = super::push_send::PushPayload {
-                title: title.to_string(),
-                body: body.clone(),
-                url,
-                tag: tag.clone(),
-                session_id: instance_id.clone(),
-            };
-            app_state
-                .runtime
-                .work
-                .spawn("server.push_send", async move {
+        let work = app_state.runtime.work.clone();
+        let inner_work = work.clone();
+        let app_state = app_state.clone();
+        let push = push.clone();
+        let client = client.clone();
+        let semaphore = semaphore.clone();
+        work.spawn("server.push_due", async move {
+            let subs = subscriptions_for_session(&app_state, &push, &instance_id).await;
+            if subs.is_empty() {
+                return;
+            }
+            tracing::info!(
+                target: "push",
+                session = %instance_id,
+                event = ?event,
+                subs = subs.len(),
+                "status push fired"
+            );
+            for sub in subs {
+                let Some(url) = build_push_url(&sub, &path) else {
+                    continue;
+                };
+                let permit_sem = semaphore.clone();
+                let client = client.clone();
+                let push = push.clone();
+                let payload_clone = super::push_send::PushPayload {
+                    title: title.clone(),
+                    body: body.clone(),
+                    url,
+                    tag: tag.clone(),
+                    session_id: instance_id.clone(),
+                };
+                inner_work.spawn("server.push_send", async move {
                     let Ok(_permit) = permit_sem.acquire_owned().await else {
                         return;
                     };
                     deliver(&push, &client, &sub, &payload_clone, PUSH_TTL_SECS).await;
                 });
-        }
+            }
+        });
     }
 }
 
