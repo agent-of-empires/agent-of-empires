@@ -1789,9 +1789,11 @@ Only IDs explicitly reported in `deleted` authorize removing local drafts, cache
 Give each new submission a fresh `prompt_id` in `POST /api/sessions/{id}/acp/prompt`.
 Keep that ID when retrying a lost reply, including when falling back to
 `POST /api/sessions/{id}/queue`, whose field is named `id`. New IDs must be
-1 to 256 bytes. The Daemon remembers
-accepted IDs for the life of their Session, including after restart or transcript
-pruning. A request refused before admission can retry with the same ID.
+1 to 256 bytes. The Daemon remembers accepted IDs across restart and transcript
+pruning. Per Session it keeps the newest 1,000 IDs whose outcome is `delivered`
+or `cleared`. A retry with an older ID is admitted as a new prompt. IDs still
+`delivery_unknown` are always kept. A request refused before admission can retry
+with the same ID.
 Existing queue rows keep their IDs on upgrade. Outcomes are recorded from
 the upgrade onward.
 
