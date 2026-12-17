@@ -1,5 +1,6 @@
 //! A pending preview arm must not restore native output after runtime authority is revoked.
 
+use std::io::Write;
 use std::time::Duration;
 
 use serial_test::parallel;
@@ -163,9 +164,16 @@ fn stale_pending_vt_arm_is_fenced_after_disconnect() {
 
     h.run_cli_ok(&["serve", "--stop"]);
     h.wait_for_timeout("Not responding", Duration::from_secs(10));
+    let tty = tmux_field(&h, &target, "#{pane_tty}").unwrap();
+    let mut output = std::fs::OpenOptions::new().write(true).open(tty).unwrap();
     wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
-        (tmux_field(&h, &target, "#{pane_pipe}")? == "0")
-            .then_some(())
-            .ok_or("active VT output pipe survived revocation".into())
+        if tmux_field(&h, &target, "#{pane_pipe}")? == "0" {
+            return Ok(());
+        }
+        // Older tmux notices that the output forwarder exited on subsequent pane output.
+        output
+            .write_all(b"VT-TEARDOWN-PROBE\n")
+            .map_err(|error| error.to_string())?;
+        Err("active VT output pipe survived revocation".into())
     });
 }

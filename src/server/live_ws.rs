@@ -2816,15 +2816,21 @@ mod tests {
             .build()?;
         let guard = crate::tmux::test_helpers::TmuxTestSession::new("web-paste-capture");
         let tmux = crate::tmux::Session::from_name(guard.name());
-        tmux.create("/tmp", Some("cat"), "default")?;
+        let directory = tempfile::tempdir()?;
+        let sink = directory.path().join("input");
+        let reader = format!(
+            "stty raw -echo; exec cat > {}",
+            crate::session::environment::shell_escape(&sink.to_string_lossy())
+        );
+        tmux.create("/tmp", Some(&reader), "default")?;
         let target = crate::tmux::test_helpers::only_pane_id(guard.name());
         crate::tmux::test_helpers::wait_for_pane_command(&target, "cat");
 
         let mut row = crate::session::Instance::new("capture during paste", "/tmp");
         row.source_profile = "default".into();
         let generation = row.lifecycle_generation;
-        let storage = crate::session::Storage::new_unwatched("default")?;
         let state = runtime.block_on(build_native_test_app_state(vec![row.clone()]));
+        let storage = crate::session::Storage::new_unwatched("default")?;
         let route = LiveInputRoute::capture(row, guard.name())?;
         let sid = "019342ab-1234-7def-8901-abcdef012345";
         route.paste("draft", true, 0, || {
@@ -2839,11 +2845,11 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let screen = tmux.capture_pane(20)?;
-            if screen.lines().filter(|line| *line == "draft").count() == 2 {
+            let bytes = std::fs::read(&sink).unwrap_or_default();
+            if bytes == b"draft\r" {
                 return Ok(());
             }
-            assert!(Instant::now() < deadline, "{screen}");
+            assert!(Instant::now() < deadline, "{bytes:?}");
             std::thread::sleep(Duration::from_millis(10));
         }
     }

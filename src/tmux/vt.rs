@@ -3778,11 +3778,14 @@ pub(crate) fn register_live_for_test(
     app_cursor: bool,
 ) -> Arc<VtChannel> {
     let (mut channel, lifecycle) = dummy_output_channel(name, dir);
-    Arc::get_mut(&mut channel).unwrap().physical =
+    let (receipt, _, _) =
         crate::tmux::utils::observe_pane(name, &crate::tmux::TmuxCommandDeadline::new())
-            .ok()
-            .flatten()
-            .map(|(receipt, _, _)| receipt);
+            .expect("observe the test pipe's pane")
+            .expect("the test pipe has a pane");
+    let fixture = Arc::get_mut(&mut channel).unwrap();
+    fixture.target.clone_from(&receipt.identity.pane_id);
+    fixture.server_pid = receipt.server.pid.to_string();
+    fixture.physical = Some(receipt);
     channel.app_cursor.store(app_cursor, Ordering::Relaxed);
     VtLifecycle::Live.store(&lifecycle);
     REGISTRY
