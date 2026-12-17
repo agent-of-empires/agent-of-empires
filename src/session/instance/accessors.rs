@@ -883,7 +883,7 @@ impl Instance {
     ///
     /// The declared directory wins over the agent's config-dir environment
     /// variable wherever both could answer, the precedence
-    /// [`crate::hooks::trust_host_project`] applies: the setting exists for a
+    /// [`crate::hooks::declared_trust_path`] applies: the setting exists for a
     /// wrapper that exports that variable itself, which happens after AoE has
     /// handed the launch its environment, so AoE never sees it.
     ///
