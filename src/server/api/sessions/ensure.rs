@@ -629,7 +629,7 @@ pub async fn ensure_container_terminal(
     match crate::server::pane::ensure_native_container_terminal(&state, &id, q.index, size, None)
         .await
     {
-        Ok((target, cursor)) => {
+        Ok((target, cursor, _)) => {
             let status = if matches!(&target.status, crate::daemon::TerminalTargetStatus::Created) {
                 StatusCode::CREATED
             } else {

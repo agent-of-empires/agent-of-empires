@@ -804,7 +804,7 @@ pub async fn live_terminal_ws(
                             LiveInput {
                                 read_only,
                                 wake,
-                                selected: (!read_only).then_some(instance),
+                                selected: (!read_only).then_some(InputSelection::Agent(instance)),
                             },
                             shutdown,
                             LiveTransport::Grid,
@@ -879,7 +879,7 @@ type RespawnFn = for<'a> fn(
     &'a crate::session::Instance,
     u32,
 ) -> std::pin::Pin<
-    Box<dyn std::future::Future<Output = anyhow::Result<String>> + Send + 'a>,
+    Box<dyn std::future::Future<Output = anyhow::Result<super::pane::LiveShellTarget>> + Send + 'a>,
 >;
 
 async fn live_shell_ws(
@@ -923,8 +923,8 @@ async fn live_shell_ws(
             respawn(&revive_state, &revive_id, &inst, index).await
         })
         .await;
-    let tmux_name = match revived {
-        Ok(Ok(name)) => name,
+    let target = match revived {
+        Ok(Ok(target)) => target,
         Ok(Err(e)) => {
             if let Some(response) = super::api::lifecycle_rejection(&state, &e) {
                 return response;
@@ -948,6 +948,16 @@ async fn live_shell_ws(
     };
 
     let read_only = state.read_only;
+    let tmux_name = target.name;
+    let selected = match selected {
+        Some(row) => {
+            let Some(receipt) = target.receipt else {
+                return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            Some(InputSelection::Ensured { row, receipt })
+        }
+        None => None,
+    };
     let shutdown = state.shutdown.clone();
     let work = state.runtime.work.clone();
     let wake = Some((state.clone(), id.clone()));
@@ -979,7 +989,30 @@ async fn live_shell_ws(
 struct LiveInput {
     read_only: bool,
     wake: Option<(Arc<AppState>, String)>,
-    selected: Option<crate::session::Instance>,
+    selected: Option<InputSelection>,
+}
+
+#[derive(Clone)]
+enum InputSelection {
+    Agent(crate::session::Instance),
+    Ensured {
+        row: crate::session::Instance,
+        receipt: crate::session::LegacyToolObservation,
+    },
+}
+
+impl InputSelection {
+    fn bind(self, name: &str) -> anyhow::Result<LiveInputRoute> {
+        match self {
+            Self::Agent(row) => LiveInputRoute::capture(row, name),
+            Self::Ensured { row, receipt } => {
+                let current = crate::tmux::Session::from_name(name)
+                    .observe_input_pane(&receipt.identity.pane_id)?;
+                anyhow::ensure!(receipt == current, crate::tmux::InputTargetChanged);
+                LiveInputRoute::from_pane(row, receipt)
+            }
+        }
+    }
 }
 
 struct LiveInputRoute {
@@ -991,7 +1024,6 @@ struct LiveInputRoute {
 
 impl LiveInputRoute {
     fn capture(row: crate::session::Instance, name: &str) -> anyhow::Result<Self> {
-        row.ensure_startable()?;
         let (pane, state, _) =
             crate::tmux::utils::observe_pane(name, &crate::tmux::TmuxCommandDeadline::new())?
                 .ok_or(crate::session::LifecycleReservationError::Superseded)?;
@@ -999,6 +1031,14 @@ impl LiveInputRoute {
             state == crate::tmux::utils::PaneProbe::Alive,
             crate::session::LifecycleReservationError::Superseded
         );
+        Self::from_pane(row, pane)
+    }
+
+    fn from_pane(
+        row: crate::session::Instance,
+        pane: crate::session::LegacyToolObservation,
+    ) -> anyhow::Result<Self> {
+        row.ensure_startable()?;
         Ok(Self {
             profile: row.source_profile,
             row_id: row.id,
@@ -1140,9 +1180,9 @@ async fn handle_live_ws_inner(
         }
     }
 
-    let route = if let Some(row) = selected {
+    let route = if let Some(selected) = selected {
         let name = tmux_name.clone();
-        match tokio::task::spawn_blocking(move || LiveInputRoute::capture(row, &name)).await {
+        match tokio::task::spawn_blocking(move || selected.bind(&name)).await {
             Ok(Ok(route)) => Some(Arc::new(route)),
             _ => {
                 close_early(&mut socket, CLOSE_CODE_TRY_AGAIN_LATER, "input_unavailable").await;
@@ -3828,7 +3868,8 @@ mod tests {
         rearm_hook: Option<RearmHook>,
         read_only: bool,
     ) -> LiveServer {
-        let selected = (!read_only).then(|| crate::session::Instance::new(name, "/tmp"));
+        let selected = (!read_only)
+            .then(|| InputSelection::Agent(crate::session::Instance::new(name, "/tmp")));
         spawn_live_server_for_row(name, rearm_hook, read_only, selected, LiveTransport::Grid).await
     }
 
@@ -3837,7 +3878,7 @@ mod tests {
         name: &str,
         rearm_hook: Option<RearmHook>,
         read_only: bool,
-        selected: Option<crate::session::Instance>,
+        selected: Option<InputSelection>,
         transport: LiveTransport,
     ) -> LiveServer {
         let (closed_tx, closed_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -4119,6 +4160,84 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn paired_socket_refuses_replacement_between_ensure_and_upgrade() -> anyhow::Result<()> {
+        use tokio_tungstenite::tungstenite::Message as Ws;
+
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let _home = crate::session::test_support::isolate_app_dir();
+        for container in [false, true] {
+            let mut row = crate::session::Instance::new("shell selection", "/tmp");
+            row.source_profile = "default".into();
+            let name = if container {
+                row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+                    "enabled": true, "image": "test-image", "container_name": "selection"
+                }))?);
+                crate::tmux::ContainerTerminalSession::generate_name_indexed(&row.id, &row.title, 0)
+            } else {
+                crate::tmux::TerminalSession::generate_name_indexed(&row.id, &row.title, 0)
+            };
+            let _guard = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
+            let session = crate::tmux::Session::from_name(&name);
+            session.create("/tmp", Some("exec cat"), "default")?;
+            let state =
+                crate::server::test_support::build_native_test_app_state(vec![row.clone()]).await;
+            let target = if container {
+                crate::server::pane::respawn_container_if_dead(&state, &row.id, &row, 0).await?
+            } else {
+                crate::server::pane::respawn_paired_if_dead(&state, &row.id, &row, 0).await?
+            };
+            let receipt = target
+                .receipt
+                .expect("writable Ensure must return a pane receipt");
+            let selection = InputSelection::Ensured {
+                row,
+                receipt: receipt.clone(),
+            };
+            assert_eq!(selection.clone().bind(&target.name)?.pane, receipt);
+
+            let pane = &receipt.identity.pane_id;
+            let replacement = crate::tmux::tmux_command()
+                .args(["respawn-pane", "-k", "-t", pane, "exec cat"])
+                .output()?;
+            anyhow::ensure!(replacement.status.success(), "{:?}", replacement.stderr);
+            let current = session.observe_input_pane(pane)?;
+            assert_ne!(receipt.identity.pane_pid, current.identity.pane_pid);
+
+            let mut server = spawn_live_server_for_row(
+                &target.name,
+                None,
+                false,
+                Some(selection),
+                LiveTransport::Snapshot,
+            )
+            .await;
+            let (mut client, _) =
+                tokio_tungstenite::connect_async(format!("ws://{}/live", server.address)).await?;
+            let timeout = crate::tmux::TMUX_COMMAND_TIMEOUT * 3;
+            let first = tokio::time::timeout(timeout, client.next())
+                .await?
+                .expect("socket close")?;
+            let Ws::Close(Some(frame)) = first else {
+                panic!("replacement was admitted: {first:?}");
+            };
+            assert_eq!(u16::from(frame.code), CLOSE_CODE_TRY_AGAIN_LATER);
+            assert_eq!(frame.reason.as_str(), "input_unavailable");
+            drop(client);
+            server.shutdown.cancel();
+            assert!(tokio::time::timeout(timeout, server.closed_rx.recv())
+                .await?
+                .is_some());
+            tokio::time::timeout(timeout, server.server).await??;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
     #[test]
     #[serial_test::serial]
     fn bound_websocket_closes_on_stale_binary_and_paste_frames() -> anyhow::Result<()> {
@@ -4163,7 +4282,7 @@ mod tests {
                     pane.name(),
                     None,
                     false,
-                    Some(row.clone()),
+                    Some(InputSelection::Agent(row.clone())),
                     LiveTransport::Grid,
                 )
                 .await;
@@ -4237,9 +4356,14 @@ mod tests {
         let row = crate::session::Storage::new_unwatched("default")?
             .load()?
             .remove(0);
-        let mut server =
-            spawn_live_server_for_row(pane.name(), None, false, Some(row), LiveTransport::Snapshot)
-                .await;
+        let mut server = spawn_live_server_for_row(
+            pane.name(),
+            None,
+            false,
+            Some(InputSelection::Agent(row)),
+            LiveTransport::Snapshot,
+        )
+        .await;
         let (mut client, _) =
             tokio_tungstenite::connect_async(format!("ws://{}/live", server.address)).await?;
         let timeout = crate::tmux::TMUX_COMMAND_TIMEOUT * 3;

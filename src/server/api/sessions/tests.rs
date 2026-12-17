@@ -1416,7 +1416,9 @@ async fn trash_teardown_failure_allows_explicit_restore_and_purge() -> anyhow::R
         })?;
         *state.canonical_metadata.write().await =
             crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
-        let name = crate::server::pane::respawn_paired_if_dead(&state, &id, &row, 0).await?;
+        let name = crate::server::pane::respawn_paired_if_dead(&state, &id, &row, 0)
+            .await?
+            .name;
         let pane = crate::tmux::test_helpers::TmuxTestSession::from_name(name);
         assert!(crate::tmux::session_exists(pane.name()));
         let tmux = which::which("tmux")?;
@@ -1508,7 +1510,9 @@ async fn startup_reconcile_keeps_worktree_after_failed_trash_teardown() -> anyho
     })?;
     *state.canonical_metadata.write().await =
         crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
-    let name = crate::server::pane::respawn_paired_if_dead(&state, &id, &row, 0).await?;
+    let name = crate::server::pane::respawn_paired_if_dead(&state, &id, &row, 0)
+        .await?
+        .name;
     let pane = crate::tmux::test_helpers::TmuxTestSession::from_name(name);
     // Keep the pane's process alive so it counts as a live pane.
     assert!(crate::tmux::tmux_command()
@@ -1809,7 +1813,9 @@ async fn trash_retry_finishes_expired_transition_after_startup() -> anyhow::Resu
         *state.canonical_metadata.write().await =
             crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
         let pane = if crate::tmux::is_tmux_available() {
-            let name = crate::server::pane::respawn_paired_if_dead(&state, &id, &row, 0).await?;
+            let name = crate::server::pane::respawn_paired_if_dead(&state, &id, &row, 0)
+                .await?
+                .name;
             Some(crate::tmux::test_helpers::TmuxTestSession::from_name(name))
         } else {
             None
@@ -3262,8 +3268,9 @@ async fn archive_and_trash_receipts_discard_killed_auxiliary_observations() -> a
             crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
         let mut panes = Vec::new();
         for index in [0, 1] {
-            let name =
-                crate::server::pane::respawn_paired_if_dead(&state, &id, &row, index).await?;
+            let name = crate::server::pane::respawn_paired_if_dead(&state, &id, &row, index)
+                .await?
+                .name;
             panes.push(crate::tmux::test_helpers::TmuxTestSession::from_name(name));
         }
         let response = if archive {

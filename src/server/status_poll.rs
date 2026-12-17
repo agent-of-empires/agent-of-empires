@@ -692,7 +692,8 @@ mod tests {
         assert!(futures_util::poll!(polling.as_mut()).is_pending());
         let name = crate::server::pane::respawn_paired_if_dead(&state, &row.id, &row, 1)
             .await
-            .unwrap();
+            .unwrap()
+            .name;
         let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(name);
         drop(lane);
         let completed_tick = async {
