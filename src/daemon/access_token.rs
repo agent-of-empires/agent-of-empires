@@ -206,12 +206,13 @@ async fn try_write_secret_file(path: &std::path::Path, contents: &str) -> std::i
     let mut file = tokio::fs::OpenOptions::new()
         .write(true)
         .create(true)
-        .truncate(true)
         .mode(0o600)
         .open(path)
         .await?;
+    // Tighten before truncating: a refused chmod must not empty the secret.
     file.set_permissions(std::fs::Permissions::from_mode(0o600))
         .await?;
+    file.set_len(0).await?;
     file.write_all(contents.as_bytes()).await?;
     // write_all can return while the blocking write is still queued.
     file.flush().await
