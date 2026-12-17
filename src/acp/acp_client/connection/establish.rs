@@ -639,7 +639,15 @@ impl Session {
             // The replay precedes the reply, and holds no lease.
             self.shared.aoe.set_loading_history(true);
             let loaded = self.load_request(req).await;
-            self.shared.aoe.set_loading_history(false);
+            // Notifications hold the gate while handling, so a frame is either
+            // replayed before this or live after the replayed children publish.
+            {
+                let _gate = self.shared.aoe.lifecycle_gate.lock().await;
+                self.shared.aoe.set_loading_history(false);
+                if loaded.is_ok() {
+                    self.shared.publish_replayed_subagents().await;
+                }
+            }
             match loaded {
                 Ok(resp) => {
                     self.session_from_storage = true;
@@ -651,7 +659,6 @@ impl Session {
                     );
                     self.channels =
                         SessionChannels::new(resp.modes.as_ref(), resp.config_options.as_deref());
-                    self.shared.publish_replayed_subagents().await;
                     self.shared.pre_assignment.mark_assigned();
                     self.shared
                         .emit(Event::AcpSessionAssigned {
