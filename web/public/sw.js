@@ -285,7 +285,7 @@ self.addEventListener("notificationclick", (event) => {
             try {
               await client.navigate(target);
             } catch {
-              break; // Not controlled by this worker, or still starting: open the link in a new window.
+              continue; // Not controlled by this worker, or still starting: try the next window.
             }
           }
           return client.focus();

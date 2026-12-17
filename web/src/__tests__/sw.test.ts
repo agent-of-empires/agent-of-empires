@@ -255,11 +255,18 @@ describe("service worker notification click with focus-mode windows", () => {
     expect(openWindow).toHaveBeenCalledWith(url);
   });
 
-  it("opens the link in a new window when the open one cannot be navigated", async () => {
+  it("passes over a window that cannot be navigated, and opens a new one when none is left", async () => {
     const { handlers, matchAll, openWindow } = loadSw();
     const url = "https://aoe.test/plugins/acme.desks/desk?link=c-1";
     const starting = client("/");
     starting.navigate.mockRejectedValue(new TypeError("navigate failed"));
+    const other = client("/session/s1");
+    matchAll.mockResolvedValue([starting, other]);
+    await click(handlers, url);
+    expect(other.navigate).toHaveBeenCalledWith(url);
+    expect(other.focus).toHaveBeenCalled();
+    expect(openWindow).not.toHaveBeenCalled();
+
     matchAll.mockResolvedValue([starting]);
     await click(handlers, url);
     expect(openWindow).toHaveBeenCalledWith(url);
