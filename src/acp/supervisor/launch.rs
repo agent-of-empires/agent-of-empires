@@ -506,12 +506,12 @@ impl<S: BroadcastSink> Supervisor<S> {
         let kind = WorkerKind::Runner {
             spawn_config: Box::new(config),
         };
-        // An explicit persisted mode wins over the yolo bool.
-        let spawn_mode = req.acp_mode_id.clone().or_else(|| {
-            req.yolo_mode
-                .then(|| execution.yolo_mode_id.clone())
-                .flatten()
-        });
+        // An explicit persisted mode wins over the yolo bool, then the plugin's initial mode.
+        let spawn_mode = execution
+            .startup_mode(req.acp_mode_id.as_deref(), req.yolo_mode)
+            .map(str::to_owned);
+        let sets_mode =
+            req.acp_mode_id.is_some() || req.yolo_mode || execution.initial_mode.is_some();
         let pinned = super::Classified {
             agent: req.agent.clone(),
             execution,
@@ -531,7 +531,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             self.publish_next(session_id, &proxy_degraded_notice(name));
         }
 
-        if req.acp_mode_id.is_some() || req.yolo_mode {
+        if sets_mode {
             #[cfg(test)]
             crate::acp::startup_claim::retry_test_gate::RevertGate::wait(&format!(
                 "{session_id}#mode"

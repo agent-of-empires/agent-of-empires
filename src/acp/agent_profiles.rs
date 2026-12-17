@@ -48,12 +48,27 @@ pub struct Execution {
     pub yolo_mode_id: Option<String>,
     /// May fall back to Claude's mode taxonomy when the agent advertises no modes.
     pub legacy_mode_fallback: bool,
+    /// The mode the launching plugin starts a session in when none is requested. Not sent to
+    /// clients.
+    pub initial_mode: Option<String>,
     /// The worker was launched through the agent's own valid `agent_acp_cmd`. Not sent to
     /// clients; it decides whether `live_execution` reads the configured reset alias.
     pub own_command: bool,
 }
 
 impl Execution {
+    /// The mode a session starts or resets in: the explicit one, else the YOLO mode for a YOLO
+    /// session, else the plugin's initial mode.
+    pub(crate) fn startup_mode<'a>(
+        &'a self,
+        explicit: Option<&'a str>,
+        yolo_mode: bool,
+    ) -> Option<&'a str> {
+        explicit
+            .or_else(|| yolo_mode.then_some(self.yolo_mode_id.as_deref()).flatten())
+            .or(self.initial_mode.as_deref())
+    }
+
     /// True when `text` matches any clear-conversation alias, tolerating surrounding whitespace
     /// and a trailing argument cluster.
     pub fn is_clear_command(&self, text: &str) -> bool {
@@ -749,6 +764,7 @@ pub(crate) fn resolve_session(
         }
     }
     execution.own_command = session.runs_own_acp_cmd(agent);
+    execution.initial_mode = row.and_then(|row| row.initial_mode.clone());
     SessionProfile {
         profile,
         execution,
