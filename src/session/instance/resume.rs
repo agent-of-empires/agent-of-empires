@@ -4054,7 +4054,7 @@ mod tests {
             crate::agents::HookStatus::Running,
             &[],
             crate::hooks::HookInstallTarget::Host,
-            true,
+            Some("claude"),
         );
         std::fs::write(&command, &status_command).unwrap();
         let mode = root.path().join("producer-mode");

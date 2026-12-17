@@ -1143,8 +1143,8 @@ fn validate_agent_profile(
     check: &mut impl FnMut(bool, String),
 ) {
     use crate::agent_integration::{
-        AGENT_FREE_TEXT_LABELS_MAX, AGENT_FREE_TEXT_SELECTED_MAX, AGENT_PROFILE_LIST_MAX,
-        AGENT_PROFILE_REGEX_MAX, AGENT_PROFILE_STRING_MAX,
+        AGENT_FREE_TEXT_LABELS_MAX, AGENT_FREE_TEXT_SELECTED_MAX, AGENT_MCP_TITLE_SEPARATOR_MAX,
+        AGENT_PROFILE_LIST_MAX, AGENT_PROFILE_REGEX_MAX, AGENT_PROFILE_STRING_MAX,
     };
     const AGENT_PROFILE_REGEX_QUANTIFIER_MAX: usize = 2;
     let cards = &profile.card_aliases;
@@ -1171,6 +1171,23 @@ fn validate_agent_profile(
             format!(
                 "agent_integrations[{i}].profile.{field} must hold at most {AGENT_PROFILE_LIST_MAX} \
                  unique, nonempty printable strings of at most {AGENT_PROFILE_STRING_MAX} bytes"
+            ),
+        );
+    }
+    if let Some(separator) = &profile.mcp_title_separator {
+        let len = separator.chars().count();
+        check(
+            (1..=AGENT_MCP_TITLE_SEPARATOR_MAX).contains(&len)
+                && separator.chars().all(|c| {
+                    declaration_character_ok(c)
+                        && !c.is_alphanumeric()
+                        && !matches!(c, '_' | '-' | '.')
+                })
+                && !separator.chars().all(char::is_whitespace),
+            format!(
+                "agent_integrations[{i}].profile.mcp_title_separator must be \
+                 1..={AGENT_MCP_TITLE_SEPARATOR_MAX} printable characters, not all whitespace, \
+                 with no letter, digit, `_`, `-` or `.`"
             ),
         );
     }
@@ -2405,6 +2422,12 @@ impl PluginManifest {
                     self.api_version >= 38 || profile.free_text_options.is_none(),
                     format!(
                         "agent_integrations[{i}].profile.free_text_options requires api_version >= 38"
+                    ),
+                );
+                check(
+                    self.api_version >= 49 || profile.mcp_title_separator.is_none(),
+                    format!(
+                        "agent_integrations[{i}].profile.mcp_title_separator requires api_version >= 49"
                     ),
                 );
                 validate_agent_profile(i, profile, &mut check);

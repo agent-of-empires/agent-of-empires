@@ -2504,6 +2504,7 @@ function AppContent({
             sessionId={activeSessionId}
             readOnly={caps.readOnly || !!activeSession?.trashed_at || !!activeSession?.archived_at}
             focus={agentFocus}
+            agentProfile={activeSession?.agent_profile}
           />
         );
       }
