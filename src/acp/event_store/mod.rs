@@ -87,8 +87,9 @@ const PAIRED_RETENTION_EVENTS: &[(&str, &str, &str, &str)] = &[
 const COMPLETED_WORK_SWEEP_INTERVAL: u64 = 64;
 
 /// Rows the retention prune keeps: the non-substantive events above, plus the
-/// background work and task events and a run's latest progress (one row per
-/// run, see [`replace_run_progress`]).
+/// background work and task events, a run's latest progress (one row per
+/// run, see [`replace_run_progress`]), and `AgentSwitched`, which bounds the
+/// subagent queries.
 const RETENTION_PINNED_EVENT_DISCRIMINANTS: &[&str] = &[
     "AvailableCommandsUpdated",
     "ModesAvailable",
@@ -96,6 +97,7 @@ const RETENTION_PINNED_EVENT_DISCRIMINANTS: &[&str] = &[
     "AcpSessionAssigned",
     "SessionContextReset",
     "SessionCleared",
+    "AgentSwitched",
     "PromptCapabilities",
     "AuthStatusUpdated",
     "TurnStarted",
@@ -1403,6 +1405,11 @@ mod tests {
                 reason: "lost".into(),
             },
             "SessionCleared" => Event::SessionCleared,
+            "AgentSwitched" => Event::AgentSwitched {
+                from: "claude".into(),
+                to: "codex".into(),
+                reason: "user".into(),
+            },
             "PromptCapabilities" => Event::PromptCapabilities {
                 image: false,
                 audio: false,
