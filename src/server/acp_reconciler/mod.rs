@@ -692,9 +692,9 @@ async fn has_live_worker(state: &AppState, id: &str) -> bool {
     state.acp_supervisor.worker_state(id).await == crate::daemon::AcpWorkerState::Running
 }
 
-/// Spawns the pending-initial-turn drain (#2897) for sessions with a live worker,
-/// and the terminal drain for terminal sessions.
-async fn drain_pending_initial_turns(state: &Arc<AppState>) {
+/// Sessions whose pending initial turn (#2897) is ready to drain: a live worker
+/// is attached and the turn is deliverable.
+async fn pending_turn_drain_ids(state: &AppState) -> Vec<String> {
     let candidates: Vec<String> = {
         let instances = state.instances.read().await;
         instances
@@ -708,10 +708,19 @@ async fn drain_pending_initial_turns(state: &Arc<AppState>) {
             .map(|i| i.id.clone())
             .collect()
     };
+    let mut ready = Vec::new();
     for id in candidates {
-        if !has_live_worker(state, &id).await {
-            continue;
+        if has_live_worker(state, &id).await {
+            ready.push(id);
         }
+    }
+    ready
+}
+
+/// Spawns the pending-initial-turn drain for sessions with a live worker, and the
+/// terminal drain for terminal sessions.
+async fn drain_pending_initial_turns(state: &Arc<AppState>) {
+    for id in pending_turn_drain_ids(state).await {
         let service = Arc::clone(&state.session_service);
         crate::task_util::spawn_supervised(
             "acp.pending_initial_turn_drain",
@@ -873,10 +882,18 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_resume_reservation_is_not_a_live_worker() {
+    async fn a_resume_reservation_is_not_drained_as_a_live_worker() {
         use crate::acp::supervisor::{ResumeKind, ResumeReservationOutcome};
         let (_home, state, _project) = test_state("s-res");
-        assert!(!has_live_worker(&state, "s-res").await);
+        state
+            .session_service
+            .set_pending_initial_turn(
+                "s-res",
+                "go".into(),
+                Vec::new(),
+                crate::daemon::PromptOrigin::Unknown,
+            )
+            .await;
         let outcome = state
             .acp_supervisor
             .begin_resume(
@@ -888,7 +905,11 @@ mod tests {
             .unwrap();
         assert!(matches!(outcome, ResumeReservationOutcome::Reserved(_)));
         assert!(state.acp_supervisor.is_running("s-res").await);
-        assert!(!has_live_worker(&state, "s-res").await);
+        let instances = state.instances.read().await;
+        let inst = instances.iter().find(|i| i.id == "s-res").unwrap();
+        assert!(is_resumable(inst) && inst.pending_initial_turn.is_some());
+        drop(instances);
+        assert!(pending_turn_drain_ids(&state).await.is_empty());
     }
 
     #[test]
