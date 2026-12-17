@@ -1,0 +1,24 @@
+╭ aoe · name ─────────────────────────────────────────────────────────── web ↗─╮
+│ ▼ agent-of-empires (6)                                                       │
+│  ⠒ z answer approvals and questions from the notification               51m  │
+│  ⠼ context                                                                   │
+│  ⠦ disconnect                                                    ⇄  ✉        │
+│  ⠒ z keep one device on cards while another draws the terminal          51m  │
+│  ⠙ link associated records from TUI and web                      ⇄  ⊘        │
+│  ⠋ report a plugin-fed pane transcript on the surface                        │
+│ ▼ dotfiles (2)                                                               │
+│  ⠋ memory                                                                    │
+│  ⠙ start                                                                 >_  │
+│ ▼ infra (1)                                                                  │
+│  ⠹ bump the 0din group across 4 directories with 2 updates                   │
+│ ▼ odin (1) ●1                                                                │
+│  ⡄ map OpenRouter authors to vendors                          ⇄  ◐  ✉        │
+│ ▼ plugin-freebuf (1)                                                         │
+│  ⠇ Bump vite from 8.3.5 to 8.4.4                                             │
+│ ▼ plugin-omp (2)                                                             │
+│  ⠇ declare the pane fallback at API 39                                       │
+│  ⠴ version                                                          ◌        │
+│ ──────────────────────────────────────────────────────────────────────────── │
+│ ◇ Suggested (28)                                                             │
+╰──────────────────────────────────────────────────────────────────────────────╯
+ CPU 69% · Mem 46%  │  11 agents · 70 procs  ›
