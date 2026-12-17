@@ -4040,14 +4040,14 @@ mod tests {
                         .await?;
                 assert!(resize_owner(&mut client, timeout).await);
                 if expected == b"FRESH-KEY" {
-                    let set_sync = |value| {
+                    let set_input = |flag| {
                         let result = crate::tmux::tmux_command()
-                            .args(["set-window-option", "-t", &target, "synchronize-panes", value])
+                            .args(["select-pane", flag, "-t", &target])
                             .output()
-                            .expect("set synchronize-panes");
+                            .expect("change pane input access");
                         assert!(result.status.success(), "{:?}", result.stderr);
                     };
-                    set_sync("on");
+                    set_input("-d");
                     ws_send(&mut client, Ws::Binary(b"REFUSED-KEY".to_vec().into())).await;
                     ws_send(
                         &mut client,
@@ -4070,14 +4070,14 @@ mod tests {
                                     }
                                 }
                                 Some(Ok(Ws::Close(_)) | Err(_)) | None => {
-                                    panic!("refusing synchronized input closed a still-bound socket");
+                                    panic!("refusing disabled input closed a still-bound socket");
                                 }
                                 _ => {}
                             }
                         }
                     })
                     .await?;
-                    set_sync("off");
+                    set_input("-e");
                 }
                 let expects_receipt = matches!(fresh, Ws::Text(_));
                 ws_send(&mut client, fresh).await;
