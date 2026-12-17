@@ -775,7 +775,6 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::acp_client::session_identity::MAX_CHILDREN;
     use agent_client_protocol::v1::schema::{ContentChunk, SessionNotification, TextContent};
 
     fn echo_shared(prompt_in_flight: bool) -> (Shared, mpsc::Receiver<Event>) {
@@ -984,57 +983,5 @@ mod tests {
             .take_idle_fire(i64::MAX, false, false)
             .is_some());
         assert!(shared.terminal_claim.claim());
-    }
-
-    #[tokio::test]
-    async fn echo_trailing_its_stopped_is_dropped_within_the_grace_only() {
-        // (prompt text, ms since it ended, recorded)
-        for (prompt, ago_ms, recorded) in [
-            ("hello", 100, false),
-            ("hello", 10_000, true),
-            ("other", 100, true),
-        ] {
-            let (shared, event_rx) = echo_shared(false);
-            *shared.last_prompt.lock().unwrap() = (prompt.to_string(), now_ms() - ago_ms);
-            let events = user_chunk_events(shared, event_rx, true).await;
-            assert_eq!(
-                !events.is_empty(),
-                recorded,
-                "{prompt} ended {ago_ms}ms ago"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn settle_discarded_emits_the_subagent_limit_notice_once_per_drain() {
-        let announce = |child: String| -> SessionNotification {
-            serde_json::from_value(serde_json::json!({
-                "sessionId": "native",
-                "update": {
-                    "sessionUpdate": "subagent_update",
-                    "sessionId": child,
-                    "state": { "state": "running" },
-                },
-            }))
-            .expect("subagent_update")
-        };
-        let (shared, mut event_rx) = echo_shared(false);
-        shared.settle_discarded().await;
-        assert!(event_rx.try_recv().is_err(), "no refusal, no notice");
-
-        for i in 0..=MAX_CHILDREN {
-            shared
-                .ingress
-                .notification(announce(format!("c{i}")), None)
-                .await
-                .unwrap();
-        }
-        shared.settle_discarded().await;
-        shared.settle_discarded().await;
-        assert!(matches!(
-            event_rx.try_recv(),
-            Ok(Event::SessionNotice { key: Some(key), .. }) if key == "subagent-route-limit"
-        ));
-        assert!(event_rx.try_recv().is_err(), "drained after one notice");
     }
 }

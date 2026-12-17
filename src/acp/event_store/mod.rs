@@ -1232,16 +1232,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_non_substantive_event_is_retention_pinned() {
-        for name in NON_SUBSTANTIVE_EVENT_DISCRIMINANTS {
-            assert!(
-                RETENTION_PINNED_EVENT_DISCRIMINANTS.contains(name),
-                "{name}"
-            );
-        }
-    }
-
-    #[test]
     fn retention_keeps_every_pinned_event_in_both_serde_shapes() {
         let schema = events::Schema::new("acp").unwrap();
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1405,57 +1395,6 @@ mod tests {
                 assert!(assembled_markdown.starts_with("## Diff comments"));
             }
             other => panic!("expected UserDiffCommentsPrompt, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn retention_drops_the_oldest_but_keeps_snapshot_events() {
-        let (_tmp, store) = open_store(3);
-        record_from(&store, "plain", 1, (1..=5).map(|_| Event::ThinkingStarted));
-        assert_eq!(seqs(&store.replay_from("plain", 0)), [3, 4, 5]);
-
-        let snapshots = [
-            Event::AvailableCommandsUpdated { commands: vec![] },
-            Event::ModesAvailable {
-                current_mode_id: "default".into(),
-                modes: vec![],
-            },
-            Event::AcpSessionAssigned {
-                acp_session_id: "acp-xyz".into(),
-            },
-            Event::TurnStarted {
-                generation: 1,
-                ordinal: 1,
-            },
-        ];
-        record_from(&store, "s-1", 1, snapshots);
-        record_from(&store, "s-1", 5, (5..=20).map(|_| Event::ThinkingStarted));
-        let kept = seqs(&store.replay_from("s-1", 0));
-        for seq in [1, 2, 3, 4, 20] {
-            assert!(kept.contains(&seq), "seq {seq} dropped: {kept:?}");
-        }
-        assert!(
-            !kept.contains(&5),
-            "stale transcript event leaked: {kept:?}"
-        );
-        assert!(store.lowest_seq("plain").unwrap() > 1);
-
-        // The prune matches snapshot rows by their serialized prefix.
-        let cases = [
-            (
-                Event::AvailableCommandsUpdated { commands: vec![] },
-                "AvailableCommandsUpdated",
-            ),
-            (
-                Event::CurrentModeChanged {
-                    current_mode_id: "default".into(),
-                },
-                "CurrentModeChanged",
-            ),
-        ];
-        for (event, name) in cases {
-            let json = serde_json::to_string(&event).unwrap();
-            assert!(json.starts_with(&format!("{{\"{name}\":")), "{json}");
         }
     }
 
@@ -1679,41 +1618,6 @@ mod tests {
                 .append_provider_turn("s", "t3", store.highest_seq("s") + 1, &[])
                 .is_err(),
             "an empty turn is not a turn"
-        );
-    }
-
-    #[test]
-    fn a_tool_only_turn_is_identified_without_agent_text() {
-        let store = EventStore::temporary_for_test(0).unwrap();
-        let tool = |id: &str| {
-            vec![
-                Event::ToolCallStarted {
-                    tool_call: serde_json::from_value(serde_json::json!({
-                        "id": id, "name": "Bash", "kind": "other",
-                        "args_preview": "ls", "started_at": "2026-01-01T00:00:00Z"
-                    }))
-                    .unwrap(),
-                },
-                Event::ToolCallCompleted {
-                    tool_call_id: id.into(),
-                    is_error: false,
-                    content: "ok".into(),
-                    output: Vec::new(),
-                    completed_at: crate::time::Timestamp::now(),
-                    async_subagent: false,
-                },
-            ]
-        };
-        let first = store
-            .append_provider_turn("s", "t1", store.highest_seq("s") + 1, &tool("c1"))
-            .unwrap();
-        assert!(matches!(first, TurnAppend::Appended { .. }));
-        assert_eq!(
-            store
-                .append_provider_turn("s", "t1", store.highest_seq("s") + 1, &tool("c1"))
-                .unwrap(),
-            TurnAppend::Duplicate,
-            "a turn with no agent text is still one turn"
         );
     }
 

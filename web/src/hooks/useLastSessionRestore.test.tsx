@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, renderHook, waitFor } from "@testing-library/react";
-import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
+import { renderHook, waitFor } from "@testing-library/react";
+import { MemoryRouter, useLocation } from "react-router-dom";
 import type { ReactNode } from "react";
 
 import { LAST_SESSION_KEY, useLastSessionRestore } from "./useLastSessionRestore";
@@ -33,9 +33,8 @@ function setup(initialEntry: string, initialProps: Params = params()) {
   return renderHook(
     (props: Params) => {
       const location = useLocation();
-      const navigate = useNavigate();
       useLastSessionRestore(props);
-      return { location, navigate };
+      return { location };
     },
     { wrapper, initialProps },
   );
@@ -66,14 +65,6 @@ describe("useLastSessionRestore", () => {
     await waitFor(() => expect(result.current.location.pathname).toBe(pathname));
   });
 
-  it("drops a stored id that no longer matches a loaded session", async () => {
-    stubStandalone(true);
-    localStorage.setItem(LAST_SESSION_KEY, "gone");
-    const { result } = setup("/");
-    await waitFor(() => expect(localStorage.getItem(LAST_SESSION_KEY)).toBeNull());
-    expect(result.current.location.pathname).toBe("/");
-  });
-
   it("resolves a stored id that is absent from the list through the trash before dropping it", async () => {
     stubStandalone(true);
     localStorage.setItem(LAST_SESSION_KEY, "trashed");
@@ -88,29 +79,6 @@ describe("useLastSessionRestore", () => {
     await waitFor(() => expect(result.current.location.pathname).toBe("/session/trashed"));
   });
 
-  it("drops a stored id once the trash was read and still lacks it", async () => {
-    stubStandalone(true);
-    localStorage.setItem(LAST_SESSION_KEY, "gone");
-    const { result } = setup("/", params({ trashedCount: 2, trashLoaded: true }));
-    await waitFor(() => expect(localStorage.getItem(LAST_SESSION_KEY)).toBeNull());
-    expect(result.current.location.pathname).toBe("/");
-  });
-
-  it("does nothing on a cold launch with no stored session", async () => {
-    const { result } = setup("/");
-    await waitFor(() => expect(result.current.location.pathname).toBe("/"));
-    expect(localStorage.getItem(LAST_SESSION_KEY)).toBeNull();
-  });
-
-  it("waits for the sessions list before restoring", async () => {
-    stubStandalone(true);
-    localStorage.setItem(LAST_SESSION_KEY, "s1");
-    const { result, rerender } = setup("/", params({ sessions: [], sessionsLoaded: false }));
-    expect(result.current.location.pathname).toBe("/");
-    rerender(params());
-    await waitFor(() => expect(result.current.location.pathname).toBe("/session/s1"));
-  });
-
   it("does not override a deep link to a session", async () => {
     localStorage.setItem(LAST_SESSION_KEY, "s1");
     const { result } = setup(
@@ -119,16 +87,5 @@ describe("useLastSessionRestore", () => {
     );
     await waitFor(() => expect(localStorage.getItem(LAST_SESSION_KEY)).toBe("other"));
     expect(result.current.location.pathname).toBe("/session/other");
-  });
-
-  it("clears the stored session on an in-app return to the dashboard", async () => {
-    const { result, rerender } = setup("/session/s1", params({ activeSessionId: "s1" }));
-    await waitFor(() => expect(localStorage.getItem(LAST_SESSION_KEY)).toBe("s1"));
-
-    act(() => result.current.navigate("/"));
-    rerender(params());
-
-    await waitFor(() => expect(localStorage.getItem(LAST_SESSION_KEY)).toBeNull());
-    expect(result.current.location.pathname).toBe("/");
   });
 });

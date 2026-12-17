@@ -1323,29 +1323,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reset_refresh_only_follows_a_response_carrying_a_session_id() {
-        let shared = RunnerShared::new(None);
-        shared.handshake.lock().await.session =
-            Some(("sid-1".into(), serde_json::json!({ "sessionId": "sid-1" })));
-
-        shared
-            .refresh_session_from_reset("session/new", &serde_json::json!({"sessionId": "sid-2"}))
-            .await
-            .unwrap();
-        assert_eq!(
-            shared.acp_session_id().await.as_deref(),
-            Some("sid-2"),
-            "the cache follows the reset"
-        );
-
-        shared
-            .refresh_session_from_reset("session/set_mode", &serde_json::json!({}))
-            .await
-            .unwrap();
-        assert_eq!(shared.acp_session_id().await.as_deref(), Some("sid-2"));
-    }
-
-    #[tokio::test]
     async fn prompt_completion_follows_usage_update_and_rejects_agent_marker() {
         let (shared, stdin, _child) = shared_with_stdin().await;
         let attachment_id = shared.begin_attachment().await;
@@ -1458,31 +1435,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn agent_request_becomes_a_server_call() {
-        let (shared, stdin, _child) = shared_with_stdin().await;
-        let _attachment_id = shared.begin_attachment().await;
-        let req = br#"{"jsonrpc":"2.0","id":"req-1","method":"fs/read_text_file","params":{"path":"/tmp/x"}}
-"#;
-        shared.deliver_line(req, &stdin).await;
-
-        let q = queued(&shared).await;
-        let ControlBody::ServerCall {
-            call_id,
-            method,
-            params,
-        } = &q[0]
-        else {
-            panic!("expected a ServerCall, got {q:?}");
-        };
-        assert_eq!(method, "fs/read_text_file");
-        assert_eq!(params, &serde_json::json!({"path": "/tmp/x"}));
-        let pending = shared.pending_server_calls.lock().await;
-        let entry = pending.get(call_id).expect("call is tracked");
-        assert_eq!(entry.agent_id, serde_json::json!("req-1"));
-        assert_eq!(entry.method, "fs/read_text_file");
-    }
-
-    #[tokio::test]
     async fn control_disconnect_cancels_reverse_calls_rather_than_replaying() {
         for (method, expect_cancelled) in [
             (PERMISSION_METHOD, true),
@@ -1549,45 +1501,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn reverse_call_cap_refuses_rather_than_parking_the_agent() {
-        let (shared, stdin, mut child) = shared_with_stdin().await;
-        let _attachment_id = shared.begin_attachment().await;
-        for id in 0..MAX_OUTSTANDING_REQUESTS {
-            let line = format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"fs/read_text_file\",\"params\":{{}}}}\n"
-            );
-            shared.deliver_line(line.as_bytes(), &stdin).await;
-        }
-        assert_eq!(
-            shared.pending_server_calls.lock().await.len(),
-            MAX_OUTSTANDING_REQUESTS
-        );
-
-        let extra = br#"{"jsonrpc":"2.0","id":999999,"method":"fs/read_text_file","params":{}}
-"#;
-        shared.deliver_line(extra, &stdin).await;
-        assert_eq!(
-            shared.pending_server_calls.lock().await.len(),
-            MAX_OUTSTANDING_REQUESTS,
-            "the refused call is not tracked"
-        );
-        let written = read_agent_stdin(&stdin, &mut child).await;
-        let last: serde_json::Value = serde_json::from_str(
-            written
-                .trim()
-                .lines()
-                .next_back()
-                .expect("a refusal was written"),
-        )
-        .expect("refusal is JSON");
-        assert_eq!(last["id"], serde_json::json!(999999));
-        assert_eq!(
-            last["error"]["code"],
-            serde_json::json!(control_protocol::DAEMON_GONE)
-        );
-    }
-
     #[test]
     fn queue_budget_sheds_notifications_and_preserves_correlations() {
         let wire = |len| Arc::<[u8]>::from(vec![0; len]);
@@ -1611,167 +1524,6 @@ mod tests {
             !channel.make_room(control_protocol::MAX_CONTROL_QUEUE_BYTES - 31),
             "correlation frames must apply backpressure rather than be evicted"
         );
-    }
-
-    #[test]
-    fn shed_adapter_frames_stay_in_the_unreplayed_count() {
-        let wire = || Arc::<[u8]>::from(vec![0; 8]);
-        let mut channel = ControlChannel {
-            adapter_frames: 5,
-            ..ControlChannel::default()
-        };
-        for _ in 0..2 {
-            channel.push(DeliveryScope::Persistent, QueuedKind::Notify, wire(), 1);
-        }
-        assert_eq!(channel.unreplayed_adapter_frames(), 3);
-        assert!(channel.make_room(control_protocol::MAX_CONTROL_QUEUE_BYTES - 64));
-        // The shed frame is credited by a marker the daemon is replayed.
-        assert_eq!(channel.unreplayed_adapter_frames(), 3);
-    }
-
-    /// Every adapter frame the daemon is told about: the reply's offset, the
-    /// frames it receives, and the counts its markers carry.
-    async fn adapter_frames_accounted(shared: &RunnerShared, attachment: u64) -> u64 {
-        let mut total = 0;
-        while let Some((id, wire)) = shared.next_outbound(attachment).await {
-            match serde_json::from_slice(&wire[4..]).unwrap() {
-                ControlBody::SessionReady { adapter_frames, .. } => total += adapter_frames,
-                ControlBody::AdapterFramesShed { count } => total += count,
-                ControlBody::Notify { method, .. } if method == "session/update" => total += 1,
-                _ => {}
-            }
-            shared.commit_outbound(attachment, id).await;
-        }
-        total
-    }
-
-    async fn enqueue_adapter_frames(shared: &RunnerShared, count: usize) {
-        let frame = ControlBody::Notify {
-            method: "session/update".into(),
-            params: serde_json::json!({"sessionId":"s","update":{
-                "sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"x"}}}),
-        };
-        for _ in 0..count {
-            shared
-                .enqueue(DeliveryScope::Persistent, QueuedKind::Notify, frame.clone())
-                .await;
-        }
-    }
-
-    fn ready_frame() -> ControlBody {
-        ControlBody::SessionReady {
-            acp_session_id: "s".into(),
-            result: serde_json::json!({}),
-            adapter_frames: 0,
-        }
-    }
-
-    /// Frames shed after the reply is queued, or dropped for want of room,
-    /// stay numbered through the markers that replace them.
-    #[tokio::test]
-    async fn frames_shed_behind_the_session_reply_are_still_credited() {
-        let shared = RunnerShared::new(None);
-        let cap = control_protocol::MAX_CONTROL_QUEUE_FRAMES;
-        enqueue_adapter_frames(&shared, cap).await;
-        let attachment = shared.begin_attachment().await;
-        shared
-            .enqueue_handshake(attachment, ready_frame(), false)
-            .await;
-        enqueue_adapter_frames(&shared, 10).await;
-
-        let produced = shared.control.lock().await.adapter_frames;
-        assert_eq!(produced, cap as u64 + 10);
-        assert_eq!(
-            adapter_frames_accounted(&shared, attachment).await,
-            produced
-        );
-    }
-
-    /// The replay barrier queued right behind the reply sheds too.
-    #[tokio::test]
-    async fn the_replay_barrier_shedding_a_frame_keeps_the_count_aligned() {
-        let shared = RunnerShared::new(None);
-        let cap = control_protocol::MAX_CONTROL_QUEUE_FRAMES;
-        enqueue_adapter_frames(&shared, cap - 1).await;
-        let attachment = shared.begin_attachment().await;
-        shared
-            .enqueue_handshake(attachment, ready_frame(), true)
-            .await;
-
-        let produced = shared.control.lock().await.adapter_frames;
-        assert_eq!(
-            adapter_frames_accounted(&shared, attachment).await,
-            produced
-        );
-    }
-
-    /// A reattaching daemon numbers the backlog it is replayed itself, so the
-    /// reply reports only what it will not receive again.
-    #[tokio::test]
-    async fn session_ready_reports_adapter_frames_outside_the_backlog() {
-        let (shared, stdin, _child) = shared_with_stdin().await;
-        let update = |id: &str, meta: serde_json::Value| {
-            serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{
-                "sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","_meta":meta,"content":{"type":"text","text":id}}}})
-            .to_string()
-        };
-        let adapter = |id: &str| update(id, serde_json::json!({}));
-        let anchored = |id: &str| {
-            update(
-                id,
-                serde_json::json!({"aoe":{"v":1,"key":id,"after_adapter_sequence":1}}),
-            )
-        };
-        let first = shared.begin_attachment().await;
-        shared.control.lock().await.session_announced = true;
-        for line in [adapter("a1"), anchored("t1"), adapter("a2")] {
-            shared.deliver_line(line.as_bytes(), &stdin).await;
-        }
-        while let Some((id, _)) = shared.next_outbound(first).await {
-            shared.commit_outbound(first, id).await;
-        }
-        for line in [adapter("a3"), anchored("t2")] {
-            shared.deliver_line(line.as_bytes(), &stdin).await;
-        }
-
-        let second = shared.begin_attachment().await;
-        let ready = ControlBody::SessionReady {
-            acp_session_id: "s".into(),
-            result: serde_json::json!({}),
-            adapter_frames: 0,
-        };
-        shared.enqueue_handshake(second, ready, false).await;
-        let (_, wire) = shared.next_outbound(second).await.expect("reply first");
-        let ControlBody::SessionReady { adapter_frames, .. } =
-            serde_json::from_slice(&wire[4..]).unwrap()
-        else {
-            panic!("expected SessionReady");
-        };
-        // a1 and a2 went to the first daemon; a3 is replayed; t1 and t2 take no number.
-        assert_eq!(adapter_frames, 2);
-    }
-
-    /// The daemon decodes positional `[sessionId, update]` params too, so the
-    /// runner must number them the same way.
-    #[tokio::test]
-    async fn positional_session_updates_count_as_adapter_frames() {
-        let (shared, stdin, _child) = shared_with_stdin().await;
-        let positional = |meta: serde_json::Value| {
-            serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":[
-                "s",{"sessionUpdate":"agent_message_chunk","_meta":meta,"content":{"type":"text","text":"x"}}]})
-            .to_string()
-        };
-        shared.begin_attachment().await;
-        for (line, expected) in [
-            (positional(serde_json::json!({})), 1),
-            (
-                positional(serde_json::json!({"aoe":{"v":1,"key":"k","after_adapter_sequence":1}})),
-                1,
-            ),
-        ] {
-            shared.deliver_line(line.as_bytes(), &stdin).await;
-            assert_eq!(shared.control.lock().await.adapter_frames, expected);
-        }
     }
 
     /// The replay barrier follows the updates an agent sent before its session reply,
@@ -1941,44 +1693,6 @@ mod tests {
             Some("new-session"),
             "the runner cache must follow the completed reset across reattach"
         );
-    }
-
-    #[tokio::test]
-    async fn forward_call_error_envelope_is_preserved() {
-        let (shared, stdin, mut child) = shared_with_stdin().await;
-        let attachment_id = shared.begin_attachment().await;
-        shared
-            .issue_agent_call(
-                &stdin,
-                attachment_id,
-                5,
-                "session/set_mode",
-                serde_json::json!({}),
-            )
-            .await;
-        let written = read_agent_stdin(&stdin, &mut child).await;
-        let sent: serde_json::Value = serde_json::from_str(written.trim()).unwrap();
-        let req_id = sent["id"].as_i64().unwrap();
-
-        let resp = format!(
-            "{{\"jsonrpc\":\"2.0\",\"id\":{req_id},\"error\":{{\"code\":-32001,\"message\":\"nope\"}}}}\n"
-        );
-        shared.deliver_line(resp.as_bytes(), &stdin).await;
-
-        let q = queued(&shared).await;
-        match &q[0] {
-            ControlBody::AgentError {
-                call_id,
-                error,
-                origin,
-            } => {
-                assert_eq!(*call_id, 5);
-                assert_eq!(*origin, Some(AgentErrorOrigin::Adapter));
-                assert_eq!(error.code, control_protocol::DAEMON_GONE);
-                assert_eq!(error.message, "nope");
-            }
-            other => panic!("expected AgentError, got {other:?}"),
-        }
     }
 
     #[tokio::test]

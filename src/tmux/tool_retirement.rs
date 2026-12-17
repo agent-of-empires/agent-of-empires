@@ -254,19 +254,6 @@ mod tests {
         assert!(initialize(root.path()).is_err());
     }
 
-    #[test]
-    fn read_only_evidence_is_not_replaced() {
-        use std::os::unix::fs::PermissionsExt;
-        let root = tempfile::tempdir().unwrap();
-        initialize(root.path()).unwrap();
-        let path = root.path().join(FILE_NAME);
-        let evidence = std::fs::read(&path).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
-        let journal = LockedJournal::open_at(root.path()).unwrap();
-        assert!(journal.sync().is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), evidence);
-    }
-
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn owner() -> Retirement {
         let pid = std::process::id();

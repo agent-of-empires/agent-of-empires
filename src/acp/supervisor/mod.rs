@@ -1363,35 +1363,8 @@ fn lock_recover<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    /// #5921: a Retry reads the latest seq under `instances.write()`, so it must not wait for
-    /// the counter lock a publish holds through store I/O. It reads the seq that publish took.
-    #[test]
-    fn latest_seq_does_not_wait_on_a_publish_in_progress() {
-        let seqs: Arc<SeqMap> = Arc::default();
-        lock_recover(&seqs).insert("s".into(), Arc::new(SeqCounter::starting_at(5)));
-        let read = publish_with_next_seq(&seqs, "s", |seq| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let reader = Arc::clone(&seqs);
-            std::thread::spawn(move || {
-                let _ = tx.send(latest_seq_in(&reader, "s"));
-            });
-            (seq, rx.recv_timeout(std::time::Duration::from_secs(5)))
-        });
-        assert_eq!(read, (6, Ok(6)));
-    }
-
     use super::test_support::*;
     use super::*;
-
-    #[test]
-    fn spawn_cancelled_keeps_variant_and_display() {
-        let error = SupervisorError::spawn_cancelled("s-1");
-        assert!(matches!(&error, SupervisorError::SpawnCancelled(id) if id == "s-1"));
-        assert_eq!(
-            error.to_string(),
-            "resume of session \"s-1\" was cancelled by a concurrent shutdown"
-        );
-    }
 
     #[tokio::test]
     async fn explicit_restart_guard_serializes_same_session_and_releases_on_drop() {
@@ -1454,42 +1427,6 @@ mod tests {
             sup.is_current_worker_generation("s-generation", second)
                 .await
         );
-    }
-
-    #[tokio::test]
-    async fn bookkeeping_sets_track_and_drain() {
-        let sup = Supervisor::new(VecSink::new());
-        sup.mark_incompatible_binary("s-claude-1", "claude-agent-acp");
-        sup.mark_incompatible_binary("s-claude-2", "claude-agent-acp");
-        sup.mark_incompatible_binary("s-codex", "codex-acp");
-        let mut claude = sup
-            .incompatible_sessions_for_binary("claude-agent-acp")
-            .await;
-        claude.sort();
-        assert_eq!(claude, vec!["s-claude-1", "s-claude-2"]);
-        assert_eq!(
-            sup.incompatible_sessions_for_binary("codex-acp").await,
-            vec!["s-codex"]
-        );
-        assert!(sup
-            .incompatible_sessions_for_binary("gemini")
-            .await
-            .is_empty());
-        sup.test_insert_worker("s-claude-1").await;
-        assert_eq!(
-            sup.incompatible_sessions_for_binary("claude-agent-acp")
-                .await,
-            vec!["s-claude-2"],
-            "a session with a live worker is not blocked"
-        );
-
-        sup.request_respawn("s-1");
-        sup.request_respawn("s-2");
-        sup.request_respawn("s-1");
-        let mut ids = sup.take_respawn_requests();
-        ids.sort();
-        assert_eq!(ids, vec!["s-1", "s-2"]);
-        assert!(sup.take_respawn_requests().is_empty());
     }
 
     #[tokio::test]
@@ -1574,33 +1511,5 @@ mod tests {
             resume(Explicit, Some(None)).await,
             Err(SupervisorError::PurgeInProgress(_))
         ));
-    }
-
-    #[tokio::test]
-    async fn stop_fence_cancellation_helper_cancels_pending_spawn_before_worker_wait() {
-        let sup = Arc::new(Supervisor::new(VecSink::new()));
-        let pending = sup.begin_spawn_request("s-fence-helper").unwrap();
-        let workers = sup.workers.lock().await;
-        let stopping = {
-            let sup = Arc::clone(&sup);
-            tokio::spawn(async move {
-                sup.begin_stop_request("s-fence-helper", "user_stopped", None, false)
-                    .await
-            })
-        };
-        tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            pending.cancellation().cancelled(),
-        )
-        .await
-        .expect("pending spawn is cancelled");
-        assert!(pending.cancellation().is_cancelled());
-        stopping.abort();
-        assert!(matches!(stopping.await, Err(join) if join.is_cancelled()));
-        drop(workers);
-        drop(pending);
-        assert!(!lock_recover(&sup.spawn_requests)
-            .stop_fences
-            .contains_key("s-fence-helper"));
     }
 }

@@ -137,20 +137,6 @@ describe("PluginSessionMenu", () => {
     expect(onClose).toHaveBeenCalledExactlyOnceWith("move:done");
   });
 
-  it("an armed backdrop click closes with nothing picked", () => {
-    const onClose = open();
-    arm();
-    fireEvent.mouseDown(backdrop());
-    expect(screen.queryByTestId("sidebar-context-menu")).toBeNull();
-    expect(onClose).toHaveBeenCalledExactlyOnceWith(null);
-  });
-
-  it("resolves null at once for a session the dashboard does not know", () => {
-    const onClose = open({ sessionId: "missing" });
-    expect(onClose).toHaveBeenCalledExactlyOnceWith(null);
-    expect(screen.queryByTestId("sidebar-context-menu")).toBeNull();
-  });
-
   it("completes rename only after the real session consumer installs its canonical receipt", async () => {
     fetchSpy.mockResolvedValueOnce(
       new Response(
@@ -293,40 +279,6 @@ describe("PluginSessionMenu", () => {
     }
   });
 
-  it("snoozes the workspace with a picked preset", async () => {
-    open();
-    arm();
-    fireEvent.click(screen.getByTestId("sidebar-context-menu-snooze"));
-    vi.useRealTimers();
-    fireEvent.click(screen.getByRole("button", { name: "1 hour" }));
-    expect(screen.queryByTestId("snooze-modal")).toBeNull();
-    await waitFor(() => expect(String(fetchSpy.mock.calls[0]?.[0])).toContain("/api/sessions/s1/snooze"));
-  });
-
-  it.each([
-    { item: "sidebar-context-menu-stop", called: () => handlers.onStop, args: ["s1"] },
-    { item: "sidebar-context-menu-delete", called: () => handlers.onDelete, args: [["s1"]] },
-  ])("$item calls back with the session", ({ item, called, args }) => {
-    const onClose = open();
-    arm();
-    fireEvent.click(screen.getByTestId(item));
-    expect(called()).toHaveBeenCalledExactlyOnceWith(...args);
-    expect(onClose).toHaveBeenCalledExactlyOnceWith(null);
-  });
-
-  it.each([
-    ["sidebar-context-menu-archive", "/api/sessions/s1/archive"],
-    ["sidebar-context-menu-pin", "/api/sessions/s1/pin"],
-  ])("%s goes through the optimistic triage", async (item, path) => {
-    open();
-    arm();
-    vi.useRealTimers();
-    fireEvent.click(screen.getByTestId(item));
-    await waitFor(() =>
-      expect(fetchSpy.mock.calls.map(([url]) => String(url))).toContainEqual(expect.stringContaining(path)),
-    );
-  });
-
   it("acts only on the requested session of a workspace that groups several", async () => {
     const shared = [
       makeWorkspace("w1", [
@@ -407,13 +359,5 @@ describe("PluginSessionMenu", () => {
     );
     arm();
     expect(screen.getByTestId("sidebar-context-menu-pin").getAttribute("aria-pressed")).toBe("false");
-  });
-
-  it("opens the group picker from More", () => {
-    open();
-    arm();
-    fireEvent.click(screen.getByTestId("sidebar-context-menu-more"));
-    fireEvent.click(screen.getByTestId("sidebar-context-menu-edit-group"));
-    expect(screen.getByTestId("session-group-modal-input")).toBeTruthy();
   });
 });

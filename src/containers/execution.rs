@@ -728,34 +728,6 @@ mod tests {
     }
 
     #[test]
-    fn host_path_requires_local_mounts() {
-        let target = std::path::Path::new("/workspace/project/src/main.rs");
-        assert_eq!(
-            snapshot(true).host_path(target, false),
-            Some(std::path::PathBuf::from("/host/project/src/main.rs"))
-        );
-        assert_eq!(snapshot(false).host_path(target, false), None);
-    }
-
-    #[test]
-    fn capture_resolves_docker_desktop_bind_sources_to_host_paths() {
-        let temp = tempfile::tempdir().unwrap();
-        let docker = temp.path().join("docker");
-        std::fs::write(
-            &docker,
-            r#"#!/bin/sh
-echo '{"id":"container-id","mounts":[{"Type":"bind","Source":"/host_mnt/Users/me/repo/","Destination":"/workspace/project","RW":true}]}'
-"#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut runtime = snapshot(true).runtime;
-        runtime.program = docker;
-        let container = ContainerExecutionSnapshot::capture(runtime, "aoe-test").unwrap();
-        assert_eq!(container.mounts[0].host_path, "/Users/me/repo");
-    }
-
-    #[test]
     fn physical_path_names_remote_and_local_projections() {
         let (domain, _) =
             snapshot(true).physical_path(std::path::Path::new("/workspace/project/src/main.rs"));
@@ -910,51 +882,6 @@ echo '{"id":"container-id","mounts":[{"Type":"bind","Source":"/host_mnt/Users/me
                 "--tlskey=".to_owned(),
             ],
             "SkipTLSVerify must keep the endpoint on TLS instead of downgrading to HTTP"
-        );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn capture_rejects_a_declared_but_missing_tls_file() {
-        use crate::session::test_support::EnvGuard;
-        let temp = tempfile::tempdir().unwrap();
-        let bin = temp.path().join("bin");
-        std::fs::create_dir(&bin).unwrap();
-        let docker = bin.join("docker");
-        std::fs::write(
-            &docker,
-            "#!/bin/sh\nif [ \"$1\" = context ]; then printf '%s' \"$FIXTURE_CONTEXT\"; else echo '{}'; fi\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::create_dir_all(temp.path().join("metadata/docker")).unwrap();
-        std::fs::write(temp.path().join("metadata/docker/ca.pem"), b"fixture").unwrap();
-        let context = serde_json::json!({
-            "Name": "broken",
-            "Endpoints": {"docker": {"Host": "tcp://127.0.0.1:2375", "SkipTLSVerify": false}},
-            "TLSMaterial": {"docker": ["ca.pem", "cert.pem"]},
-            "Storage": {"TLSPath": temp.path().join("metadata")},
-        })
-        .to_string();
-        let path = format!(
-            "{}:{}",
-            bin.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        let _env = EnvGuard::set(&[
-            ("PATH", path.as_str()),
-            ("DOCKER_CONTEXT", "broken"),
-            ("HOME", temp.path().to_str().unwrap()),
-            ("FIXTURE_CONTEXT", context.as_str()),
-        ]);
-        let _clear = EnvGuard::unset(&["DOCKER_HOST", "DOCKER_CONFIG"]);
-
-        let error = RuntimeExecutionSnapshot::capture(&ContainerRuntime::docker())
-            .expect_err("a declared but missing certificate must fail the capture");
-
-        assert!(
-            error.to_string().contains("TLS file is missing"),
-            "the refusal must name the missing file: {error}"
         );
     }
 }

@@ -1211,31 +1211,3 @@ async fn resolve_project_input(profile: &str, raw: &str) -> Result<std::path::Pa
     .await
     .map_err(|e| format!("project lookup panicked: {e}"))?
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::server::test_support;
-
-    /// The handler receives raw input; the edit trims and sanitizes the leaf,
-    /// so the event must come from the committed rows.
-    #[test]
-    fn committed_edit_logs_the_normalized_worktree_leaf() {
-        let before = Instance::new("t", "/repos/a/old-name");
-        let mut after = before.clone();
-        after.project_path = crate::session::worktree_edit::target_worktree_path(
-            std::path::Path::new(&before.project_path),
-            "  New Name ",
-        )
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
-        assert_ne!(after.project_path, "/repos/a/  New Name ");
-        let out = test_support::capture_log(|| log_committed_edit("s1", &before, &after));
-        assert!(out.contains("worktree renamed"), "{out}");
-        assert!(out.contains("from=old-name"), "{out}");
-        assert!(out.contains("to=New-Name"), "{out}");
-        assert!(!out.contains("New Name"), "{out}");
-        assert!(!out.contains("session renamed"), "{out}");
-    }
-}

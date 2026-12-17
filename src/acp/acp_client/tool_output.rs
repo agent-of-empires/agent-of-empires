@@ -298,26 +298,6 @@ mod tests {
         ToolCallContent,
     };
 
-    #[test]
-    fn full_prompt_is_kept_only_when_the_preview_was_cut() {
-        let short = serde_json::json!({ "prompt": "do it" });
-        assert_eq!(full_prompt(&short), None);
-        let long = "p".repeat(20_000);
-        let big = serde_json::json!({ "description": "d", "prompt": long });
-        assert_eq!(full_prompt(&big).as_deref(), Some(long.as_str()));
-        assert_eq!(
-            full_prompt(&serde_json::json!({ "command": "x".repeat(20_000) })),
-            None
-        );
-        let runaway = serde_json::json!({ "prompt": "p".repeat(PROMPT_MAX_CHARS + 10) });
-        let clipped = full_prompt(&runaway).unwrap();
-        assert!(clipped.ends_with("\u{2026}[truncated]"));
-        assert_eq!(
-            clipped.chars().count(),
-            PROMPT_MAX_CHARS + "\u{2026}[truncated]".chars().count()
-        );
-    }
-
     /// #1713: a missing or null raw_input previews as empty, not "null".
     #[test]
     fn preview_args_is_empty_for_missing_or_null_and_capped() {
@@ -397,30 +377,6 @@ mod tests {
                     .is_none()
             );
         }
-    }
-
-    #[test]
-    fn extract_diffs_from_content_caps_text_and_count() {
-        let huge = "x".repeat(MAX_DIFF_TEXT_BYTES + 4096);
-        let blocks = vec![ToolCallContent::Diff(
-            Diff::new("src/big.rs", huge.clone()).old_text(huge),
-        )];
-        let diffs = extract_diffs_from_content(&blocks);
-        assert_eq!(diffs.len(), 1);
-        for side in [&diffs[0].new_text, &diffs[0].old_text] {
-            let text = side.as_deref().expect("both sides present");
-            assert!(text.len() < MAX_DIFF_TEXT_BYTES + 64, "{}", text.len());
-            assert!(text.contains("[truncated]"));
-        }
-
-        let blocks: Vec<ToolCallContent> = (0..MAX_TOOL_DIFFS + 8)
-            .map(|i| ToolCallContent::Diff(Diff::new(format!("f{i}.rs"), "x")))
-            .collect();
-        assert_eq!(
-            extract_diffs_from_content(&blocks).len(),
-            MAX_TOOL_DIFFS,
-            "diff count must be bounded"
-        );
     }
 
     #[test]

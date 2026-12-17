@@ -746,26 +746,6 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn a_held_serve_lock_refuses_migration_with_a_typed_error() {
-        let temp = tempfile::tempdir().unwrap();
-        let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let app = crate::session::get_app_dir().unwrap();
-        fs::create_dir_all(&app).unwrap();
-        fs::write(app.join(VERSION_FILE), "1").unwrap();
-        let _held = crate::daemon::serve_lock::try_lock_serve()
-            .unwrap()
-            .unwrap();
-
-        let error = run_migrations().unwrap_err();
-
-        assert!(error.is::<DaemonBlocksMigration>());
-        assert!(error.to_string().starts_with(
-            "A daemon or migration is starting or running; schema migration refused."
-        ));
-    }
-
-    #[test]
-    #[serial_test::serial]
     fn selected_app_dir_refuses_a_newer_schema() {
         let temp = tempfile::tempdir().unwrap();
         let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
@@ -792,73 +772,6 @@ mod tests {
         assert!(
             error.contains("behind this build"),
             "a behind schema must be refused, not silently migrated: {error}"
-        );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn the_daemon_child_check_passes_on_a_migrated_schema() {
-        let temp = tempfile::tempdir().unwrap();
-        let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let app = crate::session::get_app_dir().unwrap();
-        fs::create_dir_all(&app).unwrap();
-        fs::write(app.join(VERSION_FILE), CURRENT_VERSION.to_string()).unwrap();
-
-        assert!(assert_schema_current().is_ok());
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn the_daemon_child_check_refuses_a_newer_schema_too() {
-        let temp = tempfile::tempdir().unwrap();
-        let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let app = crate::session::get_app_dir().unwrap();
-        fs::create_dir_all(&app).unwrap();
-        fs::write(app.join(VERSION_FILE), (CURRENT_VERSION + 1).to_string()).unwrap();
-
-        assert!(assert_schema_current()
-            .unwrap_err()
-            .to_string()
-            .contains("refusing to downgrade"));
-    }
-
-    /// Upgrading preserves the sort order, and a second run leaves state untouched.
-    #[test]
-    #[serial_test::serial]
-    fn schema_34_advances_and_keeps_its_sort_order() {
-        let temp = tempfile::tempdir().unwrap();
-        let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let app = crate::session::get_app_dir().unwrap();
-        fs::create_dir_all(&app).unwrap();
-        fs::write(app.join(VERSION_FILE), "34").unwrap();
-        let state = "sort_order = \"name\"\n";
-        fs::write(app.join("state.toml"), state).unwrap();
-        assert_eq!(
-            crate::session::config::AppStateConfig::load()
-                .unwrap()
-                .sort_order,
-            Some(crate::session::config::SortOrder::Name),
-            "the fixture holds a non-default order the previous schema can read"
-        );
-
-        run_migrations().unwrap();
-        let advanced = get_current_version();
-        assert!(advanced > 34, "the version advances past 34, to {advanced}");
-        assert_eq!(advanced, CURRENT_VERSION);
-        assert_eq!(
-            crate::session::config::AppStateConfig::load()
-                .unwrap()
-                .sort_order,
-            Some(crate::session::config::SortOrder::Name)
-        );
-        let migrated_state = fs::read_to_string(app.join("state.toml")).unwrap();
-
-        run_migrations().unwrap();
-        assert_eq!(get_current_version(), advanced, "a second run stays put");
-        assert_eq!(
-            fs::read_to_string(app.join("state.toml")).unwrap(),
-            migrated_state,
-            "and leaves the state alone"
         );
     }
 

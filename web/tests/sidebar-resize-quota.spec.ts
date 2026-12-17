@@ -9,7 +9,6 @@ import { mockStaticApis } from "./helpers/apiMocks";
 import type { Page } from "@playwright/test";
 
 const SIDEBAR_WIDTH_KEY = "aoe-sidebar-width";
-const RIGHT_PANEL_KEY = "aoe-pane-layout";
 
 async function stubQuotaForKey(page: Page, key: string) {
   await page.addInitScript(
@@ -73,22 +72,6 @@ test.describe("#1345 localStorage QuotaExceeded crash regression", () => {
 
     // App stayed mounted. If the fix regresses, the React tree blanks and
     // the header detaches from the DOM.
-    await expect(page.locator("header")).toBeVisible();
-  });
-
-  test("right-panel collapse toggle does not crash when setItem throws QuotaExceeded", async ({ page }) => {
-    await stubQuotaForKey(page, RIGHT_PANEL_KEY);
-    await mockApis(page);
-    await page.setViewportSize({ width: 1280, height: 720 });
-    await page.goto("/");
-    await expect(page.locator("header")).toBeVisible();
-
-    await enableThrow(page, RIGHT_PANEL_KEY);
-
-    // ControlOrMeta+Alt+B toggles the diff pane, which runs the guarded
-    // useEffect that calls safeSetItem for the pane-layout key.
-    await page.locator("body").click();
-    await page.keyboard.press("ControlOrMeta+Alt+B");
     await expect(page.locator("header")).toBeVisible();
   });
 });

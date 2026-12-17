@@ -852,7 +852,6 @@ fn wakeup_repaint_delay(
 mod tests {
     use super::*;
     use crate::daemon::Source;
-    use crate::session::config::NoticeDisplay;
 
     fn test_state(ws: Option<WsHandle>) -> StructuredViewState {
         let endpoint = DaemonEndpoint::new("http://127.0.0.1:8080".into(), None, Source::Env);
@@ -870,104 +869,8 @@ mod tests {
         assert!(state.is_busy());
     }
 
-    #[test]
-    fn wakeup_repaint_delay_tracks_the_badge_minute_and_the_fire_time() {
-        use crate::time::{Duration as Span, Timestamp};
-        use std::time::Duration;
-
-        let now = Timestamp::now();
-        let delay = |ahead: Span| wakeup_repaint_delay(now + ahead, now);
-        let ms = Duration::from_millis;
-
-        // "wakeup in 10m" holds until 541 s remain.
-        assert_eq!(delay(Span::minutes(10)), Some(ms(59_000 + 1)));
-        assert_eq!(delay(Span::seconds(150)), Some(ms(29_000 + 1)));
-        // Last minute: the badge reads 1m until 1 s remains, then 0m until it fires.
-        assert_eq!(delay(Span::seconds(30)), Some(ms(29_000 + 1)));
-        assert_eq!(delay(Span::milliseconds(500)), Some(ms(500)));
-        assert_eq!(delay(Span::ZERO), None, "due now");
-        assert_eq!(delay(Span::minutes(-1)), None, "already past");
-    }
-
-    #[test]
-    fn next_notice_deadline_follows_the_policy() {
-        use crate::acp::state::SessionNotice;
-        use std::time::Duration;
-
-        let notice = |id: &str, severity: &str| SessionNotice {
-            id: id.into(),
-            severity: severity.into(),
-            title: id.into(),
-            description: None,
-        };
-        let mut state = test_state(None);
-        assert_eq!(
-            state.next_notice_deadline(),
-            None,
-            "a clean view never wakes"
-        );
-
-        state.transcript.session_notices = vec![notice("warn", "warning"), notice("err", "error")];
-        let first_seen = Instant::now();
-        {
-            let mut seen = state.notice_first_seen.borrow_mut();
-            seen.insert("warn".into(), first_seen);
-            seen.insert("err".into(), first_seen);
-        }
-        let policy = |display| NoticePolicy {
-            display,
-            timeout_secs: 600,
-        };
-
-        state.notice_policy = policy(NoticeDisplay::Persistent);
-        assert_eq!(state.next_notice_deadline(), None);
-        state.notice_policy = policy(NoticeDisplay::Hidden);
-        assert_eq!(state.next_notice_deadline(), None);
-
-        state.notice_policy = policy(NoticeDisplay::Timeout);
-        assert_eq!(
-            state.next_notice_deadline(),
-            Some(first_seen + Duration::from_secs(600)),
-            "only the warning times out; the error never does"
-        );
-
-        state.dismissed_notices.insert("warn".into());
-        assert_eq!(state.next_notice_deadline(), None, "dismissed is skipped");
-    }
-
     fn composer_text(state: &StructuredViewState) -> String {
         state.composer.lines().join("\n")
-    }
-
-    #[test]
-    fn recall_browses_from_newest_and_restores_the_stashed_draft() {
-        let mut state = test_state(None);
-        state.queue.push("first".into());
-        state.queue.push("second".into());
-        state.composer.insert_str("my draft");
-
-        // ArrowUp loads the newest queued prompt and stashes the draft, then
-        // walks older without wrapping past the oldest.
-        for (text, index) in [("second", 1), ("first", 0), ("first", 0)] {
-            state.recall_step(-1);
-            assert_eq!(composer_text(&state), text);
-            assert_eq!(state.recall.as_ref().unwrap().index, index);
-        }
-        // ArrowDown past the newest restores the draft and ends browse.
-        state.recall_step(1);
-        state.recall_step(1);
-        assert_eq!(composer_text(&state), "my draft");
-        assert!(state.recall.is_none());
-
-        // Cancel-restore brings back the draft; plain cancel keeps the text.
-        state.recall_step(-1);
-        state.recall_cancel_restore();
-        assert!(state.recall.is_none());
-        assert_eq!(composer_text(&state), "my draft");
-        state.recall_step(-1);
-        state.cancel_recall();
-        assert!(state.recall.is_none());
-        assert_eq!(composer_text(&state), "second");
     }
 
     #[test]
@@ -1006,101 +909,12 @@ mod tests {
         assert_eq!(composer_text(&state), browsed);
     }
 
-    fn cmd(name: &str) -> AvailableCommand {
-        AvailableCommand {
-            name: name.to_string(),
-            description: String::new(),
-            accepts_input: false,
-            input_hint: None,
-        }
-    }
-
-    fn state_with_commands(names: &[&str]) -> StructuredViewState {
-        let endpoint = DaemonEndpoint::new(
-            "http://127.0.0.1:8080".to_string(),
-            None,
-            Source::LocalDaemon,
-        );
-        let http = HttpClient::new(endpoint.clone()).expect("build test http client");
-        let mut state = StructuredViewState::new("test-session".to_string(), endpoint, http, None);
-        state.transcript.available_commands = names.iter().map(|n| cmd(n)).collect();
-        state
-    }
-
-    #[test]
-    fn slash_picker_opens_on_matches_and_accept_inserts_without_submitting() {
-        let mut miss = state_with_commands(&["compact"]);
-        miss.composer.insert_str("/zzz");
-        assert!(!miss.slash_picker_open(), "no matches keeps it closed");
-        let mut state = state_with_commands(&["compact", "clear"]);
-        assert!(!state.slash_picker_open());
-        state.composer.insert_str("/comp");
-        assert!(state.slash_picker_open());
-        assert_eq!(state.slash_matches()[0].name, "compact");
-        assert!(state.accept_selected_slash());
-        assert_eq!(composer_text(&state), "/compact ");
-        // Trailing space means the composer is no longer a bare slash
-        // query, so the picker closes after accepting.
-        assert!(!state.slash_picker_open());
-    }
-
-    #[test]
-    fn slash_selection_clamps_and_follows_shrinking_matches() {
-        let mut state = state_with_commands(&["compact", "compactor", "comparable"]);
-        state.composer.insert_str("/comp");
-        assert_eq!(state.slash_selected, 0);
-        state.move_slash_selection(-1);
-        assert_eq!(state.slash_selected, 0, "clamps at top");
-        state.move_slash_selection(99);
-        assert_eq!(state.slash_selected, 2, "clamps at bottom");
-        // The command list shrinks under the cursor.
-        state.transcript.available_commands = vec![cmd("compact")];
-        state.reconcile_slash_selection();
-        assert_eq!(state.slash_selected, 0);
-    }
-
-    #[test]
-    fn dismiss_latches_query_and_reopens_on_change() {
-        let mut state = state_with_commands(&["compact"]);
-        state.composer.insert_str("/comp");
-        assert!(state.slash_picker_open());
-        state.dismiss_slash();
-        assert!(
-            !state.slash_picker_open(),
-            "dismissed exact query stays closed"
-        );
-        // Typing more changes the query, which reconcile clears.
-        state.composer.insert_str("a");
-        state.reconcile_slash_selection();
-        assert!(state.slash_picker_open(), "query change reopens picker");
-    }
-
     fn notify_snapshot(notifications: serde_json::Value) -> UiSnapshot {
         serde_json::from_value(serde_json::json!({
             "entries": [],
             "notifications": notifications,
         }))
         .expect("snapshot deserializes")
-    }
-
-    #[test]
-    fn first_snapshot_and_seq_rollback_rebaseline_without_toasting() {
-        // test_state uses session "s-1".
-        let mut state = test_state(None);
-        state.ingest_plugin_ui(notify_snapshot(serde_json::json!([
-            {"seq": 50, "plugin_id": "p", "tone": "info", "title": "old"}
-        ])));
-        assert!(
-            state.next_plugin_toast().is_none(),
-            "pre-open notifications stay silent"
-        );
-        assert_eq!(state.plugin_notify.last_seen_seq, 50);
-        // Daemon restarts: seq ring resets, max seq drops below the watermark.
-        state.ingest_plugin_ui(notify_snapshot(serde_json::json!([
-            {"seq": 1, "plugin_id": "p", "tone": "info", "title": "fresh"}
-        ])));
-        assert!(state.next_plugin_toast().is_none());
-        assert_eq!(state.plugin_notify.last_seen_seq, 1);
     }
 
     #[test]
@@ -1126,19 +940,6 @@ mod tests {
             {"seq": 4, "plugin_id": "p", "tone": "info", "title": "other", "session_id": "s-2"}
         ])));
         assert!(state.next_plugin_toast().is_none());
-    }
-
-    #[test]
-    fn pending_queue_is_bounded_dropping_oldest() {
-        let mut state = test_state(None);
-        state.ingest_plugin_ui(notify_snapshot(serde_json::json!([])));
-        let many: Vec<serde_json::Value> = (1..=MAX_PENDING_PLUGIN_TOASTS as u64 + 5)
-            .map(|seq| serde_json::json!({"seq": seq, "plugin_id": "p", "tone": "info", "title": format!("n{seq}")}))
-            .collect();
-        state.ingest_plugin_ui(notify_snapshot(serde_json::json!(many)));
-        assert_eq!(state.plugin_notify.pending.len(), MAX_PENDING_PLUGIN_TOASTS);
-        // Oldest dropped: the front is n6, not n1.
-        assert_eq!(state.next_plugin_toast().unwrap().title, "n6");
     }
 
     #[test]

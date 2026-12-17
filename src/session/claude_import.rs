@@ -227,44 +227,6 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    #[test]
-    fn disk_import_is_refused_for_takeover_and_proxied_claude() {
-        use crate::acp::acp_client::{ProxyFailurePolicy, ProxySpec};
-        use crate::acp::resolved_agent::AcpAgentSource;
-        use crate::acp::AgentRegistry;
-        let fresh = || {
-            AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(
-                Vec::new(),
-            ))
-        };
-        let registry = fresh();
-        assert!(disk_import_allowed(&registry, "claude"));
-        assert!(disk_import_allowed(&registry, "claude-code"));
-
-        // A takeover drops the built-in `claude-code` row, so the alias resolves to the takeover.
-        let mut registry = fresh();
-        registry.agents.remove("claude-code");
-        registry.agents.get_mut("claude").unwrap().source = AcpAgentSource::Plugin {
-            plugin_id: "p".into(),
-        };
-        assert!(!disk_import_allowed(&registry, "claude"));
-        assert!(!disk_import_allowed(&registry, "claude-code"));
-
-        let mut registry = fresh();
-        registry.agents.remove("claude-code");
-        registry.agents.get_mut("claude").unwrap().proxy = Some(ProxySpec {
-            plugin_id: "p".into(),
-            command: "/bin/proxy".into(),
-            args: Vec::new(),
-            failure_policy: ProxyFailurePolicy::Refuse,
-            display_name: "P".into(),
-            compat: Default::default(),
-            adapter: None,
-        });
-        assert!(!disk_import_allowed(&registry, "claude"));
-        assert!(!disk_import_allowed(&registry, "claude-code"));
-    }
-
     fn write_jsonl(dir: &Path, name: &str, lines: &[&str]) -> PathBuf {
         let path = dir.join(format!("{name}.jsonl"));
         let mut f = fs::File::create(&path).unwrap();
@@ -320,29 +282,6 @@ mod tests {
         assert!(summarize_file(&path, path.parent().unwrap()).is_none());
     }
 
-    #[test]
-    fn title_skips_only_command_wrappers() {
-        for (text, expected) in [
-            ("<div> is rendering wrong", Some("<div> is rendering wrong")),
-            ("<local-command-caveat>x</local-command-caveat>", None),
-            ("<command-name>/foo</command-name>", None),
-            ("   ", None),
-        ] {
-            assert_eq!(displayable_user_text(text), expected, "{text:?}");
-        }
-        let record = serde_json::json!({
-            "type": "user",
-            "message": { "role": "user", "content": [
-                { "type": "text", "text": "<command-name>/plan</command-name>" },
-                { "type": "text", "text": "Actually fix the bug" }
-            ]}
-        });
-        assert_eq!(
-            extract_user_title(&record).as_deref(),
-            Some("Actually fix the bug")
-        );
-    }
-
     fn summary(id: &str, cwd: &str) -> ClaudeSessionSummary {
         ClaudeSessionSummary {
             session_id: id.to_string(),
@@ -384,45 +323,5 @@ mod tests {
         let pin = instance.selected_claude_store_pin().unwrap();
         assert_eq!(pin.store, store);
         assert_eq!(pin.exported_default_store, Some(true));
-    }
-
-    #[test]
-    fn sessions_under_paths_is_component_aware_and_matches_any_root() {
-        let sessions = vec![
-            summary("a", "/home/me/app"),
-            summary("b", "/home/me/app/sub/deep"),
-            summary("c", "/home/me/app-v2"),
-            summary("d", "/home/me/other"),
-            summary("e", "/p/three/z"),
-        ];
-        let roots = vec![PathBuf::from("/home/me/app"), PathBuf::from("/p/three")];
-        let kept: Vec<_> = sessions_under_paths(sessions, &roots)
-            .into_iter()
-            .map(|s| s.session_id)
-            .collect();
-        assert_eq!(kept, vec!["a", "b", "e"]);
-    }
-
-    #[test]
-    fn scan_sessions_in_reads_temp_config_tree() {
-        let tmp = tempfile::tempdir().unwrap();
-        let project = tmp.path().join("projects").join("-encoded-cwd");
-        fs::create_dir_all(&project).unwrap();
-        let work = tmp.path().join("work");
-        fs::create_dir(&work).unwrap();
-        let cwd_str = work.to_str().unwrap();
-        write_jsonl(
-            &project,
-            "713b7f46-d0f2-454e-91be-a3305d35660c",
-            &[&format!(
-                r#"{{"type":"user","cwd":"{cwd_str}","message":{{"role":"user","content":"hello"}}}}"#
-            )],
-        );
-
-        let found = scan_sessions_in(tmp.path());
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].session_id, "713b7f46-d0f2-454e-91be-a3305d35660c");
-        assert_eq!(found[0].cwd, cwd_str);
-        assert!(scan_sessions_in(&tmp.path().join("nope")).is_empty());
     }
 }

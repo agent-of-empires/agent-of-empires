@@ -14,7 +14,6 @@ export type FeatureUse =
   | "snooze_toggle"
   | "unread_toggle"
   | "row_reorder"
-  | "attention_jump"
   | "focus_mode"
   | "fork"
   | "auto_name"

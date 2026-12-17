@@ -39,7 +39,6 @@ import {
 import type { PathOrder } from "../../lib/sidebarGroups";
 import type { ProjectInfo, Workspace } from "../../lib/types";
 import type { SharedRead } from "../useSessions";
-import { useAttentionJump } from "../useAttentionJump";
 import { useNestedSidebarGroups } from "../useNestedSidebarGroups";
 import { isSyntheticGroup, useRepoGroups } from "../useRepoGroups";
 import { useSessionGroups } from "../useSessionGroups";
@@ -260,12 +259,11 @@ export function useSidebarModel({
   const session = useSessionGroups(workspaces, compareWorkspace, comparePaths);
   const nested = useNestedSidebarGroups(repo.groups, compareWorkspace, comparePaths);
 
-  // The rendered groups in display order, so jump-to-next and drags follow what the user sees.
+  // The rendered groups in display order, so drags follow what the user sees.
   const displayGroups = useMemo(
     () => (groupBy === "project" ? nested.groups.flatMap((n) => n.subgroups) : session.groups),
     [groupBy, nested.groups, session.groups],
   );
-  const attentionJump = useAttentionJump(displayGroups);
 
   // Says why the list moved when another Client kind changed the view, and only when the rows on screen moved. Only a
   // change between two Daemon reads is named, so a refused local pick falling back is not blamed on a peer.
@@ -747,6 +745,5 @@ export function useSidebarModel({
     moveWorkspace,
     moveRepository,
     moveGroupHeader,
-    attentionJump,
   };
 }

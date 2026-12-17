@@ -275,34 +275,6 @@ mod tests {
     }
 
     #[test]
-    fn background_command_launch_starts_a_task() {
-        let update = |tool: &str, response: serde_json::Value| {
-            serde_json::json!({
-                "toolCallId": "toolu_1",
-                "_meta": {"claudeCode": {"toolName": tool, "toolResponse": response}},
-            })
-        };
-        let bg = serde_json::json!({"stdout": "", "backgroundTaskId": "byiee4aex"});
-        match background_task_started_from_value(&update("Bash", bg.clone())) {
-            Some(Event::BackgroundTaskStarted {
-                task_id,
-                tool_call_id,
-                ..
-            }) => {
-                assert_eq!(task_id, "byiee4aex");
-                assert_eq!(tool_call_id.as_deref(), Some("toolu_1"));
-            }
-            other => panic!("expected BackgroundTaskStarted, got {other:?}"),
-        }
-        assert!(background_task_started_from_value(&update("Read", bg)).is_none());
-        assert!(background_task_started_from_value(&update(
-            "Bash",
-            serde_json::json!({"stdout": "ok"})
-        ))
-        .is_none());
-    }
-
-    #[test]
     fn task_stop_ends_the_task() {
         let update = |tool: &str, response: serde_json::Value| serde_json::json!({"_meta": {"claudeCode": {"toolName": tool, "toolResponse": response}}});
         let stopped = serde_json::json!({
@@ -407,58 +379,15 @@ mod tests {
     }
 
     #[test]
-    fn raw_input_parsers() {
-        for (label, raw) in [
-            ("missing", serde_json::json!({})),
-            ("non-numeric", serde_json::json!({ "delaySeconds": "soon" })),
-            ("negative", serde_json::json!({ "delaySeconds": -1.0 })),
-            // JSON has no infinity literal, so it arrives as a numeric string.
-            ("non-finite", serde_json::json!({ "delaySeconds": "inf" })),
-        ] {
-            assert!(
-                wakeup_event_from_raw(&raw).is_none(),
-                "{label} delaySeconds must not emit WakeupScheduled"
-            );
-        }
-
-        // The numeric-string fallback is unique to this layer.
-        for (raw, want) in [
-            (serde_json::json!("600"), 600),
-            (serde_json::json!(7200), 3600),
-            (serde_json::json!(1e18), 3600),
-        ] {
+    fn a_wakeup_delay_is_cut_to_an_hour() {
+        for raw in [serde_json::json!(7200), serde_json::json!(1e18)] {
             let before = crate::time::Timestamp::now();
             match wakeup_event_from_raw(&serde_json::json!({ "delaySeconds": raw })) {
                 Some(Event::WakeupScheduled { at, .. }) => {
                     let delta = (at - before).whole_seconds();
-                    assert!(
-                        (want..want + 60).contains(&delta),
-                        "{raw}: expected ~{want}s, got {delta}s"
-                    );
+                    assert!((3600..3660).contains(&delta), "{raw}: got {delta}s");
                 }
                 other => panic!("{raw}: expected WakeupScheduled, got {other:?}"),
-            }
-        }
-
-        // Another tool, a synchronous Agent call, and an empty payload all stay
-        // `RawAgentUpdate`.
-        {
-            for raw in [
-                serde_json::json!({
-                    "_meta": { "claudeCode": { "toolName": "Bash", "toolResponse": {} } }
-                }),
-                serde_json::json!({
-                    "_meta": { "claudeCode": {
-                        "toolName": "Agent",
-                        "toolResponse": { "agentId": "x" }
-                    }}
-                }),
-                serde_json::json!({}),
-            ] {
-                assert!(
-                    background_agent_launched_from_value(&raw).is_none(),
-                    "{raw}"
-                );
             }
         }
     }

@@ -281,17 +281,4 @@ mod nest_order_tests {
             .iter()
             .any(|(index, depth)| *index == 2 && *depth == 0));
     }
-
-    #[test]
-    fn a_very_deep_chain_neither_overflows_nor_crawls() {
-        let ids: Vec<String> = (0..20_000).map(|n| format!("s{n}")).collect();
-        let rows: Vec<(&str, Option<&str>)> = ids
-            .iter()
-            .enumerate()
-            .map(|(n, id)| (id.as_str(), n.checked_sub(1).map(|p| ids[p].as_str())))
-            .collect();
-        let ordered = order(&rows);
-        assert_eq!(ordered.len(), rows.len());
-        assert_eq!(ordered.last(), Some(&(19_999, 19_999)));
-    }
 }

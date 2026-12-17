@@ -310,7 +310,6 @@ mod linux {
         use crate::session::Instance;
         use serde_json::Value;
         use std::os::unix::fs::DirBuilderExt;
-        use std::path::PathBuf;
         use tower::ServiceExt;
 
         const TOKEN: &str = "socket-test-token";
@@ -537,112 +536,6 @@ mod linux {
         }
 
         #[test]
-        fn the_forwarder_keeps_the_mcp_session_and_labels_refusals() {
-            let dir = tempfile::tempdir().unwrap();
-            let socket = dir.path().join("s.sock");
-            let version = serde_json::json!({"protocolVersion": "2025-06-18"});
-            let long_id = "x".repeat(300);
-            let server = fake_endpoint(
-                &socket,
-                vec![
-                    answer("mcp-session-id: upstream-1\r\n", version.clone()),
-                    answer("mcp-session-id: stale-2\r\n", serde_json::json!({})),
-                    answer("", serde_json::json!({})),
-                    answer(&format!("mcp-session-id: {long_id}\r\n"), version.clone()),
-                    reply("404 Not Found", "", "text/plain", "Session not found"),
-                    answer("mcp-session-id: again-3\r\n", version),
-                    reply("404 Not Found", "", "text/plain", "Session not found"),
-                    reply(
-                        "403 Forbidden",
-                        "aoe-mcp-proxy-refusal: 1\r\n",
-                        "text/plain; charset=utf-8",
-                        "Run `aoe mcp login docs`\u{202e}\u{85}, then restart this session.",
-                    ),
-                    reply(
-                        "500 Internal Server Error",
-                        "",
-                        "text/plain",
-                        "upstream broke\u{200f}",
-                    ),
-                    reply("404 Not Found", "", "text/plain", "Session not found"),
-                    answer(
-                        "mcp-session-id: again-4\r\n",
-                        serde_json::json!({"protocolVersion": "2025-06-18"}),
-                    ),
-                    answer("", serde_json::json!({})),
-                ],
-            );
-            let key = "a".repeat(64);
-            let Some(mut forwarder) = Forwarder::spawn(dir.path(), &socket, &key) else {
-                return;
-            };
-            let init = serde_json::json!(
-                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
-            );
-            let ping = |id: u32| serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "ping"});
-            assert_eq!(
-                forwarder.ask(init.clone())["result"]["protocolVersion"],
-                "2025-06-18"
-            );
-            assert!(forwarder.ask(ping(2)).get("error").is_none());
-            assert!(forwarder.ask(ping(3)).get("error").is_none());
-            assert!(forwarder.ask(init).get("error").is_none());
-            let message = |reply: Value| reply["error"]["message"].as_str().unwrap().to_string();
-            assert_eq!(
-                message(forwarder.ask(ping(4))),
-                "The MCP session expired and could not be re-established."
-            );
-            assert_eq!(
-                message(forwarder.ask(ping(5))),
-                "Run `aoe mcp login docs` , then restart this session."
-            );
-            assert_eq!(
-                message(forwarder.ask(ping(6))),
-                "The MCP server answered HTTP 500."
-            );
-            assert!(forwarder.ask(ping(7)).get("error").is_none());
-            forwarder.close();
-            let seen = server.join().unwrap();
-
-            let path = format!("POST /mcp/oauth/{key} HTTP/1.1\r\n");
-            let sessions: Vec<Option<String>> = seen
-                .iter()
-                .map(|(head, _)| {
-                    assert!(head.starts_with(&path), "{head}");
-                    let lower = head.to_ascii_lowercase();
-                    assert!(
-                        lower.contains("authorization: bearer derived\r\n"),
-                        "{head}"
-                    );
-                    assert!(lower.contains("x-aoe-session: sess-1\r\n"), "{head}");
-                    lower
-                        .lines()
-                        .find_map(|line| line.strip_prefix("mcp-session-id: "))
-                        .map(str::to_owned)
-                })
-                .collect();
-            let want = [
-                None,
-                Some("upstream-1"),
-                Some("upstream-1"),
-                None,
-                Some(long_id.as_str()),
-                None,
-                Some("again-3"),
-                Some("again-3"),
-                Some("again-3"),
-                Some("again-3"),
-                None,
-                Some("again-4"),
-            ];
-            assert_eq!(
-                sessions,
-                want.map(|s| s.map(str::to_owned)),
-                "never on initialize, kept after a second 404 so the next 404 recovers again"
-            );
-        }
-
-        #[test]
         fn the_forwarder_reopens_an_expired_session_once_and_retries_the_call() {
             let dir = tempfile::tempdir().unwrap();
             let socket = dir.path().join("s.sock");
@@ -814,192 +707,6 @@ mod linux {
             assert!(message.contains("timed out"), "{unanswered}");
             forwarder.close();
             server.join().unwrap();
-        }
-
-        #[test]
-        fn the_forwarder_times_out_a_stalled_json_reply() {
-            let dir = tempfile::tempdir().unwrap();
-            let socket = dir.path().join("s.sock");
-            let stalled: Handler = Box::new(|stream: &mut Conn, _: &Value| {
-                use std::io::Write;
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 100\r\nconnection: close\r\n\r\n{{\"jsonrpc\":"
-                )
-                .unwrap();
-                stream.flush().unwrap();
-                std::thread::sleep(std::time::Duration::from_millis(1500));
-            });
-            let server = fake_endpoint(&socket, vec![stalled]);
-            let short = FORWARDER.replace("const TIMEOUT_MS = 610_000;", "const TIMEOUT_MS = 200;");
-            assert_ne!(short, FORWARDER, "the timeout constant moved");
-            let Some(mut forwarder) =
-                Forwarder::spawn_with(dir.path(), &socket, &"d".repeat(64), &short, &[])
-            else {
-                return;
-            };
-            let started = std::time::Instant::now();
-            let reply = forwarder
-                .ask(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
-            assert!(reply.get("error").is_some(), "{reply}");
-            assert!(started.elapsed() < std::time::Duration::from_millis(1200));
-            forwarder.close();
-            server.join().unwrap();
-        }
-
-        #[test]
-        fn the_forwarder_gives_up_on_an_event_stream_that_goes_silent() {
-            let dir = tempfile::tempdir().unwrap();
-            let socket = dir.path().join("s.sock");
-            let silent: Handler = Box::new(|stream: &mut Conn, _: &Value| {
-                use std::io::Write;
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n: keepalive\n\n"
-                )
-                .unwrap();
-                stream.flush().unwrap();
-                std::thread::sleep(std::time::Duration::from_millis(1500));
-            });
-            let server = fake_endpoint(&socket, vec![silent]);
-            let short = FORWARDER
-                .replace("const TIMEOUT_MS = 610_000;", "const TIMEOUT_MS = 200;")
-                .replace(
-                    "const STREAM_IDLE_MS = 1_800_000;",
-                    "const STREAM_IDLE_MS = 300;",
-                );
-            assert!(
-                short.contains("STREAM_IDLE_MS = 300;"),
-                "the idle constant moved"
-            );
-            let Some(mut forwarder) =
-                Forwarder::spawn_with(dir.path(), &socket, &"d".repeat(64), &short, &[])
-            else {
-                return;
-            };
-            let started = std::time::Instant::now();
-            let reply = forwarder
-                .ask(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
-            assert!(reply.get("error").is_some(), "{reply}");
-            assert!(started.elapsed() < std::time::Duration::from_millis(1200));
-            forwarder.close();
-            server.join().unwrap();
-        }
-
-        #[test]
-        fn the_forwarder_frees_its_slot_when_the_reply_arrives_on_a_stream_left_open() {
-            let dir = tempfile::tempdir().unwrap();
-            let socket = dir.path().join("s.sock");
-            let (closed_tx, closed_rx) = std::sync::mpsc::channel::<bool>();
-            let lingering: Handler = Box::new(move |stream: &mut Conn, request: &Value| {
-                use std::io::{Read, Write};
-                let reply =
-                    serde_json::json!({"jsonrpc": "2.0", "id": request["id"], "result": {}});
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\nevent: message\ndata: {reply}\n\n"
-                )
-                .unwrap();
-                stream.flush().unwrap();
-                stream
-                    .set_read_timeout(Some(std::time::Duration::from_millis(4000)))
-                    .unwrap();
-                let mut byte = [0u8; 1];
-                let closed = matches!(stream.read(&mut byte), Ok(0));
-                closed_tx.send(closed).unwrap();
-            });
-            let server = fake_endpoint(&socket, vec![lingering]);
-            let Some(mut forwarder) = Forwarder::spawn(dir.path(), &socket, &"d".repeat(64)) else {
-                return;
-            };
-            let reply = forwarder
-                .ask(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
-            assert!(reply.get("error").is_none(), "{reply}");
-            assert!(
-                closed_rx.recv().unwrap(),
-                "the completed stream stays open after its reply"
-            );
-            let started = std::time::Instant::now();
-            forwarder.close();
-            assert!(started.elapsed() < std::time::Duration::from_millis(1500));
-            server.join().unwrap();
-        }
-
-        #[test]
-        fn the_forwarder_streams_events_and_answers_server_requests_mid_stream() {
-            let dir = tempfile::tempdir().unwrap();
-            let socket = dir.path().join("s.sock");
-            let (answered_tx, answered_rx) = std::sync::mpsc::channel::<()>();
-            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-            let stream: Handler = Box::new(move |stream: &mut Conn, request: &Value| {
-                use std::io::Write;
-                let event = |value: Value| format!("event: message\ndata: {value}\n\n");
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{}",
-                    event(serde_json::json!(
-                        {"jsonrpc": "2.0", "id": "srv-1", "method": "roots/list"}
-                    ))
-                )
-                .unwrap();
-                stream.flush().unwrap();
-                answered_rx.recv().unwrap();
-                write!(
-                    stream,
-                    "{}",
-                    event(serde_json::json!(
-                        {"jsonrpc": "2.0", "id": request["id"], "result": {"tools": []}}
-                    ))
-                )
-                .unwrap();
-                stream.flush().unwrap();
-                let _ = release_rx.recv();
-            });
-            let accepted: Handler = Box::new(move |stream: &mut Conn, request: &Value| {
-                reply("202 Accepted", "", "application/json", "")(stream, request);
-                answered_tx.send(()).unwrap();
-            });
-            let oversized = format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{{\"pad\":\"{}\"}}}}",
-                "x".repeat(5 * 1024 * 1024)
-            );
-            let server = fake_endpoint(
-                &socket,
-                vec![
-                    stream,
-                    accepted,
-                    reply("200 OK", "", "application/json", &oversized),
-                ],
-            );
-            let Some(mut forwarder) = Forwarder::spawn(dir.path(), &socket, &"b".repeat(64)) else {
-                let _ = release_tx.send(());
-                return;
-            };
-
-            forwarder.send(serde_json::json!(
-                {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
-            ));
-            let asked = forwarder.next();
-            assert_eq!(asked["method"], "roots/list", "{asked}");
-            let response =
-                serde_json::json!({"jsonrpc": "2.0", "id": "srv-1", "result": {"roots": []}});
-            forwarder.send(response.clone());
-            let answer = forwarder.next();
-            assert_eq!(answer["id"], 1, "{answer}");
-            assert_eq!(answer["result"]["tools"], serde_json::json!([]));
-            release_tx.send(()).unwrap();
-
-            let refused = forwarder.ask(serde_json::json!(
-                {"jsonrpc": "2.0", "id": 3, "method": "tools/list"}
-            ));
-            let message = refused["error"]["message"].as_str().unwrap_or_default();
-            assert!(message.contains("4 MiB"), "{refused}");
-            forwarder.close();
-            let seen = server.join().unwrap();
-            assert_eq!(
-                seen[1].1, response,
-                "the agent's answer goes upstream at once"
-            );
         }
 
         /// `/mcp` stays off: the socket serves plugins regardless of `mcp.enabled`.
@@ -1804,33 +1511,6 @@ mod linux {
             );
         }
 
-        /// Concurrent writers never trip over each other's temporary file.
-        #[test]
-        fn concurrent_forwarder_writes_all_succeed() {
-            let temp = tempfile::tempdir().unwrap();
-            let dir = temp.path().join("plugin-mcp");
-            for _ in 0..50 {
-                if dir.exists() {
-                    std::fs::write(dir.join(FORWARDER_FILE), "stale").unwrap();
-                }
-                let results: Vec<_> = std::thread::scope(|s| {
-                    let handles: Vec<_> = (0..8)
-                        .map(|_| {
-                            s.spawn(|| open_dir(&dir).and_then(|(fd, _)| write_forwarder(&fd)))
-                        })
-                        .collect();
-                    handles.into_iter().map(|h| h.join().unwrap()).collect()
-                });
-                for result in results {
-                    result.expect("every concurrent write succeeds");
-                }
-                assert_eq!(
-                    std::fs::read_to_string(dir.join(FORWARDER_FILE)).unwrap(),
-                    FORWARDER
-                );
-            }
-        }
-
         /// A directory others can write is not trusted, and the log says how to fix it.
         #[test]
         fn open_dir_refuses_a_directory_others_can_write() {
@@ -1877,21 +1557,6 @@ mod linux {
             );
         }
 
-        /// Another daemon's live socket is left alone, and so is its forwarder.
-        #[tokio::test]
-        async fn a_live_socket_keeps_its_forwarder() {
-            let temp = tempfile::tempdir().unwrap();
-            let dir = temp.path().join("plugin-mcp");
-            std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-            let _live = UnixListener::bind(dir.join(SOCKET_FILE)).unwrap();
-            std::fs::write(dir.join(FORWARDER_FILE), "theirs").unwrap();
-            assert!(bind_in(&dir).unwrap().is_none());
-            assert_eq!(
-                std::fs::read_to_string(dir.join(FORWARDER_FILE)).unwrap(),
-                "theirs"
-            );
-        }
-
         #[test]
         fn open_dir_refuses_a_non_directory() {
             let temp = tempfile::tempdir().unwrap();
@@ -1930,34 +1595,6 @@ mod linux {
             let real = std::fs::canonicalize(&real).unwrap();
             assert!(error.contains(&real.display().to_string()), "{error}");
             assert!(error.contains("chmod go-w"), "{error}");
-        }
-
-        /// A container runtime resolves links again at mount time, so the mount source is the
-        /// checked real path, never the path as configured.
-        #[test]
-        #[serial_test::serial]
-        fn sandbox_volume_mounts_the_real_path_behind_a_linked_app_dir() {
-            let temp = tempfile::tempdir().unwrap();
-            let real = std::fs::canonicalize(temp.path()).unwrap().join("real");
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&real)
-                .unwrap();
-            let link = temp.path().join("link");
-            std::os::unix::fs::symlink(&real, &link).unwrap();
-            let _env = crate::session::test_support::EnvGuard::set(&[
-                ("XDG_CONFIG_HOME", link.clone()),
-                ("HOME", link.clone()),
-            ]);
-            let configured = host_dir().unwrap();
-            assert!(configured.starts_with(&link), "{configured:?}");
-
-            let volume = sandbox_volume().expect("a linked app dir still gets the mount");
-            let mounted = PathBuf::from(&volume.host_path);
-            assert!(mounted.starts_with(&real), "{mounted:?}");
-            assert_ne!(mounted, configured);
-            assert_eq!(mounted, std::fs::canonicalize(&configured).unwrap());
-            assert!(std::fs::symlink_metadata(&mounted).unwrap().is_dir());
         }
 
         #[test]

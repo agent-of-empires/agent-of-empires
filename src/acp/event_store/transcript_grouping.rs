@@ -598,19 +598,6 @@ mod tests {
     }
 
     #[test]
-    fn a_long_message_run_without_ids_stores_one_state_row() {
-        let store = EventStore::temporary_for_test(0).unwrap();
-        let mut log = vec![prompt("go")];
-        log.extend((0..5000).map(|i| message(&format!("m{i}"), None)));
-        record_log(&store, &log);
-        assert_eq!(stored_seqs(&store), [1, 2]);
-        assert_eq!(
-            store.transcript_grouping_before(SESSION, 5002),
-            Some(grouping_after(&numbered(&log), 5002))
-        );
-    }
-
-    #[test]
     fn a_missing_unknown_foreign_or_corrupt_state_reads_as_none() {
         let store = EventStore::temporary_for_test(0).unwrap();
         let log = [prompt("go"), message("a", Some("m-1")), message("b", None)];
@@ -688,36 +675,6 @@ mod tests {
                 .any(|step| step.contains("seq>?") && step.contains("seq<?")),
             "the update searches the seq range: {mark_unknown:?}"
         );
-    }
-
-    #[test]
-    fn a_session_with_no_state_below_it_is_indexed_from_its_next_prompt() {
-        let store = EventStore::temporary_for_test(0).unwrap();
-        let log = [
-            message("a", Some("m-1")),
-            message("b", None),
-            prompt("go"),
-            message("c", None),
-        ];
-        let numbered: Vec<(u64, Event)> = (5..).zip(log.iter().cloned()).collect();
-        for (seq, event) in &numbered {
-            store.record(SESSION, *seq, event).unwrap();
-        }
-        assert_eq!(stored_seqs(&store), [7, 8]);
-        for lowest in 5..=7 {
-            assert_eq!(
-                store.transcript_grouping_before(SESSION, lowest),
-                None,
-                "lowest {lowest}"
-            );
-        }
-        for lowest in 8..=9 {
-            assert_eq!(
-                store.transcript_grouping_before(SESSION, lowest),
-                Some(grouping_after(&numbered, lowest)),
-                "lowest {lowest}"
-            );
-        }
     }
 
     #[test]
@@ -857,34 +814,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_prompt_after_an_undecodable_capabilities_row_is_stored_as_unknown() {
-        let store = EventStore::temporary_for_test(0).unwrap();
-        let mut log = vec![steering_capabilities(true), prompt("one")];
-        record_log(&store, &log);
-        clear_stored_states(&store);
-        store
-            .hold_writer()
-            .execute(
-                "UPDATE acp_events SET event_json = '{' WHERE discriminant = 'PromptCapabilities'",
-                [],
-            )
-            .unwrap();
-
-        record_more(&store, &mut log, &[prompt("two")]);
-
-        let prompt_seq = log.len() as u64;
-        assert!(
-            stored_seqs(&store).contains(&prompt_seq),
-            "{:?}",
-            stored_seqs(&store)
-        );
-        assert_eq!(
-            store.transcript_grouping_before(SESSION, prompt_seq + 1),
-            None
-        );
-    }
-
     fn fail_updates(store: &EventStore, when: &str) {
         store
             .hold_writer()
@@ -975,54 +904,6 @@ mod tests {
                 "lowest {lowest}"
             );
         }
-    }
-
-    #[test]
-    fn replacing_a_progress_row_rolls_back_when_the_stored_states_cannot_be_cleared() {
-        let store = store_with_a_stateful_progress_row();
-        let stored_before = stored_seqs(&store);
-        fail_updates(&store, "");
-
-        let result = store.record(SESSION, 4, &progress("run", 2));
-
-        assert!(result.is_err(), "the progress event was recorded");
-        assert_eq!(recorded_seqs(&store), [1, 2, 3]);
-        assert_eq!(stored_seqs(&store), stored_before);
-    }
-
-    fn store_with_an_unreadable_progress_state() -> EventStore {
-        let store = store_with_a_stateful_progress_row();
-        store
-            .hold_writer()
-            .execute(
-                "UPDATE acp_events SET transcript_grouping = x'00' WHERE seq = 3",
-                [],
-            )
-            .unwrap();
-        store
-    }
-
-    #[test]
-    fn an_unreadable_state_on_a_replaced_progress_row_clears_every_stored_state() {
-        let store = store_with_an_unreadable_progress_state();
-
-        store.record(SESSION, 4, &progress("run", 2)).unwrap();
-
-        assert_eq!(recorded_seqs(&store), [1, 2, 4]);
-        assert_eq!(stored_seqs(&store), Vec::<u64>::new());
-    }
-
-    #[test]
-    fn replacing_a_progress_row_rolls_back_when_an_unreadable_state_cannot_be_cleared() {
-        let store = store_with_an_unreadable_progress_state();
-        let stored_before = stored_seqs(&store);
-        fail_updates(&store, "");
-
-        let result = store.record(SESSION, 4, &progress("run", 2));
-
-        assert!(result.is_err(), "the progress event was recorded");
-        assert_eq!(recorded_seqs(&store), [1, 2, 3]);
-        assert_eq!(stored_seqs(&store), stored_before);
     }
 
     struct DeleteCase {

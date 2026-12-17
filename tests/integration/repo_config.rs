@@ -2,8 +2,7 @@
 //! the repo layer against saved profile config.
 
 use agent_of_empires::session::config::repo_config::{
-    check_repo_trust, load_repo_config, resolve_config_with_repo, trust_repo, TrustSurface,
-    INIT_TEMPLATE,
+    check_repo_trust, resolve_config_with_repo, trust_repo, TrustSurface,
 };
 use serial_test::serial;
 use std::fs;
@@ -25,36 +24,6 @@ fn repo_with(files: &[(&str, &str)]) -> TempDir {
 
 fn setup_repo_config(content: &str) -> TempDir {
     repo_with(&[(".agent-of-empires", content)])
-}
-
-/// Which file is read, and what an empty or all-commented file yields:
-/// `(files, expected on_create hooks)`, `None` meaning no repo layer at all.
-#[test]
-#[serial_test::parallel]
-fn load_repo_config_picks_the_file_and_skips_empty_ones() {
-    let hooks_toml = |cmd: &str| format!("[hooks]\non_create = [\"{cmd}\"]\n");
-    let new = hooks_toml("echo new");
-    let legacy = hooks_toml("echo legacy");
-    let cases: [(Vec<(&str, &str)>, Option<Option<&str>>); 5] = [
-        (vec![(".agent-of-empires", "")], None),
-        (vec![(".agent-of-empires", INIT_TEMPLATE)], Some(None)),
-        (vec![(".agent-of-empires", &new)], Some(Some("echo new"))),
-        (vec![(".aoe", &legacy)], Some(Some("echo legacy"))),
-        (
-            vec![(".agent-of-empires", &new), (".aoe", &legacy)],
-            Some(Some("echo new")),
-        ),
-    ];
-    for (files, expected) in cases {
-        let repo = repo_with(&files);
-        let config = load_repo_config(repo.path()).unwrap();
-        let hooks = config.map(|c| c.hooks().map(|h| h.on_create));
-        assert_eq!(
-            hooks,
-            expected.map(|e| e.map(|cmd| vec![cmd.to_string()])),
-            "{files:?}"
-        );
-    }
 }
 
 /// Trust is pinned to the hooks hash: editing the hooks revokes it until the

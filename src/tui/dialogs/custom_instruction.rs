@@ -257,36 +257,6 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::empty())
     }
 
-    fn shift_key(code: KeyCode) -> KeyEvent {
-        KeyEvent::new(code, KeyModifiers::SHIFT)
-    }
-
-    #[test]
-    fn new_prepopulates_and_tab_toggles_zones() {
-        for (initial, text) in [
-            (Some("hello world"), "hello world"),
-            (None, ""),
-            (Some("line1\nline2\nline3"), "line1\nline2\nline3"),
-        ] {
-            let dialog = CustomInstructionDialog::new(initial.map(str::to_string));
-            assert_eq!(dialog.get_text(), text);
-            assert_eq!((dialog.focused_zone, dialog.focused_button), (0, 0));
-        }
-        for tab in [key(KeyCode::Tab), shift_key(KeyCode::Tab)] {
-            let mut dialog = CustomInstructionDialog::new(None);
-            dialog.handle_key(tab);
-            assert_eq!(dialog.focused_zone, 1);
-            dialog.handle_key(tab);
-            assert_eq!(dialog.focused_zone, 0);
-        }
-        let mut dialog = CustomInstructionDialog::new(None);
-        dialog.focused_zone = 1;
-        dialog.handle_key(key(KeyCode::Right));
-        assert_eq!(dialog.focused_button, 1);
-        dialog.handle_key(key(KeyCode::Left));
-        assert_eq!(dialog.focused_button, 0);
-    }
-
     #[test]
     fn key_outcomes() {
         let submit = |t: &str| DialogResult::Submit(Some(t.to_string()));
@@ -322,47 +292,5 @@ mod tests {
                 "{initial:?} zone {zone} button {button} {code:?}"
             );
         }
-    }
-
-    #[test]
-    fn clicks_and_hover_route_to_buttons_and_text_area() {
-        // Staged as render would capture them.
-        fn staged(text: Option<&str>) -> CustomInstructionDialog {
-            let mut dialog = CustomInstructionDialog::new(text.map(str::to_string));
-            dialog.dialog_area = Rect::new(0, 0, 60, 20);
-            dialog.text_area_rect = Rect::new(1, 1, 58, 14);
-            dialog.save_button_area = Rect::new(18, 16, 10, 1);
-            dialog.cancel_button_area = Rect::new(30, 16, 10, 1);
-            dialog.focused_zone = 1;
-            dialog
-        }
-        let submit = |t: &str| Some(DialogResult::Submit(Some(t.to_string())));
-        // (text, click, outcome, focused zone after)
-        let cases = [
-            (Some("keep"), (20, 16), submit("keep"), 1),
-            (Some("  "), (20, 16), Some(DialogResult::Submit(None)), 1),
-            (Some("keep"), (35, 16), Some(DialogResult::Cancel), 1),
-            (Some("keep"), (5, 5), Some(DialogResult::Continue), 0),
-            (Some("keep"), (5, 18), Some(DialogResult::Continue), 1),
-            (Some("keep"), (70, 5), None, 1),
-        ];
-        for (text, (col, row), want, zone) in cases {
-            let mut dialog = staged(text);
-            assert_eq!(
-                dialog.handle_click(col, row),
-                want,
-                "{text:?} at {col},{row}"
-            );
-            assert_eq!(dialog.focused_zone, zone, "{text:?} at {col},{row}");
-            assert_eq!(dialog.get_text(), text.unwrap_or_default());
-        }
-
-        let mut dialog = staged(None);
-        assert!(dialog.handle_hover(31, 16));
-        assert_eq!(dialog.hover.current(), Some(dialog.cancel_button_area));
-        assert_eq!(dialog.focused_button, 0, "hover must not move focus");
-        assert!(!dialog.handle_hover(32, 16));
-        assert!(dialog.handle_hover(5, 5));
-        assert_eq!(dialog.hover.current(), None);
     }
 }

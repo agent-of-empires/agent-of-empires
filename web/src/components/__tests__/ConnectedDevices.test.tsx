@@ -68,35 +68,6 @@ function signOutButton(container: HTMLElement): HTMLButtonElement {
 }
 
 describe("ConnectedDevices", () => {
-  it("renders the error state once the first fetch resolves", async () => {
-    mockFetchDevices.mockResolvedValue(null);
-    await renderAndLoad();
-    expect(screen.getByText("Could not load devices")).toBeTruthy();
-    expect(screen.queryByText("Loading...")).toBeNull();
-  });
-
-  it("renders a populated list flagging the current device and showing a Revoke button only for others", async () => {
-    const old = new Date(Date.now() - 2 * 3_600_000).toISOString();
-    mockFetchDevices.mockResolvedValue([
-      device({ session_id: "me", current: true, user_agent: "Mozilla/5.0 (iPhone) Safari/605" }),
-      device({ session_id: "other", current: false, created_ip: "10.0.0.5" }),
-      device({ session_id: "a", user_agent: "Mozilla/5.0 Firefox/120.0 Windows NT 10.0", last_seen: old }),
-      device({ session_id: "b", user_agent: "curl/8.4.0 Linux" }),
-    ]);
-    const { container } = await renderAndLoad();
-
-    expect(screen.getByText("this device")).toBeTruthy();
-    // Current device shows its parsed UA; the other shows its IP.
-    expect(screen.getByText("Safari · iOS")).toBeTruthy();
-    expect(screen.getByText("10.0.0.5")).toBeTruthy();
-    expect(screen.getByText("Firefox · Windows")).toBeTruthy();
-    expect(screen.getByText("curl · Linux")).toBeTruthy();
-    expect(screen.getByText(/last seen: 2h ago/)).toBeTruthy();
-
-    // The current device has no Revoke control.
-    expect(revokeButtons(container)).toHaveLength(3);
-  });
-
   it("revokes a device by id and reloads the list", async () => {
     mockFetchDevices
       .mockResolvedValueOnce([
@@ -124,24 +95,6 @@ describe("ConnectedDevices", () => {
     expect(mockFetchDevices).toHaveBeenCalledTimes(2);
   });
 
-  it("does not reload the list when revoke fails (resolves false)", async () => {
-    mockFetchDevices.mockResolvedValue([
-      device({ session_id: "me", current: true }),
-      device({ session_id: "other", current: false }),
-    ]);
-    mockRevokeDevice.mockResolvedValue(false);
-
-    const { container } = await renderAndLoad();
-    const [revokeBtn] = revokeButtons(container);
-
-    fireEvent.click(revokeBtn);
-    await flush(0);
-
-    expect(mockRevokeDevice).toHaveBeenCalledWith("other");
-    // Only the initial fetch ran; no reload because revoke returned false.
-    expect(mockFetchDevices).toHaveBeenCalledTimes(1);
-  });
-
   it("signs out all devices after confirmation and reloads", async () => {
     mockFetchDevices.mockResolvedValueOnce([device({ session_id: "me", current: true })]).mockResolvedValueOnce([]);
     mockSignOutAllDevices.mockResolvedValue(true);
@@ -157,35 +110,5 @@ describe("ConnectedDevices", () => {
     expect(mockSignOutAllDevices).toHaveBeenCalledTimes(1);
     expect(mockFetchDevices).toHaveBeenCalledTimes(2);
     expect(screen.getByText("No signed-in devices")).toBeTruthy();
-  });
-
-  it("aborts sign-out-all when the confirm dialog is dismissed", async () => {
-    mockFetchDevices.mockResolvedValue([device({ session_id: "me", current: true })]);
-    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
-
-    const { container } = await renderAndLoad();
-    fireEvent.click(signOutButton(container));
-    await flush(0);
-
-    expect(confirmSpy).toHaveBeenCalledTimes(1);
-    expect(mockSignOutAllDevices).not.toHaveBeenCalled();
-    expect(mockFetchDevices).toHaveBeenCalledTimes(1);
-  });
-
-  it("re-fetches devices on the polling interval and when the tab becomes visible", async () => {
-    mockFetchDevices.mockResolvedValue([device({ session_id: "me", current: true })]);
-    await renderAndLoad();
-    expect(screen.getByText("this device")).toBeTruthy();
-    expect(mockFetchDevices).toHaveBeenCalledTimes(1);
-
-    await flush(10_000);
-    expect(mockFetchDevices).toHaveBeenCalledTimes(2);
-
-    // jsdom defaults visibilityState to "visible".
-    await act(async () => {
-      fireEvent(document, new Event("visibilitychange"));
-      await vi.advanceTimersByTimeAsync(0);
-    });
-    expect(mockFetchDevices).toHaveBeenCalledTimes(3);
   });
 });

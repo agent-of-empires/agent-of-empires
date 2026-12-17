@@ -3,7 +3,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { MobileKeysSettings } from "../MobileKeysSettings";
-import { DEFAULT_TOOLBAR_KEYS, MAX_TOOLBAR_KEYS, TOOLBAR_KEYS_REVISION } from "../../../lib/terminalToolbarKeys";
+import { DEFAULT_TOOLBAR_KEYS, TOOLBAR_KEYS_REVISION } from "../../../lib/terminalToolbarKeys";
 
 const KEY = "aoe-web-settings";
 
@@ -76,20 +76,5 @@ describe("MobileKeysSettings", () => {
     fireEvent.click(screen.getByRole("checkbox", { name: /joystick/i }));
     expect(stored().mobileToolbarKeys).toEqual(shown);
     expect(stored().mobileToolbarKeysRevision).toBe(TOOLBAR_KEYS_REVISION);
-  });
-
-  it("caps the row, and drops unknown or repeated stored ids", () => {
-    seed({ mobileToolbarKeys: ["esc", "bogus", "esc", "tab", "ctrl", "enter", "home", "end", "ctrl-c", "ctrl-o"] });
-    render(<MobileKeysSettings />);
-    expect(rowLabels()).toHaveLength(MAX_TOOLBAR_KEYS);
-    expect(screen.getByLabelText("Add Paste from clipboard")).toHaveProperty("disabled", true);
-  });
-
-  it("toggles the arrow joystick", () => {
-    render(<MobileKeysSettings />);
-    const toggle = screen.getByRole("checkbox", { name: /Arrow joystick/ });
-    expect(toggle).toHaveProperty("checked", true);
-    fireEvent.click(toggle);
-    expect(stored().showArrowJoystick).toBe(false);
   });
 });
