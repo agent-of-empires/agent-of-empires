@@ -526,32 +526,42 @@ pub(crate) fn pick_acp_agent_name_with_default(
     tool: &str,
     explicit_override: Option<&str>,
 ) -> String {
+    pick_own_acp_agent_name(registry, session, tool, explicit_override)
+        .unwrap_or_else(|| default_agent.to_string())
+}
+
+/// [`pick_acp_agent_name_with_default`] without the default agent: `None` when nothing
+/// configured or registered serves `tool`.
+pub(crate) fn pick_own_acp_agent_name(
+    registry: &AgentRegistry,
+    session: &crate::session::config::SessionConfig,
+    tool: &str,
+    explicit_override: Option<&str>,
+) -> Option<String> {
     if let Some(name) = explicit_override.filter(|name| !name.is_empty()) {
-        return name.to_string();
+        return Some(name.to_string());
     }
     if let Some(agent) = registry.builtin_row(tool) {
-        return agent.id.clone();
+        return Some(agent.id.clone());
     }
     let custom_cmd = session
         .agent_acp_cmd
         .get(tool)
         .is_some_and(|cmd| AgentSpec::from_acp_cmd(tool, cmd).is_ok());
     if custom_cmd {
-        return tool.to_string();
+        return Some(tool.to_string());
     }
     if let Some(base) = registry.inherited_base(tool, &session.agent_detect_as) {
-        return base;
+        return Some(base);
     }
-    if let Some(agent) = registry.for_tool(tool) {
-        // A spawn applies `agent_acp_cmd` and `agent_detect_as` to the id it is given, so
-        // name the row by its tool when the user's entry for that id would send it elsewhere.
-        let diverted = session.agent_acp_cmd.contains_key(&agent.id)
-            || registry
-                .inherited_base(&agent.id, &session.agent_detect_as)
-                .is_some();
-        return if diverted { tool } else { &agent.id }.to_string();
-    }
-    default_agent.to_string()
+    let agent = registry.for_tool(tool)?;
+    // A spawn applies `agent_acp_cmd` and `agent_detect_as` to the id it is given, so
+    // name the row by its tool when the user's entry for that id would send it elsewhere.
+    let diverted = session.agent_acp_cmd.contains_key(&agent.id)
+        || registry
+            .inherited_base(&agent.id, &session.agent_detect_as)
+            .is_some();
+    Some(if diverted { tool } else { &agent.id }.to_string())
 }
 
 /// The model pinned for the agent `tool` spawns as, if any.

@@ -41,7 +41,10 @@ pub(crate) enum ModeDecision {
 
 /// Classify `mode_id` for the adapter a session created for `agent_key` launches, picked as
 /// session creation picks it (falling back to `default_agent`). Declared modes count only when
-/// that adapter is a plugin's; a built-in or the user's own command declares none.
+/// that adapter is a plugin's; a built-in or the user's own command declares none. The static
+/// tables relax only for a reviewed agent: see [`SessionProfile::reviewed`].
+///
+/// [`SessionProfile::reviewed`]: crate::acp::agent_profiles::SessionProfile::reviewed
 pub(crate) fn classify_mode(
     agent_key: &str,
     mode_id: Option<&str>,
@@ -50,24 +53,16 @@ pub(crate) fn classify_mode(
     session: &crate::session::config::SessionConfig,
     default_agent: &str,
 ) -> ModeDecision {
-    let picked = crate::acp::agent_registry::pick_acp_agent_name_with_default(
-        registry,
-        session,
-        default_agent,
-        agent_key,
-        None,
-    );
+    let own =
+        crate::acp::agent_registry::pick_own_acp_agent_name(registry, session, agent_key, None);
+    let picked = own.as_deref().unwrap_or(default_agent);
     let declared = registry
-        .launched_row(&picked, session)
+        .launched_row(picked, session)
         .map_or(&[][..], |agent| agent.modes.as_slice());
-    // An agent the host has not reviewed stays unreviewed even when the picker falls back to a
-    // reviewed adapter.
-    let basis = if crate::acp::agent_profiles::resolve(agent_key).reviewed {
-        picked.as_str()
-    } else {
-        agent_key
-    };
-    classify_mode_with(declared, basis, mode_id, catalog)
+    let resolved = crate::acp::agent_profiles::resolve_session(registry, session, picked);
+    // A request key nothing serves stays unreviewed even when the default agent is reviewed.
+    let reviewed = own.is_some() && resolved.reviewed();
+    classify_mode_with(declared, resolved.profile, reviewed, mode_id, catalog)
 }
 
 /// [`classify_mode`] given the modes the agent's plugin declared. A declared class outranks
@@ -75,13 +70,11 @@ pub(crate) fn classify_mode(
 /// cannot relabel `yolo` or `bypassPermissions` as safer.
 fn classify_mode_with(
     declared: &[aoe_plugin_api::agent_integration::AcpMode],
-    agent_key: &str,
+    profile: &crate::acp::agent_profiles::AgentProfile,
+    reviewed: bool,
     mode_id: Option<&str>,
     catalog: Option<&AgentOptionEntry>,
 ) -> ModeDecision {
-    let profile = crate::acp::agent_profiles::resolve(agent_key);
-    let reviewed = profile.reviewed;
-
     let Some(mode_id) = mode_id else {
         // The adapter starts in a mode of its own choosing, so a plugin's omission is as risky
         // as the riskiest mode it declares, after the static unattended floors.
@@ -317,6 +310,22 @@ mod tests {
         }
     }
 
+    /// [`classify_mode_with`] for a core profile, reviewed as core and a featured plugin run it.
+    fn tables(
+        declared: &[aoe_plugin_api::agent_integration::AcpMode],
+        agent: &str,
+        mode_id: Option<&str>,
+        catalog: Option<&AgentOptionEntry>,
+    ) -> ModeDecision {
+        let profile = crate::acp::agent_profiles::resolve(agent);
+        let reviewed = crate::acp::agent_profiles::SessionProfile {
+            profile,
+            provenance: crate::acp::resolved_agent::Provenance::Builtin,
+        }
+        .reviewed();
+        classify_mode_with(declared, profile, reviewed, mode_id, catalog)
+    }
+
     fn registry_of(plugins: Vec<crate::plugin::LoadedPlugin>) -> crate::acp::AgentRegistry {
         crate::acp::AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(
             plugins,
@@ -425,7 +434,7 @@ mod tests {
             (None, false, Class(Unattended)),
         ];
         for (mode, discovered, expected) in cases {
-            let seen = classify_mode_with(
+            let seen = tables(
                 &declared,
                 "acme-agent",
                 mode,
@@ -434,11 +443,11 @@ mod tests {
             assert_eq!(seen, expected, "{mode:?} discovered={discovered}");
         }
         assert_eq!(
-            classify_mode_with(&declared, "claude", Some("default"), None),
+            tables(&declared, "claude", Some("default"), None),
             Class(Interactive)
         );
         assert_eq!(
-            classify_mode_with(&[], "acme-agent", Some("default"), None),
+            tables(&[], "acme-agent", Some("default"), None),
             Class(Unattended)
         );
         // Omission takes the riskiest declared class after the static floors, so a listed
@@ -452,9 +461,58 @@ mod tests {
             (only("review", Interactive), "acme-agent", Unattended),
         ] {
             assert_eq!(
-                classify_mode_with(&declared, agent, None, None),
+                tables(&declared, agent, None, None),
                 Class(expected),
                 "{declared:?} {agent}"
+            );
+        }
+    }
+
+    fn with_validation(
+        mut plugin: crate::plugin::LoadedPlugin,
+        validation: crate::plugin::registry::ValidationState,
+    ) -> crate::plugin::LoadedPlugin {
+        plugin.validation = validation;
+        plugin
+    }
+
+    #[test]
+    fn only_core_or_a_featured_takeover_runs_claude_as_reviewed() {
+        use crate::plugin::registry::ValidationState::{Dev, Featured};
+        use ApprovalClass::*;
+        let dir = tempfile::tempdir().unwrap();
+        let takeover = |validation| {
+            registry_of(vec![with_validation(
+                acp_plugin("aoe.takeover", "claude", "claude", "", dir.path()),
+                validation,
+            )])
+        };
+        let own_command = crate::session::config::SessionConfig {
+            agent_acp_cmd: [("claude".to_string(), "my-claude --acp".to_string())].into(),
+            ..Default::default()
+        };
+        let plain = Default::default();
+        // registry, session, class of the static `default` mode
+        let cases = [
+            (registry_of(Vec::new()), &plain, Interactive),
+            (takeover(Featured), &plain, Interactive),
+            // A reserved namespace is not a review.
+            (takeover(Dev), &plain, Unattended),
+            // The user's adapter runs instead of the featured one.
+            (takeover(Featured), &own_command, Unattended),
+        ];
+        for (index, (registry, session, expected)) in cases.into_iter().enumerate() {
+            assert_eq!(
+                classify_mode(
+                    "claude",
+                    Some("default"),
+                    None,
+                    &registry,
+                    session,
+                    "claude"
+                ),
+                ModeDecision::Class(expected),
+                "case {index}"
             );
         }
     }
