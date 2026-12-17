@@ -305,11 +305,12 @@ jobs:
           cargo xtask gen-docs
           git diff --exit-code docs/cli/reference.md \
             || (echo "::error::CLI docs are out of date. Run 'cargo xtask gen-docs' and commit." && exit 1)
-      - name: Check web setting names are up-to-date
+      - name: Check generated web settings are up-to-date
         run: |
           cargo xtask gen-settings-keys
-          git diff --exit-code web/src/lib/generated/settingsKeys.ts \
-            || (echo "::error::Web setting names are out of date. Run 'cargo xtask gen-settings-keys' and commit." && exit 1)
+          cargo xtask gen-settings-layout
+          git diff --exit-code web/src/lib/generated/settingsKeys.ts web/src/lib/generated/settingsLayout.ts \
+            || (echo "::error::Generated web settings are out of date. Run the settings generators and commit." && exit 1)
       - name: Check live wire types are up-to-date
         run: |
           cargo xtask gen-live-wire

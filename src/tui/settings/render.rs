@@ -379,13 +379,13 @@ impl SettingsView {
         let layout = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
-                Constraint::Length(21), // Categories
+                Constraint::Length(26), // Categories
                 Constraint::Min(40),    // Fields
             ])
             .split(area);
 
         self.render_categories(frame, layout[0], theme);
-        if self.current_category() == SettingsCategory::Plugins {
+        if self.current_category() == SettingsCategory::PLUGINS {
             let focused = self.focus == SettingsFocus::Fields;
             // Master-detail: the manager list on top, the selected plugin's
             // fields beneath. While the manager captures input (discover mode,
@@ -452,12 +452,25 @@ impl SettingsView {
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
+        let viewport = inner.height as usize;
+        if self.selected_category < self.categories_scroll_offset {
+            self.categories_scroll_offset = self.selected_category;
+        } else if self.selected_category >= self.categories_scroll_offset + viewport {
+            self.categories_scroll_offset = self.selected_category + 1 - viewport;
+        }
+        self.categories_scroll_offset = self
+            .categories_scroll_offset
+            .min(self.categories.len().saturating_sub(viewport));
+        let offset = self.categories_scroll_offset;
+
         // Sections are non-selectable dividers sharing the tabs' horizontal
         // slot, so they read as headings above the tabs that follow.
         let items: Vec<ListItem> = self
             .categories
             .iter()
             .enumerate()
+            .skip(offset)
+            .take(viewport)
             .map(|(i, row)| match row {
                 CategoryRow::Section(label) => {
                     // `theme.text`, not dimmed, so dividers read as headings
@@ -489,10 +502,17 @@ impl SettingsView {
 
         // Hit rect per Tab row, mirroring the List's top-down layout from
         // `inner.y`. Section dividers are skipped.
-        for (i, row) in self.categories.iter().enumerate() {
-            if matches!(row, CategoryRow::Tab(_)) && (i as u16) < inner.height {
+        for (i, row) in self
+            .categories
+            .iter()
+            .enumerate()
+            .skip(offset)
+            .take(viewport)
+        {
+            if matches!(row, CategoryRow::Tab(_)) {
+                let y = inner.y + (i - offset) as u16;
                 self.category_rects
-                    .push((i, Rect::new(inner.x, inner.y + i as u16, inner.width, 1)));
+                    .push((i, Rect::new(inner.x, y, inner.width, 1)));
             }
         }
 
@@ -551,33 +571,34 @@ impl SettingsView {
         }
 
         let current_category = self.current_category();
-        let warning_offset = if current_category == SettingsCategory::Sound && is_ssh_session() {
-            let warning = vec![
-                Line::from(vec![
-                    Span::styled("⚠ ", Style::default().fg(theme.waiting)),
-                    Span::styled(
-                        "Warning: Audio playback doesn't work over SSH",
-                        Style::default().fg(theme.waiting),
-                    ),
-                ]),
-                Line::from(vec![Span::styled(
-                    "  Sounds require local terminal with audio output.",
-                    Style::default().fg(theme.dimmed),
-                )]),
-                Line::from(""),
-            ];
-            let warning_widget = Paragraph::new(warning);
-            let warning_area = Rect {
-                x: inner.x,
-                y: inner.y,
-                width: inner.width,
-                height: 3,
+        let warning_offset =
+            if current_category == SettingsCategory::NOTIFICATIONS && is_ssh_session() {
+                let warning = vec![
+                    Line::from(vec![
+                        Span::styled("⚠ ", Style::default().fg(theme.waiting)),
+                        Span::styled(
+                            "Warning: Audio playback doesn't work over SSH",
+                            Style::default().fg(theme.waiting),
+                        ),
+                    ]),
+                    Line::from(vec![Span::styled(
+                        "  Sounds require local terminal with audio output.",
+                        Style::default().fg(theme.dimmed),
+                    )]),
+                    Line::from(""),
+                ];
+                let warning_widget = Paragraph::new(warning);
+                let warning_area = Rect {
+                    x: inner.x,
+                    y: inner.y,
+                    width: inner.width,
+                    height: 3,
+                };
+                frame.render_widget(warning_widget, warning_area);
+                3u16
+            } else {
+                0u16
             };
-            frame.render_widget(warning_widget, warning_area);
-            3u16
-        } else {
-            0u16
-        };
 
         let fields_viewport_height = inner.height.saturating_sub(warning_offset);
         self.fields_viewport_height = fields_viewport_height;
