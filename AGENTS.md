@@ -172,9 +172,9 @@ template, and [MAINTAINERS.md](MAINTAINERS.md) for review and merge rules.
   contradicts an agreed migration plan is a blocking finding even when it is
   locally correct; name the issue or ADR it conflicts with.
 
-Codecov gates web changes at 75% patch coverage and prevents a project drop
-beyond its threshold. Do not add a test only to move coverage; say in the PR
-why the lines need none.
+Codecov shows the patch coverage of web changes without failing on it, and fails
+a project drop beyond its threshold. Do not add a test only to move coverage;
+say in the PR why the lines need none.
 Codecov reports only after the number of uploads set by `notify.after_n_builds`
 in [codecov.yml](codecov.yml) lands. The change gate decides which jobs upload;
 see [CONTRIBUTING.md](CONTRIBUTING.md#pull-requests). Nothing is carried forward.
