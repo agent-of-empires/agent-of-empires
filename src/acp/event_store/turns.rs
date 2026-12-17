@@ -179,11 +179,15 @@ const ACTIVE_SUBAGENTS_SQL: &str = "WITH g AS (
            NOT IN (SELECT id FROM g)
      ORDER BY g.first ASC";
 
-/// Every subagent the log holds.
+/// Every subagent the log holds after the last `AgentSwitched`.
 const LOGGED_SUBAGENT_IDS_SQL: &str = "SELECT DISTINCT
             json_extract(event_json, '$.SubagentUpdated.subagent.session_id')
      FROM acp_events
-     WHERE session_id = ?1 AND discriminant = 'SubagentUpdated'";
+     WHERE session_id = ?1
+       AND discriminant = 'SubagentUpdated'
+       AND seq > COALESCE((SELECT MAX(seq) FROM acp_events
+                           WHERE session_id = ?1
+                             AND discriminant = 'AgentSwitched'), 0)";
 
 /// The agents of workflow run `run_id` the log has launched, and those of
 /// them it has completed.
