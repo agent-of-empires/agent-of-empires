@@ -14,7 +14,7 @@ pub async fn list_agent_sessions(
     let mut spec = in_proc_spec(&AgentRegistry::with_defaults(), agent)?;
     // A pinned adapter is checked at spawn, against the profile's launch environment.
     if !crate::acp::adapters::is_bundled(&spec.command)
-        && !crate::cli::acp::command_present(&spec.command)
+        && !crate::acp::command_lookup::command_present(&spec.command)
     {
         return Err(ListSessionsError::NotInstalled);
     }

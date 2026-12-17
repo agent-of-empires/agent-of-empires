@@ -178,7 +178,7 @@ fn live_extra_terminals(
 ) -> Vec<crate::session::AuxiliaryTarget> {
     use crate::session::AuxiliaryTarget;
     use crate::tmux::SessionKind;
-    let tail = format!("_{}_t", crate::cli::truncate_id(id, 8));
+    let tail = format!("_{}_t", crate::util::truncate_id(id, 8));
     let mut targets: Vec<_> = panes
         .iter()
         .filter_map(|(name, pane)| {

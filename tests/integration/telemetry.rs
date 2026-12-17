@@ -596,7 +596,7 @@ fn cli_usage_records_allowlisted_subcommands_only_when_opted_in() {
     assert!(!event.window_start.is_empty());
     for key in event.command_counts.keys() {
         assert!(
-            agent_of_empires::cli::CLI_COMMAND_NAMES.contains(&key.as_str()),
+            telemetry::CLI_COMMAND_NAMES.contains(&key.as_str()),
             "non-allowlisted key `{key}` leaked into command_counts"
         );
     }

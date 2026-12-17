@@ -19,7 +19,7 @@ use crate::plugin::mcp_serve::{
 };
 use crate::plugin::worker_call::WorkerCall;
 use crate::plugin::worker_requests::WorkerRef;
-use crate::server::daemon_endpoint::{plugin_route, DaemonEndpoint};
+use crate::session::mcp::daemon_endpoint::{plugin_route, DaemonEndpoint};
 use crate::session::mcp::project_mcp::ProjectMcpServer;
 
 pub struct RewriteHook {
@@ -232,7 +232,7 @@ impl McpRewriter for PluginMcpRewriter {
                 ctx.sandboxed(),
             );
             let caller = self.host.as_deref().map(|h| h as &dyn WorkerCall);
-            let endpoint = crate::server::daemon_endpoint::daemon_endpoint();
+            let endpoint = crate::session::mcp::daemon_endpoint::daemon_endpoint();
             run_hooks(caller, &hooks, ctx, servers, endpoint.as_deref()).await
         })
     }
@@ -528,7 +528,7 @@ mod tests {
             sandbox: Some(crate::acp::mcp_rewrite::McpSandbox {
                 container_workdir: None,
                 mounts: Vec::new(),
-                plugin_socket: crate::server::daemon_endpoint::SandboxSocket::Reachable,
+                plugin_socket: crate::session::mcp::daemon_endpoint::SandboxSocket::Reachable,
             }),
             profile: None,
             cwd: "/w".into(),
@@ -667,7 +667,7 @@ mod tests {
 
     use crate::acp::mcp_rewrite::McpCredentialVar;
     use crate::plugin::mcp_serve::credential_var_name;
-    use crate::server::session_credential::McpSessionSecret;
+    use crate::session::mcp::session_credential::McpSessionSecret;
     use std::collections::BTreeMap;
 
     fn host_ctx() -> McpRewriteContext {
@@ -851,7 +851,7 @@ mod tests {
     /// for a sandbox whose container mounts it, else none with a notice naming the cause.
     #[tokio::test]
     async fn serve_entries_take_the_route_the_session_reaches() {
-        use crate::server::daemon_endpoint::{NoRoute, PluginRoute};
+        use crate::session::mcp::daemon_endpoint::{NoRoute, PluginRoute};
 
         let dir = tempfile::tempdir().unwrap();
         let sandbox_url = "http://host.containers.internal:4321";
@@ -918,7 +918,7 @@ mod tests {
             ),
         ];
         for (label, sandboxed, mounted, ep, want) in cases {
-            use crate::server::daemon_endpoint::SandboxSocket;
+            use crate::session::mcp::daemon_endpoint::SandboxSocket;
             let ep = ep.map(|(url, socket)| DaemonEndpoint {
                 sandbox_socket: socket
                     .then_some((|_: &str| SandboxSocket::Reachable) as fn(&str) -> SandboxSocket),
@@ -1172,7 +1172,7 @@ mod tests {
         let mut c = host_ctx();
         c.plugin_served = plugin_entries(
             &ep.secret,
-            crate::server::daemon_endpoint::PluginRoute::Http("http://127.0.0.1:4321"),
+            crate::session::mcp::daemon_endpoint::PluginRoute::Http("http://127.0.0.1:4321"),
             "s",
             &discovered,
         );

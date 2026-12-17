@@ -1627,7 +1627,7 @@ mod tests {
         }
         let (_tmp, mut inst) = real_worktree_instance();
         inst.trash();
-        let suffix = format!("_{}", crate::cli::truncate_id(&inst.id, 8));
+        let suffix = format!("_{}", crate::util::truncate_id(&inst.id, 8));
         assert_eq!(plan_trashed_reconcile(&inst), ReconcilePlan::Relocate);
         for name in [
             format!("{}lazygit{suffix}", crate::tmux::TOOL_PREFIX),
@@ -1676,7 +1676,7 @@ mod tests {
             .unwrap();
         assert_eq!(plan_trashed_reconcile(&snapshot), ReconcilePlan::Relocate);
 
-        let suffix = format!("_{}", crate::cli::truncate_id(&inst.id, 8));
+        let suffix = format!("_{}", crate::util::truncate_id(&inst.id, 8));
         let pane = crate::tmux::test_helpers::TmuxTestSession::from_name(format!(
             "{}lazygit{suffix}",
             crate::tmux::TOOL_PREFIX
