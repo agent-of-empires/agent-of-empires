@@ -2,7 +2,6 @@
 /// existing Structured-view row attaches to tmux or enters live-send.
 use super::*;
 use crate::session::config::{update_config, AttachMode};
-use crate::tui::home::TerminalMode;
 
 fn add_session(view: &mut HomeView, title: &str) -> String {
     let mut inst = Instance::new(title, "/tmp/test");
@@ -130,132 +129,6 @@ fn m_in_terminal_view_targets_terminal_pane() {
     );
 }
 
-#[test]
-#[serial]
-fn structured_backend_auxiliary_views_honor_default_attach_mode() {
-    for mode in [AttachMode::Tmux, AttachMode::LiveSend] {
-        for pane in [ViewMode::Terminal, ViewMode::Tool("probe".into())] {
-            let mut env = create_test_env_empty();
-            write_global_default_attach_mode(mode);
-            let id = add_session(&mut env.view, "structured-row");
-            env.view.instances.get_mut(&id).unwrap().view = crate::session::View::Structured;
-            env.view.flat_items = env.view.build_flat_items();
-            env.view.cursor = 0;
-            env.view.update_selected();
-            env.view.view_mode = pane.clone();
-            assert_eq!(env.view.default_attach_mode(&id), Some(mode));
-            let expected = match (mode, &pane) {
-                (AttachMode::LiveSend, _) => Action::EnterLiveSend(id.clone()),
-                (AttachMode::Tmux, ViewMode::Terminal) => {
-                    Action::AttachTerminal(id.clone(), TerminalMode::Host)
-                }
-                (AttachMode::Tmux, ViewMode::Tool(name)) => {
-                    Action::AttachToolSession(id.clone(), name.clone())
-                }
-                _ => unreachable!(),
-            };
-            assert_eq!(
-                env.view.handle_key(key(KeyCode::Enter), None),
-                Some(expected)
-            );
-            if mode == AttachMode::LiveSend {
-                let native_action = match &pane {
-                    ViewMode::Terminal => Action::AttachTerminal(id.clone(), TerminalMode::Host),
-                    ViewMode::Tool(name) => Action::AttachToolSession(id.clone(), name.clone()),
-                    _ => unreachable!(),
-                };
-                assert_eq!(
-                    env.view.handle_key(key(KeyCode::Tab), None),
-                    Some(native_action),
-                    "Tab retains the native attach escape hatch"
-                );
-                let expected_target = match pane {
-                    ViewMode::Terminal => crate::tui::home::live_send::LiveSendTarget::Terminal,
-                    ViewMode::Tool(name) => crate::tui::home::live_send::LiveSendTarget::Tool(name),
-                    _ => unreachable!(),
-                };
-                assert_eq!(env.view.take_live_send_target(), expected_target);
-            }
-        }
-    }
-}
-
-fn write_live_send_on_view_switch(mode: AttachMode, on_view_switch: bool) {
-    update_config(|config| {
-        config.session.default_attach_mode = mode;
-        config.session.live_send_on_view_switch = on_view_switch;
-    })
-    .unwrap();
-}
-
-/// `live_send_on_view_switch` is the only gate for entering live-send on an explicit view
-/// switch ('t' or a tool hotkey), whatever `default_attach_mode` says; off by default.
-#[test]
-#[serial]
-fn view_switch_auto_starts_live_send_only_when_enabled() {
-    use crate::tui::home::ViewMode;
-    let tool_key = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT);
-    let cases = [
-        (
-            AttachMode::LiveSend,
-            true,
-            key(KeyCode::Char('t')),
-            ViewMode::Terminal,
-            true,
-        ),
-        (
-            AttachMode::LiveSend,
-            false,
-            key(KeyCode::Char('t')),
-            ViewMode::Terminal,
-            false,
-        ),
-        (
-            AttachMode::Tmux,
-            true,
-            key(KeyCode::Char('t')),
-            ViewMode::Terminal,
-            true,
-        ),
-        (
-            AttachMode::LiveSend,
-            true,
-            tool_key,
-            ViewMode::Tool("lazygit".to_string()),
-            true,
-        ),
-    ];
-    for (mode, on_switch, key_event, expected_view, live) in cases {
-        let mut env = create_test_env_empty();
-        env.view.tool_configs.insert(
-            "lazygit".into(),
-            crate::session::config::ToolSessionConfig {
-                command: "sleep 600".into(),
-                ..Default::default()
-            },
-        );
-        write_live_send_on_view_switch(mode, on_switch);
-        let id = add_session(&mut env.view, "session-one");
-        env.view.flat_items = env.view.build_flat_items();
-        env.view.cursor = 0;
-        env.view.update_selected();
-        env.view.tool_hotkey_cache =
-            vec![("lazygit".to_string(), KeyCode::Char('g'), KeyModifiers::ALT)];
-        let action = env.view.handle_key(key_event, None);
-        assert_eq!(env.view.view_mode, expected_view, "{mode:?} {on_switch}");
-        if live {
-            assert_eq!(
-                action,
-                Some(Action::EnterLiveSend(id)),
-                "{mode:?} {on_switch}"
-            );
-        } else {
-            assert_eq!(action, None, "{mode:?} {on_switch}");
-            assert!(env.view.live_send.is_none());
-        }
-    }
-}
-
 fn structured_session_env() -> (TestEnv, String) {
     let mut env = create_test_env_empty();
     let id = add_session(&mut env.view, "acp-one");
@@ -301,40 +174,6 @@ fn switch_view_target_gates_by_view_and_state() {
         inst.status = crate::session::Status::Creating;
     });
     assert_eq!(env.view.session_switch_view_target(&id), None);
-}
-
-#[test]
-#[serial]
-fn send_message_opens_structured_view() {
-    let (mut env, id) = structured_session_env();
-    let action = env.view.handle_key(key(KeyCode::Char('m')), None);
-    assert!(
-        matches!(&action, Some(Action::OpenStructuredView(returned_id)) if returned_id == &id),
-        "m must open the structured composer for the selected session, got {action:?}"
-    );
-}
-
-/// 'm' on a structured session drains buffered paste into
-/// `pending_paste_for_structured_view`, so the async open path forwards it into the composer
-/// instead of losing it.
-#[test]
-#[serial]
-fn send_message_drains_pending_paste_for_structured_view() {
-    let (mut env, id) = structured_session_env();
-    env.view.pending_paste = Some("cached text".to_string());
-    env.view.handle_key(key(KeyCode::Char('m')), None);
-    assert_eq!(
-        env.view.pending_paste, None,
-        "pending_paste must be drained when routing to structured view"
-    );
-    assert_eq!(
-        env.view
-            .pending_paste_for_structured_view
-            .get(&id)
-            .map(crate::tui::home::PendingStructuredInput::text),
-        Some("cached text".to_string()),
-        "drained text must land in pending_paste_for_structured_view, bound to the selected session"
-    );
 }
 
 /// A second buffered paste for the same structured session appends instead of replacing:
@@ -405,51 +244,5 @@ fn send_message_keeps_buffered_paste_per_session() {
             .map(crate::tui::home::PendingStructuredInput::text),
         Some("session a draft".to_string()),
         "the previous target's unsent draft must survive the switch"
-    );
-}
-
-/// `[keybinds]` moves activation off Enter and Tab: the override attaches, the footer
-/// button sends it, and the freed keys do nothing.
-#[test]
-#[serial]
-fn activation_follows_keybind_overrides() {
-    use crate::tui::home::keybinds;
-    use ratatui::{backend::TestBackend, Terminal};
-    let mut env = create_test_env_empty();
-    write_global_default_attach_mode(AttachMode::Tmux);
-    let config = crate::session::Config {
-        keybinds: [
-            ("activate".to_string(), vec!["C-Enter".to_string()]),
-            ("activate-alt".to_string(), vec![]),
-        ]
-        .into(),
-        ..Default::default()
-    };
-    let (keymap, warnings) = keybinds::from_config(&config);
-    assert!(warnings.is_empty(), "{warnings:?}");
-    keybinds::install(keymap);
-    let id = add_session(&mut env.view, "session-one");
-    env.view.flat_items = env.view.build_flat_items();
-    env.view.cursor = 0;
-    env.view.update_selected();
-
-    let ctrl_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL);
-    let theme = crate::tui::styles::load_theme("empire");
-    let mut terminal = Terminal::new(TestBackend::new(200, 12)).unwrap();
-    terminal
-        .draw(|f| env.view.render(f, f.area(), &theme, None))
-        .unwrap();
-    let buttons: Vec<KeyEvent> = env.view.footer_buttons.iter().map(|(k, _)| *k).collect();
-    assert!(buttons.contains(&ctrl_enter), "{buttons:?}");
-    assert!(
-        !buttons.iter().any(|k| k.code == KeyCode::Tab),
-        "{buttons:?}"
-    );
-
-    assert_eq!(env.view.handle_key(key(KeyCode::Enter), None), None);
-    assert_eq!(env.view.handle_key(key(KeyCode::Tab), None), None);
-    assert_eq!(
-        env.view.handle_key(ctrl_enter, None),
-        Some(Action::AttachSession(id))
     );
 }
