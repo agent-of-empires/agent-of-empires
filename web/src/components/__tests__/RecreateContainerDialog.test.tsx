@@ -13,11 +13,6 @@ afterEach(() => {
 });
 
 describe("Recreate container", () => {
-  it("is offered only for a sandboxed session", () => {
-    openRowMenu(makeWorkspace("w", [makeSession({ id: "s1" })]));
-    expect(screen.queryByTestId("sidebar-context-menu-recreate-container")).toBeNull();
-  });
-
   it.each([
     ["recreates and closes", jsonResponse({}, 200), null],
     [

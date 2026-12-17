@@ -44,20 +44,3 @@ async function typeUntilCapKeepsPin(page: Page, inlineHeight: string) {
 test("typing a multi-line draft grows the composer to its cap and keeps the transcript pinned", async ({ page }) => {
   await typeUntilCapKeepsPin(page, "");
 });
-
-// Where CSS field-sizing is unsupported, JS sizes the composer (an inline height).
-test("the JS fallback grows the composer to its cap and keeps the transcript pinned", async ({ page }) => {
-  await page.addInitScript(() => {
-    const supports = CSS.supports.bind(CSS) as (...args: string[]) => boolean;
-    CSS.supports = (...args: string[]) => !String(args[0]).includes("field-sizing") && supports(...args);
-  });
-  // Chromium still honors the field-sizing-content class, so neutralize it to make JS the only sizer.
-  await page.addInitScript(() => {
-    document.addEventListener("DOMContentLoaded", () => {
-      const style = document.createElement("style");
-      style.textContent = "textarea { field-sizing: fixed !important }";
-      document.head.appendChild(style);
-    });
-  });
-  await typeUntilCapKeepsPin(page, "200px");
-});

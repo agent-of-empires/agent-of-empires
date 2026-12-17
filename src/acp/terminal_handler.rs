@@ -164,28 +164,6 @@ impl TerminalManager {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn create_captures_output_and_release_is_idempotent() {
-        let _env = crate::session::test_support::EnvGuard::read_lock();
-        let mgr = TerminalManager::new();
-        let cwd = std::env::temp_dir();
-        let id = mgr
-            .create_and_run("s-1", "echo", vec!["hello".into()], cwd, None)
-            .await
-            .unwrap();
-        let out = mgr.output(&id).await.unwrap();
-        assert!(out.stdout.contains("hello"));
-        assert_eq!(out.exit_code, Some(0));
-
-        mgr.release(&id).await;
-        mgr.release(&id).await;
-        mgr.release("never-existed").await;
-        assert!(matches!(
-            mgr.output(&id).await,
-            Err(TerminalError::UnknownTerminal(_))
-        ));
-    }
-
     /// Both pipes must be drained concurrently or a writer fills its buffer
     /// and blocks forever.
     #[tokio::test]

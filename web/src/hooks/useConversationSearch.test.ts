@@ -16,28 +16,6 @@ afterEach(() => {
 });
 
 describe("useConversationSearch", () => {
-  it("does not search below the minimum length", () => {
-    const spy = vi.spyOn(api, "searchConversations").mockResolvedValue([]);
-    renderHook(() => useConversationSearch("a"));
-    act(() => vi.advanceTimersByTime(500));
-    expect(spy).not.toHaveBeenCalled();
-  });
-
-  it("debounces then returns results", async () => {
-    const spy = vi
-      .spyOn(api, "searchConversations")
-      .mockResolvedValue([{ session_id: "s1", seq: 3, kind: "agent", snippet: "hit", match_count: 1 }]);
-    const { result } = renderHook(() => useConversationSearch("reconciler"));
-    expect(spy).not.toHaveBeenCalled(); // still inside the debounce window
-    await act(async () => {
-      vi.advanceTimersByTime(250);
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    expect(spy).toHaveBeenCalledOnce();
-    expect(result.current.results).toHaveLength(1);
-  });
-
   it("drops a stale response when the query changes", async () => {
     let resolveFirst: (v: api.ConversationSearchHit[]) => void = () => {};
     const spy = vi

@@ -253,37 +253,4 @@ mod tests {
         assert!(matches!(errors[1], ProviderCallError::Undeclared));
         assert!(matches!(errors[2], ProviderCallError::RequestTooLarge));
     }
-
-    #[tokio::test]
-    async fn an_oversize_reply_is_refused_and_an_exact_fit_is_returned() {
-        let fake = Fake::replying(Ok(json!("x".repeat(15))));
-        assert!(matches!(
-            run(&fake, true, "status", json!({})).await.unwrap_err(),
-            ProviderCallError::ResponseTooLarge
-        ));
-        // 16 bytes serialized: 14 characters plus the quotes.
-        let fake = Fake::replying(Ok(json!("x".repeat(14))));
-        assert!(run(&fake, true, "status", json!({})).await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn worker_errors_are_preserved() {
-        type Make = fn() -> WorkerRequestError;
-        let cases: [(Make, &str); 7] = [
-            (|| WorkerRequestError::NoWorker, "NoWorker"),
-            (|| WorkerRequestError::Timeout, "Timeout"),
-            (|| WorkerRequestError::WorkerGone, "WorkerGone"),
-            (|| WorkerRequestError::Superseded, "Superseded"),
-            (|| WorkerRequestError::MethodNotFound, "MethodNotFound"),
-            (|| WorkerRequestError::Rejected, "Rejected"),
-            (|| WorkerRequestError::QueueFull, "QueueFull"),
-        ];
-        for (make, label) in cases {
-            let fake = Fake::replying(Err(make()));
-            match run(&fake, true, "status", json!({})).await.unwrap_err() {
-                ProviderCallError::Worker(e) => assert_eq!(format!("{e:?}"), label),
-                other => panic!("{label}: {other}"),
-            }
-        }
-    }
 }

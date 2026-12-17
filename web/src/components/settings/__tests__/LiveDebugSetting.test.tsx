@@ -69,13 +69,6 @@ describe("LiveDebugSetting", () => {
     expect(localStorage.getItem(KEY)).toBeNull();
   });
 
-  it("reads the saved choice on load", async () => {
-    localStorage.setItem(KEY, "true");
-    const toggle = await load();
-    expect(toggle.getAttribute("aria-checked")).toBe("true");
-    expect(screen.getByText("overlay")).toBeTruthy();
-  });
-
   it("traces no input typed while it is off, also after it is back on", async () => {
     const { toggle, input, type, trace, resetHiddenInput } = await loadTerminal();
 

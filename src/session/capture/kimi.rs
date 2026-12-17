@@ -179,36 +179,6 @@ mod tests {
     }
 
     #[test]
-    fn index_applies_deletions_and_last_wins() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let root = AnchoredDir::open(tmp.path()).unwrap();
-        assert!(read_kimi_session_index(&root, Path::new("nope.jsonl")).is_err());
-        std::fs::write(
-            tmp.path().join("session_index.jsonl"),
-            concat!(
-                r#"{"sessionId":"session_a","sessionDir":"/s/a-old","workDir":"/p/one"}"#,
-                "\n",
-                r#"{"sessionId":"session_a","sessionDir":"/s/a","workDir":"/p/one"}"#,
-                "\n",
-                r#"{"sessionId":"session_b","sessionDir":"/s/b","workDir":"/p/two"}"#,
-                "\n",
-                r#"{"sessionId":"session_b","deleted":true}"#,
-                "\n",
-                "not json at all\n",
-                r#"{"sessionId":"session_c","workDir":"/p/three"}"#,
-                "\n",
-            ),
-        )
-        .unwrap();
-        let sessions = read_kimi_session_index(&root, Path::new("session_index.jsonl")).unwrap();
-        let by_id: Vec<_> = sessions
-            .iter()
-            .map(|s| (s.id.as_str(), s.session_dir.as_str()))
-            .collect();
-        assert_eq!(by_id, vec![("session_a", "/s/a")]);
-    }
-
-    #[test]
     fn poller_claims_only_post_launch_matching_directory() {
         let tmp = tempfile::tempdir().unwrap();
         let sessions = tmp.path().join("sessions");

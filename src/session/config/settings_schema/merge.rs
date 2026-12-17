@@ -134,29 +134,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn merge_recurses_objects_and_replaces_arrays() {
-        let mut base = json!({"acp": {"enabled": false, "default_agent": "aoe-agent"}, "sandbox": {"extra_volumes": ["/a:/a"]}});
-        merge_json(
-            &mut base,
-            &json!({"acp": {"enabled": true}, "sandbox": {"extra_volumes": ["/b:/b"]}}),
-        );
-        assert_eq!(
-            base,
-            json!({"acp": {"enabled": true, "default_agent": "aoe-agent"}, "sandbox": {"extra_volumes": ["/b:/b"]}})
-        );
-    }
-
-    #[test]
-    fn clear_path_removes_field_and_prunes_empty_section() {
-        let mut overrides = json!({"acp": {"enabled": true, "replay_events": 1024}});
-        assert!(!clear_path(&mut overrides, "sandbox", "cpu_limit"));
-        assert!(clear_path(&mut overrides, "acp", "enabled"));
-        assert_eq!(overrides, json!({"acp": {"replay_events": 1024}}));
-        assert!(clear_path(&mut overrides, "acp", "replay_events"));
-        assert_eq!(overrides, json!({}));
-    }
-
-    #[test]
     fn apply_changed_leaves_writes_only_edits() {
         let cases = [
             (

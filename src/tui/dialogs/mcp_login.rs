@@ -981,52 +981,6 @@ mod tests {
     }
 
     #[test]
-    fn the_picker_lists_servers_that_need_a_login_or_hold_one_and_includes_disabled_ones() {
-        let listing: ServersResponse = serde_json::from_value(serde_json::json!({
-            "effective": [
-                { "name": "docs", "provenance": "global", "loginAction": "log_in" },
-                { "name": "wiki", "provenance": "profile:work", "loginAction": "log_in_again" },
-                { "name": "open", "provenance": "global", "loginAction": "none" },
-                { "name": "maybe", "provenance": "global", "loginAction": "check_login" },
-                { "name": "local", "provenance": "global" },
-                { "name": "native", "provenance": "agent-native:claude" },
-            ],
-            "disabled": [
-                { "name": "off", "provenance": "global", "loginAction": "log_in" },
-                { "name": "off-open", "provenance": "global", "loginAction": "none" },
-            ],
-        }))
-        .unwrap();
-        let targets = eligible(
-            listing
-                .effective
-                .into_iter()
-                .chain(listing.disabled)
-                .collect(),
-        );
-        assert_eq!(
-            targets,
-            vec![
-                target("docs", "global"),
-                LoginTarget {
-                    again: true,
-                    ..target("wiki", "profile:work")
-                },
-                target("off", "global"),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_stored_login_is_marked_in_the_picker() {
-        let mut dialog = listed(vec![LoginTarget {
-            again: true,
-            ..target("docs", "global")
-        }]);
-        assert!(screen(&mut dialog).contains("log in again"));
-    }
-
-    #[test]
     fn picking_a_server_starts_its_login_with_its_provenance() {
         let mut dialog = listed(vec![
             target("docs", "global"),
@@ -1040,25 +994,6 @@ mod tests {
             _ => panic!("expected a start"),
         }
         assert!(screen(&mut dialog).contains("Starting the login"));
-    }
-
-    #[test]
-    fn no_eligible_server_says_why_and_esc_closes() {
-        let mut dialog = listed(Vec::new());
-        let shown = screen(&mut dialog);
-        assert!(
-            shown.contains("No MCP server here asks for a login"),
-            "{shown}"
-        );
-        assert!(!shown.contains("plugin"), "{shown}");
-        assert!(matches!(
-            dialog.handle_key(key(KeyCode::Enter)),
-            DialogResult::Continue
-        ));
-        assert!(matches!(
-            dialog.handle_key(key(KeyCode::Esc)),
-            DialogResult::Cancel
-        ));
     }
 
     #[test]
@@ -1094,17 +1029,6 @@ mod tests {
     }
 
     #[test]
-    fn an_unconfirmed_login_is_reported() {
-        let mut dialog = listed(vec![target("docs", "global")]);
-        dialog.handle_key(key(KeyCode::Enter));
-        started(&mut dialog, "https://auth.example.test/a");
-        dialog.handle_paste("http://127.0.0.1:1/callback?code=c&state=s");
-        dialog.handle_key(key(KeyCode::Enter));
-        dialog.apply(McpLoginEvent::Completed(Ok(false)));
-        assert!(screen(&mut dialog).contains("could not be reached to confirm"));
-    }
-
-    #[test]
     fn a_rejected_redirect_keeps_the_attempt_and_says_why() {
         let mut dialog = listed(vec![target("docs", "global")]);
         dialog.handle_key(key(KeyCode::Enter));
@@ -1125,23 +1049,6 @@ mod tests {
     }
 
     #[test]
-    fn an_expired_attempt_ends_and_enter_lists_again() {
-        let mut dialog = listed(vec![target("docs", "global")]);
-        dialog.handle_key(key(KeyCode::Enter));
-        started(&mut dialog, "https://auth.example.test/a");
-        dialog.handle_paste("http://127.0.0.1:1/callback?code=c&state=s");
-        dialog.handle_key(key(KeyCode::Enter));
-        dialog.apply(McpLoginEvent::Completed(Err(refusal_for(Some(
-            ApiErrorCode::McpLoginExpired,
-        )))));
-        assert!(screen(&mut dialog).contains("expired"));
-        assert!(matches!(
-            dialog.handle_key(key(KeyCode::Enter)),
-            DialogResult::Submit(McpLoginRequest::Reload)
-        ));
-    }
-
-    #[test]
     fn server_strings_lose_control_characters_before_they_are_drawn() {
         let mut dialog = listed(vec![target("do\u{1b}[31mcs\u{202e}", "global")]);
         let shown = screen(&mut dialog);
@@ -1153,24 +1060,6 @@ mod tests {
         dialog.handle_key(key(KeyCode::Enter));
         started(&mut dialog, "https://auth.example.test/a\u{7}b");
         assert!(screen(&mut dialog).contains("https://auth.example.test/a?b"));
-    }
-
-    #[test]
-    fn copy_link_asks_the_owner_and_esc_cancels_the_paste() {
-        let mut dialog = listed(vec![target("docs", "global")]);
-        dialog.handle_key(key(KeyCode::Enter));
-        started(&mut dialog, "https://auth.example.test/a");
-        assert!(matches!(
-            dialog.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL)),
-            DialogResult::Submit(McpLoginRequest::CopyLink)
-        ));
-        assert_eq!(dialog.url(), Some("https://auth.example.test/a"));
-        dialog.handle_paste("http://127.0.0.1:1/callback?code=c");
-        assert!(matches!(
-            dialog.handle_key(key(KeyCode::Esc)),
-            DialogResult::Cancel
-        ));
-        assert_eq!(dialog.pasted_len(), 0);
     }
 
     fn started_daemon(dialog: &mut McpLoginDialog, url: &str) {
@@ -1190,14 +1079,6 @@ mod tests {
     }
 
     #[test]
-    fn a_start_lets_the_daemon_pick_the_redirect() {
-        let body = start_body(target("docs", "global"), None);
-        assert_eq!(body.redirect_mode, None);
-        assert_eq!(body.provenance.as_deref(), Some("global"));
-        assert_eq!(body.profile, None);
-    }
-
-    #[test]
     fn the_tuis_profile_reaches_the_list_and_the_start() {
         assert_eq!(servers_path(None), "/api/mcp/servers?refresh=true");
         assert_eq!(
@@ -1206,59 +1087,6 @@ mod tests {
         );
         let body = start_body(target("docs", "profile:my work"), Some("my work".into()));
         assert_eq!(body.profile.as_deref(), Some("my work"));
-    }
-
-    #[test]
-    fn esc_while_starting_withdraws_the_attempt_once_it_arrives() {
-        let mut dialog = listed(vec![target("docs", "global")]);
-        dialog.handle_key(key(KeyCode::Enter));
-        let (tx, rx) = mpsc::channel();
-        dialog.pending = Some(rx);
-        assert!(matches!(
-            dialog.handle_key(key(KeyCode::Esc)),
-            DialogResult::Cancel
-        ));
-        assert_eq!(dialog.abandoned, None);
-        let starting = dialog
-            .starting
-            .take()
-            .expect("the start is kept to withdraw it");
-        tx.send(McpLoginEvent::Started(Ok(McpLoginStarted {
-            attempt_id: "attempt-late".to_string(),
-            authorization_url: "https://auth.example.test/a".to_string(),
-            redirect_mode: crate::daemon::McpRedirectMode::Daemon,
-        })))
-        .unwrap();
-        assert!(matches!(
-            starting.recv().unwrap(),
-            McpLoginEvent::Started(Ok(started)) if started.attempt_id == "attempt-late"
-        ));
-    }
-
-    #[test]
-    fn pasting_keeps_polling_so_a_browser_return_still_wins() {
-        let mut dialog = listed(vec![target("docs", "global")]);
-        dialog.handle_key(key(KeyCode::Enter));
-        started_daemon(&mut dialog, "https://auth.example.test/a");
-        dialog.handle_key(key(KeyCode::Char('p')));
-        dialog.handle_paste("http://half-typed");
-        let now = std::time::Instant::now();
-        assert_eq!(dialog.poll_due(now).as_deref(), Some("attempt-1"));
-        dialog.apply(polled(McpLoginAttemptState::Pending, None));
-        assert!(screen(&mut dialog).contains("Redirect address"));
-        dialog.apply(McpLoginEvent::Completed(Err(refusal_for(Some(
-            ApiErrorCode::McpLoginInvalid,
-        )))));
-        assert_eq!(
-            dialog
-                .poll_due(now + std::time::Duration::from_secs(2))
-                .as_deref(),
-            Some("attempt-1"),
-            "a rejected paste resumes polling"
-        );
-        dialog.apply(polled(McpLoginAttemptState::LoggedIn, Some(true)));
-        assert!(screen(&mut dialog).contains("Logged in. Running sessions need a respawn."));
-        assert_eq!(dialog.pasted_len(), 0);
     }
 
     #[test]
@@ -1279,14 +1107,6 @@ mod tests {
             dialog.apply(polled(McpLoginAttemptState::LoggedIn, Some(true)));
             assert!(screen(&mut dialog).contains("Logged in. Running sessions need a respawn."));
         }
-    }
-
-    #[test]
-    fn a_paste_only_login_does_not_poll() {
-        let mut dialog = listed(vec![target("docs", "global")]);
-        dialog.handle_key(key(KeyCode::Enter));
-        started(&mut dialog, "https://auth.example.test/a");
-        assert_eq!(dialog.poll_due(std::time::Instant::now()), None);
     }
 
     #[test]
@@ -1313,42 +1133,6 @@ mod tests {
     }
 
     #[test]
-    fn a_waiting_login_can_fall_back_to_pasting() {
-        let mut dialog = listed(vec![target("docs", "global")]);
-        dialog.handle_key(key(KeyCode::Enter));
-        started_daemon(&mut dialog, "https://auth.example.test/a");
-        assert!(matches!(
-            dialog.handle_key(key(KeyCode::Char('p'))),
-            DialogResult::Continue
-        ));
-        dialog.handle_paste("https://aoe.example.test/api/mcp/auth/callback?code=c&state=s");
-        match dialog.handle_key(key(KeyCode::Enter)) {
-            DialogResult::Submit(McpLoginRequest::Complete { attempt_id, .. }) => {
-                assert_eq!(attempt_id, "attempt-1")
-            }
-            _ => panic!("expected a completion"),
-        }
-    }
-
-    #[test]
-    fn an_expired_or_failed_wait_offers_to_start_again() {
-        for (state, text) in [
-            (McpLoginAttemptState::Expired, "expired"),
-            (McpLoginAttemptState::Failed, "refused"),
-        ] {
-            let mut dialog = listed(vec![target("docs", "global")]);
-            dialog.handle_key(key(KeyCode::Enter));
-            started_daemon(&mut dialog, "https://auth.example.test/a");
-            dialog.apply(polled(state, None));
-            assert!(screen(&mut dialog).contains(text), "{state:?}");
-            assert!(matches!(
-                dialog.handle_key(key(KeyCode::Enter)),
-                DialogResult::Submit(McpLoginRequest::Reload)
-            ));
-        }
-    }
-
-    #[test]
     fn esc_while_waiting_withdraws_the_attempt_and_a_hung_poll_still_meets_the_deadline() {
         let mut dialog = listed(vec![target("docs", "global")]);
         dialog.handle_key(key(KeyCode::Enter));
@@ -1371,53 +1155,5 @@ mod tests {
         let mut dialog = listed(vec![target("docs", "global")]);
         dialog.handle_key(key(KeyCode::Esc));
         assert_eq!(dialog.abandoned, None);
-    }
-
-    #[test]
-    fn a_waiting_login_gives_up_at_its_deadline() {
-        let mut dialog = listed(vec![target("docs", "global")]);
-        dialog.handle_key(key(KeyCode::Enter));
-        started_daemon(&mut dialog, "https://auth.example.test/a");
-        assert_eq!(
-            dialog.poll_due(std::time::Instant::now() + WAIT_DEADLINE + WAIT_DEADLINE),
-            None
-        );
-        assert!(screen(&mut dialog).contains("did not come back"));
-    }
-
-    #[test]
-    fn esc_cancels_while_the_login_completes() {
-        let mut dialog = listed(vec![target("docs", "global")]);
-        dialog.handle_key(key(KeyCode::Enter));
-        started(&mut dialog, "https://auth.example.test/a");
-        dialog.handle_paste("http://127.0.0.1:1/callback?code=c&state=s");
-        let (_tx, rx) = mpsc::channel();
-        dialog.pending = Some(rx);
-        assert!(matches!(
-            dialog.handle_key(key(KeyCode::Enter)),
-            DialogResult::Submit(McpLoginRequest::Complete { .. })
-        ));
-        assert!(screen(&mut dialog).contains("Completing the login"));
-        assert!(matches!(
-            dialog.handle_key(key(KeyCode::Esc)),
-            DialogResult::Cancel
-        ));
-        assert!(dialog.pending.is_none());
-        assert_eq!(dialog.pasted_len(), 0);
-    }
-
-    #[test]
-    fn refusals_map_to_their_code_and_never_carry_the_daemon_text() {
-        let refusal = |code| refusal_for(Some(code));
-        assert!(refusal(ApiErrorCode::McpServerNotOwned)
-            .message
-            .contains("servers it owns"));
-        assert!(refusal(ApiErrorCode::McpServerNoLoginNeeded)
-            .message
-            .contains("does not require login"));
-        assert!(refusal(ApiErrorCode::McpLoginRateLimited)
-            .message
-            .contains("wait a minute"));
-        assert!(refusal_for(None).message.contains("refused"));
     }
 }

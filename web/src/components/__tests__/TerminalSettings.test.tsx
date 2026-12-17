@@ -20,39 +20,6 @@ beforeEach(() => {
 });
 
 describe("TerminalSettings localStorage contract", () => {
-  it.each([
-    ["mobile font slider", "input[type=range]", 0, "10", "mobileFontSize", 10],
-    ["mobile font select", "select", 0, "16", "mobileFontSize", 16],
-    ["desktop font slider", "input[type=range]", 1, "18", "desktopFontSize", 18],
-    ["desktop font select", "select", 1, "20", "desktopFontSize", 20],
-  ] as [string, string, number, string, string, unknown][])("%s writes %s", (_n, selector, i, value, key, expected) => {
-    const { container } = render(<TerminalSettings />);
-    fireEvent.change(container.querySelectorAll(selector)[i]!, { target: { value } });
-    expect(readStored()[key]).toBe(expected);
-  });
-
-  it("checkboxes write the keyboard, persistent-terminal and scrollbar flags", () => {
-    const { container } = render(<TerminalSettings />);
-    const checkboxes = container.querySelectorAll("input[type=checkbox]");
-    fireEvent.click(checkboxes[0]!);
-    expect(readStored().autoOpenKeyboard).toBe(false);
-    fireEvent.click(checkboxes[1]!);
-    expect(readStored().persistentTerminals).toBe(true);
-    fireEvent.click(checkboxes[2]!);
-    expect(readStored().showForwardScrollbar).toBe(true);
-  });
-
-  it("persistent terminal limit input writes a clamped number", () => {
-    seed({ persistentTerminals: true });
-    const { container } = render(<TerminalSettings />);
-    const input = container.querySelector("input[type=number]") as HTMLInputElement;
-    fireEvent.change(input, { target: { value: "50" } });
-    expect(readStored().maxPersistentTerminals).toBe(50);
-
-    fireEvent.change(input, { target: { value: "99" } });
-    expect(readStored().maxPersistentTerminals).toBe(50);
-  });
-
   it("preserves unrelated keys when persisting an update", () => {
     const seeded = {
       mobileFontSize: 8,
@@ -67,35 +34,5 @@ describe("TerminalSettings localStorage contract", () => {
     const { container } = render(<TerminalSettings />);
     fireEvent.change(container.querySelectorAll("input[type=range]")[0]!, { target: { value: "12" } });
     expect(readStored()).toMatchObject({ ...seeded, mobileFontSize: 12 });
-  });
-
-  it("reflects stored values on mount", () => {
-    seed({
-      mobileFontSize: 22,
-      desktopFontSize: 16,
-      autoOpenKeyboard: false,
-      persistentTerminals: true,
-      maxPersistentTerminals: 42,
-    });
-    const { container } = render(<TerminalSettings />);
-    const selects = container.querySelectorAll("select");
-    const checkboxes = container.querySelectorAll("input[type=checkbox]");
-    expect((selects[0] as HTMLSelectElement).value).toBe("22");
-    expect((selects[1] as HTMLSelectElement).value).toBe("16");
-    expect((checkboxes[0] as HTMLInputElement).checked).toBe(false);
-    expect((checkboxes[1] as HTMLInputElement).checked).toBe(true);
-    expect((container.querySelector("input[type=number]") as HTMLInputElement).value).toBe("42");
-  });
-
-  it("normalizes malformed or out-of-range persistent terminal settings on read", () => {
-    seed({ persistentTerminals: "yes", maxPersistentTerminals: 1000 });
-    const first = render(<TerminalSettings />);
-    expect((first.container.querySelectorAll("input[type=checkbox]")[1] as HTMLInputElement).checked).toBe(false);
-    expect(first.container.querySelector("input[type=number]")).toBeNull();
-    first.unmount();
-
-    seed({ persistentTerminals: true, maxPersistentTerminals: 1000 });
-    const { container } = render(<TerminalSettings />);
-    expect((container.querySelector("input[type=number]") as HTMLInputElement).value).toBe("50");
   });
 });

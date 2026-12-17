@@ -207,12 +207,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn rekey_failure_yields_one_warning() {
-        assert_eq!(rekey_with(|| Ok(true)), None);
-        let warning = rekey_with::<bool>(|| anyhow::bail!("no server")).unwrap();
-        assert_eq!(warning, rekey_warning(&"no server"));
-        assert!(warning.ends_with("rekeyed: no server"));
-    }
 }

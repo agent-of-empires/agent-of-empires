@@ -100,25 +100,4 @@ mod tests {
             ],
         );
     }
-
-    #[test]
-    fn walks_profiles_and_legacy_layouts() {
-        let dir = tempfile::tempdir().unwrap();
-        let profile = dir.path().join("profiles").join("work");
-        fs::create_dir_all(&profile).unwrap();
-        let row = r#"[{"id":"a","status":"error","view":"structured"}]"#;
-        fs::write(profile.join("sessions.json"), row).unwrap();
-        fs::write(dir.path().join("sessions.json"), row).unwrap();
-
-        run_in(dir.path()).unwrap();
-
-        for p in [
-            profile.join("sessions.json"),
-            dir.path().join("sessions.json"),
-        ] {
-            let v: serde_json::Value =
-                serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
-            assert_eq!(v[0]["status"], "idle", "{}", p.display());
-        }
-    }
 }

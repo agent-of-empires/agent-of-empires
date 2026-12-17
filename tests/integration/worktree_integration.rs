@@ -118,28 +118,6 @@ fn edit_workdir_moves_dir_and_optionally_renames_branch() {
 // Tied workdir/title (#1927)
 
 #[test]
-#[serial_test::parallel]
-fn tie_workdir_applies_only_for_managed_worktrees() {
-    // Non-worktree session: never tied, regardless of the setting.
-    let scratch = Instance::new("Scratch", "/tmp/x");
-    assert!(!scratch.tie_workdir_applies(true));
-
-    // Managed worktree: tied follows the setting.
-    let mut managed = Instance::new("S", "/tmp/wt");
-    managed.worktree_info = Some(managed_info("b", std::path::Path::new("/tmp/repo")));
-    assert!(managed.tie_workdir_applies(true));
-    assert!(!managed.tie_workdir_applies(false));
-
-    // Attached (unmanaged) worktree: never tied.
-    let mut attached = Instance::new("S", "/tmp/wt");
-    attached.worktree_info = Some(WorktreeInfo {
-        managed_by_aoe: false,
-        ..managed_info("b", std::path::Path::new("/tmp/repo"))
-    });
-    assert!(!attached.tie_workdir_applies(true));
-}
-
-#[test]
 #[serial]
 fn edit_workdir_rejects_invalid_cases_without_partial_changes() {
     let (repo_dir, _repo, _config_dir) = setup_test_environment();

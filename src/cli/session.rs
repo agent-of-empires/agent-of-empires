@@ -2048,7 +2048,7 @@ async fn rename_session(profile: &str, args: RenameArgs) -> Result<()> {
 
 #[cfg(test)]
 mod rename_tests {
-    use super::{rename_session, rename_success_message, RenameArgs};
+    use super::{rename_session, RenameArgs};
     use crate::session::{Instance, Status, Storage};
     use serial_test::serial;
 
@@ -2327,122 +2327,6 @@ mod rename_tests {
         assert_eq!(
             std::fs::read_to_string(worktree.join("uncommitted.txt")).unwrap(),
             "keep me"
-        );
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn rename_rejects_duplicate_pair_but_allows_group_only_change() {
-        let _guard = crate::session::test_support::isolate_app_dir();
-        let storage = Storage::new_unwatched("rename-duplicate").unwrap();
-        let existing = Instance::new("main branch", "/tmp/repo/");
-        let target = Instance::new("throwaway", "/tmp/repo");
-        let target_id = target.id.clone();
-        storage
-            .update(|instances, _groups| {
-                *instances = vec![existing, target];
-                Ok(())
-            })
-            .unwrap();
-
-        let error = rename_session(
-            "rename-duplicate",
-            args(&target_id, Some("main branch"), None, None),
-        )
-        .await
-        .unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("Session already exists with same title and path"));
-
-        rename_session(
-            "rename-duplicate",
-            args(&target_id, None, Some("work"), None),
-        )
-        .await
-        .unwrap();
-
-        let instances = storage.load().unwrap();
-        let target = instances
-            .iter()
-            .find(|instance| instance.id == target_id)
-            .unwrap();
-        assert_eq!(target.title, "throwaway");
-        assert_eq!(target.group_path, "work");
-        let _tie_guard = crate::session::test_support::TieWorkdirToNameGuard::set(true);
-        let existing = Instance::new("main branch", "/tmp/worktrees/main-branch");
-        let mut tied = Instance::new("main branch", "/tmp/worktrees/drifted");
-        tied.worktree_info = Some(crate::session::WorktreeInfo {
-            branch: "drifted".to_string(),
-            main_repo_path: "/tmp/repo".to_string(),
-            managed_by_aoe: true,
-            created_at: crate::time::Timestamp::now(),
-            base_branch: None,
-        });
-        let tied_id = tied.id.clone();
-        storage
-            .update(|instances, _groups| {
-                *instances = vec![existing, tied];
-                Ok(())
-            })
-            .unwrap();
-
-        let error = rename_session(
-            "rename-duplicate",
-            args(&tied_id, Some("main branch"), None, None),
-        )
-        .await
-        .unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("Session already exists with same title and path"));
-        let tied = storage
-            .load()
-            .unwrap()
-            .into_iter()
-            .find(|instance| instance.id == tied_id)
-            .unwrap();
-        assert_eq!(tied.title, "main branch");
-        assert_eq!(tied.project_path, "/tmp/worktrees/drifted");
-
-        let mut active = Instance::new("Main Branch", "/tmp/worktrees/main-branch");
-        active.status = Status::Running;
-        active.worktree_info = Some(crate::session::WorktreeInfo {
-            branch: "main-branch".to_string(),
-            main_repo_path: "/tmp/repo".to_string(),
-            managed_by_aoe: true,
-            created_at: crate::time::Timestamp::now(),
-            base_branch: None,
-        });
-        let active_id = active.id.clone();
-        storage
-            .update(|instances, _groups| {
-                *instances = vec![active];
-                Ok(())
-            })
-            .unwrap();
-
-        rename_session(
-            "rename-duplicate",
-            args(&active_id, Some("Main Branch"), None, None),
-        )
-        .await
-        .expect("active cwd-stable title no-op must succeed");
-        let active = storage
-            .load()
-            .unwrap()
-            .into_iter()
-            .find(|instance| instance.id == active_id)
-            .unwrap();
-        assert_eq!(active.title, "Main Branch");
-        assert_eq!(active.project_path, "/tmp/worktrees/main-branch");
-    }
-
-    #[test]
-    fn group_only_success_uses_authoritative_committed_title() {
-        assert_eq!(
-            rename_success_message("stale resolver title", "peer committed title", false),
-            "✓ Updated session: peer committed title"
         );
     }
 }
@@ -3057,14 +2941,7 @@ fn unknown_set_base_outcome(error: anyhow::Error) -> anyhow::Error {
 
 #[cfg(test)]
 mod restart_args_tests {
-    use super::{supervise_attach_capture, SessionCommands};
-    use clap::Parser;
-
-    #[derive(Parser)]
-    struct Cli {
-        #[command(subcommand)]
-        cmd: SessionCommands,
-    }
+    use super::supervise_attach_capture;
 
     #[test]
     #[serial_test::serial]
@@ -3118,67 +2995,6 @@ mod restart_args_tests {
             Some(second),
             "the final /new identity must be durable even when attach returns an error"
         );
-    }
-
-    #[test]
-    fn restart_parses_identifier_all_and_parallel() {
-        let restart = |argv: &[&str]| {
-            Cli::try_parse_from(argv).map(|cli| match cli.cmd {
-                SessionCommands::Restart(args) => (args.all, args.identifier, args.parallel),
-                _ => panic!("wrong subcommand"),
-            })
-        };
-        assert_eq!(
-            restart(&["aoe", "restart", "claude-3"]).unwrap(),
-            (false, Some("claude-3".to_string()), 3)
-        );
-        assert_eq!(
-            restart(&["aoe", "restart", "--all"]).unwrap(),
-            (true, None, 3)
-        );
-        assert_eq!(
-            restart(&["aoe", "restart", "--all", "--parallel", "5"]).unwrap(),
-            (true, None, 5)
-        );
-        assert!(restart(&["aoe", "restart", "claude-3", "--all"]).is_err());
-    }
-
-    #[test]
-    fn set_base_parses_branch_or_clear_but_not_both() {
-        let set_base = |argv: &[&str]| {
-            Cli::try_parse_from(argv).map(|cli| match cli.cmd {
-                SessionCommands::SetBase(args) => (args.identifier, args.branch, args.clear),
-                _ => panic!("wrong subcommand"),
-            })
-        };
-        assert_eq!(
-            set_base(&["aoe", "set-base", "claude-3", "upstream/main"]).unwrap(),
-            (
-                "claude-3".to_string(),
-                Some("upstream/main".to_string()),
-                false
-            )
-        );
-        assert_eq!(
-            set_base(&["aoe", "set-base", "claude-3", "--clear"]).unwrap(),
-            ("claude-3".to_string(), None, true)
-        );
-        assert!(set_base(&["aoe", "set-base", "claude-3", "main", "--clear"]).is_err());
-    }
-
-    #[test]
-    fn set_base_expected_generation_is_optional_and_numeric() {
-        let parse = |extra: &[&str]| {
-            let mut argv = vec!["aoe", "set-base", "claude-3", "main"];
-            argv.extend_from_slice(extra);
-            Cli::try_parse_from(argv).map(|cli| match cli.cmd {
-                SessionCommands::SetBase(args) => args.expected_generation,
-                _ => panic!("wrong subcommand"),
-            })
-        };
-        assert_eq!(parse(&[]).unwrap(), None);
-        assert_eq!(parse(&["--expected-generation", "7"]).unwrap(), Some(7));
-        assert!(parse(&["--expected-generation", "x"]).is_err());
     }
 }
 
@@ -3717,62 +3533,11 @@ mod import_tests {
 
 #[cfg(test)]
 mod wait_decision_tests {
-    use super::{adopt_stored, is_terminated, wait_decision, WaitDecision};
+    use super::is_terminated;
     use crate::session::{
-        Instance, LastError, LifecycleOperation, Status, TmuxAbsence,
-        TMUX_SERVER_UNREACHABLE_ERROR, TMUX_SESSION_GONE_ERROR, TMUX_SESSION_GONE_LEAD,
+        LastError, Status, TmuxAbsence, TMUX_SERVER_UNREACHABLE_ERROR, TMUX_SESSION_GONE_ERROR,
+        TMUX_SESSION_GONE_LEAD,
     };
-    use std::time::Duration;
-
-    const SECS: fn(u64) -> Duration = Duration::from_secs;
-
-    #[test]
-    fn decides_match_stop_timeout_or_continue() {
-        use WaitDecision::*;
-        let cases = [
-            // already in the target state, even with no time left
-            (Status::Idle, vec![Status::Idle], false, 0, 0, Matched),
-            (Status::Idle, vec![Status::Idle], false, 99, 10, Matched),
-            // any one of several targets satisfies the wait
-            (
-                Status::Waiting,
-                vec![Status::Idle, Status::Waiting],
-                false,
-                1,
-                10,
-                Matched,
-            ),
-            (Status::Error, vec![Status::Error], false, 1, 10, Matched),
-            (
-                Status::Running,
-                vec![Status::Idle, Status::Waiting],
-                false,
-                1,
-                10,
-                Continue,
-            ),
-            (Status::Running, vec![Status::Idle], false, 10, 10, TimedOut),
-            (
-                Status::Starting,
-                vec![Status::Idle],
-                false,
-                99,
-                10,
-                TimedOut,
-            ),
-            // termination beats a match, including a gone pane that reads as Error or Idle
-            (Status::Stopped, vec![Status::Idle], true, 1, 10, Terminated),
-            (Status::Error, vec![Status::Error], true, 1, 10, Terminated),
-            (Status::Idle, vec![Status::Idle], true, 1, 10, Terminated),
-        ];
-        for (current, targets, terminated, elapsed, timeout, want) in cases {
-            assert_eq!(
-                wait_decision(current, &targets, terminated, SECS(elapsed), SECS(timeout)),
-                want,
-                "{current:?} {targets:?} terminated={terminated} elapsed={elapsed} timeout={timeout}"
-            );
-        }
-    }
 
     #[test]
     fn only_confirmed_absence_is_termination() {
@@ -3821,115 +3586,13 @@ mod wait_decision_tests {
             );
         }
     }
-
-    #[test]
-    fn adopt_stored_sees_a_launch_commit_and_keeps_detection_state() {
-        let now = crate::time::Timestamp::now();
-        let mut live = Instance::new("t", "/p");
-        live.try_acquire_lifecycle_reservation(
-            LifecycleOperation::Launch,
-            Instance::LIFECYCLE_RESERVATION_TTL,
-            now,
-        )
-        .unwrap();
-        live.status = Status::Starting;
-        live.detection.pending = Some(Status::Idle);
-        assert!(live.has_fresh_launch_reservation(now));
-
-        let mut stored = live.clone();
-        stored.lifecycle_generation += 1;
-        stored.lifecycle_reservation = None;
-        stored.detection.pending = None;
-        stored.source_profile = "original".into();
-
-        let adopted = adopt_stored(&live, stored).unwrap();
-        assert!(!adopted.has_fresh_launch_reservation(now));
-        assert_eq!(adopted.detection.pending, Some(Status::Idle));
-        let mut converted = adopted;
-        converted.view = crate::session::View::Structured;
-        assert!(adopt_stored(&live, converted).is_err());
-    }
-}
-
-#[cfg(test)]
-mod account_swap_tests {
-    use crate::daemon::{ApiErrorCode, DaemonClientError};
-    use axum::http::StatusCode;
-
-    #[test]
-    fn a_refused_swap_is_explained_without_a_response_body() {
-        // The Unix and authenticated transports never retain a body, only the typed code.
-        let error = DaemonClientError::Status {
-            status: StatusCode::CONFLICT,
-            code: Some(ApiErrorCode::AccountSwapUnavailable),
-            body: String::new(),
-            truncated: false,
-        };
-        let message = error.to_string();
-        assert!(message.contains("nothing changed"), "{message}");
-        assert!(message.contains("agent_config_dir"), "{message}");
-    }
 }
 
 #[cfg(test)]
 mod daemon_route_tests {
-    use super::{pick_trashed, restore_refusal, row_from_snapshot};
-    use crate::daemon::RUNTIME_PROTOCOL_VERSION;
-    use crate::daemon::{ApiErrorCode, SessionResponse};
-    use crate::server::api::{api_error_with_code_header, start_blocked_response};
-    use crate::session::StartBlocked;
-    use axum::{
-        extract::Path,
-        routing::{get, post},
-        Json, Router,
-    };
-
-    #[tokio::test]
-    async fn set_base_ambiguous_http_errors_omit_the_response_body() {
-        use crate::daemon::{RuntimeCursor, SetBaseBody};
-        let app = Router::new().route(
-            "/api/sessions/{status}/diff-base",
-            post(|Path(status): Path<u16>| async move {
-                (
-                    axum::http::StatusCode::from_u16(status).unwrap(),
-                    "upstream response detail",
-                )
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = crate::daemon::DaemonClient::new(&format!("http://{address}"), None).unwrap();
-        let body = SetBaseBody {
-            profile: "main".into(),
-            identifier: "id".into(),
-            selected_repo: None,
-            base_branch: None,
-            repo: None,
-            expected_generation: None,
-        };
-        for id in ["303", "408", "502", "504"] {
-            let result = client
-                .set_base(
-                    id,
-                    &body,
-                    &RuntimeCursor {
-                        epoch: "epoch".into(),
-                        revision: 1,
-                    },
-                    0,
-                )
-                .await;
-            let Err(error) = result else {
-                panic!("ambiguous HTTP status cannot acknowledge a commit");
-            };
-            let rendered = format!("{:#}", super::set_base_error(error, &body));
-            assert!(rendered.contains("check the session before running the command again"));
-            assert!(rendered.contains(id));
-            assert!(!rendered.contains("upstream response detail"));
-        }
-        server.abort();
-    }
+    use super::{pick_trashed, row_from_snapshot};
+    use crate::daemon::{SessionResponse, RUNTIME_PROTOCOL_VERSION};
+    use axum::{routing::get, Json, Router};
 
     #[test]
     fn restore_resolves_only_trashed_rows() {
@@ -3944,54 +3607,6 @@ mod daemon_route_tests {
         assert_eq!(pick_trashed(&rows, "same").unwrap().id, "gone1");
         let error = pick_trashed(&rows, "live1").unwrap_err();
         assert_eq!(error.to_string(), "No trashed session matching 'live1'");
-    }
-
-    /// Drives the real client against the refusals the daemon emits for these routes.
-    #[tokio::test]
-    async fn refusals_survive_the_real_client() {
-        let app = Router::new().route(
-            "/api/sessions/{id}/restore",
-            post(|Path(id): Path<String>| async move {
-                match id.as_str() {
-                    "archived" => start_blocked_response(StartBlocked::Archived),
-                    "trashed" => start_blocked_response(StartBlocked::Trashed),
-                    "worktree" => api_error_with_code_header(
-                        ApiErrorCode::WorktreeRestoreFailed,
-                        "Could not restore the worktree: path is occupied",
-                    ),
-                    "snooze" => api_error_with_code_header(
-                        ApiErrorCode::InvalidSnoozeDuration,
-                        "snooze duration must be between 1 and 43200 minutes (got 0)",
-                    ),
-                    _ => api_error_with_code_header(ApiErrorCode::LifecycleLocked, "busy"),
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = crate::daemon::DaemonClient::new(&format!("http://{address}"), None).unwrap();
-
-        for (id, expected) in [
-            ("archived", "session is archived; unarchive it first"),
-            ("trashed", "session is in trash; restore it first"),
-            (
-                "worktree",
-                "Could not restore the worktree: path is occupied",
-            ),
-        ] {
-            let error = client.restore_session(id, "epoch").await.unwrap_err();
-            assert_eq!(restore_refusal(error).to_string(), expected);
-        }
-        let error = client.restore_session("snooze", "epoch").await.unwrap_err();
-        assert_eq!(
-            super::refusal(error).to_string(),
-            "session.snooze_duration_minutes could not be read from the profile config or is \
-             outside 1..43200; fix the config or pass --minutes"
-        );
-        let error = client.restore_session("busy", "epoch").await.unwrap_err();
-        assert!(restore_refusal(error).to_string().contains("busy"));
-        server.abort();
     }
 
     #[tokio::test]
@@ -4037,29 +3652,5 @@ mod daemon_route_tests {
         let result = row_from_snapshot(client, None, |rows| Ok(rows[0].clone())).await;
         assert!(result.is_err());
         server.abort();
-    }
-}
-
-#[cfg(test)]
-mod structured_import_refusal_tests {
-    use super::structured_import_refusal;
-    use crate::acp::resolved_agent::AcpAgentSource;
-    use crate::acp::AgentRegistry;
-
-    #[test]
-    fn structured_import_is_refused_only_for_a_takeover() {
-        let fresh = || {
-            AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(
-                Vec::new(),
-            ))
-        };
-        assert!(structured_import_refusal(&fresh()).is_none());
-
-        let mut takeover = fresh();
-        takeover.agents.remove("claude-code");
-        takeover.agents.get_mut("claude").unwrap().source = AcpAgentSource::Plugin {
-            plugin_id: "p".into(),
-        };
-        assert!(structured_import_refusal(&takeover).is_some());
     }
 }

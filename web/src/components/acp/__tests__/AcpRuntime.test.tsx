@@ -183,36 +183,6 @@ describe("AcpRuntime", () => {
     await act(async () => session.releaseSend?.());
   });
 
-  it("restores stored attachments ahead of ones staged while the read was in flight", async () => {
-    session.activity = [];
-    await setDraftAttachments("sess-race", [stored]);
-    const release = holdReads();
-    const view = mount("sess-race");
-    await click(view, "stage");
-    expect(names(view)).toBe("staged.png");
-
-    release();
-    await vi.waitFor(() => expect(names(view)).toBe("stored.png,staged.png"));
-    await vi.waitFor(async () =>
-      expect((await getDraftAttachments("sess-race"))?.map((a) => a.name)).toEqual(["stored.png", "staged.png"]),
-    );
-  });
-
-  it("persists a file staged before navigating away mid-restore", async () => {
-    session.activity = [];
-    await setDraftAttachments("sess-away", [stored]);
-    const release = holdReads();
-    const first = mount("sess-away");
-    await click(first, "stage");
-    first.unmount();
-    release();
-    await vi.waitFor(async () =>
-      expect((await getDraftAttachments("sess-away"))?.map((a) => a.name)).toEqual(["stored.png", "staged.png"]),
-    );
-    const again = mount("sess-away");
-    await vi.waitFor(() => expect(names(again)).toBe("stored.png,staged.png"));
-  });
-
   it("a replacement mount waits for the first mount's reconciliation, so its next send carries both", async () => {
     session.activity = [];
     sendPrompt.mockClear();

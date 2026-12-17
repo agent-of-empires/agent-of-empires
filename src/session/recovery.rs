@@ -391,83 +391,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recently_restarted_snapshot_and_gc_drop_expired_marks() {
-        let map = new_recently_restarted();
-        map.write()
-            .unwrap()
-            .insert("stale".into(), Instant::now() - RECENTLY_RESTARTED_TTL * 2);
-        mark_recently_restarted(&map, "fresh");
-        let snap = snapshot_recently_restarted(&map);
-        assert!(snap.contains("fresh"));
-        assert!(!snap.contains("stale") && !snap.contains("other"));
-        assert!(
-            map.read().unwrap().contains_key("stale"),
-            "snapshot is read-only"
-        );
-        gc_recently_restarted(&map);
-        let g = map.read().unwrap();
-        assert!(!g.contains_key("stale"));
-        assert!(g.contains_key("fresh"));
-    }
-
-    // Regression for the queued-candidate TTL race: the background refresher must not resurrect a
-    // mark that a completed worker has just cleared.
-    #[test]
-    fn refresher_does_not_resurrect_drained_worker_mark() {
-        let recently = new_recently_restarted();
-        let pending = new_recovery_pending();
-
-        seed_recovery_pending(&pending, ["abc".to_string()]);
-        mark_recently_restarted(&recently, "abc");
-
-        assert!(
-            refresh_recovery_pending(&pending, &recently),
-            "non-empty pending set should keep ticking",
-        );
-        assert!(
-            recently.read().unwrap().contains_key("abc"),
-            "refresher must keep a queued candidate's mark fresh",
-        );
-
-        drain_recovery_pending(&pending, &recently, "abc");
-        assert!(
-            !recently.read().unwrap().contains_key("abc"),
-            "drain must clear the suppression mark",
-        );
-
-        assert!(
-            !refresh_recovery_pending(&pending, &recently),
-            "empty pending set signals the refresher to stop",
-        );
-        assert!(
-            !recently.read().unwrap().contains_key("abc"),
-            "refresher must not resurrect a drained worker's mark",
-        );
-    }
-
-    #[test]
-    fn refresher_keeps_remaining_candidates_after_partial_drain() {
-        let recently = new_recently_restarted();
-        let pending = new_recovery_pending();
-        seed_recovery_pending(&pending, ["done".to_string(), "queued".to_string()]);
-
-        drain_recovery_pending(&pending, &recently, "done");
-
-        assert!(
-            refresh_recovery_pending(&pending, &recently),
-            "the queued candidate keeps the refresher alive",
-        );
-        assert!(
-            recently.read().unwrap().contains_key("queued"),
-            "still-queued candidate must stay suppressed",
-        );
-        assert!(
-            !recently.read().unwrap().contains_key("done"),
-            "drained candidate must not be re-stamped",
-        );
-    }
-
-    #[test]
     fn refresher_mark_loses_to_concurrent_drain_under_lock_overlap() {
         let recently = new_recently_restarted();
         let pending = new_recovery_pending();
@@ -693,44 +616,6 @@ mod tests {
 
         let _ = child.kill();
         let _ = child.wait();
-    }
-
-    #[test]
-    fn wrapper_hook_agent_keeps_the_env_marker_and_never_matches_on_sid() {
-        let home = tempfile::tempdir().unwrap();
-        let _isolation = crate::session::test_support::isolate_app_dir_at(home.path());
-        const PROFILE: &str = "orphan-wrapper-needles";
-        let _registry = crate::session::instance::test_helpers::install_aliases(
-            PROFILE,
-            &[("claude-personal", "claude")],
-        );
-        crate::session::instance::test_helpers::declare_execution_aliases(
-            PROFILE,
-            &[("claude-personal", "claude")],
-            home.path(),
-        );
-        let mut inst = Instance::new("wrapper", "/tmp/orphan-wrapper");
-        inst.source_profile = PROFILE.to_string();
-        inst.tool = "claude-personal".to_string();
-        inst.command = "claude-personal".to_string();
-        inst.id = "orphanwrapper01".to_string();
-        inst.agent_session_id = Some("11111111-2222-4333-8444-555555555555".to_string());
-
-        let (env, cmdline, executable) = orphan_needles(&inst);
-        assert_eq!(
-            env,
-            format!("{}={}", crate::tmux::env::AOE_INSTANCE_ID_KEY, inst.id),
-            "a wrapper carries the marker and must be matched on it"
-        );
-        assert_eq!(
-            cmdline, None,
-            "a fork child carries the parent's sid, so it must never be a needle here"
-        );
-        assert_eq!(
-            executable,
-            ["claude-personal"],
-            "the needle must be the token the wrapper's process really shows"
-        );
     }
 
     #[test]

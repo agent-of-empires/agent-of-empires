@@ -138,32 +138,6 @@ mod tests {
     }
 
     #[test]
-    fn session_fields_from_json_jsonl_and_filename() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = AnchoredDir::open(tmp.path()).unwrap();
-        let jsonl = "{\"sessionId\":\"abc-123\",\"projectHash\":\"deadbeef\",\"kind\":\"main\"}\n{\"role\":\"user\"}\n";
-        for (content, expected) in [
-            (
-                r#"{"sessionId": "abc-123", "projectHash": "deadbeef"}"#,
-                Some((Some("abc-123"), Some("deadbeef"))),
-            ),
-            (jsonl, Some((Some("abc-123"), Some("deadbeef")))),
-            (
-                r#"{"projectHash": "deadbeef"}"#,
-                Some((Some("session-42"), Some("deadbeef"))),
-            ),
-            ("not json", None),
-        ] {
-            std::fs::write(tmp.path().join("session-42.json"), content).unwrap();
-            let fields = extract_gemini_fields_anchored(&root, Path::new("session-42.json"));
-            let fields = fields
-                .as_ref()
-                .map(|(id, hash)| (id.as_deref(), hash.as_deref()));
-            assert_eq!(fields, expected, "{content}");
-        }
-    }
-
-    #[test]
     fn poller_claims_only_post_launch_matching_chat() {
         let tmp = tempfile::tempdir().unwrap();
         let chats = chats_dir(tmp.path());

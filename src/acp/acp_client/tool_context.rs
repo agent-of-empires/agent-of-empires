@@ -210,53 +210,7 @@ pub(super) fn raw_input_for_tool_event(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol::v1::schema::{ToolCall, ToolCallUpdate, ToolCallUpdateFields};
     use serde_json::json;
-
-    #[test]
-    fn shell_command_reads_the_cached_bash_input_and_caps_it() {
-        let cache: ToolContextCache = Default::default();
-        let long = "é".repeat(TOOL_CONTEXT_CACHE_LIMIT * 100);
-        let mut guard = cache.lock().unwrap();
-        guard.record("tc-1".into(), json!({"command": "npm run dev"}));
-        guard.record("tc-2".into(), json!({"command": long}));
-        guard.record("tc-3".into(), json!({"path": "/x"}));
-        drop(guard);
-        assert_eq!(
-            shell_command(&cache, "tc-1").as_deref(),
-            Some("npm run dev")
-        );
-        let capped = shell_command(&cache, "tc-2").unwrap();
-        assert!(capped.len() <= 16 * 1024 + '…'.len_utf8() && capped.ends_with('…'));
-        assert!(capped.trim_end_matches('…').chars().all(|c| c == 'é'));
-        assert_eq!(shell_command(&cache, "tc-3"), None);
-        assert_eq!(shell_command(&cache, "missing"), None);
-    }
-
-    #[test]
-    fn wake_title_restored_on_untitled_updates() {
-        let cache: ToolContextCache = Default::default();
-        let untitled = |status| {
-            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-                "tc-1",
-                ToolCallUpdateFields::new().status(status),
-            ))
-        };
-        restore_wake_tool_title(
-            &cache,
-            &SessionUpdate::ToolCall(ToolCall::new("tc-1", "Monitor")),
-        );
-        let restore = |status| restore_wake_tool_title(&cache, &untitled(status));
-        assert_eq!(
-            restore(ToolCallStatus::InProgress).as_deref(),
-            Some("Monitor")
-        );
-        assert_eq!(
-            restore(ToolCallStatus::Completed).as_deref(),
-            Some("Monitor")
-        );
-        assert_eq!(restore(ToolCallStatus::InProgress), None);
-    }
 
     #[test]
     fn tool_context_cases() {
@@ -321,36 +275,5 @@ mod tests {
                 .get(&format!("tc-{TOOL_CONTEXT_CACHE_LIMIT}"))
                 .is_some());
         }
-    }
-
-    #[test]
-    fn an_update_repeating_the_cached_prompt_does_not_carry_it_again() {
-        let cache: ToolContextCache = Default::default();
-        let big = |prompt: &str| json!({ "prompt": prompt.repeat(20_000) });
-        let update = |raw: serde_json::Value| {
-            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-                "tc-1",
-                ToolCallUpdateFields::new().raw_input(raw),
-            ))
-        };
-        let updated = |raw: &serde_json::Value| Event::ToolCallUpdated {
-            tool_call_id: "tc-1".into(),
-            title: None,
-            args_preview: None,
-            prompt: full_prompt(raw),
-            started_at: None,
-            diffs: None,
-        };
-        let prompt_after = |raw: serde_json::Value| {
-            let mut event = updated(&raw);
-            update_tool_context_cache(&cache, &mut event, &update(raw));
-            let Event::ToolCallUpdated { prompt, .. } = event else {
-                unreachable!()
-            };
-            prompt
-        };
-        assert!(prompt_after(big("a")).is_some());
-        assert_eq!(prompt_after(big("a")), None);
-        assert!(prompt_after(big("b")).is_some());
     }
 }

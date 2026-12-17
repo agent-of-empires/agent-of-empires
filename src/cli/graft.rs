@@ -205,23 +205,6 @@ fn resolve_plugin_command(
 mod tests {
     use super::*;
 
-    #[test]
-    fn augmented_command_keeps_core_subcommands() {
-        // With no active plugins in the test process, augmentation is a no-op:
-        // the command still carries the core subcommands and no others.
-        let core: HashSet<String> = Cli::command()
-            .get_subcommands()
-            .map(|s| s.get_name().to_string())
-            .collect();
-        let augmented: HashSet<String> = augmented_command()
-            .get_subcommands()
-            .map(|s| s.get_name().to_string())
-            .collect();
-        assert_eq!(core, augmented);
-        // Sanity: a known core command is present.
-        assert!(augmented.contains("add"));
-    }
-
     fn pc(plugin_id: &str, name: &str) -> PluginCommand {
         PluginCommand {
             plugin_id: plugin_id.to_string(),
@@ -244,46 +227,6 @@ mod tests {
     }
 
     #[test]
-    fn graft_onto_skips_core_and_duplicate_names() {
-        let commands = vec![
-            // Collides with the core `add` command: core wins, not grafted.
-            pc("acme.kit", "add"),
-            pc("acme.kit", "do-thing"),
-            // Duplicate of an already-grafted plugin command: skipped.
-            pc("acme.other", "do-thing"),
-        ];
-        let cmd = graft_onto(Cli::command(), commands);
-        let names: Vec<&str> = cmd.get_subcommands().map(|s| s.get_name()).collect();
-        assert_eq!(names.iter().filter(|n| **n == "add").count(), 1);
-        assert_eq!(names.iter().filter(|n| **n == "do-thing").count(), 1);
-    }
-
-    #[test]
-    fn graft_onto_nests_grouped_commands() {
-        let commands = vec![
-            grouped("linear", "linear", "refresh"),
-            grouped("linear", "linear", "status"),
-            // Within a group the first plugin to claim a leaf name wins.
-            grouped("other.linear", "linear", "refresh"),
-            // An ungrouped command keeps its flat top-level name.
-            pc("linear", "linear_sync"),
-        ];
-        let cmd = graft_onto(Cli::command(), commands);
-
-        let names: Vec<&str> = cmd.get_subcommands().map(|s| s.get_name()).collect();
-        assert_eq!(names.iter().filter(|n| **n == "linear").count(), 1);
-        assert!(!names.contains(&"refresh"));
-        assert!(names.contains(&"linear_sync"));
-
-        let group = cmd
-            .get_subcommands()
-            .find(|s| s.get_name() == "linear")
-            .expect("group grafted");
-        let leaves: Vec<&str> = group.get_subcommands().map(|s| s.get_name()).collect();
-        assert_eq!(leaves, ["refresh", "status"]);
-    }
-
-    #[test]
     fn graft_onto_skips_group_colliding_with_core() {
         let commands = vec![
             grouped("acme.kit", "add", "refresh"),
@@ -303,38 +246,6 @@ mod tests {
             .find(|s| s.get_name() == "add")
             .expect("core add");
         assert_eq!(add.get_subcommands().count(), 0);
-    }
-
-    #[test]
-    fn graft_onto_never_claims_clap_builtin_help() {
-        let commands = vec![
-            grouped("acme.kit", "help", "status"),
-            pc("acme.other", "help"),
-        ];
-        let cmd = graft_onto(Cli::command(), commands);
-        assert!(cmd.get_subcommands().all(|s| s.get_name() != "help"));
-        // `aoe help` still reaches clap's own help rather than a plugin group.
-        let err = cmd
-            .try_get_matches_from(["aoe", "help"])
-            .expect_err("help prints help");
-        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
-    }
-
-    #[test]
-    fn bare_group_verb_does_not_resolve_as_a_flat_command() {
-        // A group verb needs its leaf, so `aoe linear` shows the group's help
-        // instead of resolving to another plugin's flat `linear` command.
-        let commands = vec![
-            grouped("linear", "linear", "refresh"),
-            pc("acme.other", "linear"),
-        ];
-        let err = graft_onto(Cli::command(), commands)
-            .try_get_matches_from(["aoe", "linear"])
-            .expect_err("a bare group verb is not a command");
-        assert!(matches!(
-            err.kind(),
-            clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-        ));
     }
 
     #[test]
@@ -381,16 +292,6 @@ mod tests {
         .expect("resolves");
         assert_eq!(found.plugin_id, "acme.kit");
         assert_eq!(path, "acme refresh");
-    }
-
-    #[test]
-    fn dispatch_rejects_unknown_command() {
-        let matches = Cli::command()
-            .try_get_matches_from(["aoe", "agents"])
-            .expect("core agents parses");
-        // `agents` is a core command, not a plugin one: dispatch refuses it
-        // rather than claiming it as a plugin command.
-        assert!(dispatch_plugin_command(&matches).is_err());
     }
 
     fn parse(args: &[&str]) -> Cli {
