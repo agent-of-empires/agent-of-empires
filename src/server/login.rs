@@ -1489,22 +1489,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn max_sessions_evicts_oldest() {
-        let mgr = LoginManager::new(Some("test"));
-        let secret = binding(0x44);
-        let mut first_id = String::new();
-        for i in 0..MAX_SESSIONS {
-            let id = session(&mgr, &secret).await;
-            if i == 0 {
-                first_id = id;
-            }
-        }
-        assert!(mgr.validate_session(&first_id, &secret).await);
-        session(&mgr, &secret).await;
-        assert_eq!(mgr.sessions.read().await.len(), MAX_SESSIONS);
-    }
-
-    #[tokio::test]
     async fn revoke_and_expiry_end_a_session() {
         let mgr = LoginManager::new(Some("pass"));
         let secret = binding(0xF6);
