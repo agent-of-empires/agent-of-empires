@@ -9,7 +9,6 @@ const OWNER_PLACE: Record<LiveOwnerKind, string> = {
 interface Props {
   /** The steady notice: view only while another window has control, or a read-only Daemon. */
   mode: "view-only" | "read-only" | null;
-  readOnlyReason: string;
   /** A blocked key's text, shown for the hold. */
   hold: string | null;
   ownerKind: LiveOwnerKind | null;
@@ -25,7 +24,6 @@ interface Props {
 /** Docked under a view-only terminal, above where you type. It never shows while this tab holds control. */
 export function LiveControlStrip({
   mode,
-  readOnlyReason,
   hold,
   ownerKind,
   lag,
@@ -55,7 +53,7 @@ export function LiveControlStrip({
     ? hold
     : viewOnly
       ? `Open in ${ownerKind ? OWNER_PLACE[ownerKind] : "another window"}. Take control to type.`
-      : readOnlyReason;
+      : "This Daemon is read-only.";
   const outlined = viewOnly && hold !== null;
   return (
     <div

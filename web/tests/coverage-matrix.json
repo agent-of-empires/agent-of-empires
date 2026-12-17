@@ -642,14 +642,6 @@
       ]
     },
     {
-      "id": "terminal.archived-agent-observation",
-      "kind": "vitest",
-      "risk": "high",
-      "specs": ["src/components/__tests__/LiveTerminalView.controlStrip.test.tsx"],
-      "components": ["web/src/components/LiveTerminalView.tsx", "web/src/components/LiveControlStrip.tsx"],
-      "reason": "An archived agent terminal is observation-only even when the Daemon is writable."
-    },
-    {
       "id": "terminal.compose-delivery-receipt",
       "kind": "vitest",
       "risk": "high",

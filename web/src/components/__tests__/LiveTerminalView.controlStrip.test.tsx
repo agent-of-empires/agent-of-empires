@@ -74,15 +74,10 @@ afterEach(() => {
 
 const strip = () => document.querySelector<HTMLElement>("[data-live-control-strip]");
 const status = () => strip()?.querySelector('[role="status"]')?.textContent;
-const View = ({ archived = false }) => (
-  <LiveTerminalView
-    session={makeSession({ id: "s1", status: "Running", archived_at: archived ? "2026-01-01T00:00:00Z" : null })}
-    readOnly={false}
-  />
-);
+const View = () => <LiveTerminalView session={makeSession({ id: "s1", status: "Running" })} readOnly={false} />;
 const typeBlocked = () => act(() => void live.typed?.("x"));
-const mount = async (archived = false) => {
-  const utils = render(<View archived={archived} />);
+const mount = async () => {
+  const utils = render(<View />);
   await screen.findByLabelText("Live terminal input");
   return utils;
 };
@@ -104,14 +99,6 @@ describe("LiveTerminalView control strip", () => {
     live.state.isOwner = false;
     rerender(<View />);
     expect(status()).toBe("Open in another window. Take control to type.");
-  });
-
-  it("labels an archived agent terminal as observation-only on a writable Daemon", async () => {
-    await mount(true);
-    expect(status()).toBe("This Session is archived.");
-    expect(strip()!.querySelectorAll("button")).toHaveLength(0);
-    typeBlocked();
-    expect(status()).toBe("Not sent: this Session is archived.");
   });
 
   it("reports rejected keys while an open redial is still waiting for ownership", async () => {

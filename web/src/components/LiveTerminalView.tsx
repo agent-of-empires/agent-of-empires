@@ -86,16 +86,7 @@ const SURFACES = {
 };
 
 /** Touch-device agent terminal: chrome around the capture-snapshot live pane (MobileLiveTerminal). */
-export function LiveTerminalView({
-  session,
-  readOnly: daemonReadOnly,
-  active = true,
-  surface = "agent",
-  terminalIndex = 0,
-}: Props) {
-  const archived = surface === "agent" && !!session.archived_at && !session.trashed_at;
-  const readOnly = daemonReadOnly || archived;
-  const readOnlyReason = archived ? "This Session is archived." : "This Daemon is read-only.";
+export function LiveTerminalView({ session, readOnly, active = true, surface = "agent", terminalIndex = 0 }: Props) {
   const base = SURFACES[surface];
   const { focusTarget, dataTerm } = base;
   // Two docks can each show a paired terminal, so paired focus intents name the one they mean.
@@ -305,9 +296,7 @@ export function LiveTerminalView({
   const banner = useTerminalConnectionBanner(live.state, live.maxRetries);
   const daemonBanner = useConnectionBanner();
   const blockedReason = readOnly
-    ? archived
-      ? "Not sent: this Session is archived."
-      : "Not sent: this Daemon is read-only."
+    ? "Not sent: this Daemon is read-only."
     : notOwner
       ? "Not sent. Take control to type."
       : live.state.connected && !live.state.ownerKnown
@@ -716,7 +705,6 @@ export function LiveTerminalView({
 
       <LiveControlStrip
         mode={readOnly ? "read-only" : viewOnly && !claiming ? "view-only" : null}
-        readOnlyReason={readOnlyReason}
         hold={holdShown}
         ownerKind={live.state.ownerKind}
         lag={live.state.transportReason === "pipe_owned"}

@@ -69,8 +69,6 @@ With `aoe serve --read-only`, existing agent and paired terminals keep streaming
 
 Compose drafts remain editable, but Send is disabled. Unsent input and unfinished clipboard gestures do not replay when writing becomes available again. An upload or terminal creation accepted before the policy changed remains accepted.
 
-An archived session can still show its agent's terminal if the pane was kept running. Opening the view does not start a pane or enable input. Unarchive the session to use the terminal again.
-
 ## On mobile
 
 The phone renders the same live view, tuned for touch:
