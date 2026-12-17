@@ -641,12 +641,12 @@ impl Session {
             let loaded = self.load_request(req).await;
             // Notifications hold the gate while handling, so a frame is either
             // replayed before this or live after the replayed children publish.
-            {
+            // A failed load keeps the flag until its cleanup below: holding the
+            // gate there would deadlock with a frame holding the ingress fence.
+            if loaded.is_ok() {
                 let _gate = self.shared.aoe.lifecycle_gate.lock().await;
                 self.shared.aoe.set_loading_history(false);
-                if loaded.is_ok() {
-                    self.shared.publish_replayed_subagents().await;
-                }
+                self.shared.publish_replayed_subagents().await;
             }
             match loaded {
                 Ok(resp) => {
@@ -679,6 +679,7 @@ impl Session {
                         stored_id = %stored,
                         "session/load failed for imported session; failing import (no session/new fallback): {e}"
                     );
+                    self.shared.aoe.set_loading_history(false);
                     return Err(e);
                 }
                 Err(e) => {
@@ -694,6 +695,7 @@ impl Session {
                         ingress.finish(None)?;
                     }
                     self.shared.discard_replayed_subagents();
+                    self.shared.aoe.set_loading_history(false);
                     self.shared
                         .suppress_history_replay
                         .store(false, Ordering::Relaxed);
