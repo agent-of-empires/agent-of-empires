@@ -689,15 +689,6 @@ mod tests {
         assert!(ingress.child_route(&"child".to_string().into()).is_none());
     }
 
-    /// A subagents session learns an agent's state from its child session, so
-    /// a resume starts no transcript tailer.
-    #[tokio::test]
-    async fn resume_starts_no_transcript_tailer_for_a_subagents_profile() {
-        let (_ingress, shared, _events) = harness();
-        shared.resume_background_tailing(vec![("agent".into(), "/tmp/agent.jsonl".into())]);
-        assert!(shared.between_prompt.bg_agents.lock().unwrap().is_empty());
-    }
-
     /// A background launch's acknowledgement is not the child's answer: the
     /// card stays open, marked background, and completes with the child's
     /// last message once it ends. A cancelled child leaves it open (#5612).

@@ -340,11 +340,7 @@ impl Shared {
     }
 
     /// Re-tail sub-agents a previous daemon launched and left unresolved.
-    /// A subagents session gets each agent's state from its child session.
     pub(super) fn resume_background_tailing(&self, launches: Vec<(String, String)>) {
-        if self.profile.supports_subagents {
-            return;
-        }
         for (agent_id, output_file) in launches {
             spawn_tailer(
                 agent_id,
