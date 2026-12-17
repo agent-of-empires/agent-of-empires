@@ -68,6 +68,8 @@ export interface SessionResponse {
   mcp_links?: string[];
   /** What this Session asked its user for and still waits on. */
   access_request?: AccessRequest;
+  /** What plugin tools asked this Session's user to allow, oldest first. */
+  plugin_prompts?: PluginPrompt[];
   /** The Working directory is not a Repository, so Diff does not auto-open. */
   outside_repository?: boolean;
   /** Created with its `on_create` hooks skipped, so their setup never ran. */
@@ -437,6 +439,22 @@ export type AccessRequest = { id: number; reason: string; created_at: string } &
   | { kind: "adopt"; child: string }
   | { kind: "find"; keywords: string[] }
 );
+
+/** A plugin tool's ask from inside one tool call. Every text field is plugin text the Daemon
+ *  sanitized; render it as plain text only. */
+export interface PluginPrompt {
+  id: number;
+  plugin_id: string;
+  plugin_name: string;
+  tool: string;
+  title: string;
+  summary?: string;
+  details?: { label: string; value: string }[];
+  verbatim?: { label: string; text: string };
+  sessions?: { label: string; session_id: string }[];
+  created_at: string;
+  expires_at: string;
+}
 
 export interface ProjectOverrides {
   worktree_enabled?: boolean;

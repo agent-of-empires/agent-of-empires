@@ -133,6 +133,7 @@ pub(super) fn session_response_from_instance_with_plan(
         mcp_access: inst.mcp_access,
         mcp_links: inst.mcp_links.clone(),
         access_request: None,
+        plugin_prompts: Vec::new(),
         sandbox_container_name: inst.sandbox_info.as_ref().map(|s| s.container_name.clone()),
         // Worktree and workspace creation refuse a path that is not a Repository.
         outside_repository: inst.worktree_info.is_none()

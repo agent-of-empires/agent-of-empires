@@ -2277,6 +2277,22 @@
       ]
     },
     {
+      "id": "sessions.plugin-prompt",
+      "notes": "A plugin tool that asks the Session's user shows a Plugin request card under the core prompts: the plugin is named by name and id, its title, summary, details and verbatim text sit in a \"From the plugin\" box as plain text (no markup or links), sessions it names link by their title, and the Allow and Deny labels are fixed. Allow and Deny post the answer, a failed answer shows an error and keeps both buttons. Allowing needs a recent passphrase on the server.",
+      "kind": "vitest",
+      "risk": "high",
+      "specs": ["src/components/acp/__tests__/PluginPromptCard.test.tsx", "src/lib/api.test.ts"],
+      "components": ["web/src/components/acp/PluginPromptCard.tsx", "web/src/lib/api.ts"]
+    },
+    {
+      "id": "sessions.plugin-prompt-focus-browser",
+      "notes": "In Chromium, Enter on a plugin prompt's Allow posts the answer and moves focus to the next open prompt's card, not a button, and after the last prompt to the composer; a held Enter answers only the prompt it was pressed on and does not send the composer's draft once focus reaches it. A refused keyboard Deny returns focus to Deny, and an Allow on a prompt no longer open moves it to the card. Focus stays on the card while a keyboard answer is pending, so the composer's mount-time focus reclaim firing meanwhile does not take it.",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": ["tests/acp-plugin-prompt-focus.spec.ts"],
+      "components": ["web/src/components/acp/PluginPromptCard.tsx"]
+    },
+    {
       "id": "wizard.project-agent-override",
       "notes": "A Project's default_tool is the agent the wizard starts on: it outranks the Profile's session.default_tool and a remembered last-used tool, a hand-picked or prefilled agent outranks it, a Project that sets none inherits the Profile's, and leaving for scratch drops it.",
       "kind": "vitest",

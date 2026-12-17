@@ -1471,6 +1471,55 @@ pub struct ResolveAccessRequestBody {
     pub level: Option<crate::McpAccess>,
 }
 
+/// A key/value fact a plugin prompt shows.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema)]
+pub struct PluginPromptDetail {
+    pub label: String,
+    pub value: String,
+}
+
+/// Text a plugin prompt shows in full, newlines kept.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema)]
+pub struct PluginPromptVerbatim {
+    pub label: String,
+    pub text: String,
+}
+
+/// A session a plugin prompt names; the client renders its title and link.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema)]
+pub struct PluginPromptSession {
+    pub label: String,
+    pub session_id: String,
+}
+
+/// What a plugin's MCP tool asks the session's user to allow, from inside one tool call.
+/// Every text field was sanitized by the Daemon; render it as plain text.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema)]
+pub struct PluginPromptInfo {
+    pub id: u64,
+    pub plugin_id: String,
+    pub plugin_name: String,
+    /// The agent-visible tool: the server's entry key and the tool name, `<key>.<tool>`.
+    pub tool: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<PluginPromptDetail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verbatim: Option<PluginPromptVerbatim>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<PluginPromptSession>,
+    pub created_at: String,
+    pub expires_at: String,
+}
+
+/// The user's answer to a plugin prompt.
+#[derive(Serialize, Deserialize)]
+pub struct ResolvePluginPromptBody {
+    pub accept: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct MoveSessionGroupOutcome {
     pub previous_group: String,
@@ -1946,6 +1995,9 @@ pub struct SessionResponse {
     /// The request this session is waiting on the user to answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_request: Option<Box<AccessRequestInfo>>,
+    /// Plugin prompts waiting on this session's user, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugin_prompts: Vec<PluginPromptInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_container_name: Option<String>,
     /// Negative so older daemon rows decode as repositories.

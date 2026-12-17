@@ -21,9 +21,10 @@ import type { FileRef, FileRefSession } from "../../lib/fileRef";
 import { ChromeCollapseHandle, CollapsibleRegion } from "../CollapsibleChrome";
 import { AcpFileRefContext } from "./AcpFileRefContext";
 import { AcpRuntime, type AcpContext } from "./AcpRuntime";
-import type { AccessRequest, McpAccessChoice } from "../../lib/types";
+import type { AccessRequest, McpAccessChoice, PluginPrompt } from "../../lib/types";
 import type { SessionMutation } from "../../lib/api";
 import { AccessRequestCard } from "./AccessRequestCard";
+import { PluginPromptCard } from "./PluginPromptCard";
 import { ApprovalCard } from "./ApprovalCard";
 import { AskUserQuestionCard } from "./AskUserQuestionCard";
 import { UrlElicitationCard } from "./UrlElicitationCard";
@@ -80,6 +81,10 @@ interface Props {
   accessPeerTitle?: string;
   /** The aoe tools reach of the session `accessRequest` links to or adopts. */
   accessPeerLevel?: McpAccessChoice;
+  /** `SessionResponse.plugin_prompts`: what plugin tools asked the session's user. */
+  pluginPrompts?: PluginPrompt[];
+  /** Title of a listed session, for sessions a plugin prompt names. */
+  sessionTitle?: (id: string) => string | undefined;
   /** Applies a session the Daemon returned for an answer given here. */
   onSessionMutation?: (mutation: SessionMutation) => void;
   /** The profile's Structured view settings; null where Settings can't be edited. */
@@ -321,7 +326,7 @@ function AcpChrome({
         {view.selected !== false && (
           <AttentionChime
             sessionId={sessionId}
-            approvals={state.pendingApprovals.length + (view.accessRequest ? 1 : 0)}
+            approvals={state.pendingApprovals.length + (view.accessRequest ? 1 : 0) + (view.pluginPrompts?.length ?? 0)}
             elicitations={state.pendingElicitations.length}
           />
         )}
@@ -411,8 +416,13 @@ function AcpChrome({
               <SendResultStatus rows={state.optimisticRows} />
 
               <ThreadPrimitive.If running>
-                {/* A turn parked on an approval or question is waiting on the user, not stalled. */}
-                {state.pendingElicitations.length === 0 && state.pendingApprovals.length === 0 ? (
+                {/* A turn parked on an approval, question or prompt card is waiting on the user, not
+                    stalled; a stop in progress still shows, with its Force stop. */}
+                {state.cancelling ||
+                (state.pendingElicitations.length === 0 &&
+                  state.pendingApprovals.length === 0 &&
+                  !view.accessRequest &&
+                  !view.pluginPrompts?.length) ? (
                   <div className="mt-3 ml-1">
                     <WorkingSpinner
                       thinking={state.thinking}
@@ -437,6 +447,16 @@ function AcpChrome({
                   onSessionMutation={view.onSessionMutation}
                 />
               )}
+
+              {view.pluginPrompts?.map((prompt) => (
+                <PluginPromptCard
+                  key={prompt.id}
+                  sessionId={sessionId}
+                  prompt={prompt}
+                  sessionTitle={view.sessionTitle}
+                  onSessionMutation={view.onSessionMutation}
+                />
+              ))}
 
               {state.pendingApprovals.map((approval) => (
                 <ApprovalCard

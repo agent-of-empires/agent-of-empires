@@ -104,6 +104,7 @@ pub(crate) async fn project_sessions(
             );
             session.acp_worker_start = acp_worker_start;
             session.access_request = state.access_requests.get(&inst.id).map(Box::new);
+            session.plugin_prompts = state.plugin_prompts.for_session(&inst.id);
             // Archived and trashed rows render stopped; skip the resume check.
             if !inst.is_archived() && !inst.is_trashed() {
                 session.context_resume = Some(context_resume_with(inst, || {
@@ -1475,6 +1476,7 @@ mod workspace_ordering_tests {
             mcp_access: aoe_daemon_client::McpAccess::Inherit,
             mcp_links: Vec::new(),
             access_request: None,
+            plugin_prompts: Vec::new(),
             sandbox_container_name: None,
             outside_repository: false,
             scratch: false,

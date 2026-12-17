@@ -283,6 +283,12 @@ export function Composer(props: Props) {
       altKey: e.altKey,
       isComposing: isImeComposing(e),
     };
+    // A held Enter sends once, here or through the primitive's own submit; its repeats may come
+    // from a key pressed on a prompt card that handed focus here.
+    if (e.repeat && decideEnterAction(keys, { isMobile, intercept: true }) === "send") {
+      e.preventDefault();
+      return;
+    }
     const browsing = recall.recallRef.current != null;
     const recallAction = decideArrowRecall(keys, {
       caretAtStart: !!el && el.selectionStart === 0 && el.selectionEnd === 0,
