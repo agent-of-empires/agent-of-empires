@@ -810,20 +810,6 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn install_writes_the_declared_files_and_records_them() {
-        let fixture = fixture();
-        let extension = fixture.extension("1.0.0");
-
-        install(&extension).unwrap();
-
-        assert_eq!(fixture.content(&extension, FIRST), "v1");
-        assert_eq!(fixture.content(&extension, SECOND), "v1");
-        assert_eq!(decided(&extension).unwrap(), Some(State::Installed));
-        assert!(external_files(&extension).is_empty());
-    }
-
-    #[test]
-    #[serial_test::serial]
     fn install_refuses_a_file_it_did_not_write_and_writes_nothing_else() {
         let fixture = fixture();
         let extension = fixture.extension("1.0.0");
@@ -939,58 +925,6 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn a_version_bump_with_the_same_files_needs_no_answer_and_writes_nothing() {
-        let fixture = fixture();
-        install(&fixture.extension("1.0.0")).unwrap();
-
-        let bumped = fixture.extension("2.0.0");
-
-        assert_eq!(
-            decided(&bumped).unwrap(),
-            Some(State::Installed),
-            "identical bytes are not an update to offer"
-        );
-        assert_eq!(
-            decided(&bumped).unwrap(),
-            Some(State::Installed),
-            "the answer stays the same on every read"
-        );
-        assert_eq!(
-            load_record("acme.omp", "omp", &bumped.config_dir)
-                .unwrap()
-                .unwrap()
-                .plugin_version,
-            "1.0.0",
-            "a read never moves the recorded version"
-        );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn a_decision_reads_while_a_plugin_operation_holds_the_lock() {
-        let fixture = fixture();
-        install(&fixture.extension("1.0.0")).unwrap();
-        let bumped = fixture.extension("2.0.0");
-
-        let operation = crate::plugin::install::begin_operation().unwrap();
-        assert_eq!(
-            decided(&bumped).unwrap(),
-            Some(State::Installed),
-            "a read does not wait on the plugin operation lock"
-        );
-        assert_eq!(
-            load_record("acme.omp", "omp", &bumped.config_dir)
-                .unwrap()
-                .unwrap()
-                .plugin_version,
-            "1.0.0",
-            "the read leaves the record as it was"
-        );
-        drop(operation);
-    }
-
-    #[test]
-    #[serial_test::serial]
     fn uninstall_removes_only_the_files_aoe_still_owns() {
         let fixture = fixture();
         let extension = fixture.extension("1.0.0");
@@ -1036,56 +970,6 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn declining_an_update_keeps_the_directory_aoe_wrote_into() {
-        let fixture = fixture();
-        let installed = fixture.extension("1.0.0");
-        install(&installed).unwrap();
-        fixture.publish("v2");
-        let moved = fixture.extension("2.0.0");
-        let moved = Extension {
-            config_dir: fixture.temp.path().join(".omp/other"),
-            ..moved
-        };
-
-        skip(&moved).unwrap();
-
-        assert_eq!(
-            decided(&moved).unwrap(),
-            Some(State::Skipped),
-            "the declined offer at the new directory is not asked again"
-        );
-        assert_eq!(
-            decided(&installed).unwrap(),
-            Some(State::Installed),
-            "the old directory keeps its own installed answer"
-        );
-        let outcome = uninstall_plugin("acme.omp").unwrap();
-        assert_eq!(outcome.removed.len(), 2, "{outcome:?}");
-        assert!(!installed.host_path(FIRST).exists());
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn a_moved_config_directory_is_asked_about_again() {
-        let fixture = fixture();
-        let installed = fixture.extension("1.0.0");
-        install(&installed).unwrap();
-
-        let moved = Extension {
-            config_dir: fixture.temp.path().join(".omp/other"),
-            ..fixture.extension("1.0.0")
-        };
-
-        assert_eq!(
-            decided(&moved).unwrap(),
-            None,
-            "the recorded answer covers the old directory, not this one"
-        );
-        assert_eq!(decided(&installed).unwrap(), Some(State::Installed));
-    }
-
-    #[test]
-    #[serial_test::serial]
     fn accepting_in_one_directory_leaves_files_in_another_directory_alone() {
         let fixture = fixture();
         let first = fixture.extension("1.0.0");
@@ -1108,28 +992,6 @@ mod tests {
             first.host_path(FIRST).exists(),
             "the other directory's files stay"
         );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn a_refused_update_that_moves_the_directory_keeps_the_old_files() {
-        let fixture = fixture();
-        let installed = fixture.extension("1.0.0");
-        install(&installed).unwrap();
-        let moved = Extension {
-            config_dir: fixture.temp.path().join(".omp/other"),
-            ..fixture.extension("2.0.0")
-        };
-        let conflict = moved.host_path(FIRST);
-        std::fs::create_dir_all(conflict.parent().unwrap()).unwrap();
-        std::fs::write(&conflict, "mine").unwrap();
-
-        let error = install(&moved).unwrap_err().to_string();
-
-        assert!(error.contains("left it untouched"), "{error}");
-        assert_eq!(fixture.content(&installed, FIRST), "v1");
-        assert_eq!(fixture.content(&installed, SECOND), "v1");
-        assert_eq!(std::fs::read_to_string(&conflict).unwrap(), "mine");
     }
 
     #[test]

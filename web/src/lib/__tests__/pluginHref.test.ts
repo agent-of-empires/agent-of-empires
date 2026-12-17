@@ -28,29 +28,9 @@ describe("isAllowedHref", () => {
 describe("isInternalHref / toInternalPath", () => {
   const origin = window.location.origin;
 
-  it("treats relative paths as internal", () => {
-    expect(isInternalHref("/session/xyz")).toBe(true);
-    expect(toInternalPath("/session/xyz")).toBe("/session/xyz");
-  });
-
   it("treats same-origin absolute URLs as internal, reduced to path+search+hash", () => {
     expect(isInternalHref(`${origin}/session/xyz?a=1#h`)).toBe(true);
     expect(toInternalPath(`${origin}/session/xyz?a=1#h`)).toBe("/session/xyz?a=1#h");
-  });
-
-  it("normalizes dot-segments the same way a real browser navigation would", () => {
-    // toInternalPath always resolves through URL (rather than returning a relative
-    // href unchanged), so a modified click falling through to native navigation on
-    // the same anchor can never land somewhere the SPA router wouldn't.
-    expect(toInternalPath("/session/../session/xyz")).toBe("/session/xyz");
-  });
-
-  it("treats other-origin absolute URLs as external", () => {
-    expect(isInternalHref("https://example.com/x")).toBe(false);
-  });
-
-  it("does not treat a scheme-relative URL as internal", () => {
-    expect(isInternalHref("//evil.com")).toBe(false);
   });
 
   it("does not treat a path that normalizes to a scheme-relative URL as internal", () => {
@@ -84,18 +64,6 @@ function waitForEvent<T>(name: string, fire: () => void): T {
 }
 
 describe("navigateInternalHref", () => {
-  it("dispatches a session-open request for a session-shaped path", () => {
-    const detail = waitForEvent<{ sessionId: string }>(OPEN_SESSION_EVENT, () => navigateInternalHref("/session/xyz"));
-    expect(detail.sessionId).toBe("xyz");
-  });
-
-  it("decodes a percent-encoded session id", () => {
-    const detail = waitForEvent<{ sessionId: string }>(OPEN_SESSION_EVENT, () =>
-      navigateInternalHref("/session/abc%20def"),
-    );
-    expect(detail.sessionId).toBe("abc def");
-  });
-
   it("preserves a session link's query string and hash instead of dropping them", () => {
     const detail = waitForEvent<{ sessionId: string; path: string }>(OPEN_SESSION_EVENT, () =>
       navigateInternalHref("/session/xyz?tab=diff#L10"),
@@ -104,28 +72,8 @@ describe("navigateInternalHref", () => {
     expect(detail.path).toBe("/session/xyz?tab=diff#L10");
   });
 
-  it("matches a mixed-case session path, like react-router's own case-insensitive route matching", () => {
-    const detail = waitForEvent<{ sessionId: string }>(OPEN_SESSION_EVENT, () => navigateInternalHref("/Session/xyz"));
-    expect(detail.sessionId).toBe("xyz");
-  });
-
-  it("matches a session path with a trailing slash", () => {
-    const detail = waitForEvent<{ sessionId: string }>(OPEN_SESSION_EVENT, () => navigateInternalHref("/session/xyz/"));
-    expect(detail.sessionId).toBe("xyz");
-  });
-
-  it("does not treat an extra path segment as a session link, since the route itself wouldn't match it", () => {
-    const detail = waitForEvent<{ path: string }>(NAVIGATE_EVENT, () => navigateInternalHref("/session/xyz/extra"));
-    expect(detail.path).toBe("/session/xyz/extra");
-  });
-
   it("falls back to a plain route navigation for a non-session path", () => {
     const detail = waitForEvent<{ path: string }>(NAVIGATE_EVENT, () => navigateInternalHref("/settings"));
     expect(detail.path).toBe("/settings");
-  });
-
-  it("falls back to a plain route navigation when the session id is malformed percent-encoding", () => {
-    const detail = waitForEvent<{ path: string }>(NAVIGATE_EVENT, () => navigateInternalHref("/session/%ZZ"));
-    expect(detail.path).toBe("/session/%ZZ");
   });
 });

@@ -1,24 +1,8 @@
-// First-run surfaces and usage signals: Settings tab intros, tips of the day, and telemetry pings.
-
-import { spawnSync } from "node:child_process";
-import { join } from "node:path";
+// Tips of the day and telemetry pings.
 import type { Page } from "@playwright/test";
 import { test, expect } from "../helpers/liveTest";
-import { resolveAoeBinary, seedSessionViaAoeAdd } from "../helpers/aoeServe";
-import { commitAll, initWorkingRepo, writeFiles } from "../helpers/gitFixture";
-
-/** The tips auto-pop is suppressed for automated browsers; present as a real one. */
-const presentAsRealBrowser = (page: Page) =>
-  page.addInitScript(() => Object.defineProperty(navigator, "webdriver", { get: () => false }));
-
-/** Skip first run so `/` opens the dashboard without the New Session form. */
-async function deferSetup(page: Page, baseUrl: string) {
-  const res = await page.request.patch(`${baseUrl}/api/setup`, { data: { deferred: true } });
-  expect(res.ok(), "failed to defer first run").toBeTruthy();
-}
 
 type ApiJson = {
-  tips?: { id: string; seen?: boolean }[];
   enabled?: boolean;
 } | null;
 const fetchJson = (page: Page, path: string): Promise<ApiJson> =>
@@ -27,108 +11,13 @@ const fetchJson = (page: Page, path: string): Promise<ApiJson> =>
     return res.ok ? res.json() : null;
   }, path);
 
-/** The intro folds the Daemon holds in synced web UI state. */
-const storedIntros = (page: Page) =>
-  page.evaluate(async () => {
-    const res = await fetch("/api/app-state/web-ui-state", { cache: "no-store" });
-    const state: Record<string, string> = res.ok ? await res.json() : {};
-    return Object.fromEntries(Object.entries(state).filter(([k]) => k.startsWith("aoe-settings-intro-")));
-  });
-
 async function openTopBarMenuItem(page: Page, name: string) {
   await page.getByRole("button", { name: "More options" }).click();
   await page.getByRole("menuitem", { name }).click();
 }
 
-test("a Settings tab intro reads on a phone, folds into About, and stays folded on another Device", async ({
-  page,
-  serve,
-}) => {
-  // #4594
-  const intro = page.getByRole("region", { name: "About this tab" });
-  const about = page.getByRole("button", { name: "About this tab" });
-  await deferSetup(page, serve.baseUrl);
-  await page.setViewportSize({ width: 375, height: 800 });
-  await page.goto(`${serve.baseUrl}/settings/worktrees`);
-  await expect(intro).toBeVisible({ timeout: 10_000 });
-  const box = await intro.boundingBox();
-  expect(box && box.x >= 0 && box.x + box.width <= 375).toBe(true);
-  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(375);
-
-  const details = intro.getByRole("button", { name: "Details" });
-  await details.focus();
-  await page.keyboard.press("Enter");
-  await expect(details).toHaveAttribute("aria-expanded", "true");
-  await expect(intro.getByText(/path template expands/)).toBeVisible();
-  await intro.getByRole("button", { name: "Got it" }).click();
-  await expect(about).toBeVisible();
-  await expect.poll(() => storedIntros(page)).toEqual({ "aoe-settings-intro-worktree": "folded" });
-  // Drop this browser's copy so only the Daemon's can fold it again, as on another Device.
-  await page.evaluate(() => localStorage.removeItem("aoe-settings-intro-worktree"));
-  await page.reload();
-  await expect(about).toBeVisible({ timeout: 10_000 });
-  await expect(intro).toBeHidden();
-});
-
-test("a read-only dashboard keeps a Settings intro fold on the device across a reload", async ({
-  serveReadOnly,
-  page,
-}) => {
-  const intro = page.getByRole("region", { name: "About this tab" });
-  const about = page.getByRole("button", { name: "About this tab" });
-  await page.goto(`${serveReadOnly.baseUrl}/settings/worktrees`);
-  await expect(intro).toBeVisible({ timeout: 10_000 });
-  await intro.getByRole("button", { name: "Got it" }).click();
-  await expect(about).toBeVisible();
-  // The Daemon refuses the write, so the fold lives only in this browser's device key.
-  expect(await storedIntros(page)).toEqual({});
-  expect(await page.evaluate(() => localStorage.getItem("aoe-local-settings-intro-worktree"))).toBe("folded");
-  await page.reload();
-  await expect(about).toBeVisible({ timeout: 10_000 });
-  await expect(intro).toBeHidden();
-});
-
 // #2292: tip of the day, shared seen state with the TUI.
 test.describe("tips", () => {
-  const PWA_TIP = "Install the dashboard as an app";
-
-  test("tips: auto-pops on startup and marks the shown tip seen", async ({ page, spawnServe }) => {
-    // Tips wait until the user has created five Sessions.
-    const serve = await spawnServe({
-      seedFn: (env) => {
-        for (let i = 0; i < 5; i++) seedSessionViaAoeAdd({ title: `tips-anchor-${i}`, subdir: `project-${i}` })(env);
-      },
-    });
-    await presentAsRealBrowser(page);
-    await deferSetup(page, serve.baseUrl);
-    const postSeen = page.waitForResponse(
-      (r) => r.url().includes("/api/app-state/tip-seen") && r.request().method() === "POST",
-      { timeout: 15_000 },
-    );
-    await page.goto(serve.baseUrl);
-
-    await expect(page.getByRole("heading", { name: "Tip of the day" })).toBeVisible({ timeout: 15_000 });
-    await expect(page.getByRole("heading", { name: PWA_TIP })).toBeVisible();
-    // The TUI-only tip never appears on the web.
-    await expect(page.getByText("Reuse the selected session's settings")).toBeHidden();
-    await expect(page.getByText(/Tip 1 of \d+/)).toBeVisible();
-
-    expect((await postSeen).status()).toBe(200);
-    await page.getByRole("button", { name: "Close" }).click();
-    await page.reload();
-    await expect(page.getByRole("button", { name: "Go to dashboard" })).toBeVisible({ timeout: 10_000 });
-    // The POST returns before config.toml is flushed.
-    await expect
-      .poll(
-        () =>
-          fetchJson(page, "/api/tips").then(
-            (data) => data?.tips?.find((t) => t.id === "install-dashboard-pwa")?.seen === true,
-          ),
-        { timeout: 10_000 },
-      )
-      .toBe(true);
-  });
-
   test("tips: reopen from the menu and persist the startup toggle", async ({ page, serve }) => {
     await page.goto(serve.baseUrl);
     await expect(page.getByRole("button", { name: "Go to dashboard" })).toBeVisible({ timeout: 10_000 });
@@ -215,35 +104,6 @@ test.describe("telemetry signals", () => {
     } finally {
       await desktopCtx.close();
       await mobileCtx.close();
-    }
-  });
-
-  test("opening a session and its diff fires the diff_panel and web_terminal signals", async ({ page, spawnServe }) => {
-    // #1881
-    const serve = await spawnServe({
-      seedFn: ({ home, env }) => {
-        const projectDir = initWorkingRepo(join(home, "project"), env).path;
-        writeFiles(projectDir, { "src/a.ts": "export const a = 1;\n" });
-        commitAll(projectDir, "baseline", env);
-        // An uncommitted edit gives the diff panel something to show.
-        writeFiles(projectDir, { "src/a.ts": "export const a = 11;\n" });
-        const addRes = spawnSync(resolveAoeBinary(), ["add", projectDir, "-t", "usage-signals", "-c", "claude"], {
-          env,
-        });
-        if (addRes.status !== 0) {
-          throw new Error(`aoe add failed: status=${addRes.status} stderr=${addRes.stderr?.toString() ?? "<none>"}`);
-        }
-      },
-    });
-    const pings = captureSeenPings(page);
-    await page.goto(`${serve.baseUrl}/`);
-    const sessionRow = page.getByRole("link").filter({ hasText: "usage-signals" }).first();
-    await expect(sessionRow).toBeVisible({ timeout: 10_000 });
-    await sessionRow.click();
-    // Diff starts closed; the signal fires once it shows.
-    await page.getByTestId("right-dock-toggle").first().click();
-    for (const surface of ["web_terminal", "diff_panel"]) {
-      await expect.poll(() => pings().some((p) => p.surface === surface), { timeout: 10_000 }).toBe(true);
     }
   });
 

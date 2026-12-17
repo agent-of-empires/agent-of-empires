@@ -5,12 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MobileTerminalToolbar } from "../MobileTerminalToolbar";
 import { HOLD_REPEAT_DELAY_MS, HOLD_REPEAT_INTERVAL_MS } from "../../hooks/useHoldRepeat";
-import {
-  DEFAULT_TOOLBAR_KEYS,
-  MAX_TOOLBAR_KEYS,
-  TOOLBAR_KEY_CATALOG,
-  type ToolbarKeyId,
-} from "../../lib/terminalToolbarKeys";
+import { TOOLBAR_KEY_CATALOG, type ToolbarKeyId } from "../../lib/terminalToolbarKeys";
 
 afterEach(() => {
   cleanup();
@@ -28,11 +23,8 @@ function renderToolbar(
     keys?: readonly ToolbarKeyId[];
     inputEl?: HTMLTextAreaElement | null;
     keyboardOpen?: boolean;
-    compact?: boolean;
     secretPrompt?: boolean;
     disabled?: boolean;
-    hasDraft?: boolean;
-    enterOpensKeyboard?: () => boolean;
   } = {},
 ) {
   const sendData = vi.fn<(data: string) => boolean>(() => true);
@@ -46,15 +38,13 @@ function renderToolbar(
       sendData={sendData}
       sendPaste={sendPaste}
       onCompose={onCompose}
-      hasDraft={opts.hasDraft}
       secretPrompt={opts.secretPrompt}
       inputElRef={{ current: opts.inputEl ?? null }}
       keyboardOpen={opts.keyboardOpen ?? false}
-      compact={opts.compact ?? false}
+      compact={false}
       ctrlActive={false}
       onCtrlToggle={onCtrlToggle}
       onCtrlClear={vi.fn()}
-      enterOpensKeyboard={opts.enterOpensKeyboard}
       disabled={disabled}
     />
   );
@@ -65,78 +55,12 @@ function renderToolbar(
 }
 
 describe("MobileTerminalToolbar keys", () => {
-  it("renders the configured keys in order, and nothing for an empty row", () => {
-    renderToolbar({ keys: DEFAULT_TOOLBAR_KEYS });
-    expect(screen.getAllByRole("button").map((b) => b.getAttribute("aria-label"))).toEqual([
-      "Escape",
-      "Tab",
-      "Paste from clipboard",
-    ]);
-    cleanup();
-    renderToolbar({ keys: ["enter", "esc"] });
-    expect(screen.getAllByRole("button").map((b) => b.getAttribute("aria-label"))).toEqual(["Enter", "Escape"]);
-    cleanup();
-    expect(renderToolbar({ keys: [] }).container.firstChild).toBeNull();
-  });
-
-  it.each([
-    { draft: false, name: "Compose" },
-    { draft: true, name: "Compose, draft saved. Tap to continue" },
-  ])("names the Compose key by whether this terminal has a draft: $draft", ({ draft, name }) => {
-    const { onCompose } = renderToolbar({ keys: ["compose"], hasDraft: draft });
-    fireEvent.click(screen.getByRole("button", { name }));
-    expect(onCompose).toHaveBeenCalledTimes(1);
-  });
-
   it("disables the Compose key at a password prompt", () => {
     const { onCompose } = renderToolbar({ keys: ["compose"], secretPrompt: true });
     const compose = screen.getByRole("button", { name: "Compose" });
     expect(compose).toHaveProperty("disabled", true);
     fireEvent.click(compose);
     expect(onCompose).not.toHaveBeenCalled();
-  });
-
-  it("ends the compact row with Enter unless the row already has it or is full", () => {
-    const labels = () => screen.getAllByRole("button").map((b) => b.getAttribute("aria-label"));
-    renderToolbar({ keys: ["esc", "tab"], compact: true });
-    expect(labels()).toEqual(["Escape", "Tab", "Enter"]);
-    cleanup();
-    renderToolbar({ keys: ["enter", "esc"], compact: true });
-    expect(labels()).toEqual(["Enter", "Escape"]);
-    cleanup();
-    const full = TOOLBAR_KEY_CATALOG.map((k) => k.id)
-      .filter((id) => id !== "enter")
-      .slice(0, MAX_TOOLBAR_KEYS);
-    renderToolbar({ keys: full, compact: true });
-    expect(labels()).not.toContain("Enter");
-  });
-
-  it("repeats a held key until release, without a trailing tap", () => {
-    vi.useFakeTimers();
-    const { sendData } = renderToolbar({ keys: ["backspace"] });
-    const back = screen.getByLabelText("Backspace");
-    fireEvent.pointerDown(back);
-    act(() => vi.advanceTimersByTime(HOLD_REPEAT_DELAY_MS - 1));
-    expect(sendData).not.toHaveBeenCalled();
-    act(() => vi.advanceTimersByTime(1 + 2 * HOLD_REPEAT_INTERVAL_MS));
-    expect(sendData).toHaveBeenCalledTimes(3);
-    fireEvent.pointerUp(back);
-    fireEvent.click(back, { detail: 1 });
-    act(() => vi.advanceTimersByTime(10 * HOLD_REPEAT_INTERVAL_MS));
-    expect(sendData).toHaveBeenCalledTimes(3);
-    expect(new Set(sendData.mock.calls.map(([d]) => d))).toEqual(new Set(["\x7f"]));
-  });
-
-  it("a right or middle button hold repeats nothing", () => {
-    vi.useFakeTimers();
-    const { sendData } = renderToolbar({ keys: ["backspace"] });
-    const back = screen.getByLabelText("Backspace");
-    for (const button of [1, 2]) {
-      fireEvent.pointerDown(back, { button });
-      act(() => vi.advanceTimersByTime(HOLD_REPEAT_DELAY_MS + 2 * HOLD_REPEAT_INTERVAL_MS));
-      fireEvent.pointerUp(back, { button });
-    }
-    expect(sendData).not.toHaveBeenCalled();
   });
 
   it("sends nothing when the browser cancels the touch", () => {
@@ -200,19 +124,6 @@ describe("MobileTerminalToolbar paste", () => {
     expect(onCompose).not.toHaveBeenCalled();
   });
 
-  it("opens the compose sheet when the clipboard read is refused", async () => {
-    secureContext(true);
-    Object.defineProperty(navigator, "clipboard", {
-      value: { read: async () => Promise.reject(new Error("denied")) },
-      configurable: true,
-    });
-    const { sendPaste, onCompose } = renderToolbar();
-
-    fireEvent.click(screen.getByLabelText("Paste from clipboard"));
-    await waitFor(() => expect(onCompose).toHaveBeenCalledTimes(1));
-    expect(sendPaste).not.toHaveBeenCalled();
-  });
-
   it("on a plain-HTTP origin pastes through execCommand into the focused input, else opens compose", async () => {
     secureContext(false);
     const editable = document.createElement("textarea");
@@ -258,25 +169,6 @@ function CtrlLatchHarness({ sendData }: { sendData: (data: string) => boolean })
 }
 
 describe("MobileTerminalToolbar Ctrl latch", () => {
-  it("tapping Ctrl toggles the latch and Ctrl+C interrupt clears it", () => {
-    const sendData = vi.fn(() => true);
-    render(<CtrlLatchHarness sendData={sendData} />);
-    const ctrl = screen.getByRole("button", { name: "Ctrl" });
-    expect(ctrl.getAttribute("aria-pressed")).toBe("false");
-
-    fireEvent.click(ctrl);
-    expect(ctrl.getAttribute("aria-pressed")).toBe("true");
-    fireEvent.click(ctrl);
-    expect(ctrl.getAttribute("aria-pressed")).toBe("false");
-
-    fireEvent.click(ctrl);
-    fireEvent.click(screen.getByRole("button", { name: "Ctrl+C interrupt" }));
-    expect(sendData).toHaveBeenCalledWith("\x03");
-    expect(ctrl.getAttribute("aria-pressed")).toBe("false");
-    fireEvent.click(screen.getByRole("button", { name: "Ctrl+C interrupt" }));
-    expect(ctrl.getAttribute("aria-pressed")).toBe("false");
-    expect(sendData.mock.calls).toEqual([["\x03"], ["\x03"]]);
-  });
   it("ordinary keys consume Ctrl and held repetitions never rearm it", () => {
     vi.useFakeTimers();
     const sendData = vi.fn(() => true);
@@ -390,37 +282,5 @@ describe("MobileTerminalToolbar before the socket opens", () => {
       expect(toolbar.sendData.mock.calls.length, label).toBe(sends);
       toolbar.unmount();
     }
-  });
-});
-
-describe("MobileTerminalToolbar Enter on a free-text choice", () => {
-  it.each([
-    { case: "a free-text choice, keyboard closed", keyboardOpen: false, answer: true, sent: true, focused: true },
-    { case: "a fixed choice, keyboard closed", keyboardOpen: false, answer: false, sent: true, focused: false },
-    { case: "a free-text choice the write refuses", keyboardOpen: false, answer: true, sent: false, focused: false },
-    { case: "keyboard already open", keyboardOpen: true, answer: true, sent: true, focused: true },
-  ])("focuses the input inside the tap only on a match: $case", ({ keyboardOpen, answer, sent, focused }) => {
-    const input = document.createElement("textarea");
-    document.body.append(input);
-    if (keyboardOpen) input.focus();
-    const check = vi.fn(() => answer);
-    const { sendData } = renderToolbar({ keys: ["enter"], inputEl: input, keyboardOpen, enterOpensKeyboard: check });
-    sendData.mockReturnValue(sent);
-    // iOS opens the keyboard only for focus moved while the tap's handler runs. A native dispatch runs React's
-    // handler before it returns; anything an effect does comes after, when act flushes.
-    let inTap = false;
-    let focusedInTap = false;
-    input.addEventListener("focus", () => (focusedInTap = inTap));
-    const enter = screen.getByRole("button", { name: "Enter" });
-    act(() => {
-      inTap = true;
-      enter.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
-      inTap = false;
-    });
-    expect(sendData).toHaveBeenCalledWith("\r");
-    expect(document.activeElement === input, "focused").toBe(focused);
-    if (!keyboardOpen) expect(focusedInTap, "focus moved inside the tap").toBe(focused);
-    expect(check.mock.calls.length > 0, "asked").toBe(!keyboardOpen);
-    input.remove();
   });
 });

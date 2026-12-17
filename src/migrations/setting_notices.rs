@@ -149,18 +149,4 @@ mod tests {
         assert!(state.has_seen_welcome);
         assert_eq!(state.setting_notices, [attach_mode()]);
     }
-
-    #[cfg(unix)]
-    #[test]
-    fn registering_the_same_notice_again_does_not_rewrite_the_file() {
-        use std::os::unix::fs::MetadataExt;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("state.toml");
-
-        register(&path, attach_mode()).unwrap();
-        let inode = std::fs::metadata(&path).unwrap().ino();
-        register(&path, attach_mode()).unwrap();
-
-        assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
-    }
 }

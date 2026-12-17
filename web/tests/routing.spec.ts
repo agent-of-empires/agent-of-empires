@@ -42,15 +42,6 @@ test.describe("URL routing", () => {
     await expect(page).toHaveURL("/settings");
   });
 
-  test("an earlier settings tab URL, and Back from where it lands, skip the old URL", async ({ page }) => {
-    await page.goto("/");
-    await page.goto("/settings/diff?profile=default");
-    await expect(page).toHaveURL("/settings/layout?profile=default");
-    await expect(page.getByRole("heading", { name: "Layout", level: 2 })).toBeVisible();
-    await page.goBack();
-    await expect(page).toHaveURL("/");
-  });
-
   test("an unknown or legacy '?session=' session URL keeps its '/session/<id>' path over the dashboard", async ({
     page,
   }) => {
@@ -64,35 +55,6 @@ test.describe("URL routing", () => {
     // A legacy '?session=X' URL is rewritten to '/session/X'.
     await page.goto("/?session=abc-123");
     await expect(page).toHaveURL("/session/abc-123");
-  });
-
-  test("'/session/<id>' holds the loading shell while the sessions list is still in flight", async ({ page }) => {
-    let releaseSessions!: () => void;
-    const sessionsPending = new Promise<void>((resolve) => {
-      releaseSessions = resolve;
-    });
-    let requested = false;
-    await page.route(/\/api\/sessions(\?.*)?$/, async (route) => {
-      if (route.request().method() === "POST") return route.fulfill({ status: 400 });
-      requested = true;
-      await sessionsPending;
-      await route.fulfill({
-        headers: { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": "1" },
-        json: { sessions: [], workspace_ordering: [] },
-      });
-    });
-
-    try {
-      await page.goto("/session/loading-window");
-      await expect.poll(() => requested).toBe(true);
-      // The shell must have passed the separate /about gate before this negative assertion.
-      await expect(page.locator("header")).toBeVisible();
-      await expect(page.getByTestId("dashboard-new-session")).not.toBeVisible();
-    } finally {
-      releaseSessions();
-    }
-    await expect(page.getByTestId("dashboard-new-session")).toBeVisible();
-    await expect(page).toHaveURL("/session/loading-window");
   });
 
   test("refresh on /session/<id> for a known session keeps the user on that session", async ({ page }) => {

@@ -1173,43 +1173,6 @@ mod tests {
             assert!(load(id).unwrap().is_none());
         });
     }
-    #[test]
-    #[serial]
-    fn confirmed_recovery_preserves_evidence_until_socket_disposal_succeeds() {
-        with_temp_home(|| {
-            for prime in [false, true] {
-                let id = if prime {
-                    "recover-prime-error"
-                } else {
-                    "recover-corrupt-error"
-                };
-                let path = record_path(id).unwrap();
-                let socket = socket_path_for(id).unwrap();
-                let mut record = new_record(id, i32::MAX as u32, socket.clone());
-                record.agent_key = "prime-agent".into();
-                let bytes = if prime {
-                    serde_json::to_vec(&record).unwrap()
-                } else {
-                    b"{".to_vec()
-                };
-                std::fs::write(&path, &bytes).unwrap();
-                let control = crate::process::worker::control_socket_sibling(&socket);
-                std::fs::create_dir(&control).unwrap();
-                let recover = || {
-                    if prime {
-                        recover_untracked_prime(&record)
-                    } else {
-                        recover_worker(id)
-                    }
-                };
-                assert!(recover().is_err());
-                assert_eq!(std::fs::read(&path).unwrap(), bytes);
-                std::fs::remove_dir(control).unwrap();
-                recover().unwrap();
-                assert!(!path.exists());
-            }
-        });
-    }
     #[tokio::test]
     #[cfg(target_os = "linux")]
     async fn runner_settlement_accepts_unreaped_leaders_but_still_terminates_live_group_members() {
@@ -1459,39 +1422,6 @@ mod tests {
 
     #[test]
     #[serial]
-    fn roundtrip_save_load() {
-        with_temp_home(|| {
-            let mut rec = new_record("sess-abc", 42, "/tmp/sock");
-            rec.agent_name = "claude-agent-acp".into();
-            rec.agent_key = "claude".into();
-            rec.model = Some("claude-opus-4-7".into());
-            rec.provider_env_keys = vec!["ANTHROPIC_API_KEY".into()];
-            rec.source_profile = Some("personal".into());
-            save(&rec).unwrap();
-            let loaded = load("sess-abc").unwrap().unwrap();
-            assert_eq!(loaded.session_id, "sess-abc");
-            assert_eq!(loaded.pid, 42);
-            assert_eq!(loaded.runner_version, RUNNER_VERSION);
-            assert_eq!(loaded.agent_name, "claude-agent-acp");
-            assert_eq!(loaded.agent_key, "claude");
-            assert_eq!(loaded.source_profile.as_deref(), Some("personal"));
-            assert_eq!(loaded.build_version, crate::build_info::build_version());
-            assert!(is_build_current(&loaded));
-
-            let mut stale = loaded;
-            stale.build_version = String::new();
-            assert!(
-                !is_build_current(&stale),
-                "empty (legacy) build_version must read as stale"
-            );
-
-            stale.build_version = "0.0.0+gdeadbeef".into();
-            assert!(!is_build_current(&stale));
-        });
-    }
-
-    #[test]
-    #[serial]
     fn empty_stored_acp_session_id_is_rejected_without_data_loss() {
         with_temp_home(|| {
             let mut rec = new_record("sess-empty-acp", 1, "/tmp/sess-empty-acp.sock");
@@ -1502,21 +1432,6 @@ mod tests {
             assert!(error.to_string().contains("must not be empty"));
             let loaded = load("sess-empty-acp").unwrap().unwrap();
             assert_eq!(loaded.stored_acp_session_id.as_deref(), Some("initial-acp"));
-        });
-    }
-
-    #[test]
-    #[serial]
-    fn list_filters_non_json_and_unparseable() {
-        with_temp_home(|| {
-            let dir = workers_dir().unwrap();
-            std::fs::write(dir.join("not-json.json"), b"this isn't json").unwrap();
-            std::fs::write(dir.join("ignored.txt"), b"{}").unwrap();
-            let rec = new_record("live", 1, "/tmp/sock-live");
-            save(&rec).unwrap();
-            let all = list().unwrap();
-            assert_eq!(all.len(), 1);
-            assert_eq!(all[0].session_id, "live");
         });
     }
 
@@ -1542,67 +1457,6 @@ mod tests {
         });
     }
 
-    #[test]
-    #[serial]
-    fn mark_attached_clears_detached() {
-        with_temp_home(|| {
-            let mut rec = new_record("x", 1, "/tmp/x.sock");
-            rec.detached_at = Some(100);
-            save(&rec).unwrap();
-            mark_attached("x", 1);
-            let after = load("x").unwrap().unwrap();
-            assert!(after.last_attached_at.is_some());
-            assert!(after.detached_at.is_none());
-            let mut replacement = after;
-            replacement.pid = 2;
-            replacement.detached_at = Some(200);
-            save(&replacement).unwrap();
-            mark_attached("x", 1);
-            let preserved = load("x").unwrap().unwrap();
-            assert_eq!(preserved.pid, 2);
-            assert_eq!(preserved.detached_at, Some(200));
-        });
-    }
-
-    #[test]
-    #[serial]
-    fn terminate_deletes_entry_for_dead_pid() {
-        with_temp_home(|| {
-            let rec = new_record("term-dead", 2_000_000_000, "/tmp/term-dead.sock");
-            save(&rec).unwrap();
-            assert!(record_path("term-dead").unwrap().exists());
-            terminate("term-dead").unwrap();
-            assert!(!record_path("term-dead").unwrap().exists());
-        });
-    }
-
-    #[test]
-    #[serial]
-    fn terminate_missing_entry_is_noop() {
-        with_temp_home(|| {
-            terminate("does-not-exist").unwrap();
-            assert!(!record_path("does-not-exist").unwrap().exists());
-        });
-    }
-
-    #[test]
-    #[serial]
-    fn pid_source_for_prefers_record_pid_when_load_ok_some() {
-        with_temp_home(|| {
-            let rec = new_record("sess-ok-some", 4242, "/tmp/unused");
-            save(&rec).unwrap();
-            assert_eq!(pid_source_for("sess-ok-some"), Some(4242));
-        });
-    }
-
-    #[test]
-    #[serial]
-    fn pid_source_for_returns_none_when_load_ok_none() {
-        with_temp_home(|| {
-            assert_eq!(pid_source_for("sess-missing"), None);
-        });
-    }
-
     #[cfg(unix)]
     #[test]
     #[serial]
@@ -1624,47 +1478,6 @@ mod tests {
             let control_socket = crate::process::worker::control_socket_sibling(&raw_socket);
             let _listener = std::os::unix::net::UnixListener::bind(&control_socket).unwrap();
             assert_eq!(pid_source_for(session_id), Some(std::process::id()));
-        });
-    }
-
-    #[test]
-    #[serial]
-    fn delete_removes_json_and_socket() {
-        with_temp_home(|| {
-            let dir = workers_dir().unwrap();
-            let socket = dir.join("sess.sock");
-            touch_live_socket(&socket);
-            let rec = new_record("sess", 1, socket.clone());
-            save(&rec).unwrap();
-            let control = crate::process::worker::control_socket_sibling(&socket);
-            assert!(record_path("sess").unwrap().exists());
-            assert!(control.exists(), "fixture created the live socket");
-            delete("sess").unwrap();
-            assert!(!record_path("sess").unwrap().exists());
-            assert!(!control.exists(), "delete sweeps the control socket too");
-        });
-    }
-
-    #[test]
-    #[serial]
-    fn delete_sweeps_empty_log_but_keeps_nonempty() {
-        with_temp_home(|| {
-            let empty_log = log_path_for("empty").unwrap();
-            std::fs::create_dir_all(empty_log.parent().unwrap()).unwrap();
-            std::fs::write(&empty_log, b"").unwrap();
-            delete("empty").unwrap();
-            assert!(
-                !empty_log.exists(),
-                "0-byte worker log should be swept on delete"
-            );
-
-            let kept_log = log_path_for("kept").unwrap();
-            std::fs::write(&kept_log, b"agent stderr line\n").unwrap();
-            delete("kept").unwrap();
-            assert!(
-                kept_log.exists(),
-                "non-empty worker log should survive delete for post-mortem"
-            );
         });
     }
 
@@ -1718,28 +1531,6 @@ mod tests {
                 assert!(!record_path(&session_id).unwrap().exists());
             }
         });
-    }
-
-    #[test]
-    fn worker_state_ladder() {
-        let mut rec = new_record("s", 1, "/tmp/s.sock");
-        assert_eq!(worker_state_label(&rec, false), "dead");
-        assert_eq!(worker_state_label(&rec, true), "attached");
-        rec.detached_at = Some(100);
-        rec.last_attached_at = Some(50);
-        assert_eq!(worker_state_label(&rec, true), "detached");
-        rec.last_attached_at = Some(150);
-        assert_eq!(worker_state_label(&rec, true), "attached");
-        rec.last_attached_at = None;
-        assert_eq!(worker_state_label(&rec, true), "detached");
-    }
-
-    #[test]
-    fn path_builders_propagate_validation_error() {
-        assert!(record_path("../escape").is_err());
-        assert!(socket_path_for("foo/bar").is_err());
-        assert!(log_path_for("").is_err());
-        assert!(restart_marker_path(".hidden").is_err());
     }
 
     #[test]

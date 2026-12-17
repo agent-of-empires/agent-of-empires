@@ -52,12 +52,15 @@ export function ConfirmCreateDialog({
     if (!deliberate) return onCancel();
     if (busy || !answerReady()) return;
     setCancelling(true);
+    // Both buttons are disabled now, and a disabled button loses focus.
+    dialogRef.current?.focus();
     onCancel();
   }, [deliberate, busy, answerReady, onCancel]);
 
   const handleConfirm = useCallback(async () => {
     if (deliberate && !answerReady()) return;
     setConfirming(true);
+    dialogRef.current?.focus();
     try {
       const keepOpen = await onConfirm();
       if (keepOpen === false) setConfirming(false);
@@ -102,6 +105,7 @@ export function ConfirmCreateDialog({
       title={title}
       titleClassName="text-status-warning"
       rootRef={dialogRef}
+      rootTabIndex={-1}
       noBareShortcuts
       answersEscape={deliberate}
       bodyClassName="space-y-3"

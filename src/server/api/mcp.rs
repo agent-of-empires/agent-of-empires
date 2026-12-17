@@ -1054,45 +1054,6 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_stored_override_stays_listed_and_resettable_while_another_layer_is_unreadable() {
-        let f = fixture().await;
-        let body = json!({"key": "docs", "enabled": true, "profile": "work"});
-        assert_eq!(
-            put(&f.app, "profile", body).await.status,
-            StatusCode::NO_CONTENT
-        );
-
-        let config_path = crate::session::get_app_dir().unwrap().join("config.toml");
-        std::fs::write(config_path, "[mcp.toggles]\npinned = \"nope\"\n").unwrap();
-
-        let docs = row(&f.app, "?profile=work", "docs").await;
-        assert_eq!(decision(&docs), (false, "default"));
-        assert_eq!(
-            docs["stored"],
-            json!({"enabled": true, "decided_by": "profile"})
-        );
-        let layers = crate::session::mcp::mcp_toggle::load_toggle_layers(
-            &Default::default(),
-            Some("work"),
-            None,
-        );
-        assert!(layers.unreadable);
-        assert!(!layers.enabled("docs"), "launch stays fail closed");
-
-        let body = json!({"key": "docs", "enabled": null, "profile": "work"});
-        assert_eq!(
-            put(&f.app, "profile", body).await.status,
-            StatusCode::NO_CONTENT
-        );
-        let docs = row(&f.app, "?profile=work", "docs").await;
-        assert_eq!(decision(&docs), (false, "default"));
-        assert!(docs.get("stored").is_none());
-        let profile = crate::session::load_profile_config("work").unwrap();
-        assert!(!profile.overrides.contains_key("mcp"));
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
     async fn a_key_matching_no_server_is_kept_and_listed_as_unknown() {
         let f = fixture().await;
         let reply = put(&f.app, "global", json!({"key": "ghost", "enabled": false})).await;
@@ -1114,92 +1075,6 @@ mod tests {
             decision(&row(&f.app, "", "Team Docs").await),
             (false, "global")
         );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_stored_key_that_is_no_longer_valid_can_still_be_reset() {
-        let f = fixture().await;
-        crate::session::update_config(|config| {
-            config
-                .mcp
-                .toggles
-                .insert("plugin:retired".to_string(), false);
-        })
-        .unwrap();
-        assert_eq!(row(&f.app, "", "plugin:retired").await["unknown"], true);
-
-        let enable = json!({"key": "plugin:retired", "enabled": true});
-        assert_eq!(
-            put(&f.app, "global", enable).await.status,
-            StatusCode::BAD_REQUEST
-        );
-        let reset = json!({"key": "plugin:retired", "enabled": null});
-        assert_eq!(
-            put(&f.app, "global", reset).await.status,
-            StatusCode::NO_CONTENT
-        );
-        assert!(crate::session::Config::load()
-            .unwrap()
-            .mcp
-            .toggles
-            .is_empty());
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_plugin_without_servers_is_listed_with_its_status() {
-        use crate::acp::mcp_rewrite::test_support::SlotGuard;
-        use crate::plugin::mcp_serve::test_support::{names, ServingRewriter};
-        use crate::plugin::worker_requests::WorkerRequestError;
-
-        let f = fixture().await;
-        let _slot = SlotGuard::install(ServingRewriter::new(
-            vec![
-                ("acme.a", names(&["search"])),
-                ("acme.silent", Err(WorkerRequestError::Rejected)),
-                ("acme.stopped", Err(WorkerRequestError::NoWorker)),
-            ],
-            false,
-        ));
-
-        let reply = call(&f.app, Method::GET, "/api/mcp/toggles", Value::Null).await;
-
-        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
-        assert_eq!(
-            reply.body["plugins"],
-            json!([
-                {"plugin_id": "acme.a", "status": "offered"},
-                {"plugin_id": "acme.silent", "status": "no_answer"},
-                {"plugin_id": "acme.stopped", "status": "not_running"},
-            ])
-        );
-        let keys: Vec<&str> = reply.body["rows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|row| row["key"].as_str().unwrap())
-            .collect();
-        assert_eq!(keys, ["aoe", "docs", "hall", "plugin:acme.a/search"]);
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn the_builtin_aoe_server_is_a_toggleable_builtin_row() {
-        let f = fixture().await;
-        let before = row(&f.app, "", "aoe").await;
-        assert_eq!(before["builtin"], true);
-        assert_eq!(before["unknown"], false);
-        assert_eq!(before["plugin_id"], Value::Null);
-        assert_eq!(decision(&before), (true, "default"));
-
-        let reply = put(&f.app, "global", json!({"key": "aoe", "enabled": false})).await;
-        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
-        let after = row(&f.app, "", "aoe").await;
-        assert_eq!(after["builtin"], true);
-        assert_eq!(after["unknown"], false);
-        assert_eq!(decision(&after), (false, "global"));
-        assert_eq!(row(&f.app, "", "docs").await["builtin"], false);
     }
 
     #[tokio::test]

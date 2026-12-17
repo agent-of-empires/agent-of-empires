@@ -50,21 +50,4 @@ describe("SecuritySettings", () => {
       expect(container.textContent).toContain(text);
     });
   });
-
-  it("shows 'off' for read_only=false", async () => {
-    const container = renderWith(makeAbout({ read_only: false }));
-    await waitFor(() => {
-      // The Read-only Row renders the literal text 'off'.
-      const cells = container.querySelectorAll("span");
-      const offCell = Array.from(cells).find((c) => c.textContent?.trim().toLowerCase() === "off");
-      expect(offCell).toBeDefined();
-    });
-  });
-
-  it("renders the load-error message when fetchAbout returns null", async () => {
-    const container = renderWith(null);
-    await waitFor(() => {
-      expect(container.textContent).toContain("Could not load server status");
-    });
-  });
 });

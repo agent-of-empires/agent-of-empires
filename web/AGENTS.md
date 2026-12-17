@@ -57,8 +57,7 @@ For a flaky web test, see [debugging CI flakes](../docs/development/debugging-ci
 Async React race tests must await request start and the relevant commits.
 Timer counts do not prove completion; `act` may close the race being exercised.
 
-Any user-facing change to auth, session creation, settings, profiles, sessions,
-sidebar, diff, notifications, directory browsing, devices, git clone,
-connectivity, or read-only behavior must update
-`tests/coverage-matrix.json` and its applicable test. Copy-only or styling
-changes may use a deferred entry with a reason and linked issue.
+[When a test is worth having](../AGENTS.md#when-a-test-is-worth-having) applies
+here too. `tests/coverage-matrix.json` has one entry per feature, not per
+change: edit it for a new feature, a new component file, or a spec file that
+moves or goes away.

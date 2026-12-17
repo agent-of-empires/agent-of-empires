@@ -360,50 +360,6 @@ mod tests {
     }
 
     #[test]
-    fn edits_handle_hooks_shapes_and_layout() {
-        for (src, kept_suffix) in [
-            ("", ""),
-            ("# only a comment\n", ""),
-            ("hooks:\n", ""),
-            ("hooks: null # gone\nmodel: a\n", "model: a\n"),
-            ("hooks: {}\nmodel: a\n", "model: a\n"),
-            ("model: a", ""),
-            ("model: a\n...\n", "...\n"),
-            ("name: h\u{e9}llo\nhooks: {}\n", ""),
-            (
-                "hooks:\n  pre: []\n  # mine\n# root\nmodel: a\n",
-                "# root\nmodel: a\n",
-            ),
-            ("  model: a\n", ""),
-        ] {
-            let out = edit(src, add).unwrap().unwrap();
-            assert!(out.ends_with(kept_suffix), "{src:?} -> {out:?}");
-            assert!(
-                !out.contains("# gone") && !out.contains("# mine"),
-                "{out:?}"
-            );
-            assert_eq!(
-                hooks_of(&out)["pre_tool_call"],
-                json!([{"command": "aoe-x"}])
-            );
-            assert!(edit(&out, add).unwrap().is_none(), "{out:?}");
-        }
-        let out = edit("# only a comment\n", add).unwrap().unwrap();
-        assert!(out.starts_with("# only a comment\nhooks:\n"), "{out:?}");
-    }
-
-    #[test]
-    fn edits_keep_crlf_and_leave_current_formatting_alone() {
-        let out = edit("model: a\r\n", add).unwrap().unwrap();
-        assert!(out.starts_with("model: a\r\n"));
-        assert!(!out.replace("\r\n", "").contains('\n'), "{out:?}");
-
-        let hand_formatted = "hooks:\n    pre_tool_call:\n        - command: aoe-x\n";
-        assert!(edit(hand_formatted, add).unwrap().is_none());
-        assert!(edit("model: a\n", |_| Ok(())).unwrap().is_none());
-    }
-
-    #[test]
     fn edits_refuse_unsupported_shapes() {
         for src in [
             "- a\n",

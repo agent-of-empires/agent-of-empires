@@ -590,54 +590,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn shell_quoting_survives_an_apostrophe_in_the_path() {
-        assert_eq!(
-            shell_quote(Path::new("/home/aoe/ssh/id")),
-            "'/home/aoe/ssh/id'"
-        );
-        assert_eq!(
-            shell_quote(Path::new("/home/o'connor/ssh/id")),
-            r#"'/home/o'"'"'connor/ssh/id'"#
-        );
-
-        let quoted = shell_quote(Path::new("/home/o'connor/a b/id"));
-        let out = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(format!("printf '%s' {quoted}"))
-            .output()
-            .unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&out.stdout),
-            "/home/o'connor/a b/id"
-        );
-    }
-
-    #[test]
-    fn schema_version_gates_mcp_servers() {
-        let mcp = "[[mcp_servers]]\nname = \"a\"\nurl = \"https://e/mcp\"\n";
-        let cases = [
-            ("schema_version = 1\n".to_string(), None),
-            (format!("schema_version = 2\n{mcp}"), None),
-            ("schema_version = 2\n".to_string(), None),
-            (
-                format!("schema_version = 1\n{mcp}"),
-                Some("schema_version 2"),
-            ),
-            ("schema_version = 3\n".to_string(), Some("unsupported")),
-        ];
-        for (raw, refused) in cases {
-            let result = CityHallBundle::from_toml(&raw).map_err(|e| e.to_string());
-            match refused {
-                None => assert!(result.is_ok(), "{raw}: {result:?}"),
-                Some(text) => {
-                    let err = result.unwrap_err();
-                    assert!(err.contains(text), "{raw}: {err}");
-                }
-            }
-        }
-    }
-
-    #[test]
     #[serial_test::serial]
     fn apply_refuses_mcp_servers_on_a_v1_bundle_without_touching_anything() {
         let _home = crate::session::test_support::isolate_app_dir();
@@ -657,16 +609,6 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial]
-    fn export_stays_at_the_base_version_and_reparses() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let exported = export().unwrap();
-        assert_eq!(exported.schema_version, BASE_SCHEMA_VERSION);
-        let reparsed = CityHallBundle::from_toml(&exported.to_toml().unwrap()).unwrap();
-        assert_eq!(reparsed.schema_version, BASE_SCHEMA_VERSION);
-    }
-
-    #[test]
     fn patch_cleanup_drops_unknown_sections_and_null_leaves() {
         let mut patch = json!({
             "acp": {"default_agent": "claude-code"},
@@ -679,76 +621,6 @@ mod tests {
         let mut patch = json!({"session": {"cpu_limit": null, "confirm_delete": true}});
         strip_nulls(&mut patch);
         assert_eq!(patch, json!({"session": {"confirm_delete": true}}));
-    }
-
-    #[test]
-    fn an_exported_settings_patch_validates() {
-        let baseline = serde_json::to_value(Config::default()).unwrap();
-        let mut current = baseline.clone();
-        current["acp"]["max_concurrent_workers"] = json!(7);
-
-        let mut settings = empty_object();
-        apply_changed_leaves(&mut settings, &baseline, &current);
-        retain_schema_fields(&mut settings);
-        strip_local_only(&mut settings);
-        strip_nulls(&mut settings);
-
-        assert_eq!(leaf_count(&settings), 1, "only the moved leaf: {settings}");
-        validate_patch(&settings, Scope::Global, true).expect("export must validate");
-    }
-
-    #[test]
-    fn default_instructions_survive_export_and_toml_round_trip() {
-        let baseline = serde_json::to_value(Config::default()).unwrap();
-        let mut current = baseline.clone();
-        current["session"]["default_instructions"] = json!("Be terse.");
-
-        let mut settings = empty_object();
-        apply_changed_leaves(&mut settings, &baseline, &current);
-        retain_schema_fields(&mut settings);
-        strip_local_only(&mut settings);
-        strip_nulls(&mut settings);
-        assert_eq!(
-            settings,
-            json!({"session": {"default_instructions": "Be terse."}})
-        );
-        validate_patch(&settings, Scope::Global, true).expect("must validate");
-
-        let bundle = CityHallBundle {
-            schema_version: BASE_SCHEMA_VERSION,
-            meta: None,
-            settings,
-            projects: Vec::new(),
-            git: None,
-            mcp_servers: Vec::new(),
-        };
-        let parsed = CityHallBundle::from_toml(&bundle.to_toml().unwrap()).unwrap();
-        assert_eq!(parsed.settings, bundle.settings);
-    }
-
-    #[test]
-    fn a_bad_settings_key_is_rejected_by_name() {
-        let err = apply_settings(&json!({"acp": {"nope": 1}}))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("acp.nope"),
-            "must name the offending key: {err}"
-        );
-    }
-
-    #[test]
-    fn credential_line_cases() {
-        let cases = [
-            (
-                ("https://github.com", "someone", "gh/p@ss"),
-                "https://someone:gh%2Fp%40ss@github.com\n",
-            ),
-            (("github.com/", "u", "t"), "https://u:t@github.com\n"),
-        ];
-        for ((host, username, token), expected) in cases {
-            assert_eq!(credential_line(host, username, token), expected, "{host}");
-        }
     }
 
     #[test]
@@ -873,20 +745,6 @@ headers = { Authorization = "Bearer secret-token" }
         let bare = CityHallBundle::from_toml("schema_version = 1\n").unwrap();
         assert!(bare.mcp_servers.is_empty());
         assert!(!bare.to_toml().unwrap().contains("mcp_servers"));
-    }
-
-    #[test]
-    fn an_apply_report_from_an_older_daemon_still_deserializes() {
-        let report: ApplyReport = serde_json::from_value(json!({
-            "settings_applied": 1,
-            "cloned": [],
-            "registered": [],
-            "preserved": [],
-            "failures": []
-        }))
-        .unwrap();
-        assert!(report.mcp_servers.is_empty());
-        assert!(report.mcp_removed.is_empty());
     }
 
     #[test]

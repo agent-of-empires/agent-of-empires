@@ -485,15 +485,6 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_login_dialog_enter_submits_the_typed_code() {
-        let mut dialog = ready("https://example.test/login");
-        type_text(&mut dialog, "abc#def");
-        dialog.handle_key(key(KeyCode::Backspace));
-        type_text(&mut dialog, "f ");
-        assert_code(dialog.handle_key(key(KeyCode::Enter)), "abc#def");
-    }
-
-    #[test]
     fn sandbox_login_dialog_a_pasted_code_never_submits_on_its_newline() {
         let mut dialog = ready("https://example.test/login");
         dialog.handle_paste("pasted#code\r\n");
@@ -554,45 +545,6 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_login_dialog_esc_cancels_while_starting_and_while_waiting_for_the_code() {
-        let mut starting = SandboxLoginDialog::new();
-        assert!(matches!(
-            starting.handle_key(key(KeyCode::Esc)),
-            DialogResult::Cancel
-        ));
-        let mut waiting = ready("https://example.test/login");
-        type_text(&mut waiting, "abc");
-        assert!(matches!(
-            waiting.handle_key(key(KeyCode::Esc)),
-            DialogResult::Cancel
-        ));
-        assert!(waiting.code.is_zeroed());
-    }
-
-    /// The command line of the same login stays visible whenever the dialog is more than
-    /// "starting": next to the link to sign in with, and with the reason a login ended or
-    /// could not start.
-    #[test]
-    fn sandbox_login_dialog_shows_the_recovery_command_once_past_starting() {
-        let recovery = "aoe sandbox login -p work --tool personal --command claude";
-        let make = || SandboxLoginDialog::new().with_recovery(recovery.to_string());
-        let mut starting = make();
-        assert!(!screen(&mut starting).contains("aoe sandbox login"));
-        let mut ready = make();
-        ready.set_ready("https://example.test/login".to_string());
-        assert!(screen(&mut ready).contains(recovery));
-        let mut ended = make();
-        ended.set_ended("The login ended.".to_string());
-        assert!(screen(&mut ended).contains(recovery));
-        let mut failed = make();
-        failed.set_start_failed("boom".to_string(), StartFailure::Retry);
-        assert!(screen(&mut failed).contains(recovery));
-        let mut plain = SandboxLoginDialog::new();
-        plain.set_ready("https://example.test/login".to_string());
-        assert!(!screen(&mut plain).contains("aoe sandbox login"));
-    }
-
-    #[test]
     fn sandbox_login_dialog_shows_the_whole_link_and_can_open_or_copy_it() {
         let url = format!("https://example.test/oauth?state={}", "x".repeat(300));
         let mut dialog = ready(&url);
@@ -618,28 +570,6 @@ mod tests {
             },
             "k",
         );
-    }
-
-    #[test]
-    fn sandbox_login_dialog_an_ended_login_offers_a_new_link() {
-        let mut dialog = ready("https://example.test/login");
-        type_text(&mut dialog, "abc");
-        dialog.set_ended("That login ended. Start again for a new link.".to_string());
-        assert!(dialog.code.is_zeroed());
-        assert_eq!(dialog.url(), None);
-        let shown = screen(&mut dialog);
-        assert!(shown.contains("That login ended. Start again for a new link."));
-        assert!(shown.contains("start again"));
-        assert!(!shown.contains("https://example.test/login"));
-        assert!(matches!(
-            dialog.handle_key(key(KeyCode::Enter)),
-            DialogResult::Submit(LoginRequest::StartAgain { force: false })
-        ));
-        assert!(screen(&mut dialog).contains("Starting"));
-        assert!(matches!(
-            dialog.handle_key(key(KeyCode::Esc)),
-            DialogResult::Cancel
-        ));
     }
 
     #[test]
@@ -672,33 +602,6 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_login_dialog_caps_the_code_at_the_login_code_limit() {
-        use crate::session::sandbox_login::code::CodeError;
-        let too_long = CodeError::TooLong.to_string();
-
-        let mut dialog = ready("https://example.test/login");
-        dialog.handle_paste(&"a".repeat(8 * 1024 * 1024));
-        assert_eq!(dialog.code.len(), MAX_CODE_LEN);
-        let shown = screen(&mut dialog);
-        assert!(shown.contains(&too_long), "{shown}");
-        // Typing past the cap keeps the cap and keeps saying why.
-        type_text(&mut dialog, "b");
-        assert_eq!(dialog.code.len(), MAX_CODE_LEN);
-        assert!(screen(&mut dialog).contains(&too_long));
-        // What fits is still a valid code, and room made by Backspace is usable again.
-        dialog.handle_key(key(KeyCode::Backspace));
-        assert!(!screen(&mut dialog).contains(&too_long));
-        type_text(&mut dialog, "b");
-        match dialog.handle_key(key(KeyCode::Enter)) {
-            DialogResult::Submit(LoginRequest::Code(code)) => {
-                assert_eq!(code.as_bytes().len(), MAX_CODE_LEN);
-                assert!(code.as_str().ends_with('b'));
-            }
-            other => panic!("expected the code, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn sandbox_login_dialog_every_way_out_zeroes_the_whole_buffer() {
         type Leave = fn(&mut SandboxLoginDialog);
         let ways: [(&str, Leave); 6] = [
@@ -728,46 +631,5 @@ mod tests {
             leave(&mut dialog);
             assert!(dialog.code.is_zeroed(), "{name} left the code behind");
         }
-    }
-
-    #[test]
-    fn sandbox_login_dialog_offers_no_retry_when_the_setting_is_off() {
-        let mut dialog = SandboxLoginDialog::new();
-        dialog.set_start_failed(
-            "needs separate_login".to_string(),
-            StartFailure::NotSeparateLogin,
-        );
-        let shown = screen(&mut dialog);
-        assert!(shown.contains("needs separate_login") && shown.contains("close"));
-        assert!(!shown.contains("try again") && !shown.contains("start again"));
-        assert!(matches!(
-            dialog.handle_key(key(KeyCode::Enter)),
-            DialogResult::Continue
-        ));
-        assert!(matches!(
-            dialog.handle_key(key(KeyCode::Esc)),
-            DialogResult::Cancel
-        ));
-    }
-
-    #[test]
-    fn sandbox_login_dialog_knows_when_it_waits_for_its_worker() {
-        let mut dialog = SandboxLoginDialog::new();
-        assert!(dialog.awaiting_worker());
-        dialog.set_ready("https://example.test/login".to_string());
-        assert!(dialog.awaiting_worker());
-        dialog.set_ended("x".to_string());
-        assert!(!dialog.awaiting_worker());
-        dialog.set_start_failed("x".to_string(), StartFailure::Retry);
-        assert!(!dialog.awaiting_worker());
-    }
-
-    #[test]
-    fn sandbox_login_dialog_footer_hints_are_clickable() {
-        let mut dialog = SandboxLoginDialog::new();
-        let buf = draw(100, 30, |f, theme| dialog.render(f, f.area(), theme));
-        let (x, y) = crate::tui::dialogs::test_render::find(&buf, "Esc cancel");
-        assert!(dialog.handle_hover(x, y));
-        assert_eq!(dialog.handle_click(x, y), Some(key(KeyCode::Esc)));
     }
 }

@@ -25,11 +25,10 @@ import {
   INPUT,
 } from "../../lib/surfaces";
 import { HooksReadOnlyPanel } from "./HooksReadOnlyPanel";
-import { lateFailure } from "./lateFailure";
 import { ProfileDescriptionField, type DraftState } from "./ProfileDescriptionField";
 import { forgetDeletedProfile, profileNamed, useRefusedDrafts } from "./refusedDrafts";
 import { McpToggles } from "../McpToggles";
-import { validateProfileName } from "./profileName";
+import { takenBy, validateProfileName } from "./profileName";
 import { isImeComposing } from "../../lib/ime";
 import { settingsPage, type TabId } from "../settings/settingsRoutes";
 
@@ -285,25 +284,13 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs, editTabsError =
   }, []);
 
   const openInput = (input: NameInput) => {
-    parkedFailure.current = null;
     setNameInput(input);
     setConfirmingDelete(null);
     setError(null);
   };
 
-  const submission = useRef(0);
-  const newestFailed = useRef(false);
-  // An older submission's failure waits while the newer one's form is up, and shows once that form closes without an
-  // error of its own; a newer failure replaces it.
-  const parkedFailure = useRef<string | null>(null);
-  const formOpen = useRef(false);
-  useLayoutEffect(() => {
-    formOpen.current = nameInput !== null;
-    if (nameInput === null && parkedFailure.current !== null) {
-      setError(parkedFailure.current);
-      parkedFailure.current = null;
-    }
-  }, [nameInput]);
+  // One Create or rename at a time: while one is out, its submit, New Profile and Rename wait, so no second form opens.
+  const [naming, setNaming] = useState<NameInput["mode"] | null>(null);
   const closeInput = () => {
     setNameInput(null);
     setError(null);
@@ -316,36 +303,38 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs, editTabsError =
     if (trimmed === from) return closeInput();
     const invalid = validateProfileName(trimmed);
     if (invalid) return setError(invalid);
-    await once(from !== null ? `rename:${from}` : `create:${trimmed}`, () => {
-      // A submission that finishes after a newer one leaves the form to that one. Only an accepted submission counts,
-      // so an ignored repeat doesn't take the form from the one still out.
-      const mine = ++submission.current;
-      newestFailed.current = false;
-      return leave(from !== null ? `${refusedSave(from)}wasn't renamed.` : stillOpen(), async (here) => {
-        if (!(await (from !== null ? renameProfile(from, trimmed) : createProfile(trimmed)))) {
-          const failure = from !== null ? `Couldn't rename ${from}.` : `Couldn't create ${trimmed}.`;
-          const outcome = lateFailure({
-            newest: submission.current === mine,
-            newestFailed: newestFailed.current,
-            formOpen: formOpen.current,
-          });
-          if (submission.current === mine) {
-            newestFailed.current = true;
-            parkedFailure.current = null;
+    const taken = takenBy(
+      trimmed,
+      (profiles ?? []).map((p) => p.name),
+      from,
+    );
+    if (taken) return setError(`A Profile named ${taken} already exists`);
+    await once("name", async () => {
+      setNaming(nameInput.mode);
+      setError(null);
+      try {
+        await leave(from !== null ? `${refusedSave(from)}wasn't renamed.` : stillOpen(), async (here) => {
+          const write = await (from !== null ? renameProfile(from, trimmed) : createProfile(trimmed));
+          if (!write.ok) {
+            const why = write.message
+              ? `: ${write.message}`
+              : write.status
+                ? ` (${write.status})`
+                : ": the Daemon didn't answer";
+            return setError(`${from !== null ? `Couldn't rename ${from}` : `Couldn't create ${trimmed}`}${why}.`);
           }
-          if (outcome === "show") setError(failure);
-          else if (outcome === "park") parkedFailure.current = failure;
-          return;
-        }
-        profileNamed(trimmed);
-        if (from !== null) await onRenamed();
-        if (submission.current === mine) closeInput();
-        await reload();
-        selectAfter(here, from, trimmed);
-        if (!here()) return;
-        if (from === null) openDetail(trimmed);
-        else if (named) openDetail(trimmed, true);
-      });
+          profileNamed(trimmed);
+          if (from !== null) await onRenamed();
+          closeInput();
+          await reload();
+          selectAfter(here, from, trimmed);
+          if (!here()) return;
+          if (from === null) openDetail(trimmed);
+          else if (named) openDetail(trimmed, true);
+        });
+      } finally {
+        setNaming(null);
+      }
     });
   };
 
@@ -403,8 +392,22 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs, editTabsError =
           }}
           className={`${INPUT} flex-1 min-w-40 !w-auto`}
         />
-        <button type="button" onClick={() => void submitName()} className={BUTTON_PRIMARY}>
-          {submitLabel}
+        <button
+          type="button"
+          onClick={() => void submitName()}
+          disabled={naming !== null}
+          aria-busy={naming !== null}
+          className={BUTTON_PRIMARY}
+        >
+          {/* Both labels share one grid cell, so the button keeps the width of the longer. */}
+          <span className="grid">
+            <span className="invisible col-start-1 row-start-1" aria-hidden="true">
+              {naming === "rename" ? "Renaming…" : "Creating…"}
+            </span>
+            <span className="col-start-1 row-start-1">
+              {naming === "create" ? "Creating…" : naming === "rename" ? "Renaming…" : submitLabel}
+            </span>
+          </span>
         </button>
         <button type="button" onClick={closeInput} className={BUTTON_GHOST}>
           Cancel
@@ -420,6 +423,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs, editTabsError =
       <button
         type="button"
         onClick={() => openInput({ mode: "create", value: "" })}
+        disabled={naming !== null}
         className={`${BUTTON_SECONDARY} self-start`}
       >
         {PLUS_ICON}
@@ -464,6 +468,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs, editTabsError =
       type="button"
       aria-label={`Rename ${selectedInfo.name}`}
       onClick={() => openInput({ mode: "rename", value: selectedInfo.name, profile: selectedInfo.name })}
+      disabled={naming !== null}
       className={BUTTON_GHOST_SM}
     >
       <svg className="w-3.5 h-3.5" viewBox="0 0 16 16" aria-hidden="true">

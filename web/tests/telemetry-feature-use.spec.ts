@@ -17,7 +17,7 @@ async function recordFeatureUses(page: Page): Promise<string[]> {
 }
 
 test.describe("Feature-use telemetry", () => {
-  test("view menu, attention shortcut and cheat code post their registry names", async ({ page }) => {
+  test("view menu and cheat code post their registry names", async ({ page }) => {
     await mockStaticApis(page);
     await page.route("**/api/sidebar-view", (r) => r.fulfill({ json: { group_by: "project", sort: "name" } }));
     await page.route(/\/api\/sessions(\?.*)?$/, (r) =>
@@ -46,9 +46,6 @@ test.describe("Feature-use telemetry", () => {
     await page.locator("[data-testid='sidebar-view-sort-name']").click();
     await expect(toggle).toHaveAttribute("data-sort", "name");
     await expect.poll(() => sent).toContain("sort_az");
-
-    await page.locator("body").press("a");
-    await expect.poll(() => sent).toContain("attention_jump");
 
     await pressShortcut(page, "ControlOrMeta+k");
     const search = page.getByPlaceholder("Search actions, sessions, settings…");

@@ -4,6 +4,7 @@ import { countText } from "../../lib/countText";
 import type { PageTab, PageTabs as PageTabList } from "../../lib/pluginBridge";
 import { fitTabs, type TabWidth } from "../../lib/tabFit";
 import { DropdownMenu, MenuItem } from "../ContextMenu";
+import { moveMenuFocus } from "../menuFocus";
 import { PluginIdentityIcon } from "../settings/PluginIdentityIcon";
 import { useOutsideDismiss } from "../useOutsideDismiss";
 
@@ -82,6 +83,7 @@ export function PageTabs({
   const outerRef = useRef<HTMLDivElement>(null);
   const measureRef = useRef<HTMLDivElement>(null);
   const tabRefs = useRef(new Map<string, HTMLButtonElement>());
+  const moreRef = useRef<HTMLButtonElement>(null);
   // The picked tab takes focus once it is in the bar, which a pick from the menu puts it in.
   const focusId = useRef<string | null>(null);
   const [size, setSize] = useState({ avail: Infinity, more: 0, menu: 0, widths: [] as TabWidth[] });
@@ -145,7 +147,8 @@ export function PageTabs({
     const lost = document.activeElement === document.body ? focusedRef.current : null;
     const id = focusId.current ?? lost;
     focusId.current = null;
-    if (id !== null) (tabRefs.current.get(id) ?? tabRefs.current.get(stop ?? ""))?.focus();
+    // A tab that is not in the bar is behind the "+N" button.
+    if (id !== null) (tabRefs.current.get(id) ?? moreRef.current ?? tabRefs.current.get(stop ?? ""))?.focus();
   });
   useLayoutEffect(
     () => () =>
@@ -220,7 +223,7 @@ export function PageTabs({
             );
           })}
         </div>
-        {hidden.length > 0 && <MoreTabs tabs={hidden} onPick={pick} compact={compact} />}
+        {hidden.length > 0 && <MoreTabs buttonRef={moreRef} tabs={hidden} onPick={pick} compact={compact} />}
       </div>
     );
   }
@@ -259,8 +262,17 @@ export function PageTabs({
   );
 }
 
-function MoreTabs({ tabs, onPick, compact }: { tabs: PageTab[]; onPick: (id: string) => void; compact: boolean }) {
-  const buttonRef = useRef<HTMLButtonElement>(null);
+function MoreTabs({
+  buttonRef,
+  tabs,
+  onPick,
+  compact,
+}: {
+  buttonRef: RefObject<HTMLButtonElement | null>;
+  tabs: PageTab[];
+  onPick: (id: string) => void;
+  compact: boolean;
+}) {
   const menuRef = useRef<HTMLDivElement>(null);
   // Where the open menu starts, from the button's left edge.
   const [left, setLeft] = useState<number | null>(null);
@@ -297,6 +309,12 @@ function MoreTabs({ tabs, onPick, compact }: { tabs: PageTab[]; onPick: (id: str
             menuRef={menuRef}
             label={label}
             initialFocus="first"
+            onKeyDown={(e) => {
+              if (e.key !== "Tab") return moveMenuFocus(e);
+              // The browser then moves on from the button, past the menu's items.
+              buttonRef.current?.focus();
+              setLeft(null);
+            }}
             style={{ left, width: MENU_W }}
             className="absolute top-full mt-2 z-50 max-h-[calc(100dvh-7rem)]"
           >
