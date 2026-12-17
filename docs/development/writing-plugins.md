@@ -41,6 +41,8 @@ slot = "pane"
 id = "my_plugin_pane"
 ```
 
+A dashboard page can follow a setting like `enabled`: set `visible_when` on its `[[ui]]` entry. See [Pages](../plugin-api.md#pages).
+
 Pick an `id` outside the reserved `aoe.*` and `agent-of-empires.*` namespaces, set `api_version` to the schema version you target, and set `aoe_version` to the host range you have tested.
 
 A command is a flat top-level `aoe` verb unless it names a `group`. Declare a `[[command_groups]]` verb, set `group` on the commands it carries, and the CLI nests them as `aoe <group> <command>`; core and earlier plugins keep their claim on a name. See [Command groups](../plugin-api.md#command-groups-api_version--27).

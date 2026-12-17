@@ -16,24 +16,36 @@ use super::config_io::{
 use super::HookInstallTarget;
 
 /// Commands for one event: the identity extractor first (it must see stdin
-/// first), then the status writer.
-fn event_commands(event: &ResolvedHookEvent, target: HookInstallTarget) -> Vec<String> {
+/// first), then the status writer, which checks the pane's agent when `owner_checked`.
+fn event_commands(
+    event: &ResolvedHookEvent,
+    target: HookInstallTarget,
+    owner_checked: bool,
+) -> Vec<String> {
     let identity = event
         .identity_field
         .map(|field| hook_command_session_id(target, field, event.publisher.as_deref()));
     let status = event.status.map(|status| {
-        let bound = event.publisher.as_deref() == Some("claude");
-        status_command_for_event(status, &event.waiting_tools, target, bound)
+        status_command_for_event(
+            status,
+            &event.waiting_tools,
+            target,
+            event.publisher.as_deref().filter(|_| owner_checked),
+        )
     });
     identity.into_iter().chain(status).collect()
 }
 
 /// One matcher group per event, appended under the event name so events that
 /// share a name with different matchers coexist.
-fn build_aoe_hooks(events: &[ResolvedHookEvent], target: HookInstallTarget) -> Map<String, Value> {
+fn build_aoe_hooks(
+    events: &[ResolvedHookEvent],
+    target: HookInstallTarget,
+    owner_checked: bool,
+) -> Map<String, Value> {
     let mut hooks = Map::new();
     for event in events {
-        let commands = event_commands(event, target);
+        let commands = event_commands(event, target, owner_checked);
         if commands.is_empty() {
             continue;
         }
@@ -87,7 +99,16 @@ pub fn install_hooks(
     events: impl AsRef<[ResolvedHookEvent]>,
     target: HookInstallTarget,
 ) -> Result<()> {
-    install_hooks_with(settings_path, events, target, false)
+    install_hooks_with(settings_path, events, target, false, true)
+}
+
+/// As [`install_hooks`], with status writers that do not check which agent the pane runs.
+pub(super) fn install_hooks_without_owner_check(
+    settings_path: &Path,
+    events: &[ResolvedHookEvent],
+    target: HookInstallTarget,
+) -> Result<()> {
+    install_hooks_with(settings_path, events, target, false, false)
 }
 
 /// As [`install_hooks`], for a plugin-declared file: content that is not a JSON
@@ -98,7 +119,7 @@ pub fn install_declared_hooks(
     events: impl AsRef<[ResolvedHookEvent]>,
     target: HookInstallTarget,
 ) -> Result<()> {
-    install_hooks_with(settings_path, events, target, true)
+    install_hooks_with(settings_path, events, target, true, true)
 }
 
 fn install_hooks_with(
@@ -106,6 +127,7 @@ fn install_hooks_with(
     events: impl AsRef<[ResolvedHookEvent]>,
     target: HookInstallTarget,
     strict: bool,
+    owner_checked: bool,
 ) -> Result<()> {
     if events.as_ref().is_empty() && !settings_path.exists() {
         return Ok(());
@@ -152,7 +174,8 @@ fn install_hooks_with(
                 remove_aoe_entries(groups);
             }
             remove_empty_events(settings_hooks);
-            for (event_name, aoe_groups) in build_aoe_hooks(events.as_ref(), target) {
+            for (event_name, aoe_groups) in build_aoe_hooks(events.as_ref(), target, owner_checked)
+            {
                 match settings_hooks.get_mut(&event_name) {
                     Some(Value::Array(existing)) => {
                         existing.extend(aoe_groups.as_array().into_iter().flatten().cloned())
@@ -282,7 +305,7 @@ pub fn install_cursor_hooks_with_events(
                 .as_array_mut()
                 .ok_or_else(|| anyhow::anyhow!("Cursor hook event is not an array"))?;
             entries.extend(
-                event_commands(event, target)
+                event_commands(event, target, true)
                     .into_iter()
                     .map(|command| serde_json::json!({ "command": command })),
             );
@@ -340,6 +363,7 @@ mod tests {
         let hooks = Value::Object(build_aoe_hooks(
             &agent_events("claude", &[]),
             HookInstallTarget::Sandbox,
+            true,
         ));
         for (event, fragments) in [
             ("SessionStart", &["session_id"][..]),
@@ -589,7 +613,8 @@ mod tests {
         let events = agent_events("claude", &[]);
 
         for (mode, strict) in [("built-in", false), ("declared", true)] {
-            let install = || install_hooks_with(&path, &events, HookInstallTarget::Host, strict);
+            let install =
+                || install_hooks_with(&path, &events, HookInstallTarget::Host, strict, true);
             for value in [r#""text""#, r#"{"matcher":"Bash"}"#, "7", "true", "null"] {
                 std::fs::write(&path, format!(r#"{{"hooks":{{"PreToolUse":{value}}}}}"#)).unwrap();
                 assert_not_rewritten(&path, || {

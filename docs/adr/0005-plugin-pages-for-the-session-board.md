@@ -15,6 +15,6 @@ Issue #3446 settled on a plugin-first Board, and the read-only `kanban-lite` pro
 ## Consequences
 
 - Plugin JavaScript never runs on the dashboard origin and never sees the access token; everything it can do is enumerated by the bridge and gated by manifest capabilities.
-- Writes from a page are fire-and-forget through the existing plugin `action` endpoint; results surface through the UI-state poll. A request/response channel is deferred until a plugin needs it.
+- Writes from a page are fire-and-forget through the existing plugin `action` endpoint; results surface through the UI-state poll. The bridge's `request` returns a worker's reply, through the existing `provider_calls` endpoint of the page's own plugin.
 - Per-session plugin state lives in `session.meta`; plugin-wide state in `plugin.storage`. Core gains no Board-specific schema or migration.
 - Confirms direction A of #3446 with the extension points it anticipated.
