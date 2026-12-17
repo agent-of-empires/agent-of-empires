@@ -87,9 +87,11 @@ export function useLiveTerminal(
   onClipboard?: (text: string) => void,
   /** The server confirmed this socket's grid transport, so it holds the pane pipe. */
   onGridTransport?: () => void,
+  onInputDiscarded?: () => void,
 ) {
   const handleClipboard = useEffectEvent((text: string) => onClipboard?.(text));
   const handleGridTransport = useEffectEvent(() => onGridTransport?.());
+  const handleInputDiscarded = useEffectEvent(() => onInputDiscarded?.());
   const wsRef = useRef<WebSocket | null>(null);
   const pasteId = useRef(0);
   const pasteReceipt = useRef<{
@@ -241,6 +243,12 @@ export function useLiveTerminal(
       inflater = null;
     };
 
+    const discardPendingInput = () => {
+      if (pendingInputRef.current.length === 0) return;
+      pendingInputRef.current = [];
+      handleInputDiscarded();
+    };
+
     function connect() {
       if (disposed) return;
       dialedAt = Date.now();
@@ -249,7 +257,7 @@ export function useLiveTerminal(
       resumeRedial = -1;
       disposeInflater();
       pasteReceipt.current?.finish("unconfirmed");
-      pendingInputRef.current = [];
+      discardPendingInput();
       ownerKnownRef.current = false;
       // A replaced socket's onclose returns early, so its ownership must not outlive it here.
       setState((prev) =>
@@ -424,6 +432,7 @@ export function useLiveTerminal(
 
       ws.onclose = (event: CloseEvent) => {
         if (disposed || wsRef.current !== ws) return;
+        discardPendingInput();
         pasteReceipt.current?.finish("unconfirmed");
         disposeInflater();
         if (probedSocket === ws) stopProbe();

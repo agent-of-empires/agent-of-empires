@@ -168,6 +168,7 @@ export function LiveTerminalView({
     wsPath,
     receiveAgentClipboard,
     clearPipeNoticeDismissal,
+    () => reportError("Queued input was not sent before the terminal disconnected."),
   );
   // The viewport hook supplies the iOS-regular-Safari bottom inset and the occlusion-based keyboardOpen used to
   // gate the pane's sizing latch (occlusion is what shrinks the container, whichever element is focused).

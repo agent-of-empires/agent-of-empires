@@ -596,6 +596,22 @@ describe("read-only policy", () => {
     expect(next.bytes()).toEqual([]);
   });
 
+  it.each([false, true])("reports discarded input exactly once (close callback: %s)", (closed) => {
+    const onDiscarded = vi.fn();
+    const { result } = renderHook(() => useLiveTerminal("s1", false, "live-ws", undefined, undefined, onDiscarded));
+    const first = FakeWS.sockets[0]!;
+    expect(result.current.sendData("queued")).toBe(true);
+    first.readyState = closed ? FakeWS.CLOSED : FakeWS.CLOSING;
+    if (closed) act(() => first.onclose?.(new CloseEvent("close")));
+    act(() => window.dispatchEvent(new Event("online")));
+    const replacement = FakeWS.sockets[1]!;
+    replacement.open();
+    replacement.deliver({ type: "size_owner", is_owner: true });
+    act(() => first.onclose?.(new CloseEvent("close")));
+    expect(onDiscarded.mock.calls).toEqual([[]]);
+    expect(replacement.bytes()).toEqual([]);
+  });
+
   it("forgets the old socket's owner when a reconnect replaces it before its close", () => {
     const { result, ws } = mount();
     ws.deliver({ type: "size_owner", is_owner: false, owner: "tui" });
