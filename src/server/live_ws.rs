@@ -2263,7 +2263,6 @@ async fn handle_live_ws_inner(
                         {
                             continue;
                         }
-                        let send_nudge = Arc::clone(&nudge);
                         let name = tmux_name.clone();
                         let Some(route) = route.clone() else {
                             close_unbound_input(&out_tx, &capture_stop).await;
@@ -2271,24 +2270,18 @@ async fn handle_live_ws_inner(
                         };
                         let wake_on_input = wake.as_ref().map(|wake| wake.requests.clone());
                         let sent = tokio::task::spawn_blocking(move || {
-                            let result = route.send_bytes(&name, &data, || {
+                            route.send_bytes(&name, &data, || {
                                 if let Some(requests) = wake_on_input {
                                     let _ = requests.try_send(());
                                 }
-                            });
-                            if let Err(error) = &result {
-                                warn!(target: "terminal.ws", tmux = %name, %error, "bound input refused");
-                            }
-                            result
+                            })
                         })
                         .await;
                         if !matches!(sent, Ok(Ok(()))) {
-                            close_unbound_input(&out_tx, &capture_stop).await;
-                            break;
+                            warn!(target: "terminal.ws", tmux = %tmux_name, "bound input not confirmed");
                         }
-                        // Capture the echo promptly rather than waiting out
-                        // the current sleep.
-                        send_nudge.notify_one();
+                        // A write refusal alone does not establish that the pane disappeared.
+                        nudge.notify_one();
                     }
                     Some(Ok(Message::Text(text))) => {
                         let Ok(control) = serde_json::from_str::<LiveClientMessage>(&text) else {
@@ -2476,7 +2469,7 @@ async fn handle_live_ws_inner(
                                     match result {
                                         Ok(()) => LivePasteResult::Delivered,
                                         Err(error) => {
-                                            warn!(target: "terminal.ws", tmux = %name, %error, "bound paste refused");
+                                            warn!(target: "terminal.ws", tmux = %name, "bound paste not confirmed");
                                             // A transport failure can occur after tmux accepted an effect.
                                             if !error.is::<crate::tmux::InputTargetChanged>() {
                                                 LivePasteResult::Unconfirmed
@@ -2491,10 +2484,6 @@ async fn handle_live_ws_inner(
                                 .await
                                 .unwrap_or(LivePasteResult::Unconfirmed);
                                 report(sent).await;
-                                if sent != LivePasteResult::Delivered {
-                                    close_unbound_input(&out_tx, &capture_stop).await;
-                                    break;
-                                }
                                 nudge.notify_one();
                             }
                             LiveClientMessage::Resync => {
@@ -4050,6 +4039,46 @@ mod tests {
                     tokio_tungstenite::connect_async(format!("ws://{}/live", server.address))
                         .await?;
                 assert!(resize_owner(&mut client, timeout).await);
+                if expected == b"FRESH-KEY" {
+                    let set_sync = |value| {
+                        let result = crate::tmux::tmux_command()
+                            .args(["set-window-option", "-t", &target, "synchronize-panes", value])
+                            .output()
+                            .expect("set synchronize-panes");
+                        assert!(result.status.success(), "{:?}", result.stderr);
+                    };
+                    set_sync("on");
+                    ws_send(&mut client, Ws::Binary(b"REFUSED-KEY".to_vec().into())).await;
+                    ws_send(
+                        &mut client,
+                        Ws::Text(
+                            r#"{"type":"paste","text":"REFUSED-PASTE","submit":false,"request_id":22}"#
+                                .into(),
+                        ),
+                    )
+                    .await;
+                    tokio::time::timeout(timeout, async {
+                        loop {
+                            match client.next().await {
+                                Some(Ok(Ws::Text(message))) => {
+                                    if let Ok(LiveServerMessage::PasteResult { request_id, result }) =
+                                        serde_json::from_str::<LiveServerMessage>(&message)
+                                    {
+                                        assert_eq!(request_id, 22);
+                                        assert_eq!(result, crate::daemon::live::LivePasteResult::Refused);
+                                        break;
+                                    }
+                                }
+                                Some(Ok(Ws::Close(_)) | Err(_)) | None => {
+                                    panic!("refusing synchronized input closed a still-bound socket");
+                                }
+                                _ => {}
+                            }
+                        }
+                    })
+                    .await?;
+                    set_sync("off");
+                }
                 let expects_receipt = matches!(fresh, Ws::Text(_));
                 ws_send(&mut client, fresh).await;
                 if expects_receipt {
