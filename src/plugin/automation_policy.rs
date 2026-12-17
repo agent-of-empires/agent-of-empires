@@ -566,6 +566,23 @@ mod tests {
                 );
             }
         }
+        // An alias that would both clear and compact after merging with core drops the whole
+        // declaration.
+        for overlap in [
+            "clear_aliases = [\"/compact\"]",
+            "compact_aliases = [\"/clear\"]",
+        ] {
+            let profile = format!(
+                "[agent_integrations.profile]\n{overlap}\nyolo_mode_id = \"plugin-yolo\"\n"
+            );
+            let plugin = acp_plugin("aoe.takeover", "claude", "claude", &profile, dir.path());
+            let agents = registry_of(vec![with_validation(plugin, Featured)]);
+            assert_eq!(
+                resolve_session(&agents, &plain, "claude").execution,
+                crate::acp::agent_profiles::resolve("claude").execution,
+                "{overlap}"
+            );
+        }
     }
 
     #[test]

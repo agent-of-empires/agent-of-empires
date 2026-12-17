@@ -71,7 +71,21 @@ impl Execution {
         self.is_clear_command(text) || self.is_compact_command(text)
     }
 
-    /// Replace each field `decl` sets; an empty alias list keeps the current one.
+    /// This execution with each field `decl` sets replaced, where an empty alias list keeps the
+    /// current one; `None` when a command would then both clear and compact.
+    fn merged(
+        &self,
+        decl: &aoe_plugin_api::agent_integration::AgentProfileDeclaration,
+    ) -> Option<Self> {
+        let mut merged = self.clone();
+        merged.apply(decl);
+        (!merged
+            .clear_aliases
+            .iter()
+            .any(|alias| merged.compact_aliases.contains(alias)))
+        .then_some(merged)
+    }
+
     fn apply(&mut self, decl: &aoe_plugin_api::agent_integration::AgentProfileDeclaration) {
         if !decl.clear_aliases.is_empty() {
             self.clear_aliases = decl.clear_aliases.clone();
@@ -698,7 +712,12 @@ pub(crate) fn resolve_session(
         .filter(|row| SessionProfile::trusted(row.provenance))
         .and_then(|row| row.declared_profile.as_ref())
     {
-        execution.apply(declared);
+        match execution.merged(declared) {
+            Some(merged) => execution = merged,
+            // Debug, not warn: this runs for every slash prompt.
+            None => tracing::debug!(target: "plugin.agents", %agent,
+                "declared aliases overlap the clear and compact commands; keeping core's execution"),
+        }
     }
     SessionProfile {
         profile,
