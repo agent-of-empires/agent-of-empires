@@ -1248,6 +1248,129 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    async fn report_degraded(state: &Arc<AppState>, tag: &str) {
+        *state.canonical_health.write().await = RuntimeHealth::Degraded {
+            code: crate::daemon::ReloadFailureCode::ProfileData,
+            profiles: vec![tag.into()],
+        };
+        *state.canonical_diagnostics.write().unwrap() = vec![crate::daemon::OwnerLoadDiagnostic {
+            path: format!("/{tag}"),
+            message: tag.into(),
+        }];
+        state
+            .runtime
+            .publish_creation_progress(vec![CreationProgress {
+                session_id: "s".into(),
+                request_key: None,
+                title: tag.into(),
+                profile: "test".into(),
+                phase: crate::daemon::CreationPhase::CreateHooks,
+                command: None,
+                output: vec!["HOOK_SECRET".into()],
+                cancelled: false,
+            }]);
+        state
+            .runtime
+            .sandbox_progress
+            .send_replace(vec![crate::daemon::SandboxProgress {
+                operation_id: tag.into(),
+                session_id: "s".into(),
+                profile: "test".into(),
+                activity: tag.into(),
+            }]);
+        state.runtime.publish(state).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    async fn next_runtime_frame(
+        ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>,
+    ) -> RuntimeFrame {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message as Wire;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match ws.next().await {
+                    Some(Ok(Wire::Text(text))) => {
+                        return serde_json::from_str(text.as_str()).unwrap()
+                    }
+                    Some(Ok(_)) => {}
+                    other => panic!("runtime stream ended: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("runtime frame before deadline")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn runtime_ws_sends_progress_and_owner_diagnostics_only_to_the_local_owner() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let app = crate::session::get_app_dir().unwrap();
+        for (n, owner) in [false, true].into_iter().enumerate() {
+            let state = crate::server::test_support::build_test_app_state(Vec::new());
+            report_degraded(&state, "initial").await;
+            let mut router = axum::Router::new()
+                .route("/api/runtime/ws", axum::routing::get(runtime_ws))
+                .with_state(state.clone());
+            if owner {
+                router = router.layer(Extension(Principal::LocalPeer {
+                    uid: nix::unistd::geteuid().as_raw(),
+                }));
+            }
+            let socket = app.join(format!("daemon/rt{n}.sock"));
+            let server =
+                crate::server::test_support::serve_owner_router_for_test(&socket, router).await;
+            let stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+            let (mut ws, _) =
+                tokio_tungstenite::client_async("ws://localhost/api/runtime/ws", stream)
+                    .await
+                    .unwrap();
+            let mut seen = Vec::new();
+            for tag in [None, Some("a"), Some("b"), Some("c"), Some("d")] {
+                if let Some(tag) = tag {
+                    report_degraded(&state, tag).await;
+                }
+                loop {
+                    let frame = next_runtime_frame(&mut ws).await;
+                    let barrier = matches!(frame, RuntimeFrame::Snapshot(_));
+                    seen.push(frame);
+                    if barrier {
+                        break;
+                    }
+                }
+            }
+            while owner
+                && !seen
+                    .iter()
+                    .any(|f| matches!(f, RuntimeFrame::Creation(p) if p[0].title == "d"))
+            {
+                seen.push(next_runtime_frame(&mut ws).await);
+            }
+            for frame in &seen {
+                match frame {
+                    RuntimeFrame::Hello(info) => {
+                        assert_eq!(!info.owner_diagnostics.is_empty(), owner)
+                    }
+                    RuntimeFrame::Snapshot(_) => {}
+                    RuntimeFrame::Creation(_)
+                    | RuntimeFrame::Sandbox { .. }
+                    | RuntimeFrame::OwnerDiagnostics { .. } => assert!(owner, "leaked {frame:?}"),
+                }
+            }
+            let kinds = |f: fn(&RuntimeFrame) -> bool| seen.iter().any(f);
+            assert_eq!(kinds(|f| matches!(f, RuntimeFrame::Sandbox { .. })), owner);
+            assert_eq!(
+                kinds(|f| matches!(f, RuntimeFrame::OwnerDiagnostics { .. })),
+                owner
+            );
+            state.shutdown.cancel();
+            server.abort();
+        }
+    }
+
     #[test]
     fn timer_ticks_project_only_on_changed_inputs_or_after_the_safety_net() {
         let base = Instant::now();
