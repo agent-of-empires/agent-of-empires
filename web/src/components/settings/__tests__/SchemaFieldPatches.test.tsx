@@ -72,8 +72,8 @@ vi.mock("../../../lib/api", () => ({
   updateTheme: vi.fn(() => Promise.resolve("committed")),
   fetchThemes: vi.fn(() => Promise.resolve([])),
   setDefaultProfile: vi.fn(() => Promise.resolve(true)),
-  createProfile: vi.fn(() => Promise.resolve(true)),
-  renameProfile: vi.fn(() => Promise.resolve(true)),
+  createProfile: vi.fn(() => Promise.resolve({ ok: true })),
+  renameProfile: vi.fn(() => Promise.resolve({ ok: true })),
   deleteProfile: vi.fn(() => Promise.resolve(true)),
 }));
 

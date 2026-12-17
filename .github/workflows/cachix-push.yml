@@ -145,7 +145,7 @@ jobs:
 
       - name: Warn on a one-off infrastructure failure
         if: steps.classify.outputs.alert == 'false'
-        run: echo "::warning::The Nix build did not fail; a setup or Cachix step did. Not opening an issue unless the next run on main fails too."
+        run: echo "::warning::This is not a Nix build error. A setup or Cachix step failed, or the runner was lost. Not opening an issue unless the next run on main fails too."
 
       - name: Open or update the tracking issue
         # Also runs when classification itself failed, so an API error still alerts.
@@ -160,7 +160,7 @@ jobs:
             const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
             const cause = {
               build: '`nix build .#aoe-with-web` failed, so main does not build under Nix.',
-              infra: 'A setup or Cachix step failed, and the previous run on main also failed; check that run, the `CACHIX_*` secrets and Cachix status.',
+              infra: 'A setup or Cachix step failed or the runner was lost, and the previous run on main also failed; check that run, the `CACHIX_*` secrets and Cachix status.',
               unknown: 'The failing step could not be identified; read the run log.',
             }[process.env.KIND];
             const summary = `${cause}\n\nRun: ${runUrl}\nCommit: ${context.sha}`;

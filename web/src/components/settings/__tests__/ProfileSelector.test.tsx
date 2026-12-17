@@ -20,8 +20,8 @@ beforeEach(() => {
     { name: "default", is_default: true },
     { name: "work", is_default: false },
   ]);
-  vi.mocked(createProfile).mockResolvedValue(true);
-  vi.mocked(renameProfile).mockResolvedValue(true);
+  vi.mocked(createProfile).mockResolvedValue({ ok: true });
+  vi.mocked(renameProfile).mockResolvedValue({ ok: true });
   vi.mocked(deleteProfile).mockResolvedValue(true);
 });
 
@@ -54,6 +54,13 @@ describe("ProfileSelector create", () => {
     expect(createProfile).not.toHaveBeenCalled();
     submit("  work-2  ");
     await waitFor(() => expect(createProfile).toHaveBeenCalledWith("work-2"));
+  });
+
+  it("surfaces a create failure", async () => {
+    vi.mocked(createProfile).mockResolvedValueOnce({ ok: false, status: 400 });
+    const { container, submit } = await openPanel("+ New");
+    submit("duplicate");
+    await waitFor(() => expect(container.textContent).toContain("Failed to create profile"));
   });
 });
 

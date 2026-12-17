@@ -183,12 +183,12 @@ const requestCases: RequestCase[] = [
     () => api.markVolumeIgnoresGlobsAcknowledged(),
     { result: true },
   ],
-  ["POST /api/profiles", () => api.createProfile("work"), { body: { name: "work" }, result: true }],
+  ["POST /api/profiles", () => api.createProfile("work"), { body: { name: "work" }, result: { ok: true } }],
   ["DELETE /api/profiles/my%20work", () => api.deleteProfile("my work"), { result: true }],
   [
     "PATCH /api/profiles/old/rename",
     () => api.renameProfile("old", "new"),
-    { body: { new_name: "new" }, result: true },
+    { body: { new_name: "new" }, result: { ok: true } },
   ],
   ["PATCH /api/default-profile", () => api.setDefaultProfile("work"), { body: { name: "work" }, result: true }],
   [

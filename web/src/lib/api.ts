@@ -1676,12 +1676,22 @@ export async function markVolumeIgnoresGlobsAcknowledged(): Promise<boolean> {
 
 // --- Profile management ---
 
-export async function createProfile(name: string): Promise<boolean> {
+/** A Profile Create or rename: taken, or why not, as the Daemon said it (trimmed), its bare status, or no answer. */
+export type ProfileWrite = { ok: true } | { ok: false; message?: string; status?: number };
+
+async function profileWrite(url: string, init: RequestInit): Promise<ProfileWrite> {
   try {
-    return await fetchOk("/api/profiles", jsonInit("POST", { name }));
+    const reply = await send(url, init);
+    if (reply.ok) return { ok: true };
+    const message = stringField(reply.payload, "message")?.trim().slice(0, 200);
+    return { ok: false, message: message || undefined, status: reply.status };
   } catch {
-    return false;
+    return { ok: false };
   }
+}
+
+export function createProfile(name: string): Promise<ProfileWrite> {
+  return profileWrite("/api/profiles", jsonInit("POST", { name }));
 }
 
 export async function deleteProfile(name: string): Promise<boolean> {
@@ -1692,12 +1702,8 @@ export async function deleteProfile(name: string): Promise<boolean> {
   }
 }
 
-export async function renameProfile(name: string, newName: string): Promise<boolean> {
-  try {
-    return await fetchOk(`/api/profiles/${encodeURIComponent(name)}/rename`, jsonInit("PATCH", { new_name: newName }));
-  } catch {
-    return false;
-  }
+export function renameProfile(name: string, newName: string): Promise<ProfileWrite> {
+  return profileWrite(`/api/profiles/${encodeURIComponent(name)}/rename`, jsonInit("PATCH", { new_name: newName }));
 }
 
 export function setDefaultProfile(name: string): Promise<boolean> {

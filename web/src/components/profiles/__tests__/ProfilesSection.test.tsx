@@ -389,6 +389,29 @@ describe("ProfilesSection", () => {
     },
   );
 
+  it("takes no description edits while a rename waits, and takes them again when the rename fails", async () => {
+    let release: () => void = () => {};
+    const sent = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    patchWith(() => sent.then(() => jsonResponse({ ok: true })));
+    const others = fetchSpy.getMockImplementation()!;
+    fetchSpy.mockImplementation((input, init) =>
+      String(input) === "/api/profiles/work/rename"
+        ? Promise.resolve(jsonResponse({ error: "exists" }, 409))
+        : others(input, init),
+    );
+    const api = await mountAndSelectWork();
+    fireEvent.change(description(api), { target: { value: "client repos" } });
+    await expectBody("/api/profiles/work/settings", "PATCH", { description: "client repos" });
+    renameTo(api, "clients");
+    await waitFor(() => expect(description(api).disabled, "locked while the rename waits").toBe(true));
+    release();
+    await waitFor(() => api.getByText("Couldn't rename work (409)."));
+    expect(description(api).disabled).toBe(false);
+    expect(description(api).value).toBe("client repos");
+  });
+
   it("keeps a description refused after a history move showed another Profile, with Try again on return", async () => {
     let commitFirst: () => void = () => {};
     let refuse: () => void = () => {};
@@ -680,84 +703,129 @@ describe("ProfilesSection", () => {
     expect(api.getByRole("button", { name: "Rename qa" }), "qa stays selected").toBeTruthy();
   });
 
-  // Holds each named Create, and the rename of work, until the row answers it.
-  function holdNameRequests() {
-    const answer = new Map<string, (ok: boolean) => void>();
-    const others = fetchSpy.getMockImplementation()!;
-    fetchSpy.mockImplementation((input, init) => {
-      const url = String(input);
-      const key =
-        url === "/api/profiles" && init?.method === "POST"
-          ? (JSON.parse(init.body as string) as { name: string }).name
-          : url === "/api/profiles/work/rename" && init?.method === "PATCH"
-            ? "rename"
-            : null;
-      if (key === null) return others(input, init);
-      return new Promise((resolve) =>
-        answer.set(key, (ok) => resolve(ok ? jsonResponse({ ok: true }) : jsonResponse({ error: "boom" }, 500))),
-      );
-    });
-    return (key: string, ok: boolean) => act(async () => answer.get(key)!(ok));
-  }
-  const createNamed = async (api: Awaited<ReturnType<typeof mountAndSelectWork>>, name: string) => {
-    fireEvent.change(api.getByLabelText("New Profile name"), { target: { value: name } });
-    fireEvent.click(api.getByRole("button", { name: "Create" }));
-    await waitFor(() =>
-      expect(calls("/api/profiles", "POST").map(([, init]) => JSON.parse(init!.body as string).name)).toContain(name),
-    );
-  };
-
-  it("shows a rename's failure once a newer Create has succeeded", async () => {
-    const answer = holdNameRequests();
+  // One Create or rename at a time: while one is out, its submit, New Profile and Rename wait; Cancel still closes.
+  it.each([
+    { kind: "Create", url: "/api/profiles", method: "POST", busy: "Creating…" },
+    { kind: "rename", url: "/api/profiles/work/rename", method: "PATCH", busy: "Renaming…" },
+  ])("takes one $kind at a time, opening no other name form while it is out", async ({ kind, url, method, busy }) => {
+    const request = hold(url, method);
     const api = await mountAndSelectWork();
-    fireEvent.click(api.getByRole("button", { name: "Rename work" }));
-    const input = api.getByLabelText("Profile name");
-    fireEvent.change(input, { target: { value: "clients" } });
-    fireEvent.keyDown(input, { key: "Enter" });
-    await expectBody("/api/profiles/work/rename", "PATCH", { new_name: "clients" });
-    fireEvent.click(api.getByRole("button", { name: "New Profile" }));
-    await createNamed(api, "beta");
-    profileList = [...TWO_PROFILES, { name: "beta", is_default: false, description: "" }];
-    await answer("beta", true);
-    await waitFor(() => expect(api.queryByLabelText("New Profile name")).toBeNull());
-    await answer("rename", false);
-    await waitFor(() => api.getByText("Couldn't rename work."));
-  });
-
-  // Which way an older failure goes while the newer one is out is pinned in lateFailure.test.ts; this row shows a
-  // parked one reaching the banner once the newer Create closes its form.
-  it("shows an older Create's failure once the newer Create still out succeeds", async () => {
-    const answer = holdNameRequests();
-    const api = await mountAndSelectWork();
-    fireEvent.click(api.getByRole("button", { name: "New Profile" }));
-    await createNamed(api, "clients");
-    await createNamed(api, "beta");
-    await answer("clients", false);
-    expect(api.getByLabelText("New Profile name")).toBeTruthy();
-    profileList = [...TWO_PROFILES, { name: "beta", is_default: false, description: "" }];
-    await answer("beta", true);
-    await waitFor(() => api.getByText("Couldn't create clients."));
+    if (kind === "Create") {
+      fireEvent.click(api.getByRole("button", { name: "New Profile" }));
+      fireEvent.change(api.getByLabelText("New Profile name"), { target: { value: "clients" } });
+      fireEvent.keyDown(api.getByLabelText("New Profile name"), { key: "Enter" });
+    } else renameTo(api, "clients");
+    await expectBody(url, method);
+    const submit = api.getByRole("button", { name: busy });
+    expect(submit).toHaveProperty("disabled", true);
+    expect(submit.getAttribute("aria-busy")).toBe("true");
+    fireEvent.keyDown(api.getByLabelText(kind === "Create" ? "New Profile name" : "Profile name"), { key: "Enter" });
+    fireEvent.click(api.getByRole("button", { name: "Cancel" }));
+    expect(api.queryByRole("button", { name: busy })).toBeNull();
+    for (const name of ["New Profile", "Rename work"]) {
+      expect(api.getByRole("button", { name })).toHaveProperty("disabled", true);
+      fireEvent.click(api.getByRole("button", { name }));
+    }
     expect(api.queryByLabelText("New Profile name")).toBeNull();
+    expect(api.queryByLabelText("Profile name")).toBeNull();
+    expect(calls(url, method)).toHaveLength(1);
+    profileList =
+      kind === "Create"
+        ? [...TWO_PROFILES, { name: "clients", is_default: false, description: "" }]
+        : [TWO_PROFILES[0], { name: "clients", is_default: false, description: "" }];
+    await act(async () => request.release());
+    await waitFor(() => expect(api.getByRole("button", { name: "New Profile" })).toHaveProperty("disabled", false));
   });
 
-  it("closes the form when a Create sent twice while it is out succeeds", async () => {
-    let created: () => void = () => {};
+  // The name is checked before anything is sent: the Daemon's own rules, and a name the list already has in any case.
+  it.each([
+    ["Create", "   ", "Name is required"],
+    ["Create", "two words", "Only letters, digits, hyphens, and underscores"],
+    ["Create", "a".repeat(65), "At most 64 characters"],
+    ["Create", "all", "'all' is reserved"],
+    ["Create", "ALL", "'all' is reserved"],
+    ["Create", "work", "A Profile named work already exists"],
+    ["Create", "Work", "A Profile named work already exists"],
+    ["rename", "Main", "A Profile named main already exists"],
+  ])("refuses a %s to %j before sending it", async (kind, name, message) => {
+    const api = await mountAndSelectWork();
+    if (kind === "Create") {
+      fireEvent.click(api.getByRole("button", { name: "New Profile" }));
+      fireEvent.change(api.getByLabelText("New Profile name"), { target: { value: name } });
+      fireEvent.keyDown(api.getByLabelText("New Profile name"), { key: "Enter" });
+    } else renameTo(api, name);
+    await waitFor(() => api.getByText(message));
+    expect(calls("/api/profiles", "POST")).toHaveLength(0);
+    expect(calls("/api/profiles/work/rename", "PATCH")).toHaveLength(0);
+  });
+
+  it.each([
+    ["only changes its case", "Work", true],
+    ["keeps its name", "work", false],
+  ])("handles a rename that %s", async (_label, name, sent) => {
+    const api = await mountAndSelectWork();
+    renameTo(api, name);
+    if (sent) await expectBody("/api/profiles/work/rename", "PATCH", { new_name: name });
+    else await waitFor(() => expect(api.queryByLabelText("Profile name")).toBeNull());
+    expect(calls("/api/profiles/work/rename", "PATCH")).toHaveLength(sent ? 1 : 0);
+    expect(api.queryByText(/already exists/)).toBeNull();
+  });
+
+  it("clears a failed Create's reason as soon as it's sent again", async () => {
+    let answer: (response: Response) => void = () => {};
     const others = fetchSpy.getMockImplementation()!;
-    fetchSpy.mockImplementation((input, init) => {
-      if (String(input) !== "/api/profiles" || init?.method !== "POST") return others(input, init);
-      return new Promise((resolve) => (created = () => resolve(jsonResponse({ ok: true }))));
-    });
+    fetchSpy.mockImplementation((input, init) =>
+      String(input) === "/api/profiles" && init?.method === "POST"
+        ? new Promise<Response>((resolve) => (answer = resolve))
+        : others(input, init),
+    );
     const api = await mountAndSelectWork();
     fireEvent.click(api.getByRole("button", { name: "New Profile" }));
-    fireEvent.change(api.getByLabelText("New Profile name"), { target: { value: "clients" } });
+    fireEvent.change(api.getByLabelText("New Profile name"), { target: { value: "beta" } });
+    fireEvent.keyDown(api.getByLabelText("New Profile name"), { key: "Enter" });
+    await expectBody("/api/profiles", "POST");
+    await act(async () => answer(jsonResponse({ message: "disk full" }, 400)));
+    await waitFor(() => api.getByText("Couldn't create beta: disk full."));
     fireEvent.click(api.getByRole("button", { name: "Create" }));
-    await expectBody("/api/profiles", "POST", { name: "clients" });
-    fireEvent.click(api.getByRole("button", { name: "Create" }));
-    expect(calls("/api/profiles", "POST")).toHaveLength(1);
-    profileList = [...TWO_PROFILES, { name: "clients", is_default: false, description: "" }];
-    await act(async () => created());
-    await waitFor(() => within(profilesGroup(api)).getByRole("button", { name: "clients" }));
+    await waitFor(() => expect(calls("/api/profiles", "POST")).toHaveLength(2));
+    await waitFor(() => api.getByRole("button", { name: "Creating…" }));
+    expect(api.queryByText(/Couldn't create beta/), "the old reason, while the retry is out").toBeNull();
+    profileList = [...TWO_PROFILES, { name: "beta", is_default: false, description: "" }];
+    await act(async () => answer(jsonResponse({ ok: true })));
     await waitFor(() => expect(api.queryByLabelText("New Profile name")).toBeNull());
+  });
+
+  // Anything the Daemon still refuses says why, as it said it.
+  it.each<[string, () => Response | Promise<Response>, string]>([
+    [
+      "a refusal with a message",
+      () => jsonResponse({ error: "create_failed", message: "Cannot create profile 'beta'" }, 400),
+      ": Cannot create profile 'beta'.",
+    ],
+    [
+      "a busy lifecycle",
+      () => jsonResponse({ error: "lifecycle_busy", message: "Daemon lifecycle is busy" }, 409),
+      ": Daemon lifecycle is busy.",
+    ],
+    ["a 503 with no body", () => new Response("", { status: 503 }), " (503)."],
+    ["a long message, trimmed", () => jsonResponse({ message: "x".repeat(250) }, 400), `: ${"x".repeat(200)}.`],
+    ["no answer", () => Promise.reject(new TypeError("Failed to fetch")), ": the Daemon didn't answer."],
+  ])("shows %s on a failed Create and rename", async (_label, respond, why) => {
+    const others = fetchSpy.getMockImplementation()!;
+    fetchSpy.mockImplementation((input, init) =>
+      (String(input) === "/api/profiles" && init?.method === "POST") ||
+      (String(input) === "/api/profiles/work/rename" && init?.method === "PATCH")
+        ? Promise.resolve().then(respond)
+        : others(input, init),
+    );
+    const api = await mountAndSelectWork();
+    fireEvent.click(api.getByRole("button", { name: "New Profile" }));
+    fireEvent.change(api.getByLabelText("New Profile name"), { target: { value: "beta" } });
+    fireEvent.keyDown(api.getByLabelText("New Profile name"), { key: "Enter" });
+    await waitFor(() => api.getByText(`Couldn't create beta${why}`));
+    fireEvent.click(api.getByRole("button", { name: "Cancel" }));
+    renameTo(api, "beta");
+    await waitFor(() => api.getByText(`Couldn't rename work${why}`));
   });
 
   it("drops the refused text a field opened with once a newer save commits, and resends nothing", async () => {
