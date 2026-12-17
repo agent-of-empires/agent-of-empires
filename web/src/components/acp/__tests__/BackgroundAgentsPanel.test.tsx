@@ -11,6 +11,7 @@ import type {
   WorkflowRun,
 } from "../../../lib/acpTypes";
 import { writeClipboard } from "../../../lib/clipboard";
+import { CLAUDE_PROFILE } from "../../../lib/__tests__/agentProfileFixtures";
 
 vi.mock("../../../lib/clipboard", () => ({ writeClipboard: vi.fn().mockResolvedValue(true) }));
 
@@ -646,6 +647,39 @@ describe("BackgroundAgentsPanel", () => {
       const bare = render(<BackgroundAgentsPanel sessionId="s-1" />);
       expect(bare.container.textContent).toContain("Explore repo");
       expect(bare.container.textContent).toContain("running");
+      subagentsMock.mockReturnValue([]);
+    });
+
+    it("classifies a child's MCP calls with the session's agent profile", () => {
+      const at = "2026-01-01T00:00:00Z";
+      const call: ActivityRow = {
+        id: "r2",
+        kind: "tool_start",
+        text: "",
+        at,
+        tool: {
+          id: "c1",
+          name: "aoe: send",
+          kind: "other",
+          args_preview: "{}",
+          started_at: at,
+          parent_tool_call_id: "msg-1",
+        },
+      };
+      agentsMock.mockReturnValue([]);
+      subagentsMock.mockReturnValue([record({ parent_tool_call_id: "msg-1", title: "Explore repo" })]);
+      activityMock.mockReturnValue([call]);
+      const withProfile = render(<BackgroundAgentsPanel sessionId="s-1" agentProfile={CLAUDE_PROFILE} />);
+      fireEvent.click(withProfile.getByRole("button", { name: /Explore repo/ }));
+      expect(withProfile.container.textContent).toContain("Aoe Send");
+      withProfile.unmount();
+
+      const without = render(<BackgroundAgentsPanel sessionId="s-1" />);
+      fireEvent.click(without.getByRole("button", { name: /Explore repo/ }));
+      expect(without.container.textContent).not.toContain("Aoe Send");
+      expect(without.container.textContent).toContain("aoe: send");
+      without.unmount();
+      activityMock.mockReturnValue([]);
       subagentsMock.mockReturnValue([]);
     });
 

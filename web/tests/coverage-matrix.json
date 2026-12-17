@@ -5181,9 +5181,10 @@
       "id": "acp.tool-cards",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/components/acp/ToolCards.render.test.tsx"],
+      "specs": ["src/components/acp/ToolCards.render.test.tsx", "src/lib/mcpClassify.test.ts"],
       "components": [
         "web/src/components/acp/ToolCards.tsx",
+        "web/src/lib/mcpClassify.ts",
         "web/src/components/ProvenanceBadge.tsx",
         "web/src/components/acp/CoreToolCards.tsx",
         "web/src/components/acp/GroupToolCards.tsx",
