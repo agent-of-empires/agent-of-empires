@@ -7722,7 +7722,7 @@ sandbox = "pane_scoped"
         build();
         let read = |name: &str| fs::read_to_string(store.join(name)).unwrap_or_default();
         assert_eq!(read("settings.json"), "new", "a declared file is refreshed");
-        assert_ne!(read("CLAUDE.md"), "new", "an undeclared file is not");
+        assert_eq!(read("CLAUDE.md"), "first", "an undeclared file is not");
     }
 
     /// A stored command keeps the execution and store owner its tool's own
