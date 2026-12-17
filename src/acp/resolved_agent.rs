@@ -65,7 +65,7 @@ pub struct ResolvedAcpAgent {
     /// spawn instead of falling back to the bundled adapter.
     pub unavailable: Option<String>,
     /// The `profile` of the plugin entry that declares this agent; see
-    /// [`crate::acp::agent_profiles::resolve_session`] for when its execution fields apply.
+    /// `crate::acp::agent_profiles::resolve_session` for when its execution fields apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared_profile: Option<aoe_plugin_api::agent_integration::AgentProfileDeclaration>,
 }
