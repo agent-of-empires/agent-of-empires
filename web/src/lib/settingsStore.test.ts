@@ -183,6 +183,20 @@ describe("settings store", () => {
     expect(pluginList(b)).toEqual(["c"]);
   });
 
+  it("keeps a plugin silenced under one profile when another profile silences the next", async () => {
+    const muted = (ids: string[]) => ({ web: { notify_muted_plugins: ids } });
+    const shown = () => renderHook(() => useProfileSettings("B")).result.current.settings;
+    for (const profile of ["A", "B"]) {
+      vi.mocked(fetchSettings).mockResolvedValueOnce(muted([]));
+      await act(async () => void (await loadSettings(profile)));
+    }
+
+    // B's refetch stays out, so B shows what it has cached.
+    await act(async () => {
+      await saveField("A", "web", "notify_muted_plugins", ["acme.desks"], async () => "committed");
+    });
+    expect(shown()).toEqual(muted(["acme.desks"]));
+  });
   it("does not resend another profile's older unconfirmed edit over a newer global one", async () => {
     const b = await seedPluginProfile("B", ["a", "b", "c"]);
     await seedPluginProfile("A", ["a", "b", "c"]);

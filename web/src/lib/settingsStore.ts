@@ -30,6 +30,10 @@ export const UNCERTAIN_ERROR = `${CONFIRM_ERROR} the save, please check the valu
 export const REJECTED_ERROR = "Failed to save, please try again";
 const PLUGIN_PREFIX = "plugin:";
 
+/** Saved for every profile at once. A list is saved whole, so a stale copy of one would undo other edits. */
+const isGlobal = (section: string, field: string) =>
+  section.startsWith(PLUGIN_PREFIX) || (section === "web" && field === "notify_muted_plugins");
+
 /** Plugin settings live under `plugins.<id>.settings` rather than a section of their own. */
 function readField(settings: Settings, section: string, field: string): unknown {
   if (!section.startsWith(PLUGIN_PREFIX)) return (settings[section] as Settings | undefined)?.[field];
@@ -121,16 +125,16 @@ export function useProfileSettings(profile: string): SettingsView {
 }
 
 /**
- * Plugin values are global, so an edit made under one profile is written into the other cached
- * profiles too. Bumping their `gen` makes a GET already in flight, even a first one with no
+ * An edit of a global value made under one profile is written into the other cached profiles
+ * too. Bumping their `gen` makes a GET already in flight, even a first one with no
  * snapshot to mirror into, retry instead of landing a value that predates the edit, and the
  * edit is laid over any GET that still lands while the save is out. The returned function runs
  * once the save has an outcome: it releases only this edit's mirror and refetches, so a profile
  * returns to the server's value plus whatever other mirrors are still pending.
  */
-function mirrorPluginField(origin: Entry, section: string, field: string, value: unknown): () => void {
+function mirrorGlobalField(origin: Entry, section: string, field: string, value: unknown): () => void {
   const key = `${section}\0${field}`;
-  const global = section.startsWith(PLUGIN_PREFIX);
+  const global = isGlobal(section, field);
   const token = {};
   if (global) {
     for (const other of entries.values()) {
@@ -256,7 +260,7 @@ export async function saveField(
     error: e.unconfirmed.size > 0 ? e.view.error : null,
     settings: base && writeField(base, section, field, value),
   });
-  const settleMirror = mirrorPluginField(e, section, field, value);
+  const settleMirror = mirrorGlobalField(e, section, field, value);
   const mirrorGen = e.mirrorGen.get(key);
   // A newer global edit mirrored in while this send waited its turn owns the field now.
   const request = e.tail.then((): Promise<SaveOutcome> | SaveOutcome =>

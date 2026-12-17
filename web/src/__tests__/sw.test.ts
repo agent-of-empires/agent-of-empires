@@ -200,6 +200,26 @@ describe("service worker notification click with focus-mode windows", () => {
       expect(openWindow).not.toHaveBeenCalled();
     }
   });
+
+  it("opens the plugin page a notification links to, also when the app is open elsewhere", async () => {
+    const { handlers, matchAll, openWindow, showNotification } = loadSw();
+    const url = "https://aoe.test/plugins/acme.desks/desk?link=c-1";
+    const tag = "plugin:acme.desks:c-1";
+    await dispatchPush(handlers, { title: "Ship it?", body: "Two checks are red.", url, tag, session_id: "" });
+    const [, options] = showNotification.mock.calls[0];
+    expect(options.tag).toBe(tag);
+
+    const open = client("/session/s1");
+    matchAll.mockResolvedValue([open]);
+    await click(handlers, options.data.url);
+    expect(open.navigate).toHaveBeenCalledWith(url);
+    expect(open.focus).toHaveBeenCalled();
+    expect(openWindow).not.toHaveBeenCalled();
+
+    matchAll.mockResolvedValue([]);
+    await click(handlers, options.data.url);
+    expect(openWindow).toHaveBeenCalledWith(url);
+  });
 });
 
 describe("service worker offline shell", () => {
