@@ -128,21 +128,6 @@ pub struct WsHandle {
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(200);
 
 impl WsHandle {
-    /// A handle that never yields a frame, for views that only need a live
-    /// connection to exist.
-    #[cfg(test)]
-    pub(crate) fn for_test() -> Self {
-        let (_frame_tx, frame_rx) = mpsc::channel(1);
-        let shutdown = tokio_util::sync::CancellationToken::new();
-        let _drop_guard = shutdown.clone().drop_guard();
-        Self {
-            rx: frame_rx,
-            task: tokio::spawn(std::future::pending()),
-            shutdown,
-            _drop_guard,
-        }
-    }
-
     /// A handle fed by the test, with no socket behind it.
     #[cfg(test)]
     pub(crate) fn for_test_with(rx: mpsc::Receiver<Result<WsMessage, WsError>>) -> Self {

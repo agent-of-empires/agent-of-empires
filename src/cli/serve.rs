@@ -21,7 +21,7 @@ use crate::daemon::status::{
 };
 #[cfg(test)]
 use crate::daemon::status::{
-    command_is_aoe_serve, command_mentions_aoe_executable, daemon_status_with, ps_line_may_be_aoe,
+    command_is_aoe_serve, command_mentions_aoe_executable, daemon_status_with,
     renamed_daemon_child_argv, renamed_daemon_evidence,
 };
 pub(crate) use crate::daemon::status::{daemon_status, DaemonStatus};

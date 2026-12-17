@@ -3342,18 +3342,6 @@ mod tests {
         });
     }
 
-    fn changed() -> FeedPoll {
-        FeedPoll {
-            changed: true,
-            refreshed: false,
-            start: None,
-            started: Vec::new(),
-            error: None,
-            prepare_failed: None,
-            pretrusted: false,
-        }
-    }
-
     #[test]
     fn a_failed_restore_keeps_the_undo_window() {
         let worker = Worker::seeded_for_test("t", Res::Snapshot(Err("boom".into())));
@@ -3493,6 +3481,21 @@ mod tests {
         for (status, body, expected) in cases {
             assert_eq!(start_answer(status, &body), expected, "{body}");
         }
+    }
+
+    #[test]
+    fn a_refused_profile_reads_as_a_changed_list() {
+        let refused = |code| crate::daemon::DaemonClientError::Status {
+            status: reqwest::StatusCode::CONFLICT,
+            code,
+            body: "This Daemon serves profile \"a\"".into(),
+            truncated: false,
+        };
+        assert_eq!(
+            refusal(refused(Some(crate::daemon::ApiErrorCode::ProfileMismatch))),
+            ORIGIN_CHANGED
+        );
+        assert_ne!(refusal(refused(None)), ORIGIN_CHANGED);
     }
 
     #[test]

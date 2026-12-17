@@ -246,7 +246,6 @@ impl DiffView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::dialogs::InfoDialog;
     use crossterm::event::KeyModifiers;
 
     fn key(code: KeyCode) -> KeyEvent {
@@ -255,22 +254,6 @@ mod tests {
 
     fn make_diff_view_no_warning() -> DiffView {
         DiffView::test_default()
-    }
-
-    /// A rendered view, so its modals capture their real hit rects.
-    fn rendered(warning: bool, help: bool) -> DiffView {
-        use ratatui::{backend::TestBackend, Terminal};
-        let mut view = DiffView::test_default();
-        if warning {
-            view.warning_dialog = Some(InfoDialog::new("Warning", "Test warning"));
-        }
-        view.show_help = help;
-        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
-        let theme = crate::tui::styles::Theme::default();
-        terminal
-            .draw(|frame| view.render(frame, frame.area(), &theme))
-            .unwrap();
-        view
     }
 
     fn diff_file(path: &str) -> crate::git::diff::DiffFile {

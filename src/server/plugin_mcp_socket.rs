@@ -310,7 +310,6 @@ mod linux {
         use crate::session::Instance;
         use serde_json::Value;
         use std::os::unix::fs::DirBuilderExt;
-        use std::path::PathBuf;
         use tower::ServiceExt;
 
         const TOKEN: &str = "socket-test-token";

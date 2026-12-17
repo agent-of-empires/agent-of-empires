@@ -861,13 +861,6 @@ mod tests {
         }
     }
 
-    /// The answer to a request, applied and its id noted, as the App does.
-    fn apply_answer(watch: &mut PullWatch, request: PullRequest, answer: PullAnswer) -> Applied {
-        let applied = watch.apply_answer(request, answer.report, answer.outcome_flight);
-        watch.note_flight(answer.flight);
-        applied
-    }
-
     /// Ctrl+E only opens the prompt, so repeating it never cancels; the confirming key cancels
     /// within the prompt's time, and the prompt shows only while it can.
     #[test]
