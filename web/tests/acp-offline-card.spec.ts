@@ -1,7 +1,7 @@
 // #6872 S4: once this view's connection stops retrying while the Daemon still answers, the transcript ends in a
 // card that says so, with Reconnect; the banner strip says the connection is lost only while the card is off screen.
 
-import type { Locator, Route } from "@playwright/test";
+import type { Locator, Page, Route } from "@playwright/test";
 
 import { test, expect } from "./helpers/mockedTest";
 import { agentMessageChunk, mockAcpSession, openStructuredSession, waitForComposerConnected } from "./helpers/acpMock";
@@ -15,16 +15,21 @@ async function userScroll(viewport: Locator, top: number) {
   }, top);
 }
 
-test("a connection that runs out of retries ends the transcript in a card whose Reconnect redials", async ({
-  page,
-}) => {
+// Opens a Session, optionally with a transcript long enough to scroll, and runs its redials out.
+async function runOutOfRetries(page: Page, title: string, long = false) {
   await page.clock.install();
+  const longText = Array.from({ length: 120 }, (_, i) => `transcript line ${i}`).join("\n\n");
   const mock = await mockAcpSession(page, {
-    title: "story-offline",
-    initialEvents: [{ AcpSessionAssigned: { acp_session_id: "acp-story" } }],
+    title,
+    initialEvents: [
+      { AcpSessionAssigned: { acp_session_id: "acp-story" } },
+      ...(long ? [agentMessageChunk(longText)] : []),
+    ],
   });
   await openStructuredSession(page, mock);
   await waitForComposerConnected(page);
+  const viewport = page.getByTestId("acp-viewport");
+  if (long) await waitForInitialPin(viewport, "transcript line 119");
   const card = page.locator('[data-testid="state-card"][data-state="offline"]');
   await expect(card).toHaveCount(0);
 
@@ -34,6 +39,13 @@ test("a connection that runs out of retries ends the transcript in a card whose 
     await page.clock.runFor(31_000);
     await expect(card).toBeVisible({ timeout: 500 });
   }).toPass({ timeout: 30_000 });
+  return { mock, card, viewport };
+}
+
+test("a connection that runs out of retries ends the transcript in a card whose Reconnect redials", async ({
+  page,
+}) => {
+  const { mock, card } = await runOutOfRetries(page, "story-offline");
   await expect(card.getByRole("heading", { name: "Connection lost" })).toBeVisible();
   await expect(page.getByText("Connection lost.", { exact: true }), "the card says it").toHaveCount(0);
   await expect(page.getByRole("button", { name: "Reconnect" })).toHaveCount(1);
@@ -61,24 +73,8 @@ test("a connection that runs out of retries ends the transcript in a card whose 
 });
 
 test("the strip says Connection lost only while the card's Reconnect is scrolled off screen", async ({ page }) => {
-  await page.clock.install();
-  const longText = Array.from({ length: 120 }, (_, i) => `transcript line ${i}`).join("\n\n");
-  const mock = await mockAcpSession(page, {
-    title: "story-offline-scrolled",
-    initialEvents: [{ AcpSessionAssigned: { acp_session_id: "acp-story" } }, agentMessageChunk(longText)],
-  });
-  await openStructuredSession(page, mock);
-  await waitForComposerConnected(page);
-  const viewport = page.getByTestId("acp-viewport");
-  await waitForInitialPin(viewport, "transcript line 119");
-  const card = page.locator('[data-testid="state-card"][data-state="offline"]');
+  const { card, viewport } = await runOutOfRetries(page, "story-offline-scrolled", true);
   const stripLine = page.getByText("Connection lost.", { exact: true });
-
-  mock.dropSocket(true);
-  await expect(async () => {
-    await page.clock.runFor(31_000);
-    await expect(card).toBeVisible({ timeout: 500 });
-  }).toPass({ timeout: 30_000 });
   await expect(card.getByRole("button", { name: "Reconnect" })).toBeInViewport();
   await expect(stripLine).toHaveCount(0);
 

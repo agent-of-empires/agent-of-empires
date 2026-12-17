@@ -73,14 +73,11 @@ describe("StoppedCard", () => {
 });
 
 describe("OfflineCard", () => {
-  it.each([
-    [true, "Connection lost"],
-    [false, "Couldn't connect"],
-  ])("after connecting before (%s) is titled %s, and Reconnect redials", (hasEverOpened, title) => {
+  it("is titled Couldn't connect before the first connection, and Reconnect redials", () => {
     const reconnect = vi.fn();
-    render(<OfflineCard hasEverOpened={hasEverOpened} reconnect={reconnect} />);
+    render(<OfflineCard hasEverOpened={false} reconnect={reconnect} />);
     expect(card().dataset.state).toBe("offline");
-    expect(screen.getByRole("heading", { name: title })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Couldn't connect" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
     expect(reconnect).toHaveBeenCalledTimes(1);
   });

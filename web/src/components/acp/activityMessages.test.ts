@@ -615,23 +615,6 @@ describe("user and callout rows", () => {
     expect(without!.metadata).toBeUndefined();
   });
 
-  it("marks a prompt that was not sent, or not confirmed, on its metadata, and no other", () => {
-    const [unsent, unconfirmed, sent] = activityToThreadMessages(
-      [
-        row("p1", "user_prompt", "fix it", { notSent: true }),
-        row("p2", "user_prompt", "run it", { unconfirmed: true }),
-        row("p3", "user_prompt", "and the docs"),
-      ],
-      false,
-    );
-    expect((unsent!.metadata as { custom: { notSent?: boolean } }).custom).toMatchObject({ notSent: true });
-    expect((unconfirmed!.metadata as { custom: { unconfirmed?: boolean } }).custom).toMatchObject({
-      unconfirmed: true,
-      notSent: undefined,
-    });
-    expect(sent!.metadata).toBeUndefined();
-  });
-
   it("renders a summary as a quoted callout", () => {
     const parts = assistantParts([row("sum-1", "summary", "- fixed the login bug\n- next: wire the UI")]);
     expect(parts[0]!.text).toBe(

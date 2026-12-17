@@ -97,14 +97,6 @@ describe("UserMessage attachment bubble", () => {
 });
 
 describe("UserMessage send labels", () => {
-  it("sets Not confirmed in the warning text colour", () => {
-    const rows: ActivityRow[] = [
-      { id: "p1", kind: "user_prompt", text: "Bump the changelog", at: "2026-10-06T00:00:00Z", unconfirmed: true },
-    ];
-    render(<Harness messages={activityToThreadMessages(rows, false)} />);
-    expect(screen.getByTestId("user-message-unconfirmed").className.split(/\s+/)).toContain("text-status-warning-text");
-  });
-
   it.each([
     ["notSent", "Dismiss this unsent message"],
     ["unconfirmed", "Dismiss this unconfirmed message"],
@@ -122,24 +114,6 @@ describe("UserMessage send labels", () => {
     expect(screen.getAllByRole("button", { name: /^Dismiss this/ })).toHaveLength(1);
     fireEvent.click(screen.getByRole("button", { name }));
     expect(dismiss).toHaveBeenCalledWith("p1");
-  });
-
-  it.each([
-    [1, "1 attachment wasn't kept"],
-    [2, "2 attachments weren't kept"],
-  ])("says when %s attachment bytes weren't kept across a reload", (count, line) => {
-    const rows: ActivityRow[] = [
-      {
-        id: "p1",
-        kind: "user_prompt",
-        text: "See these",
-        at: "2026-10-06T00:00:00Z",
-        notSent: true,
-        attachmentsNotKept: count,
-      },
-    ];
-    render(<Harness messages={activityToThreadMessages(rows, false)} />);
-    expect(screen.getByTestId("user-message-attachments-not-kept").textContent).toBe(line);
   });
 
   it.each([

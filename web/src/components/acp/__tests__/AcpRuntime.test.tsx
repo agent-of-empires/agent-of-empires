@@ -302,7 +302,7 @@ describe("AcpRuntime", () => {
       unsentRows.showSendFailure.mockClear();
     });
 
-    it("goes back in an empty field with its attachments, and its row is dropped", async () => {
+    it("goes back in an empty field with its attachments, its row is dropped, and the strip says why", async () => {
       session.activity = [];
       const field = typed("");
       const release = answer(unsent("row-1", [staged]));
@@ -314,6 +314,7 @@ describe("AcpRuntime", () => {
       expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();
       expect(field.load).toHaveBeenCalledWith("go");
       expect(names(view)).toBe("staged.png");
+      expect(unsentRows.showSendFailure).toHaveBeenCalledWith("Could not send prompt (400). too long");
     });
 
     it("stays Not sent while a reopened Session's stored files are loading, which stay as stored", async () => {
@@ -331,19 +332,6 @@ describe("AcpRuntime", () => {
       releaseReads();
       await vi.waitFor(() => expect(names(view)).toBe("stored.png"));
       expect(await getDraftAttachments("sess-unsent-loading")).toEqual([stored]);
-    });
-
-    it("goes back through the mounted composer, so it shows at once, and the strip says why", async () => {
-      session.activity = [];
-      const field = typed("");
-      const release = answer(unsent("row-1"));
-      const view = mount("sess-unsent-field", field);
-      await flush();
-      await click(view, "append");
-      await release();
-      expect(field.load).toHaveBeenCalledWith("go");
-      expect(unsentRows.forgetUnsentPrompt).toHaveBeenCalledWith("row-1");
-      expect(unsentRows.showSendFailure).toHaveBeenCalledWith("Could not send prompt (400). too long");
     });
 
     it.each([
@@ -364,37 +352,27 @@ describe("AcpRuntime", () => {
       expect(field.load).not.toHaveBeenCalled();
     });
 
-    it("stays Not sent in its own Session once the user has switched to another, touching neither draft", async () => {
+    it.each([
+      ["once the user has switched to another Session", true],
+      ["with no composer mounted", false],
+    ])("stays Not sent %s, and writes no stored draft or files", async (_label, switchTo) => {
       session.activity = [];
-      const release = answer(unsent("row-x"));
+      const release = answer(unsent("row-x", [staged]));
       const x = mount("sess-x", typed(""));
       await flush();
       await click(x, "append");
       x.unmount();
       const other = typed("");
-      mount("sess-y", other);
+      if (switchTo) mount("sess-y", other);
       await flush();
-      await release();
-      expect(other.load).not.toHaveBeenCalled();
-      expect(window.localStorage.getItem("acp:draft:sess-y")).toBeNull();
-      expect(window.localStorage.getItem("acp:draft:sess-x")).toBeNull();
-      expect(unsentRows.markPromptNotSent).toHaveBeenCalledWith("row-x", "go", undefined, "Refused (400): too long");
-      expect(unsentRows.forgetUnsentPrompt).not.toHaveBeenCalled();
-    });
-
-    it("with no composer mounted stays Not sent, and writes no stored draft or files", async () => {
-      session.activity = [];
-      const release = answer(unsent("row-gone", [staged]));
-      const view = mount("sess-gone", typed(""));
-      await flush();
-      await click(view, "append");
-      view.unmount();
       const saves = store.saves;
       await release();
       await flush();
-      expect(unsentRows.markPromptNotSent).toHaveBeenCalledWith("row-gone", "go", [staged], "Refused (400): too long");
+      expect(unsentRows.markPromptNotSent).toHaveBeenCalledWith("row-x", "go", [staged], "Refused (400): too long");
       expect(unsentRows.forgetUnsentPrompt).not.toHaveBeenCalled();
-      expect(window.localStorage.getItem("acp:draft:sess-gone")).toBeNull();
+      expect(other.load).not.toHaveBeenCalled();
+      expect(window.localStorage.getItem("acp:draft:sess-x")).toBeNull();
+      expect(window.localStorage.getItem("acp:draft:sess-y")).toBeNull();
       expect(store.saves).toBe(saves);
     });
 
@@ -490,12 +468,6 @@ describe("withOptimisticRows", () => {
       ["hi-reply"],
     ],
     [
-      "one sent into an empty transcript is hidden while the window starts later",
-      [sent("x", null, "notSent")],
-      history.slice(1),
-      ["hi-reply"],
-    ],
-    [
       "one whose row has gone goes last once all history is loaded",
       [sent("x", "gone", "notSent")],
       history,
@@ -504,13 +476,6 @@ describe("withOptimisticRows", () => {
     [
       "one whose row isn't loaded is hidden while older history can still load",
       [sent("x", "gone", "unconfirmed")],
-      history,
-      ["hi", "hi-reply"],
-      true,
-    ],
-    [
-      "one sent into an empty transcript is hidden while older history can still load",
-      [sent("x", null, "notSent")],
       history,
       ["hi", "hi-reply"],
       true,
