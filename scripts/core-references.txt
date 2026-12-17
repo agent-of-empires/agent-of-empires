@@ -7,7 +7,6 @@
 3 src/plugin/fetch.rs
 2 src/plugin/host_api.rs
 2 src/plugin/install.rs
-2 src/session/deletion.rs
 3 src/session/instance/start.rs
 1 src/session/instance/status.rs
 1 src/status_hooks.rs
