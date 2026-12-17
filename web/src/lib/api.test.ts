@@ -1024,6 +1024,29 @@ it("callPluginWorker keeps the Daemon's reason for a refused or failed call", as
   expect(await api.callPluginWorker("p", "picture", {})).toEqual({ ok: false, message: "timed out" });
 });
 
+it("callPluginWorker gives up on a reply whose body stalls, later than any declared call may run", async () => {
+  const deadline = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+  let reading = () => {};
+  const read = new Promise<void>((resolve) => (reading = resolve));
+  fetchSpy.mockImplementationOnce(async (_url, init) => {
+    const body = new ReadableStream({
+      start: (c) => init?.signal?.addEventListener("abort", () => c.error(init.signal?.reason)),
+      pull: () => reading(),
+    });
+    return new Response(body);
+  });
+  try {
+    const call = api.callPluginWorker("p", "picture", {});
+    await read;
+    deadline.abort();
+    expect(await call).toEqual({ ok: false });
+    expect(timeout.mock.calls[0]![0]).toBeGreaterThan(60_000);
+  } finally {
+    timeout.mockRestore();
+  }
+});
+
 describe("queue Clear receipts", () => {
   const refusal = () => new Response(null, { status: 500, headers: { "AoE-Error-Code": "queue_clear_not_saved" } });
 
