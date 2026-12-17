@@ -1836,16 +1836,27 @@ pub(crate) fn canonical_agent_name(name: &str) -> Option<&'static str> {
 }
 
 /// The native agent `cmd` runs, if its program is named like one. Skips what may stand
-/// before the program: assignments, launchers and their flags.
+/// before the program: assignments, launchers and their options.
 fn launched_agent(cmd: &str) -> Option<&'static str> {
     const LAUNCHERS: &[&str] = &["env", "exec", "command", "nohup", "npx", "bunx"];
     let words = shell_words::split(cmd).ok()?;
-    let mut launcher = false;
-    for word in &words {
+    let mut words = words.iter();
+    let mut launcher = "";
+    while let Some(word) = words.next() {
         let name = std::path::Path::new(word).file_name()?.to_str()?;
         if LAUNCHERS.contains(&name) {
-            launcher = true;
-        } else if !(word.contains('=') || launcher && word.starts_with('-')) {
+            launcher = name;
+        } else if !launcher.is_empty() && word.starts_with('-') {
+            // These take the next word as their value.
+            if matches!(
+                (launcher, word.as_str()),
+                ("env", "-u" | "--unset" | "-C" | "--chdir")
+                    | ("exec", "-a")
+                    | ("npx" | "bunx", "-p" | "--package")
+            ) {
+                words.next();
+            }
+        } else if !word.contains('=') {
             return canonical_agent_name(name);
         }
     }
@@ -1960,6 +1971,7 @@ mod tests {
         assert!(get_agent("omp").is_none());
         assert_eq!(terminal_tool_for_acp_agent("omp"), Some("omp"));
         assert_eq!(terminal_tool_for_acp_agent("not-a-tool"), None);
+        assert_eq!(resolve_tool_name("omp --model claude"), None);
     }
 
     /// The native defaults and user overrides survive a plugin taking `claude` over.
@@ -2773,6 +2785,10 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
             ("/opt/claude/bin/omp", Some("omp")),
             ("HOME='/srv/my claude' omp", Some("omp")),
             ("env -i A=1 npx -y omp --model claude", Some("omp")),
+            ("env -u claude omp", Some("omp")),
+            ("exec -a pi claude", Some("claude")),
+            ("npx -p opencode omp", Some("omp")),
+            ("command -p omp --model claude", Some("omp")),
             (
                 "claude --append-system-prompt 'use opencode'",
                 Some("claude"),
