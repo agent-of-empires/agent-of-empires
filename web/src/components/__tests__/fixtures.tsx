@@ -25,7 +25,6 @@ export function appEscape() {
   const actions: ShortcutActions = {
     onNew: noop,
     onFocusSidebar: noop,
-    onJumpToAttention: noop,
     onNewScratch: noop,
     onDiff: noop,
     onEscape,

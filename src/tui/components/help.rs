@@ -47,9 +47,7 @@ fn shortcuts(strict: bool, live_on_enter: bool) -> Vec<(&'static str, Vec<(Strin
 
     // Action rows are generated from the shared keybinding registry, bucketed
     // by section in table order, so the help labels can never drift from the
-    // actual bindings. `label` formats each chord for the active mode; an
-    // action with no binding in this mode (only NextWaiting, in strict) falls
-    // back to its non-strict label so it stays discoverable.
+    // actual bindings. `label` formats each chord for the active mode.
     let mut actions: Vec<(String, String)> = Vec::new();
     let mut attention: Vec<(String, String)> = Vec::new();
     let mut views: Vec<(String, String)> = Vec::new();
@@ -63,10 +61,7 @@ fn shortcuts(strict: bool, live_on_enter: bool) -> Vec<(&'static str, Vec<(Strin
         if b.id == bindings::ActionId::ToggleUnread && !crate::session::unread_enabled() {
             continue;
         }
-        let mut label = bindings::label(b.id, strict);
-        if label.is_empty() {
-            label = bindings::label(b.id, false);
-        }
+        let label = bindings::label(b.id, strict);
         if label.is_empty() {
             continue;
         }
@@ -449,9 +444,8 @@ mod tests {
 
     #[test]
     fn attention_section_groups_triage_bindings() {
-        // The Attention section bundles snooze/archive/pin/next-waiting
-        // so users see them together instead of scattered across Navigation
-        // and Actions.
+        // The Attention section bundles snooze/archive/pin so users see them
+        // together instead of scattered across Navigation and Actions.
         for strict in [false, true] {
             let all = shortcuts(strict, false);
             let attention = all
@@ -459,7 +453,7 @@ mod tests {
                 .find(|(name, _)| name.starts_with("Attention"))
                 .expect("Attention section should exist");
             let (_, keys) = attention;
-            for needle in ["Toggle pin", "Snooze", "Archive", "waiting"] {
+            for needle in ["Toggle pin", "Snooze", "Archive"] {
                 assert!(
                     keys.iter().any(|(_, desc)| desc.contains(needle)),
                     "Attention section should mention {needle} (strict={strict})"
@@ -468,7 +462,7 @@ mod tests {
             // And those should no longer live in Actions or Navigation.
             for other_section in ["Navigation", "Actions", "Actions (strict mode)"] {
                 if let Some((_, other)) = all.iter().find(|(n, _)| *n == other_section) {
-                    for needle in ["Toggle pin", "Snooze", "Archive", "waiting"] {
+                    for needle in ["Toggle pin", "Snooze", "Archive"] {
                         assert!(
                             !other.iter().any(|(_, desc)| desc.contains(needle)),
                             "{other_section} should not still contain {needle} \

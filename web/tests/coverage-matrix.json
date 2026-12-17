@@ -1306,7 +1306,7 @@
         "web/src/components/command-palette/CommandPalette.tsx",
         "web/src/hooks/app/useSidebarModel.ts"
       ],
-      "notes": "The view menu, attention shortcut and palette cheat codes post their registry names to /api/telemetry/feature-use."
+      "notes": "The view menu and palette cheat codes post their registry names to /api/telemetry/feature-use."
     },
     {
       "id": "settings.theme-persistence-passphrase",
@@ -1819,12 +1819,10 @@
       "specs": [
         "src/components/__tests__/SidebarGroupHeader.test.tsx",
         "src/lib/__tests__/sidebarSort.test.ts",
-        "src/hooks/__tests__/useCommandActions.test.tsx",
-        "src/lib/__tests__/shortcuts.test.ts",
-        "src/hooks/__tests__/useAttentionJump.test.tsx"
+        "src/hooks/useNeedsYouCount.test.tsx"
       ],
       "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/components/sidebar/RowBadges.tsx"],
-      "notes": "Header counts, the Needs you filter and jump-to-next count a session waiting, in error, urgent, plugin-flagged, or, while the unread indicator is on, finished and unseen."
+      "notes": "Header counts and the Needs you filter count a session waiting, in error, urgent, plugin-flagged, or, while the unread indicator is on, finished and unseen."
     },
     {
       "id": "sidebar.group-expand",

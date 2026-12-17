@@ -71,7 +71,6 @@ import { SCRATCH_GROUP_ID } from "./hooks/useRepoGroups";
 import { useSidebarModel } from "./hooks/app/useSidebarModel";
 import { PluginUiProvider, usePluginPages, usePluginUiEntries } from "./lib/pluginUiContext";
 import { buildPluginPageActions } from "./lib/pluginPages";
-import { nextAttentionSessionId } from "./lib/sidebarSort";
 import type { SidebarGroup } from "./lib/sidebarGroups";
 import { useProjects } from "./hooks/useProjects";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
@@ -2202,14 +2201,6 @@ function AppContent({
     dispatchFocusTerminal(target);
   }, [activeSessionId, singlePane, fileShown, selectedFile, showPairedTerminal]);
 
-  const { attentionJump } = sidebar;
-
-  const handleJumpToAttention = useCallback(() => {
-    reportFeatureUse("attention_jump");
-    const next = nextAttentionSessionId(attentionJump.orderedIds, attentionJump.attention, activeSessionId);
-    if (next) handleSelectSession(next);
-  }, [attentionJump, activeSessionId, handleSelectSession]);
-
   const handleFocusSidebar = useCallback(() => {
     // Commit the drawer's visible state before moving focus.
     flushSync(() => setSidebarOpen(true));
@@ -2224,7 +2215,6 @@ function AppContent({
       () => ({
         // A focus window has no sidebar and never switches session.
         onNew: focusMode ? noop : handleNewSession,
-        onJumpToAttention: focusMode ? noop : handleJumpToAttention,
         onFocusSidebar: focusMode ? noop : handleFocusSidebar,
         onNewScratch: focusMode ? noop : handleNewScratch,
         onDiff: () => toggleDiff(),
@@ -2291,7 +2281,6 @@ function AppContent({
         toggleTerminalSwitcher,
         handleNewSession,
         handleNewScratch,
-        handleJumpToAttention,
         handleFocusSidebar,
         focusMode,
       ],
@@ -2427,8 +2416,6 @@ function AppContent({
     onNewSession: handleNewSession,
     onNewScratch: handleNewScratch,
     onSelectSession: handleSelectSession,
-    onJumpToAttention: handleJumpToAttention,
-    hasAttentionSession: attentionJump.attention.size > 0,
     onSessionStateAction: handleSessionStateAction,
     onToggleDiff: toggleDiff,
     onOpenSettings: handleOpenSettings,

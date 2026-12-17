@@ -10,7 +10,6 @@ import {
   compareWorkspacesByPluginSort,
   repoGroupPluginSortValue,
   workspacePluginSortValue,
-  nextAttentionSessionId,
   repoGroupHasLiveWorkspace,
   repoGroupLastActivityMs,
   sessionNeedsAttention,
@@ -343,18 +342,6 @@ describe("attention badges and jump", () => {
     expect(workspaceAttentionCount(w)).toBe(2);
     expect(workspaceWaitingCount(w)).toBe(1);
     expect(workspaceAttentionCount(ws1("w"))).toBe(0);
-  });
-
-  it.each<[string[], string | null, string | null]>([
-    [[], "a", null],
-    [["b", "d"], "b", "d"],
-    [["a", "c"], "c", "a"],
-    [["d"], "b", "d"],
-    [["c", "d"], null, "c"],
-    [["c"], "zzz", "c"],
-    [["b"], "b", "b"],
-  ])("nextAttentionSessionId(%o, active=%s) is %s", (attention, active, expected) => {
-    expect(nextAttentionSessionId(["a", "b", "c", "d"], new Set(attention), active)).toBe(expected);
   });
 });
 
