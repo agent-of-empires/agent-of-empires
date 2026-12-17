@@ -79,13 +79,15 @@ pub fn calculate_weighted_scroll(
     visible_height: usize,
 ) -> ScrollLayout {
     let base = calculate_scroll(heights.len(), cursor, visible_height);
-    if visible_height <= 2 || heights.iter().all(|&h| h == 1) {
+    if visible_height <= 1 || heights.iter().all(|&h| h == 1) {
         return base;
     }
     let fit = |offset: usize, budget: usize| {
         let mut used = 0;
         let mut count = 0;
         for &h in &heights[offset..] {
+            // An item taller than the budget fills it, its first lines showing.
+            let h = h.min(budget);
             if used + h > budget {
                 break;
             }
@@ -94,19 +96,23 @@ pub fn calculate_weighted_scroll(
         }
         count.max(1)
     };
+    // Height 2 has no line left for a second indicator; it yields as in `calculate_scroll`.
     let mut offset = base.scroll_offset;
     loop {
         let above = usize::from(offset > 0);
         let mut visible = fit(offset, visible_height - above);
-        if offset + visible < heights.len() {
+        let mut below = offset + visible < heights.len();
+        if below && visible_height - above > 1 {
             visible = fit(offset, visible_height - above - 1);
+        } else if below && visible_height - above <= 1 {
+            below = false;
         }
         if cursor < offset + visible || offset >= cursor {
             return ScrollLayout {
                 scroll_offset: offset,
                 list_visible: visible,
                 has_more_above: offset > 0,
-                has_more_below: offset + visible < heights.len(),
+                has_more_below: below && offset + visible < heights.len(),
             };
         }
         offset += 1;
@@ -125,6 +131,9 @@ mod tests {
             ((vec![1, 3, 1, 1], 0, 5), (0, 2, false, true)),
             ((vec![1, 3, 1, 1], 3, 5), (2, 2, true, false)),
             ((vec![1, 3, 1, 1], 1, 5), (0, 2, false, true)),
+            // Height 2 stays weighted; a tall cursor item fills the budget.
+            ((vec![1, 3, 1], 1, 2), (1, 1, true, false)),
+            ((vec![1, 9, 1], 1, 4), (1, 1, true, true)),
         ];
         for ((heights, cursor, height), want) in cases {
             let s = calculate_weighted_scroll(&heights, cursor, height);
