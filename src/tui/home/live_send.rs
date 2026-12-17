@@ -419,6 +419,17 @@ impl TmuxAction {
     }
 }
 
+fn warn_input_failure(action: &TmuxAction, error: &anyhow::Error, context: &'static str) {
+    let reason = if error.is::<crate::tmux::InputTargetChanged>() {
+        "pane guard refused input"
+    } else if error.is::<crate::session::LifecycleReservationError>() {
+        "input authorization expired"
+    } else {
+        "tmux did not confirm delivery"
+    };
+    tracing::warn!(target: "tui.live_send", action = action.kind(), reason, "{context}");
+}
+
 /// Fold a batch of `WorkerMsg`s into the smallest ordering-preserving sequence of
 /// `TmuxAction`s: consecutive `Send(Literal)` merge into one `send-keys -l`, consecutive
 /// `Send(HexBytes)` into one `send-keys -H`, and a named key, hex run or resize flushes
@@ -2307,10 +2318,9 @@ fn dispatch_batch(
                 if input_pane.is_some_and(|pane| input_target_lost(session, pane)) {
                     return ResizeDispatchResult::TargetLost;
                 }
-                tracing::warn!(
-                    target: "tui.live_send",
-                    error = %err,
-                    action = action.kind(),
+                warn_input_failure(
+                    &action,
+                    &err,
                     "live-send dispatch failed; rest of batch dropped",
                 );
                 if actions.any(|action| matches!(action, TmuxAction::Resize { .. })) {
@@ -2449,12 +2459,7 @@ pub(super) fn send_key_oneshot(
                 })
             });
             if let Err(err) = sent {
-                tracing::warn!(
-                    target: "tui.live_send",
-                    error = %err,
-                    action = action.kind(),
-                    "passive-preview wheel forward fork failed; notch dropped",
-                );
+                warn_input_failure(&action, &err, "passive-preview input failed; notch dropped");
             }
         });
     if spawned.is_err() {
@@ -2586,6 +2591,23 @@ fn mod_prefix(ctrl: bool, alt: bool, shift: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_warning_omits_terminal_text_and_subprocess_diagnostics() {
+        let diagnostic =
+            anyhow::anyhow!("terminal input was not acknowledged: synthetic-output-marker");
+        let log = crate::server::test_support::capture_log(|| {
+            warn_input_failure(
+                &TmuxAction::Literal("synthetic-input-marker".into()),
+                &diagnostic,
+                "live-send dispatch failed",
+            );
+        });
+        assert!(log.contains("live-send dispatch failed"), "{log}");
+        assert!(log.contains("literal"), "{log}");
+        assert!(!log.contains("synthetic-input-marker"), "{log}");
+        assert!(!log.contains("synthetic-output-marker"), "{log}");
+    }
 
     #[test]
     #[serial_test::serial]
