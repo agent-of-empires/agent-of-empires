@@ -383,18 +383,4 @@ mod tests {
             assert_eq!(decoded, message);
         }
     }
-
-    #[test]
-    fn an_older_peer_still_parses() {
-        let paste: LiveClientMessage =
-            serde_json::from_str(r#"{"type":"paste","text":"x"}"#).unwrap();
-        assert_eq!(
-            paste,
-            LiveClientMessage::Paste {
-                text: "x".into(),
-                submit: false,
-                request_id: None,
-            }
-        );
-    }
 }

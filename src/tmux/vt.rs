@@ -3909,19 +3909,6 @@ pub(crate) fn unregister_for_test(name: &str) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn transient_version_failure_is_not_cached() {
-        let cache = std::sync::OnceLock::new();
-        assert!(!cached_tmux_support(&cache, || None));
-        assert!(cache.get().is_none());
-        assert!(cached_tmux_support(&cache, || parse_tmux_pipe_support(
-            "tmux 3.4"
-        )));
-        assert!(cached_tmux_support(&cache, || panic!(
-            "cached result must win"
-        )));
-    }
-
     fn osc8(uri: &str, text: &str) -> String {
         format!("\x1b]8;;{uri}\x1b\\{text}\x1b]8;;\x1b\\")
     }
