@@ -308,7 +308,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 Ok(guard) => guard,
                 Err(()) => return Err(self.cancelled_spawn(&lease).await),
             };
-        let (mut config, context_reset, mcp_notices, spawn_mode) = match await_resume_to_completion(
+        let (mut config, context_reset, mcp_notices, execution) = match await_resume_to_completion(
             reservation.cancellation(),
             self.spawn_config(&req, lease.epoch()),
         )
@@ -496,13 +496,23 @@ impl<S: BroadcastSink> Supervisor<S> {
         let kind = WorkerKind::Runner {
             spawn_config: Box::new(config),
         };
+        // An explicit persisted mode wins over the yolo bool.
+        let spawn_mode = req.acp_mode_id.clone().or_else(|| {
+            req.yolo_mode
+                .then(|| execution.yolo_mode_id.clone())
+                .flatten()
+        });
+        let pinned = super::Classified {
+            agent: req.agent.clone(),
+            execution,
+        };
         let client = self
             .install_worker(
                 session_id,
                 reservation,
                 client,
                 inbound,
-                (identity, context_reset, container),
+                (identity, context_reset, container, pinned),
                 kind,
             )
             .await?;
@@ -556,7 +566,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             SpawnConfig,
             Option<PendingContextReset>,
             Vec<Event>,
-            Option<String>,
+            crate::acp::agent_profiles::Execution,
         ),
         SupervisorError,
     > {
@@ -582,20 +592,14 @@ impl<S: BroadcastSink> Supervisor<S> {
             apply_agent_command_override(&req.agent, spec_from_registry, ovr, &mut spec)?;
         }
         let proxy = req.proxy.clone().or(registry_proxy);
-        // Resolved before the worker is installed, so a queued first prompt runs in this mode.
-        let spawn_mode = req.acp_mode_id.clone().or_else(|| {
-            req.yolo_mode
-                .then(|| {
-                    crate::acp::agent_profiles::resolve_session(
-                        &registry,
-                        &resolved_cfg.session,
-                        &req.agent,
-                    )
-                    .execution
-                    .yolo_mode_id
-                })
-                .flatten()
-        });
+        // Resolved here, before the worker is installed, so no await sits between the install
+        // and `set_mode`, and pinned on the worker for its prompts.
+        let execution = crate::acp::agent_profiles::resolve_session(
+            &registry,
+            &resolved_cfg.session,
+            &req.agent,
+        )
+        .execution;
         let wrapper_substitution = wrapper_substitution_for(
             &registry,
             &req.tool,
@@ -793,7 +797,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             },
             context_reset,
             mcp_notices,
-            spawn_mode,
+            execution,
         ))
     }
 
@@ -809,10 +813,11 @@ impl<S: BroadcastSink> Supervisor<S> {
             Option<RunnerIdentity>,
             Option<PendingContextReset>,
             Option<String>,
+            super::Classified,
         ),
         kind: WorkerKind,
     ) -> Result<Arc<AcpClient>, SupervisorError> {
-        let (identity, context_reset, container) = installation;
+        let (identity, context_reset, container, pinned) = installation;
         let lease = reservation.lease().clone();
         let mut workers = self.workers.lock().await;
         if worker_registry::stop_requested(session_id) {
@@ -893,6 +898,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 launch_epoch: lease.epoch(),
                 lease,
                 container,
+                pinned: Some(pinned),
             },
         );
         drop(workers);
@@ -1097,6 +1103,13 @@ impl<S: BroadcastSink> Supervisor<S> {
             return Err(SupervisorError::AgentNotAllowed(agent_key));
         }
 
+        let pinned = super::SessionAgent::Worker(agent_key.clone())
+            .classify(
+                record.source_profile.as_deref().unwrap_or_default(),
+                &record.cwd,
+            )
+            .await;
+
         let Some(stored_acp_session_id) = record.stored_acp_session_id.clone() else {
             return Err(SupervisorError::Acp(AcpError::Spawn(
                 "runner registry has no stored_acp_session_id; need fresh spawn".into(),
@@ -1214,7 +1227,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             reservation,
             client,
             inbound,
-            (Some(identity), context_reset, container),
+            (Some(identity), context_reset, container, pinned),
             WorkerKind::Attached,
         )
         .await?;
@@ -2492,7 +2505,8 @@ time.sleep(60)
         assert_eq!(exported(&config), Some(recorded));
     }
 
-    /// The spawn mode comes back with the config, before any worker is installed.
+    /// The execution the worker is pinned with comes back with the config, before any worker
+    /// is installed.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_featured_plugin_agent_spawns_in_its_declared_yolo_mode() {
@@ -2519,12 +2533,8 @@ time.sleep(60)
         let supervisor = Supervisor::new(VecSink::new());
         let mut request = spawn_request("featured-yolo");
         request.agent = "zeta".into();
-        request.yolo_mode = true;
-        let (.., mode) = supervisor.spawn_config(&request, 1).await.unwrap();
-        assert_eq!(mode.as_deref(), Some("zeta-yolo"));
-        request.acp_mode_id = Some("plan".into());
-        let (.., mode) = supervisor.spawn_config(&request, 1).await.unwrap();
-        assert_eq!(mode.as_deref(), Some("plan"));
+        let (.., execution) = supervisor.spawn_config(&request, 1).await.unwrap();
+        assert_eq!(execution.yolo_mode_id.as_deref(), Some("zeta-yolo"));
     }
 
     /// A supervisor built before a plugin changes still launches against the plugin as it is

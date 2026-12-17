@@ -116,6 +116,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 launch_epoch: lease.epoch(),
                 lease: lease.clone(),
                 container: None,
+                pinned: None,
             },
         );
         drop(workers);
@@ -428,6 +429,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 launch_epoch: lease.epoch(),
                 lease: lease.clone(),
                 container,
+                pinned: None,
             },
         );
         lease

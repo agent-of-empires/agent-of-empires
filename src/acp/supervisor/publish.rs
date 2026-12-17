@@ -322,6 +322,9 @@ impl<S: BroadcastSink> Supervisor<S> {
         text: &str,
     ) -> crate::acp::agent_profiles::Execution {
         use crate::acp::agent_profiles::resolve;
+        if let Some(pinned) = self.pinned(session_id).await {
+            return pinned.execution;
+        }
         let Some((agent_key, source_profile, cwd)) = self.worker_agent(session_id).await else {
             return resolve("claude").execution.clone();
         };
@@ -357,6 +360,25 @@ impl<S: BroadcastSink> Supervisor<S> {
             .ok()
             .flatten()
             .map(|record| (record.agent_key, record.source_profile, record.cwd))
+    }
+
+    /// The agent and execution the session's installed worker was pinned with.
+    pub(crate) async fn pinned(&self, session_id: &str) -> Option<super::Classified> {
+        self.workers.lock().await.get(session_id)?.pinned.clone()
+    }
+
+    /// The pinned executions of every installed worker, by session id.
+    pub(crate) async fn pinned_executions(
+        &self,
+    ) -> std::collections::HashMap<String, crate::acp::agent_profiles::Execution> {
+        self.workers
+            .lock()
+            .await
+            .iter()
+            .filter_map(|(id, handle)| {
+                Some((id.clone(), handle.pinned.as_ref()?.execution.clone()))
+            })
+            .collect()
     }
 
     /// The session's worker agent key; see [`Self::worker_agent`].
@@ -773,6 +795,25 @@ mod tests {
             matches!(&frames[0].2, Event::Stopped { reason, .. } if reason == "inferred_prompt_complete")
         );
         assert!(!sup.publish_stopped_if_seq("s-1", "inferred_prompt_complete", 7));
+    }
+
+    /// A plugin change after spawn does not reach a live worker's prompts.
+    #[tokio::test]
+    async fn a_live_worker_keeps_the_execution_it_was_pinned_with() {
+        let sup = Supervisor::new(VecSink::new());
+        sup.test_insert_worker("s-pinned").await;
+        let mut execution = crate::acp::agent_profiles::resolve("claude")
+            .execution
+            .clone();
+        execution.clear_aliases = vec!["/reset".into()];
+        sup.workers.lock().await.get_mut("s-pinned").unwrap().pinned =
+            Some(super::super::Classified {
+                agent: "claude".into(),
+                execution,
+            });
+        // No plugin declares `/reset` any more; the worker still resets on it.
+        let executed = sup.execution_for_session("s-pinned", "/reset").await;
+        assert!(executed.drives_reset("/reset") && !executed.is_clear_command("/clear"));
     }
 
     #[tokio::test]
