@@ -65,6 +65,37 @@ describe("TerminalComposeSheet", () => {
     expect(renderSheet("deliver").text.value).toBe("");
   });
 
+  it.each([false, true])("keeps receipt state across minimize (newer identical draft: %s)", async (newer) => {
+    const key = "receipt-minimized";
+    let acknowledge!: (result: "delivered") => void;
+    const onSubmit = vi.fn(() => new Promise<"delivered">((resolve) => (acknowledge = resolve)));
+    const onClose = vi.fn();
+    const sheet = (open: boolean) => (
+      <TerminalComposeSheet
+        open={open}
+        readOnly={false}
+        draftKey={key}
+        title="api"
+        bottomInset={0}
+        onSubmit={onSubmit}
+        notSentReason=""
+        canSend
+        onClose={onClose}
+      />
+    );
+    const { rerender } = render(sheet(true));
+    fireEvent.input(screen.getByLabelText("Message"), { target: { value: "same text" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    rerender(sheet(false));
+    if (newer) setComposeDraft(key, "same text");
+    rerender(sheet(true));
+    expect(screen.getByRole("button", { name: "Sending…" })).toHaveProperty("disabled", true);
+    await act(async () => acknowledge("delivered"));
+    expect(getComposeDraft(key)).toBe(newer ? "same text" : "");
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps the draft per terminal and drops the keyboard across minimize, a swipe down, backdrop, and Escape", () => {
     const sheet = renderSheet("keep-a");
     const typingAtClose: boolean[] = [];

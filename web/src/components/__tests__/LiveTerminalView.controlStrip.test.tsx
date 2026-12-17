@@ -292,6 +292,13 @@ describe("LiveTerminalView control strip", () => {
     expect(status()).toBe("Not sent: this Session is archived.");
   });
 
+  it("reports rejected keys while an open redial is still waiting for ownership", async () => {
+    Object.assign(live.state, { connected: true, ownerKnown: false });
+    await mount();
+    typeBlocked();
+    expect(status()).toBe("Not sent: still connecting.");
+  });
+
   it("reports rejected keys only before the reconnect banner appears", async () => {
     const { rerender } = await mount();
     vi.useFakeTimers();

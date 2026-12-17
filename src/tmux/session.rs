@@ -2220,18 +2220,8 @@ impl Session {
     ) -> Result<()> {
         let (target, mut condition) = Self::input_scope(receipt)?;
         let target_word = InputPane::word(&target);
-        let mut effect = String::new();
-        if verb == "send-keys" {
-            let mode = "#{||:#{==:#{pane_in_mode},0},#{==:#{pane_mode},copy-mode}}";
-            let exclusive = format!("#{{&&:{mode},#{{==:#{{synchronize-panes}},0}}}}");
-            condition = format!("#{{&&:{condition},{exclusive}}}");
-            // Leave copy mode in the same guarded command queue as the input.
-            let quit = InputPane::quoted(&format!("copy-mode -q -t {target_word}"));
-            effect.push_str(&format!(
-                "if-shell -t {target_word} -F '#{{==:#{{pane_mode}},copy-mode}}' {quit} ; "
-            ));
-        }
-        effect.push_str(&format!("{verb} -t {target_word}"));
+        let refused = "display-message -p aoe-input-refused";
+        let mut effect = format!("{verb} -t {target_word}");
         for arg in args {
             effect.push(' ');
             effect.push_str(&InputPane::word(arg));
@@ -2247,6 +2237,23 @@ impl Session {
                 "#{{&&:{condition},#{{==:#{{pane_current_command}},{}}}}}",
                 Self::tmux_format_literal(&pane.foreground_command)
             );
+        }
+        condition = format!("#{{&&:{condition},#{{==:#{{pane_input_off}},0}}}}");
+        if verb == "send-keys" {
+            let exclusive = format!("#{{&&:{condition},#{{==:#{{synchronize-panes}},0}}}}");
+            let mode = "#{||:#{==:#{pane_in_mode},0},#{==:#{pane_mode},copy-mode}}";
+            condition = format!("#{{&&:{exclusive},{mode}}}");
+            let post_mode = format!("#{{&&:{exclusive},#{{==:#{{pane_in_mode}},0}}}}");
+            let quit = InputPane::quoted(&format!("copy-mode -q -t {target_word}"));
+            // `after-copy-mode` hooks can change the target or synchronization.
+            effect = format!(
+                "if-shell -t {target_word} -F '#{{==:#{{pane_mode}},copy-mode}}' {quit} ; if-shell -t {target_word} -F {} {} {}",
+                InputPane::quoted(&post_mode),
+                InputPane::quoted(&effect),
+                InputPane::quoted(refused)
+            );
+        }
+        if let Some(pane) = foreground {
             // Recheck the receipt in tmux's command queue after the foreground shell probe.
             let guarded_effect = format!(
                 "if-shell -t {} -F {} {}",
@@ -2262,13 +2269,7 @@ impl Session {
         }
         let mut command = crate::tmux::tmux_query_command_for_socket(&receipt.server.socket);
         command.args([
-            "if-shell",
-            "-t",
-            &target,
-            "-F",
-            &condition,
-            &effect,
-            "display-message -p aoe-input-refused",
+            "if-shell", "-t", &target, "-F", &condition, &effect, refused,
         ]);
         let output = deadline.run(&mut command)?;
         if foreground.is_some() {
@@ -5863,6 +5864,28 @@ mod tests {
                 .unwrap_err()
                 .is::<InputTargetChanged>()
         );
+        command(&["set-window-option", "-t", &pane, "synchronize-panes", "off"])?;
+        command(&["select-pane", "-d", "-t", &pane])?;
+        assert!(InputPane::Observed(&receipt)
+            .paste("disabled-paste")
+            .unwrap_err()
+            .is::<InputTargetChanged>());
+        assert!(
+            Session::send_observed_input_bytes(&receipt, b"disabled-key", || {})
+                .unwrap_err()
+                .is::<InputTargetChanged>()
+        );
+        command(&["select-pane", "-e", "-t", &pane])?;
+        let hook = format!("set-window-option -t {pane} synchronize-panes on");
+        command(&["copy-mode", "-t", &pane])?;
+        let sid = &receipt.identity.session_id;
+        command(&["set-hook", "-t", sid, "after-copy-mode", &hook])?;
+        assert!(
+            Session::send_observed_input_bytes(&receipt, b"hook-would-broadcast", || {})
+                .unwrap_err()
+                .is::<InputTargetChanged>()
+        );
+        command(&["set-hook", "-u", "-t", sid, "after-copy-mode"])?;
         command(&["set-window-option", "-t", &pane, "synchronize-panes", "off"])?;
         command(&["copy-mode", "-t", &pane])?;
         Session::send_observed_input_bytes(&receipt, b"fresh\r", || {})?;

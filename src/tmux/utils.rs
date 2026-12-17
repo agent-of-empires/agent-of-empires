@@ -652,12 +652,43 @@ pub(crate) fn observe_input_pane(
         anyhow::ensure!(state == PaneProbe::Alive, crate::tmux::InputTargetChanged);
         return Ok(first);
     }
-    let (selected, state, _) = observe_pane_target(
+    let selected = observe_pane_target(
         crate::tmux::tmux_query_command_for_socket(&first.server.socket),
         session_name,
         pane,
         deadline,
-    )?;
+    );
+    let (selected, state, _) = match selected {
+        Err(error) if !error.is::<crate::tmux::InputTargetChanged>() => {
+            let mut list = crate::tmux::tmux_query_command_for_socket(&first.server.socket);
+            list.args([
+                "list-panes",
+                "-s",
+                "-t",
+                &first.identity.session_id,
+                "-F",
+                "#{pane_id}",
+            ]);
+            if let Ok(output) = deadline.run(&mut list) {
+                if output.status.success() {
+                    let ids = String::from_utf8_lossy(&output.stdout);
+                    let valid_id = |id: &str| {
+                        id.strip_prefix('%').is_some_and(|suffix| {
+                            !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+                        })
+                    };
+                    if !ids.is_empty()
+                        && ids.lines().all(valid_id)
+                        && !ids.lines().any(|id| id == pane)
+                    {
+                        return Err(crate::tmux::InputTargetChanged.into());
+                    }
+                }
+            }
+            return Err(error);
+        }
+        other => other?,
+    };
     anyhow::ensure!(
         state == PaneProbe::Alive
             && selected.identity.session_id == first.identity.session_id

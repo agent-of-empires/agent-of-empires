@@ -16,7 +16,8 @@ const encodeControl = (message: LiveClientMessage) => JSON.stringify(message);
 // Mirrors CLOSE_CODE_PTY_DEAD in src/server/pane.rs.
 const CLOSE_CODE_PTY_DEAD = 4001;
 const MAX_PENDING_INPUT_BYTES = 64 * 1024;
-const PASTE_RECEIPT_TIMEOUT_MS = 15_000;
+// Allow both tmux writes and the agent's Enter delay before abandoning the socket.
+const PASTE_RECEIPT_TIMEOUT_MS = 30_000;
 // A close handshake can stall for a minute on a dead network, so a redial stops waiting for it.
 const REDIAL_CLOSE_TIMEOUT_MS = 2000;
 // A resumed socket silent for this long is dead, whatever its readyState claims.
@@ -588,6 +589,7 @@ export function useLiveTerminal(
   const submitPaste = useCallback(
     (text: string): false | Promise<LivePasteResult> => {
       if (pasteReceipt.current) return false;
+      const ws = wsRef.current;
       const id = (pasteId.current = (pasteId.current + 1) >>> 0);
       if (!sendNow(encodeControl({ type: "paste", text, submit: true, request_id: id }))) return false;
       return new Promise((resolve) => {
@@ -596,7 +598,10 @@ export function useLiveTerminal(
           pasteReceipt.current = null;
           resolve(result);
         };
-        const timer = setTimeout(() => finish("unconfirmed"), PASTE_RECEIPT_TIMEOUT_MS);
+        const timer = setTimeout(() => {
+          finish("unconfirmed");
+          ws?.close();
+        }, PASTE_RECEIPT_TIMEOUT_MS);
         pasteReceipt.current = { id, finish };
       });
     },

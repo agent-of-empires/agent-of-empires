@@ -1153,6 +1153,7 @@ type RearmHook = Arc<dyn Fn() + Send + Sync>;
 struct TestHooks {
     witness_cycles: bool,
     rearm: Option<RearmHook>,
+    pasted_body: Option<RearmHook>,
 }
 
 #[cfg(test)]
@@ -1300,7 +1301,17 @@ async fn handle_live_ws_inner(
     let capture_stop = shutdown.child_token();
     let capture_cancelled = capture_stop.clone();
     let capture_route = route.clone();
+    let paste_close_fence = Arc::new(tokio::sync::Mutex::new(()));
+    let capture_fence = paste_close_fence.clone();
+    #[cfg(test)]
+    let pasted_body = test_hooks.pasted_body.clone();
     let capture_task = tokio::spawn(async move {
+        let close_changed_pane = async || {
+            let _receipt = capture_fence.lock().await;
+            if !capture_cancelled.is_cancelled() {
+                close_unbound_input(&capture_tx, &capture_cancelled).await;
+            }
+        };
         #[cfg(unix)]
         let mut osc52_seen = capture_osc52
             .as_ref()
@@ -1574,7 +1585,7 @@ async fn handle_live_ws_inner(
                         break;
                     };
                     if !bound {
-                        close_unbound_input(&capture_tx, &capture_cancelled).await;
+                        close_changed_pane().await;
                         break;
                     }
                     pane_count = (
@@ -1685,7 +1696,7 @@ async fn handle_live_ws_inner(
                             }
                             Ok(_) => CaptureOutcome::Dead,
                             Err(error) if error.is::<crate::tmux::InputTargetChanged>() => {
-                                close_unbound_input(&capture_tx, &capture_cancelled).await;
+                                close_changed_pane().await;
                                 break;
                             }
                             Err(_) if capture_route.is_some() => CaptureOutcome::Unverified,
@@ -1721,7 +1732,7 @@ async fn handle_live_ws_inner(
                     }
                     Ok(Ok(_)) => CaptureOutcome::Dead,
                     Ok(Err(error)) if error.is::<crate::tmux::InputTargetChanged>() => {
-                        close_unbound_input(&capture_tx, &capture_cancelled).await;
+                        close_changed_pane().await;
                         break;
                     }
                     Ok(Err(_)) if capture_route.is_some() => CaptureOutcome::Unverified,
@@ -2135,6 +2146,10 @@ async fn handle_live_ws_inner(
                     // a transient tmux hiccup doesn't kill the connection.
                     dead_probes += 1;
                     if dead_probes >= 3 {
+                        let _receipt = capture_fence.lock().await;
+                        if capture_cancelled.is_cancelled() {
+                            break;
+                        }
                         let _ = capture_tx
                             .send(Message::Close(Some(axum::extract::ws::CloseFrame {
                                 code: CLOSE_CODE_PTY_DEAD,
@@ -2442,13 +2457,23 @@ async fn handle_live_ws_inner(
                                     close_unbound_input(&out_tx, &capture_stop).await;
                                     break;
                                 };
+                                let _receipt = paste_close_fence.lock().await;
+                                if capture_stop.is_cancelled() {
+                                    break;
+                                }
                                 let wake_on_body = wake.as_ref().map(|wake| wake.requests.clone());
+                                #[cfg(test)]
+                                let pasted_body = pasted_body.clone();
                                 let sent = tokio::task::spawn_blocking(move || {
                                     let mut accepted = false;
                                     let result = route.paste(&text, submit, enter_delay_ms, || {
                                         accepted = true;
                                         if let Some(requests) = wake_on_body {
                                             let _ = requests.try_send(());
+                                        }
+                                        #[cfg(test)]
+                                        if let Some(hook) = pasted_body {
+                                            hook();
                                         }
                                     });
                                     match result {
@@ -3954,6 +3979,19 @@ mod tests {
         selected: Option<InputSelection>,
         transport: LiveTransport,
     ) -> LiveServer {
+        spawn_live_server_for_row_with_hook(name, rearm_hook, read_only, selected, transport, None)
+            .await
+    }
+
+    #[cfg(unix)]
+    async fn spawn_live_server_for_row_with_hook(
+        name: &str,
+        rearm_hook: Option<RearmHook>,
+        read_only: bool,
+        selected: Option<InputSelection>,
+        transport: LiveTransport,
+        pasted_body: Option<RearmHook>,
+    ) -> LiveServer {
         let (closed_tx, closed_rx) = tokio::sync::mpsc::unbounded_channel();
         let shutdown = tokio_util::sync::CancellationToken::new();
         let route_shutdown = shutdown.clone();
@@ -3965,6 +4003,7 @@ mod tests {
                 let shutdown = route_shutdown.clone();
                 let closed_tx = closed_tx.clone();
                 let rearm_hook = rearm_hook.clone();
+                let pasted_body = pasted_body.clone();
                 let selected = selected.clone();
                 async move {
                     ws.on_upgrade(move |socket| async move {
@@ -3981,6 +4020,7 @@ mod tests {
                             0,
                             TestHooks {
                                 rearm: rearm_hook,
+                                pasted_body,
                                 ..TestHooks::default()
                             },
                         )
@@ -4532,6 +4572,79 @@ mod tests {
             assert_eq!(std::fs::read(&sink)?, b"FRESH-KEYFRESH-PASTEIDLEREMOVE");
             Ok(())
         })
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn partial_compose_receipt_precedes_stale_pane_disconnect() -> anyhow::Result<()> {
+        use tokio_tungstenite::tungstenite::Message as Ws;
+
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let _home = crate::session::test_support::isolate_app_dir();
+        let dir = tempfile::tempdir()?;
+        let sink = dir.path().join("received");
+        let guard = sink_pane("aoe_test_partial_compose", &sink);
+        let pane = crate::tmux::test_helpers::only_pane_id(guard.name());
+        let target = pane.clone();
+        let replacement = dir.path().join("replacement");
+        let command = format!(
+            "stty raw -echo; exec cat > {}",
+            crate::session::environment::shell_escape(&replacement.to_string_lossy())
+        );
+        let mut row = crate::session::Instance::new("partial compose", "/tmp");
+        row.source_profile = "default".into();
+        let mut server = spawn_live_server_for_row_with_hook(
+            guard.name(),
+            None,
+            false,
+            Some(InputSelection::Agent(row)),
+            LiveTransport::Snapshot,
+            Some(Arc::new(move || {
+                let output = crate::tmux::tmux_command()
+                    .args(["respawn-pane", "-k", "-t", &target, &command])
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{:?}", output.stderr);
+            })),
+        )
+        .await;
+        let (mut client, _) =
+            tokio_tungstenite::connect_async(format!("ws://{}/live", server.address)).await?;
+        let timeout = crate::tmux::TMUX_COMMAND_TIMEOUT * 3;
+        assert!(resize_owner(&mut client, timeout).await);
+        ws_send(
+            &mut client,
+            Ws::Text(r#"{"type":"paste","text":"BODY","submit":true,"request_id":55}"#.into()),
+        )
+        .await;
+        let receipt = until(&mut client, timeout, "partial paste receipt", |value| {
+            value["type"] == "paste_result" && value["request_id"] == 55
+        })
+        .await;
+        assert_eq!(receipt["result"], "partial");
+        let close = tokio::time::timeout(timeout, async {
+            loop {
+                match client.next().await {
+                    Some(Ok(Ws::Close(Some(frame)))) => break frame,
+                    Some(Ok(_)) => {}
+                    other => panic!("expected close after paste receipt, got {other:?}"),
+                }
+            }
+        })
+        .await?;
+        assert_eq!(u16::from(close.code), CLOSE_CODE_TRY_AGAIN_LATER);
+        assert!(std::fs::read(&replacement).unwrap_or_default().is_empty());
+        drop(client);
+        server.shutdown.cancel();
+        assert!(tokio::time::timeout(timeout, server.closed_rx.recv())
+            .await?
+            .is_some());
+        tokio::time::timeout(timeout, server.server).await??;
+        Ok(())
     }
 
     #[cfg(unix)]

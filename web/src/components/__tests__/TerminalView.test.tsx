@@ -105,23 +105,15 @@ describe("TerminalView early-return states", () => {
     expect(screen.queryByRole("button", { name: /retry/i })).toBeNull();
   });
 
-  it("re-runs ensure once a refused session is unarchived", async () => {
-    ensureSession.mockResolvedValueOnce({
-      ok: false,
-      error: "session_archived",
-      message: "session is archived; unarchive it first",
-    });
+  it("observes an archived terminal without Ensure and admits a writable one after unarchiving", async () => {
     const { rerender } = render(
       <TerminalView readOnly={false} session={makeSession({ archived_at: "2026-01-01T00:00:00Z" })} />,
     );
-    await waitFor(() => {
-      expect(screen.getByText("session is archived; unarchive it first")).toBeDefined();
-    });
+    expect(await screen.findByText("This Session is archived.")).toBeTruthy();
+    expect(ensureSession).not.toHaveBeenCalled();
     rerender(<TerminalView readOnly={false} session={makeSession({ archived_at: null })} />);
-    await waitFor(() => {
-      expect(screen.queryByText("session is archived; unarchive it first")).toBeNull();
-    });
-    expect(ensureSession).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(ensureSession).toHaveBeenCalledTimes(1));
+    expect(screen.queryByText("This Session is archived.")).toBeNull();
   });
 
   it("shows why the initial prompt was not sent", async () => {

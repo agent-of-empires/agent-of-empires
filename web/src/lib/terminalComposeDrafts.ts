@@ -118,6 +118,18 @@ export function clearComposeDraftIfHeld(key: string, text: string): boolean {
   return true;
 }
 
+/** A delivery receipt may clear only the draft revision submitted to the pane. */
+export function captureComposeDraftClear(key: string, text: string): () => boolean {
+  const local = unstored.get(key);
+  const stored = safeGetItem(key);
+  const legacy = safeGetItem(oldKey(key));
+  return () =>
+    unstored.get(key) === local &&
+    safeGetItem(key) === stored &&
+    safeGetItem(oldKey(key)) === legacy &&
+    clearComposeDraftIfHeld(key, text);
+}
+
 /** The draft the sheet opens with and whether storage holds it. Old-key text it returns is what this page's next
  *  store removes; reading it again is harmless, so a render can call it. */
 export function readComposeDraft(key: string): { text: string; stored: boolean } {
