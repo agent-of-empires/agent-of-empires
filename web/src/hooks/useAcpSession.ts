@@ -1006,9 +1006,13 @@ export function useAcpSession(
         });
         return;
       }
-      await sendPrompt(prompt.text, attachments.length > 0 ? attachments : undefined);
+      const outcome = await sendPrompt(prompt.text, attachments.length > 0 ? attachments : undefined);
+      // The Rejected entry stays to retry or copy from, so the row goes and the strip says why.
+      if (outcome.kind !== "unsent" || !sessionId) return;
+      if (outcome.rowId) dispatchQueueAction(sessionId, { kind: "rollback_optimistic_prompt", id: outcome.rowId });
+      dispatchQueueAction(sessionId, { kind: "error", message: outcome.message ?? outcome.reason });
     },
-    [sendPrompt],
+    [sendPrompt, sessionId],
   );
 
   // Start replays once per Session. Polls share the same deadline while the replays continue in order.

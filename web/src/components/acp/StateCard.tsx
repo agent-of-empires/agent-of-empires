@@ -113,9 +113,9 @@ export function StoppedCard({
   );
 }
 
-/** This view's connection gave up retrying while the Daemon still answers, so only Reconnect brings new messages. */
-/** `onInView` hears whether Reconnect is on screen, so the strip can say "Connection lost" only while it isn't.
- *  Without an observer it is taken as on screen. */
+/** This view's connection gave up retrying while the Daemon still answers, so only Reconnect brings new messages.
+ *  `onInView` hears whether Reconnect is on screen, so the strip can say "Connection lost" only while it isn't;
+ *  without an observer it is taken as on screen. */
 export function OfflineCard({
   hasEverOpened,
   reconnect,
