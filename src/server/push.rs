@@ -293,8 +293,8 @@ pub struct SubscriptionStore {
     subs: RwLock<HashMap<String, Subscription>>,
     /// Serializes persistence so a later snapshot cannot be overwritten by an older write.
     persist_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
-    /// Endpoints whose client binding still needs a successful write to disk.
-    unpersisted_bindings: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Client bindings as last written to disk, to retry a failed binding write.
+    persisted_clients: std::sync::Arc<std::sync::Mutex<HashMap<String, Option<[u8; 32]>>>>,
     /// Latest send result per endpoint. In memory only: it is diagnostic, and a restart
     /// resets it to "unknown" rather than writing the store file on every push.
     delivery: std::sync::Mutex<HashMap<String, DeliveryRecord>>,
@@ -310,17 +310,21 @@ pub struct DeliveryRecord {
 
 impl SubscriptionStore {
     pub fn load_or_empty(path: PathBuf) -> Self {
-        let subs = match std::fs::read_to_string(&path) {
+        let subs: HashMap<String, Subscription> = match std::fs::read_to_string(&path) {
             Ok(raw) => serde_json::from_str::<Vec<Subscription>>(&raw)
                 .map(|v| v.into_iter().map(|s| (s.endpoint.clone(), s)).collect())
                 .unwrap_or_default(),
             Err(_) => HashMap::new(),
         };
+        let persisted_clients = subs
+            .iter()
+            .map(|(endpoint, sub)| (endpoint.clone(), sub.client))
+            .collect();
         Self {
             path,
             subs: RwLock::new(subs),
             persist_lock: Default::default(),
-            unpersisted_bindings: Default::default(),
+            persisted_clients: std::sync::Arc::new(std::sync::Mutex::new(persisted_clients)),
             delivery: Default::default(),
         }
     }
@@ -382,14 +386,17 @@ impl SubscriptionStore {
     ) -> anyhow::Result<bool> {
         let changed = {
             let mut guard = self.subs.write().await;
-            let pending = self
-                .unpersisted_bindings
+            let persisted = self
+                .persisted_clients
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .contains(endpoint);
+                .get(endpoint)
+                .copied()
+                .flatten();
             match guard.get_mut(endpoint) {
                 Some(s)
-                    if &s.owner_token_hash == owner && (s.client != Some(client) || pending) =>
+                    if &s.owner_token_hash == owner
+                        && (s.client != Some(client) || persisted != Some(client)) =>
                 {
                     s.client = Some(client);
                     true
@@ -397,17 +404,10 @@ impl SubscriptionStore {
                 _ => false,
             }
         };
-        if !changed {
-            return Ok(false);
+        if changed {
+            self.persist().await?;
         }
-        if let Err(error) = self.persist().await {
-            self.unpersisted_bindings
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(endpoint.to_string());
-            return Err(error);
-        }
-        Ok(true)
+        Ok(changed)
     }
 
     pub async fn upsert(&self, mut sub: Subscription) -> anyhow::Result<()> {
@@ -496,9 +496,11 @@ impl SubscriptionStore {
         // Own the guard in a blocking task so a cancelled caller cannot release it mid-write.
         let serialized = self.persist_lock.clone().lock_owned().await;
         let all: Vec<Subscription> = self.subs.read().await.values().cloned().collect();
+        let snapshot_clients = all.iter().map(|s| (s.endpoint.clone(), s.client)).collect();
         let body = serde_json::to_string_pretty(&all)?;
         let path = self.path.clone();
-        let result = match tokio::task::spawn_blocking(move || {
+        let persisted_clients = self.persisted_clients.clone();
+        let result = tokio::task::spawn_blocking(move || {
             let _serialized = serialized;
             let tmp = path.with_extension("json.tmp");
             std::fs::write(&tmp, &body)?;
@@ -508,19 +510,11 @@ impl SubscriptionStore {
                 std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
             }
             std::fs::rename(&tmp, &path)?;
+            *persisted_clients.lock().unwrap_or_else(|e| e.into_inner()) = snapshot_clients;
             Ok::<(), anyhow::Error>(())
         })
         .await
-        {
-            Ok(result) => result,
-            Err(error) => Err(anyhow::anyhow!("push store persist task failed: {error}")),
-        };
-        if result.is_ok() {
-            self.unpersisted_bindings
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
-        }
+        .map_err(|error| anyhow::anyhow!("push store persist task failed: {error}"))?;
         result
     }
 }
