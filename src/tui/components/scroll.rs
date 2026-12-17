@@ -108,11 +108,23 @@ pub fn calculate_weighted_scroll(
             below = false;
         }
         if cursor < offset + visible || offset >= cursor {
+            let mut above = offset > 0;
+            let mut below = below && offset + visible < heights.len();
+            // A lone selected item that does not fit with its indicators
+            // takes their lines; one taller than the viewport is clipped.
+            if visible == 1 && offset == cursor {
+                if heights[offset] + usize::from(above) + usize::from(below) > visible_height {
+                    below = false;
+                }
+                if heights[offset] + usize::from(above) > visible_height {
+                    above = false;
+                }
+            }
             return ScrollLayout {
                 scroll_offset: offset,
                 list_visible: visible,
-                has_more_above: offset > 0,
-                has_more_below: below && offset + visible < heights.len(),
+                has_more_above: above,
+                has_more_below: below,
             };
         }
         offset += 1;
@@ -131,9 +143,11 @@ mod tests {
             ((vec![1, 3, 1, 1], 0, 5), (0, 2, false, true)),
             ((vec![1, 3, 1, 1], 3, 5), (2, 2, true, false)),
             ((vec![1, 3, 1, 1], 1, 5), (0, 2, false, true)),
-            // Height 2 stays weighted; a tall cursor item fills the budget.
-            ((vec![1, 3, 1], 1, 2), (1, 1, true, false)),
-            ((vec![1, 9, 1], 1, 4), (1, 1, true, true)),
+            // Height 2 stays weighted; a selected item that does not fit with
+            // its indicators drops them, and one taller than the view is clipped.
+            ((vec![1, 3, 1], 1, 2), (1, 1, false, false)),
+            ((vec![1, 9, 1], 1, 4), (1, 1, false, false)),
+            ((vec![1, 5, 1], 1, 5), (1, 1, false, false)),
         ];
         for ((heights, cursor, height), want) in cases {
             let s = calculate_weighted_scroll(&heights, cursor, height);
