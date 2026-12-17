@@ -154,6 +154,7 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
       ["refreshed each launch", mount.copy_files],
       ["seeded when absent", mount.copy_dirs],
       ["kept once present", mount.preserve_files],
+      ["imports followed in", mount.follow_imports_in],
       ["home files", mount.home_seed_files?.map((file) => file.name)],
     ];
     const parts = lists.flatMap(([label, names]) => (names?.length ? [`${label}: ${names.join(", ")}`] : []));

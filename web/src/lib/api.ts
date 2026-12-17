@@ -1083,6 +1083,7 @@ export interface PluginAgentSandboxMount {
   copy_files?: string[];
   copy_dirs?: string[];
   preserve_files?: string[];
+  follow_imports_in?: string[];
   home_seed_files?: { name: string; seed: string }[];
 }
 

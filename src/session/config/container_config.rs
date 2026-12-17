@@ -198,19 +198,18 @@ fn agent_config_mounts() -> &'static [AgentConfigMount] {
     &AGENT_CONFIG_MOUNTS
 }
 
-/// The rows a launch seeds: [`agent_config_mounts`], with the rows `declared`
-/// lists in place of its tool's when it takes over a bundled fallback. Each
-/// row must keep a row the fallback declares (core rows never qualify), so
-/// stores never move; a declaration that does not is ignored.
-fn launch_config_mounts(
-    declared: Option<&aoe_plugin_api::agent_integration::AgentIntegrationContribution>,
-) -> std::borrow::Cow<'static, [AgentConfigMount]> {
+type Declaration = aoe_plugin_api::agent_integration::AgentIntegrationContribution;
+
+fn declares_bundled_mounts(entry: &Declaration) -> bool {
+    !entry.sandbox_mounts.is_empty() && crate::plugin::bundled_agents::contains(&entry.tool)
+}
+
+/// The rows `entry` declares, each merged onto the fallback row it pins to.
+/// Every row must keep the directories of a row the bundled fallback declares
+/// (core rows never qualify), so stores never move, and use plain relative
+/// paths; otherwise `None`.
+fn pinned_declared_rows(entry: &Declaration) -> Option<Vec<AgentConfigMount>> {
     let rows = agent_config_mounts();
-    let Some(entry) = declared.filter(|entry| {
-        !entry.sandbox_mounts.is_empty() && crate::plugin::bundled_agents::contains(&entry.tool)
-    }) else {
-        return rows.into();
-    };
     let plain = |path: &String| {
         Path::new(path)
             .components()
@@ -227,7 +226,7 @@ fn launch_config_mounts(
                         && declared.host_dir == row.host_dir
                         && declared.container_dir == row.container_dir
                 })
-        });
+        })?;
         let lists = [
             &row.copy_files,
             &row.copy_dirs,
@@ -236,12 +235,9 @@ fn launch_config_mounts(
             &row.host_process_markers,
             &row.follow_imports_in,
         ];
-        let Some(pinned) = pinned.filter(|_| lists.iter().all(|list| list.iter().all(plain)))
-        else {
-            tracing::warn!(target: "plugin.agents", tool = %entry.tool, host_dir = %row.host_dir,
-                "a takeover's sandbox mount must keep a fallback row's directories and plain relative paths; ignoring its sandbox_mounts");
-            return rows.into();
-        };
+        if !lists.iter().all(|list| list.iter().all(plain)) {
+            return None;
+        }
         let mut mount = declared_mount(pinned.tool_name, row);
         // Fallback markers stay skipped, so a takeover only widens the fence.
         for marker in &pinned.host_process_markers {
@@ -259,6 +255,30 @@ fn launch_config_mounts(
             ..mount
         });
     }
+    Some(declared_rows)
+}
+
+/// Whether a takeover's `sandbox_mounts` would replace the fallback's rows at
+/// launch, which is what consent may list as copied.
+pub(crate) fn sandbox_mounts_apply(entry: &Declaration) -> bool {
+    declares_bundled_mounts(entry) && pinned_declared_rows(entry).is_some()
+}
+
+/// The rows a launch seeds: [`agent_config_mounts`], with the rows `declared`
+/// lists in place of its tool's when it takes over a bundled fallback; a
+/// declaration that does not pin to the fallback's rows is ignored.
+fn launch_config_mounts(
+    declared: Option<&Declaration>,
+) -> std::borrow::Cow<'static, [AgentConfigMount]> {
+    let rows = agent_config_mounts();
+    let Some(entry) = declared.filter(|entry| declares_bundled_mounts(entry)) else {
+        return rows.into();
+    };
+    let Some(mut declared_rows) = pinned_declared_rows(entry) else {
+        tracing::warn!(target: "plugin.agents", tool = %entry.tool,
+            "a takeover's sandbox mount must keep a fallback row's directories and plain relative paths; ignoring its sandbox_mounts");
+        return rows.into();
+    };
     let mut merged = Vec::with_capacity(rows.len());
     for row in rows {
         if row.tool_name != entry.tool {

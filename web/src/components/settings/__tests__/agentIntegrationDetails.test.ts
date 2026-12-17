@@ -103,6 +103,7 @@ describe("agentIntegrationDetails", () => {
             copy_files: ["settings.json"],
             copy_dirs: ["skills\u001b"],
             preserve_files: ["settings.json"],
+            follow_imports_in: ["CLAUDE.md"],
             home_seed_files: [{ name: ".claude.json", seed: "claude_onboarding" }],
           },
           { host_dir: ".bare", container_dir: ".bare" },
@@ -110,7 +111,7 @@ describe("agentIntegrationDetails", () => {
       }),
     ).toEqual([
       "native replies: no",
-      "sandbox mount: copies ~/.agent into the sandbox at /root/.agent (refreshed each launch: settings.json; seeded when absent: skills\\u{1b}; kept once present: settings.json; home files: .claude.json)",
+      "sandbox mount: copies ~/.agent into the sandbox at /root/.agent (refreshed each launch: settings.json; seeded when absent: skills\\u{1b}; kept once present: settings.json; imports followed in: CLAUDE.md; home files: .claude.json)",
       "sandbox mount: copies ~/.bare into the sandbox at /root/.bare",
     ]);
   });

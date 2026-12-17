@@ -1031,7 +1031,14 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             trust.sandbox
         ));
     }
-    for mount in &integration.sandbox_mounts {
+    let applied_mounts = if takes_over
+        && crate::session::config::container_config::sandbox_mounts_apply(integration)
+    {
+        &integration.sandbox_mounts[..]
+    } else {
+        &[]
+    };
+    for mount in applied_mounts {
         let list = |label: &str, names: &[String]| {
             (!names.is_empty()).then(|| {
                 format!(
@@ -1053,6 +1060,7 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             list("refreshed each launch", &mount.copy_files),
             list("seeded when absent", &mount.copy_dirs),
             list("kept once present", &mount.preserve_files),
+            list("imports followed in", &mount.follow_imports_in),
             list("home files", &home),
         ]
         .into_iter()
@@ -4126,41 +4134,56 @@ api_version = 36
         assert!(lines.contains("\\u{202e}") && lines.contains("\\u{1b}"));
     }
 
-    /// A declared sandbox mount is host config copied into the sandbox, so the prompt names it.
+    /// The prompt lists only mounts a launch would apply: a takeover's rows
+    /// that pin to the bundled fallback's.
     #[test]
-    fn consent_lines_disclose_sandbox_mounts() {
-        use aoe_plugin_api::agent_integration::{AgentHomeSeedFile, AgentSandboxMount, HomeSeed};
-        let mut integration = AgentIntegrationContribution {
-            tool: "helper".into(),
-            command: Some("helper".into()),
-            ..Default::default()
+    fn consent_lines_disclose_the_sandbox_mounts_a_launch_applies() {
+        use aoe_plugin_api::agent_integration::{
+            AgentHomeSeedFile, AgentLaunchDeclaration, AgentSandboxMount, HomeSeed,
         };
-        let without = consent_lines("acme.helper", &integration).join("\n");
-        assert!(!without.contains("sandbox mount"), "{without}");
-
-        integration.sandbox_mounts = vec![AgentSandboxMount {
-            host_dir: ".helper".into(),
-            container_dir: ".helper".into(),
+        let mount = |dir: &str| AgentSandboxMount {
+            host_dir: dir.into(),
+            container_dir: dir.into(),
             config_dir_env_var: None,
             copy_files: vec!["settings.json".into(), "a\u{1b}b".into()],
             copy_dirs: vec!["skills".into()],
             preserve_files: vec!["settings.json".into()],
             native_state: vec![],
             host_process_markers: vec![],
-            follow_imports_in: vec![],
+            follow_imports_in: vec!["CLAUDE.md".into()],
             retains_native_resume: false,
             home_seed_files: vec![AgentHomeSeedFile {
                 name: ".claude.json".into(),
                 seed: HomeSeed::ClaudeOnboarding,
             }],
-        }];
-        let lines = consent_lines("acme.helper", &integration).join("\n");
+        };
+        let integration = |tool: &str, dir: &str| AgentIntegrationContribution {
+            tool: tool.into(),
+            command: Some(format!("{tool}-next")),
+            launch: Some(AgentLaunchDeclaration::default()),
+            sandbox_mounts: vec![mount(dir)],
+            ..Default::default()
+        };
+        let shown = |id: &str, integration: &AgentIntegrationContribution| {
+            consent_lines(id, integration).join("\n")
+        };
+
+        let applied = shown("aoe.claude", &integration("claude", ".claude"));
         assert!(
-            lines.contains(
-                "  sandbox mount: copies ~/.helper into the sandbox at /root/.helper (refreshed each launch: settings.json, a\\u{1b}b; seeded when absent: skills; kept once present: settings.json; home files: .claude.json)"
+            applied.contains(
+                "  sandbox mount: copies ~/.claude into the sandbox at /root/.claude (refreshed each launch: settings.json, a\\u{1b}b; seeded when absent: skills; kept once present: settings.json; imports followed in: CLAUDE.md; home files: .claude.json)"
             ),
-            "{lines}"
+            "{applied}"
         );
+        for (id, integration) in [
+            ("acme.claude", integration("claude", ".claude")),
+            ("acme.helper", integration("helper", ".helper")),
+            ("aoe.claude", integration("claude", ".elsewhere")),
+            ("aoe.omp", integration("omp", ".omp")),
+        ] {
+            let lines = shown(id, &integration);
+            assert!(!lines.contains("sandbox mount"), "{id}: {lines}");
+        }
     }
 
     /// A launch applies `launch.env`, so the prompt has to show that map.
