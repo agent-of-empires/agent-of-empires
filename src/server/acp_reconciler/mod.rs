@@ -686,6 +686,12 @@ fn logged_in_ids(state: &Arc<AppState>, rows: Vec<(String, Option<Instance>)>) -
         .collect()
 }
 
+/// A `Resuming` reservation is not a worker: the drain would wait on it while the
+/// spawn that holds it needs the prompt-submission lock.
+async fn has_live_worker(state: &AppState, id: &str) -> bool {
+    state.acp_supervisor.worker_state(id).await == crate::daemon::AcpWorkerState::Running
+}
+
 /// Spawns the pending-initial-turn drain (#2897) for sessions with a live worker,
 /// and the terminal drain for terminal sessions.
 async fn drain_pending_initial_turns(state: &Arc<AppState>) {
@@ -703,7 +709,7 @@ async fn drain_pending_initial_turns(state: &Arc<AppState>) {
             .collect()
     };
     for id in candidates {
-        if !state.acp_supervisor.is_running(&id).await {
+        if !has_live_worker(state, &id).await {
             continue;
         }
         let service = Arc::clone(&state.session_service);
@@ -864,6 +870,26 @@ async fn sweep_orphan_workers(state: &Arc<AppState>, live: &HashSet<&String>) {
 mod tests {
     use super::test_fixtures::{capacity_startup_errors, startup_errors, test_state, Tick};
     use super::*;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_resume_reservation_is_not_a_live_worker() {
+        use crate::acp::supervisor::{ResumeKind, ResumeReservationOutcome};
+        let (_home, state, _project) = test_state("s-res");
+        assert!(!has_live_worker(&state, "s-res").await);
+        let outcome = state
+            .acp_supervisor
+            .begin_resume(
+                "s-res",
+                ResumeKind::Spawn,
+                crate::process::worker_registry::ResumeAuthority::Automatic,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome, ResumeReservationOutcome::Reserved(_)));
+        assert!(state.acp_supervisor.is_running("s-res").await);
+        assert!(!has_live_worker(&state, "s-res").await);
+    }
 
     #[test]
     fn respawn_budget_parks_after_cap_and_recovers_after_window() {
