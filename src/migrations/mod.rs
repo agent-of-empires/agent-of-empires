@@ -93,6 +93,7 @@ mod v078_auto_start_attribution;
 mod v079_agent_hooks_setting;
 mod v080_projects_more_options;
 mod v081_cursor_agent_command;
+mod v082_transcript_grouping_column;
 mod v083_acp_waits;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
@@ -390,6 +391,11 @@ const MIGRATIONS: &[Migration] = &[
     (79, "agent_hooks_setting", v079_agent_hooks_setting::run),
     (80, "projects_more_options", v080_projects_more_options::run),
     (81, "cursor_agent_command", v081_cursor_agent_command::run),
+    (
+        82,
+        "transcript_grouping_column",
+        v082_transcript_grouping_column::run,
+    ),
     (83, "acp_waits", v083_acp_waits::run),
 ];
 
@@ -557,10 +563,7 @@ fn run_migrations_inner(
         }
     }
     debug!("Current schema version: {}", current);
-    if current == CURRENT_VERSION {
-        v027_isolate_sandbox_stores::reconcile_pending(announce)?;
-        v033_isolate_sandbox_content::reconcile_pending(announce)?;
-    } else {
+    if current < CURRENT_VERSION {
         let pending: Vec<&Migration> = MIGRATIONS
             .iter()
             .filter(|(version, ..)| *version > current)
@@ -587,6 +590,11 @@ fn run_migrations_inner(
             });
             info!(target: "migrations", version, name, duration_ms = start.elapsed().as_millis() as u64, "migration completed");
         }
+    }
+    if current == CURRENT_VERSION || (announce && current >= v033_isolate_sandbox_content::VERSION)
+    {
+        v027_isolate_sandbox_stores::reconcile_pending(announce)?;
+        v033_isolate_sandbox_content::reconcile_pending(announce)?;
     }
     // A run that just executed v002 already probed Docker.
     if current >= 2 {

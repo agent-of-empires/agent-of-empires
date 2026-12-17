@@ -2493,6 +2493,15 @@ pub(super) fn process_parent(pid: u32) -> anyhow::Result<Option<u32>> {
     Ok(process_membership(pid)?.map(|info| info.pbi_ppid))
 }
 
+pub(super) fn foreground_group_leader(pane_pid: u32) -> anyhow::Result<Option<u32>> {
+    let Some(info) = process_membership(pane_pid)? else {
+        return Ok(None);
+    };
+    // e_tdev is NODEV (-1) without a controlling tty; e_tpgid stores a signed
+    // process group ID in an unsigned field, including the no-group sentinel.
+    Ok((info.e_tdev != u32::MAX && (info.e_tpgid as i32) > 0).then_some(info.e_tpgid))
+}
+
 fn process_membership(pid: u32) -> anyhow::Result<Option<libc::proc_bsdinfo>> {
     let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;

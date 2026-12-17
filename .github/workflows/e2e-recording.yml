@@ -36,7 +36,7 @@ jobs:
           node-version: '22'
 
       - name: Install tmux
-        run: sudo apt-get update && sudo apt-get install -y tmux
+        run: dpkg -s tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }
 
       # RunsOn appends `. /etc/environment` to /etc/profile, so every login shell
       # resets PATH and aoe's login-shell launches lose the e2e stub dirs.

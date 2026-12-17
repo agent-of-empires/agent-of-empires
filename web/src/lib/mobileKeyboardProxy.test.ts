@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HIDDEN_INPUT_SENTINEL as S } from "./hiddenInputDiff";
+import { inputTraceSnapshot, traceInputEvents } from "./inputTrace";
 import {
   bindHiddenInput,
   clearMobileKeyboardProxyInput,
@@ -86,6 +87,15 @@ describe("bindHiddenInput", () => {
     const ev = beforeInput({ inputType: "insertFromPaste", data: "a\nb" });
     expect(ev.defaultPrevented).toBe(true);
     expect(deliver).toHaveBeenCalledWith({ inputType: "insertFromPaste", data: "a\nb" });
+  });
+
+  it("leaves what an untraced input sends out of another input's trace", () => {
+    const { deliver, apply } = bound();
+    const stop = traceInputEvents(document.createElement("textarea"), "other");
+    apply(S + "secret", { inputType: "insertText" });
+    stop();
+    expect(deliver).toHaveBeenCalledWith(edit("secret"));
+    expect(inputTraceSnapshot().join("\n")).not.toContain("secret");
   });
 
   it("returns a moved caret to the end before a key edits", () => {

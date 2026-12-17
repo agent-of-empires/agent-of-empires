@@ -49,6 +49,7 @@ import {
 } from "../lib/settingsIntros";
 import { PluginSettingsSections } from "./settings/PluginSettingsSections";
 import { LogsSettings } from "./settings/LogsSettings";
+import { LiveDebugSetting } from "./settings/LiveDebugSetting";
 import { SuggestionsSettings } from "./settings/SuggestionsSettings";
 import type { PresetFocus } from "./settings/SuggestionPresetEditor";
 import { useSuggestionsSnapshot } from "./settings/useSuggestionsSnapshot";
@@ -1216,6 +1217,12 @@ export function SettingsView({
             >
               {renderTabContent()}
             </fieldset>
+            {/* Saved on this device, so it works offline too. */}
+            {activeTab === "logs" && (
+              <div className="pt-6">
+                <LiveDebugSetting />
+              </div>
+            )}
           </div>
         </div>
       </div>

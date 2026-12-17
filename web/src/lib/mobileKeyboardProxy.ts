@@ -1,5 +1,5 @@
 import { HIDDEN_INPUT_SENTINEL, stepHiddenInput } from "./hiddenInputDiff";
-import { traceSent } from "./inputTrace";
+import { traceReset, traceSent } from "./inputTrace";
 
 /** A synced state diff, a line break, or a paste, as the hidden inputs report them to the terminal. */
 export type MobileKeyboardProxyInput =
@@ -25,6 +25,7 @@ const resetAfterComposition = new WeakSet<HTMLTextAreaElement>();
 export function resetHiddenInput(ta: HTMLTextAreaElement) {
   ta.value = HIDDEN_INPUT_SENTINEL;
   baselines.set(ta, HIDDEN_INPUT_SENTINEL);
+  traceReset(ta);
 }
 
 /** Sends the textarea's change since the last sync. */
@@ -36,7 +37,7 @@ function syncHiddenInput(ta: HTMLTextAreaElement, deliver: Receiver, label: stri
   }
   baselines.set(ta, ta.value);
   if (step.deleted === 0 && !step.inserted) return;
-  traceSent(label, step.deleted, step.inserted);
+  traceSent(ta, label, step.deleted, step.inserted);
   if (!deliver({ inputType: "edit", deleted: step.deleted, data: step.inserted })) resetHiddenInput(ta);
 }
 

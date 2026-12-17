@@ -980,6 +980,11 @@ pub(crate) fn is_pane_dead_at(target: &str) -> bool {
     probe_pane_at(target, &crate::tmux::TmuxCommandDeadline::new()) == PaneProbe::Dead
 }
 
+pub(super) fn is_pane_id(pane: &str) -> bool {
+    pane.strip_prefix('%')
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|ch| ch.is_ascii_digit()))
+}
+
 pub fn first_pane_id(session_name: &str) -> Option<String> {
     first_pane_id_with_deadline(session_name, &crate::tmux::TmuxCommandDeadline::new())
 }
@@ -1050,6 +1055,19 @@ enum PaneListLookup {
     Unknown(anyhow::Error),
 }
 
+pub(super) fn session_confirmed_absent(
+    stderr: &[u8],
+    session_name: &str,
+    deadline: &crate::tmux::TmuxCommandDeadline,
+) -> bool {
+    let message = String::from_utf8_lossy(stderr);
+    tmux_no_server_running(stderr)
+        || message
+            .lines()
+            .any(|line| line.trim().starts_with("can't find session:"))
+        || no_current_target_proves_absent(&message, session_name, deadline)
+}
+
 fn first_window_pane_ids_classified(
     session_name: &str,
     deadline: &crate::tmux::TmuxCommandDeadline,
@@ -1073,13 +1091,7 @@ fn first_window_pane_ids_classified(
         Err(error) => return PaneListLookup::Unknown(error.into()),
     };
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return if tmux_no_server_running(&output.stderr)
-            || stderr
-                .lines()
-                .any(|line| line.trim().starts_with("can't find session:"))
-            || no_current_target_proves_absent(&stderr, session_name, deadline)
-        {
+        return if session_confirmed_absent(&output.stderr, session_name, deadline) {
             PaneListLookup::Missing
         } else {
             PaneListLookup::Unknown(anyhow::anyhow!(
