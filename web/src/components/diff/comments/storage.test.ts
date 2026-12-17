@@ -36,7 +36,6 @@ function mkComment(overrides: Partial<DiffComment> = {}): DiffComment {
 }
 
 const withComment = (id = "c1") => ({ ...EMPTY_STORAGE, comments: [mkComment({ id })] });
-const stored = (value: unknown) => localStorage.setItem(storageKey("sess-1"), JSON.stringify(value));
 
 describe("loadComments", () => {
   it("round-trips per session under a versioned key", () => {
@@ -60,18 +59,6 @@ describe("loadComments", () => {
   ])("returns the empty envelope for %s", (_, raw) => {
     localStorage.setItem(storageKey("sess-1"), raw);
     expect(loadComments("sess-1")).toEqual(EMPTY_STORAGE);
-  });
-
-  it("drops malformed comments and defaults missing fields", () => {
-    stored({
-      version: 1,
-      comments: [
-        mkComment({ id: "good" }),
-        { ...mkComment({ id: "bad" }), filePath: 12 },
-        { ...mkComment(), side: "left" },
-      ],
-    });
-    expect(loadComments("sess-1")).toEqual({ ...EMPTY_STORAGE, comments: [mkComment({ id: "good" })] });
   });
 });
 

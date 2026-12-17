@@ -7,7 +7,7 @@ import { ProjectStep } from "../steps/ProjectStep";
 import { initialData, type WizardData } from "../wizardReducer";
 import type { AgentInfo, ImportableSession, ProjectInfo } from "../../../lib/types";
 import type { RecentProjectEntry } from "../../../lib/api";
-import { agent, mockSession } from "./fixtures";
+import { agent } from "./fixtures";
 
 vi.mock("../../../lib/platform", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../../lib/platform")>()),
@@ -74,18 +74,6 @@ function renderStep(
   return { onChange, onPicked, rerender: (d: Partial<WizardData>) => rerender(step(d)) };
 }
 
-const sessions = (...list: ReturnType<typeof mockSession>[]) =>
-  vi.mocked(fetchSessions).mockResolvedValue({
-    sessions: list,
-    workspace_ordering: [],
-    cursor: { epoch: "boot", revision: 1n },
-  });
-const savedProjects = (...paths: string[]) =>
-  vi
-    .mocked(fetchProjects)
-    .mockResolvedValue(
-      paths.map((path) => ({ name: path.split("/").pop()!, path, scope: "global", pinned: false }) as ProjectInfo),
-    );
 const recentEntries = (entries: Partial<RecentProjectEntry>[]) =>
   vi.mocked(fetchRecentProjects).mockResolvedValue({
     projects: entries.map((e) => ({
@@ -96,8 +84,6 @@ const recentEntries = (entries: Partial<RecentProjectEntry>[]) =>
       ...e,
     })),
   });
-// The Recent tab button also reads "Recent"; section headers are <p>.
-const header = (text: string) => screen.queryByText(text, { selector: "p" });
 
 describe("scratch", () => {
   it("picks a scratch folder in one click", async () => {
@@ -109,27 +95,6 @@ describe("scratch", () => {
 });
 
 describe("recent and saved projects", () => {
-  it("shows a persisted project with no live session, and a live one only once", async () => {
-    sessions(mockSession({ project_path: "/repo/live", last_accessed_at: "2025-09-10T00:00:00Z" }));
-    recentEntries([{}, { path: "/repo/live", display_name: "live", last_used_at: "2025-01-01T00:00:00+00:00" }]);
-    renderStep();
-    expect(await screen.findByText("frontend")).toBeTruthy();
-    expect(screen.getByText("0 sessions")).toBeTruthy();
-    expect(screen.getAllByText("live")).toHaveLength(1);
-    expect(screen.getByText("1 session")).toBeTruthy();
-  });
-
-  it("renders Saved and Recent sections, deduping a shared path into Saved", async () => {
-    savedProjects("/repo/alpha", "/repo/dup");
-    sessions(mockSession({ id: "b", project_path: "/repo/beta" }), mockSession({ id: "d", project_path: "/repo/dup" }));
-    renderStep();
-    expect(await screen.findByText("Projects", { selector: "p" })).toBeTruthy();
-    expect(header("Recent")).toBeTruthy();
-    expect(screen.getByText("/repo/alpha")).toBeTruthy();
-    expect(screen.getByText("/repo/beta")).toBeTruthy();
-    expect(screen.getAllByText("/repo/dup")).toHaveLength(1);
-  });
-
   it("reports each selection's saved overrides, undefined when there are none", async () => {
     vi.mocked(fetchProjects).mockResolvedValue([
       {

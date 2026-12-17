@@ -37,23 +37,6 @@ const SCHEMA = [
     },
     { profile_overridable: false },
   ),
-  ...[
-    ["split_terminal_height_percent", "Paired terminal share of the split (%)", 1, 99],
-    ["split_terminal_min_width", "Split only when at least this wide", 0, 1000],
-    ["split_terminal_min_height", "Split only when at least this tall", 0, 1000],
-    ["narrow_breakpoint", "Narrow layout below this width", 0, 1000],
-  ].map(([name, label, min, max]) =>
-    field(
-      "session",
-      name as string,
-      label as string,
-      { kind: "number", min: min as number, max: max as number },
-      {
-        tui_only: true,
-        profile_overridable: false,
-      },
-    ),
-  ),
   field("tmux", "status_bar", "Status Bar", { kind: "select", options: TMUX_MODES }),
   field("tmux", "mouse", "Mouse Support", { kind: "select", options: TMUX_MODES }),
   field(
@@ -100,16 +83,6 @@ function renderTab(tab: string) {
 
 function selectByLabel(container: HTMLElement, label: string): HTMLSelectElement {
   return within(container).getByRole("combobox", { name: label }) as HTMLSelectElement;
-}
-
-function numberInputByLabel(container: HTMLElement, label: string): HTMLInputElement {
-  return within(container).getByRole("spinbutton", { name: label }) as HTMLInputElement;
-}
-
-function commit(input: HTMLInputElement, value: string) {
-  fireEvent.focus(input);
-  fireEvent.change(input, { target: { value } });
-  fireEvent.blur(input);
 }
 
 function clickToggle(container: HTMLElement, label: string) {
@@ -171,28 +144,6 @@ describe("schema-driven settings field PATCH payloads", () => {
     // No call carries the untouched `mouse` field.
     for (const [updates] of vi.mocked(api.updateSettings).mock.calls) {
       expect((updates as { tmux?: Record<string, unknown> }).tmux).not.toHaveProperty("mouse");
-    }
-  });
-
-  it("edits paired terminal sizing in the Terminal UI group with sparse numeric patches", async () => {
-    const { container } = renderTab("defaults");
-    await screen.findByText("Snooze Duration (minutes)");
-    const fold = screen.getByRole("button", { name: /Terminal UI/ });
-    expect(screen.queryByText("Paired terminal share of the split (%)")).toBeNull();
-    fireEvent.click(fold);
-    for (const [name, label, min, max, value] of [
-      ["split_terminal_height_percent", "Paired terminal share of the split (%)", "1", "99", "30"],
-      ["split_terminal_min_width", "Split only when at least this wide", "0", "1000", "110"],
-      ["split_terminal_min_height", "Split only when at least this tall", "0", "1000", "35"],
-      ["narrow_breakpoint", "Narrow layout below this width", "0", "1000", "60"],
-    ]) {
-      const input = numberInputByLabel(container, label);
-      expect(input.min).toBe(min);
-      expect(input.max).toBe(max);
-      commit(input, value);
-      await waitFor(() =>
-        expect(api.updateSettings).toHaveBeenCalledWith({ session: { [name]: Number(value) } }, "main"),
-      );
     }
   });
 

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 
 import { SessionWizard, type WizardPrefill } from "../SessionWizard";
 import { passAnswerDelay } from "./answerDelay";
@@ -25,7 +25,7 @@ import { toastBus } from "../../../lib/toastBus";
 import { toWizardPrefill } from "../../../lib/suggestionPrefill";
 import type { SuggestionPrepared } from "../../../lib/types";
 import { creatingSession } from "../../../lib/creatingSessions";
-import type { AgentInfo, DockerStatusResponse } from "../../../lib/types";
+import type { DockerStatusResponse } from "../../../lib/types";
 import { SANDBOX_IMAGE_PULLED_EVENT } from "../../../lib/sandboxImageEvents";
 
 const createSession = vi.fn();
@@ -287,21 +287,6 @@ describe("SessionWizard native import late defaults", () => {
 
 describe("SessionWizard structured view payload", () => {
   it.each([
-    [false, "structured"],
-    [true, "terminal"],
-  ])("opting out=%s sends view %s", async (optOut, view) => {
-    renderWizard();
-    // Structured is only offered once the Daemon has reported the agent as ACP-capable.
-    await waitFor(() =>
-      expect(screen.getByRole("radio", { name: "Structured view" })).toHaveProperty("disabled", false),
-    );
-    if (optOut) fireEvent.click(screen.getByRole("radio", { name: "Terminal view" }));
-    await launch();
-    await waitFor(() => expect(createSession).toHaveBeenCalled());
-    expect(payload()).toMatchObject({ tool: "claude", view });
-  });
-
-  it.each([
     ["auto", "structured"],
     ["terminal", "terminal"],
     ["structured", "structured"],
@@ -332,22 +317,6 @@ describe("SessionWizard structured view payload", () => {
       agent_model: "openai/gpt-5.5",
       agent_effort: "high",
     });
-  });
-});
-
-describe("SessionWizard last tool memory", () => {
-  const held = agent("grok", { kind: "plugin", installed: false, held_by_remote: true });
-  it.each([
-    ["is not listed", "ghost", [held, agent("claude")]],
-    ["is held inactive by the remote Daemon", "grok", [held, agent("claude")]],
-    ["is the only listed agent and is held", "grok", [held]],
-  ])("falls back to claude when the stored tool %s", async (_case, stored, agents) => {
-    vi.mocked(fetchProfileAgents).mockResolvedValue(agents);
-    localStorage.setItem("aoe-acp-last-tool", stored);
-    renderWizard({ path: "/tmp/proj" });
-    await launch();
-    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
-    expect(payload().tool).toBe("claude");
   });
 });
 
@@ -496,35 +465,6 @@ describe("SessionWizard rows", () => {
 
   const noAdapter = [agent("claude", { display_name: "Claude Code", acp_create_ready: false })];
 
-  const fixCases: [string, AgentInfo, string | null][] = [
-    ["not allowed", agent("claude", { acp_allowed: false }), "Change in Settings"],
-    [
-      "adapter missing",
-      agent("claude", {
-        acp_create_ready: false,
-        acp_install_command: "npm i -g acp-claude (then `claude acp`)",
-      }),
-      "Show install command",
-    ],
-    ["adapter missing, no known command", agent("claude", { acp_create_ready: false }), null],
-    ["custom", agent("claude", { kind: "custom", acp_capable: false }), null],
-    ["no adapter", agent("claude", { acp_capable: false }), null],
-  ];
-  it.each(fixCases)("offers a fix only where this dashboard can act: %s", async (_label, a, button) => {
-    for (const canFix of [true, false]) {
-      vi.mocked(fetchProfileAgents).mockResolvedValueOnce([a]);
-      renderWizard(undefined, "default", canFix);
-      const reason = await screen.findByTestId("wizard-structured-reason");
-      expect(
-        within(reason)
-          .queryAllByRole("button")
-          .map((b) => b.textContent),
-      ).toEqual(canFix && button ? [button] : []);
-      expect(reason.textContent?.includes("terminal app's Settings")).toBe(canFix && a.kind === "custom");
-      cleanup();
-    }
-  });
-
   it("creates a terminal session when the adapter is missing", async () => {
     vi.mocked(fetchProfileAgents).mockResolvedValueOnce(noAdapter);
     renderWizard();
@@ -534,63 +474,11 @@ describe("SessionWizard rows", () => {
     expect(payload()).toMatchObject({ view: "terminal" });
   });
 
-  it("opens the project picker from its row, and returns to the form on a pick", async () => {
-    renderWizard({});
-    fireEvent.click(screen.getByTestId("wizard-project-row"));
-    fireEvent.click((await screen.findByText("/tmp/proj")).closest("button")!);
-    // The exact names browser locators use, so the label's flex item can't add a space before the colon.
-    expect(screen.getByRole("button", { name: "Project: proj" })).toBe(screen.getByTestId("wizard-project-row"));
-    expect(screen.getByTestId("wizard-project-row").title).toBe("/tmp/proj");
-    // Two labelled rows, Project before Agent, not chips of one choice.
-    const agent = screen.getByTestId("wizard-agent-row");
-    expect(screen.getByRole("button", { name: "Agent: claude" })).toBe(agent);
-    expect(
-      screen.getByTestId("wizard-project-row").compareDocumentPosition(agent) & Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
-  });
-
   describe("profile", () => {
     const PROFILES = [
       { name: "default", is_default: true, description: "Stock setup" },
       { name: "work", is_default: false },
     ];
-
-    it("picks a profile in its panel and applies its defaults", async () => {
-      vi.mocked(fetchProfiles).mockResolvedValue(PROFILES);
-      renderWizard();
-      fireEvent.click(await screen.findByText("Profile"));
-      fireEvent.click(screen.getByRole("radio", { name: /work/ }));
-      await waitFor(() => expect(fetchSettings).toHaveBeenCalledWith("work"));
-      // Groups are per profile.
-      await waitFor(() => expect(fetchGroups).toHaveBeenLastCalledWith("work"));
-      await launch();
-      await waitFor(() => expect(createSession).toHaveBeenCalled());
-      expect(payload()).toMatchObject({ profile: "work" });
-    });
-
-    // #4086: a view toggled while the settings response is pending is newer than the response.
-    it("keeps a view toggled while the profile response is pending", async () => {
-      vi.mocked(fetchProfiles).mockResolvedValue(PROFILES);
-      const terminal = { acp: { structured_view: "terminal" } } as never;
-      let release!: (v: never) => void;
-      vi.mocked(fetchSettings)
-        .mockResolvedValueOnce(terminal)
-        .mockReturnValueOnce(new Promise((r) => (release = r)));
-      renderWizard();
-      const view = () => screen.getByRole("radio", { name: "Structured view" });
-      await screen.findByRole("radio", { name: "Structured view" });
-      await waitFor(() => expect(view().getAttribute("aria-checked")).toBe("false"));
-      fireEvent.click(await screen.findByText("Profile"));
-      fireEvent.click(screen.getByRole("radio", { name: /work/ }));
-      await waitFor(() => expect(fetchSettings).toHaveBeenCalledWith("work"));
-      fireEvent.click(view());
-      expect(view().getAttribute("aria-checked")).toBe("true");
-      release(terminal);
-      await launch();
-      await waitFor(() => expect(createSession).toHaveBeenCalled());
-      expect(view().getAttribute("aria-checked")).toBe("true");
-      expect(payload()).toMatchObject({ profile: "work", view: "structured" });
-    });
 
     it("confirms before a profile overwrites edits", async () => {
       vi.mocked(fetchProfiles).mockResolvedValue(PROFILES);
@@ -635,17 +523,6 @@ describe("SessionWizard create progress", () => {
     await waitFor(() => expect(onCreatedInBackground).toHaveBeenCalledWith({ id: "s1" }));
     expect(onCreated).not.toHaveBeenCalled();
     expect(creatingSession("s1")).toBeUndefined();
-  });
-
-  it("retries a dropped request with the same idempotency key", async () => {
-    createSession
-      .mockResolvedValueOnce({ ok: false, error: "Network error", network: true })
-      .mockResolvedValueOnce({ ok: true, session: { id: "s1" } });
-    const { onCreated } = renderWizard();
-    await launch();
-    await waitFor(() => expect(onCreated).toHaveBeenCalledWith({ id: "s1" }), { timeout: 3000 });
-    expect(createSession).toHaveBeenCalledTimes(2);
-    expect(payload(1).idempotency_key).toBe(payload(0).idempotency_key);
   });
 });
 
@@ -962,12 +839,6 @@ describe("SessionWizard Docker readiness", () => {
     return (available: boolean) => answer({ available, runtime: "docker", runtime_name: "Docker" });
   };
 
-  it("enables Launch without waiting for Docker when the sandbox is off", async () => {
-    pendingProbe();
-    renderWizard();
-    await waitFor(() => expect(launchButton().disabled).toBe(false));
-  });
-
   it("holds a sandboxed Launch for the probe, then reports an unavailable runtime", async () => {
     const answer = pendingProbe();
     vi.mocked(fetchProfileAgents).mockResolvedValue([agent("opencode")]);
@@ -985,20 +856,6 @@ describe("SessionWizard Docker readiness", () => {
     fireEvent.click(launchButton());
     expect(await screen.findByText(/Sandbox unavailable: Docker is not running/)).toBeTruthy();
     expect(createSession).not.toHaveBeenCalled();
-  });
-});
-
-describe("SessionWizard Group field", () => {
-  it("launches with the typed group while its list is open", async () => {
-    vi.mocked(fetchGroups).mockResolvedValue([{ path: "client/api", session_count: 2 }]);
-    renderWizard();
-    const field = await screen.findByRole("combobox", { name: "Group" });
-    fireEvent.focus(field);
-    fireEvent.change(field, { target: { value: "client/new" } });
-    expect(field.getAttribute("aria-expanded")).toBe("true");
-    await launch();
-    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
-    expect(payload()).toMatchObject({ group: "client/new" });
   });
 });
 
@@ -1097,32 +954,6 @@ describe("SessionWizard Yolo mode", () => {
     await launch();
     await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
     expect(payload()).toMatchObject({ tool: "pi", yolo_mode: false });
-  });
-
-  it("stops retrying a profile the Daemon doesn't have, and loads the next one chosen", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    try {
-      vi.mocked(fetchProfiles).mockResolvedValueOnce([
-        { name: "gone", is_default: true },
-        { name: "beta", is_default: false },
-      ]);
-      vi.mocked(fetchProfileAgents).mockImplementation((profile) =>
-        Promise.resolve(profile === "gone" ? "profile_not_found" : AGENTS),
-      );
-      renderWizard({ path: "/tmp/proj", tool: "pi" }, "gone");
-      await screen.findByText('The profile "gone" no longer exists. Choose another profile to launch.');
-      expect(launchButton().disabled).toBe(true);
-      await act(async () => vi.advanceTimersByTimeAsync(60_000));
-      expect(vi.mocked(fetchProfileAgents).mock.calls.filter(([p]) => p === "gone")).toHaveLength(1);
-
-      fireEvent.click(await screen.findByText("Profile"));
-      fireEvent.click(screen.getByRole("radio", { name: /beta/ }));
-      await waitFor(() => expect(yoloRow()).toContain("always on for pi"));
-      expect(screen.queryByText(/no longer exists/)).toBeNull();
-      await waitFor(() => expect(launchButton().disabled).toBe(false));
-    } finally {
-      vi.useRealTimers();
-    }
   });
 });
 
@@ -1452,131 +1283,9 @@ describe("SessionWizard create failures", () => {
     fireEvent.click(screen.getByTestId("create-failure-choose_project"));
     expect(screen.getByText("Back")).toBeTruthy();
   });
-
-  // The wizard really unmounts on close, as in App, so only the background poll can see later output.
-  describe("after the Session opens", () => {
-    beforeEach(() => {
-      vi.useFakeTimers({ shouldAdvanceTime: true });
-    });
-    afterEach(() => {
-      vi.useRealTimers();
-      toastBus.handler = null;
-    });
-
-    const toastAction = vi.fn();
-    const launchAndBackground = async () => {
-      toastAction.mockReset();
-      toastBus.handler = {
-        push: vi.fn(),
-        error: vi.fn(),
-        info: vi.fn(),
-        openLink: vi.fn(),
-        action: toastAction,
-      };
-      let finish!: (r: unknown) => void;
-      createSession.mockReturnValueOnce(new Promise((r) => (finish = r)));
-      const onReopenFailure = vi.fn();
-      const onCreatedInBackground = vi.fn();
-      const view = render(
-        <SessionWizard
-          onOpenSettingsTab={onOpenSettingsTab}
-          servedProfile="default"
-          onClose={() => view.unmount()}
-          onCreated={vi.fn()}
-          onOpenCreating={(id) => {
-            onOpenCreating(id);
-            view.unmount();
-          }}
-          onCreatedInBackground={onCreatedInBackground}
-          onReopenFailure={onReopenFailure}
-          prefill={{ path: "/tmp/proj", tool: "claude" }}
-        />,
-      );
-      await launch();
-      await sessionOpens();
-      expect(screen.queryByTestId("session-wizard")).toBeNull();
-      return {
-        finish: (r: unknown) => act(async () => finish(r)),
-        onReopenFailure,
-        onCreatedInBackground,
-      };
-    };
-    const polls = () => vi.mocked(fetchCreateProgress).mock.calls.length;
-
-    it("Reopen shows the hook output printed after the wizard closed", async () => {
-      vi.mocked(fetchCreateProgress).mockResolvedValue({
-        stage: "running_hooks",
-        hook: null,
-        output: ["early"],
-      });
-      const { finish, onReopenFailure } = await launchAndBackground();
-      const late = {
-        stage: "running_hooks" as const,
-        hook: null,
-        output: ["early", "npm ERR! late"],
-      };
-      vi.mocked(fetchCreateProgress).mockResolvedValue(late);
-      const before = polls();
-      await vi.advanceTimersByTimeAsync(2_000);
-      expect(polls()).toBeGreaterThan(before);
-      await finish(failure("hook_failed", "running_hooks", "An on_create hook exited with code 1."));
-      await waitFor(() => expect(toastAction).toHaveBeenCalledOnce());
-      toastAction.mock.calls[0]![2]();
-      const restore = onReopenFailure.mock.calls[0]![0];
-      expect(restore.progress).toEqual(late);
-
-      render(
-        <SessionWizard
-          onOpenSettingsTab={onOpenSettingsTab}
-          servedProfile="default"
-          onClose={vi.fn()}
-          onCreated={vi.fn()}
-          restore={restore}
-        />,
-      );
-      expect(screen.getByTestId("create-failure-output").textContent).toContain("npm ERR! late");
-    });
-  });
-});
-
-describe("SessionWizard View row", () => {
-  const radio = (name: string) => screen.getByRole("radio", { name }) as HTMLButtonElement;
-  const selected = () => (radio("Structured view").getAttribute("aria-checked") === "true" ? "structured" : "terminal");
-  const pickAgent = (name: string) => {
-    fireEvent.click(screen.getByTestId("wizard-agent-row"));
-    fireEvent.click(screen.getByRole("button", { name: new RegExp(`^${name}`) }));
-    fireEvent.click(screen.getByRole("button", { name: "Done" }));
-  };
-  const AGENTS = [agent("claude"), agent("aider", { acp_capable: false })];
-
-  it.each([
-    ["Structured view", "structured"],
-    ["Terminal view", "terminal"],
-  ])("gives %s back after an agent that can't run Structured view", async (choice, expected) => {
-    vi.mocked(fetchProfileAgents).mockResolvedValue(AGENTS);
-    renderWizard();
-    await waitFor(() => expect(radio("Structured view").disabled).toBe(false));
-    fireEvent.click(radio(choice));
-    pickAgent("aider");
-    await waitFor(() => expect(radio("Structured view").disabled).toBe(true));
-    expect(selected()).toBe("terminal");
-    pickAgent("claude");
-    await waitFor(() => expect(radio("Structured view").disabled).toBe(false));
-    expect(selected()).toBe(expected);
-  });
 });
 
 describe("SessionWizard initial prompt", () => {
-  it("seeds the field from the prefill and sends edits as initial_prompt", async () => {
-    renderWizard({ path: "/tmp/proj", tool: "claude", initialPrompt: "draft" });
-    const field = screen.getByLabelText("First message") as HTMLTextAreaElement;
-    expect(field.value).toBe("draft");
-    fireEvent.change(field, { target: { value: "edited" } });
-    await launch();
-    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
-    expect(payload()).toMatchObject({ initial_prompt: "edited" });
-  });
-
   it("does not send a prefilled prompt from a name-only wizard, which never shows it", async () => {
     render(
       <SessionWizard

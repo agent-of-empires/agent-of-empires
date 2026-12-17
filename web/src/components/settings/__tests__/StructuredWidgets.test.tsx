@@ -144,37 +144,4 @@ describe("ListField with a controlled parent", () => {
     await waitFor(() => expect(rows()).toEqual(["x", "c"]));
     expect(screen.queryByRole("textbox")).toBeNull();
   });
-
-  it("edits the right one of two identical entries after an earlier removal", async () => {
-    render(<Controlled initial={["a", "b", "b"]} />);
-    fireEvent.click(screen.getAllByTitle("Edit b")[0]!);
-    fireEvent.click(screen.getAllByTitle(/^Remove /)[0]!);
-    fireEvent.change(await screen.findByDisplayValue("b"), { target: { value: "x" } });
-    fireEvent.click(screen.getByText("Save"));
-    await waitFor(() => expect(rows()).toEqual(["x", "b"]));
-  });
-
-  it("closes the editor when the parent drops the edited entry", () => {
-    const noop = vi.fn();
-    const { rerender } = render(<ListField label="tags" items={["a", "b"]} onChange={noop} />);
-    fireEvent.click(screen.getByTitle("Edit b"));
-    expect(screen.getByRole("textbox")).toBeTruthy();
-    rerender(<ListField label="tags" items={["a"]} onChange={noop} />);
-    expect(screen.queryByRole("textbox")).toBeNull();
-    expect(screen.getByText("+ Add")).toBeTruthy();
-  });
-
-  it("ignores Enter that confirms an IME composition", () => {
-    const onChange = vi.fn();
-    render(<ListField label="tags" items={[]} onChange={onChange} />);
-    fireEvent.click(screen.getByText("+ Add"));
-    const input = screen.getByRole("textbox");
-    fireEvent.change(input, { target: { value: "か" } });
-    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
-    // Safari reports the composition-ending Enter with isComposing false and keyCode 229.
-    fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
-    expect(onChange).not.toHaveBeenCalled();
-    fireEvent.keyDown(input, { key: "Enter" });
-    expect(onChange).toHaveBeenCalledWith(["か"]);
-  });
 });

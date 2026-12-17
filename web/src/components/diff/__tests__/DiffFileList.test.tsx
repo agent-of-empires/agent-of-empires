@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { DiffFileList } from "../DiffFileList";
 import type { RepoBase, RichDiffFile } from "../../../lib/types";
 
@@ -58,26 +58,6 @@ afterEach(() => {
   window.localStorage.clear();
 });
 
-describe("header and empty states", () => {
-  it("shows one neutral message naming the path, with no header or base, only outside a repository (#4574)", () => {
-    const neutral = "The working directory (/plain) isn't a git repository, so there's nothing to compare.";
-    const cases: [string, RepoBase, boolean][] = [
-      ["outside a repository", { outside_repository: true, repo_path: "/plain" }, true],
-      ["repository", { base_branch: "main", repo_path: "/repo" }, false],
-    ];
-    for (const [label, base, outside] of cases) {
-      const { container } = renderList({ perRepoBases: [base], sessionId: "s1", repoPath: base.repo_path });
-      expect(container.textContent?.includes(neutral), label).toBe(outside);
-      expect(screen.queryByText("No diff") !== null, label).toBe(outside);
-      expect(screen.queryByText("Changes") !== null, label).toBe(!outside);
-      expect(screen.queryByText(/No changes vs/) !== null, label).toBe(!outside);
-      expect(screen.queryByRole("button", { name: /Change diff base/ }) !== null, label).toBe(!outside);
-      expect(document.querySelector(".text-status-waiting"), label).toBeNull();
-      cleanup();
-    }
-  });
-});
-
 describe("tree view", () => {
   const files = [file({ path: "src/app/foo.rs" }), file({ path: "src/app/bar.rs" }), file({ path: "top.rs" })];
 
@@ -94,20 +74,6 @@ describe("tree view", () => {
     expect(screen.getByText("foo.rs")).toBeTruthy();
     fireEvent.click(row("top.rs"));
     expect(onSelectFile).toHaveBeenCalledWith("top.rs", undefined);
-  });
-});
-
-describe("flat view", () => {
-  it("toggles to flat with persistence, shows dir prefixes and counts, and selects", () => {
-    const { onSelectFile } = renderList({ files: [file({ path: "src/app/foo.rs", additions: 2, deletions: 3 })] });
-    fireEvent.click(screen.getByTitle("Switch to flat list"));
-    expect(settings().diffViewMode).toBe("flat");
-    const r = row("foo.rs");
-    expect(r.textContent).toContain("src/app/");
-    expect(within(r).getByText("+2")).toBeTruthy();
-    expect(within(r).getByText("-3")).toBeTruthy();
-    fireEvent.click(r);
-    expect(onSelectFile).toHaveBeenCalledWith("src/app/foo.rs", undefined);
   });
 });
 

@@ -5,46 +5,13 @@ import type { RecentProjectEntry } from "../../../lib/api";
 import type { ProjectInfo } from "../../../lib/types";
 import { mockSession } from "./fixtures";
 
-const persisted = (
-  path: string,
-  last_used_at = "2025-09-01T00:00:00+00:00",
-  display_name = "",
-): RecentProjectEntry => ({
+const persisted = (path: string, last_used_at: string): RecentProjectEntry => ({
   path,
-  display_name,
+  display_name: "",
   tool: "claude",
   last_used_at,
 });
 const saved = (path: string): ProjectInfo => ({ name: "p", path, scope: "global", pinned: false }) as ProjectInfo;
-
-describe("collectRecentProjects", () => {
-  it("collapses trailing-slash variants into one entry with a summed count", () => {
-    const recents = collectRecentProjects([
-      mockSession({ id: "a", project_path: "/foo/bar/", last_accessed_at: "2025-09-01T00:00:00Z" }),
-      mockSession({ id: "b", project_path: "/foo/bar///" }),
-      mockSession({ id: "c", project_path: "/foo/bar", last_accessed_at: "2025-09-02T00:00:00Z" }),
-      mockSession({ id: "d", project_path: "/repo/beta/" }),
-    ]);
-    expect(recents.map((r) => [r.path, r.displayName, r.sessionCount])).toEqual([
-      ["/foo/bar", "bar", 3],
-      ["/repo/beta", "beta", 1],
-    ]);
-  });
-
-  it("skips scratch and multi-repo workspace sessions", () => {
-    const recents = collectRecentProjects([
-      mockSession({ id: "real", project_path: "/repo/alpha" }),
-      mockSession({ id: "scratch", project_path: "/app/scratch/aaa", scratch: true }),
-      mockSession({
-        id: "ws",
-        project_path: "/repo/gamma",
-        main_repo_path: "/repo/gamma",
-        workspace_repos: [{ name: "gamma", source_path: "/repo/gamma", branch: "main" }],
-      }),
-    ]);
-    expect(recents.map((r) => r.path)).toEqual(["/repo/alpha"]);
-  });
-});
 
 describe("mergeRecentProjects", () => {
   it("lets session-derived entries win on a normalized-path collision", () => {

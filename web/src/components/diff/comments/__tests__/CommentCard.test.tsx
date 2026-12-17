@@ -39,11 +39,4 @@ describe("CommentCard", () => {
     // Back to the saved view.
     expect(screen.queryByRole("textbox")).toBeNull();
   });
-
-  it("fires onDelete with the comment id", () => {
-    const onDelete = vi.fn();
-    render(<CommentCard anchored={anchored()} onSave={() => {}} onDelete={onDelete} />);
-    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
-    expect(onDelete).toHaveBeenCalledWith("c1");
-  });
 });

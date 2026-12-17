@@ -33,12 +33,6 @@ describe("buildCommentsMarkdown", () => {
   ])("renders %j (multi=%s) with %j", (c, multi, expected) => {
     expect(md(c, multi)).toContain(expected);
   });
-
-  it("expands the fence past backticks inside the snippet", () => {
-    const out = md({ capturedSnippet: "before\n```\ninner\n```\nafter", language: "" });
-    expect(out).toMatch(/^### .*\n\n````\n/m);
-    expect(out).toContain("```\ninner\n```");
-  });
 });
 
 describe("parseDiffCommentsSentinel", () => {

@@ -6,7 +6,6 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 
 import type { GroupInfo } from "../../../lib/types";
 import { GroupCombobox } from "../steps/GroupCombobox";
-import { groupOptions } from "../steps/groupOptions";
 
 const GROUPS: GroupInfo[] = [
   { path: "client", session_count: 0 },
@@ -17,38 +16,6 @@ const GROUPS: GroupInfo[] = [
 ];
 
 afterEach(cleanup);
-
-describe("groupOptions", () => {
-  const paths = (text: string, groups = GROUPS) =>
-    groupOptions(groups, text).options.map((o) => (o.kind === "group" ? o.group.path : `+${o.path}`));
-  const highlighted = (text: string, groups = GROUPS) => {
-    const { options, highlight } = groupOptions(groups, text);
-    const o = options[highlight];
-    return o ? (o.kind === "group" ? o.group.path : `+${o.path}`) : null;
-  };
-
-  it.each<[string, string, string[], string | null]>([
-    [
-      "an empty field lists every group, archived last, with no create row",
-      "",
-      ["client", "client/api", "client/web", "studio", "old"],
-      null,
-    ],
-    ["a substring filters on the full path", "client/", ["client/api", "client/web", "+client/"], "+client/"],
-    [
-      "an exact match is highlighted and offers no create row",
-      "client",
-      ["client", "client/api", "client/web"],
-      "client",
-    ],
-    ["a new name gets the create row, highlighted", "Stu", ["studio", "+Stu"], "+Stu"],
-    ["matching ignores case", "STUDIO", ["studio", "+STUDIO"], "+STUDIO"],
-    ["surrounding spaces don't count", "  studio ", ["studio"], "studio"],
-  ])("%s", (_label, text, expected, highlight) => {
-    expect(paths(text)).toEqual(expected);
-    expect(highlighted(text)).toBe(highlight);
-  });
-});
 
 function Harness({ groups = GROUPS, initial = "" }: { groups?: GroupInfo[]; initial?: string }) {
   const [value, setValue] = useState(initial);

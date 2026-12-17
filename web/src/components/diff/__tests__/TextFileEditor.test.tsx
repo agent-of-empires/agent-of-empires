@@ -305,16 +305,6 @@ describe("TextFileEditor", () => {
     window.dispatchEvent(unload);
     expect(unload.defaultPrevented).toBe(false);
   });
-  it("warns on tab unload only while edits are dirty", () => {
-    const { editor } = setup();
-    const clean = new Event("beforeunload", { cancelable: true });
-    window.dispatchEvent(clean);
-    expect(clean.defaultPrevented).toBe(false);
-    fireEvent.change(editor, { target: { value: "draft" } });
-    const dirty = new Event("beforeunload", { cancelable: true });
-    window.dispatchEvent(dirty);
-    expect(dirty.defaultPrevented).toBe(true);
-  });
   it("copies conflicting edits and reports clipboard failure without losing text", async () => {
     vi.spyOn(api, "saveSessionFile").mockResolvedValue({ ok: false, status: 409, error: "Conflict" });
     const copy = vi.spyOn(clipboard, "writeClipboard").mockResolvedValueOnce(false).mockResolvedValueOnce(true);

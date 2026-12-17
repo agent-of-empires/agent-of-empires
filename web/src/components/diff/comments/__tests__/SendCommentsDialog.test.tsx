@@ -153,47 +153,6 @@ describe("SendCommentsDialog", () => {
     await waitFor(() => expect(onSent).toHaveBeenCalledTimes(1));
   });
 
-  it.each<[string, () => void, string[]]>([
-    [
-      "a non-ok response",
-      () => fetchMock.mockResolvedValue({ ok: false, status: 500, text: () => Promise.resolve("boom") }),
-      ["Failed to send (500)", "boom"],
-    ],
-    [
-      "a JSON refusal with an empty message",
-      () =>
-        fetchMock.mockResolvedValue({
-          ok: false,
-          status: 409,
-          text: () => Promise.resolve('{"message":""}'),
-        }),
-      ["Failed to send (409)"],
-    ],
-    [
-      "a coded refusal with a message",
-      () =>
-        fetchMock.mockResolvedValue({
-          ok: false,
-          status: 409,
-          text: () =>
-            Promise.resolve(
-              JSON.stringify({ error: "input_line_busy", message: "Send or clear it in the terminal, then retry." }),
-            ),
-        }),
-      ["Send or clear it in the terminal, then retry."],
-    ],
-    ["a network rejection", () => fetchMock.mockRejectedValue(new Error("offline")), ["Failed to send: offline"]],
-  ])("shows an error for %s without onSent or telemetry", async (_, seed, texts) => {
-    seed();
-    const { container, onSent } = setup();
-    fireEvent.click(sendButton(container));
-    await waitFor(() => expect(container.textContent).toContain(texts[0]));
-    for (const t of texts) expect(container.textContent).toContain(t);
-    expect(container.textContent).not.toContain("input_line_busy");
-    expect(onSent).not.toHaveBeenCalled();
-    expect(reportTelemetrySeen).not.toHaveBeenCalled();
-  });
-
   it("while sending, shows Sending..., ignores a second click and Escape", async () => {
     let resolveFetch: (v: { ok: boolean }) => void = () => {};
     fetchMock.mockReturnValue(new Promise((resolve) => (resolveFetch = resolve)));

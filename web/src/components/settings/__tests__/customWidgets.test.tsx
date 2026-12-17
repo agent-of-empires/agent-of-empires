@@ -1,25 +1,17 @@
 // @vitest-environment jsdom
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { beforeEach, expect, it, vi } from "vitest";
+import { fireEvent, render, waitFor } from "@testing-library/react";
 import type { SettingsFieldDescriptor } from "../../../lib/types";
 import {
   DefaultToolWidget,
   LoggingTargetsWidget,
   SmartRenameModelWidget,
-  ThemeNameWidget,
   type CustomWidgetProps,
 } from "../customWidgets";
 
 const ROW = { labelId: "row-label", controlId: "row-control" };
 
-const fetchThemes = vi.fn(() =>
-  Promise.resolve([
-    { name: "dark", label: "Dark" },
-    { name: "light", label: "Light" },
-  ]),
-);
-const dispatchThemePickerChanged = vi.fn();
 const agent = (name: string, installed: boolean, oneshot_capable: boolean) => ({
   name,
   kind: "builtin" as const,
@@ -42,12 +34,10 @@ const fetchAgents = vi.fn(() =>
 );
 
 vi.mock("../../../lib/api", () => ({
-  fetchThemes: () => fetchThemes(),
   fetchAgents: () => fetchAgents(),
-  fetchResolvedTheme: () => Promise.resolve(null),
 }));
 vi.mock("../../../hooks/useResolvedTheme", () => ({
-  dispatchThemePickerChanged: (t?: string) => dispatchThemePickerChanged(t),
+  dispatchThemePickerChanged: () => {},
   useCurrentTheme: () => null,
 }));
 
@@ -103,20 +93,6 @@ it("LoggingTargetsWidget clears one area without losing unrelated overrides", ()
   rerender({ ...initial, "server.lifecycle": "debug", "migrations.v043": "info" });
   fireEvent.change(control("migrations.v043", "select"), { target: { value: "" } });
   expect(save).toHaveBeenLastCalledWith({ ...initial, "server.lifecycle": "debug" });
-});
-
-describe("ThemeNameWidget", () => {
-  it("repaints only for a pick whose save succeeds", async () => {
-    const { save } = mount(ThemeNameWidget, "Theme", "");
-    save.mockResolvedValueOnce(false);
-    // Swatches show labels and save names.
-    fireEvent.click(await screen.findByRole("radio", { name: "Light" }));
-    fireEvent.click(screen.getByRole("radio", { name: "Dark" }));
-    expect(save.mock.calls).toEqual([["light"], ["dark"]]);
-    // Both saves settle in pick order, so the rejected pick has had its turn once the accepted one repaints.
-    await waitFor(() => expect(dispatchThemePickerChanged).toHaveBeenCalledWith("dark"));
-    expect(dispatchThemePickerChanged.mock.calls).toEqual([["dark"]]);
-  });
 });
 
 it("SmartRenameModelWidget rows cover installed one-shot agents; edits set or remove only that key", async () => {

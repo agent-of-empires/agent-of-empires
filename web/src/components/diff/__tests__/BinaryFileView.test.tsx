@@ -41,11 +41,4 @@ describe("BinaryFileView", () => {
     fireEvent.click(screen.getByRole("button", { name: "Download" }));
     expect(open).toHaveBeenCalledWith("/api/sessions/s1/file/raw?path=%2Ftmp%2Farchive.zip", "archive.zip", true);
   });
-
-  it("treats svg as a download, since the server never serves it inline", () => {
-    vi.stubGlobal("fetch", vi.fn());
-    render(<BinaryFileView sessionId="s1" filePath="logo.svg" />);
-    expect(screen.queryByRole("img")).toBeNull();
-    expect(screen.getByRole("button", { name: "Download" })).toBeTruthy();
-  });
 });

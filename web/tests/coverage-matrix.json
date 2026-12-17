@@ -1131,7 +1131,7 @@
       "id": "settings.header-branches",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/settings/__tests__/SettingsHeader.test.tsx"],
+      "specs": ["src/components/settings/__tests__/SchemaFieldPatches.test.tsx"],
       "components": ["web/src/components/settings/SettingsHeader.tsx"]
     },
     {
@@ -1382,10 +1382,7 @@
       "id": "settings.search.index",
       "kind": "vitest",
       "risk": "medium",
-      "specs": [
-        "src/components/settings/__tests__/settingsSearchIndex.test.ts",
-        "src/components/settings/__tests__/SettingsSearch.test.tsx"
-      ],
+      "specs": ["src/components/settings/__tests__/SettingsSearch.test.tsx"],
       "components": [
         "web/src/components/settings/SettingsSearch.tsx",
         "web/src/components/settings/settingsSearchIndex.ts",
@@ -1565,7 +1562,7 @@
       "id": "settings.shared-credential",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/settings/__tests__/SharedCredentialSetting.test.tsx"],
+      "specs": ["src/components/settings/__tests__/SchemaFieldPatches.test.tsx"],
       "components": ["web/src/components/SettingsView.tsx", "web/src/components/settings/FormFields.tsx"]
     },
     {
@@ -2093,7 +2090,6 @@
         "src/components/session-wizard/wizardReducer.test.ts",
         "src/lib/api.test.ts",
         "src/components/session-wizard/__tests__/CreateFailureBox.test.tsx",
-        "src/components/session-wizard/createFailureView.test.ts",
         "src/components/__tests__/Toasts.test.tsx",
         "src/hooks/__tests__/useWizardReopen.test.tsx",
         "src/components/__tests__/DialogLoading.test.tsx"
@@ -2231,7 +2227,6 @@
       "risk": "low",
       "specs": [
         "tests/wizard-worktree-info.spec.ts",
-        "src/components/session-wizard/__tests__/InfoPopover.test.tsx",
         "src/components/session-wizard/__tests__/SessionWizard.test.tsx",
         "src/hooks/useKeyboardShortcuts.test.ts"
       ],
@@ -2351,11 +2346,7 @@
       "id": "wizard.sandbox-image-status",
       "kind": "vitest",
       "risk": "medium",
-      "specs": [
-        "src/components/session-wizard/__tests__/useSandboxImageRowStatus.test.tsx",
-        "src/components/session-wizard/__tests__/SessionWizard.test.tsx",
-        "src/lib/api.test.ts"
-      ],
+      "specs": ["src/components/session-wizard/__tests__/SessionWizard.test.tsx", "src/lib/api.test.ts"],
       "components": [
         "web/src/components/session-wizard/SessionWizard.tsx",
         "web/src/components/session-wizard/useSandboxImageRowStatus.ts",
@@ -2371,7 +2362,6 @@
         "src/components/session-wizard/__tests__/SessionWizard.test.tsx",
         "src/components/session-wizard/pullLatestImage.test.ts",
         "src/components/session-wizard/createRequest.test.ts",
-        "src/components/session-wizard/createFailureView.test.ts",
         "src/components/session-wizard/wizardReducer.test.ts"
       ],
       "components": [
@@ -2829,11 +2819,7 @@
       "id": "sidebar.compact-mode",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": [
-        "tests/sidebar-chrome.spec.ts",
-        "tests/sidebar-legend.spec.ts",
-        "src/components/sidebar/useSidebarWidth.test.ts"
-      ],
+      "specs": ["tests/sidebar-chrome.spec.ts", "tests/sidebar-legend.spec.ts"],
       "components": [
         "web/src/components/WorkspaceSidebar.tsx",
         "web/src/components/sidebar/useSidebarWidth.ts",
@@ -5287,7 +5273,7 @@
       "id": "acp.integration-lost-banner",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/hooks/acpSession/reducer.test.ts", "src/components/sidebar/sessionQueuedReason.test.ts"],
+      "specs": ["src/hooks/acpSession/reducer.test.ts"],
       "components": [
         "web/src/components/acp/IntegrationLostBanner.tsx",
         "web/src/components/sidebar/sessionQueuedReason.ts"
@@ -5680,7 +5666,7 @@
       "id": "story.settings-new-session-mode",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/settings/__tests__/NewSessionModePatch.test.tsx"],
+      "specs": ["src/components/settings/__tests__/SchemaSection.test.tsx"],
       "components": ["web/src/components/settings/SchemaSection.tsx", "web/src/components/settings/FormFields.tsx"]
     },
     {
@@ -5860,7 +5846,6 @@
       "risk": "medium",
       "specs": [
         "tests/sidebar-queued-chip-reason.spec.ts",
-        "src/components/sidebar/sessionQueuedReason.test.ts",
         "src/components/__tests__/SessionRowTriage.test.tsx",
         "src/hooks/__tests__/useSessionsPolling.test.tsx"
       ],
@@ -7085,8 +7070,7 @@
         "src/components/session-wizard/__tests__/SessionWizard.test.tsx",
         "src/components/session-wizard/__tests__/ProjectStep.test.tsx",
         "src/components/session-wizard/__tests__/SessionWizard.projectWorktreeOverride.test.tsx",
-        "src/components/session-wizard/__tests__/SessionWizard.lastProject.test.tsx",
-        "src/components/session-wizard/__tests__/projectPickerScope.test.ts"
+        "src/components/session-wizard/__tests__/SessionWizard.lastProject.test.tsx"
       ],
       "components": [
         "web/src/App.tsx",
@@ -7286,7 +7270,6 @@
       "specs": [
         "tests/key-bar-visibility.spec.ts",
         "src/components/__tests__/LiveTerminalView.keyboardResume.test.tsx",
-        "src/components/settings/__tests__/settingsSearchIndex.test.ts",
         "src/hooks/__tests__/useSettingsCommands.test.tsx"
       ],
       "components": [

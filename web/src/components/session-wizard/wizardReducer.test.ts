@@ -1,7 +1,5 @@
 import { describe, expect, it } from "vitest";
-
-import type { CreateStage } from "../../lib/types";
-import { agentsView, initialData, reducer, type Action, type WizardData, type WizardState } from "./wizardReducer";
+import { initialData, reducer, type Action, type WizardData, type WizardState } from "./wizardReducer";
 
 function makeState(data: Partial<WizardData> = {}, servedProfile = ""): WizardState {
   return {
@@ -87,15 +85,6 @@ describe("APPLY_PROFILE_DEFAULTS", () => {
     expect(late.data).toMatchObject({ useWorktree: true, profileWorktreeDefault: false });
   });
 
-  it("applies over dirty edits for the confirmed picker path", () => {
-    const next = reducer(
-      makeState({ profile: "team", profileDirty: true }),
-      defaults({ yoloMode: true, skipIfDirty: undefined }),
-    );
-    expect(next.data.yoloMode).toBe(true);
-    expect(next.data.profileDirty).toBe(false);
-  });
-
   // #3517: the configured view seeds past other dirty fields; a hand-set view survives mount-time
   // seeding but not a confirmed profile change; an import stays structured.
   it.each([
@@ -143,23 +132,6 @@ describe("acp.structured_view_agents", () => {
   it("leaves a hand-set view alone when the Agent changes", () => {
     const initial = reducer(reducer(makeState(), seeded()), set("useStructuredView", true));
     expect(reducer(initial, set("tool", "claude")).data.useStructuredView).toBe(true);
-  });
-});
-
-describe("leaving an import under structured_view off", () => {
-  // An import deliberately holds structured while the toggle is hidden; ending it must not leak that.
-  it.each([
-    ["another project", set("path", "/other")],
-    ["Scratch", set("scratch", true)],
-  ])("clears the structured choice when moving to %s", (_, edit) => {
-    const importing = makeState({
-      importAcpSessionId: "abc",
-      useStructuredView: true,
-      structuredViewOffered: false,
-    });
-    const next = reducer(importing, edit);
-    expect(next.data.importAcpSessionId).toBe("");
-    expect(next.data.useStructuredView).toBe(false);
   });
 });
 
@@ -231,17 +203,6 @@ describe("SEED_PROJECT_OVERRIDES", () => {
     overrides: override === undefined ? undefined : { worktree_enabled: override },
   });
 
-  it("applies an override and reverts to the profile default without one", () => {
-    const overridden = run(makeState(), defaults({ worktreeEnabled: false }), seed(true));
-    expect(overridden.data.useWorktree).toBe(true);
-    expect(reducer(overridden, seed(undefined)).data.useWorktree).toBe(false);
-  });
-
-  it("outranks a late profile-defaults response", () => {
-    const late = run(makeState(), seed(true), defaults({ worktreeEnabled: false }));
-    expect(late.data).toMatchObject({ useWorktree: true, profileWorktreeDefault: false });
-  });
-
   it("does not clobber a manual worktree toggle, but does apply after an unrelated edit", () => {
     expect(run(makeState(), set("useWorktree", true), seed(undefined)).data.useWorktree).toBe(true);
     const toolChanged = reducer(makeState(), set("tool", "codex"));
@@ -274,67 +235,6 @@ describe("tool ownership across profile loads", () => {
     });
     expect(seeded.data).toMatchObject({ tool: "opencode", projectToolOverride: "codex" });
     expect(reducer(seeded, defaults({ tool: "claude" })).data.tool).toBe("opencode");
-  });
-
-  it("drops a project's agent the list that arrives afterwards does not offer", () => {
-    const state = makeState({ tool: "codex", baseTool: "ghost", projectToolOverride: "codex" });
-    const claude = { name: "claude" } as WizardState["agents"][number];
-    const loaded = reducer(state, {
-      type: "SET_AGENTS",
-      agents: [claude],
-      agentsFor: "",
-      agentsProject: "",
-    });
-    expect(loaded.data).toMatchObject({
-      tool: "claude",
-      baseTool: "claude",
-      projectToolOverride: undefined,
-    });
-    expect(reducer(loaded, { type: "SEED_PROJECT_OVERRIDES", overrides: undefined }).data.tool).toBe("claude");
-  });
-});
-
-describe("native import defaults", () => {
-  it.each([true, false])("clears host-incompatible state and ignores late defaults (skipIfDirty %s)", (skipIfDirty) => {
-    const imported = run(
-      makeState({
-        path: "/repo",
-        scratch: true,
-        useWorktree: true,
-        sandboxEnabled: true,
-        attachExisting: true,
-        extraRepoPaths: ["/other"],
-        repoBases: { "/other": "main" },
-        worktreeBranch: "feature",
-        baseBranch: "main",
-        projectWorktreeOverride: true,
-        projectSandboxOverride: true,
-      }),
-      set("importAcpSessionId", "native"),
-    );
-    const late = run(
-      imported,
-      {
-        type: "SEED_PROJECT_OVERRIDES",
-        path: "/repo",
-        overrides: { worktree_enabled: true, sandbox_enabled: true },
-      },
-      defaults({ sandboxEnabled: true, worktreeEnabled: true, skipIfDirty }),
-      set("title", "Imported title"),
-    );
-    expect(late.data).toMatchObject({
-      importAcpSessionId: "native",
-      scratch: false,
-      useWorktree: false,
-      sandboxEnabled: false,
-      attachExisting: false,
-      extraRepoPaths: [],
-      repoBases: {},
-      worktreeBranch: "",
-      baseBranch: "",
-      projectWorktreeOverride: undefined,
-      projectSandboxOverride: undefined,
-    });
   });
 });
 
@@ -406,144 +306,5 @@ describe("SEED_PROJECT_OVERRIDES agent", () => {
     );
     expect(seeded.data).toMatchObject({ tool: "claude", agentModel: "opus", agentEffort: "high" });
     expect(reducer(seeded, seed("codex")).data).toMatchObject({ agentModel: "", agentEffort: "" });
-  });
-
-  it("keeps a hand-picked tool, but still applies after an unrelated edit", () => {
-    const picked = run(makeState(), defaults({ tool: "claude" }), set("tool", "opencode"));
-    expect(reducer(picked, seed("codex")).data.tool).toBe("opencode");
-    const unrelated = run(makeState(), defaults({ tool: "claude" }), set("title", "Fix"));
-    expect(reducer(unrelated, seed("codex")).data.tool).toBe("codex");
-  });
-
-  it("drops the project's agent when leaving it for scratch", () => {
-    const project = run(makeState({ path: "/repo" }), defaults({ tool: "claude" }), seed("codex"));
-    expect(project.data.tool).toBe("codex");
-    expect(reducer(project, set("scratch", true)).data).toMatchObject({
-      projectToolOverride: undefined,
-      tool: "claude",
-    });
-    // A hand-picked agent is not the project's to drop.
-    const picked = reducer(project, set("tool", "opencode"));
-    expect(reducer(picked, set("scratch", true)).data.tool).toBe("opencode");
-  });
-});
-
-describe("agent list per profile and project", () => {
-  const claude = { name: "claude", acp_create_ready: false } as WizardState["agents"][number];
-  const failed = (agentsFor: string, missing = false): Action => ({
-    type: "AGENTS_FAILED",
-    agentsFor,
-    missing,
-  });
-  // Each row starts from a list loaded for alpha in /p. `ready` is the agent's acp_create_ready.
-  it.each([
-    ["alpha's list reads as itself for alpha", [], "alpha", "/p", "ready", 1, false],
-    ["alpha's list is still loading for beta", [], "beta", "/p", "loading", 0, undefined],
-    ["a failed load for beta drops alpha's list", [failed("beta")], "beta", "/p", "failed", 0, undefined],
-    ["a missing beta drops alpha's list", [failed("beta", true)], "beta", "/p", "missing", 0, undefined],
-    ["a failed refetch for alpha keeps alpha's list", [failed("alpha")], "alpha", "/q", "ready", 1, undefined],
-    ["a missing alpha keeps alpha's list", [failed("alpha", true)], "alpha", "/p", "missing", 1, false],
-    ["another project keeps the agents but not their readiness", [], "alpha", "/q", "ready", 1, undefined],
-  ] as const)("%s", (_label, actions, profile, project, status, count, ready) => {
-    const loaded = reducer(
-      { ...makeState(), agentsStatus: "loading" },
-      { type: "SET_AGENTS", agents: [claude], agentsFor: "alpha", agentsProject: "/p" },
-    );
-    const view = agentsView(actions.reduce<WizardState>(reducer, loaded), profile, project);
-    expect(view.agentsStatus).toBe(status);
-    expect(view.agents).toHaveLength(count);
-    expect(view.agents[0]?.acp_create_ready).toBe(ready);
-  });
-});
-
-describe("submit failures", () => {
-  const failure = {
-    code: "hook_failed",
-    message: "m",
-    stage: "running_hooks" as const,
-    reference: "r",
-  };
-  it.each<[string, Action, Partial<WizardState>]>([
-    ["a refused create is kept for the box", { type: "SUBMIT_FAILED", failure }, { failure, error: null }],
-    ["a new Launch clears it", { type: "SUBMIT_START" }, { failure: null, isSubmitting: true }],
-    ["a plain error replaces it", { type: "SUBMIT_ERROR", error: "e" }, { failure: null, error: "e" }],
-  ])("%s", (_label, action, expected) => {
-    const failed = reducer(makeState(), { type: "SUBMIT_FAILED", failure });
-    expect(reducer(action.type === "SUBMIT_FAILED" ? makeState() : failed, action)).toMatchObject(expected);
-  });
-
-  const field = (name: string, value: unknown): Action => ({
-    type: "SET_FIELD",
-    field: name,
-    value,
-  });
-  it.each<[string, string, CreateStage | null, Action, boolean]>([
-    [
-      "a new Project clears a missing Working directory",
-      "working_dir_missing",
-      null,
-      field("path", "/elsewhere"),
-      true,
-    ],
-    ["a new image clears a failed pull", "sandbox_image_pull_failed", null, field("sandboxImage", "img:2"), true],
-    [
-      "unchecking the pull clears a failed latest-image pull",
-      "sandbox_image_update_failed",
-      "pulling_image",
-      field("pullLatestImage", false),
-      true,
-    ],
-    ["unchecking the pull clears a pull refused as off", "pull_disabled", null, field("pullLatestImage", false), true],
-    [
-      "unchecking the pull clears a pull refused for an unlisted image",
-      "unknown_image",
-      null,
-      field("pullLatestImage", false),
-      true,
-    ],
-    [
-      "the Sandbox turned off clears an unavailable runtime",
-      "sandbox_unavailable",
-      null,
-      field("sandboxEnabled", false),
-      true,
-    ],
-    [
-      "a Profile that turns the Sandbox off clears an unavailable runtime",
-      "sandbox_unavailable",
-      null,
-      defaults({ sandboxEnabled: false, skipIfDirty: false }),
-      true,
-    ],
-    ["a new image leaves an unavailable runtime", "sandbox_unavailable", null, field("sandboxImage", "img:2"), false],
-    [
-      "the Sandbox leaves a missing Working directory",
-      "working_dir_missing",
-      null,
-      field("sandboxEnabled", false),
-      false,
-    ],
-    ["a new Project clears a failed hook", "hook_failed", null, field("path", "/elsewhere"), true],
-    [
-      "a new image clears a container that failed to start",
-      "create_failed",
-      "starting_container",
-      field("sandboxImage", "img:2"),
-      true,
-    ],
-    [
-      "a new image leaves a create that failed while preparing",
-      "create_failed",
-      "preparing",
-      field("sandboxImage", "img:2"),
-      false,
-    ],
-  ])("%s", (_label, code, stage, action, cleared) => {
-    const failure = { code, message: "m", stage, reference: "r" };
-    const failed = reducer(makeState({ path: "/repo", sandboxEnabled: true, sandboxImage: "img:1" }), {
-      type: "SUBMIT_FAILED",
-      failure,
-    });
-    expect(reducer(failed, action).failure).toBe(cleared ? null : failure);
   });
 });

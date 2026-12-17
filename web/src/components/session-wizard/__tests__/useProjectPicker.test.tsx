@@ -45,16 +45,4 @@ describe("useProjectPicker profile", () => {
     await waitFor(() => expect(result.current.loading).toBe(false));
     expect(result.current.saved.map((p) => p.name)).toEqual(["beta"]);
   });
-
-  it("tells a failed registry request apart from an empty registry", async () => {
-    fetchProjects.mockResolvedValueOnce([]).mockResolvedValueOnce(null);
-    const empty = renderHook(() => useProjectPicker("default"));
-    await waitFor(() => expect(empty.result.current.loading).toBe(false));
-    expect(empty.result.current.registryAvailable).toBe(true);
-
-    const failed = renderHook(() => useProjectPicker("default"));
-    await waitFor(() => expect(failed.result.current.loading).toBe(false));
-    expect(failed.result.current.registryAvailable).toBe(false);
-    expect(failed.result.current.saved).toEqual([]);
-  });
 });

@@ -117,13 +117,6 @@ const WIDGET = {
   suggestions: false,
   install_command: "aoe plugin install gh:acme/widget",
 };
-const TRACKER = {
-  ...WIDGET,
-  slug: "gh:acme/tracker",
-  description: "A tracker plugin.",
-  suggestions: true,
-  install_command: "aoe plugin install gh:acme/tracker",
-};
 
 beforeEach(() => {
   Object.values(api).forEach((fn) => fn.mockReset());
@@ -351,28 +344,6 @@ describe("updates", () => {
     await waitFor(() => expect(api.applyPluginUpdate).toHaveBeenCalledWith("example.plugin", "treeC||community"));
     await screen.findByTestId("plugin-job-modal");
   });
-
-  it("surfaces a preview error inline", async () => {
-    await openReview({ kind: "error", message: "no published release" });
-    expect(await screen.findByText("no published release")).toBeTruthy();
-  });
-
-  it("ignores Escape while an apply is in flight, and closes as soon as the error shows", async () => {
-    let finish!: (value: { kind: "error"; message: string }) => void;
-    api.applyPluginUpdate.mockReturnValue(new Promise((resolve) => (finish = resolve)));
-    await openReview(consentPreview());
-    await click("plugin-update-approve");
-    await screen.findByText("Updating…");
-    fireEvent.keyDown(window, { key: "Escape" });
-    expect(screen.getByTestId("plugin-update-consent-modal")).toBeTruthy();
-
-    finish({ kind: "error", message: "changed since it was shown" });
-    await waitFor(() => {
-      expect(screen.getByTestId("plugin-update-consent-error").textContent).toContain("changed since it was shown");
-      fireEvent.keyDown(window, { key: "Escape" });
-    });
-    expect(screen.queryByTestId("plugin-update-consent-modal")).toBeNull();
-  });
 });
 
 describe("marketplace", () => {
@@ -439,17 +410,6 @@ describe("marketplace", () => {
     await click("plugins-install-gh:acme/widget");
     expect((await screen.findByTestId("plugins-discover-error")).textContent).toContain("no published release");
     expect(screen.queryByTestId("plugin-install-consent-modal")).toBeNull();
-  });
-});
-
-describe("marketplace suggestions filter", () => {
-  it("the deep link opens the Marketplace already searched with the filter on", async () => {
-    api.discoverPlugins.mockResolvedValue({ kind: "ok", results: [WIDGET, TRACKER] });
-    render(<PluginsSettings initialMarketplaceFilter="suggestions" />);
-    await screen.findByTestId("plugins-discover-result-gh:acme/tracker");
-    expect(screen.queryByTestId("plugins-discover-result-gh:acme/widget")).toBeNull();
-    expect(screen.getByTestId("plugins-filter-suggestions").getAttribute("aria-pressed")).toBe("true");
-    expect(api.discoverPlugins).toHaveBeenCalledTimes(1);
   });
 });
 

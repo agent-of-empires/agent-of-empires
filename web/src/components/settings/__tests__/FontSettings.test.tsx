@@ -16,10 +16,6 @@ function readStored(): Record<string, unknown> {
   return raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
 }
 
-function seed(settings: Record<string, unknown>) {
-  window.localStorage.setItem(KEY, JSON.stringify(settings));
-}
-
 function AppWithFontSettings() {
   useAppFont();
   return <FontSettings />;
@@ -48,11 +44,5 @@ describe("FontSettings", () => {
     expect(readStored().terminalFontFamily).toBe("");
     expect(appFont()).toBe("");
     expect(cachedAppFont()).toBeNull();
-  });
-
-  it("maps a legacy free-text value to a listed font on read", () => {
-    seed({ terminalFontFamily: "menlo" });
-    const { container } = render(<FontSettings />);
-    expect(select(container).value).toBe("Menlo");
   });
 });

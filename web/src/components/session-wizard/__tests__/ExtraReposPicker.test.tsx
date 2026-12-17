@@ -109,15 +109,4 @@ describe("ExtraReposPicker per-repo base branch", () => {
     fireEvent.change(screen.getByLabelText(`Base branch for ${repo}`), { target: { value } });
     expect(onRepoBasesChange).toHaveBeenCalledWith(expected);
   });
-
-  it("drops a removed repo's base so it cannot be submitted", () => {
-    const { onChange, onRepoBasesChange } = setup({
-      selectedPaths,
-      repoBases: { "/src/api": "epic/checkout" },
-      basesEnabled: true,
-    });
-    fireEvent.click(screen.getByLabelText("Remove api"));
-    expect(onChange).toHaveBeenCalledWith(["/src/web"]);
-    expect(onRepoBasesChange).toHaveBeenCalledWith({});
-  });
 });

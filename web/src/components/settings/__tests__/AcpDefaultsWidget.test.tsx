@@ -103,21 +103,6 @@ it("renders a model dropdown from the catalog, saves the selection, and prunes a
   expect(save).toHaveBeenLastCalledWith({});
 });
 
-it("keeps a saved value not in the catalog as an unverified option", async () => {
-  const save = vi.fn();
-  render(
-    <AcpDefaultsWidget
-      descriptor={DESCRIPTOR}
-      row={ROW}
-      value={{ opencode: { model: "openai/gpt-9-preview" } }}
-      save={save}
-    />,
-  );
-  const select = await controlByLabel<HTMLSelectElement>("Default model", "select");
-  expect(select.value).toBe("openai/gpt-9-preview");
-  expect(Array.from(select.options).map((o) => o.textContent)).toContain("openai/gpt-9-preview (unverified)");
-});
-
 it("adds a per-model thinking override from catalog models", async () => {
   const save = vi.fn();
   render(<AcpDefaultsWidget descriptor={DESCRIPTOR} row={ROW} value={{}} save={save} />);

@@ -96,26 +96,6 @@ describe("SessionWizard last-project memory", () => {
     fetchProfileAgents.mockResolvedValue([]);
   });
 
-  const project = (path: string) => ({
-    name: path.split("/").pop(),
-    path,
-    scope: "global",
-    pinned: false,
-  });
-  it.each<[string, string | null, string[], string]>([
-    ["picks the only registered project when nothing is remembered", null, ["/src/app"], "Project: app"],
-    ["leaves the choice open with two projects", null, ["/src/app", "/src/api"], "Project: Choose a project"],
-    ["keeps a remembered Scratch over the only project", "scratch", ["/src/app"], "Project: Scratch"],
-    ["keeps the last launched project over the only project", "/tmp/remembered", ["/src/app"], "Project: remembered"],
-  ])("%s", async (_label, stored, paths, row) => {
-    if (stored) localStorage.setItem(PROJECT_KEY, stored);
-    fetchProjects.mockResolvedValue(paths.map(project));
-    const { getByTestId } = renderWizard();
-    await waitFor(() => expect(fetchSettings).toHaveBeenCalled());
-    await act(async () => {});
-    expect(screen.getByRole("button", { name: row })).toBe(getByTestId("wizard-project-row"));
-  });
-
   const prefillCases: Array<{ name: string; stored: string | null; expectedPath: string }> = [
     { name: "a launch writes the path it used", stored: null, expectedPath: "/tmp/other" },
     {

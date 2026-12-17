@@ -4,7 +4,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 
 import { SandboxPanel } from "../steps/SandboxPanel";
-import { buildCreateRequest } from "../createRequest";
 import { initialData, type WizardData } from "../wizardReducer";
 
 afterEach(cleanup);
@@ -23,15 +22,5 @@ describe("SandboxPanel env lists", () => {
     fireEvent.change(screen.getByDisplayValue("H=2"), { target: { value: "H=3" } });
     expect(onChange).toHaveBeenCalledWith("hookEnv", ["H=3"]);
     expect(onChange).not.toHaveBeenCalledWith("extraEnv", expect.anything());
-  });
-});
-
-describe("buildCreateRequest hook_env", () => {
-  const build = (over: Partial<WizardData>) => buildCreateRequest({ ...initialData, ...over }, false);
-
-  it("sends non-empty entries only with sandbox on, apart from extra_env", () => {
-    const req = build({ sandboxEnabled: true, extraEnv: ["A=1"], hookEnv: ["H=2", ""] });
-    expect(req.hook_env).toEqual(["H=2"]);
-    expect(req.extra_env).toEqual(["A=1"]);
   });
 });

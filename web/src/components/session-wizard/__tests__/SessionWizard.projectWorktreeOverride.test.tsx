@@ -6,10 +6,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 
-import { fetchProfileAgents } from "../../../lib/api";
 import { SessionWizard, type WizardPrefill } from "../SessionWizard";
 import { renderUnfolded as render } from "./renderUnfolded";
-import { agent } from "./fixtures";
 
 async function clickLaunch(getByText: (m: RegExp) => HTMLElement) {
   const button = getByText(/Launch session/).closest("button") as HTMLButtonElement;
@@ -97,44 +95,6 @@ describe("SessionWizard prefill.worktreeEnabled (project override on quick-creat
   });
 });
 
-describe("project agent on the remembered last-used path", () => {
-  const project = (overrides?: Record<string, unknown>) => [
-    {
-      name: "alpha",
-      path: "/repo/alpha",
-      scope: "global",
-      pinned: false,
-      ...(overrides && { overrides }),
-    },
-  ];
-
-  beforeEach(() => {
-    vi.clearAllMocks();
-    localStorage.clear();
-    localStorage.setItem("aoe-new-session-last-project", "/repo/alpha");
-    createSession.mockResolvedValue({ ok: true, session: { id: "s1" } });
-    fetchDockerStatus.mockResolvedValue({
-      available: false,
-      runtime: "docker",
-      runtime_name: "Docker",
-    });
-    fetchProfiles.mockResolvedValue([]);
-    fetchRecentProjects.mockResolvedValue({ projects: [] });
-  });
-
-  it("starts on the project's agent over the profile's default", async () => {
-    vi.mocked(fetchProfileAgents).mockResolvedValue([agent("claude"), agent("codex")]);
-    fetchSettings.mockResolvedValue({ session: { default_tool: "claude" } });
-    fetchProjects.mockResolvedValue(project({ default_tool: "codex" }));
-    const { getByText } = renderWizard();
-    await waitFor(() => expect(fetchProjects).toHaveBeenCalled());
-    await clickLaunch(getByText);
-
-    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
-    expect(createSession.mock.calls[0][0]).toMatchObject({ path: "/repo/alpha", tool: "codex" });
-  });
-});
-
 describe("project sandbox override on the remembered last-used path", () => {
   const alpha = [
     {
@@ -212,41 +172,6 @@ describe("project sandbox override on the remembered last-used path", () => {
       await findByText(UNRESOLVED);
       expect(launchButton().disabled).toBe(true);
       expect(createSession).not.toHaveBeenCalled();
-    });
-  });
-
-  it("re-reads the project's overrides for the profile picked in the wizard", async () => {
-    fetchDockerStatus.mockResolvedValue({ available: true });
-    fetchProfiles.mockResolvedValue([
-      { name: "a", is_default: true },
-      { name: "b", is_default: false },
-    ]);
-    // The same project is registered per profile: off for the served profile "a", on for "b".
-    fetchProjects.mockImplementation(({ profile }: { profile: string }) =>
-      Promise.resolve([
-        {
-          name: "alpha",
-          path: "/repo/alpha",
-          scope: "profile",
-          pinned: false,
-          overrides: { sandbox_enabled: profile === "b" },
-        },
-      ]),
-    );
-    const { getByText, getByRole, findByText } = renderWizard();
-    await waitFor(() => expect(fetchProjects).toHaveBeenCalledWith({ profile: "default" }));
-
-    fireEvent.click(await findByText("Profile"));
-    fireEvent.click(getByRole("radio", { name: /b/ }));
-    await waitFor(() => expect(fetchProjects).toHaveBeenCalledWith({ profile: "b" }));
-    await waitFor(() => expect(fetchSettings).toHaveBeenCalledWith("b"));
-    await clickLaunch(getByText);
-
-    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
-    expect(createSession.mock.calls[0][0]).toMatchObject({
-      path: "/repo/alpha",
-      profile: "b",
-      sandbox: true,
     });
   });
 

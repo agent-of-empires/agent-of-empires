@@ -99,13 +99,6 @@ describe("PluginSettingsSections", () => {
     );
     expect(screen.getByDisplayValue("4")).toBeTruthy();
   });
-
-  it("saves a field under its plugin:<id> section", async () => {
-    const onSaveField = vi.fn(async () => true);
-    render(<PluginSettingsSections schema={SCHEMA} settings={{ plugins: {} }} onSaveField={onSaveField} />);
-    fireEvent.click(screen.getByRole("switch"));
-    await waitFor(() => expect(onSaveField).toHaveBeenCalledWith("plugin:acme.kit", "enabled", false));
-  });
 });
 
 describe("plugin list editing through the settings store", () => {

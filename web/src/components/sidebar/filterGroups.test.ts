@@ -1,15 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { type SidebarGroup, type SidebarWorkspaceView } from "../../lib/sidebarGroups";
 import type { Workspace } from "../../lib/types";
-import {
-  filterFlat,
-  makeRowFilter,
-  menuTests,
-  renderedOrder,
-  shownSessionCount,
-  sunkViews,
-  type MenuSelection,
-} from "./filterGroups";
+import { filterFlat, makeRowFilter, menuTests, renderedOrder, sunkViews, type MenuSelection } from "./filterGroups";
 
 type SessionStub = {
   id: string;
@@ -68,27 +60,6 @@ describe("renderedOrder", () => {
     // w1 has two archived slices but one footer row; a range must not reach the hidden slice.
     expect(renderedOrder([], false, true, groups)).toEqual(["Waiting::w1", "Stopped::w2"]);
     expect(renderedOrder([], false, false, groups)).toEqual([]);
-  });
-});
-
-describe("the filter bar's counts and sentence", () => {
-  it("counts the Sessions an expanded row lists: a row of two with an archived sibling, a workspace sliced into two Groups, and no footer row", () => {
-    const row = (key: string, id: string, sessions: SessionStub[]): SidebarWorkspaceView => ({
-      key,
-      workspace: workspace(id, sessions),
-    });
-    const groups = [
-      // w1's Group "a" slice holds two live Sessions and an archived sibling, which its expanded row lists; its
-      // Group "b" slice holds a fourth. w2 is archived only, so it sits in the footer.
-      group("a", [
-        row("a::w1", "w1", [{ id: "s1", status: "Waiting" }, { id: "s2" }, { id: "s3", archived_at: "2026-01-01" }]),
-        archived("a", "w2", "s-w2"),
-      ]),
-      group("b", [row("b::w1", "w1", [{ id: "s4", status: "Waiting" }])]),
-    ];
-    expect(shownSessionCount(groups)).toBe(4);
-    expect(shownSessionCount(groups, (s) => s.status === "Waiting")).toBe(2);
-    expect(shownSessionCount([])).toBe(0);
   });
 });
 

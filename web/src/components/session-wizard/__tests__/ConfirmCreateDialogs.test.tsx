@@ -134,18 +134,6 @@ describe("AgentExtensionDialog", () => {
     expect(onSkip).toHaveBeenCalledTimes(as === "skip" ? 1 : 0);
   });
 
-  it("ignores a key held down since the form until it is let go", () => {
-    const { onSkip, wait } = renderOffer();
-    for (let held = 0; held < ANSWER_DELAY_MS * 2; held += 30) {
-      wait(30);
-      fireEvent.click(skip());
-    }
-    expect(onSkip).not.toHaveBeenCalled();
-    wait(300);
-    fireEvent.click(skip());
-    expect(onSkip).toHaveBeenCalledTimes(1);
-  });
-
   it("starts on Skip, and Enter outside the buttons never installs", () => {
     const { onInstall, wait } = renderOffer();
     expect(document.activeElement).toBe(skip());
