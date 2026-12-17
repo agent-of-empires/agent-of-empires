@@ -335,9 +335,9 @@ mod tests {
             install(r#"["notifications"]"#);
             assert_eq!(held_back(&state, &page()).await, None, "before: {case}");
             let message = messages(&state, &push, &page(), 1).await.remove(0);
-            let limit = Semaphore::new(0);
+            let (limit, request) = (Semaphore::new(0), page());
             tokio::join!(
-                send(&state, &push, &client, &limit, &page(), &message),
+                send(&state, &push, &client, &limit, &request, &message),
                 async {
                     change();
                     limit.add_permits(1);
