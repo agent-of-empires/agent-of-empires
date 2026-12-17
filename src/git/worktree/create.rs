@@ -82,6 +82,10 @@ impl Drop for FlightLeader<'_> {
         let mut slots = lock(self.slots);
         match outcome {
             FetchOutcome::Ok => {
+                slots.retain(|_, slot| match slot {
+                    FetchSlot::Done(at, _) => at.elapsed() < FETCH_REUSE,
+                    FetchSlot::InFlight(_) => true,
+                });
                 slots.insert(
                     self.key.clone(),
                     FetchSlot::Done(Instant::now(), outcome.clone()),
