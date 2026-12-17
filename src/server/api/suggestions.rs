@@ -926,6 +926,20 @@ pub struct StartBatchItem {
     id: String,
 }
 
+/// Runs `start` over `items` with bounded overlap, keeping request order.
+async fn start_in_order<T, F, Fut>(items: Vec<T>, start: F) -> Vec<serde_json::Value>
+where
+    F: FnMut(T) -> Fut,
+    Fut: std::future::Future<Output = serde_json::Value>,
+{
+    use futures_util::StreamExt;
+    futures_util::stream::iter(items)
+        .map(start)
+        .buffered(START_BATCH_CONCURRENCY)
+        .collect()
+        .await
+}
+
 /// A handler's answer as its status and JSON body.
 pub(super) async fn response_json(
     response: axum::response::Response,
@@ -937,9 +951,9 @@ pub(super) async fn response_json(
     (status, serde_json::from_slice(&bytes).unwrap_or_default())
 }
 
-/// Starts each item as `start_suggestion` would, up to four at once with results in request order, without
-/// approving any hooks. The answer is 200 with each item's own status and body,
-/// so a failure or a hooks review in one never stops the rest.
+/// Starts each item as `start_suggestion` would, concurrently, with results
+/// in request order and no hooks approved. The answer is 200 with each item's
+/// own status and body, so a failure in one never stops the rest.
 pub async fn start_suggestions(
     State(state): State<Arc<AppState>>,
     body: Result<Json<StartBatchBody>, axum::extract::rejection::JsonRejection>,
@@ -964,35 +978,31 @@ pub async fn start_suggestions(
             format!("items must hold 1 to {MAX_START_BATCH} suggestions"),
         );
     }
-    use futures_util::StreamExt;
-    let results = futures_util::stream::iter(body.items)
-        .map(|StartBatchItem { provider_id, id }| {
-            let state = state.clone();
-            async move {
-                let response = start_suggestion(
-                    State(state),
-                    Ok(Json(StartBody {
-                        expected_profile: None,
-                        provider_id: provider_id.clone(),
-                        id: id.clone(),
-                        project: None,
-                        approve_hooks: false,
-                        review_fingerprint: None,
-                    })),
-                )
-                .await;
-                let (status, answer) = response_json(response).await;
-                json!({
-                    "provider_id": provider_id,
-                    "id": id,
-                    "status": status.as_u16(),
-                    "body": answer,
-                })
-            }
-        })
-        .buffered(START_BATCH_CONCURRENCY)
-        .collect::<Vec<_>>()
-        .await;
+    let results = start_in_order(body.items, |StartBatchItem { provider_id, id }| {
+        let state = state.clone();
+        async move {
+            let response = start_suggestion(
+                State(state),
+                Ok(Json(StartBody {
+                    expected_profile: None,
+                    provider_id: provider_id.clone(),
+                    id: id.clone(),
+                    project: None,
+                    approve_hooks: false,
+                    review_fingerprint: None,
+                })),
+            )
+            .await;
+            let (status, answer) = response_json(response).await;
+            json!({
+                "provider_id": provider_id,
+                "id": id,
+                "status": status.as_u16(),
+                "body": answer,
+            })
+        }
+    })
+    .await;
     Json(json!({ "results": results })).into_response()
 }
 
@@ -1538,6 +1548,34 @@ pub async fn delete_suggestion_mapping(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_batch_overlaps_its_items_and_keeps_request_order() {
+        let barrier = Arc::new(tokio::sync::Barrier::new(START_BATCH_CONCURRENCY));
+        let last_done = Arc::new(tokio::sync::Notify::new());
+        let last = START_BATCH_CONCURRENCY - 1;
+        let run = start_in_order((0..START_BATCH_CONCURRENCY).collect(), |i| {
+            let (barrier, last_done) = (barrier.clone(), last_done.clone());
+            async move {
+                barrier.wait().await;
+                if i == last {
+                    last_done.notify_one();
+                } else if i == 0 {
+                    last_done.notified().await;
+                }
+                json!(i)
+            }
+        });
+        let results = tokio::time::timeout(std::time::Duration::from_secs(10), run)
+            .await
+            .expect("items must overlap: a serial run never passes the barrier");
+        assert_eq!(
+            results,
+            (0..START_BATCH_CONCURRENCY)
+                .map(|i| json!(i))
+                .collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn a_worktree_preset_creates_its_branch() {
