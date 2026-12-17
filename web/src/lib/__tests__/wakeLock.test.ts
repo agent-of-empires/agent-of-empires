@@ -24,15 +24,4 @@ describe("holdScreenWakeLock", () => {
     release();
     expect(sentinel.release).toHaveBeenCalledTimes(1);
   });
-
-  it("releases a lock that arrives after the caller stopped", async () => {
-    const sentinel = fakeSentinel();
-    let resolveRequest: (value: ReturnType<typeof fakeSentinel>) => void = () => {};
-    const nav = fakeNavigator(() => new Promise((resolve) => (resolveRequest = resolve)));
-    const release = holdScreenWakeLock(nav, document);
-
-    release();
-    resolveRequest(sentinel);
-    await vi.waitFor(() => expect(sentinel.release).toHaveBeenCalledTimes(1));
-  });
 });

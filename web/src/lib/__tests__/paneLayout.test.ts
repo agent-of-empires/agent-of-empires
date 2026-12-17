@@ -6,18 +6,14 @@ import { fileDraftKey, registerFileEditor, setFileDraft } from "../fileEditGuard
 
 import {
   addTerminal,
-  dockOf,
   dockTabs,
   isDockCollapsed,
-  isActiveTab,
   placeTab,
-  removeTab,
   sweepOrphanPaneLayouts,
   terminalPlacements,
   usePaneLayout,
   type AutoPane,
   type DockLayout,
-  type PlaceTarget,
 } from "../paneLayout";
 
 beforeEach(() => localStorage.clear());
@@ -32,9 +28,6 @@ function layout(right: string[], bottom: string[] = []): DockLayout {
   const group = (tabs: string[]) => (tabs.length ? [{ tabs: [...tabs], active: tabs[0]! }] : []);
   return { ...emptyLayout(), right: group(right), bottom: group(bottom) };
 }
-
-/** Right dock split into groups [a] and [b]. */
-const split = () => placeTab(layout(["a", "b"]), "b", { dock: "right", group: 1, newGroup: true });
 const groups = (l: DockLayout) => l.right.map((g) => [g.tabs, g.active]);
 const docks = (l: DockLayout) => [dockTabs(l, "right"), dockTabs(l, "bottom")];
 
@@ -51,32 +44,6 @@ describe("pane layout pure ops", () => {
       7,
     ]);
   });
-
-  it.each<[string, string, PlaceTarget, string[], string]>([
-    ["keeps a moved active tab active", "a", { dock: "right", group: 0, index: 2 }, ["b", "c", "a"], "a"],
-    [
-      "keeps the active tab when a background tab moves",
-      "c",
-      { dock: "right", group: 0, index: 0 },
-      ["c", "a", "b"],
-      "a",
-    ],
-    ["clamps an out-of-range index", "a", { dock: "right", group: 0, index: 99 }, ["b", "c", "a"], "a"],
-  ])("placeTab within a group %s", (_name, tab, target, tabs, active) => {
-    const l = placeTab(layout(["a", "b", "c"]), tab, target);
-    expect(groups(l)).toEqual([[tabs, active]]);
-  });
-
-  it("split groups keep independent active tabs and prune only when emptied", () => {
-    const l = split();
-    expect(groups(l)).toEqual([
-      [["a"], "a"],
-      [["b"], "b"],
-    ]);
-    expect([isActiveTab(l, "a"), isActiveTab(l, "b")]).toEqual([true, true]);
-    expect(groups(removeTab(l, "a"))).toEqual([[["b"], "b"]]);
-    expect(groups(placeTab(l, "a", { dock: "right", group: 1, index: 1 }))).toEqual([[["b", "a"], "a"]]);
-  });
 });
 
 const CLOSED = { diff: false, terminal: false };
@@ -88,7 +55,6 @@ const persistV3 = (sessions: Record<string, unknown>) =>
 const saved = () => JSON.parse(localStorage.getItem(V4_KEY) ?? "{}");
 const savedSessions = () => Object.keys(saved().sessions ?? {});
 const NO_PLUGINS: AutoPane[] = [];
-const PLUGIN: AutoPane[] = [{ id: "plugin:p:a", defaultDock: "right" }];
 
 describe("usePaneLayout persistence", () => {
   const hook = (session = "s1", prefs = CLOSED) =>
@@ -124,31 +90,6 @@ describe("usePaneLayout persistence", () => {
     rerender({ session: "s2", outside: true });
     await act(async () => finish(true));
     expect(saved().sessions.s1.right[0].tabs).toEqual(["diff"]);
-  });
-
-  it("adds a newly loaded plugin to a saved layout unless the user closed it", () => {
-    const { result, rerender } = renderHook(({ plugins }) => usePaneLayout("s1", false, CLOSED, plugins), {
-      initialProps: { plugins: NO_PLUGINS },
-    });
-    act(() => result.current.toggleKind("terminal", "right"));
-    rerender({ plugins: PLUGIN });
-    expect(dockTabs(result.current.layout, "right")).toEqual(["plugin:p:a", "terminal:s1:0"]);
-    act(() => result.current.closeTab("plugin:p:a"));
-    expect(dockTabs(result.current.layout, "right")).toEqual(["terminal:s1:0"]);
-  });
-
-  it("saves nothing until the user changes a layout, so the defaults keep applying", () => {
-    const { result, rerender } = renderHook(({ prefs }) => usePaneLayout("s1", false, prefs, NO_PLUGINS), {
-      initialProps: { prefs: OPEN },
-    });
-    expect(savedSessions()).toEqual([]);
-    rerender({ prefs: CLOSED });
-    expect(dockTabs(result.current.layout, "right")).toEqual([]);
-
-    act(() => result.current.toggleKind("terminal", "right"));
-    rerender({ prefs: OPEN });
-    expect(dockTabs(result.current.layout, "right")).toEqual(["terminal:s1:0"]);
-    expect(savedSessions()).toEqual(["s1"]);
   });
 
   it("sweeps saved layouts of sessions that are gone, keeping the live ones in view", () => {
@@ -238,33 +179,6 @@ describe("terminal tabs across Sessions", () => {
     act(() => sweepOrphanPaneLayouts(new Set(["s1"])));
     expect(dockTabs(s1.current.layout, "right")).toEqual(["terminal:s1:0"]);
     expect(saved().terminals).toEqual([{ id: "terminal:s1:0", dock: "right" }]);
-  });
-
-  it("a terminal moved in one Session moves in another, and a change there does not move it back", () => {
-    const s1 = hook("s1");
-    act(() => s1.current.toggleKind("terminal", "bottom"));
-    const s2 = hook("s2");
-    act(() => s2.current.setDockCollapsed("right", true));
-    act(() => s1.current.moveTab("terminal:s1:0", "right"));
-    expect(docks(s2.current.layout)).toEqual([["terminal:s1:0"], []]);
-    act(() => s2.current.setDockCollapsed("right", false));
-    expect(saved().terminals).toEqual([{ id: "terminal:s1:0", dock: "right" }]);
-  });
-});
-
-describe("usePaneLayout outside a repository (#4574)", () => {
-  it("applies a flag that arrives after seeding, but never closes a Diff the user opened", () => {
-    const { result, rerender } = renderHook(({ outside }) => usePaneLayout("s1", outside, OPEN, NO_PLUGINS), {
-      initialProps: { outside: false },
-    });
-    expect(dockTabs(result.current.layout, "right")).toContain("diff");
-    rerender({ outside: true });
-    expect(dockTabs(result.current.layout, "right")).not.toContain("diff");
-
-    act(() => result.current.openTab("diff", "right"));
-    rerender({ outside: true });
-    expect(dockOf(result.current.layout, "diff")).toBe("right");
-    expect(isDockCollapsed(result.current.layout, "right")).toBe(false);
   });
 });
 

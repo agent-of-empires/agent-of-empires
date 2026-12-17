@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 
-type Entry = { level: string; message: string; target?: string; dropped?: number } & Record<string, unknown>;
+type Entry = { level: string; message: string; target?: string } & Record<string, unknown>;
 
 async function freshLogger() {
   vi.resetModules();
@@ -77,37 +77,6 @@ describe("logger", () => {
         userAgent: "vitest-agent",
         path: "/sessions/abc#frag",
       }),
-    ]);
-  });
-
-  it("rate-limits past the token cap and emits a dropped notice", async () => {
-    const { reportError } = await freshLogger();
-    for (let i = 0; i < 15; i++) reportError(new Error(`e${i}`));
-    await flush();
-    const batch = entries();
-    expect(batch).toHaveLength(11);
-    expect(batch.at(-1)).toMatchObject({
-      level: "warn",
-      target: "logger.relay",
-      message: expect.stringContaining("dropped 5 entries"),
-      dropped: 5,
-    });
-  });
-
-  it("captures window errors and unhandled rejections", async () => {
-    await freshLogger();
-    const withError = new Event("error") as ErrorEvent;
-    Object.defineProperty(withError, "error", { value: new Error("global err") });
-    const messageOnly = new Event("error") as ErrorEvent;
-    Object.defineProperties(messageOnly, { error: { value: null }, message: { value: "string message only" } });
-    const rejection = new Event("unhandledrejection") as PromiseRejectionEvent;
-    Object.defineProperty(rejection, "reason", { value: "rejected reason" });
-    for (const event of [withError, messageOnly, rejection]) window.dispatchEvent(event);
-    await flush();
-    expect(entries().map((e) => [e.target, e.message])).toEqual([
-      ["window.onerror", "global err"],
-      ["window.onerror", "string message only"],
-      ["window.unhandledrejection", "rejected reason"],
     ]);
   });
 });

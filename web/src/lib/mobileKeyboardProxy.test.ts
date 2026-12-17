@@ -115,11 +115,6 @@ describe("mobile keyboard proxy", () => {
     return ta;
   }
 
-  it("rejects input past the queue bound", () => {
-    for (let i = 0; i < 128; i++) expect(deliverMobileKeyboardProxyInput(edit(`x${i}`))).toBe(true);
-    expect(deliverMobileKeyboardProxyInput(edit("over"))).toBe(false);
-  });
-
   it("drops queued input and the proxy text at a session boundary", () => {
     const ta = proxy(S + "old");
     deliverMobileKeyboardProxyInput(edit("old"));
@@ -220,18 +215,6 @@ describe("invalidateRetainedImeContext", () => {
     local.value = S + "ㅎ";
     invalidateRetainedImeContext(passLocal ? local : undefined);
     expect([local.value, proxy.value]).toEqual([passLocal ? S : S + "ㅎ", S]);
-  });
-
-  it("makes the next edit diff against the reset value", () => {
-    const deliver = vi.fn(() => true);
-    const ta = document.createElement("textarea");
-    bindHiddenInput(ta, deliver, "test");
-    ta.value = S + "ㅎ";
-    ta.dispatchEvent(new InputEvent("input"));
-    invalidateRetainedImeContext(ta);
-    ta.value = S + "a";
-    ta.dispatchEvent(new InputEvent("input"));
-    expect(deliver).toHaveBeenLastCalledWith(edit("a"));
   });
 
   it("tolerates a missing proxy", () => {

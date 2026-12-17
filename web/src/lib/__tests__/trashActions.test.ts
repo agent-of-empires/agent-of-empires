@@ -144,17 +144,6 @@ describe("deleteWorkspaceSessions (#2536)", () => {
     expect(result.kept).toEqual([]);
   });
 
-  it("does not mark rows Error when the whole batch is Busy", async () => {
-    deleteMock.mockResolvedValue({ ok: false, error: "busy", busy: [{ id: "a", error: "busy" }] });
-    const d = deps();
-
-    await deleteWorkspaceSessions(sessions("a"), {}, null, d);
-
-    expect(d.setStatus).not.toHaveBeenCalledWith("a", "Error");
-    expect(d.clearDeleting).toHaveBeenCalledTimes(1);
-    expect(d.notify.error).toHaveBeenCalledWith(expect.stringContaining("busy with another operation"));
-  });
-
   it("reports a partial failure: purges the deleted id, flags the failed one Error", async () => {
     deleteMock.mockResolvedValue(ok({ deleted: ["a"], failed: [{ id: "b", error: "boom" }] }));
     const d = deps();

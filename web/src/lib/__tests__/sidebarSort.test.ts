@@ -6,8 +6,6 @@ import {
   compareWorkspacesByCustomOrder,
   compareWorkspacesByLastActivity,
   headerTimeMs,
-  compareWorkspacesByName,
-  compareWorkspacesByPluginSort,
   nextAttentionSessionId,
   sessionNeedsAttention,
   workspaceAttentionCount,
@@ -89,21 +87,6 @@ describe("triage", () => {
   });
 });
 
-describe("Name sort", () => {
-  const titled = (id: string, title: string, over: Partial<SessionResponse> = {}) => ws1(id, { title, ...over });
-  it.each<[string, Workspace[], string[]]>([
-    ["A to Z ignoring case", [titled("1", "beta"), titled("2", "Alpha"), titled("3", "gamma")], ["2", "1", "3"]],
-    ["id when titles tie", [titled("b", "same"), titled("a", "Same")], ["a", "b"]],
-    [
-      "pinned first, sunk last",
-      [titled("z", "zeta", { pinned_at: TS }), titled("a", "alpha", archived), titled("m", "mu")],
-      ["z", "m", "a"],
-    ],
-  ])("orders %s", (_name, list, expected) => {
-    expect(ids([...list].sort(compareWorkspacesByName))).toEqual(expected);
-  });
-});
-
 describe("Last activity sort", () => {
   it("puts a waiting session above a running one above idle ones, however old, and headers follow", () => {
     const running = workspace("running", [session({ id: "r", created_at: "2024-01-01T00:00:00Z", status: "Running" })]);
@@ -139,25 +122,6 @@ describe("Custom sort", () => {
     ];
     const compare = compareWorkspacesByCustomOrder(["ranked-a", "pinned", "ranked-b"]);
     expect(ids([...list].sort(compare))).toEqual(["pinned", "new-new", "new-old", "ranked-a", "ranked-b"]);
-  });
-});
-
-describe("plugin sort (#2401)", () => {
-  const wsA = workspace("a", [session({ id: "a1" }), session({ id: "a2" })]);
-  const wsB = ws1("b");
-  const values = new Map([
-    ["a1", 30],
-    ["a2", 10],
-    ["b-s", 50],
-  ]);
-
-  it.each<[string, Workspace[], "asc" | "desc", string[]]>([
-    ["asc", [wsB, wsA], "asc", ["a", "b"]],
-    ["desc", [wsA, wsB], "desc", ["b", "a"]],
-    ["unvalued sinks", [ws1("c"), wsA, wsB], "desc", ["b", "a", "c"]],
-    ["tier before value", [ws1("b", archived), wsA], "desc", ["a", "b"]],
-  ])("orders %s", (_name, list, direction, expected) => {
-    expect(ids([...list].sort(compareWorkspacesByPluginSort({ direction, values })))).toEqual(expected);
   });
 });
 

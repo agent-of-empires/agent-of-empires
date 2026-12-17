@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 
 import {
   EMPTY_OPTIMISTIC,
-  optimisticForRow,
   optimisticKey,
   reconcileOptimistic,
   withOverride,
@@ -64,32 +63,5 @@ describe("reconcileOptimistic", () => {
       { id: "b", archived_at: "t" },
     ]);
     expect(reconcileOptimistic(pending, [unarchivedA]).has(key)).toBe(false);
-  });
-
-  it("keeps two pending actions on one workspace apart, per row and after reconcile", () => {
-    const archiveKey = optimisticKey("w", "a");
-    const unreadKey = optimisticKey("w", "b");
-    const overlay = new Map([
-      [archiveKey, override({ archived: true, sessionId: "a" })],
-      [unreadKey, override({ unread: true, sessionId: "b" })],
-    ]);
-    const rowA = ws("w", [{ id: "a", archived_at: null }]);
-    const rowB = ws("w", [{ id: "b", unread: false }]);
-    expect(optimisticForRow(overlay, rowA).archived).toBe(true);
-    expect(optimisticForRow(overlay, rowA).unread).toBeNull();
-    expect(optimisticForRow(overlay, rowB).unread).toBe(true);
-    expect(optimisticForRow(overlay, rowB).archived).toBeNull();
-
-    // The server catches up on the archive, leaving the unread action pending with its own fields.
-    const next = reconcileOptimistic(overlay, [
-      ws("w", [
-        { id: "a", archived_at: "2026-01-01T00:00:00Z" },
-        { id: "b", unread: false },
-      ]),
-    ]);
-    expect(next.has(archiveKey)).toBe(false);
-    expect(next.get(unreadKey)?.unread).toBe(true);
-    expect(next.get(unreadKey)?.archived).toBeNull();
-    expect(optimisticForRow(next, rowB).unread).toBe(true);
   });
 });

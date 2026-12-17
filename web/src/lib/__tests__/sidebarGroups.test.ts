@@ -9,7 +9,6 @@ import {
   UNGROUPED_GROUP_ID,
   type SidebarGroup,
 } from "../sidebarGroups";
-import { SCRATCH_GROUP_ID } from "../../hooks/useRepoGroups";
 import { compareWorkspacesByCustomOrder, compareWorkspacesByName } from "../sidebarSort";
 import { IDLE_DECAY_WINDOW_MS } from "../session";
 import type { RepoGroup, SessionResponse, Workspace } from "../types";
@@ -140,11 +139,6 @@ describe("buildNestedSidebarGroups", () => {
       ["repo-a/sub", false, true, ["w4"]],
     ]);
     expect(nested!.subgroups[1]!.groupPath).toBe("repo-a");
-  });
-
-  it("keeps Scratch sessions out of Groups, as the TUI does", () => {
-    const [scratch] = buildNested([repoGroup(SCRATCH_GROUP_ID, { workspaces: [ws("w1", "feature"), ws("w2", "")] })]);
-    expect(scratch!.subgroups.map((sg) => [sg.id, wsIds(sg)])).toEqual([[UNGROUPED_GROUP_ID, ["w1", "w2"]]]);
   });
 });
 

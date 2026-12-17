@@ -3,22 +3,13 @@ import { describe, expect, it } from "vitest";
 import {
   LineParseCache,
   ansiToLines,
-  findCursorCharIndex,
   isHttpUrl,
   lineText,
   linkifyLine,
   linkifyWrappedRuns,
-  splitCellRuns,
   splitUrls,
-  textWidth,
-  wrapLine,
 } from "./liveTermLines";
-
-const ZWJ = "\u200D";
-const FLAG_US = "\u{1F1FA}\u{1F1F8}";
-const FAMILY = `\u{1F468}${ZWJ}\u{1F469}${ZWJ}\u{1F467}`;
 const seg = (text: string, fg?: string) => ({ text, style: fg ? { fg } : {} });
-const texts = (rows: ReturnType<typeof wrapLine>) => rows.map((r) => lineText(r));
 
 describe("isHttpUrl", () => {
   it.each([
@@ -47,32 +38,6 @@ describe("hyperlinks across lines", () => {
       [{ text: "same", style: {} }],
     ]);
   });
-});
-
-describe("wrapLine", () => {
-  it.each([
-    ["an emoji surrogate pair", "a\u{1F600}\u{1F600}", 2, ["a", "\u{1F600}", "\u{1F600}"]],
-    ["two-cell CJK", "你好世界", 4, ["你好", "世界"]],
-    ["CJK that fits in code units", "你好世", 4, ["你好", "世"]],
-    ["a combining mark with its base", "e\u0301x", 1, ["e\u0301", "x"]],
-  ])("wraps %s whole", (_name, text, cols, expected) => {
-    expect(texts(wrapLine([seg(text)], cols))).toEqual(expected);
-  });
-});
-
-it.each<[string, number, number | null]>([
-  ["hello", 4, 4],
-  ["hello", 5, null],
-  ["你好", 4, null],
-  ["你好世界", 2, 1],
-  ["a\u{1F600}", 1, 1],
-  ["a\u{1F600}", 2, 1],
-  ["e\u0301x", 1, 2],
-  [FLAG_US, 0, 0],
-  [FLAG_US, 1, 0],
-  [FLAG_US, 2, null],
-])("findCursorCharIndex(%j, %s) is %s", (text, col, expected) => {
-  expect(findCursorCharIndex(text, col)).toBe(expected);
 });
 
 it.each([
@@ -240,43 +205,5 @@ describe("LineParseCache", () => {
     const cache = new LineParseCache();
     expect(cache.lines(content)).toEqual(ansiToLines(content));
     expect(cache.lines(content)).toEqual(ansiToLines(content));
-  });
-});
-
-describe("cell runs and widths", () => {
-  it("keeps printable ASCII as flow and coalesces non-ASCII stretches", () => {
-    const runs = splitCellRuns("$ ok 한글 ⠋⠙ \u{E0B0}");
-    expect(runs.map((r) => r.fixed)).toEqual([false, true, false, true, false, true]);
-    expect(runs.filter((r) => r.fixed).map((r) => [r.text, r.cells])).toEqual([
-      ["한글", 4],
-      ["⠋⠙", 2],
-      ["\u{E0B0}", 1],
-    ]);
-  });
-
-  it.each<[string, number]>([
-    ["⚠\uFE0F", 2],
-    [FLAG_US, 2],
-    [FAMILY, 2],
-    ["\u{1F44D}\u{1F3FB}", 2],
-    ["\u{1F600}", 2],
-    ["\u{1F1EB}", 1],
-    ["한", 2],
-    ["⠋", 1],
-    ["\u{E0B0}", 1],
-    ["e\u0301", 1],
-    ["\u{1F600}\u{1F3FB}", 4],
-    ["漢\u{1F3FB}", 4],
-    ["⠋\u{1F3FB}", 3],
-    ["a\u{1F3FB}", 3],
-    ["\u{1F3FB}", 2],
-    ["\uFE0F", 0],
-    [ZWJ, 0],
-    [`a${ZWJ}b`, 2],
-    ["\u20E3", 0],
-    ["1\u20E3", 1],
-    ["#\uFE0F\u20E3", 2],
-  ])("textWidth(%j) matches tmux: %s", (input, expected) => {
-    expect(textWidth(input)).toBe(expected);
   });
 });

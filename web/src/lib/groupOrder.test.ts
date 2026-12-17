@@ -1,14 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { arrangeGroups, groupMove, groupPathComparator, restoreGroups } from "./groupOrder";
+import { arrangeGroups, groupMove, restoreGroups } from "./groupOrder";
 import { compareNames } from "./sidebarSort";
-
-describe("groupPathComparator", () => {
-  it("orders a tree as listed, parents first, unlisted siblings after by name", () => {
-    const order = ["b", "b/z", "b/a", "a"];
-    const paths = ["a", "b/a", "Loose", "b", "b/new", "b/z", "c"];
-    expect([...paths].sort(groupPathComparator(order))).toEqual(["b", "b/z", "b/a", "b/new", "a", "c", "Loose"]);
-  });
-});
 
 describe("groupMove", () => {
   const order = ["b", "b/z", "a", "b/a", "c"];

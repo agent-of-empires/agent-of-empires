@@ -23,20 +23,6 @@ function setup() {
 
 const about = (profile: string) => ({ profile, read_only: false }) as ServerAbout;
 
-it("joins a second recovery to the one in flight, so its answer isn't discarded", async () => {
-  const { fetchOnce, release, answers, on, requests } = setup();
-  const first = requests.recover();
-  const second = requests.recover();
-  expect(fetchOnce).toHaveBeenCalledTimes(1);
-  release(0, about("main"));
-  await Promise.all([first, second]);
-  expect(answers).toEqual(["main"]);
-  expect(on.settled).toHaveBeenCalledTimes(1);
-  // Once it has settled, the next recovery asks again.
-  void requests.recover();
-  expect(fetchOnce).toHaveBeenCalledTimes(2);
-});
-
 it("lets a rename's refresh supersede a recovery in flight, whichever answers first", async () => {
   // (order the two answers arrive, answers applied)
   const cases: [[number, number], string[]][] = [

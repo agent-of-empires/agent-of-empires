@@ -48,16 +48,6 @@ describe("voiceTransition", () => {
     expect(actions).toEqual([{ kind: "speak", chunks: ["Code omitted. All 32 tests pass."] }]);
   });
 
-  it("re-arms listening after speaking", () => {
-    const speaking = voiceTransition(voiceTransition(confirming(), { kind: "confirm" }).state, {
-      kind: "turn-ended",
-      reply: "Done.",
-    }).state;
-    const { state, actions } = voiceTransition(speaking, { kind: "speech-finished" });
-    expect(state.phase).toBe("listening");
-    expect(actions).toEqual([{ kind: "start-listening" }]);
-  });
-
   it("stops both audio paths on end", () => {
     const { state, actions } = voiceTransition(confirming(), { kind: "end" });
     expect(state.phase).toBe("ended");

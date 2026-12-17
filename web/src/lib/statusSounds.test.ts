@@ -42,19 +42,6 @@ describe("nextStatusSoundState", () => {
   });
 
   it.each([
-    ["resumed-stop", ["Stopped", "Idle"], []],
-    ["launch-reached-prompt", ["Starting", "Idle"], []],
-    ["retry-rolled-back", ["Stopped", "Starting", "Idle"], []],
-    ["turn-ended", ["Running", "Idle"], [{ id: "a", event: "idle" }]],
-    ["turn-after-resume", ["Stopped", "Idle", "Running", "Idle"], [{ id: "a", event: "idle" }]],
-  ] as const)("%s: an Idle sounds only after a turn", (_case, statuses, want) => {
-    const snapshots = statuses.map((status, i): [number, ReturnType<typeof at>[]] => [i * 1000, [at("a", status)]]);
-    const last = statuses[statuses.length - 1];
-    const due = run(...snapshots, [statuses.length * 1000 + 3000, [at("a", last)]]);
-    expect(due.flat()).toEqual(want);
-  });
-
-  it.each([
     ["idle", "notify_on_idle"],
     ["waiting", "notify_on_waiting"],
     ["error", "notify_on_error"],

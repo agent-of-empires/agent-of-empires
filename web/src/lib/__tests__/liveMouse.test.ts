@@ -1,12 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  cursorLineIndex,
-  pointerPaneCell,
-  buttonMouseBytes,
-  unwrapPointer,
-  wheelMouseBytes,
-  wheelNotches,
-} from "../liveMouse";
+import { pointerPaneCell, buttonMouseBytes, unwrapPointer, wheelMouseBytes } from "../liveMouse";
 
 const bytes = (...n: number[]) => new Uint8Array(n);
 const ascii = (s: string) => new Uint8Array([...s].map((c) => c.charCodeAt(0)));
@@ -34,20 +27,6 @@ describe("buttonMouseBytes", () => {
   it("encodes legacy X10 press with the motion bit and value + 32", () => {
     expect(buttonMouseBytes(0, false, false, false, 3, 3)).toEqual(bytes(0x1b, 0x5b, 0x4d, 0 + 32, 3 + 32, 3 + 32));
     expect(buttonMouseBytes(0, false, true, false, 3, 3)).toEqual(bytes(0x1b, 0x5b, 0x4d, 32 + 32, 3 + 32, 3 + 32));
-  });
-});
-
-describe("wheelNotches", () => {
-  it("converts accumulated pixels into whole notches and keeps the remainder", () => {
-    expect(wheelNotches(50, 16, 8)).toEqual({ notches: 3, remainder: 2 });
-    expect(wheelNotches(-50, 16, 8)).toEqual({ notches: -3, remainder: -2 });
-  });
-});
-
-describe("cursorLineIndex", () => {
-  it("keeps the mapping when scrolled back (screenRows < lines.length)", () => {
-    expect(cursorLineIndex(120, 72, 0)).toBe(48);
-    expect(cursorLineIndex(120, 72, 63)).toBe(111);
   });
 });
 

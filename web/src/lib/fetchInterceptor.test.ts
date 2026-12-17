@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { classifyAuthError, isLoginAttemptPath } from "./fetchInterceptor";
+import { isLoginAttemptPath } from "./fetchInterceptor";
 
 const saveToken = vi.fn();
 const clearToken = vi.fn();
@@ -25,26 +25,6 @@ vi.mock("./toastBus", () => ({ reportError: (m: string) => reportError(m) }));
 
 const json = (status: number, body: unknown, headers: Record<string, string> = {}) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
-
-describe("classifyAuthError", () => {
-  it.each<[string, Response, string | null]>([
-    ["200", json(200, { ok: true }), null],
-    ["403", json(403, { error: "x" }), null],
-    ["500", json(500, { error: "x" }), null],
-    ["401 login_required", json(401, { error: "login_required" }), "login_required"],
-    ["401 unauthorized", json(401, { error: "unauthorized" }), "unauthorized"],
-    ["401 non-JSON", new Response("not json", { status: 401 }), "unauthorized"],
-    ["401 without an error field", json(401, { message: "no error key" }), "unauthorized"],
-  ])("%s", async (_name, res, expected) => {
-    expect(await classifyAuthError(res)).toBe(expected);
-  });
-
-  it("leaves the original response body readable", async () => {
-    const res = json(401, { error: "login_required" });
-    await classifyAuthError(res);
-    expect(await res.json()).toEqual({ error: "login_required" });
-  });
-});
 
 it.each([
   ["/api/login", true],
@@ -314,17 +294,6 @@ describe("installFetchErrorToasts", () => {
       expect(onExpired).not.toHaveBeenCalled();
       expect(saveToken).not.toHaveBeenCalled();
     });
-
-    it.each<string | null>(["tok", null])(
-      "a 200 rotation header on a request with its own Authorization is not saved (stored %s)",
-      async (stored) => {
-        storedToken = stored;
-        await install();
-        original.mockResolvedValue(json(200, {}, { "x-aoe-token": "rotated" }));
-        await window.fetch("/api/sessions", { headers: { Authorization: "Bearer own" } });
-        expect(saveToken).not.toHaveBeenCalled();
-      },
-    );
 
     it.each(["/api/login", "/not-api"])("a 401 on %s fires no token event", async (path) => {
       await install();

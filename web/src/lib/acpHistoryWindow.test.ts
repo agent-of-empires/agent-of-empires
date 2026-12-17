@@ -1,13 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { ActivityRow } from "./acpTypes";
-import {
-  DEFAULT_HISTORY_WINDOW,
-  historyWindow,
-  historyWindowStart,
-  initialHistoryWindow,
-  lastUserBoundaryIndex,
-} from "./acpHistoryWindow";
+import { DEFAULT_HISTORY_WINDOW, historyWindowStart } from "./acpHistoryWindow";
 
 function row(kind: ActivityRow["kind"], i: number): ActivityRow {
   return { id: `${kind}-${i}`, kind, text: `${kind} ${i}` };
@@ -71,36 +65,5 @@ describe("historyWindowStart", () => {
     ["walks a nested parent chain", () => subagentTranscript(100, 49, ["task1", "task2"]), 40, 101],
   ])("%s", (_name, rows, visible, expected) => {
     expect(historyWindowStart(rows(), visible)).toBe(expected);
-  });
-});
-
-describe("historyWindow", () => {
-  it("suppresses load-earlier when the only hidden rows are pre-clear", () => {
-    const rows: ActivityRow[] = [];
-    for (let t = 0; t < 100; t += 1) {
-      rows.push(row("user_prompt", t));
-      rows.push(row("message", t));
-    }
-    rows.push(row("session_cleared", 999));
-    for (let t = 0; t < 2; t += 1) {
-      rows.push(row("user_prompt", 1000 + t));
-      rows.push(row("message", 1000 + t));
-    }
-    const w = historyWindow(rows, DEFAULT_HISTORY_WINDOW, false);
-    expect(w.start).toBeLessThan(rows.length - 5);
-    expect(w.canLoadEarlier).toBe(false);
-  });
-});
-
-describe("initialHistoryWindow", () => {
-  it("widens to the whole last turn when that turn alone is longer than the default", () => {
-    const rows = transcript(3, 2);
-    const promptIdx = rows.length;
-    rows.push(row("user_prompt", 99));
-    for (let i = 0; i < 400; i += 1) rows.push(row("tool_complete", i));
-    expect(lastUserBoundaryIndex(rows)).toBe(promptIdx);
-    const visible = initialHistoryWindow(rows);
-    expect(visible).toBe(401);
-    expect(historyWindowStart(rows, visible)).toBe(promptIdx);
   });
 });

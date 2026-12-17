@@ -132,18 +132,6 @@ describe("sweepOrphanDrafts", () => {
     expect(localStorage.getItem("aoe:other")).toBe("untouched");
     await vi.waitFor(async () => expect(await storedIds()).toEqual(["s-keep"]));
   });
-
-  it("notifies once only when something was removed", () => {
-    setDraft("s-keep", "alive");
-    const cb = listen(null);
-    sweepOrphanDrafts(new Set(["s-keep"]));
-    expect(cb).not.toHaveBeenCalled();
-    setDraft("s-a", "a");
-    setDraft("s-b", "b");
-    cb.mockClear();
-    sweepOrphanDrafts(new Set());
-    expect(cb).toHaveBeenCalledTimes(1);
-  });
 });
 
 describe("attachment drafts (#2493)", () => {

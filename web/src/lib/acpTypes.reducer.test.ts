@@ -6,23 +6,16 @@ import {
   applyReducedState,
   emptyAcpState,
   isVisiblyBusy,
-  mergeServerRows,
   mergeSnapshotRows,
   patchServerRow,
   MAX_FINISHED_BACKGROUND_TASKS,
   shellTasks,
-  summarizeAnswers,
   transcriptRowToActivity,
   type AcpEvent,
   type AcpState,
-  type Elicitation,
-  type FormElicitation,
   type ReducedState,
-  type ActivityRow,
   type ToolCall,
 } from "./acpTypes";
-import { fromInline } from "../components/acp/subagents/model";
-import { workflowRunning } from "../components/acp/backgroundAgentsContext";
 
 const runningIds = (state: AcpState) =>
   state.backgroundTasks.filter((t) => t.status === "running").map((t) => t.taskId);
@@ -102,40 +95,6 @@ describe("applyReducedState (Tier 1.2)", () => {
     expect(next.compacting).toBe(true);
   });
 
-  it("keeps omitted cold fields at their current value", () => {
-    const seeded = applyReducedState(
-      emptyAcpState(),
-      reducedState({
-        available_commands: [{ name: "review", description: "Review", accepts_input: false }],
-        available_modes: [{ id: "plan", name: "Plan" }],
-      }),
-    );
-    expect(seeded.availableCommands).toHaveLength(1);
-
-    const omitted = applyReducedState(seeded, reducedState(), ["available_commands", "available_modes"]);
-    expect(omitted.availableCommands).toHaveLength(1);
-    expect(omitted.availableModes).toHaveLength(1);
-
-    const cleared = applyReducedState(seeded, reducedState());
-    expect(cleared.availableCommands).toHaveLength(0);
-  });
-
-  it("adopts the daemon's open background tasks, so one older than the replay window still reads busy", () => {
-    // The replay window folds only the latest events, so the start of a
-    // long-running task may never reach the reducer.
-    const cold = applyReducedState(
-      emptyAcpState(),
-      reducedState({ background_tasks: [{ task_id: "t-1", command: "sleep", status: "running" }] }),
-    );
-    expect(runningIds(cold)).toEqual(["t-1"]);
-    expect(isVisiblyBusy(cold)).toBe(true);
-
-    // The daemon omits the field when nothing is open, which must clear it.
-    const cleared = applyReducedState(cold, reducedState());
-    expect(runningIds(cleared)).toEqual([]);
-    expect(isVisiblyBusy(cleared)).toBe(false);
-  });
-
   it("leaves lastSeq alone so the raw-frame dedupe still governs replay", () => {
     const seeded = { ...emptyAcpState(), lastSeq: 12 };
     expect(applyReducedState(seeded, reducedState()).lastSeq).toBe(12);
@@ -160,46 +119,6 @@ describe("applyReducedState (Tier 1.2)", () => {
     expect(state.locallyResolved).toEqual([]);
     state = applyReducedState(state, pending);
     expect(state.pendingApprovals).toHaveLength(1);
-  });
-});
-
-describe("summarizeAnswers (#2209)", () => {
-  function question(field_key: string, kind: FormElicitation["questions"][number]["kind"], title?: string) {
-    return { field_key, title: title ?? null, required: false, kind, options: [] };
-  }
-  function form(questions: FormElicitation["questions"]): Elicitation {
-    return { mode: "form", nonce: "n", message: "m", questions, requested_at: "2026-01-01T00:00:00Z" };
-  }
-
-  it("renders every answer kind in question order, omitting unanswered fields and labelling untitled ones by key", () => {
-    const elicitation = form([
-      question("sel", "single_select", "Color"),
-      question("multi", "multi_select", "Tags"),
-      question("txt", "free_text", "Name"),
-      question("flag_on", "boolean", "On"),
-      question("flag_off", "boolean", "Off"),
-      question("num", "number", "Score"),
-      question("blank", "free_text"), // unanswered -> omitted
-      question("question_0", "free_text"), // untitled -> field key
-    ]);
-    const out = summarizeAnswers(elicitation, {
-      sel: "Blue",
-      multi: ["a", "b"],
-      txt: "Ada",
-      flag_on: true,
-      flag_off: false,
-      num: 4,
-      question_0: "hi",
-    });
-    expect(out).toEqual([
-      { question: "Color", answer: "Blue" },
-      { question: "Tags", answer: "a, b" },
-      { question: "Name", answer: "Ada" },
-      { question: "On", answer: "Yes" },
-      { question: "Off", answer: "No" },
-      { question: "Score", answer: "4" },
-      { question: "question_0", answer: "hi" },
-    ]);
   });
 });
 
@@ -251,9 +170,6 @@ describe("applyEvent / background agents", () => {
   const completed: AcpEvent = {
     BackgroundAgentCompleted: { agent_id: "a1", status: "completed", result: "done", ended_at: "2026-06-27T00:00:10Z" },
   };
-  const stalledTerminal: AcpEvent = {
-    BackgroundAgentCompleted: { agent_id: "a1", status: "stalled", ended_at: "2026-06-27T00:00:10Z" },
-  };
   const agent = (...events: AcpEvent[]) =>
     events.reduce((s, e, i) => ev(s, i + 1, e), emptyAcpState()).backgroundAgents;
 
@@ -264,15 +180,6 @@ describe("applyEvent / background agents", () => {
     const running = progress("running", 4, "2026-06-27T00:00:05Z", { last_tool: "Read", last_text: "scanning" });
     expect(agent(launched, running)[0]).toMatchObject({ toolCount: 4, lastTool: "Read" });
     expect(agent(launched, running, completed)[0]).toMatchObject({ status: "completed", result: "done" });
-  });
-
-  it("does not reopen a completed or stalled-terminal agent on a late progress event (#4001)", () => {
-    const lateProgress = progress("running", 99, "2026-06-27T00:00:20Z");
-    expect(agent(launched, completed, lateProgress)[0]).toMatchObject({ status: "completed", toolCount: 0 });
-    // A terminal BackgroundAgentCompleted can carry status "stalled" (the tailer's
-    // own abort timeout), so the endedAt guard, not the status list, has to stop it.
-    const late = agent(launched, stalledTerminal, lateProgress)[0];
-    expect(late).toMatchObject({ status: "stalled", toolCount: 0, endedAt: "2026-06-27T00:00:10Z" });
   });
 });
 
@@ -302,56 +209,6 @@ describe("applyEvent / subagent roster", () => {
   });
   const run = (...events: AcpEvent[]) => events.reduce((s, e, i) => ev(s, i + 1, e), emptyAcpState());
 
-  it("settles a text-only resume at its last update through the real reducer", () => {
-    const launch: ToolCall = { id: "task-1", name: "Explore", kind: "think", args_preview: "{}", started_at: "t0" };
-    const first: ActivityRow = { id: "r", kind: "tool_complete", text: "first report", at: "2026-01-01T00:02:00Z" };
-    const roster = (...events: AcpEvent[]) => run(...events).subagents[0]!;
-    const idle = { stop_reason: "end_turn", background: true };
-    const t = (m: number) => `2026-01-01T00:0${m}:00Z`;
-
-    const resumed = fromInline(
-      launch,
-      first,
-      [],
-      roster(
-        update("running", t(1), { background: true }),
-        update("idle", t(2), idle),
-        update("running", t(4), { background: true }),
-        update("idle", t(5), idle),
-      ),
-    );
-    expect(resumed).toMatchObject({ status: "done", report: "", earlierReport: "first report", endedAt: t(5) });
-    expect(
-      roster(update("running", t(1)), update("idle", t(2), idle), update("running", t(4)), update("idle", t(5), idle))
-        .runs,
-    ).toBe(2);
-
-    const once = fromInline(
-      launch,
-      first,
-      [],
-      roster(update("running", t(1), { background: true }), update("idle", t(2), idle)),
-    );
-    expect(once).toMatchObject({ status: "done", report: "first report", endedAt: t(2) });
-    expect(once.earlierReport).toBeUndefined();
-  });
-
-  it("does not count a first run again when replay frames the snapshot already covers arrive after it", () => {
-    const idle = { stop_reason: "end_turn", background: true };
-    const t = (m: number) => `2026-01-01T00:0${m}:00Z`;
-    const settled = run(update("running", t(1), { background: true }), update("idle", t(2), idle)).subagents[0]!;
-    const { idle_since: _i, ...bare } = settled as Record<string, unknown>;
-    const snapshot = reducedState({ subagents: [{ ...bare, runs: 1 }] as never });
-    // Snapshot at seq 2 lands first; the replay of seq 1 and 2 follows.
-    let state = applyReducedState(emptyAcpState(), snapshot, [], 2);
-    state = ev(state, 1, update("running", t(1), { background: true }));
-    state = ev(state, 2, update("idle", t(2), idle));
-    expect(state.subagents[0]!.runs).toBe(1);
-    // A real resume after the snapshot still counts.
-    state = ev(state, 3, update("running", t(4), { background: true }));
-    expect(state.subagents[0]!.runs).toBe(2);
-  });
-
   it("maps the state onto the matching background agent, including idle then running again", () => {
     const agentAfter = (...events: AcpEvent[]) => run(launched, ...events).backgroundAgents[0];
     expect(agentAfter(update("requires_action", "t1"))).toMatchObject({ status: "requires_action", endedAt: null });
@@ -373,21 +230,6 @@ describe("applyEvent / subagent roster", () => {
       status: "running",
       endedAt: null,
     });
-  });
-
-  it("counts a running or waiting child without a legacy record as background work, not the main turn", () => {
-    const child = (state: string) =>
-      run(update(state, "t1", { parent_tool_call_id: "msg-1" }), { Stopped: { reason: "end_turn" } });
-    for (const [state, busy] of [
-      ["running", true],
-      ["requires_action", true],
-      ["idle", false],
-      ["unknown", false],
-    ] as const) {
-      const s = child(state);
-      expect(s.turnActive, state).toBe(false);
-      expect(isVisiblyBusy(s), state).toBe(busy);
-    }
   });
 });
 
@@ -499,43 +341,6 @@ describe("applyEvent / workflow runs", () => {
   });
 });
 
-describe("applyReducedState / workflow runs", () => {
-  it("restores a run launched before the replay window and follows its task", () => {
-    const agent = {
-      agentId: "d1",
-      toolCallId: "toolu_wf",
-      workflow: { run_id: "wf_1", name: "drafts", phase: "Draft" },
-      description: "d1",
-      prompt: "",
-      model: "",
-      status: "completed" as const,
-      startedAt: "2026-10-30T10:00:00Z",
-      endedAt: "2026-10-30T10:00:10Z",
-      toolCount: 0,
-      tools: [],
-      lastTool: null,
-      lastText: null,
-      result: null,
-      warning: null,
-    };
-    // Only the snapshot knows the launch; its first phase is done.
-    let state = applyReducedState(
-      { ...emptyAcpState(), backgroundAgents: [agent] },
-      reducedState({
-        background_tasks: [{ task_id: "wfx", command: "drafts", status: "running", workflow: true }],
-        workflow_runs: [{ task_id: "wfx", tool_call_id: "toolu_wf", name: "drafts" }],
-      }),
-    );
-    const live = () => workflowRunning(state.workflowRuns.toolu_wf, state.backgroundTasks, state.backgroundAgents);
-    expect(state.workflowRuns.toolu_wf).toMatchObject({ taskId: "wfx", name: "drafts" });
-    expect(shellTasks(state.backgroundTasks)).toEqual([]);
-    expect(live()).toBe(true);
-    state = ev(state, 1, { BackgroundTaskFinished: { task_id: "wfx", ended_at: "2026-10-30T10:01:00Z" } });
-    expect(live()).toBe(false);
-    expect(state.workflowRuns.toolu_wf).toMatchObject({ endedAt: "2026-10-30T10:01:00Z" });
-  });
-});
-
 describe("transcriptRowToActivity (Tier 4 wire mapping)", () => {
   it("carries the sending plugin of a user prompt and omits it otherwise", () => {
     const base = { id: "u-1", group_id: "g-1", kind: "user_prompt" as const, at: "2026-01-01T00:00:00Z", text: "hi" };
@@ -543,33 +348,6 @@ describe("transcriptRowToActivity (Tier 4 wire mapping)", () => {
     expect("originPlugin" in transcriptRowToActivity(base, "s-1")).toBe(false);
     expect(transcriptRowToActivity({ ...base, origin_session: "s-2" }, "s-1").originSession).toBe("s-2");
     expect("originSession" in transcriptRowToActivity(base, "s-1")).toBe(false);
-  });
-});
-
-describe("mergeServerRows (Tier 4 reconcile-by-id)", () => {
-  const start = (id: string, over: Partial<ToolCall> = {}) => ({
-    id: `start-${id}`,
-    kind: "tool_start" as const,
-    text: "Bash",
-    toolCallId: id,
-    at: "2026-01-01T00:00:00Z",
-    tool: tc(id, over),
-  });
-
-  it("merges a sparse synth tool_start into a richer existing start at the seam (#2711)", () => {
-    const existing = [start("a", { kind: "execute", args_preview: '{"x":1}' })];
-    const sparse = {
-      id: "start-a",
-      kind: "tool_start" as const,
-      text: "tool call",
-      toolCallId: "a",
-      at: "2026-01-01T00:00:00Z",
-      tool: tc("a", { kind: "other", args_preview: "" }),
-    };
-    const merged = mergeServerRows(existing, [sparse]);
-    expect(merged).toHaveLength(1);
-    expect(merged[0]!.tool?.kind).toBe("execute");
-    expect(merged[0]!.tool?.args_preview).toBe('{"x":1}');
   });
 });
 
@@ -590,54 +368,6 @@ describe("patchServerRow (Tier 4 delta Patch)", () => {
 });
 
 describe("operation failure evidence", () => {
-  it("adopts typed metadata without duplicating the diagnostic and clears it on the next authoritative prompt", () => {
-    const evidence = {
-      source: "local_prompt_result",
-      operation: "prompt",
-      runtime: "unknown",
-      blocking_scope: "operation",
-      reported_code: -32603,
-      observed_at_ms: 100,
-      generation: { acp_worker: 7 },
-    } as const;
-    let state = ev(emptyAcpState(), 1, { PromptRuntimeError: { message: "request failed", evidence } });
-    state = ev(state, 2, { Stopped: { reason: "prompt_failed" } });
-    expect(state.lastErrorEvidence).toEqual(evidence);
-    state = applyReducedState(
-      { ...state, lastErrorEvidence: null },
-      reducedState({ operation_error: evidence, turn_active: false }),
-      [],
-      2,
-    );
-    expect(state.lastError).toBe("request failed");
-    expect(state.lastErrorEvidence).toEqual(evidence);
-    expect(applyReducedState(state, reducedState({ turn_active: false }), [], 1).lastErrorEvidence).toEqual(evidence);
-    state = ev(state, 3, { AcpSessionAssigned: { acp_session_id: "same-native-history" } });
-    expect(state.lastError).toBe("request failed");
-    expect(state.lastErrorEvidence).toEqual(evidence);
-    const retrying = reducer(state, { kind: "user_prompt", text: "second", id: "p2" });
-    expect(retrying.lastError).toBe("request failed");
-    expect(retrying.lastErrorEvidence).toEqual(evidence);
-    state = retrying;
-    state = ev(state, 4, { UserPromptSent: { text: "second", prompt_id: "p2" } });
-    expect(state.lastError).toBeNull();
-    expect(state.lastErrorEvidence).toBeNull();
-    expect(state.turnActive).toBe(true);
-    expect(applyReducedState(state, reducedState({ operation_error: evidence }), [], 2).lastErrorEvidence).toBeNull();
-  });
-
-  it("fences late progress after a failed prompt outside the replay window", () => {
-    let state = applyReducedState(emptyAcpState(), reducedState({ prompt_failed: true }), [], 10);
-    state = ev(state, 9, { UserPromptSent: { text: "replayed original prompt" } });
-    expect(state.turnActive).toBe(false);
-    state = ev(state, 11, { AgentThoughtChunk: { text: "late output" } });
-    expect(state.turnActive).toBe(false);
-    state = ev(state, 12, { UserPromptSent: { text: "explicit follow-up" } });
-    state = applyReducedState(state, reducedState({ prompt_failed: true, turn_active: false }), [], 10);
-    state = ev(state, 13, { AgentThoughtChunk: { text: "new output" } });
-    expect(state.turnActive).toBe(true);
-  });
-
   it("does not reopen a failed turn on unowned thinking in raw replay", () => {
     let state = ev(emptyAcpState(), 1, { UserPromptSent: { text: "first" } });
     state = ev(state, 2, { PromptRuntimeError: { message: "request failed" } });

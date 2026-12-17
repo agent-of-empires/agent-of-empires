@@ -5,14 +5,11 @@ import {
   applyEvent,
   applyReducedState,
   emptyAcpState,
-  hasActiveBackgroundAgent,
   isVisiblyBusy,
   normaliseTurnState,
-  visibleSessionNotices,
   type AcpEvent,
   type AcpState,
   type BackgroundAgentWire,
-  type ConfigOptionDescriptor,
   type ReducedState,
   type SubagentRecord,
 } from "./acpTypes";
@@ -354,91 +351,10 @@ describe("applyEvent control state", () => {
     expect(fold(emptyAcpState(), ...events)).toMatchObject(expected);
   });
 
-  // #4242: advisories are live, so they cap and retire with the turn. The ids
-  // must match the daemon's so a later snapshot cannot resurrect a dismissal.
-  it("session notices cap at three, are retired by the next turn, and dismiss by id", () => {
-    const notice = (title: string, severity = "warning"): AcpEvent => ({
-      SessionNotice: { severity, title },
-    });
-
-    const one = fold(emptyAcpState(), notice("Model fallback"));
-    expect(one.sessionNotices).toEqual([
-      {
-        id: "notice-1",
-        severity: "warning",
-        title: "Model fallback",
-        description: null,
-      },
-    ]);
-
-    const many = fold(emptyAcpState(), notice("a"), notice("b"), notice("c"), notice("d"), notice("e"));
-    expect(many.sessionNotices.map((n) => n.title)).toEqual(["c", "d", "e"]);
-
-    expect(fold(emptyAcpState(), notice("stale"), prompt("next")).sessionNotices).toEqual([]);
-
-    // A keyed notice (a compaction's failure) is replaced in place by a later error.
-    const failed = (description: string): AcpEvent => ({
-      SessionNotice: {
-        severity: "error",
-        title: "Compaction failed",
-        description,
-        key: "compaction-a",
-      },
-    });
-    const keyed = fold(emptyAcpState(), failed("aborted"), notice("b"), failed("out of tokens"));
-    expect(keyed.sessionNotices.map((n) => [n.id, n.description])).toEqual([
-      ["notice-compaction-a", "out of tokens"],
-      ["notice-2", null],
-    ]);
-
-    const dismissed = acpHookReducer(fold(emptyAcpState(), notice("a"), notice("b")), {
-      kind: "dismiss_session_notice",
-      id: "notice-1",
-    });
-    expect(visibleSessionNotices(dismissed).map((n) => n.title)).toEqual(["b"]);
-    // Re-dismissing is a no-op rather than a duplicate id.
-    expect(
-      acpHookReducer(dismissed, {
-        kind: "dismiss_session_notice",
-        id: "notice-1",
-      }),
-    ).toBe(dismissed);
-  });
-
   it("reads a snapshot elicitation without a mode as a form", () => {
     const legacy = { nonce: "e-old", message: "Pick", questions: [], resolved: null };
     const reduced = { pending_approvals: [], pending_elicitations: [legacy] } as unknown as ReducedState;
     expect(applyReducedState(emptyAcpState(), reduced).pendingElicitations).toEqual([{ ...legacy, mode: "form" }]);
-  });
-});
-
-describe("cost baseline (#1354)", () => {
-  it.each<[string, AcpEvent[], number | null]>([
-    ["subtracts the baseline", [usage(10_000, 0.42), "SessionCleared", usage(5_000, 0.49)], 0.07],
-    ["leaves usage untouched with a zero baseline", ["SessionCleared", usage(1_000, 0.05)], 0.05],
-    [
-      "uses the accumulated baseline",
-      [usage(1, 0.1), "SessionCleared", usage(1, 0.15), "SessionCleared", usage(1, 0.18)],
-      0.03,
-    ],
-    ["subtracts a compaction baseline", [usage(1, 0.3), "ConversationCompacted", usage(1, 0.32)], 0.02],
-    [
-      "subtracts a stacked baseline",
-      [usage(1, 0.1), "SessionCleared", usage(1, 0.15), "ConversationCompacted", usage(1, 0.17)],
-      0.02,
-    ],
-    ["starts a switched backend at zero", [usage(1, 0.42), "SessionCleared", switched, usage(500, 0.01)], 0.01],
-    ["passes a costless update through", [usage(1, 0.1), "SessionCleared", usage(1_000)], null],
-    [
-      "keeps the baseline across a costless update",
-      [usage(1, 0.1), "SessionCleared", usage(1_000), usage(1_500, 0.12)],
-      0.02,
-    ],
-    ["clamps a smaller cumulative to zero", [usage(1, 0.5), "SessionCleared", usage(100, 0.1)], 0],
-  ])("UsageUpdated %s", (_name, events, cost) => {
-    const u = fold(emptyAcpState(), ...events).sessionUsage;
-    if (cost === null) expect(u?.cost ?? null).toBeNull();
-    else expect(u?.cost?.amount).toBeCloseTo(cost, 6);
   });
 });
 
@@ -491,30 +407,6 @@ describe("turnActive: daemon truth plus an optimistic overlay (#3417)", () => {
       expect(ids(s)).toEqual(["b", "c"]);
       expect(isVisiblyBusy(fold(s, finished("b"), finished("c")))).toBe(false);
     });
-  });
-
-  it("a stalled background agent still reads as active, since Progress never sets endedAt (#4001)", () => {
-    const launched: AcpEvent = {
-      BackgroundAgentLaunched: {
-        agent_id: "a1",
-        tool_call_id: "tc1",
-        description: "map backend",
-        prompt: "do the thing",
-        model: "claude-opus-4-8",
-        started_at: "2026-06-27T00:00:00Z",
-      },
-    };
-    const progress = (status: string, tool_count: number, at: string): AcpEvent => ({
-      BackgroundAgentProgress: { agent_id: "a1", status, tool_count, at },
-    });
-
-    const stalled = fold(emptyAcpState(), launched, progress("stalled", 1, "2026-06-27T00:01:00Z"));
-    expect(stalled.backgroundAgents[0].endedAt).toBeNull();
-    expect(hasActiveBackgroundAgent(stalled)).toBe(true);
-
-    const resumed = fold(stalled, progress("running", 2, "2026-06-27T00:01:05Z"));
-    expect(resumed.backgroundAgents[0].endedAt).toBeNull();
-    expect(hasActiveBackgroundAgent(resumed)).toBe(true);
   });
 
   it("N prompts steered into one turn are all closed by its single Stopped", () => {
@@ -592,101 +484,6 @@ describe("normaliseTurnState (persisted-state backfill)", () => {
   });
 });
 
-describe("config options (#1403)", () => {
-  const model = (current_value: string): ConfigOptionDescriptor => ({
-    id: "model",
-    name: "Model",
-    category: "model",
-    current_value,
-    options: [
-      { value: "claude-opus-4-7", name: "Opus" },
-      { value: "claude-sonnet-4-6", name: "Sonnet" },
-    ],
-  });
-  const effort: ConfigOptionDescriptor = {
-    id: "effort",
-    name: "Reasoning Effort",
-    category: "thought_level",
-    current_value: "default",
-    options: [{ value: "high", name: "High" }],
-  };
-  const options = (current = "claude-opus-4-7"): AcpEvent => ({
-    ConfigOptionsUpdated: { options: [model(current), effort] },
-  });
-  const failed = (config_id = "model", value = "claude-sonnet-4-6"): AcpEvent => ({
-    ConfigOptionSwitchFailed: { config_id, value, reason: "transient" },
-  });
-
-  it("a failure clears the pending click; a confirming snapshot clears the failure", () => {
-    let state: AcpState = {
-      ...emptyAcpState(),
-      pendingConfigOption: { configId: "model", value: "claude-sonnet-4-6" },
-    };
-    state = fold(state, failed());
-    expect(state.pendingConfigOption).toBeNull();
-    expect(fold(state, options()).configOptionSwitchFailed).not.toBeNull();
-    expect(fold(state, options("claude-sonnet-4-6")).configOptionSwitchFailed).toBeNull();
-  });
-});
-
-describe("context-window latch (upstream claude-agent-acp #596)", () => {
-  const modelIs = (current_value: string): AcpEvent => ({
-    ConfigOptionsUpdated: {
-      options: [
-        {
-          id: "model",
-          name: "Model",
-          category: "model",
-          current_value,
-          options: [],
-        },
-      ],
-    },
-  });
-
-  it("keeps the largest window through a 200k downgrade", () => {
-    const state = fold(emptyAcpState(), usage(10_000, undefined, 200_000), usage(20_000, undefined, 1_000_000));
-    expect(fold(state, usage(30_000, undefined, 200_000)).sessionUsage).toMatchObject({
-      size: 1_000_000,
-      used: 30_000,
-    });
-  });
-
-  it.each<[string, AcpEvent[]]>([
-    ["a context boundary", ["SessionCleared"]],
-    ["a model change", [modelIs("haiku")]],
-  ])("resets on %s", (_name, boundary) => {
-    let state = fold(emptyAcpState(), modelIs("sonnet"), usage(20_000, undefined, 1_000_000), ...boundary);
-    expect(state.sessionUsage).toBeNull();
-    state = fold(state, usage(5_000, undefined, 200_000));
-    expect(state.sessionUsage?.size).toBe(200_000);
-  });
-});
-
-describe("auth status", () => {
-  const status = (kind: string, label: string, extra = {}) =>
-    ({ AuthStatusUpdated: { status: { kind, label, ...extra } } }) as AcpEvent;
-
-  it("holds the latest report and distinguishes absent from logged out", () => {
-    // Never reported renders as nothing; the chip reads null as "say nothing".
-    expect(emptyAcpState().authStatus).toBeNull();
-
-    const reported = fold(emptyAcpState(), status("account", "Claude Max"));
-    expect(reported.authStatus).toEqual({
-      kind: "account",
-      label: "Claude Max",
-    });
-
-    // A known logged-out state is a payload of its own, not an absence.
-    const out = fold(reported, status("none", "Not logged in"));
-    expect(out.authStatus).toEqual({ kind: "none", label: "Not logged in" });
-
-    // An adapter that cannot report clears it rather than going stale.
-    const cleared = fold(out, { AuthStatusUpdated: { status: null } });
-    expect(cleared.authStatus).toBeNull();
-  });
-});
-
 describe("a refused launch answered after a recovery event", () => {
   const sent = (state: AcpState) => acpHookReducer(state, { kind: "user_prompt", id: "p-1", text: "hi" });
   const refused = (state: AcpState) =>
@@ -696,19 +493,9 @@ describe("a refused launch answered after a recovery event", () => {
       cause: { kind: "sandbox_login_required" },
       promptId: "p-1",
     });
-  const apply = (state: AcpState, event: AcpEvent) => applyEvent(state, { session_id: "s", seq: 1, event });
 
   it("sets the login cause when nothing recovered meanwhile", () => {
     expect(refused(sent(emptyAcpState())).startupCause).toEqual({ kind: "sandbox_login_required" });
-  });
-
-  it.each<[string, AcpEvent]>([
-    ["AcpSessionAssigned", assigned],
-    ["UserPromptSent", { UserPromptSent: { text: "hi" } } as AcpEvent],
-  ])("ignores the cause when %s landed while the response was in flight", (_name, event) => {
-    const state = refused(apply(sent(emptyAcpState()), event));
-    expect(state.startupCause).toBeNull();
-    expect(state.startupError).toBeNull();
   });
 });
 

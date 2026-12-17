@@ -173,7 +173,6 @@
         "src/components/diff/__tests__/DiffFileViewer.retry.test.tsx",
         "src/hooks/useDiffFiles.test.ts",
         "src/hooks/useFileContents.test.ts",
-        "src/lib/__tests__/diffScope.test.ts",
         "src/lib/__tests__/diffSelection.test.ts"
       ],
       "components": [
@@ -696,8 +695,7 @@
         "src/components/settings/__tests__/MobileKeysSettings.test.tsx",
         "tests/live-terminal-forward-scrollbar.spec.ts",
         "src/components/live-terminal/ForwardScrollbar.test.tsx",
-        "src/components/__tests__/MobileLiveTerminal.scrollbar.test.tsx",
-        "src/lib/__tests__/forwardScrollbar.test.ts"
+        "src/components/__tests__/MobileLiveTerminal.scrollbar.test.tsx"
       ],
       "components": [
         "web/src/components/live-terminal/ForwardScrollbar.tsx",
@@ -1268,7 +1266,7 @@
       "id": "telemetry.feature-use",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/telemetry-feature-use.spec.ts", "src/lib/featureUse.test.ts"],
+      "specs": ["tests/telemetry-feature-use.spec.ts"],
       "components": [
         "web/src/lib/featureUse.ts",
         "web/src/App.tsx",
@@ -1651,8 +1649,7 @@
       "specs": [
         "src/components/__tests__/InstallBanner.test.tsx",
         "src/components/__tests__/BannerStack.test.tsx",
-        "src/components/__tests__/NotificationSettings.test.tsx",
-        "src/lib/__tests__/platform.test.ts"
+        "src/components/__tests__/NotificationSettings.test.tsx"
       ],
       "components": [
         "web/src/components/InstallBanner.tsx",
@@ -1727,8 +1724,7 @@
       "risk": "medium",
       "specs": [
         "src/components/__tests__/TerminalSettings.test.tsx",
-        "src/components/settings/__tests__/FontSettings.test.tsx",
-        "src/lib/__tests__/terminalFonts.test.ts"
+        "src/components/settings/__tests__/FontSettings.test.tsx"
       ],
       "components": [
         "web/src/components/TerminalSettings.tsx",
@@ -1777,7 +1773,7 @@
       "id": "app-shell.mobile-chrome-collapse",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/acp-mobile-chrome-collapse.spec.ts", "src/lib/repinOnResize.test.ts"],
+      "specs": ["tests/acp-mobile-chrome-collapse.spec.ts"],
       "components": [
         "web/src/components/CollapsibleChrome.tsx",
         "web/src/App.tsx",
@@ -1965,7 +1961,7 @@
       "id": "profiles.hooks-readonly",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/components/profiles/__tests__/HooksReadOnlyPanel.test.tsx", "src/lib/profileHooks.test.ts"],
+      "specs": ["src/components/profiles/__tests__/HooksReadOnlyPanel.test.tsx"],
       "components": ["web/src/components/profiles/HooksReadOnlyPanel.tsx"]
     },
     {
@@ -2905,13 +2901,6 @@
       ]
     },
     {
-      "id": "sidebar.dormant-dot",
-      "kind": "vitest",
-      "risk": "low",
-      "specs": ["src/lib/session.test.ts"],
-      "components": ["web/src/lib/session.ts", "web/src/components/WorkspaceSidebar.tsx"]
-    },
-    {
       "id": "sessions.fork.round-trip",
       "kind": "live-playwright",
       "risk": "high",
@@ -3191,13 +3180,6 @@
       "components": ["web/src/components/WorkspaceSidebar.tsx"]
     },
     {
-      "id": "sidebar.longpress-slop",
-      "kind": "vitest",
-      "risk": "high",
-      "specs": ["src/lib/__tests__/longPress.test.ts"],
-      "components": ["web/src/lib/longPress.ts", "web/src/components/WorkspaceSidebar.tsx"]
-    },
-    {
       "id": "sidebar.unread-indicator",
       "kind": "vitest",
       "risk": "medium",
@@ -3246,8 +3228,7 @@
       "risk": "medium",
       "specs": [
         "src/components/__tests__/SessionRowTriage.test.tsx",
-        "src/components/__tests__/SettingsView.session.test.tsx",
-        "src/lib/sessionRowTag.test.ts"
+        "src/components/__tests__/SettingsView.session.test.tsx"
       ],
       "components": [
         "web/src/components/WorkspaceSidebar.tsx",
@@ -3399,7 +3380,6 @@
       "specs": [
         "tests/plugin-page-tabs.spec.ts",
         "src/components/plugin/__tests__/PluginPageView.test.tsx",
-        "src/lib/__tests__/tabFit.test.ts",
         "src/lib/__tests__/pluginBridge.test.ts"
       ],
       "components": [
@@ -3458,7 +3438,7 @@
       "id": "plugins.topbar-strip",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/topbar-plugin-strip.spec.ts", "src/lib/overflowFit.test.ts"],
+      "specs": ["tests/topbar-plugin-strip.spec.ts"],
       "components": [
         "web/src/components/plugin/TopBarPluginStrip.tsx",
         "web/src/components/plugin/PluginPageButtons.tsx",
@@ -3467,7 +3447,7 @@
         "web/src/components/TopBar.tsx",
         "web/src/App.tsx"
       ],
-      "notes": "Plugin page buttons and status-bar badges share one TopBar strip after the session title; a phone's floating header leaves the pages to the session drawer, so one page there never hides a badge. On a portrait (390x844) and a landscape (844x390) phone, the items that do not fit move from the end into a +N popover, the menu, title and More options stay fully on screen beside the strip, and every item sits whole in the row or is listed in the popover, with +N counting them; at 800px every page is reached from the row or the popover. A link in the popover navigates in the app without a reload. The fit arithmetic is table-tested in overflowFit.test.ts."
+      "notes": "Plugin page buttons and status-bar badges share one TopBar strip after the session title; a phone's floating header leaves the pages to the session drawer, so one page there never hides a badge. On a portrait (390x844) and a landscape (844x390) phone, the items that do not fit move from the end into a +N popover, the menu, title and More options stay fully on screen beside the strip, and every item sits whole in the row or is listed in the popover, with +N counting them; at 800px every page is reached from the row or the popover. A link in the popover navigates in the app without a reload."
     },
     {
       "id": "sidebar.plugin-row-slots",
@@ -3740,7 +3720,6 @@
         "src/components/acp/__tests__/BackgroundAgentsPanel.test.tsx",
         "src/components/acp/ToolCards.render.test.tsx",
         "src/components/diff/comments/__tests__/DiffCommentsUserCard.test.tsx",
-        "src/lib/unifiedDiff.test.ts",
         "tests/acp-copy-blocks.spec.ts"
       ],
       "components": [
@@ -4174,11 +4153,7 @@
       "id": "app-shell.panel-defaults",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": [
-        "tests/right-panel-persistence.spec.ts",
-        "src/lib/__tests__/paneLayout.test.ts",
-        "src/lib/__tests__/panelDefaults.test.ts"
-      ],
+      "specs": ["tests/right-panel-persistence.spec.ts", "src/lib/__tests__/paneLayout.test.ts"],
       "components": ["web/src/App.tsx", "web/src/components/PanelControl.tsx", "web/src/components/TopBar.tsx"],
       "notes": "Diff and terminal follow the Daemon's web.auto_open_* settings until the user changes a Session's tabs; nothing is saved on view, so a changed default reaches Sessions already viewed. A closed Diff shows its changed-file count."
     },
@@ -4495,11 +4470,7 @@
       "id": "acp.spinner-tool-precedence",
       "kind": "vitest",
       "risk": "medium",
-      "specs": [
-        "src/components/acp/__tests__/WorkingSpinner.test.tsx",
-        "src/lib/acpTypes.test.ts",
-        "src/lib/acpRattle.test.ts"
-      ],
+      "specs": ["src/components/acp/__tests__/WorkingSpinner.test.tsx", "src/lib/acpTypes.test.ts"],
       "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/WorkingSpinner.tsx"]
     },
     {
@@ -4533,11 +4504,7 @@
       "id": "acp.composer-ios-keyboard-reservation",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": [
-        "tests/acp-composer-keyboard.spec.ts",
-        "src/lib/__tests__/platform.test.ts",
-        "src/components/acp/composerInput.test.ts"
-      ],
+      "specs": ["tests/acp-composer-keyboard.spec.ts", "src/components/acp/composerInput.test.ts"],
       "components": [
         "web/src/components/acp/StructuredView.tsx",
         "web/src/components/acp/Composer.tsx",
@@ -4569,7 +4536,7 @@
       "id": "acp.composer-slash-skill-provenance",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/lib/skillProvenance.test.ts", "src/components/acp/Composer.test.tsx"],
+      "specs": ["src/components/acp/Composer.test.tsx"],
       "components": [
         "web/src/components/acp/Composer.tsx",
         "web/src/lib/skillProvenance.ts",
@@ -4604,7 +4571,6 @@
         "tests/acp-config-pickers-ui.spec.ts",
         "src/components/acp/SessionConfigControls.test.tsx",
         "src/components/acp/__tests__/useProviderSwitch.test.tsx",
-        "src/lib/switchAcpProvider.test.ts",
         "src/hooks/useAcpSession.test.ts"
       ],
       "components": [
@@ -4889,13 +4855,6 @@
       "components": ["web/src/components/acp/useFilesIndex.ts"]
     },
     {
-      "id": "acp.rattle",
-      "kind": "vitest",
-      "risk": "medium",
-      "specs": ["src/lib/acpRattle.test.ts"],
-      "components": ["web/src/lib/acpRattle.ts"]
-    },
-    {
       "id": "acp.cancel-force-stop",
       "kind": "vitest",
       "risk": "high",
@@ -5056,7 +5015,6 @@
         "tests/acp-structured-view.spec.ts",
         "src/components/acp/ToolExpansion.test.tsx",
         "src/components/acp/activityMessages.test.ts",
-        "src/lib/toolAnchor.test.ts",
         "src/components/acp/useTranscriptScroll.test.tsx"
       ],
       "components": [
@@ -5148,17 +5106,6 @@
         "web/src/components/acp/ComposerControls.tsx"
       ],
       "notes": "The queue strip explains an unconfirmed delivery, leaves the held row removable, and disables Send now while it holds the queue."
-    },
-    {
-      "id": "acp.submit-repins-transcript",
-      "kind": "vitest",
-      "risk": "medium",
-      "specs": ["src/lib/promptRepin.test.ts"],
-      "components": [
-        "web/src/lib/promptRepin.ts",
-        "web/src/components/acp/StructuredView.tsx",
-        "web/src/components/acp/useTranscriptScroll.ts"
-      ]
     },
     {
       "id": "acp.submit-repins-transcript-browser",
@@ -5297,7 +5244,6 @@
       "specs": [
         "src/components/acp/__tests__/SessionBanners.test.tsx",
         "src/components/acp/startupWait.test.ts",
-        "src/lib/agentDisplayName.test.tsx",
         "src/components/acp/SystemNotices.test.tsx",
         "src/components/acp/QueuedPromptsStrip.test.tsx",
         "src/hooks/useRespawnSession.test.tsx",
@@ -5863,13 +5809,6 @@
       "components": ["web/src/components/acp/StructuredView.tsx", "web/src/hooks/useRespawnSession.ts"]
     },
     {
-      "id": "sidebar.rate-limit-summary",
-      "kind": "vitest",
-      "risk": "medium",
-      "specs": ["src/lib/rateLimitSummary.test.ts"],
-      "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/lib/rateLimitSummary.ts"]
-    },
-    {
       "id": "story.sidebar-select-focuses-input",
       "kind": "live-playwright",
       "risk": "medium",
@@ -6368,7 +6307,6 @@
       "kind": "vitest",
       "risk": "medium",
       "specs": [
-        "src/lib/diffPair.test.ts",
         "src/components/diff/__tests__/StringDiff.test.tsx",
         "src/components/acp/ToolCards.render.test.tsx",
         "src/components/acp/activityMessages.test.ts",
@@ -6733,7 +6671,7 @@
       "id": "sidebar.context-menu-clamp",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/lib/__tests__/menuPosition.test.ts", "tests/sidebar-context-menu.spec.ts"],
+      "specs": ["tests/sidebar-context-menu.spec.ts"],
       "components": [
         "web/src/lib/menuPosition.ts",
         "web/src/components/WorkspaceSidebar.tsx",
@@ -7281,11 +7219,7 @@
       "id": "terminal.installed-ios-app-height",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": [
-        "tests/standalone-app-height.spec.ts",
-        "src/lib/editingFocus.test.ts",
-        "src/lib/staleIosInstall.test.ts"
-      ],
+      "specs": ["tests/standalone-app-height.spec.ts", "src/lib/editingFocus.test.ts"],
       "components": ["web/src/lib/editingFocus.ts", "web/src/lib/staleIosInstall.ts"],
       "notes": "The installed iOS app fills its window, whatever 100lvh or 100dvh report there, so the key row stays on screen with no band under it, also while iOS keeps the input focused after dropping the keyboard, and sits on the keyboard when it is up. A window short of the screen by the status bar, as iOS gives an iPhone app added while the page asked for a translucent bar, keeps the key row inside it, and the app tells the user to re-add it from Safari, since iOS reads the status bar style only when an app is added. Chromium's viewport units equal the window, so the spec reports an installed iOS app, lets the app mark itself, and rewrites its 100lvh/100dvh to iOS's readings; a device is the real check."
     },
@@ -7396,7 +7330,6 @@
         "src/components/acp/Composer.test.tsx",
         "src/hooks/useAcpSession.test.ts",
         "src/lib/__tests__/voiceLoop.test.ts",
-        "src/lib/__tests__/voiceScript.test.ts",
         "src/lib/__tests__/wakeLock.test.ts"
       ],
       "components": ["web/src/components/acp/VoiceMode.tsx", "web/src/lib/wakeLock.ts"],

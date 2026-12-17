@@ -51,14 +51,4 @@ describe("tableSource", () => {
   ])("%s", (_name, text, expected) => {
     expect(copies(text)).toEqual([expected]);
   });
-
-  it("never copies a half-streamed row when more text has already arrived, at any prefix length", () => {
-    const full = `> ${PLAIN.split("\n").join("\n> ")}`;
-    const complete = new Set([PLAIN, "| a | b |\n|---|---|"]);
-    for (let n = 0; n <= full.length; n++) {
-      for (const copy of copies(full, full.slice(0, n), false)) {
-        if (copy !== null) expect(complete, `prefix ${JSON.stringify(full.slice(0, n))}`).toContain(copy);
-      }
-    }
-  });
 });

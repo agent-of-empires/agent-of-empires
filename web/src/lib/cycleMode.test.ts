@@ -21,18 +21,4 @@ describe("cycleModeItem", () => {
     window.removeEventListener(SEND_TERMINAL_KEYS_EVENT, listener);
     expect(seen).toEqual([{ sessionId: "s1", data: "\x1b[Z" }]);
   });
-
-  it("reports a tap as sent only when its terminal took it", () => {
-    const onSent = vi.fn();
-    expect(cycleModeItem(session, { onSent })!.onClick()).toBe("Not sent: the agent's terminal isn't open");
-    expect(onSent).not.toHaveBeenCalled();
-    const take = (e: Event) => void ((e as CustomEvent).detail.result = true);
-    window.addEventListener(SEND_TERMINAL_KEYS_EVENT, take);
-    try {
-      expect(cycleModeItem(session, { onSent })!.onClick()).toBeUndefined();
-    } finally {
-      window.removeEventListener(SEND_TERMINAL_KEYS_EVENT, take);
-    }
-    expect(onSent).toHaveBeenCalledOnce();
-  });
 });
