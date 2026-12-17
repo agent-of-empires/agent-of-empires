@@ -466,17 +466,21 @@ impl Shared {
                 .mark_delivered(&notification.session_id, update);
         }
         let suppressing = self.suppress_history_replay.load(Ordering::Relaxed);
-        // Replayed children died with the old adapter: only their roster
-        // rows are rebuilt. Ingress already routed them.
+        // Children the load replays died with the old adapter: only their
+        // roster rows are rebuilt. Once the load has replied, the adapter's
+        // subagent updates are live.
         if suppressing {
-            if let SessionUpdate::SubagentUpdate(update) = notification.update {
-                if announced {
-                    self.handle_replayed_subagent_update(notification.session_id, update)
-                        .await;
+            if matches!(notification.update, SessionUpdate::SubagentUpdate(_)) {
+                if self.aoe.is_loading_history() {
+                    if let (SessionUpdate::SubagentUpdate(update), true) =
+                        (notification.update, announced)
+                    {
+                        self.handle_replayed_subagent_update(notification.session_id, update)
+                            .await;
+                    }
+                    return;
                 }
-                return;
-            }
-            if from_child
+            } else if from_child
                 || matches!(
                     notification.update,
                     SessionUpdate::SessionMessage(_) | SessionUpdate::SessionMessageChunk(_)

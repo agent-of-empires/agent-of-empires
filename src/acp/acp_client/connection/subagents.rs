@@ -610,6 +610,7 @@ mod tests {
         shared
             .suppress_history_replay
             .store(true, Ordering::Relaxed);
+        shared.aoe.set_loading_history(true);
         for frame in [
             serde_json::to_value(announce("root", "running")).unwrap(),
             delegation("tool-1", "child", "find the bug"),
@@ -630,16 +631,28 @@ mod tests {
         assert!(ingress.child_route(&"child".to_string().into()).is_some());
         assert!(!shared.has_active_subagent());
         assert!(lifecycle.try_recv().is_err());
+        // After the load replies, the adapter's own state is published as sent.
+        shared.aoe.set_loading_history(false);
+        feed(
+            &ingress,
+            &shared,
+            serde_json::json!({
+                "sessionId": "root",
+                "update": { "sessionUpdate": "subagent_update", "sessionId": "live",
+                            "state": { "state": "running" }, "capabilities": { "cancel": {} } },
+            }),
+        )
+        .await;
         let events = drain_all(shared, events).await;
         let rows: Vec<_> = events
             .iter()
-            .map(|event| match event {
-                Event::SubagentUpdated { subagent, .. } => (
+            .filter_map(|event| match event {
+                Event::SubagentUpdated { subagent, .. } => Some((
                     subagent.state,
                     subagent.stop_reason.as_deref(),
                     subagent.cancel_capable,
-                ),
-                other => panic!("replay published {other:?}"),
+                )),
+                _ => None,
             })
             .collect();
         assert_eq!(
@@ -647,6 +660,7 @@ mod tests {
             [
                 (SubagentState::Idle, Some("cancelled"), false),
                 (SubagentState::Idle, Some("end_turn"), false),
+                (SubagentState::Running, None, true),
             ]
         );
         // The replayed idle state still frees the route at the cap.
