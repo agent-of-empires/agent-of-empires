@@ -1057,6 +1057,7 @@ impl SessionService {
             )
         };
         // Ordinary live prompts retain their single existing commit producer.
+        let mut account_move = None;
         let (native, worker_id, profile, title, generation, provider, view, namespace, guard) =
             if needs_resume {
                 let probe_state = state.clone();
@@ -1115,6 +1116,23 @@ impl SessionService {
                         Ok(expected) => expected,
                         Err(_) => return PromptTouch::WorkerNotReady,
                     };
+                // The wake starts the worker, so it also starts it on the account the pool
+                // order prefers. The transcript copy runs under the instance lock only; the
+                // commit below takes the move only if the row has not changed since.
+                if !no_revive {
+                    if let Some(tool) =
+                        crate::server::acp_reconciler::preferred_account(&state, &expected).await
+                    {
+                        let before = expected.clone();
+                        account_move = tokio::task::spawn_blocking(move || {
+                            crate::server::api::sessions::wake_account_move(&before, &tool)
+                                .map(|moved| (before, moved))
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                    }
+                }
                 (
                     Some(native),
                     expected.id,
@@ -1156,6 +1174,16 @@ impl SessionService {
                 ) {
                     refused = Some(outcome);
                     anyhow::bail!(crate::session::LifecycleReservationError::Superseded);
+                }
+                if let Some((before, moved)) = &account_move {
+                    if row.tool == before.tool
+                        && row.agent_session_binding == before.agent_session_binding
+                    {
+                        crate::server::api::sessions::apply_wake_account_move(row, moved);
+                    } else {
+                        tracing::debug!(target: "server.session_service", session = %row.id, to = %moved.tool,
+                            "the row changed while the wake carried its conversation; it wakes on its account");
+                    }
                 }
                 let idle_dormant = was_idle_dormant || row.is_idle_dormant();
                 let wake = row.is_snoozed() || idle_dormant;
@@ -4647,6 +4675,7 @@ mod tests {
             agent_name: Some("claude".to_string()),
             agent_model: None,
             agent_effort: None,
+            account_pinned: false,
             import_acp_session_id: None,
             import_binding: None,
             fork_seed: None,

@@ -24,7 +24,10 @@ use crate::session::Instance;
 pub(crate) use rate_limit::install_rate_limit_continuation;
 #[cfg(test)]
 pub(crate) use rate_limit::{failover_in_flight, reap_rate_limit_resumes, ContinuationOutcome};
-pub(crate) use rate_limit::{failover_target, FailoverSettings};
+pub(crate) use rate_limit::{
+    failover_target, first_free_account_blocking, launch_account, note_failed_swap,
+    preferred_account, FailoverSettings,
+};
 pub(crate) use resume::{trigger_resume_background, trigger_resume_observing, ResumeTrigger};
 
 use resume::{resume_one, ResumeTarget};
@@ -282,6 +285,7 @@ pub async fn reconcile_acp_workers(
         &mut cadence.rate_limit,
         rate_limit::RATE_LIMIT_RESUME_INTERVAL,
     ) {
+        rate_limit::clear_served_accounts(state).await;
         rate_limit::reap_rate_limit_resumes(state, attempted, parked).await
     } else {
         HashSet::new()

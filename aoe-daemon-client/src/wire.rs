@@ -925,7 +925,7 @@ pub struct McpLogoutResult {
     pub revocation_failed: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct TerminalSize {
     pub cols: std::num::NonZeroU16,
     pub rows: std::num::NonZeroU16,
@@ -938,7 +938,7 @@ pub struct StartSessionBody {
 }
 
 /// Explicit relaunch; omitted launch settings preserve the authoritative values.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RestartSessionBody {
     pub size: Option<TerminalSize>,
@@ -957,6 +957,10 @@ pub struct RestartSessionBody {
     /// Refuse, before anything stops, unless `tool` is an account swap that keeps the conversation.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_account_carry: bool,
+    /// What the restart sets the session's account pin to. Decided by the daemon from `tool`,
+    /// never read from a request.
+    #[serde(skip)]
+    pub account_pin: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1852,6 +1856,9 @@ pub struct SessionResponse {
     /// session has no alias of its own.
     #[serde(default)]
     pub detect_as: String,
+    /// The agent the session was launched as, when it names one other than `tool`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
     /// The agent's mode as its detection manifest reads it off the screen, such as Claude
     /// Code's "auto mode on". Absent when the agent has no mode line or it isn't on screen.
     #[serde(default, skip_serializing_if = "Option::is_none")]

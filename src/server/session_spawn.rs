@@ -202,6 +202,8 @@ pub(crate) struct StructuredSessionSpec {
     pub agent_name: Option<String>,
     pub agent_model: Option<String>,
     pub agent_effort: Option<String>,
+    /// See [`crate::session::Instance::account_pinned`].
+    pub account_pinned: bool,
     pub import_acp_session_id: Option<String>,
     pub import_binding: Option<crate::session::ConversationBinding>,
     pub fork_seed: Option<crate::session::ForkSeed>,
@@ -386,6 +388,7 @@ pub(crate) async fn spawn_structured_session(
             agent_name,
             agent_model,
             agent_effort,
+            account_pinned,
             import_acp_session_id,
             import_binding,
             fork_seed,
@@ -540,6 +543,7 @@ pub(crate) async fn spawn_structured_session(
         instance.file_watch = Some(worker_state.file_watch.clone());
         native.set_status_id(instance.id.clone());
         instance.created_by_plugin = created_by_plugin;
+        instance.account_pinned = account_pinned;
         instance.plugin_create_idempotency = plugin_create_idempotency;
         instance.suggestion = suggestion;
         instance.mcp_toggles = mcp_toggles;
@@ -1194,6 +1198,7 @@ pub(crate) async fn spawn_structured_session(
                 let generation = response_instance.lifecycle_generation;
                 let spawn_state = state.clone();
                 let claude_store_pin = response_instance.selected_claude_store_pin();
+                let account = crate::server::acp_reconciler::launch_account(&response_instance);
                 service.work.spawn("acp.create_spawn", async move {
                     let Some((namespace, submission, guard)) = acquire_spawn_guards(
                         &service_for_check,
@@ -1298,6 +1303,7 @@ pub(crate) async fn spawn_structured_session(
                                     claude_store_pin,
                                     proxy: None,
                                     prior_conversation: false,
+                                    account,
                                 },
                                 reservation,
                             )
@@ -1617,6 +1623,7 @@ mod tests {
                 agent_name: Some(tool.into()),
                 agent_model: None,
                 agent_effort: None,
+                account_pinned: false,
                 import_acp_session_id: None,
                 import_binding: None,
                 fork_seed: None,
@@ -1786,6 +1793,7 @@ mod tests {
                 agent_name: None,
                 agent_model: None,
                 agent_effort: None,
+                account_pinned: false,
                 import_acp_session_id: None,
                 import_binding: None,
                 fork_seed: None,
@@ -2072,6 +2080,7 @@ mod tests {
                 agent_name: None,
                 agent_model: None,
                 agent_effort: None,
+                account_pinned: false,
                 import_acp_session_id: None,
                 import_binding: None,
                 fork_seed: None,

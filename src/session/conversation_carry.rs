@@ -38,6 +38,8 @@ pub struct ConversationCarry {
     source_root: PathBuf,
     target_root: PathBuf,
     session_ids: Vec<String>,
+    /// A failed copy refuses the launch instead of starting a fresh conversation.
+    required: bool,
 }
 
 /// Whether restarting on `new_tool` changes only which account the same agent
@@ -172,6 +174,7 @@ pub(crate) fn classify(instance: &Instance, new_profile: &str, new_tool: &str) -
         source_root,
         target_root,
         session_ids: conversation_ids(instance),
+        required: false,
     }))
 }
 
@@ -538,6 +541,11 @@ impl ConversationCarry {
         }
     }
 
+    /// For a restart that must keep its conversation (`require_account_carry`).
+    pub(crate) fn require(&mut self) {
+        self.required = true;
+    }
+
     /// Copy each planned transcript and report per-SID confirmation.
     ///
     /// Legacy best-effort behavior lives in [`Self::run`]: a missing or
@@ -554,8 +562,12 @@ impl ConversationCarry {
             .with_context(|| format!("opening {}", self.target_root.display()))?;
         let mut confirmed = HashSet::new();
         for session_id in &self.session_ids {
-            let relatives = claude_transcripts_for(&source, session_id)?;
+            let (relatives, capped) = claude_transcripts_for(&source, session_id)?;
             if relatives.is_empty() {
+                anyhow::ensure!(
+                    !(self.required && capped),
+                    "the transcript of {session_id} may lie beyond the scanned project directories"
+                );
                 continue;
             }
             let mut copied = true;
@@ -566,6 +578,11 @@ impl ConversationCarry {
             }
             if copied {
                 confirmed.insert(session_id.clone());
+            } else {
+                anyhow::ensure!(
+                    !self.required,
+                    "the transcript of {session_id} could not be copied"
+                );
             }
         }
         Ok(confirmed)
@@ -583,7 +600,12 @@ impl ConversationCarry {
             instance.agent_session_binding = agent;
             instance.resume_binding = resume;
         } else if !bindings.iter().flatten().any(|binding| binding.is_known()) {
-            self.run();
+            if self.required && !self.session_ids.is_empty() {
+                self.execute()
+                    .context("could not carry the conversation to the new account")?;
+            } else {
+                self.run();
+            }
         }
         Ok(relocated)
     }
@@ -655,7 +677,7 @@ fn relocate_known_bindings(
         // the binding carries the physical host cwd while Claude wrote
         // the transcript under the container's cwd namespace, so a
         // cwd-derived path would miss the very file the store holds.
-        let relatives = claude_transcripts_for(&source, &binding.session_id)?;
+        let (relatives, _) = claude_transcripts_for(&source, &binding.session_id)?;
         anyhow::ensure!(
             !relatives.is_empty(),
             "could not carry conversation {}: no transcript in {}",
@@ -797,6 +819,11 @@ pub(crate) fn declared_account_dir(profile: &str, tool: &str) -> Option<PathBuf>
         .agent_config_dir_for(tool, &dirs::home_dir()?)
 }
 
+/// The account tool the worker runs as: [`launched_account`], else the row's tool.
+pub(crate) fn running_account(instance: &Instance) -> &str {
+    launched_account(instance).unwrap_or(&instance.tool)
+}
+
 /// The other account of the same agent that `instance.agent_name` launches the worker as, when it
 /// names one. A swap left this behind before it cleared `agent_name`: the row says one account
 /// while its worker, and so its newest transcript, belong to the other.
@@ -834,14 +861,17 @@ pub(crate) fn launched_account(instance: &Instance) -> Option<&str> {
 /// sandboxed session is the container's workspace path rather than the host's,
 /// so this scans `projects/` instead of recomputing it. A session that moved
 /// between directories has one transcript per cwd it spoke in.
-fn claude_transcripts_for(root: &AnchoredDir, session_id: &str) -> Result<Vec<PathBuf>> {
+/// The second value says the scan stopped at [`PROJECT_DIR_SCAN_MAX`], so a transcript may
+/// exist beyond it.
+fn claude_transcripts_for(root: &AnchoredDir, session_id: &str) -> Result<(Vec<PathBuf>, bool)> {
     let projects = Path::new("projects");
     if root.directory_modified(projects)?.is_none() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
     let leaf = format!("{session_id}.jsonl");
     let encoded_dirs = root.read_dir(projects, PROJECT_DIR_SCAN_MAX)?;
-    if encoded_dirs.len() == PROJECT_DIR_SCAN_MAX {
+    let capped = encoded_dirs.len() == PROJECT_DIR_SCAN_MAX;
+    if capped {
         tracing::warn!(
             target: "session.store",
             root = %root.path().display(),
@@ -857,7 +887,7 @@ fn claude_transcripts_for(root: &AnchoredDir, session_id: &str) -> Result<Vec<Pa
             found.push(relative);
         }
     }
-    Ok(found)
+    Ok((found, capped))
 }
 
 /// Copy `relative` from `source` to `target`.
@@ -958,6 +988,7 @@ mod tests {
             source_root: source.to_path_buf(),
             target_root: target.to_path_buf(),
             session_ids: session_ids.iter().map(|id| id.to_string()).collect(),
+            required: false,
         }
     }
 

@@ -292,6 +292,7 @@ pub(crate) fn spawn_request_for(
         prior_conversation: false,
         claude_store_pin: instance.selected_claude_store_pin(),
         proxy: None,
+        account: crate::server::acp_reconciler::launch_account(instance),
     }
 }
 

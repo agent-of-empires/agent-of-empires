@@ -446,7 +446,26 @@ impl EventStore {
         observed_at_ms: i64,
         source_window: &str,
     ) -> Result<()> {
-        let json = inherited_json(session_id, seq, event, observed_at_ms, source_window)?;
+        self.record_rate_limit(
+            session_id,
+            seq,
+            event,
+            Some((observed_at_ms, source_window)),
+            None,
+        )
+    }
+
+    /// Append a `RateLimit`, stamped with the account the launch that hit it ran on, and with
+    /// `inherited` (see [`Self::record_inherited_rate_limit`]) when its reset was copied.
+    pub fn record_rate_limit(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: &Event,
+        inherited: Option<(i64, &str)>,
+        account: Option<&str>,
+    ) -> Result<()> {
+        let json = rate_limit_json(session_id, seq, event, inherited, account)?;
         self.record_json(session_id, seq, event, json)
     }
 
@@ -461,7 +480,13 @@ impl EventStore {
         source_window: &str,
         created_at_ms: i64,
     ) -> Result<()> {
-        let json = inherited_json(session_id, seq, event, observed_at_ms, source_window)?;
+        let json = rate_limit_json(
+            session_id,
+            seq,
+            event,
+            Some((observed_at_ms, source_window)),
+            None,
+        )?;
         events::insert_event(
             &self.conn(),
             &self.schema,
@@ -992,28 +1017,33 @@ fn prune_background_tasks(
     Ok(())
 }
 
-/// A `RateLimit`'s JSON stamped as inheriting its reset, see `record_inherited_rate_limit`.
-fn inherited_json(
+/// A `RateLimit`'s JSON with its stamps, see `record_rate_limit`.
+fn rate_limit_json(
     session_id: &str,
     seq: u64,
     event: &Event,
-    observed_at_ms: i64,
-    source_window: &str,
+    inherited: Option<(i64, &str)>,
+    account: Option<&str>,
 ) -> Result<String> {
     let mut value = serde_json::to_value(event)
         .with_context(|| format!("serialise event for {session_id}@{seq}"))?;
     let object = value
         .get_mut("RateLimit")
         .and_then(serde_json::Value::as_object_mut)
-        .context("inherited reset on an event that is not a RateLimit")?;
-    object.insert(
-        rate_limit::INHERITED_OBSERVATION_KEY.into(),
-        observed_at_ms.into(),
-    );
-    object.insert(
-        rate_limit::INHERITED_WINDOW_KEY.into(),
-        source_window.into(),
-    );
+        .context("rate-limit stamp on an event that is not a RateLimit")?;
+    if let Some((observed_at_ms, source_window)) = inherited {
+        object.insert(
+            rate_limit::INHERITED_OBSERVATION_KEY.into(),
+            observed_at_ms.into(),
+        );
+        object.insert(
+            rate_limit::INHERITED_WINDOW_KEY.into(),
+            source_window.into(),
+        );
+    }
+    if let Some(account) = account {
+        object.insert(rate_limit::ACCOUNT_KEY.into(), account.into());
+    }
     Ok(value.to_string())
 }
 

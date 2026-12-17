@@ -559,6 +559,9 @@ impl Instance {
         if pre.pinned_at != post.pinned_at {
             self.pinned_at = post.pinned_at;
         }
+        if pre.account_pinned != post.account_pinned {
+            self.account_pinned = post.account_pinned;
+        }
         if pre.trashed_at != post.trashed_at || pre.trash_lifecycle_id != post.trash_lifecycle_id {
             self.trashed_at = post.trashed_at;
             self.trash_lifecycle_id = post.trash_lifecycle_id.clone();

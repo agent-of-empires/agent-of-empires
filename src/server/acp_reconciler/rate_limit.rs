@@ -12,6 +12,10 @@ use crate::acp::state::RATE_LIMIT_EXHAUSTED_RETRIES_REASON;
 mod failover;
 #[cfg(test)]
 pub(crate) use failover::in_flight as failover_in_flight;
+pub(crate) use failover::{
+    account_key as launch_account, clear_served_accounts, first_free_account_blocking,
+    note_failed_swap, preferred_account,
+};
 pub(crate) use failover::{pending_target as failover_target, Settings as FailoverSettings};
 
 pub(super) const RATE_LIMIT_RESUME_INTERVAL: Duration = Duration::from_secs(15);
@@ -371,6 +375,11 @@ pub(crate) async fn reap_rate_limit_resumes(
         .unwrap_or_else(|| rate_limit_unknown_reset_retry_at(park.recorded_at_ms, streak));
         // A park a swap or resume already touched belongs to the account it ran on then.
         let first_sight = park.last_resume_attempt_ms.is_none();
+        // A session that moved off the account its park hit has nothing left to fail over.
+        let on_parked_account = park
+            .account
+            .as_ref()
+            .is_none_or(|account| failover::account_key(&row).as_ref() == Some(account));
         // The park's own reset is evidence for its window whichever wake was chosen: it is
         // recorded with its original observation, so a sibling's older report cannot overwrite
         // it and a generic report later corrected cannot take the window with it. Without a
@@ -392,7 +401,7 @@ pub(crate) async fn reap_rate_limit_resumes(
         if let Some((evidence, until)) =
             evidence.filter(|_| failover_settings.enabled && first_sight)
         {
-            failover::record_limit(state, &row, &evidence, until, park.observed_at_ms).await;
+            failover::record_limit(state, &row, &park, &evidence, until, park.observed_at_ms).await;
         }
         let Some(latest_seq) = query_store(
             &state.acp_event_store,
@@ -408,6 +417,7 @@ pub(crate) async fn reap_rate_limit_resumes(
         // falls through to the timed resume, whose budget ends in the terminal park.
         if failover_settings.enabled
             && first_sight
+            && on_parked_account
             && streak < RATE_LIMIT_AUTO_RESUME_MAX_REDELIVERIES
             && failover::maybe_fail_over(
                 state,
@@ -1076,7 +1086,8 @@ mod tests {
         // A snapshot taken then, used after the rollback restored the old account.
         state.instances.write().await[0].tool = before.tool.clone();
         drop(running);
-        failover::record_limit(&state, &target_snapshot, &weekly, until, 1).await;
+        let park = state.acp_event_store.rate_limit_park(id).unwrap();
+        failover::record_limit(&state, &target_snapshot, &park, &weekly, until, 1).await;
         assert!(
             state.acp_event_store.account_state(&key_b).is_none(),
             "a stale snapshot of the target cannot write the old account's window"
@@ -1094,6 +1105,139 @@ mod tests {
         .await
         .wake
         .is_none());
+    }
+
+    /// A wake or restart can move a parked session to another account before anything
+    /// supersedes its park. The limit stays with the account the launch hit it on, and the
+    /// session that left that account is not failed over again.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_limit_stays_with_the_account_that_hit_it() {
+        let id = "sess-park-account";
+        let (_home, state, _project, _registry) = failover_session(id, 0).await;
+        let store = &state.acp_event_store;
+        let key_a = account_key_of("claude-a");
+        let week = Timestamp::now() + crate::time::Duration::days(7);
+        let limit = Event::RateLimit {
+            info: crate::acp::state::RateLimitInfo {
+                status: "limited".into(),
+                resets_at: Some(week),
+                kind: "seven_day".into(),
+            },
+        };
+        let seq = store.highest_seq(id) + 1;
+        store
+            .record_rate_limit(id, seq, &limit, None, Some(&key_a))
+            .unwrap();
+        store
+            .record(
+                id,
+                seq + 1,
+                &Event::Stopped {
+                    reason: "rate_limited".into(),
+                    initiator: None,
+                },
+            )
+            .unwrap();
+        state.instances.write().await[0].tool = "claude-b".into();
+
+        let mut attempted: HashSet<String> = [id.to_string()].into();
+        reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new()).await;
+
+        assert!(
+            store.account_state(&account_key_of("claude-b")).is_none(),
+            "the limit is not the new account's"
+        );
+        assert!(
+            store
+                .account_state(&key_a)
+                .and_then(|account| account.window("seven_day").map(|w| w.until_ms))
+                .is_some_and(|until| until >= week.as_millis()),
+            "the account that hit the limit keeps it"
+        );
+        assert_eq!(state.instances.read().await[0].tool, "claude-b");
+    }
+
+    /// A turn that reached the model on an account proves its recorded limit is over, and an
+    /// older report replayed afterwards cannot bring the limit back. A turn a local command ended
+    /// without the model proves nothing.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_turn_served_by_a_limited_account_ends_its_limit() {
+        let id = "sess-served-turn";
+        let (_home, state, _project, _registry) = failover_session(id, 0).await;
+        let store = &state.acp_event_store;
+        let key = account_key_of("claude-a");
+        let now_ms = Timestamp::now().as_millis();
+        let week_ms = 7 * 24 * 3_600_000;
+        store.record_account_limit(&key, now_ms + week_ms, "seven_day", now_ms - 60_000, false);
+        store.record_account_limit(
+            &key,
+            now_ms + week_ms,
+            "seven_day_opus",
+            now_ms - 60_000,
+            false,
+        );
+        let in_force = |store: &crate::acp::event_store::EventStore, kind: &str| {
+            store
+                .account_state(&key)
+                .unwrap()
+                .window(kind)
+                .is_some_and(|window| window.until_ms > Timestamp::now().as_millis())
+        };
+        let limited = |store: &crate::acp::event_store::EventStore| in_force(store, "seven_day");
+        let turn = |model: bool| {
+            let mut events = vec![Event::UserPromptSent {
+                merged_prompt_ids: Vec::new(),
+                text: "/usage".into(),
+                attachments: Vec::new(),
+                prompt_id: None,
+                synthesized: false,
+                origin_plugin: None,
+                origin_session: None,
+                origin: crate::daemon::PromptOrigin::Unknown,
+            }];
+            if model {
+                events.push(Event::AgentThoughtChunk {
+                    text: "thinking".into(),
+                    message_id: None,
+                });
+            }
+            events.push(Event::Stopped {
+                reason: "prompt_complete".into(),
+                initiator: None,
+            });
+            for event in events {
+                let seq = store.highest_seq(id) + 1;
+                store
+                    .record_at(id, seq, &event, Timestamp::now().as_millis())
+                    .unwrap();
+            }
+        };
+
+        failover::clear_served_accounts(&state).await;
+        turn(false);
+        failover::clear_served_accounts(&state).await;
+        assert!(limited(store), "a local command proves nothing");
+
+        turn(true);
+        failover::clear_served_accounts(&state).await;
+        assert!(!limited(store), "the account served a turn");
+        assert!(
+            in_force(store, "seven_day_opus"),
+            "a model's own window may still hold for that model"
+        );
+
+        store.record_account_limit(&key, now_ms + week_ms, "seven_day", now_ms - 60_000, false);
+        assert!(!limited(store), "an older report stays over");
+        store.record_account_limit(
+            &key,
+            now_ms + week_ms,
+            "seven_day",
+            Timestamp::now().as_millis() + 1,
+            false,
+        );
+        assert!(limited(store), "a newer report limits it again");
     }
 
     /// An agent whose conversation AoE cannot locate in an account root has no account here: its
