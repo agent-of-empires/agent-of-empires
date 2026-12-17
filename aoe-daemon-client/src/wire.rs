@@ -2229,6 +2229,23 @@ pub struct SessionResponse {
     /// badge tooltip. Only set when `monitor_active` is true.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub monitor_description: Option<String>,
+    /// The structured session's newest five working subagents, oldest first, for display-only
+    /// child rows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagents: Vec<SubagentSummary>,
+    /// How many subagents are working, not counting a subagent's own children; `subagents`
+    /// lists the newest.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub subagents_total: usize,
+}
+
+/// One subagent of a structured session.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, JsonSchema)]
+pub struct SubagentSummary {
+    pub id: String,
+    pub title: String,
+    /// `running` or `requires_action`.
+    pub state: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, JsonSchema)]

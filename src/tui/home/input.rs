@@ -5886,18 +5886,26 @@ impl HomeView {
         // Cursor may sit in the shelf; clamp it into the list range so the
         // list's scroll offset matches what the renderer computed.
         let list_cursor = self.cursor.min(list_len.saturating_sub(1));
-        let scroll =
-            crate::tui::components::scroll::calculate_scroll(list_len, list_cursor, visible_height);
+        let heights = self.list_row_heights(list_len);
+        let scroll = crate::tui::components::scroll::calculate_weighted_scroll(
+            &heights,
+            list_cursor,
+            visible_height,
+        );
         let row_offset = if scroll.has_more_above { 1 } else { 0 };
         if row_in_inner < row_offset {
             return None;
         }
-        let item_row = row_in_inner - row_offset;
-        if item_row >= scroll.list_visible {
-            return None;
+        // A click on a subagent line resolves to its session row.
+        let mut line = row_in_inner - row_offset;
+        let window = scroll.scroll_offset..scroll.scroll_offset + scroll.list_visible;
+        for (abs_idx, height) in window.zip(&heights[scroll.scroll_offset..]) {
+            if line < *height {
+                return Some(abs_idx);
+            }
+            line -= height;
         }
-        let abs_idx = scroll.scroll_offset + item_row;
-        (abs_idx < list_len).then_some(abs_idx)
+        None
     }
 
     /// The hovered `flat_items` index from the last mouse position, `None` off the list or

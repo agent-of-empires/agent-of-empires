@@ -83,6 +83,10 @@ impl AoeIngress {
         self.loading_history.store(loading, Ordering::Relaxed);
     }
 
+    pub(super) fn is_loading_history(&self) -> bool {
+        self.loading_history.load(Ordering::Relaxed)
+    }
+
     /// A reset commit starts a new native session: its keys are fresh, frames
     /// held for the old one are dropped, its leases are released, and a lost
     /// integration is restored, matching the reducer clearing
