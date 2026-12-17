@@ -19,7 +19,7 @@ The `SettingsSection` derive turns it into a `FieldDescriptor` in `settings_sche
 
 The section comes from the struct's `#[setting_section(name = "...", category = "...")]`: `name` is the `[section]` table in `config.toml`, `category` adds a grouping term for command-palette search, and an optional `repo_default = "allow" | "deny"` sets the repo-config policy its fields inherit.
 
-A new section struct is not the one-edit case: add it to `build_schema` in `settings_schema/registry.rs`, which every surface and the PATCH policy read, and add its section name to a page's `sections` in `settings_schema/layout.rs`. Use `tui_sections` instead when the web page intentionally uses bespoke controls and only the TUI renders the schema fields. A new web page also needs its body in `SettingsView.tsx`.
+A new section struct is not the one-edit case: add it to `build_schema` in `settings_schema/registry.rs`, which every surface and the PATCH policy read, and add its section name to a page's `sections` in `settings_schema/layout.rs`. Use `tui_sections` instead when the web page intentionally uses bespoke controls and only the TUI renders the schema fields. Placement alone does not draw the web controls: a new web page needs its body in `SettingsView.tsx`, and an existing page that renders fixed sections (Defaults renders only `session` and `acp`; Sandbox renders only `sandbox`) also needs its body to render the new section.
 
 `SETTINGS_GROUPS` in `settings_schema/layout.rs` is the shared page order, grouping, labels, aliases and section placement for both interfaces. The TUI reads it directly. Run `cargo xtask gen-settings-layout` after changing it to regenerate `web/src/lib/generated/settingsLayout.ts`; CI rejects a stale generated file. Do not maintain a second page list in either interface.
 
@@ -59,9 +59,9 @@ Existing examples: `theme-name` (dynamic select plus repaint), `sound-volume` (a
 
 - **`hooks`** has no `SettingsSection` at all. Hooks are arbitrary commands, so the hard exclusion is defense in depth against a future policy change making them web-writable.
 - **`Config.environment`** is a root-level `Vec<String>` with no section, so it is TUI and `config.toml` only. Surfacing it would need a config-layout migration.
-- **`keybinds`** is a root-level action-to-keys map, read by the TUI only and shown on a read-only Keybinds page built from `src/tui/home/keybinds.rs`, so it is `config.toml` only.
+- **`keybinds`** is a root-level action-to-keys map, read by the TUI only and shown on a read-only TUI keys & live-send page built from `src/tui/home/keybinds.rs`, so it is `config.toml` only.
 - **`mcp.toggles`** is a server-key-to-bool map with its own per-layer surfaces (global, Profile, Project, Session), so it has no `SettingsSection`. A profile's `[mcp.toggles]` merges per key over the global table.
-- **`diff`** is schema-backed for the TUI, but the web Diff tab is intentionally client-local.
+- **`diff`** is schema-backed for the TUI, but the web Layout page's diff controls are intentionally client-local.
 - **`telemetry`** is in the schema, but the web toggle uses a dedicated consent endpoint that records "has responded" and honors `DO_NOT_TRACK`.
 - **`app_state`** is global-only runtime bookkeeping persisted to `state.toml` (see the [configuration reference](../guides/configuration.md#file-locations)). Read and write it through `update_app_state` / `AppStateConfig::load`, never `update_config`, which writes `config.toml` and strips `app_state` on save. Before adding a field shaped like this, reconsider whether it is a setting at all.
 
