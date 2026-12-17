@@ -854,6 +854,92 @@ async fn default_mode_reaches_the_live_mode_option_only_when_configured() {
     }
 }
 
+/// A prompted turn the adapter ends normally after a rejected window parks like
+/// the error path; a cancelled turn, an already-past reset, or a window extra
+/// usage covers does not.
+#[tokio::test]
+async fn prompted_turn_ending_on_a_rejected_window_parks() {
+    let now = crate::time::Timestamp::now().as_unix_secs();
+    for (stop_reason, resets_at, overage, parks) in [
+        ("end_turn", now + 3600, "", true),
+        ("cancelled", now + 3600, "", false),
+        ("end_turn", now - 60, "", false),
+        (
+            "end_turn",
+            now + 3600,
+            r#","overageStatus":"rejected","isUsingOverage":false"#,
+            true,
+        ),
+        (
+            "end_turn",
+            now + 3600,
+            r#","overageStatus":"allowed","isUsingOverage":true"#,
+            false,
+        ),
+    ] {
+        let update = format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-prompted","update":{{"sessionUpdate":"usage_update","used":10,"size":100,"_meta":{{"_claude/rateLimit":{{"status":"rejected","rateLimitType":"five_hour","resetsAt":{resets_at}{overage}}}}}}}}}}}"#
+        );
+        let mut fake = spawn_fake_connection("s-prompted", None, false, move |id| {
+            vec![
+                update.clone(),
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"stopReason":"{stop_reason}"}}}}"#
+                ),
+            ]
+        })
+        .await;
+        fake.cmd_tx
+            .send(ClientCmd::Prompt(PromptInput::from(vec![
+                ContentBlock::Text(TextContent::new("hi")),
+            ])))
+            .await
+            .unwrap();
+
+        let mut seen = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(event) = fake.event_rx.recv().await {
+                let stopped = matches!(event, Event::Stopped { .. });
+                seen.push(event);
+                if stopped {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the turn must reach a terminal event");
+        let limit = seen.iter().position(|e| {
+            matches!(e, Event::RateLimit { info } if info.resets_at.map(|t| t.as_unix_secs()) == Some(resets_at))
+        });
+        let stopped_reason = match seen.last() {
+            Some(Event::Stopped { reason, .. }) => reason.as_str(),
+            other => panic!("expected a terminal Stopped: {other:?}"),
+        };
+        if parks {
+            assert!(
+                limit.is_some(),
+                "{stop_reason}: RateLimit expected: {seen:?}"
+            );
+            assert_eq!(stopped_reason, "rate_limited", "{seen:?}");
+            // The connection must end so the reaper can resume it.
+            tokio::time::timeout(Duration::from_secs(10), fake.connection)
+                .await
+                .expect("connection task ends after parking")
+                .expect("connection task does not panic");
+        } else {
+            assert!(
+                limit.is_none(),
+                "{stop_reason}{overage}: must not park: {seen:?}"
+            );
+            assert_ne!(stopped_reason, "rate_limited", "{seen:?}");
+            fake.connection.abort();
+            let _ = fake.connection.await;
+        }
+        fake.agent.abort();
+        let _ = fake.agent.await;
+    }
+}
+
 async fn collect_terminal(fake: &mut FakeConnection) -> Vec<Event> {
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut events = Vec::new();
@@ -967,6 +1053,51 @@ async fn transport_and_protocol_failure_remain_fatal_across_turn_ownership() {
         fake.agent.abort();
         let _ = fake.agent.await;
     }
+}
+
+#[tokio::test]
+async fn resumed_session_rejection_keeps_its_distinct_terminal() {
+    let mut fake = spawn_fake_connection(
+        "s-rejected",
+        Some(ConnectMode::Resume {
+            acp_session_id: "s-rejected".into(),
+            in_flight_turn: false,
+            live_recovery: None,
+        }),
+        false,
+        |id| {
+            vec![serde_json::json!({
+                "jsonrpc": "2.0", "id": id,
+                "error": {"code": -32603, "message": "unknown session",
+                    "data": {"privateTokenMarker": "must-not-leak"}}
+            })
+            .to_string()]
+        },
+    )
+    .await;
+    fake.cmd_tx
+        .send(ClientCmd::Prompt(Vec::new().into()))
+        .await
+        .unwrap();
+    let events = collect_terminal(&mut fake).await;
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, Event::SessionContextReset { .. })));
+    assert!(
+        matches!(events.last(), Some(Event::Stopped { reason, .. }) if reason == "stored_session_rejected")
+    );
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, Event::PromptRuntimeError { .. })));
+    assert!(!serde_json::to_string(&events)
+        .unwrap()
+        .contains("privateTokenMarker"));
+    tokio::time::timeout(Duration::from_secs(10), fake.connection)
+        .await
+        .unwrap()
+        .unwrap();
+    fake.agent.abort();
+    let _ = fake.agent.await;
 }
 
 #[tokio::test]

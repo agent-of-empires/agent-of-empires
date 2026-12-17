@@ -44,6 +44,25 @@ async fn authorize(discovery: &Discovery, client: &ClientRegistration) -> (Strin
     (param("code"), pkce)
 }
 
+async fn login(fake: &FakeOAuth, http: &OAuthHttp) -> (Discovery, ClientRegistration, TokenSet) {
+    let discovery = mcp_oauth::discover(http, &fake.resource()).await.unwrap();
+    let client = mcp_oauth::register_client(http, &discovery, REDIRECT_URI)
+        .await
+        .unwrap();
+    let (code, pkce) = authorize(&discovery, &client).await;
+    let token = mcp_oauth::exchange_code(
+        http,
+        &discovery,
+        &client,
+        REDIRECT_URI,
+        &code,
+        &pkce.verifier,
+    )
+    .await
+    .unwrap();
+    (discovery, client, token)
+}
+
 #[tokio::test]
 async fn discovery_rejects_missing_or_malformed_metadata() {
     let not_json = Document::Body("not json".to_string());
@@ -223,6 +242,38 @@ async fn remote_resource_refuses_loopback_endpoints() {
 }
 
 #[tokio::test]
+async fn exchange_handles_missing_expires_in_and_refresh_token() {
+    let http = mcp_oauth::http_client().unwrap();
+    for omit in [false, true] {
+        let fake = FakeOAuth::start(FakeOAuthOptions {
+            omit_expiry_and_refresh: omit,
+            ..Default::default()
+        })
+        .await;
+        let (_, _, token) = login(&fake, &http).await;
+        assert_eq!(token.expires_at.is_none(), omit, "{token:?}");
+        assert_eq!(token.refresh_token.is_none(), omit, "{token:?}");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        if let Some(expires_at) = token.expires_at {
+            assert!(
+                (now + 3500..=now + 3700).contains(&expires_at),
+                "{expires_at}"
+            );
+        }
+        let response = browser()
+            .post(fake.resource())
+            .bearer_auth(&token.access_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+    }
+}
+
+#[tokio::test]
 async fn token_endpoint_redirect_is_refused() {
     let http = mcp_oauth::http_client().unwrap();
     let fake = FakeOAuth::start(FakeOAuthOptions {
@@ -389,6 +440,37 @@ async fn concurrent_fresh_token_refreshes_once_and_never_reuses_the_old_refresh_
     assert!(fake.accepts_refresh_token(&new_refresh));
     assert!(!fake.accepts_refresh_token(&old_refresh));
     assert!(!m.stored(&id).needs_login);
+}
+
+#[tokio::test]
+async fn expired_token_without_refresh_token_needs_login() {
+    let fake = FakeOAuth::start(FakeOAuthOptions {
+        refresh_grant: false,
+        ..Default::default()
+    })
+    .await;
+    let m = Manager::new();
+    let id = manager_login(&m.manager, &fake).await;
+    let token = m.stored(&id).token.unwrap();
+    assert!(token.refresh_token.is_none());
+    assert_eq!(
+        m.manager.fresh_token(&id).await.unwrap(),
+        token.access_token
+    );
+
+    m.advance(3600 - 30);
+    assert_eq!(
+        m.manager.fresh_token(&id).await.unwrap(),
+        token.access_token
+    );
+    m.advance(30);
+    for _ in 0..2 {
+        let error = m.manager.fresh_token(&id).await.unwrap_err();
+        assert!(matches!(error, TokenError::NeedsLogin), "{error:?}");
+    }
+    assert!(m.stored(&id).needs_login);
+    assert_eq!(fake.refresh_calls(), 0);
+    assert_eq!(m.notifier.notices().len(), 1);
 }
 
 #[tokio::test]
@@ -1017,6 +1099,31 @@ async fn a_short_lived_token_without_a_refresh_token_is_used_until_it_expires() 
 }
 
 #[tokio::test]
+async fn a_replacement_token_that_already_expired_is_refreshed_not_returned() {
+    let fake = FakeOAuth::start(FakeOAuthOptions {
+        rotate_refresh_tokens: true,
+        ..Default::default()
+    })
+    .await;
+    let m = Manager::new();
+    let id = manager_login(&m.manager, &fake).await;
+    let mut stored = m.stored(&id);
+    let token = stored.token.as_mut().unwrap();
+    token.expires_at = Some(1);
+    let expired = token.access_token.clone();
+    m.store().put(stored).unwrap();
+
+    let fresh = m
+        .manager
+        .fresh_token_forced(&id, "rejected-token")
+        .await
+        .unwrap();
+    assert_ne!(fresh, expired);
+    assert_eq!(fake.refresh_calls(), 1);
+    assert!(fake.accepts_access_token(&fresh));
+}
+
+#[tokio::test]
 async fn logout_during_a_login_exchange_keeps_the_login_out() {
     let fake = FakeOAuth::start(FakeOAuthOptions {
         hold_code_exchange: true,
@@ -1152,6 +1259,71 @@ async fn forced_refresh_runs_once_for_the_rejected_token() {
         assert!(fake.accepts_refresh_token(after.refresh_token.as_ref().unwrap()));
         assert!(!fake.accepts_refresh_token(before.refresh_token.as_ref().unwrap()));
     }
+}
+
+#[tokio::test]
+async fn forced_caller_never_gets_back_the_token_it_rejected() {
+    let fake = FakeOAuth::start(FakeOAuthOptions {
+        rotate_refresh_tokens: true,
+        ..Default::default()
+    })
+    .await;
+    let m = Manager::new();
+    let id = manager_login(&m.manager, &fake).await;
+    let login = m.stored(&id);
+    let http = mcp_oauth::http_client().unwrap();
+    let rotated = mcp_oauth::refresh(
+        &http,
+        &login.auth_server,
+        &login.client,
+        &login.resource,
+        login
+            .token
+            .as_ref()
+            .unwrap()
+            .refresh_token
+            .as_ref()
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fake.refresh_calls(), 1);
+
+    m.advance(3600);
+    let store = m.store();
+    let mut normal = Box::pin(m.manager.fresh_token(&id));
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !m.manager.refresh_in_flight(&id) {
+        assert!(tokio::time::Instant::now() < deadline, "no refresh started");
+        let pending = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(normal.as_mut().poll(cx).is_pending())
+        })
+        .await;
+        assert!(pending);
+        if !m.manager.refresh_in_flight(&id) {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+    let mut rotated = rotated;
+    rotated.expires_at = Some(unix_now() + 7200);
+    store
+        .put(StoredLogin {
+            token: Some(rotated.clone()),
+            ..login.clone()
+        })
+        .unwrap();
+    let mut forced = Box::pin(m.manager.fresh_token_forced(&id, &rotated.access_token));
+    std::future::poll_fn(|cx| {
+        assert!(forced.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+
+    assert_eq!(normal.await.unwrap(), rotated.access_token);
+    let replacement = forced.await.unwrap();
+    assert_ne!(replacement, rotated.access_token);
+    assert_eq!(fake.refresh_calls(), 2);
+    assert_eq!(m.stored(&id).token.unwrap().access_token, replacement);
 }
 
 struct Reply {
@@ -1526,6 +1698,110 @@ async fn a_shadowed_name_logs_in_the_definition_sessions_use() {
     assert_eq!(chosen.status, axum::http::StatusCode::OK, "{}", chosen.body);
 }
 
+#[tokio::test]
+#[serial_test::serial]
+async fn agent_native_server_is_refused_and_never_listed() {
+    let home = crate::common::setup_temp_home();
+    let _claude_dir = without_claude_config_dir();
+    let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
+    write_native_servers(&home, &fake.resource());
+    let app = default_app();
+
+    let reply = start_login(&app, serde_json::json!({ "server": "docs" })).await;
+    assert_eq!(
+        reply.refusal(),
+        (
+            axum::http::StatusCode::BAD_REQUEST,
+            Some("mcp_server_not_owned")
+        ),
+        "{}",
+        reply.body
+    );
+    let message = reply.json()["message"].as_str().unwrap().to_string();
+    assert!(
+        message.contains("claude's own config") && message.contains("aoe's mcp.json"),
+        "{message}"
+    );
+    assert!(!reply.body.contains(fake.base.as_str()), "{}", reply.body);
+    assert_eq!(fake.mcp_requests().len(), 0, "nothing was asked upstream");
+
+    serve_docs(&fake);
+    let started = start_login(&app, serde_json::json!({ "server": "docs" })).await;
+    assert_eq!(
+        started.status,
+        axum::http::StatusCode::OK,
+        "a shadowed agent-native definition makes no ambiguity: {}",
+        started.body
+    );
+    let location = follow(&started.json()["authorization_url"]).await;
+    complete_login(
+        &app,
+        started.json()["attempt_id"].as_str().unwrap(),
+        location.as_str(),
+    )
+    .await;
+    let login = stored_login(&docs_id(&fake)).unwrap();
+    let native = McpAuthKey::new(
+        &McpProvenance::AgentNative {
+            agent: "claude".into(),
+        },
+        None,
+        "docs",
+        &fake.resource(),
+    )
+    .unwrap();
+    McpAuthStore::open(&agent_of_empires::session::get_app_dir().unwrap())
+        .unwrap()
+        .put(StoredLogin {
+            key: native,
+            ..login
+        })
+        .unwrap();
+    let listed = list_logins(&app).await;
+    let provenances: Vec<_> = listed.json()["logins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|login| login["provenance"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(provenances, ["global"], "{}", listed.body);
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn servers_without_a_possible_login_are_refused() {
+    let _home = crate::common::setup_temp_home();
+    write_global_servers(serde_json::json!({
+        "local": { "command": "local-mcp" },
+        "events": { "type": "sse", "url": "https://events.example.com/sse" },
+        "keyed": {
+            "type": "http",
+            "url": "https://keyed.example.com/mcp",
+            "headers": { "Authorization": "Bearer static" }
+        }
+    }));
+    let app = default_app();
+    let unsupported = (
+        axum::http::StatusCode::BAD_REQUEST,
+        Some("mcp_server_unsupported"),
+    );
+    for (server, refusal) in [
+        ("local", unsupported),
+        ("events", unsupported),
+        ("keyed", unsupported),
+        (
+            "ghost",
+            (
+                axum::http::StatusCode::NOT_FOUND,
+                Some("mcp_server_not_found"),
+            ),
+        ),
+    ] {
+        let reply = start_login(&app, serde_json::json!({ "server": server })).await;
+        assert_eq!(reply.refusal(), refusal, "{server}: {}", reply.body);
+    }
+}
+
 fn every_route() -> Vec<(axum::http::Method, String, Option<serde_json::Value>)> {
     use axum::http::Method;
     vec![
@@ -1840,6 +2116,57 @@ async fn a_dropped_completion_still_stores_and_records_the_login() {
 
 #[tokio::test]
 #[serial_test::serial]
+async fn redirect_mode_is_daemon_behind_the_passphrase_wall() {
+    use agent_of_empires::server::test_support::{
+        build_router_for_test, build_test_app_state_with_policy_configured,
+    };
+    use base64::Engine;
+    let _home = crate::common::setup_temp_home();
+    let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
+    serve_docs(&fake);
+    let binding = [0xCD; 32];
+    let login = Arc::new(agent_of_empires::server::login::LoginManager::new(Some(
+        "pw",
+    )));
+    let session = login
+        .create_session(&binding, "203.0.113.7", "test-agent")
+        .await;
+    assert!(login.elevate_session(&session).await);
+    let app = build_router_for_test(build_test_app_state_with_policy_configured(
+        Vec::new(),
+        vec!["localhost".to_string()],
+        Vec::new(),
+        None,
+        |state| {
+            state.login_manager = login;
+            state.mcp_callback_base = Some("https://aoe.example.test".to_string());
+        },
+    ));
+    let mut started = request(
+        axum::http::Method::POST,
+        "/api/mcp/auth/start",
+        "localhost",
+        Some(serde_json::json!({ "server": "docs" })),
+    );
+    for (name, value) in [
+        ("cookie", format!("aoe_session={session}")),
+        (
+            "x-aoe-device-binding",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(binding),
+        ),
+    ] {
+        started.headers_mut().insert(name, value.parse().unwrap());
+    }
+    started.extensions_mut().insert(axum::extract::ConnectInfo(
+        "203.0.113.7:5555".parse::<std::net::SocketAddr>().unwrap(),
+    ));
+    let reply = send(&app, started).await;
+    assert_eq!(reply.status, axum::http::StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.json()["redirect_mode"], "daemon");
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn wrong_answers_use_up_the_attempt() {
     let _home = crate::common::setup_temp_home();
     let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
@@ -1982,6 +2309,40 @@ async fn project_local_logins_are_per_project_root() {
             listed.body
         );
     }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn project_local_without_project_is_refused() {
+    let home = crate::common::setup_temp_home();
+    let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
+    let root = trusted_project(home.path(), "alpha", &fake);
+    let _cwd = crate::common::CwdGuard::set(&root);
+    let app = default_app();
+    let reply = start_login(
+        &app,
+        serde_json::json!({ "server": "docs", "provenance": "project-local" }),
+    )
+    .await;
+    assert_eq!(
+        reply.refusal(),
+        (
+            axum::http::StatusCode::BAD_REQUEST,
+            Some("mcp_project_required")
+        ),
+        "{}",
+        reply.body
+    );
+    let reply = start_login(&app, serde_json::json!({ "server": "docs" })).await;
+    assert_eq!(
+        reply.refusal(),
+        (
+            axum::http::StatusCode::NOT_FOUND,
+            Some("mcp_server_not_found")
+        ),
+        "{}",
+        reply.body
+    );
 }
 
 #[tokio::test]
@@ -2455,6 +2816,40 @@ async fn cli_login_never_echoes_the_pasted_url() {
     for secret in ["pasted-code-secret", "pasted-state-secret", "127.0.0.1:1"] {
         assert!(!everything.contains(secret), "{everything}");
     }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn cli_auth_json_is_pretty_printed_and_redacted() {
+    let home = crate::common::setup_temp_home();
+    let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
+    serve_docs(&fake);
+    let address = serve_cli_daemon().await;
+    let login = cli_login_docs(&home, address).await;
+    assert_eq!(login.output.exit, 0, "{}", login.output.stderr);
+
+    let output = run_cli(&home, address, &["mcp", "auth", "--json"]).await;
+    assert_eq!(output.exit, 0, "{}", output.stderr);
+    let parsed: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
+    assert_eq!(
+        output.stdout,
+        format!("{}\n", serde_json::to_string_pretty(&parsed).unwrap())
+    );
+    let logins = parsed["logins"].as_array().unwrap();
+    assert_eq!(logins.len(), 1, "{}", output.stdout);
+    assert_eq!(logins[0]["server"], "docs");
+    assert_eq!(logins[0]["provenance"], "global");
+    assert_eq!(logins[0]["resource_origin"], fake.base);
+    assert_eq!(logins[0]["needs_login"], false);
+    assert!(logins[0]["expires_at"].as_u64().unwrap() > unix_now());
+    for secret in fake.issued_secrets() {
+        assert!(!output.stdout.contains(&secret), "{}", output.stdout);
+    }
+    assert!(
+        !output.stdout.contains(&fake.resource()),
+        "{}",
+        output.stdout
+    );
 }
 
 #[tokio::test]
@@ -3348,6 +3743,77 @@ async fn upstream_401_without_a_refresh_token_names_the_login_command_and_leaves
 
 #[tokio::test]
 #[serial_test::serial]
+async fn a_tool_call_401_whose_refresh_is_refused_names_the_login_command() {
+    let _home = crate::common::setup_temp_home();
+    let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
+    let rig = ProxyRig::new(Some("daemon-token"), |_| {});
+    let id = named_login(&rig.state.mcp_auth, &fake, "docs").await;
+    let mut login = stored_login(&id).unwrap();
+    login.token.as_mut().unwrap().refresh_token = Some("revoked".into());
+    McpAuthStore::open(&agent_of_empires::session::get_app_dir().unwrap())
+        .unwrap()
+        .put(login)
+        .unwrap();
+    fake.expire_access_tokens();
+
+    let credential = rig.credential(&rig.session, &id);
+    let call = send(
+        &rig.app,
+        rig.request(
+            axum::http::Method::POST,
+            &proxy_path(&id),
+            &rig.session,
+            &credential,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}"#,
+        ),
+    )
+    .await;
+    assert_eq!(
+        call.status,
+        axum::http::StatusCode::FORBIDDEN,
+        "{}",
+        call.body
+    );
+    assert!(call.body.contains("aoe mcp login"), "{}", call.body);
+    assert!(stored_login(&id).unwrap().needs_login);
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_tool_call_401_without_a_refresh_token_is_relayed_as_the_servers_answer() {
+    let _home = crate::common::setup_temp_home();
+    let fake = FakeOAuth::start(FakeOAuthOptions {
+        refresh_grant: false,
+        ..Default::default()
+    })
+    .await;
+    let rig = ProxyRig::new(Some("daemon-token"), |_| {});
+    let id = named_login(&rig.state.mcp_auth, &fake, "docs").await;
+    fake.expire_access_tokens();
+
+    let credential = rig.credential(&rig.session, &id);
+    let call = send(
+        &rig.app,
+        rig.request(
+            axum::http::Method::POST,
+            &proxy_path(&id),
+            &rig.session,
+            &credential,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}"#,
+        ),
+    )
+    .await;
+    assert_eq!(
+        call.status,
+        axum::http::StatusCode::UNAUTHORIZED,
+        "{}",
+        call.body
+    );
+    assert!(!stored_login(&id).unwrap().needs_login);
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn a_tool_call_401_refreshes_the_token_but_is_not_replayed() {
     let _home = crate::common::setup_temp_home();
     let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
@@ -3551,6 +4017,7 @@ enum ScriptedReply {
     Result,
     Accepted,
     Status(u16),
+    Hang,
     Gated(std::sync::Arc<tokio::sync::Semaphore>, Box<ScriptedReply>),
 }
 
@@ -3657,6 +4124,7 @@ impl ScriptedMcp {
                             ScriptedReply::Result => (200, String::new(), result.to_string()),
                             ScriptedReply::Accepted => (202, String::new(), String::new()),
                             ScriptedReply::Status(status) => (status, String::new(), String::new()),
+                            ScriptedReply::Hang => std::future::pending().await,
                             ScriptedReply::Gated(..) => unreachable!(),
                         };
                         let response = format!(
@@ -3939,6 +4407,75 @@ async fn forwarder_recovers_on_a_later_call_after_a_failed_reopen() {
     assert_eq!(third.len(), 2, "{third:?}");
     assert_eq!(third[0].session.as_deref(), Some("s1"));
     assert_eq!(third[1].session.as_deref(), Some("s2"));
+    forwarder.finish().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn forwarder_bounds_what_it_holds_while_a_reopen_never_answers() {
+    let (valid, initializes) = scripted_upstream_that_expires_its_session();
+    let upstream = ScriptedMcp::start({
+        let (valid, initializes) = (valid.clone(), initializes.clone());
+        move |request| match request.method.as_str() {
+            "initialize" => {
+                let mut count = initializes.lock().unwrap();
+                *count += 1;
+                match *count {
+                    1 => ScriptedReply::Initialized("s1"),
+                    2 => ScriptedReply::Hang,
+                    _ => ScriptedReply::Initialized("s2"),
+                }
+            }
+            "notifications/initialized" => ScriptedReply::Accepted,
+            _ => match request.session.as_deref() {
+                None => ScriptedReply::Status(400),
+                Some("s1") if request.id == 2 => {
+                    *valid.lock().unwrap() = "s2";
+                    ScriptedReply::Status(404)
+                }
+                Some(sent) if sent == *valid.lock().unwrap() => ScriptedReply::Result,
+                Some(_) => ScriptedReply::Status(404),
+            },
+        }
+    });
+    let Some(mut forwarder) = ScriptedForwarder::spawn(&upstream.socket) else {
+        return;
+    };
+
+    forwarder.send(INITIALIZE_BODY).await;
+    assert_eq!(forwarder.next(10).await["id"], 1);
+    forwarder
+        .send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        .await;
+    forwarder.call(2, "tools/list").await;
+    upstream.arrived(1 + 1 + 1 + 1).await;
+
+    forwarder.call(500, "ping").await;
+    for id in 100..169 {
+        forwarder.call(id, "tools/list").await;
+    }
+    let mut refused = Vec::new();
+    for _ in 0..6 {
+        refused.push(forwarder.next(5).await);
+    }
+    for reply in &refused {
+        assert_eq!(reply["error"]["code"], -32000, "{reply}");
+    }
+
+    let mut rest = Vec::new();
+    for _ in 0..65 {
+        rest.push(forwarder.next(30).await);
+    }
+    let failed = rest
+        .iter()
+        .find(|reply| reply["id"] == 2)
+        .expect("the call that lost its session is answered");
+    assert_eq!(failed["error"]["code"], -32603, "{failed}");
+    let answered: Vec<_> = rest.iter().filter(|reply| reply["id"] != 2).collect();
+    assert_eq!(answered.len(), 64);
+    for reply in answered {
+        assert!(reply.get("error").is_none(), "{reply}");
+    }
     forwarder.finish().await;
 }
 
@@ -4533,6 +5070,156 @@ async fn callback_never_completes_a_paste_attempt_without_credentials() {
 
 #[tokio::test]
 #[serial_test::serial]
+async fn attempt_status_is_unknown_for_a_foreign_id_and_never_carries_secrets() {
+    let _home = crate::common::setup_temp_home();
+    let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
+    serve_docs(&fake);
+    let rig = CallbackRig::new(DaemonAuth::Token).await;
+    let reply = rig
+        .authed(
+            axum::http::Method::GET,
+            "/api/mcp/auth/attempts/not-an-attempt",
+            None,
+        )
+        .await;
+    assert_eq!(
+        reply.refusal(),
+        (
+            axum::http::StatusCode::NOT_FOUND,
+            Some("mcp_login_not_found")
+        )
+    );
+    let started = rig
+        .authed(
+            axum::http::Method::POST,
+            "/api/mcp/auth/start",
+            Some(serde_json::json!({ "server": "docs" })),
+        )
+        .await;
+    let attempt_id = started.json()["attempt_id"].as_str().unwrap().to_string();
+    let status = rig.status(&attempt_id).await;
+    assert_eq!(status, serde_json::json!({ "status": "pending" }));
+}
+
+#[tokio::test]
+async fn attempt_status_follows_expiry_refusal_and_completion() {
+    use agent_of_empires::server::mcp_auth::AttemptStatus;
+    let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
+    let m = Manager::new();
+    let base = || RedirectMode::Daemon {
+        base_url: "https://aoe.example.test".to_string(),
+    };
+
+    let stale = m
+        .manager
+        .start(auth_key(&fake), &fake.resource(), base())
+        .await
+        .unwrap();
+    assert_eq!(
+        m.manager.attempt_status(&stale.attempt_id),
+        Some(AttemptStatus::Pending)
+    );
+    m.advance(10 * 60 + 1);
+    assert_eq!(
+        m.manager.attempt_status(&stale.attempt_id),
+        Some(AttemptStatus::Expired)
+    );
+    let location = follow_authorization(&stale).await;
+    let error = m
+        .manager
+        .complete_by_state(
+            &query_param(&location, "state"),
+            Some(query_param(&location, "code")),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, LoginError::Expired), "{error:?}");
+    assert!(m.store().get(&auth_key(&fake).id()).unwrap().is_none());
+
+    let refused = m
+        .manager
+        .start(auth_key(&fake), &fake.resource(), base())
+        .await
+        .unwrap();
+    let location = follow_authorization(&refused).await;
+    let error = m
+        .manager
+        .complete_by_state(&query_param(&location, "state"), None, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, LoginError::Denied), "{error:?}");
+    assert_eq!(
+        m.manager.attempt_status(&refused.attempt_id),
+        Some(AttemptStatus::Failed)
+    );
+
+    let good = m
+        .manager
+        .start(auth_key(&fake), &fake.resource(), base())
+        .await
+        .unwrap();
+    let location = follow_authorization(&good).await;
+    m.manager
+        .complete_by_state(
+            &query_param(&location, "state"),
+            Some(query_param(&location, "code")),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        m.manager.attempt_status(&good.attempt_id),
+        Some(AttemptStatus::LoggedIn { verified: true })
+    );
+    m.advance(10 * 60 + 1);
+    assert_eq!(m.manager.attempt_status(&good.attempt_id), None);
+
+    let swept = m
+        .manager
+        .start(auth_key(&fake), &fake.resource(), base())
+        .await
+        .unwrap();
+    m.advance(10 * 60 + 1);
+    let mut newer = vec![m
+        .manager
+        .start(auth_key(&fake), &fake.resource(), base())
+        .await
+        .unwrap()];
+    assert_eq!(
+        m.manager.attempt_status(&swept.attempt_id),
+        Some(AttemptStatus::Expired),
+        "dropped by a later start"
+    );
+    for _ in 0..16 {
+        newer.push(
+            m.manager
+                .start(auth_key(&fake), &fake.resource(), base())
+                .await
+                .unwrap(),
+        );
+    }
+    assert_eq!(
+        m.manager.attempt_status(&newer[0].attempt_id),
+        Some(AttemptStatus::Expired),
+        "evicted by later starts"
+    );
+
+    let cancelled = m
+        .manager
+        .start(auth_key(&fake), &fake.resource(), base())
+        .await
+        .unwrap();
+    m.manager.cancel(&cancelled.attempt_id).unwrap();
+    assert_eq!(
+        m.manager.attempt_status(&cancelled.attempt_id),
+        Some(AttemptStatus::Cancelled)
+    );
+    assert!(m.manager.cancel(&cancelled.attempt_id).is_err());
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn cli_login_waits_for_the_daemon_callback_without_a_paste() {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt};
     let home = crate::common::setup_temp_home();
@@ -4689,6 +5376,30 @@ async fn the_server_list_says_which_servers_need_a_login() {
         assert!(server.get("loginAction").is_none(), "{name}: {server}");
         assert!(server.get("loginSupport").is_none(), "{name}: {server}");
     }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn starting_a_login_at_a_server_that_asks_for_none_is_refused() {
+    let _home = crate::common::setup_temp_home();
+    let fake = FakeOAuth::start(FakeOAuthOptions {
+        challenge: Challenge::Unprotected,
+        ..FakeOAuthOptions::default()
+    })
+    .await;
+    serve_docs(&fake);
+    let app = default_app();
+    let reply = start_login(&app, serde_json::json!({ "server": "docs" })).await;
+    assert_eq!(
+        reply.refusal(),
+        (
+            axum::http::StatusCode::CONFLICT,
+            Some("mcp_server_no_login_needed")
+        ),
+        "{}",
+        reply.body
+    );
+    assert!(!reply.body.contains(&fake.resource()), "{}", reply.body);
 }
 
 #[tokio::test]

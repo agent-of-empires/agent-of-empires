@@ -190,6 +190,18 @@ impl Fixture {
             .expect("seed the unreadable registry");
     }
 
+    /// A failed project registry must not refuse unrelated reads.
+    fn write_broken_global_projects(&self) {
+        std::fs::write(self.global_projects_path(), b"not json").expect("break the registry");
+    }
+
+    fn global_projects_path(&self) -> PathBuf {
+        self.path()
+            .join(".config")
+            .join(agent_of_empires::session::APP_DIR_NAME_XDG)
+            .join("projects.json")
+    }
+
     fn app_dir(&self) -> PathBuf {
         self.path()
             .join(".config")
@@ -672,6 +684,31 @@ async fn unreadable_profiles_preserve_inventory_and_healthy_aggregate_rows() {
         actual.sort();
         expected.sort();
         assert_eq!(actual, expected, "healthy rows must survive {name}");
+    }
+}
+
+/// Project-registry failure cannot refuse commands independent of that registry.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_broken_global_registry_does_not_refuse_the_reads_that_ignore_it() {
+    let fixture = Fixture::new();
+    fixture.write_broken_global_projects();
+    let served = compare_transports(
+        &fixture,
+        &[
+            &["list", "--json"],
+            &["status", "--json"],
+            &["session", "list-trash"],
+        ],
+        usize::MAX,
+    )
+    .await;
+    for run in &served {
+        assert_eq!(
+            run.exit, 0,
+            "a read that never opens the project registry still answers: {:?}",
+            run.stderr
+        );
     }
 }
 

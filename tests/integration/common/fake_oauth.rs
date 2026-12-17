@@ -68,6 +68,7 @@ pub struct FakeOAuthOptions {
     pub issuer: Option<String>,
     pub registration: bool,
     pub rotate_refresh_tokens: bool,
+    pub omit_expiry_and_refresh: bool,
     pub refresh_grant: bool,
     pub token_redirect: bool,
     pub revocation: bool,
@@ -90,6 +91,7 @@ impl Default for FakeOAuthOptions {
             issuer: None,
             registration: true,
             rotate_refresh_tokens: false,
+            omit_expiry_and_refresh: false,
             refresh_grant: true,
             token_redirect: false,
             revocation: false,
@@ -598,7 +600,7 @@ fn issue(fake: &Fake, form: &HashMap<String, String>) -> Response {
             {
                 return oauth_error("invalid_grant");
             }
-            fake.options.refresh_grant
+            !fake.options.omit_expiry_and_refresh && fake.options.refresh_grant
         }
         "refresh_token" => {
             let presented = param("refresh_token");
@@ -619,8 +621,10 @@ fn issue(fake: &Fake, form: &HashMap<String, String>) -> Response {
     };
     ledger.access_tokens.insert(access_token.clone());
     ledger.issued.push(access_token.clone());
-    let mut response =
-        json!({ "access_token": access_token, "token_type": "Bearer", "expires_in": 3600 });
+    let mut response = json!({ "access_token": access_token, "token_type": "Bearer" });
+    if !fake.options.omit_expiry_and_refresh {
+        response["expires_in"] = json!(3600);
+    }
     if issue_refresh {
         let refresh_token = if fake.options.reissue_tokens {
             "refresh-reissued".to_string()

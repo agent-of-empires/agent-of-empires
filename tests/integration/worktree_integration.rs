@@ -313,6 +313,64 @@ fn reconcile_heals_a_worktree_moved_outside_aoe() {
     );
 }
 
+/// What git can and cannot tell us. A bare `mv` leaves git's record naming the
+/// old path, so the new location is not discoverable until the user runs
+/// `git worktree repair`; a deleted checkout is never discoverable. Both leave
+/// the recorded path alone rather than guessing.
+///
+/// `#[serial]` even though this test sets no env var of its own: it shells out
+/// to `git`, which reads `$HOME/.gitconfig`, so it must not overlap a peer that
+/// has pointed `HOME` at a temp dir.
+#[test]
+#[serial]
+fn resolve_reports_missing_when_git_cannot_place_the_branch() {
+    let (repo_dir, _repo, _config_dir) = setup_test_environment();
+    let git_wt = GitWorktree::new(repo_dir.path().to_path_buf()).unwrap();
+
+    let created = repo_dir.path().join("hand-moved");
+    git_wt
+        .create_worktree("hand-moved", &created, true, None)
+        .unwrap();
+    let info = managed_info("hand-moved", repo_dir.path());
+
+    // A bare `mv`: the directory is at its new location but git still points
+    // at the old one, which is indistinguishable from a deletion.
+    let elsewhere = repo_dir.path().join("elsewhere");
+    std::fs::rename(&created, &elsewhere).unwrap();
+    assert_eq!(
+        resolve_worktree_path(&git_wt.list_worktrees().unwrap(), &created, &info),
+        WorktreePathResolution::Missing
+    );
+
+    // `git worktree repair` is git's own remedy: once its record catches up,
+    // the same lookup finds the checkout.
+    git_in(
+        repo_dir.path(),
+        &["worktree", "repair", elsewhere.to_str().unwrap()],
+    );
+    assert_eq!(
+        resolve_worktree_path(&git_wt.list_worktrees().unwrap(), &created, &info),
+        WorktreePathResolution::Moved(elsewhere.canonicalize().unwrap())
+    );
+
+    // A checkout that is gone for good stays Missing.
+    std::fs::remove_dir_all(&elsewhere).unwrap();
+    assert_eq!(
+        resolve_worktree_path(&git_wt.list_worktrees().unwrap(), &created, &info),
+        WorktreePathResolution::Missing
+    );
+
+    // An unmanaged worktree is out of scope and never consults git.
+    let unmanaged = WorktreeInfo {
+        managed_by_aoe: false,
+        ..info.clone()
+    };
+    assert_eq!(
+        resolve_worktree_path(&git_wt.list_worktrees().unwrap(), &created, &unmanaged),
+        WorktreePathResolution::Current
+    );
+}
+
 /// A pruned registration frees the branch, so a later checkout of it belongs to
 /// somebody else. The reconcile refuses that lone candidate rather than pointing
 /// two sessions at one directory, where trashing or deleting the stale row would

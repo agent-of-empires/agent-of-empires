@@ -5,6 +5,7 @@ use agent_of_empires::session::{update_config, Instance};
 use agent_of_empires::telemetry::usage_signals;
 use agent_of_empires::telemetry::{self, Surface, UsageSnapshot};
 use serial_test::serial;
+use std::time::Duration;
 
 /// Redirect the app dir at a temp location, clear `DO_NOT_TRACK`, and point the
 /// endpoint at the discard port so nothing reaches production.
@@ -250,6 +251,27 @@ fn cli_usage_records_allowlisted_subcommands_only_when_opted_in() {
         telemetry::build_cli_usage().is_none(),
         "counts must reset after a confirmed flush"
     );
+}
+
+/// A dead endpoint must never block the CLI: the per-invocation recorder plus
+/// flush is bounded.
+#[test]
+#[serial]
+fn unreachable_endpoint_never_blocks() {
+    let _tmp = opted_in();
+    // Nothing listens on the discard port; the bound is what guarantees this.
+    unsafe { std::env::set_var("AOE_TELEMETRY_ENDPOINT", "http://127.0.0.1:9/ingest") };
+
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let start = std::time::Instant::now();
+    rt.block_on(telemetry::track_cli_command("add"));
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "track_cli_command blocked for {elapsed:?}; must be bounded"
+    );
+
+    unsafe { std::env::remove_var("AOE_TELEMETRY_ENDPOINT") };
 }
 
 /// A settings save that turns telemetry on goes through the consent writer, so it replaces

@@ -82,6 +82,18 @@ fn app_with_mcp_session_secret(
     (test_support::build_router_for_test(state), secret)
 }
 
+/// Like [`app_with_mcp_session_secret`], but with the daemon token gate disabled
+/// (`--auth=none`).
+fn app_with_mcp_session_secret_no_auth(
+    prior: Vec<Instance>,
+) -> (
+    axum::Router,
+    std::sync::Arc<crate::server::session_credential::McpSessionSecret>,
+) {
+    let (state, secret) = mcp_session_secret_state(prior, None);
+    (test_support::build_router_for_test(state), secret)
+}
+
 async fn send(app: &axum::Router, mut req: Request<axum::body::Body>) -> axum::response::Response {
     req.extensions_mut()
         .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
@@ -365,6 +377,36 @@ async fn ordinary_call_without_per_request_protocol_metadata_is_refused() {
     assert_eq!(message.unwrap()["error"]["code"], json!(-32020));
 }
 
+/// A handshake client is never told it may use a version whose ordinary calls are refused.
+#[tokio::test]
+async fn initialize_never_negotiates_a_version_that_needs_the_handshake() {
+    let app = app(true, vec![]);
+
+    let (_, message) = rpc(
+        &app,
+        Some(TOKEN),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "test", "version": "1"}
+            }
+        }),
+    )
+    .await;
+
+    let message = message.unwrap();
+    assert_eq!(message["error"]["code"], json!(-32022), "{message}");
+    assert_eq!(
+        message["error"]["data"]["supported"],
+        json!(["2026-07-28"]),
+        "{message}"
+    );
+}
+
 #[tokio::test]
 async fn read_only_reads_work_but_cityhall_denies_mcp() {
     for cityhall in [false, true] {
@@ -489,6 +531,29 @@ fn every_tool_declares_an_object_output_schema() {
     }
 }
 
+/// `--auth=none` skips the token gate entirely, but a caller presenting a valid session
+/// credential should still resolve its own identity.
+#[tokio::test]
+async fn whoami_resolves_the_calling_session_under_auth_none() {
+    let inst = session_in("caller", "work", None);
+    let id = inst.id.clone();
+    let (app, secret) = app_with_mcp_session_secret_no_auth(vec![inst]);
+    let bearer = secret.credential_for(&id);
+
+    let (status, message) = rpc_with_headers(
+        &app,
+        Some(&bearer),
+        &[("x-aoe-session", &id)],
+        tools_call(1, "whoami", json!({})),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    let result = message.unwrap()["result"].clone();
+    assert_ne!(result["isError"], json!(true), "{result}");
+    assert_eq!(structured_content("whoami", &result)["session"]["id"], id);
+}
+
 fn tools_call(id: i64, name: &str, arguments: Value) -> Value {
     json!({
         "jsonrpc": "2.0",
@@ -561,6 +626,25 @@ async fn session_credential_is_rejected_for_an_unknown_session() {
 async fn session_credential_is_rejected_for_a_trashed_session() {
     let mut inst = session_in("trashed", "work", None);
     inst.trash();
+    let id = inst.id.clone();
+    let (app, secret) = app_with_mcp_session_secret(vec![inst]);
+    let bearer = secret.credential_for(&id);
+
+    let (status, _) = rpc_with_headers(
+        &app,
+        Some(&bearer),
+        &[("x-aoe-session", &id)],
+        tools_call(1, "whoami", json!({})),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn session_credential_is_rejected_for_an_archived_session() {
+    let mut inst = session_in("archived", "work", None);
+    inst.archive();
     let id = inst.id.clone();
     let (app, secret) = app_with_mcp_session_secret(vec![inst]);
     let bearer = secret.credential_for(&id);
@@ -1406,6 +1490,53 @@ async fn an_mcp_send_types_into_the_pane_it_checked() {
     }
 }
 
+/// MCP `send` never types without a pane its check read. A snapshot that says `Stopped` reads
+/// `Gone` before any capture, so it is refused as not running even while its pane is live.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_mcp_send_without_a_checked_pane_is_refused() {
+    use crate::tmux::test_helpers::{only_pane_id, wait_for_pane_command, TmuxTestSession};
+    if !crate::tmux::test_helpers::tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return;
+    }
+    let _guard = crate::session::test_support::isolate_app_dir();
+    let mut stopped = Instance::new("mcp-stopped", "/tmp/aoe-mcp-stopped");
+    stopped.source_profile = "default".into();
+    stopped.status = crate::session::Status::Stopped;
+    let id = stopped.id.clone();
+    let session = stopped.tmux_session().unwrap();
+    let (app, _state, _secret) = seeded_app_with_secret(vec![stopped], false).await;
+    let mut args: Vec<String> = ["new-session", "-d", "-s", session.name(), "exec cat"]
+        .map(str::to_string)
+        .to_vec();
+    crate::tmux::utils::append_pane_base_index_args(&mut args, session.name());
+    assert!(crate::tmux::tmux_command()
+        .args(&args)
+        .status()
+        .unwrap()
+        .success());
+    let _cleanup = TmuxTestSession::from_name(session.name());
+    let pane = only_pane_id(session.name());
+    wait_for_pane_command(&pane, "cat");
+
+    let arguments = json!({"session_id": id, "message": "typed-by-mcp"});
+    let result = call_result(&app, "send", arguments).await;
+    assert_eq!(
+        error_code(&result),
+        Some("not_running"),
+        "stopped-snapshot: {result}"
+    );
+    assert_eq!(
+        result["structuredContent"]["message"], "The terminal session is not running",
+        "stopped-snapshot: {result}"
+    );
+    assert!(
+        !captured(&pane).contains("typed-by-mcp"),
+        "stopped-snapshot: typed without a checked pane"
+    );
+}
+
 /// The pane's screen; a failed capture fails the test rather than reading as nothing typed.
 fn captured(pane: &str) -> String {
     let out = crate::tmux::tmux_command()
@@ -1524,6 +1655,48 @@ async fn read_output_pages_text_by_rendered_size_without_skipping() {
     assert!(next["text"].as_str().unwrap().contains("after"), "{next}");
 }
 
+/// A message that strips to nothing is refused in either view, and nothing is recorded or queued.
+#[tokio::test]
+#[serial_test::serial]
+async fn send_refuses_an_empty_message() {
+    for (view, message) in [("structured", "  "), ("terminal", "\n")] {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let id = "mcp-send-empty";
+        let session = if view == "structured" {
+            structured_session(id)
+        } else {
+            let mut inst = Instance::new(id, &format!("/tmp/aoe-{id}"));
+            inst.id = id.to_string();
+            inst.source_profile = "default".into();
+            inst
+        };
+        let (app, state) = seeded_app(vec![session], false).await;
+        let _cmds = state
+            .acp_supervisor
+            .test_insert_worker_cmd_recording(id)
+            .await;
+        let refused =
+            call_result(&app, "send", json!({"session_id": id, "message": message})).await;
+        assert_eq!(
+            error_code(&refused),
+            Some("invalid_request"),
+            "{view}: {refused}"
+        );
+        assert!(
+            state.acp_event_store.replay_from(id, 0).is_empty(),
+            "{view}"
+        );
+        assert!(
+            state
+                .session_service
+                .queued_prompts_snapshot(id)
+                .await
+                .is_empty(),
+            "{view}"
+        );
+    }
+}
+
 /// A prompt that strips to nothing is refused before a session is created, as `send` refuses it.
 #[tokio::test]
 #[serial_test::serial]
@@ -1548,6 +1721,71 @@ async fn create_session_refuses_an_empty_prompt() {
         );
     }
     assert!(state.instances.read().await.is_empty());
+}
+
+/// A prompt of paste escapes alone strips to nothing for a terminal session, so an omitted view
+/// refuses it before the create runs. The `idempotency_key` is left unused, so a corrected retry
+/// with that key is a fresh create rather than a replay that delivers nothing.
+#[tokio::test]
+#[serial_test::serial]
+async fn create_session_refuses_an_empty_prompt_before_the_create_uses_its_key() {
+    let _guard = crate::session::test_support::isolate_app_dir();
+    crate::session::purge_owners::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
+    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
+    crate::session::config::update_app_state(|state| {
+        state.has_acknowledged_agent_hooks = true;
+    })
+    .expect("acknowledge the agent hook paths");
+    crate::session::config::update_config(|config| {
+        config.acp.structured_view_agents = vec!["claude".into()];
+    })
+    .expect("configure the Agent's default view");
+    crate::session::Storage::new_unwatched("test").unwrap();
+    test_support::seed_instances_on_disk_for_test("test", Vec::new());
+    let state = test_support::build_test_app_state_impl(
+        Vec::new(),
+        vecs(&["localhost"]),
+        Vec::new(),
+        Some(TOKEN.to_string()),
+        false,
+        |state| state.mcp_config.enabled = true,
+        std::convert::identity,
+    );
+    test_support::refresh_canonical_metadata_for_test(&state).await;
+    let app = test_support::build_router_for_test(state.clone());
+    let project = tempfile::tempdir().unwrap();
+    let key = "empty-then-corrected";
+
+    let refused = call_result(
+        &app,
+        "create_session",
+        json!({
+            "path": project.path(),
+            "tool": "claude",
+            "prompt": "\u{1b}[200~\u{1b}[201~",
+            "idempotency_key": key,
+        }),
+    )
+    .await;
+    assert_eq!(error_code(&refused), Some("invalid_request"), "{refused}");
+    assert!(
+        state.instances.read().await.is_empty(),
+        "the refused create kept a session"
+    );
+
+    let created = call(
+        &app,
+        "create_session",
+        json!({
+            "path": project.path(),
+            "tool": "claude",
+            "prompt": "review the diff",
+            "idempotency_key": key,
+        }),
+    )
+    .await;
+    assert_eq!(created["fresh"], true, "{created}");
+    assert_ne!(created["prompt_delivery"], "replayed", "{created}");
 }
 
 /// The other half of the same create: an omitted view that opens Structured submits the prompt

@@ -292,3 +292,96 @@ fn structured_fork_mints_distinct_child_id_and_preserves_parent() {
         child["fork_pending"]
     );
 }
+
+/// The create handler's fork-mutex 400 paths, exercised end-to-end by POSTing
+/// bad bodies to a live `aoe serve` rather than only asserting the predicates.
+/// A refactor that dropped an early return would pass the predicate tests but
+/// fail here. Covers: both import + fork set, a malformed fork id, and a
+/// structured fork requested for a resume-only agent (aoe-agent).
+#[test]
+#[parallel]
+fn create_handler_rejects_bad_fork_requests_with_400() {
+    require_tmux!();
+    require_node!();
+
+    let mut h = TuiTestHarness::new_in_tmp("fork_create_400");
+    let script_path = h.home_path().join("fork-script.json");
+    std::fs::write(&script_path, "{}").expect("write fake-acp script");
+    h.install_acp_shim(&script_path);
+    h.stop_daemon_on_drop();
+
+    let project = h.project_path();
+    let out = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&project)
+        .output()
+        .expect("git init");
+    assert!(out.status.success(), "git init failed");
+
+    let port = pick_free_port();
+    let port_s = port.to_string();
+    let start = h.run_cli(&[
+        "serve",
+        "--port",
+        &port_s,
+        "--no-auth",
+        "--behind-proxy",
+        "--allowed-host",
+        "127.0.0.1",
+    ]);
+    assert!(start.status.success(), "aoe serve failed");
+    assert!(
+        wait_for_port(port, Duration::from_secs(10)),
+        "daemon never bound port {port}"
+    );
+
+    let project_str = project.to_str().unwrap().to_string();
+    // (body, expected error code) for each mutex the handler must enforce.
+    let cases = vec![
+        (
+            serde_json::json!({
+                "title": "BadBoth", "path": project_str, "tool": "claude",
+                "import_acp_session_id": "some-import-id", "fork_from": "parent-uuid_123",
+            }),
+            "both import and fork set",
+        ),
+        (
+            serde_json::json!({
+                "title": "BadForkId", "path": project_str, "tool": "claude",
+                "fork_from": "../etc/passwd",
+            }),
+            "malformed fork id",
+        ),
+        (
+            serde_json::json!({
+                "title": "BadStructuredFork", "path": project_str, "tool": "aoe-agent",
+                "view": "structured", "fork_from": "parent-uuid_123",
+            }),
+            "structured fork for a resume-only agent",
+        ),
+    ];
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    rt.block_on(async move {
+        let base = format!("http://127.0.0.1:{port}");
+        let client = reqwest::Client::builder().build().expect("build client");
+        for (body, label) in cases {
+            let resp = client
+                .post(format!("{base}/api/sessions"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("POST for '{label}': {e}"));
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::BAD_REQUEST,
+                "'{label}' should be rejected with 400"
+            );
+            let json: serde_json::Value = resp.json().await.expect("decode error body");
+            assert!(
+                json["error"].as_str().is_some(),
+                "'{label}' 400 body should carry an error code, got: {json}"
+            );
+        }
+    });
+}

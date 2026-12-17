@@ -307,6 +307,54 @@ async fn unfinished_lost_turn_is_claimed_once_by_the_fallback() {
     assert!(!first.claim_lost_turn(loss), "one terminal per turn");
 }
 
+#[tokio::test]
+async fn cancelling_turn_recovers_with_only_the_original_grace_remaining() {
+    let _env = crate::session::test_support::EnvGuard::read_lock();
+    let mut runner = Runner::new();
+    let mut first = runner.attach(false).await;
+    first.send_prompt("run", &[]).await.unwrap();
+    assert!(matches!(runner.frame().await, ControlBody::Prompt { .. }));
+    first.cancel_prompt(None).await.unwrap();
+    assert!(matches!(runner.frame().await, ControlBody::Cancel));
+    loop {
+        if matches!(
+            first.next_event().await.unwrap(),
+            Event::CancelRequested { .. }
+        ) {
+            break;
+        }
+    }
+    // Only the Tokio cancellation timer affects this assertion.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::time::resume();
+    let deadline = first
+        .reattach
+        .as_ref()
+        .unwrap()
+        .state
+        .cancel_deadline
+        .lock()
+        .unwrap()
+        .unwrap();
+    runner.disconnect(&mut first).await;
+    let mut next = runner.recover(&first, true).await;
+    next.cancel_prompt(None).await.unwrap();
+    assert!(matches!(runner.frame().await, ControlBody::Cancel));
+    next.test_flush_commands().await;
+    assert!(
+        tokio::time::timeout_at(deadline - Duration::from_millis(1), next.next_event())
+            .await
+            .is_err(),
+        "recovery must retain the remaining grace"
+    );
+    assert_eq!(stopped(&mut next).await, "agent_unresponsive");
+    assert!(timeout(Duration::from_secs(2), next.next_event())
+        .await
+        .unwrap()
+        .is_none());
+}
+
 /// A named cancel of an agent-initiated turn (a token, no prompt in flight)
 /// whose runner write fails reports no success and publishes no `Stopped`.
 #[tokio::test]

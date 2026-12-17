@@ -79,6 +79,35 @@ fn tmux_pane_pid(h: &TuiTestHarness, name: &str) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
+fn tmux_server_identity(h: &TuiTestHarness, name: &str) -> (String, u32) {
+    let output = h
+        .tmux()
+        .args([
+            "display-message",
+            "-p",
+            "-t",
+            name,
+            "-F",
+            "#{socket_path}|#{pid}",
+        ])
+        .output()
+        .expect("read tmux server identity");
+    assert!(
+        output.status.success(),
+        "tmux display-message failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let identity = String::from_utf8_lossy(&output.stdout);
+    let (socket, pid) = identity
+        .trim()
+        .split_once('|')
+        .expect("tmux server identity has socket and PID");
+    (
+        socket.to_string(),
+        pid.parse().expect("tmux server PID is an integer"),
+    )
+}
+
 #[test]
 #[parallel]
 fn cli_restart_all_keeps_the_calling_session_and_restarts_others() {
@@ -145,6 +174,87 @@ fn cli_restart_all_refuses_to_run_when_the_calling_pane_cannot_be_resolved() {
         tmux_pane_pid(&h, &restartable_name),
         restartable_pid,
         "a session restarted before the invalid caller was rejected"
+    );
+    assert!(h.tmux_has_session(&caller_name));
+}
+
+#[test]
+#[parallel]
+fn cli_restart_all_refuses_partial_tmux_context_but_allows_no_context() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new("cli_restart_all_missing_caller_pane");
+    let project = h.project_path();
+    let caller_id = add_restartable_session(&h, &project, "Caller");
+    let other_id = add_restartable_session(&h, &project, "Other");
+    let caller_name = set_cli_tmux_context(&mut h, &caller_id, "Caller");
+    let other_name = tmux_name(&other_id, "Other");
+    h.tmux_new_detached(&other_name, "sleep 600");
+    let caller_pid = tmux_pane_pid(&h, &caller_name);
+    let other_pid = tmux_pane_pid(&h, &other_name);
+    h.remove_env("TMUX_PANE");
+
+    let output = h.run_cli(&["session", "restart", "--all"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Could not determine the current tmux session"),
+        "restart should fail closed with a useful error: {stderr}"
+    );
+    assert_eq!(
+        tmux_pane_pid(&h, &caller_name),
+        caller_pid,
+        "the caller was restarted despite its incomplete tmux context"
+    );
+    assert_eq!(
+        tmux_pane_pid(&h, &other_name),
+        other_pid,
+        "another session restarted before the incomplete caller context was rejected"
+    );
+
+    h.remove_env("TMUX");
+    let output = h.run_cli_ok(&["session", "restart", "--all"]);
+
+    assert_ne!(
+        tmux_pane_pid(&h, &caller_name),
+        caller_pid,
+        "restart --all should still restart sessions when both tmux variables are absent"
+    );
+    assert_ne!(
+        tmux_pane_pid(&h, &other_name),
+        other_pid,
+        "restart --all should retain its ordinary bulk behavior outside tmux"
+    );
+    assert!(!output.contains("Could not determine the current tmux session"));
+}
+
+#[test]
+#[parallel]
+fn cli_restart_all_refuses_to_run_when_tmux_server_context_does_not_match() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new("cli_restart_all_mismatched_tmux_server");
+    let project = h.project_path();
+    let restartable_id = add_restartable_session(&h, &project, "Would Restart");
+    let restartable_name = tmux_name(&restartable_id, "Would Restart");
+    h.tmux_new_detached(&restartable_name, "sleep 600");
+    let caller_id = add_restartable_session(&h, &project, "Caller");
+    let caller_name = set_cli_tmux_context(&mut h, &caller_id, "Caller");
+    let restartable_pid = tmux_pane_pid(&h, &restartable_name);
+    let (socket, server_pid) = tmux_server_identity(&h, &caller_name);
+    h.set_env("TMUX", format!("{socket},{},0", server_pid + 1));
+
+    let output = h.run_cli(&["session", "restart", "--all"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Could not determine the current tmux session"),
+        "restart should reject a mismatched server context: {stderr}"
+    );
+    assert_eq!(
+        tmux_pane_pid(&h, &restartable_name),
+        restartable_pid,
+        "a session restarted before the mismatched context was rejected"
     );
     assert!(h.tmux_has_session(&caller_name));
 }
@@ -1222,6 +1332,28 @@ fn cli_set_worktree_name_edits_the_selected_profiles_moved_checkout() {
     );
 }
 
+/// A healthy stub Daemon's `/api/runtime` reply, advertising only `capability`.
+fn stub_runtime_info(capability: &str) -> axum::response::Response {
+    use agent_of_empires::daemon::{
+        RUNTIME_EPOCH_HEADER, RUNTIME_PROTOCOL_VERSION, RUNTIME_REVISION_HEADER,
+    };
+    use axum::response::IntoResponse;
+    (
+        [
+            (RUNTIME_EPOCH_HEADER, "epoch"),
+            (RUNTIME_REVISION_HEADER, "1"),
+        ],
+        axum::Json(json!({
+            "protocol_version": RUNTIME_PROTOCOL_VERSION, "epoch": "epoch",
+            "namespace": "fixture", "local_owner": false, "profiles": ["default"],
+            "read_only": false, "cityhall_mode": false, "health": {"state": "healthy"},
+            (capability): true,
+            "interaction_capabilities": {"mutations": true, "native_interaction": false},
+        })),
+    )
+        .into_response()
+}
+
 #[test]
 #[parallel]
 fn cli_set_worktree_name_never_writes_without_its_daemon() {
@@ -1613,6 +1745,88 @@ impl Drop for GatedCli {
     }
 }
 
+#[cfg(unix)]
+#[test]
+#[parallel]
+fn cli_repo_base_uses_original_symlink_names_without_hiding_ambiguity() {
+    let mut h = TuiTestHarness::new("cli_repo_base_alias");
+    h.use_claude_agent();
+    let primary = h.home_path().join("primary");
+    let added = h.home_path().join("api");
+    let other = h.home_path().join("other");
+    let mut expected = Vec::new();
+    for path in [&primary, &added, &other] {
+        init_git_repo(path);
+        let repo = git2::Repository::open(path).unwrap();
+        let parent = repo.head().unwrap().peel_to_commit().unwrap();
+        let signature = git2::Signature::now("Test", "test@example.com").unwrap();
+        let mut tree = repo.treebuilder(Some(&parent.tree().unwrap())).unwrap();
+        tree.insert("develop", repo.blob(b"base branch").unwrap(), 0o100644)
+            .unwrap();
+        let tree = repo.find_tree(tree.write().unwrap()).unwrap();
+        let oid = repo
+            .commit(
+                Some("refs/heads/develop"),
+                &signature,
+                &signature,
+                "base",
+                &tree,
+                &[&parent],
+            )
+            .unwrap();
+        expected.push(oid);
+    }
+    let primary_alias = h.home_path().join("app-link");
+    let added_alias = h.home_path().join("api-link");
+    std::os::unix::fs::symlink(&primary, &primary_alias).unwrap();
+    std::os::unix::fs::symlink(&added, &added_alias).unwrap();
+    h.add_session(&[
+        primary_alias.to_str().unwrap(),
+        "-t",
+        "aliases",
+        "-w",
+        "alias-bases",
+        "-b",
+        "--repo",
+        added_alias.to_str().unwrap(),
+        "--repo-base",
+        "app-link=develop",
+        "--repo-base",
+        "api-link=develop",
+    ]);
+    let rows = h.read_sessions();
+    let row = crate::harness::session_by_title(&rows, "aliases");
+    let workspace = Path::new(row["project_path"].as_str().unwrap());
+    for (name, expected) in ["primary", "api"].into_iter().zip(expected) {
+        let checkout = git2::Repository::open(workspace.join(name)).unwrap();
+        assert_eq!(checkout.head().unwrap().target(), Some(expected));
+    }
+    let aliases = h.home_path().join("aliases");
+    std::fs::create_dir(&aliases).unwrap();
+    let ambiguous = aliases.join("api");
+    std::os::unix::fs::symlink(&other, &ambiguous).unwrap();
+    h.run_cli_err(&[
+        "add",
+        primary.to_str().unwrap(),
+        "-t",
+        "ambiguous",
+        "-w",
+        "ambiguous",
+        "-b",
+        "--repo",
+        added.to_str().unwrap(),
+        "--repo",
+        ambiguous.to_str().unwrap(),
+        "--repo-base",
+        "api=develop",
+    ]);
+    assert_eq!(h.read_sessions(), rows);
+    assert!(git2::Repository::open(&other)
+        .unwrap()
+        .find_branch("ambiguous", git2::BranchType::Local)
+        .is_err());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[parallel]
@@ -1937,6 +2151,74 @@ fn cli_fork_from_inherits_source_session_sandbox_in_both_directions() {
             assert!(fork["sandbox_info"].is_null(), "{fork}");
         }
     }
+}
+
+#[tokio::test]
+#[parallel]
+async fn cli_add_no_sandbox_refuses_a_daemon_without_support_before_creating() {
+    use axum::{extract::Request, response::IntoResponse, routing::get, Json, Router};
+    use std::sync::{Arc, Mutex};
+
+    let posts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recorded = posts.clone();
+    let app = Router::new()
+        .route(
+            "/api/runtime",
+            get(|| async { stub_runtime_info("cli_creation") }),
+        )
+        .fallback(move |request: Request| {
+            let recorded = recorded.clone();
+            async move {
+                if request.method() == axum::http::Method::GET
+                    && request.uri().path() == "/api/sessions"
+                {
+                    return Json(json!({"sessions": []})).into_response();
+                }
+                if request.method() == axum::http::Method::POST {
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .push(request.uri().path().to_string());
+                }
+                (axum::http::StatusCode::BAD_REQUEST, "fixture refusal").into_response()
+            }
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    for no_sandbox in [false, true] {
+        posts.lock().unwrap().clear();
+        let url = url.clone();
+        let error = tokio::task::spawn_blocking(move || {
+            let h = TuiTestHarness::new_in_tmp("cli_add_no_sandbox_old_daemon");
+            let project = h.project_path();
+            let mut args = vec![
+                "--daemon-url",
+                &url,
+                "-p",
+                "default",
+                "add",
+                project.to_str().unwrap(),
+            ];
+            if no_sandbox {
+                args.push("--no-sandbox");
+            }
+            h.run_cli_err(&args)
+        })
+        .await
+        .unwrap();
+        let refusal = "Daemon does not support --no-sandbox; upgrade the Daemon";
+        let requests = posts.lock().unwrap().clone();
+        if no_sandbox {
+            assert!(error.contains(refusal), "{error:?}");
+            assert!(requests.is_empty(), "{requests:?}");
+        } else {
+            assert!(!error.contains(refusal), "{error:?}");
+            assert_eq!(requests, ["/api/sessions/creation-trust"], "{error:?}");
+        }
+    }
+    server.abort();
 }
 
 #[cfg(unix)]

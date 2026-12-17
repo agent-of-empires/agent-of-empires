@@ -1,5 +1,6 @@
-use super::DaemonClient;
+use super::{ApiErrorCode, DaemonClient, DaemonClientError, ERROR_CODE_HEADER};
 use axum::{http::StatusCode as Code, routing::post, Json, Router};
+use reqwest::StatusCode;
 
 async fn serve(app: Router) -> (DaemonClient, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -104,4 +105,61 @@ async fn a_start_returns_the_typed_outcome_of_a_409_and_posts_the_approval() {
     assert_eq!(answer["error"], "hooks_need_trust");
     assert_eq!(answer["echo"], body);
     server.abort();
+}
+
+#[tokio::test]
+async fn a_prepare_refusal_keeps_the_daemons_explanation_or_its_typed_code() {
+    let explained = Router::new().route(
+        "/api/suggestions/prepare",
+        post(|| async {
+            (
+                Code::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "validation_failed",
+                    "message": "The expanded prompt exceeds 10 bytes"
+                })),
+            )
+        }),
+    );
+    let coded = Router::new().route(
+        "/api/suggestions/prepare",
+        post(|| async {
+            (
+                Code::INTERNAL_SERVER_ERROR,
+                [(ERROR_CODE_HEADER, "start_failed")],
+                Json(serde_json::json!({ "error": "start_failed" })),
+            )
+        }),
+    );
+    let plain = Router::new().route(
+        "/api/suggestions/prepare",
+        post(|| async { (Code::BAD_GATEWAY, "upstream down") }),
+    );
+    for (app, status, code, expected) in [
+        (
+            explained,
+            StatusCode::BAD_REQUEST,
+            None,
+            "The expanded prompt exceeds 10 bytes",
+        ),
+        (
+            coded,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Some(ApiErrorCode::StartFailed),
+            "",
+        ),
+        (plain, StatusCode::BAD_GATEWAY, None, ""),
+    ] {
+        let (client, server) = serve(app).await;
+        let error = client
+            .prepare_suggestion(None, "gh", "1")
+            .await
+            .unwrap_err();
+        server.abort();
+        assert!(
+            matches!(&error, DaemonClientError::Status { status: s, code: c, body, .. }
+                if *s == status && *c == code && body == expected),
+            "{error:?}"
+        );
+    }
 }

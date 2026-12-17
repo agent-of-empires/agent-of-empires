@@ -578,6 +578,127 @@ fn ready_markers_require_api_31_and_reject_unusable_text() {
 }
 
 #[test]
+fn blocked_markers_require_api_36_and_reject_unusable_text() {
+    let declaration = "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+                       [agent_integrations.launch]\n\
+                       blocked_markers = [\"reached the limit\"]\n";
+
+    let parsed = parse(36, declaration);
+    let launch = parsed.agent_integrations[0]
+        .launch
+        .as_ref()
+        .expect("declared");
+    assert_eq!(launch.blocked_markers, ["reached the limit"]);
+    assert_eq!(
+        &PluginManifest::from_toml_str(&toml::to_string(&parsed).unwrap())
+            .expect("round-trips")
+            .agent_integrations[0]
+            .launch
+            .as_ref()
+            .expect("declared")
+            .blocked_markers,
+        &["reached the limit"]
+    );
+
+    // No published host advertises this floor: the last nightly says 35.
+    let errors = invalid(35, declaration);
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("blocked_markers requires api_version >= 36")),
+        "{errors:?}"
+    );
+
+    // A blocked marker is the same kind of value as a ready marker: on-screen
+    // text compared against a capture. It holds to the same rules.
+    for marker in ["\"\"", "\"  \"", "\"blocked\\u001b[2J\""] {
+        let errors = invalid(36, &declaration.replace("\"reached the limit\"", marker));
+        assert!(
+            errors
+                .iter()
+                .any(|error| error
+                    .contains("blocked_markers[0] must be a nonempty on-screen string")),
+            "{marker}: {errors:?}"
+        );
+    }
+
+    let too_many: Vec<String> = (0..17).map(|i| format!("\"m{i}\"")).collect();
+    let errors = invalid(
+        36,
+        &declaration.replace(
+            "[\"reached the limit\"]",
+            &format!("[{}]", too_many.join(", ")),
+        ),
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("blocked_markers must declare at most 16 markers")),
+        "{errors:?}"
+    );
+
+    // An empty list declares nothing, so it stays valid before API 36.
+    parse(35, &declaration.replace("[\"reached the limit\"]", "[]"));
+}
+
+#[test]
+fn session_id_rejects_invalid_methods_and_timeouts() {
+    let runtime = "capabilities = [\"runtime.worker\"]\n\
+                   [runtime]\n\
+                   kind = \"command\"\n\
+                   command = [\".venv/bin/worker\"]\n";
+    let body = |session_id: &str| {
+        format!(
+            "{runtime}[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+             [agent_integrations.session_id]\n{session_id}"
+        )
+    };
+
+    for method in [
+        "\"\"",
+        "\"example session\"",
+        "\"1example\"",
+        "\"example..id\"",
+    ] {
+        let errors = invalid(22, &body(&format!("method = {method}\n")));
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("session_id.method must be a worker RPC method name")),
+            "{method}: {errors:?}"
+        );
+    }
+    let errors = invalid(
+        22,
+        &body("method = \"example.session_id\"\nlaunch_method = \"example launch\"\n"),
+    );
+    assert!(
+        errors.iter().any(
+            |error| error.contains("session_id.launch_method must be a worker RPC method name")
+        ),
+        "{errors:?}"
+    );
+    for timeout in [0, 249, 30_001] {
+        let errors = invalid(
+            22,
+            &body(&format!(
+                "method = \"example.session_id\"\ntimeout_ms = {timeout}\n"
+            )),
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("session_id.timeout_ms must be")),
+            "{timeout}: {errors:?}"
+        );
+    }
+    parse(
+        22,
+        &body("method = \"example.session_id\"\nlaunch_method = \"example.session_id.launch\"\ntimeout_ms = 1000\n"),
+    );
+}
+
+#[test]
 fn runtime_specs_parse() {
     let m = parse(
         2,

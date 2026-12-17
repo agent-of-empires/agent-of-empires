@@ -351,6 +351,81 @@ async fn strict_set_base_requires_a_matching_commit_receipt() {
     }
 }
 
+#[tokio::test]
+async fn strict_set_base_preserves_typed_refusals_with_credentials() {
+    let baseline = RuntimeCursor {
+        epoch: "one".into(),
+        revision: 7,
+    };
+    let body = SetBaseBody {
+        profile: "default".into(),
+        identifier: "id".into(),
+        selected_repo: None,
+        base_branch: None,
+        repo: None,
+        expected_generation: Some(2),
+    };
+    for (status, code, payload, expected) in [
+        (
+            409,
+            "diff_base_superseded",
+            r#"{"reason":"generation_mismatch","expected":2,"actual":3}"#,
+            SetBaseRefusal::GenerationMismatch {
+                expected: 2,
+                actual: 3,
+            },
+        ),
+        (
+            400,
+            "set_base_repo_refused",
+            r#"{"reason":"repo_required","available":["api","web"]}"#,
+            SetBaseRefusal::RepoRequired {
+                available: vec!["api".into(), "web".into()],
+            },
+        ),
+    ] {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let base = serve_mutation_once(
+            "/api/sessions/sess-1/diff-base",
+            status,
+            vec![(ERROR_CODE_HEADER, code)],
+            payload,
+            tx,
+        )
+        .await;
+        let result = DaemonClient::new(&base, Some("token"))
+            .unwrap()
+            .set_base("sess-1", &body, &baseline, 2)
+            .await;
+        assert!(
+            matches!(result, Err(DaemonClientError::SetBaseRefused(refusal)) if refusal == expected)
+        );
+        next_request(rx).await;
+    }
+}
+
+#[test]
+fn pin_wire_rejects_partial_and_mixed_selectors() {
+    for malformed in [
+        serde_json::json!({"profile": "main", "pinned": true}),
+        serde_json::json!({"selector": null, "pinned": true}),
+        serde_json::json!({"select_pinned": null, "pinned": true}),
+        serde_json::json!({"profile": "main", "select_pinned": true}),
+        serde_json::json!({"profile": "main", "selector": "title", "select_pinned": true, "pinned": false}),
+        serde_json::json!({"profile": "main", "selector": "title", "select_pinned": true, "client_tag": "batch"}),
+        serde_json::json!(["main", "title", true]),
+    ] {
+        assert!(serde_json::from_value::<UpdatePinBody>(malformed).is_err());
+    }
+    assert!(matches!(
+        serde_json::from_str::<UpdatePinBody>(
+            r#"{"pinned":false,"client_tag":{"origin":"batch"}}"#
+        )
+        .unwrap(),
+        UpdatePinBody::Unscoped { pinned: false }
+    ));
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn sandbox_lifecycle_waits_past_the_default_rpc_deadline() {

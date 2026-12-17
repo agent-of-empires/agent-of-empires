@@ -2794,6 +2794,116 @@ mod tests {
         );
     }
 
+    /// #3685: ownership is immutable and decided before any live state is
+    /// folded, so a session another plugin owns answers `not_owner` whatever
+    /// it is doing. Settling the disposition first leaked coarse live state
+    /// for a foreign session, and answered a retryable `agent_busy` for a
+    /// permanently unauthorized call.
+    #[tokio::test]
+    async fn turn_send_refuses_a_foreign_session_in_every_control_state() {
+        use crate::acp::state::Event;
+        use crate::acp::supervisor::BroadcastSink;
+
+        let mut foreign = Instance::new("other-owned", "/tmp/aoe-3685-plugin");
+        foreign.id = "sess-3685".to_string();
+        foreign.view = crate::session::View::Structured;
+        foreign.agent_name = Some("claude".to_string());
+        foreign.created_by_plugin = Some("other-plugin".to_string());
+        let (deps, state, _dir) = test_deps(vec![foreign]);
+        // A live worker: without one every dispatch parks on `WorkerDown`,
+        // which this path forwards rather than refusing, so the leak the test
+        // is about would never be reachable.
+        deps.session_service
+            .acp_supervisor
+            .test_insert_worker("sess-3685")
+            .await;
+        let sink = crate::acp::supervisor::ChannelSink::new(
+            state.acp_events_tx.clone(),
+            Arc::clone(&state.acp_event_store),
+            Arc::clone(&state.acp_control_cache),
+        );
+        let ctx = ctx_with(&["session.prompt"]);
+
+        let mut seq = 0;
+        let mut record = |event: Event| {
+            seq += 1;
+            assert!(
+                sink.publish_persisted("sess-3685", seq, &event),
+                "publish must reach the event store"
+            );
+        };
+        let prompt = || Event::UserPromptSent {
+            merged_prompt_ids: Vec::new(),
+            text: "the owner's turn".into(),
+            attachments: Vec::new(),
+            prompt_id: None,
+            synthesized: false,
+            origin_plugin: None,
+            origin_session: None,
+            origin: crate::daemon::PromptOrigin::Unknown,
+        };
+        // Each state named by the disposition it would have leaked.
+        for (label, events, expected) in [
+            ("idle", vec![], crate::acp::dispatch::PromptDispatch::Sent),
+            (
+                "busy",
+                vec![prompt()],
+                crate::acp::dispatch::PromptDispatch::Queued {
+                    reason: crate::acp::dispatch::QueueReason::TurnActive,
+                },
+            ),
+            (
+                "cancelling",
+                vec![Event::CancelRequested {
+                    escalates_at: crate::time::Timestamp::now(),
+                }],
+                crate::acp::dispatch::PromptDispatch::Queued {
+                    reason: crate::acp::dispatch::QueueReason::Cancelling,
+                },
+            ),
+            (
+                "compacting",
+                vec![
+                    Event::Stopped {
+                        reason: "cancelled".into(),
+                        initiator: None,
+                    },
+                    prompt(),
+                    Event::ConversationCompactionStarted,
+                ],
+                crate::acp::dispatch::PromptDispatch::Queued {
+                    reason: crate::acp::dispatch::QueueReason::Compacting,
+                },
+            ),
+        ] {
+            for event in events {
+                record(event);
+            }
+            assert_eq!(
+                crate::acp::dispatch::decide(
+                    &deps.session_service.fold_control_state("sess-3685").await,
+                    crate::acp::dispatch::WorkerLiveness {
+                        running: true,
+                        idle_dormant: false,
+                        rate_limit_parked: false,
+                    },
+                ),
+                expected,
+                "{label}: the session is not in the state this row exercises"
+            );
+            let err = dispatch(
+                &deps,
+                &ctx,
+                "sessions.turn.send",
+                &serde_json::json!({ "session_id": "sess-3685", "text": "hi" }),
+            )
+            .await
+            .expect_err("a foreign session must be refused");
+            assert_eq!(kind(&err), "not_owner", "{label}");
+            assert_eq!(err.code, codes::FORBIDDEN, "{label}");
+        }
+    }
+
     /// #3686: a parked plugin session is woken by a turn, not refused as
     /// missing. The resume itself fails here (no real agent), which is a
     /// worker error, never `session_not_found`.

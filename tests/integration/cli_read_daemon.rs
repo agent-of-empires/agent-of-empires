@@ -570,6 +570,54 @@ async fn peer_refusals_never_switch_to_a_live_local_daemon() {
     }
 }
 
+#[test]
+#[parallel]
+fn invalid_selected_targets_never_acquire_a_local_daemon() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let fixture = Fixture::new();
+    let cases = [
+        (
+            None,
+            std::ffi::OsString::from("not a URL"),
+            None,
+            "invalid_endpoint",
+        ),
+        (
+            None,
+            std::ffi::OsString::from_vec(vec![0xff]),
+            None,
+            "invalid_endpoint",
+        ),
+        (
+            None,
+            std::ffi::OsString::from("http://127.0.0.1:1"),
+            Some("bad token"),
+            "invalid_token",
+        ),
+        (
+            Some(""),
+            std::ffi::OsString::from("http://127.0.0.1:1"),
+            None,
+            "invalid_endpoint",
+        ),
+    ];
+    for (flag, url, token, code) in cases {
+        let mut command = fixture.command(&["list", "--json"]);
+        command.env("AOE_DAEMON_URL", url);
+        if let Some(flag) = flag {
+            command.args(["--daemon-url", flag]);
+        }
+        if let Some(token) = token {
+            command.env("AOE_DAEMON_TOKEN", token);
+        }
+        let output = command.output().unwrap();
+        assert_refused(&output, code);
+        assert_eq!(output.status.code(), Some(2));
+        fixture.assert_not_started();
+    }
+}
+
 #[tokio::test]
 #[parallel]
 #[cfg_attr(

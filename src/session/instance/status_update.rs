@@ -1638,6 +1638,54 @@ contains = "working"
     }
 
     #[test]
+    fn archive_and_archived_poll_settle_live_status_and_keep_resting_ones() {
+        type Settle = fn(&mut Instance);
+        let entries: [(&str, Settle); 2] = [
+            ("archive", |inst| inst.archive()),
+            ("archived poll", |inst| {
+                inst.archived_at = Some(Timestamp::now());
+                inst.update_status_with_metadata(None, None);
+            }),
+        ];
+        for (entry, settle) in entries {
+            for (status, expected) in [
+                (Status::Running, Status::Idle),
+                (Status::Waiting, Status::Idle),
+                (Status::Starting, Status::Idle),
+                (Status::Idle, Status::Idle),
+                (Status::Stopped, Status::Stopped),
+                (Status::Error, Status::Error),
+                (Status::Unknown, Status::Unknown),
+            ] {
+                let mut inst = Instance::new("test", "/tmp/test");
+                inst.status = status;
+                settle(&mut inst);
+                assert!(inst.is_archived());
+                assert_eq!(inst.status, expected, "{entry} {status:?}");
+            }
+        }
+
+        // Archiving kills tmux on purpose: no Error for the missing session (#2206).
+        let mut inst = Instance::new("test", "/tmp/test");
+        inst.archive();
+        inst.update_status_with_metadata(None, None);
+        assert_eq!(
+            (inst.status, inst.last_error.as_deref()),
+            (Status::Idle, None)
+        );
+
+        // A genuine failure survives archive and unarchive.
+        inst.status = Status::Error;
+        inst.last_error.set("agent crashed".to_string());
+        inst.update_status_with_metadata(None, None);
+        assert_eq!(inst.status, Status::Error);
+        inst.unarchive();
+        inst.update_status_with_metadata(None, None);
+        assert_eq!(inst.status, Status::Error);
+        assert_eq!(inst.last_error.as_deref(), Some("agent crashed"));
+    }
+
+    #[test]
     #[serial_test::serial]
     fn tmux_existence_decides_error_latching() {
         let never = UNKNOWN_ERROR_WINDOW_NEVER_PRESENT + Duration::from_millis(1);

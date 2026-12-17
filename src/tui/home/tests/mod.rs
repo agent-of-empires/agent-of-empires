@@ -219,6 +219,7 @@ mod footer_toolbar;
 mod fork_rename_dialogs;
 mod hide_stopped;
 mod keys_and_nav;
+mod live_send_boot_size_tests;
 mod live_send_mode;
 mod local_write_guard;
 mod permission_response_dialog;

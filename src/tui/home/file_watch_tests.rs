@@ -56,6 +56,29 @@ fn has_config_watch(view: &HomeView, profile: &str) -> bool {
         .contains_key(&ConfigWatchKey::profile(profile))
 }
 
+/// Dropping a profile from either rewire removes its entry, and re-adding a config watch
+/// reuses the subscription slot instead of leaking or double-subscribing.
+#[tokio::test]
+#[serial]
+async fn rewire_drops_removed_profiles_without_leaking_subscriptions() {
+    let mut e = env("hv-keep", &["hv-keep", "hv-drop"]);
+    e.view
+        .rewire_disk_subscriptions(&names(&["hv-keep", "hv-drop"]));
+    assert!(e.view.disk_watch.handles.contains_key("hv-drop"));
+    e.view.rewire_disk_subscriptions(&names(&["hv-keep"]));
+    let keys: Vec<_> = e.view.disk_watch.handles.keys().collect();
+    assert_eq!(keys, ["hv-keep"]);
+
+    e.view.rewire_config_subscriptions(&names(&["hv-drop"]));
+    let baseline = e.live.subscriber_count();
+    assert!(has_config_watch(&e.view, "hv-drop"));
+    e.view.rewire_config_subscriptions(&[]);
+    assert!(!has_config_watch(&e.view, "hv-drop"));
+    e.view.rewire_config_subscriptions(&names(&["hv-drop"]));
+    assert!(has_config_watch(&e.view, "hv-drop"));
+    assert_eq!(e.live.subscriber_count(), baseline);
+}
+
 /// Rewires resolve profile dirs without creating them, in both the invalidation pass and install loop.
 #[tokio::test]
 #[serial]

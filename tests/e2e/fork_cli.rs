@@ -47,6 +47,29 @@ fn seed_parent(h: &TuiTestHarness, project: &Path, title: &str, tool: &str) {
     h.run_cli_ok(&["session", "set-session-id", title, PARENT_AGENT_ID]);
 }
 
+fn assert_not_persisted(h: &TuiTestHarness, title: &str) {
+    assert!(
+        h.read_sessions()
+            .as_array()
+            .is_some_and(|rows| rows.iter().all(|s| s["title"].as_str() != Some(title))),
+        "a refused fork must not persist '{title}'"
+    );
+}
+
+/// Scratch sessions provision `<app_dir>/scratch/<id>/`; a refused fork must
+/// leave that root empty.
+fn assert_no_scratch_dirs(h: &TuiTestHarness) {
+    let root = app_dir_in(h.home_path()).join("scratch");
+    assert!(
+        !root.exists()
+            || std::fs::read_dir(&root)
+                .map(|mut d| d.next().is_none())
+                .unwrap_or(true),
+        "refused fork left a scratch dir under {}",
+        root.display()
+    );
+}
+
 /// A fork pre-pins a fresh child agent id plus a one-shot `Fork` resume intent
 /// pointing at the parent's captured id, and leaves the parent untouched.
 #[test]
@@ -108,6 +131,31 @@ fn fork_from_seeds_child_with_fork_intent() {
     );
 }
 
+#[test]
+#[parallel]
+fn restarting_a_never_launched_claude_session_dispatches_fresh() {
+    crate::harness::require_tmux!();
+    let mut h = TuiTestHarness::new("restart_unlaunched_claude");
+    install_dispatch_marker(&mut h, "claude");
+    let project = h.project_path();
+    h.run_cli_ok(&[
+        "add",
+        project.to_str().unwrap(),
+        "-c",
+        "claude",
+        "-t",
+        "FreshRestart",
+    ]);
+    h.run_cli_ok(&["session", "restart", "FreshRestart"]);
+    let marker = h.home_path().join("native-spawn");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !marker.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "dispatched");
+    let _ = h.run_cli(&["session", "stop", "FreshRestart"]);
+}
+
 fn install_dispatch_marker(h: &mut TuiTestHarness, agent: &str) {
     let bin = h.install_path_command(agent);
     let marker = h.home_path().join("native-spawn");
@@ -164,6 +212,123 @@ fn fork_from_mismatched_tool_is_refused_at_launch() {
         "MatchParent",
     ]);
     assert_launch_refused(&h, "MismatchChild");
+}
+
+/// Every way a fork can be refused: a different agent (a captured id is
+/// agent-specific), an agent with no fork capability, flags that change the
+/// working directory or carry their own resume/fork flags, a parent with no
+/// captured conversation, and a parent whose own fork has not launched. Each
+/// refusal fires before provisioning, so nothing is persisted or left on disk.
+#[test]
+#[parallel]
+fn fork_from_refusals_persist_nothing() {
+    /// How the fork source is prepared before the refused `aoe add`.
+    enum Parent {
+        Seeded(&'static str),
+        /// No captured conversation to fork from.
+        Bare,
+        /// Forked but never launched: a synthetic id plus a live Fork intent.
+        UnlaunchedFork,
+    }
+    struct Case {
+        parent: Parent,
+        /// Parent selected by --fork-from.
+        title: &'static str,
+        args: &'static [&'static str],
+    }
+    let cases = [
+        Case {
+            // gemini is resume-only, so the parent uses it too and the
+            // unforkable-agent gate is the only possible rejection.
+            parent: Parent::Seeded("gemini"),
+            title: "Parent",
+            args: &["--tool", "gemini"],
+        },
+        Case {
+            parent: Parent::Seeded("claude"),
+            title: "Parent",
+            args: &["--worktree", "wt-branch"],
+        },
+        Case {
+            parent: Parent::Seeded("claude"),
+            title: "Parent",
+            args: &["--scratch"],
+        },
+        Case {
+            parent: Parent::Seeded("claude"),
+            title: "Parent",
+            args: &["--sandbox"],
+        },
+        Case {
+            parent: Parent::Seeded("claude"),
+            title: "Parent",
+            args: &["--no-sandbox"],
+        },
+        Case {
+            // A terminal fork cannot carry its state onto a structured session.
+            // `--scratch` makes a late rejection observable as a leaked dir.
+            parent: Parent::Seeded("claude"),
+            title: "Parent",
+            args: &["--scratch", "--structured-view"],
+        },
+        Case {
+            parent: Parent::Bare,
+            title: "Parent",
+            args: &[],
+        },
+        Case {
+            parent: Parent::UnlaunchedFork,
+            title: "Parent",
+            args: &[],
+        },
+    ];
+
+    for case in cases {
+        let mut h = TuiTestHarness::new("fork_cli_refusal");
+        h.use_claude_agent();
+        h.install_path_command("gemini");
+        let project = h.project_path();
+        match case.parent {
+            Parent::Seeded(tool) => seed_parent(&h, &project, case.title, tool),
+            Parent::Bare => {
+                h.run_cli_ok(&[
+                    "add",
+                    project.to_str().unwrap(),
+                    "--cmd",
+                    "claude",
+                    "-t",
+                    case.title,
+                ]);
+            }
+            Parent::UnlaunchedFork => {
+                h.run_cli_ok(&[
+                    "add",
+                    project.to_str().unwrap(),
+                    "--cmd",
+                    "claude",
+                    "-t",
+                    case.title,
+                ]);
+                patch_session(&h, case.title, |session| {
+                    session["agent_session_id"] = json!("99999999-8888-7777-6666-555555555555");
+                    session["resume_intent"] =
+                        json!({ "kind": "Fork", "value": { "from": PARENT_AGENT_ID } });
+                });
+            }
+        }
+        assert_no_scratch_dirs(&h);
+
+        let mut args = vec!["add"];
+        if !case.args.contains(&"--scratch") {
+            args.push(project.to_str().unwrap());
+        }
+        args.extend_from_slice(case.args);
+        args.extend_from_slice(&["-t", "Child", "--fork-from", case.title]);
+
+        h.run_cli_err(&args);
+        assert_not_persisted(&h, "Child");
+        assert_no_scratch_dirs(&h);
+    }
 }
 
 /// A parent a migration left unattributed records the conversation but no

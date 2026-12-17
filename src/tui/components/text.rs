@@ -398,6 +398,18 @@ mod tests {
         assert_eq!(columns.slice(0, 6), "日本語");
     }
 
+    /// The passthrough guard has to use the renderer's metric too: halfwidth
+    /// katakana dakuten scores zero in `UnicodeWidthStr`, so a string-width
+    /// guard hands back twice the budget untouched.
+    #[test]
+    fn truncate_to_width_guard_uses_the_rendered_metric() {
+        let halfwidth = "\u{ff8a}\u{ff9f}".repeat(20);
+        assert_eq!(rendered_width(&halfwidth), 40);
+        let out = truncate_to_width(&halfwidth, 24);
+        assert!(rendered_width(&out) <= 24, "{out:?}");
+        assert!(out.ends_with('\u{2026}'));
+    }
+
     /// Control characters paint nothing, so charging cells for them ellipsizes
     /// text that fits, and `CellWidth` debug-asserts when a lone ASCII control
     /// reaches it. Plugin row-column text can carry internal tabs.

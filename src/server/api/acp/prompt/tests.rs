@@ -831,6 +831,55 @@ async fn a_conditional_stop_claims_its_turn_only_under_the_submission_guard() {
     );
 }
 
+/// A turn the claim accepts but the captured worker does not own is refused at
+/// the capture, and the stop has cancelled no pending restart by then.
+#[tokio::test]
+async fn a_conditional_stop_refused_at_the_worker_capture_cancels_nothing() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-stop-capture".to_string();
+    let state = structured_state(&id, false).await;
+    state.acp_supervisor.test_insert_worker(&id).await;
+    let turns = state.acp_supervisor.test_turns(&id).await;
+    let live = turns.begin_for_test();
+    state
+        .acp_event_store
+        .record_at(
+            &id,
+            1,
+            &Event::TurnStarted {
+                generation: live.generation,
+                ordinal: live.ordinal,
+            },
+            crate::time::Timestamp::now().as_millis(),
+        )
+        .unwrap();
+    let pending_restart = state
+        .acp_supervisor
+        .try_begin_restart_with_reason(&id)
+        .await
+        .expect("claim the restart lane");
+
+    // The claim holds, but the fake worker has no lease, so the capture refuses.
+    let response = shutdown_acp(
+        State(state.clone()),
+        Path(id.clone()),
+        axum::extract::Query(super::TurnCondition {
+            if_turn_seq: Some(1),
+        }),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response.headers()[crate::daemon::ERROR_CODE_HEADER],
+        crate::daemon::ApiErrorCode::StaleTarget.as_str()
+    );
+    assert!(
+        !pending_restart.cancellation().is_cancelled(),
+        "a stop refused at the capture leaves a pending restart alone"
+    );
+}
+
 /// A named cancel whose runner write fails is a retryable 503, never the 409
 /// that says the turn is gone: the turn is still live.
 #[tokio::test]
@@ -1026,6 +1075,44 @@ async fn stop_newer_than_the_observed_one_refuses_the_prompt_start() {
         .is_empty());
 }
 
+/// An unreadable stop intent keeps fencing: the resume is refused with a non-retryable
+/// 409 (the same path as a newer stop winning), nothing launches or queues, and the file
+/// is left for the operator.
+#[tokio::test]
+#[serial_test::serial]
+async fn stop_fence_unreadable_intent_refuses_the_prompt_start() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-stop-fence-unreadable".to_string();
+    let (state, launches) = failing_start_state(&id, false).await;
+    settle_stop_fence(&id);
+    let stop_file = crate::process::worker_registry::workers_dir()
+        .unwrap()
+        .join(format!("{id}.stop"));
+    std::fs::write(&stop_file, b"\xff not json").unwrap();
+
+    let response = acp_prompt(
+        State(Arc::clone(&state)),
+        Path(id.clone()),
+        dashboard_headers(),
+        prompt_req("wake up"),
+    )
+    .await
+    .into_response();
+
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        crate::daemon::ApiErrorCode::from_headers(response.status(), response.headers(), false),
+        Some(crate::daemon::ApiErrorCode::ResumeFailed)
+    );
+    assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(stop_file.exists());
+    assert!(state
+        .session_service
+        .queued_prompts_snapshot(&id)
+        .await
+        .is_empty());
+}
+
 /// Sends a prompt whose start is admitted and blocks in the launcher, lands a stop while
 /// it is blocked, then fails the launch. `fenced` starts from a stop fence; otherwise the
 /// session is idle-dormant with no stop in force.
@@ -1120,6 +1207,45 @@ async fn stop_cancelling_the_launch_after_admission_refuses_the_prompt() {
         .queued_prompts_snapshot(id)
         .await
         .is_empty());
+}
+
+/// A foreground prompt that arrives while a stop is still in flight is refused as
+/// stop-fenced, even though no durable stop exists yet and the stop counted before the
+/// prompt took its baseline.
+#[tokio::test]
+#[serial_test::serial]
+async fn prompt_entering_while_stop_is_in_flight_refuses_the_prompt() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-stop-in-flight-at-entry";
+    let launcher: crate::acp::supervisor::Launcher = Arc::new(|_config, _session_id| {
+        Box::pin(async {
+            Err::<crate::acp::acp_client::AcpClient, _>(AcpError::Spawn("never launched".into()))
+        })
+    });
+    let mut inst = structured_instance(id, false);
+    inst.mark_idle_dormant();
+    let state =
+        crate::server::test_support::build_test_app_state_with_launcher(vec![inst], launcher);
+    seed_native_row(&state).await;
+    let _stop = state
+        .acp_supervisor
+        .begin_stop_request(id, "user_stopped", None, false)
+        .await;
+
+    let response = acp_prompt(
+        State(Arc::clone(&state)),
+        Path(id.to_string()),
+        dashboard_headers(),
+        prompt_req("wake up"),
+    )
+    .await
+    .into_response();
+
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        crate::daemon::ApiErrorCode::from_headers(response.status(), response.headers(), false),
+        Some(crate::daemon::ApiErrorCode::ResumeFailed)
+    );
 }
 
 /// A prompt without a foreground origin (MCP, plugin, automated) parks behind the fence.
@@ -1368,6 +1494,73 @@ async fn no_revive_refuses_a_prompt_on_a_rate_limit_park() {
             "{park}: no_revive refusal must not clear the pending initial turn"
         );
     }
+}
+
+/// #4109: a rate-limit park can retain a stale active-turn latch until the
+/// worker's `Stopped` event is persisted. `no_revive` still refuses while the
+/// worker is absent, regardless of the dispatch queue reason.
+#[tokio::test]
+async fn no_revive_refuses_a_workerless_rate_limit_park_with_a_stale_turn() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-no-revive-stale-rate-limit".to_string();
+    let (state, launches) = failing_start_state(&id, true).await;
+    seed_elapsed_rate_limit_park(&state, &id, true);
+    state.instances.write().await[0].pending_initial_turn =
+        Some(crate::session::PendingInitialTurn {
+            text: "queued before the park".to_string(),
+            attachments: Vec::new(),
+            synthesized: true,
+            error: None,
+            error_code: None,
+            id: String::new(),
+            origin: crate::daemon::PromptOrigin::Unknown,
+            origin_session: None,
+        });
+    seed_native_row(&state).await;
+
+    assert!(!state.acp_supervisor.is_running(&id).await);
+    assert!(
+        state
+            .session_service
+            .fold_control_state(&id)
+            .await
+            .turn_active,
+        "the fixture must retain a stale active-turn latch"
+    );
+
+    let response = acp_prompt(
+        State(Arc::clone(&state)),
+        Path(id.clone()),
+        axum::http::HeaderMap::new(),
+        no_revive_prompt_req("hello"),
+    )
+    .await
+    .into_response();
+
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        launches.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no_revive must not start a worker"
+    );
+    assert!(
+        state
+            .session_service
+            .queued_prompts_snapshot(&id)
+            .await
+            .is_empty(),
+        "a refusal must not enqueue the prompt"
+    );
+    assert!(
+        state.acp_event_store.rate_limit_park(&id).is_some(),
+        "the rate-limit park must remain intact"
+    );
+    assert!(
+        state.instances.read().await[0]
+            .pending_initial_turn
+            .is_some(),
+        "the refusal must preserve the pending initial turn"
+    );
 }
 
 /// #3621: a direct prompt parks while a drain owns the session, and the drain
@@ -2420,6 +2613,76 @@ async fn send_now_behind_a_busy_agent_keeps_the_one_queued_row() {
     assert_eq!(queue[0].origin_plugin.as_deref(), Some("cron"));
 }
 
+/// A diff-comments wake is the user's own launch: a login refusal holds the
+/// session as interactive and sends no push notice.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn sandbox_login_hold_origin_by_site_diff_comments_wake() {
+    let app_dir = crate::session::test_support::isolate_app_dir();
+    let _auth = crate::session::test_support::unset_claude_auth_routes();
+    let (_runtime, calls) = crate::session::test_support::failing_container_runtime(app_dir.path());
+    crate::session::config::update_config(|c| {
+        c.sandbox.shared_credential = crate::session::config::SharedCredentialMode::SeparateLogin;
+    })
+    .unwrap();
+    let id = "sess-login-diff".to_string();
+    let mut inst = structured_instance(&id, true);
+    // Only an idle-dormant (or parked) session is woken by diff comments.
+    inst.mark_idle_dormant();
+    inst.tool = "claude".to_string();
+    inst.sandbox_info = Some(crate::session::SandboxInfo {
+        provider: None,
+        enabled: true,
+        container_id: None,
+        image: "test:latest".to_string(),
+        container_name: "aoe-login-diff".to_string(),
+        extra_env: None,
+        custom_instruction: None,
+        before_start_env: Vec::new(),
+        before_start_hook_env: Vec::new(),
+        container_workdir: None,
+        workspace_root_identity: None,
+    });
+    let state = crate::server::test_support::build_native_test_app_state(vec![inst]).await;
+    let login = &state.session_service.sandbox_login;
+    let mut notices = login.subscribe();
+
+    let response = tokio::time::timeout(
+        Duration::from_secs(30),
+        acp_prompt_diff_comments(
+            State(Arc::clone(&state)),
+            Path(id.clone()),
+            diff_req("lgtm"),
+        ),
+    )
+    .await
+    .expect("the refused wake ends the handler")
+    .into_response();
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    // The detached resume publishes the refusal after it holds the session.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !published(&state, &id, |e| {
+            matches!(e, Event::AgentStartupError { message, .. }
+                if *message == crate::session::test_support::login_required("claude").to_string())
+        }) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the wake reached the login gate");
+    assert_eq!(
+        login.held_origin(&id),
+        Some(crate::server::sandbox_login::LaunchOrigin::Interactive)
+    );
+    assert!(
+        notices.try_recv().is_err(),
+        "no push for an interactive hold"
+    );
+    assert_eq!(std::fs::read_to_string(&calls).unwrap_or_default(), "");
+}
+
 /// A prompt that would wake a sandbox needing the login is kept in the queue, with its
 /// attachments, and the session's pending initial turn stays. "Send now" of a queued row
 /// keeps that one row.
@@ -2588,6 +2851,196 @@ async fn sandbox_login_queue_keeps_http_prompt() {
         "nothing reached the transcript"
     );
     assert_eq!(std::fs::read_to_string(&calls).unwrap_or_default(), "");
+}
+
+/// The queue refuses an enqueue (text too large, queue full) after the dispatch chose it: the
+/// pending initial turn it would have superseded stays, in memory and on disk, and so does
+/// the queue. A prompt that is queued supersedes it, once.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_refused_enqueue_keeps_the_pending_initial_turn_and_a_queued_one_supersedes_it() {
+    use crate::server::session_service::{MAX_QUEUED_PROMPTS_PER_SESSION, MAX_QUEUED_TEXT_BYTES};
+    let _app = crate::session::test_support::isolate_app_dir();
+    let post = |state: Arc<AppState>, id: String, text: String| async move {
+        acp_prompt(
+            State(state),
+            Path(id),
+            axum::http::HeaderMap::new(),
+            prompt_req(&text),
+        )
+        .await
+        .into_response()
+        .status()
+    };
+    let seed = |label: &str| {
+        let id = format!("sess-refused-enqueue-{label}");
+        let inst = structured_instance(&id, false);
+        // The row must exist on disk for the persisted pending turn to mean anything.
+        crate::server::test_support::seed_instances_on_disk_for_test(
+            &inst.source_profile,
+            vec![inst.clone()],
+        );
+        (
+            id,
+            crate::server::test_support::build_test_app_state(vec![inst]),
+        )
+    };
+    let oversize = "x".repeat(MAX_QUEUED_TEXT_BYTES + 1);
+
+    for (label, text, fill, expected) in [
+        (
+            "full",
+            "one too many".to_string(),
+            true,
+            StatusCode::TOO_MANY_REQUESTS,
+        ),
+        ("oversize", oversize, false, StatusCode::PAYLOAD_TOO_LARGE),
+    ] {
+        let (id, state) = seed(label);
+        crate::server::test_support::seed_native_rows_for_test(&state).await;
+        state
+            .session_service
+            .set_pending_initial_turn(
+                &id,
+                "continuation".into(),
+                Vec::new(),
+                crate::daemon::PromptOrigin::Unknown,
+            )
+            .await;
+        if fill {
+            for n in 0..MAX_QUEUED_PROMPTS_PER_SESSION {
+                state
+                    .session_service
+                    .enqueue_prompt(
+                        &id,
+                        format!("fill-{n}"),
+                        format!("row {n}"),
+                        Vec::new(),
+                        None,
+                        crate::server::session_service::QueueSender::default(),
+                    )
+                    .await
+                    .expect("the row is queued");
+            }
+        }
+        let queued_before = state
+            .session_service
+            .queued_prompts_snapshot(&id)
+            .await
+            .len();
+        assert_eq!(
+            persisted_pending_turn(&state, &id).await.map(|t| t.text),
+            Some("continuation".to_string()),
+            "{label}: the turn is on disk before the refusal"
+        );
+
+        assert_eq!(
+            post(Arc::clone(&state), id.clone(), text).await,
+            expected,
+            "{label}"
+        );
+
+        let pending = state.instances.read().await[0].pending_initial_turn.clone();
+        assert_eq!(
+            pending.map(|t| t.text),
+            Some("continuation".to_string()),
+            "{label}: in memory"
+        );
+        assert_eq!(
+            persisted_pending_turn(&state, &id).await.map(|t| t.text),
+            Some("continuation".to_string()),
+            "{label}: on disk"
+        );
+        assert_eq!(
+            state
+                .session_service
+                .queued_prompts_snapshot(&id)
+                .await
+                .len(),
+            queued_before,
+            "{label}: the queue is unchanged"
+        );
+    }
+
+    // A prompt that is queued supersedes the turn.
+    let (id, state) = seed("accepted");
+    crate::server::test_support::seed_native_rows_for_test(&state).await;
+    state
+        .session_service
+        .set_pending_initial_turn(
+            &id,
+            "continuation".into(),
+            Vec::new(),
+            crate::daemon::PromptOrigin::Unknown,
+        )
+        .await;
+    assert_eq!(
+        post(Arc::clone(&state), id.clone(), "hello".to_string()).await,
+        StatusCode::ACCEPTED
+    );
+    assert!(state.instances.read().await[0]
+        .pending_initial_turn
+        .is_none());
+    assert!(persisted_pending_turn(&state, &id).await.is_none());
+    let queue = state.session_service.queued_prompts_snapshot(&id).await;
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].text, "hello");
+}
+
+/// A stop that lands while the `before_start` hook runs is newer than the one the prompt
+/// observed: the failed start refuses the prompt (409) instead of queueing it.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn hook_failure_after_a_newer_stop_refuses_the_promoted_prompt() {
+    let app_dir = crate::session::test_support::isolate_app_dir();
+    let (_runtime, _calls) =
+        crate::session::test_support::failing_container_runtime(app_dir.path());
+    let _unset = crate::session::test_support::EnvGuard::unset(&[
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "ANTHROPIC_API_KEY",
+    ]);
+    let project = app_dir.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let id = "sess-hook-newer-stop".to_string();
+    settle_stop_fence(&id);
+    let stop_file = crate::process::worker_registry::workers_dir()
+        .unwrap()
+        .join(format!("{id}.stop"));
+    crate::session::config::update_config(|c| {
+        c.host_hooks.before_start = vec![format!(
+            "printf '{{\"pid\":1,\"generation\":9,\"token\":\"newer\"}}' > '{}'; exit 3",
+            stop_file.display()
+        )]
+    })
+    .unwrap();
+    let mut inst = structured_instance(&id, true);
+    inst.project_path = project.to_string_lossy().into_owned();
+    crate::session::test_support::sandbox_needing_login(app_dir.path(), &mut inst);
+    crate::server::test_support::seed_instances_on_disk_for_test(
+        &inst.source_profile,
+        vec![inst.clone()],
+    );
+    let state = crate::server::test_support::build_native_test_app_state(vec![inst]).await;
+
+    let response = acp_prompt(
+        State(Arc::clone(&state)),
+        Path(id.clone()),
+        dashboard_headers(),
+        prompt_req("hello"),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(state
+        .session_service
+        .queued_prompts_snapshot(&id)
+        .await
+        .is_empty());
+    assert!(crate::process::worker_registry::stop_requested(&id));
 }
 
 /// A `before_start` hook that fails during the send's admission is its own error: the text
