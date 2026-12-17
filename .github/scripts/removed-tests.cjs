@@ -14,7 +14,7 @@ const MAX_NAMED = 150; // A comment holds 65,536 characters.
 const JS_TEST_FILE = /\.(?:test|spec)\.[cm]?[jt]sx?$/;
 const STRING = '\x01'; // Stands for string content in `code`.
 const OPENER = { ')': '(', ']': '[', '}': '{' };
-const RUST_TOKEN = /\/\/.*|\/\*[^]*?\*\/|[bc]?r(#*)"[^]*?"\1|"(?:\\[^]|[^"\\])*"|'(?:\\(?:u\{[^}]*\}|x..|.)|[^\\'])'/uy;
+const RUST_TOKEN = /\/\/.*|\/\*(?:\/\*[^]*?\*\/|[^])*?\*\/|[bc]?r(#*)"[^]*?"\1|"(?:\\[^]|[^"\\])*"|'(?:\\(?:u\{[^}]*\}|x..|.)|[^\\'])'/uy;
 const JS_TOKEN = /\/\/.*|\/\*[^]*?\*\/|"(?:\\[^]|[^"\\\n])*"|'(?:\\[^]|[^'\\\n])*'/y;
 const JS_REGEX = /\/(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\[\n])+\//y;
 const TYPES = '(?:<[^`]{0,400}?(?<!=)>)?\\s*'; // Type arguments, which may hold `=>`.
@@ -75,7 +75,7 @@ function rustTests({ code, pairs }) {
     if (!fn || !attributes.some((a) => /^#\[\s*(?:\w+::)*test\b/.test(a))) continue;
     const body = code.indexOf('{', i);
     found.push({ name: fn[1], from: m.index, to: pairs.get(body) ?? body,
-      off: attributes.filter((a) => /\bignore\b/.test(a)).length });
+      off: attributes.some((a) => /\bignore\b/.test(a)) });
   }
   return found;
 }
@@ -84,10 +84,10 @@ function jsTests({ src, code, pairs }) {
   const blocks = [];
   const skips = []; // `test.skip(condition)` turns off the block around it.
   const call = new RegExp('(?<![\\w.$])(x?)(it|test|base|describe|suite)((?:\\s*\\.\\s*(?:skip|only|todo|fixme|fails|concurrent'
-    + `|sequential|serial|parallel|each|skipIf|describe)\\b)*)\\s*${TYPES}(?=[(\`])`, 'g');
+    + `|sequential|serial|parallel|each|skipIf|runIf|describe)\\b)*)\\s*${TYPES}(?=[(\`])`, 'g');
   for (const m of code.matchAll(call)) {
     let start = m.index + m[0].length;
-    if (/each|skipIf/.test(m[3])) {
+    if (/each|skipIf|runIf/.test(m[3])) {
       start = (code[start] === '(' ? pairs.get(start) : code.indexOf('`', start + 1)) + 1;
       start += code.slice(start).search(/\S|$/);
     }
@@ -95,9 +95,10 @@ function jsTests({ src, code, pairs }) {
     let comma = start + 1;
     while (comma < to && code[comma] !== ',') comma = (pairs.get(comma) ?? comma) + 1;
     const title = src.slice(start + 1, comma).trim();
-    const off = Number(m[1] === 'x' || /skip|todo|fixme/.test(m[3]));
-    if (off && !/^["'`]/.test(title)) skips.push(m.index);
-    else if (title && (off || code.slice(comma + 1, to).trim())) {
+    const rest = code.slice(comma + 1, to).trim();
+    const off = m[1] === 'x' || /skip|todo|fixme/.test(m[3]) || /^\{[^}]*\b(?:skip|todo)\s*:(?!\s*false)/.test(rest);
+    if (off && !/^["'`]/.test(title) && /^(?:["'`]|$)/.test(rest)) skips.push(m.index);
+    else if (title && (off || rest)) {
       blocks.push({ name: title.replace(/^(["'`])([^]*)\1$/, '$2'), from: m.index, to, off, group: /describe|suite/.test(m[2] + m[3]) });
     }
   }
@@ -105,7 +106,7 @@ function jsTests({ src, code, pairs }) {
   const skipped = skips.map((i) => around(i).at(-1));
   return blocks.filter((b) => !b.group).map((b) => {
     const scope = [b, ...around(b.from)];
-    return { ...b, off: scope.reduce((n, s) => n + s.off, 0) + skipped.filter((s) => !s || scope.includes(s)).length };
+    return { ...b, off: scope.some((s) => s.off) || skipped.some((s) => !s || scope.includes(s)) };
   });
 }
 
@@ -143,7 +144,7 @@ function removedTests(files) {
   return old.map((t) => {
     const h = twins.get(t);
     if (!h) return { ...t, kind: 'deleted', anchor: `L${t.line}` };
-    return h.off > t.off && { ...h, kind: 'turned off', anchor: `R${h.line}` };
+    return h.off && !t.off && { ...h, kind: 'turned off', anchor: `R${h.line}` };
   }).filter(Boolean).sort((a, b) => a.kind.localeCompare(b.kind)); // Deleted first.
 }
 

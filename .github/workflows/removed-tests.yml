@@ -6,17 +6,20 @@ name: Removed tests
 
 on:
   pull_request_target: # zizmor: ignore[dangerous-triggers]
-    types: [opened, reopened, synchronize]
+    types: [opened, reopened, synchronize, edited]
 
 permissions: {}
 
+# An edit counts only if it changes the base branch. Any other one gets a group
+# of its own, so that it can't cancel the run of a push.
 concurrency:
-  group: removed-tests-${{ github.event.pull_request.number }}
+  group: removed-tests-${{ github.event.action == 'edited' && !github.event.changes.base && github.run_id || github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
   comment:
     name: Removed tests
+    if: github.event.action != 'edited' || github.event.changes.base
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

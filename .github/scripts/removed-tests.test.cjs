@@ -20,6 +20,7 @@ test('rust', () => {
     ['ignored', [file('src/a.rs', rust(), rust('a', body, '#[ignore = "flaky"]\n'))], ['turned off a R2']],
     ['ignored before', [file('src/a.rs', rust('a', body, '#[ignore]\n'), rust('a', body, '#[ignore = "x"]\n'))], []],
     ['commented out', [file('src/a.rs', rust(), `/* ${rust()} */`)], ['deleted a L2']],
+    ['nested comments', [file('src/a.rs', rust(), `/* /* note */ ${rust()} */`)], ['deleted a L2']],
   ]) assert.deepEqual(list(...files), expected, name);
 });
 
@@ -35,6 +36,11 @@ test('vitest and playwright', () => {
     ['describe.skip', `describe("d", () => {\n${base}});`, `describe.skip("d", () => {\n${base}});`, ["turned off it's R2"]],
     ['skip inside', page, page.replace('{\n', '{\n  test.skip(isCI, "slow");\n'), ['turned off a R1']],
     ['skip for the file', page, `test.skip(({ isMobile }) => isMobile, "no");\n${page}`, ['turned off a R2']],
+    ['off before', page.replace('(', '.skip('), `describe.skip("d", () => {\n${page.replace('(', '.skip(')}});`, []],
+    ['runIf', page, page.replace('(', '.runIf(f(1))('), []],
+    ['skip option', page, page.replace('async', '{ skip: true }, async'), ['turned off a R1']],
+    ['other options', page, page.replace('async', '{ skip: false, tag: "skip: x" }, async'), []],
+    ['variable title', base + page.replace('"a"', 'title'), base + page.replace('("a"', '.skip(title'), ['turned off title R5']],
     ['skip removed', base.replace('it(', 'it.skip('), base, []],
   ]) assert.deepEqual(list(file('web/a.test.tsx', before, after)), expected, name);
   assert.deepEqual(list(file('web/a.ts', base, '')), [], 'not a test file');
