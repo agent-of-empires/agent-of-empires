@@ -1741,6 +1741,14 @@ fn validate_agent_sandbox_mounts(
                 .all(|file| mount.copy_files.contains(file)),
             format!("{at}.preserve_files must be a subset of copy_files"),
         );
+        check(
+            mount.follow_imports_in.iter().all(|file| {
+                mount.copy_files.contains(file) && !mount.preserve_files.contains(file)
+            }),
+            format!(
+                "{at}.follow_imports_in entries must be in copy_files and not in preserve_files"
+            ),
+        );
         for (k, seed) in mount.home_seed_files.iter().enumerate() {
             check(
                 seed.name == seed.seed.file_name()

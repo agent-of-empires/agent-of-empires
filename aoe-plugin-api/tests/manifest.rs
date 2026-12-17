@@ -1940,6 +1940,14 @@ fn sandbox_mounts_are_plain_paths_and_named_seeds_from_api_53() {
         ),
         ("copy_files = [\".credentia\u{17f}.json\"]\n", "must be ASCII"),
         (
+            "copy_files = [\"a\"]\nfollow_imports_in = [\"b\"]\n",
+            "follow_imports_in entries must be in copy_files and not in preserve_files",
+        ),
+        (
+            "copy_files = [\"a\"]\npreserve_files = [\"a\"]\nfollow_imports_in = [\"a\"]\n",
+            "follow_imports_in entries must be in copy_files and not in preserve_files",
+        ),
+        (
             "host_process_markers = [\"a/.in_use\"]\n",
             "host_process_markers entries must be a single file name",
         ),

@@ -207,7 +207,8 @@ fn declares_bundled_mounts(entry: &Declaration) -> bool {
 /// The rows `entry` declares, each merged onto the fallback row it pins to.
 /// Every row must keep the directories of a row the bundled fallback declares
 /// (core rows never qualify), so stores never move, use plain relative paths,
-/// and leave out the credential and home seed files core owns; otherwise `None`.
+/// and leave out the credential and home seed files core owns, and follow
+/// imports only in copied files that are not preserved; otherwise `None`.
 fn pinned_declared_rows(entry: &Declaration) -> Option<Vec<AgentConfigMount>> {
     let rows = agent_config_mounts();
     let plain = |path: &String| {
@@ -236,7 +237,12 @@ fn pinned_declared_rows(entry: &Declaration) -> Option<Vec<AgentConfigMount>> {
             &row.host_process_markers,
             &row.follow_imports_in,
         ];
-        if !lists.iter().all(|list| list.iter().all(plain)) {
+        if !lists.iter().all(|list| list.iter().all(plain))
+            || !row
+                .follow_imports_in
+                .iter()
+                .all(|file| row.copy_files.contains(file) && !row.preserve_files.contains(file))
+        {
             return None;
         }
         let owned_name = |name: &str| {
@@ -298,7 +304,7 @@ fn launch_config_mounts(
     };
     let Some(mut declared_rows) = pinned_declared_rows(entry) else {
         tracing::warn!(target: "plugin.agents", tool = %entry.tool,
-            "a takeover's sandbox mount must keep a fallback row's directories, use plain ASCII relative paths and not name a credential or home seed file; ignoring its sandbox_mounts");
+            "a takeover's sandbox mount must keep a fallback row's directories, use plain ASCII relative paths, not name a credential or home seed file and follow imports only in refreshed copy files; ignoring its sandbox_mounts");
         return rows.into();
     };
     let mut merged = Vec::with_capacity(rows.len());
@@ -7692,7 +7698,12 @@ sandbox = "pane_scoped"
     /// that the host later copies, so such declarations are ignored.
     #[test]
     fn a_takeover_ignores_non_ascii_names_and_unrefreshed_import_files() {
-        for (copy, preserve, follow, applies) in [(".credentia\u{17f}.json", "", "", false)] {
+        for (copy, preserve, follow, applies) in [
+            (".credentia\u{17f}.json", "", "", false),
+            ("settings.json", "", "settings.json", true),
+            ("settings.json", "settings.json", "settings.json", false),
+            ("settings.json", "", "other.md", false),
+        ] {
             let mut manifest =
                 aoe_plugin_api::PluginManifest::from_toml_str(&claude_takeover(53, ".claude", ""))
                     .unwrap();
