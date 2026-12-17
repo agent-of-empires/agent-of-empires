@@ -291,6 +291,8 @@ pub struct Subscription {
 pub struct SubscriptionStore {
     path: PathBuf,
     subs: RwLock<HashMap<String, Subscription>>,
+    /// Serializes persistence so a later snapshot cannot be overwritten by an older write.
+    persist_lock: tokio::sync::Mutex<()>,
     /// Latest send result per endpoint. In memory only: it is diagnostic, and a restart
     /// resets it to "unknown" rather than writing the store file on every push.
     delivery: std::sync::Mutex<HashMap<String, DeliveryRecord>>,
@@ -315,6 +317,7 @@ impl SubscriptionStore {
         Self {
             path,
             subs: RwLock::new(subs),
+            persist_lock: Default::default(),
             delivery: Default::default(),
         }
     }
@@ -473,6 +476,7 @@ impl SubscriptionStore {
     }
 
     async fn persist(&self) -> anyhow::Result<()> {
+        let _serialized = self.persist_lock.lock().await;
         let all: Vec<Subscription> = self.subs.read().await.values().cloned().collect();
         let body = serde_json::to_string_pretty(&all)?;
         let tmp = self.path.with_extension("json.tmp");
@@ -1402,7 +1406,7 @@ pub async fn get_status(
     let owner = auth.map(|a| a.0 .0);
     if let (Some(endpoint), Some(owner), Some(secret)) = (
         query.endpoint.as_deref().filter(|e| !e.is_empty()),
-        owner,
+        owner.filter(|_| !state.read_only),
         headers
             .get("x-aoe-device-binding")
             .and_then(|value| value.to_str().ok()),
