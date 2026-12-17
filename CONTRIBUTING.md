@@ -71,7 +71,7 @@ Open the PR against `main` and complete the template. Include:
 A change people can see in the dashboard or the TUI needs a screenshot or a short
 video of it in the PR description before it merges. The
 [record-pr-demo skill](.claude/skills/record-pr-demo/SKILL.md) shows how to
-record either one.
+make one for either.
 
 AI agents propose; humans approve scope and implementation, review changes, and
 decide issue disposition or merge. You remain responsible for AI-assisted work:
