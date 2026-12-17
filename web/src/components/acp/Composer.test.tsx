@@ -575,6 +575,19 @@ describe("draft persistence", () => {
     expect(stored("sess-a")).toBe("typed then switched");
   });
 
+  // An empty composer used to save "" on leave, which removes the key, so another tab's draft was lost.
+  it.each([
+    ["the page is hidden", false],
+    ["the composer unmounts", true],
+  ])("keeps another tab's saved draft when %s with nothing typed here", async (_label, unmountIt) => {
+    const { unmount } = await mountSession("sess-other-tab");
+    advance(250);
+    window.localStorage.setItem("acp:draft:sess-other-tab", "theirs");
+    if (unmountIt) unmount();
+    else fireEvent(window, new Event("pagehide"));
+    expect(stored("sess-other-tab")).toBe("theirs");
+  });
+
   it("restores the original draft after leaving a recalled edit during Clear", async () => {
     const sessionId = "sess-clear-recall";
     const { textarea, rerender, unmount } = mount({

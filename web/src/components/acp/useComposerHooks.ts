@@ -77,8 +77,19 @@ export function useDraftPersistence(
   taRef: TextareaRef,
   onLeave: () => void,
 ) {
+  // The draft this tab last loaded or saved. Storage is shared by every tab, so a save whose text hasn't changed since
+  // then is skipped while storage holds another tab's newer draft; an edit here, emptying included, still saves.
+  const lastSaved = useRef<string | null>(null);
+  const save = useCallback(() => {
+    const text = readDraftText();
+    if (text === lastSaved.current && getDraft(sessionId) !== text) return;
+    setDraft(sessionId, text);
+    lastSaved.current = text;
+  }, [sessionId, readDraftText]);
+
   useEffect(() => {
     const saved = getDraft(sessionId);
+    lastSaved.current = saved;
     if (saved && client.getState().text === "") {
       client.setText(saved);
       requestAnimationFrame(() => {
@@ -86,7 +97,7 @@ export function useDraftPersistence(
       });
     }
     const flush = () => {
-      setDraft(sessionId, readDraftText());
+      save();
       onLeave();
     };
     // iOS Safari fires pagehide only on real unload, not on app switch.
@@ -102,13 +113,13 @@ export function useDraftPersistence(
       document.removeEventListener("visibilitychange", onHidden);
       flush();
     };
-  }, [client, sessionId, readDraftText, taRef, onLeave]);
+  }, [client, sessionId, taRef, onLeave, save]);
 
   // Read at fire time so a write scheduled before a send persists the cleared text.
   useEffect(() => {
-    const writeTimer = window.setTimeout(() => setDraft(sessionId, readDraftText()), 250);
+    const writeTimer = window.setTimeout(save, 250);
     return () => window.clearTimeout(writeTimer);
-  }, [composerText, sessionId, readDraftText]);
+  }, [composerText, save]);
 }
 
 /** Touch-primary with no precise pointer. An iPad with a trackpad counts as desktop
