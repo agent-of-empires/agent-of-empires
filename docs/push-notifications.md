@@ -10,6 +10,12 @@ Two more, **approval** and **question** ([AskUserQuestion](structured-view/contr
 
 Status notifications are suppressed while you are already looking at aoe: a focused dashboard tab shows an in-app toast instead of an OS notification (on that device; Safari and iPhone always get the OS notification, because WebKit revokes a subscription whose pushes show nothing). A tab [showing one session](guides/web/dashboard.md#showing-one-session) only does this for its own session: notifications about other sessions still reach the OS, and tapping one never takes that tab away from its session. Keyboard, paste, or mouse input in a TUI suppresses pushes for 30 seconds across every device. An unattended TUI does not silence your phone, and background polling does not count as foregrounded. An approval or question answered on another device stays in Notification Center on an iPhone or in Safari, since retracting it would be a push that shows nothing; other browsers retract it. Each request carries its own tag, so on those platforms every answered request can leave its own entry behind.
 
+### Plugins
+
+A plugin with the `notifications` capability can send notifications too, for example when it has a question for you. The title starts with the plugin's name. Tapping one opens the page it is about, and a newer one about the same thing replaces it. They follow the same rule as status notifications while you are using aoe, and a plugin is limited to 10 in 10 minutes.
+
+To silence one plugin, turn it off under Settings, Notifications, *Notifications from plugins*. This applies at once, and the plugin's messages in the dashboard still show. In the TUI and the config file the setting is the list of silenced plugin ids, `web.notify_muted_plugins`. Nothing is sent in read-only or CityHall mode.
+
 ## A stable HTTPS origin first
 
 Push requires HTTPS, and an installed PWA is bound to the exact origin it was installed from: if the origin changes you must delete and reinstall it. Plain `aoe serve --remote` falls back to a Cloudflare quick tunnel whose URL rotates on every restart, so install from a Tailscale Funnel or a named Cloudflare tunnel instead. See [Remote access](guides/web-dashboard.md#remote-access) for the setup; aoe prints a notice whenever it falls back to a quick tunnel.
