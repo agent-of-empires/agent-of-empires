@@ -823,6 +823,7 @@ impl Instance {
 
 #[cfg(test)]
 mod tests {
+    use super::PollerStart;
     use crate::session::instance::test_helpers::*;
     use crate::session::{Instance, Status};
 

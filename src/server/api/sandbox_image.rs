@@ -313,6 +313,15 @@ pub(crate) fn invalidate_status(runtime: &ContainerRuntime, image: &str) {
         .invalidate(&runtime_key(runtime, image));
 }
 
+/// How many times `image`'s cached status has been invalidated.
+#[cfg(test)]
+pub(crate) fn status_generation_for_test(runtime: &ContainerRuntime, image: &str) -> u64 {
+    STATUS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .generation(&runtime_key(runtime, image))
+}
+
 #[derive(Deserialize)]
 pub struct ImageStatusQuery {
     image: Option<String>,

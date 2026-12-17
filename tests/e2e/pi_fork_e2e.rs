@@ -1,14 +1,11 @@
-//! Native Pi fork dispatch, child identity persistence, and fail-closed launches.
+//! Pi fork launches that must be refused.
 
 use std::path::PathBuf;
-use std::time::Duration;
 
 use serde_json::json;
 use serial_test::parallel;
 
-use crate::harness::{
-    require_tmux, session_by_title, wait_until, write_executable, TuiTestHarness,
-};
+use crate::harness::{require_tmux, session_by_title, write_executable, TuiTestHarness};
 
 const PARENT_ID: &str = "11111111-2222-4333-8444-555555555555";
 
@@ -87,31 +84,6 @@ exec sleep 600
         transcript.to_str().unwrap(),
     ]);
     transcript
-}
-
-fn launches(h: &TuiTestHarness, count: usize) -> Vec<Vec<String>> {
-    wait_until(Duration::from_secs(20), Duration::from_millis(50), || {
-        let launches: Vec<Vec<String>> = std::fs::read_dir(h.home_path().join("pi-launches"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "argv"))
-            .map(|entry| {
-                std::fs::read_to_string(entry.path())
-                    .unwrap()
-                    .lines()
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .collect();
-        if launches.len() == count {
-            Ok(launches)
-        } else {
-            Err(format!(
-                "expected {count} complete Pi launches, got {launches:?}"
-            ))
-        }
-    })
 }
 
 #[test]
