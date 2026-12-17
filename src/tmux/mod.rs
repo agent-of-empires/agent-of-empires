@@ -1890,52 +1890,6 @@ pub fn test_inject_session_into_cache(name: &str) {
     }
 }
 
-/// Test-only: publish a pane snapshot carrying a window size for `name`, so
-/// the render-side observed-size invalidation can be exercised without a
-/// real tmux server. Observed "now", the common case.
-#[cfg(test)]
-pub fn test_inject_pane_window_size(name: &str, size: (u16, u16)) {
-    test_inject_pane_window_size_at(name, size, Instant::now());
-}
-
-/// Test-only: like [`test_inject_pane_window_size`], but with an explicit
-/// observation time. Routes through [`publish_pane_meta_cache`], the real
-/// publication path, so a regression that re-stamped `cache.time` at publish
-/// instead of observation is caught by the tests using this.
-#[cfg(test)]
-pub fn test_inject_pane_window_size_at(name: &str, size: (u16, u16), taken_at: Instant) {
-    let map = {
-        let Ok(cache) = PANE_META_CACHE.read() else {
-            return;
-        };
-        let mut map = cache.data.as_deref().cloned().unwrap_or_default();
-        map.insert(
-            name.to_string(),
-            PaneMetadata {
-                server: None,
-                session_id: "$42".into(),
-                pane_id: "%42".into(),
-                session_kind: None,
-                tool_owner: ToolPaneOwner::Unmarked,
-                pane_dead: false,
-                pane_current_command: None,
-                pane_start_command_is_protected: false,
-                pane_pid: None,
-                first_window: true,
-                pane_title: None,
-                window_activity: None,
-                window_size: Some(size),
-            },
-        );
-        map
-    };
-    publish_pane_meta_cache(
-        next_refresh_id(&PANE_META_REFRESH_ID),
-        Some(std::sync::Arc::new(map)),
-        taken_at,
-    );
-}
-
 /// Test-only instrumentation at the process's single tmux entry point.
 ///
 /// `tmux_command()` records one hit per invocation on the *current* thread

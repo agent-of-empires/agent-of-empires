@@ -2196,23 +2196,6 @@ impl LiveCaptureWorker {
     ) -> bool {
         self.target.generation == generation && self.target.key() == target
     }
-    #[cfg(test)]
-    pub(in crate::tui) fn inject_stale_generation_frame_for_test(
-        &self,
-        budget: usize,
-        content: &str,
-    ) {
-        let generation = self.current_generation_for_test();
-        if let Ok(mut latest) = self.latest.lock() {
-            *latest = Some(CaptureFrame {
-                generation: generation.wrapping_sub(1),
-                target: self.target.key().to_owned(),
-                budget,
-                content: content.to_string(),
-                cursor: None,
-            });
-        }
-    }
 
     /// Take the newest OSC 52 clipboard write the displayed pane's agent has
     /// emitted since the last call, if any.
@@ -2226,24 +2209,6 @@ impl LiveCaptureWorker {
     #[cfg(test)]
     pub(in crate::tui) fn current_generation_for_test(&self) -> u64 {
         self.target.generation
-    }
-
-    #[cfg(test)]
-    pub(in crate::tui) fn inject_frame_with_cursor_for_test(
-        &self,
-        budget: usize,
-        content: &str,
-        cursor: Option<crate::tmux::PaneCursor>,
-    ) {
-        if let Ok(mut latest) = self.latest.lock() {
-            *latest = Some(CaptureFrame {
-                generation: self.current_generation_for_test(),
-                target: self.target.key().to_owned(),
-                budget,
-                content: content.to_string(),
-                cursor,
-            });
-        }
     }
 }
 
