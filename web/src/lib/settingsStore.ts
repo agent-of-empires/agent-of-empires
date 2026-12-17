@@ -89,8 +89,10 @@ interface Entry {
   loadSeq: number;
 }
 
+type Switches = Map<string, boolean>;
+
 /** Plugins switched in this window whose save is not settled: id to whether it is now muted. */
-const switched = new Map<string, boolean>();
+const switched: Switches = new Map();
 
 function noteSwitches(before: unknown, after: unknown) {
   const was = (before as string[] | undefined) ?? [];
@@ -99,17 +101,25 @@ function noteSwitches(before: unknown, after: unknown) {
   for (const id of now) if (!was.includes(id)) switched.set(id, true);
 }
 
-/** Another window may have saved the list since this one loaded it, so put only this window's switches into it. */
-async function sendSwitches(profile: string, section: string, field: string, send: Send): Promise<SaveOutcome> {
+function withSwitches(list: unknown, switches: Switches): string[] {
+  const ids = new Set((list as string[] | undefined) ?? []);
+  for (const [id, muted] of switches) ids[muted ? "add" : "delete"](id);
+  return [...ids];
+}
+
+/**
+ * Another window may have saved the list since this one loaded it, so put only this window's switches into it.
+ * `switches` are those unsettled at the edit: a save that settles meanwhile must not take one out of this send.
+ */
+async function sendSwitches(profile: string, switches: Switches, send: Send, superseded: () => boolean) {
   const settings = await fetchSettings(profile);
+  if (superseded()) return "committed";
   if (!settings) return "uncertain";
-  const sent = [...switched];
-  const saved = ((readField(settings, section, field) as string[] | undefined) ?? []).filter((id) => !switched.has(id));
-  const outcome = await send([...saved, ...sent.filter(([, muted]) => muted).map(([id]) => id)]);
+  const outcome = await send(withSwitches(readField(settings, "web", "notify_muted_plugins"), switches));
   // Show what the other window saved.
   entry(profile).needsReconcile = true;
   if (outcome !== "uncertain") {
-    for (const [id, muted] of sent) if (switched.get(id) === muted) switched.delete(id);
+    for (const [id, muted] of switches) if (switched.get(id) === muted) switched.delete(id);
   }
   return outcome;
 }
@@ -204,15 +214,18 @@ function settle(e: Entry, fetched: Settings): { settings: Settings; resend: Unco
   const resend: Unconfirmed[] = [];
   const unresolved: string[] = [];
   for (const [key, u] of e.unconfirmed) {
-    if (same(readField(fetched, u.section, u.field), u.value)) {
+    const saved = readField(fetched, u.section, u.field);
+    const list = isMutedPlugins(u.section, u.field);
+    const value = list ? withSwitches(saved, switched) : u.value;
+    if (same(saved, value)) {
       e.unconfirmed.delete(key);
-      if (isMutedPlugins(u.section, u.field)) switched.clear();
+      if (list) switched.clear();
       u.onConfirmed?.();
       continue;
     }
-    settings = writeField(settings, u.section, u.field, u.value);
+    settings = writeField(settings, u.section, u.field, value);
     if (u.attempts >= MAX_ATTEMPTS) unresolved.push(`${u.section}.${u.field}`);
-    else resend.push(u);
+    else resend.push({ ...u, value });
   }
   e.needsReconcile = e.unconfirmed.size > 0;
   return { settings, resend, unresolved };
@@ -293,12 +306,14 @@ export async function saveField(
   });
   const list = isMutedPlugins(section, field);
   if (list) noteSwitches(base && readField(base, section, field), value);
+  const switches = new Map(switched);
   const settleMirror = mirrorGlobalField(e, section, field, value);
   const mirrorGen = e.mirrorGen.get(key);
-  // A newer global edit mirrored in while this send waited its turn owns the field now.
+  // A newer global edit mirrored in while this send waited owns the field now.
+  const superseded = () => e.mirrorGen.get(key) !== mirrorGen;
   const request = e.tail.then((): Promise<SaveOutcome> | SaveOutcome => {
-    if (e.mirrorGen.get(key) !== mirrorGen) return "committed";
-    return list ? sendSwitches(profile, section, field, send) : send(value);
+    if (superseded()) return "committed";
+    return list ? sendSwitches(profile, switches, send, superseded) : send(value);
   });
   e.tail = request.catch(() => undefined);
   const outcome = await request.catch((): SaveOutcome => "uncertain");
