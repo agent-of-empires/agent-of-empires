@@ -813,6 +813,8 @@ Only a **pane** session accepts an append. A worker's runtime records its own tr
 
 Only the plugin that provides the session's agent may append: the one whose `[[agent_integrations]]` entry supplies the row's tool. A `custom_agents` entry launches another program and owns nothing; an `agent_command_override` wraps the plugin's program and keeps ownership. Another holder of `session.transcript.provide` is refused with `plugin_not_declaring`, so no plugin can take the turn id the integrating plugin's own turn would use.
 
+The append needs both the `session.transcript.provide` grant and ownership by the plugin whose `[[agent_integrations]]` entry supplies the session's tool. A plugin without the matching entry is refused with `plugin_not_declaring` and writes no turn. The Daemon's surface document reports `structured.transcript: plugin` when that owning plugin holds the grant and the session's configuration leaves the tool to the plugin rather than launching a `custom_agents` command under it. An `agent_command_override` still counts as the plugin's program, wrapped. The report does not follow the pane's live status: a stopped or archived pane keeps the turns it recorded, so the document keeps naming its source.
+
 **Request.** `{ session_id, turn_id, entries }`.
 
 | Field | Meaning |
