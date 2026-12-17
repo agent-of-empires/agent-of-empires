@@ -206,8 +206,8 @@ fn declares_bundled_mounts(entry: &Declaration) -> bool {
 
 /// The rows `entry` declares, each merged onto the fallback row it pins to.
 /// Every row must keep the directories of a row the bundled fallback declares
-/// (core rows never qualify), so stores never move, and use plain relative
-/// paths; otherwise `None`.
+/// (core rows never qualify), so stores never move, use plain relative paths,
+/// and leave out the credential and home seed files core owns; otherwise `None`.
 fn pinned_declared_rows(entry: &Declaration) -> Option<Vec<AgentConfigMount>> {
     let rows = agent_config_mounts();
     let plain = |path: &String| {
@@ -236,6 +236,31 @@ fn pinned_declared_rows(entry: &Declaration) -> Option<Vec<AgentConfigMount>> {
             &row.follow_imports_in,
         ];
         if !lists.iter().all(|list| list.iter().all(plain)) {
+            return None;
+        }
+        let owned_name = |name: &str| {
+            pinned.shared_credential_files.contains(&name)
+                || pinned
+                    .keychain_credential
+                    .is_some_and(|(_, file)| file == name)
+                || pinned
+                    .credential_pairs
+                    .iter()
+                    .any(|(a, b)| *a == name || *b == name)
+                || pinned.sqlite_seed_files.contains(&name)
+                || pinned.home_seed_files.iter().any(|(file, _)| *file == name)
+        };
+        let names_owned = [&row.copy_files, &row.copy_dirs, &row.preserve_files]
+            .into_iter()
+            .flatten()
+            .any(|entry| {
+                let path = Path::new(entry);
+                [path.components().next(), path.components().next_back()]
+                    .into_iter()
+                    .flatten()
+                    .any(|part| owned_name(&part.as_os_str().to_string_lossy()))
+            });
+        if names_owned {
             return None;
         }
         let mut mount = declared_mount(pinned.tool_name, row);
@@ -276,7 +301,7 @@ fn launch_config_mounts(
     };
     let Some(mut declared_rows) = pinned_declared_rows(entry) else {
         tracing::warn!(target: "plugin.agents", tool = %entry.tool,
-            "a takeover's sandbox mount must keep a fallback row's directories and plain relative paths; ignoring its sandbox_mounts");
+            "a takeover's sandbox mount must keep a fallback row's directories, use plain relative paths and not name a credential or home seed file; ignoring its sandbox_mounts");
         return rows.into();
     };
     let mut merged = Vec::with_capacity(rows.len());
@@ -7634,6 +7659,33 @@ sandbox = "pane_scoped"
             assert_eq!(claude[0].copy_files.len() == 1, replaced, "{host_dir}");
             assert!(claude[0].login.is_some(), "{host_dir}");
             assert_eq!(mounts.len(), agent_config_mounts().len());
+        }
+    }
+
+    /// A copy list naming a credential or home seed file would bypass the locked
+    /// credential flow and the onboarding seed, so the whole declaration is ignored.
+    #[test]
+    fn a_takeover_copy_list_cannot_name_a_credential_or_home_seed_file() {
+        for (name, applies) in [
+            (".claude.json", false),
+            (".credentials.json", false),
+            ("sub/.credentials.json", false),
+            ("hooks", true),
+        ] {
+            let manifest = aoe_plugin_api::PluginManifest::from_toml_str(
+                &claude_takeover(53, ".claude", "")
+                    .replace("[\"settings.json\"]", &format!("[\"{name}\"]")),
+            )
+            .unwrap();
+            let entry = manifest.agent_integrations.first().unwrap();
+            assert_eq!(sandbox_mounts_apply(entry), applies, "{name}");
+            let rows = launch_config_mounts(Some(entry));
+            let claude = rows.iter().find(|m| m.tool_name == "claude").unwrap();
+            assert_eq!(
+                claude.copy_files.contains(&name.to_owned()),
+                applies,
+                "{name}"
+            );
         }
     }
 
