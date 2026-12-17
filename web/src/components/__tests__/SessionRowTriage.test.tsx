@@ -35,15 +35,10 @@ describe("SessionRow subagents", () => {
     }));
     renderRow(ws({ subagents, subagents_total: 6 }));
     const rows = screen.getAllByTestId("sidebar-subagent-row");
-    expect(rows.map((r) => r.textContent)).toEqual([
-      "●Child 1, running",
-      "●Child 2, running",
-      "●Child 3, running",
-      "●Child 4, running",
-      "!Child 5, requires action",
-    ]);
+    expect(rows.map((r) => r.textContent)).toEqual(["●Child 1", "●Child 2", "●Child 3", "●Child 4", "!Child 5"]);
     expect(screen.getByText("+1 more")).not.toBeNull();
     expect(rows.every((r) => r.closest("a")?.getAttribute("data-testid") === "sidebar-session-row")).toBe(true);
+    expect(screen.getByTestId("sidebar-subagent-rows").getAttribute("aria-hidden")).toBe("true");
   });
 });
 

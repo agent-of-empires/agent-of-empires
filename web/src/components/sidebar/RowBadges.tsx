@@ -285,27 +285,25 @@ function PlanProgressMini({ summary }: { summary: NonNullable<SessionResponse["p
   );
 }
 
-/** The newest working subagents as display-only rows; the Session row stays the only control. */
+/** The newest working subagents as display-only rows; the Session row stays the only control.
+ *  Hidden from the accessibility tree, since they sit inside the Session link and would join its name. */
 function SubagentRows({ subagents, total }: { subagents: SubagentSummary[]; total: number }) {
   const hidden = Math.max(0, total - subagents.length);
   return (
-    <div className="mt-0.5 ml-3 border-l border-surface-700/50 pl-2" data-testid="sidebar-subagent-rows">
+    <div
+      aria-hidden="true"
+      className="mt-0.5 ml-3 border-l border-surface-700/50 pl-2 text-meta text-text-secondary"
+      data-testid="sidebar-subagent-rows"
+    >
       {subagents.map((child) => (
-        <span
-          key={child.id}
-          data-testid="sidebar-subagent-row"
-          className="flex items-center gap-1.5 text-[10px] md:text-meta text-text-secondary"
-        >
-          <span aria-hidden="true" className="shrink-0 font-mono">
-            {child.state === "requires_action" ? "!" : "●"}
-          </span>
+        <span key={child.id} data-testid="sidebar-subagent-row" className="flex items-center gap-1.5">
+          <span className="shrink-0 font-mono">{child.state === "requires_action" ? "!" : "●"}</span>
           <span className="truncate" title={child.title}>
             {child.title}
           </span>
-          <span className="sr-only">, {child.state.replace("_", " ")}</span>
         </span>
       ))}
-      {hidden > 0 && <span className="block text-[10px] md:text-meta text-text-dim">+{hidden} more</span>}
+      {hidden > 0 && <span className="block">+{hidden} more</span>}
     </div>
   );
 }
