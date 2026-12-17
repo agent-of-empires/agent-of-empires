@@ -3053,8 +3053,11 @@ mod tests {
             ),
         ];
         for (json, want_text, want_submit, want_payload) in cases {
-            let Ok(LiveClientMessage::Paste { text, submit }) =
-                serde_json::from_str::<LiveClientMessage>(json)
+            let Ok(LiveClientMessage::Paste {
+                text,
+                submit,
+                request_id: None,
+            }) = serde_json::from_str::<LiveClientMessage>(json)
             else {
                 panic!("{json} did not parse as paste");
             };

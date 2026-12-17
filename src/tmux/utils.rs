@@ -4,7 +4,7 @@ use super::tmux_no_server_running;
 use crate::session::config::{
     resolve_tmux_setting, tmux_setting_writes, Config, TmuxOptionWrite, TmuxSetting,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use std::sync::OnceLock;
 
 pub(crate) const PANE_ENV_FILE_PREFIX: &str = "aoe-pane-env-";
