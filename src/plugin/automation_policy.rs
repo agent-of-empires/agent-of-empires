@@ -522,6 +522,53 @@ mod tests {
     }
 
     #[test]
+    fn only_a_featured_takeover_executes_its_declared_reset_and_yolo_mode() {
+        use crate::acp::agent_profiles::{client_profile, resolve_session};
+        use crate::plugin::registry::ValidationState::{Dev, Featured};
+        let dir = tempfile::tempdir().unwrap();
+        let profile = "[agent_integrations.profile]\n\
+                       clear_aliases = [\"/reset\"]\nyolo_mode_id = \"plugin-yolo\"\n";
+        let plain = crate::session::config::SessionConfig::default();
+        let own_command = crate::session::config::SessionConfig {
+            agent_acp_cmd: [("claude".to_string(), "my-claude --acp".to_string())].into(),
+            ..Default::default()
+        };
+        // validation, session, clear alias, YOLO mode id
+        let cases = [
+            (Featured, &plain, "/reset", "plugin-yolo"),
+            (Dev, &plain, "/clear", "bypassPermissions"),
+            // The user's adapter runs instead of the featured one.
+            (Featured, &own_command, "/clear", "bypassPermissions"),
+        ];
+        for (validation, session, clear, yolo) in cases {
+            let plugin = acp_plugin("aoe.takeover", "claude", "claude", profile, dir.path());
+            let plugins =
+                std::sync::Arc::new(crate::plugin::PluginRegistry::from_test_plugins(vec![
+                    with_validation(plugin, validation),
+                ]));
+            let agents = crate::acp::AgentRegistry::with_snapshot(&plugins);
+            let execution = resolve_session(&agents, session, "claude").execution;
+            assert_eq!(execution.clear_aliases, [clear], "{validation:?}");
+            assert!(execution.drives_reset(clear), "{validation:?}");
+            assert_eq!(execution.compact_aliases, ["/compact"], "{validation:?}");
+            assert_eq!(
+                execution.yolo_mode_id.as_deref(),
+                Some(yolo),
+                "{validation:?}"
+            );
+            let client = client_profile(plugins, &agents, "claude", session);
+            assert_eq!(client.execution, execution, "{validation:?}");
+            for mode in [yolo, "bypassPermissions"] {
+                assert_eq!(
+                    classify_mode("claude", Some(mode), None, &agents, session, "claude"),
+                    ModeDecision::Class(ApprovalClass::Unattended),
+                    "{validation:?} {mode}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn declared_modes_are_ignored_when_the_effective_adapter_is_not_the_plugins() {
         use ApprovalClass::*;
         use ModeDecision::*;
