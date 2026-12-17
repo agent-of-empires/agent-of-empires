@@ -285,9 +285,7 @@ function PlanProgressMini({ summary }: { summary: NonNullable<SessionResponse["p
   );
 }
 
-const SUBAGENT_GLYPH = { running: "●", requires_action: "!", idle: "○", unknown: "·" } as const;
-
-/** The newest subagents as display-only rows; the Session row stays the only control. */
+/** The newest working subagents as display-only rows; the Session row stays the only control. */
 function SubagentRows({ subagents, total }: { subagents: SubagentSummary[]; total: number }) {
   const hidden = Math.max(0, total - subagents.length);
   return (
@@ -299,7 +297,7 @@ function SubagentRows({ subagents, total }: { subagents: SubagentSummary[]; tota
           className="flex items-center gap-1.5 text-[10px] md:text-meta text-text-secondary"
         >
           <span aria-hidden="true" className="shrink-0 font-mono">
-            {SUBAGENT_GLYPH[child.state] ?? SUBAGENT_GLYPH.unknown}
+            {child.state === "requires_action" ? "!" : "●"}
           </span>
           <span className="truncate" title={child.title}>
             {child.title}
@@ -307,7 +305,7 @@ function SubagentRows({ subagents, total }: { subagents: SubagentSummary[]; tota
           <span className="sr-only">, {child.state.replace("_", " ")}</span>
         </span>
       ))}
-      {hidden > 0 && <span className="block text-[10px] md:text-meta text-text-dim">+{hidden} earlier</span>}
+      {hidden > 0 && <span className="block text-[10px] md:text-meta text-text-dim">+{hidden} more</span>}
     </div>
   );
 }

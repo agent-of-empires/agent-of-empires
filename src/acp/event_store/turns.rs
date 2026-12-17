@@ -159,47 +159,31 @@ const OPEN_SUBAGENTS_SQL: &str = "SELECT latest.event_json
            IN ('running', 'requires_action')
      ORDER BY latest.seq ASC";
 
-/// The newest five subagents' latest snapshots, ordered by first announcement
-/// (oldest first), after the last `AgentSwitched`. A subagent's own children
-/// (their parent is a subagent of the session) are left out.
-const LATEST_SUBAGENTS_SQL: &str = "SELECT event_json FROM (
-       SELECT e.event_json AS event_json, g.first AS first
-       FROM (SELECT MIN(seq) AS first, MAX(seq) AS last
-             FROM acp_events
-             WHERE session_id = ?1
-               AND discriminant = 'SubagentUpdated'
-               AND seq > COALESCE((SELECT MAX(seq) FROM acp_events
-                                   WHERE session_id = ?1
-                                     AND discriminant = 'AgentSwitched'), 0)
-               AND json_extract(event_json, '$.SubagentUpdated.subagent.parent_session_id')
-                   NOT IN (SELECT json_extract(event_json, '$.SubagentUpdated.subagent.session_id')
-                           FROM acp_events
-                           WHERE session_id = ?1 AND discriminant = 'SubagentUpdated')
-             GROUP BY json_extract(event_json, '$.SubagentUpdated.subagent.session_id')) AS g
-       JOIN acp_events e ON e.session_id = ?1 AND e.seq = g.last
-       ORDER BY g.first DESC LIMIT 5)
-     ORDER BY first ASC";
+/// The latest snapshot of each working subagent, by first announcement, after
+/// the last `AgentSwitched`. A subagent's own children are left out.
+const ACTIVE_SUBAGENTS_SQL: &str = "WITH g AS (
+       SELECT json_extract(event_json, '$.SubagentUpdated.subagent.session_id') AS id,
+              MIN(seq) AS first, MAX(seq) AS last
+       FROM acp_events
+       WHERE session_id = ?1
+         AND discriminant = 'SubagentUpdated'
+         AND seq > COALESCE((SELECT MAX(seq) FROM acp_events
+                             WHERE session_id = ?1
+                               AND discriminant = 'AgentSwitched'), 0)
+       GROUP BY id)
+     SELECT e.event_json
+     FROM g JOIN acp_events e ON e.session_id = ?1 AND e.seq = g.last
+     WHERE json_extract(e.event_json, '$.SubagentUpdated.subagent.state')
+           IN ('running', 'requires_action')
+       AND json_extract(e.event_json, '$.SubagentUpdated.subagent.parent_session_id')
+           NOT IN (SELECT id FROM g)
+     ORDER BY g.first ASC";
 
 /// Every subagent the log holds.
 const LOGGED_SUBAGENT_IDS_SQL: &str = "SELECT DISTINCT
             json_extract(event_json, '$.SubagentUpdated.subagent.session_id')
      FROM acp_events
      WHERE session_id = ?1 AND discriminant = 'SubagentUpdated'";
-
-/// How many subagents the session has announced since the last `AgentSwitched`.
-/// A subagent's own children are not counted.
-const SUBAGENT_COUNT_SQL: &str = "SELECT COUNT(DISTINCT
-            json_extract(event_json, '$.SubagentUpdated.subagent.session_id'))
-     FROM acp_events
-     WHERE session_id = ?1
-       AND discriminant = 'SubagentUpdated'
-       AND seq > COALESCE((SELECT MAX(seq) FROM acp_events
-                           WHERE session_id = ?1
-                             AND discriminant = 'AgentSwitched'), 0)
-       AND json_extract(event_json, '$.SubagentUpdated.subagent.parent_session_id')
-           NOT IN (SELECT json_extract(event_json, '$.SubagentUpdated.subagent.session_id')
-                   FROM acp_events
-                   WHERE session_id = ?1 AND discriminant = 'SubagentUpdated')";
 
 /// The agents of workflow run `run_id` the log has launched, and those of
 /// them it has completed.
@@ -562,28 +546,22 @@ impl EventStore {
         .collect()
     }
 
-    /// The newest five subagents' latest snapshots, oldest first, and how many
-    /// the session has announced, for the session list.
-    pub fn latest_subagents(&self, session_id: &str) -> (Vec<SubagentRecord>, usize) {
-        let conn = self.conn();
-        let newest = query_strings(&conn, LATEST_SUBAGENTS_SQL, "latest_subagents", session_id)
-            .iter()
-            .filter_map(
-                |json| match decode_logged(json, session_id, "latest_subagents")? {
-                    Event::SubagentUpdated { subagent, .. } => Some(subagent),
-                    _ => None,
-                },
-            )
-            .collect();
-        let total = logged(
-            conn.query_row(SUBAGENT_COUNT_SQL, params![session_id], |row| {
-                row.get::<_, i64>(0)
-            }),
-            "subagent_count",
+    /// The session's working subagents, oldest first, for the session list.
+    pub fn active_subagents(&self, session_id: &str) -> Vec<SubagentRecord> {
+        query_strings(
+            &self.conn(),
+            ACTIVE_SUBAGENTS_SQL,
+            "active_subagents",
             session_id,
         )
-        .unwrap_or(0);
-        (newest, total as usize)
+        .iter()
+        .filter_map(
+            |json| match decode_logged(json, session_id, "active_subagents")? {
+                Event::SubagentUpdated { subagent, .. } => Some(subagent),
+                _ => None,
+            },
+        )
+        .collect()
     }
 
     /// Every subagent the log holds, so a `session/load` replay leaves them as logged.
@@ -1335,10 +1313,10 @@ mod tests {
         }
     }
 
-    /// A later update to an older child does not move it after newer ones, and
-    /// only the newest five come back with the total.
+    /// Only working children come back, in announcement order, without a
+    /// subagent's own children.
     #[test]
-    fn latest_subagents_stay_in_announcement_order() {
+    fn active_subagents_stay_in_announcement_order() {
         use crate::acp::state::SubagentState;
         let (_tmp, store) = open_store(1000);
         let child = |id: &str, state| Event::SubagentUpdated {
@@ -1358,7 +1336,7 @@ mod tests {
             },
             at: crate::time::Timestamp::now(),
         };
-        let ids = ["a", "b", "c", "d", "e", "f"];
+        let ids = ["a", "b", "c"];
         let announced = ids.iter().map(|id| child(id, SubagentState::Running));
         let grandchild = match child("g", SubagentState::Running) {
             Event::SubagentUpdated { mut subagent, at } => {
@@ -1367,12 +1345,16 @@ mod tests {
             }
             other => other,
         };
-        let events = announced.chain([grandchild, child("b", SubagentState::Idle)]);
+        let events = announced.chain([
+            grandchild,
+            child("b", SubagentState::Idle),
+            child("a", SubagentState::RequiresAction),
+        ]);
         record_from(&store, "s", 1, events);
-        let (latest, total) = store.latest_subagents("s");
-        let got: Vec<_> = latest.iter().map(|c| c.session_id.as_str()).collect();
-        assert_eq!((got, total), (vec!["b", "c", "d", "e", "f"], 6));
-        assert_eq!(latest[0].state, SubagentState::Idle);
+        let active = store.active_subagents("s");
+        let got: Vec<_> = active.iter().map(|c| c.session_id.as_str()).collect();
+        assert_eq!(got, ["a", "c"]);
+        assert_eq!(active[0].state, SubagentState::RequiresAction);
     }
 
     /// An agent-initiated turn (a Monitor or background finish waking the

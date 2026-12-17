@@ -115,19 +115,24 @@ pub(crate) async fn project_sessions(
                 }));
             }
             if structured_live {
-                let (newest, total) = state.acp_event_store.latest_subagents(&inst.id);
-                session.subagents_total = total;
-                session.subagents = newest
-                    .into_iter()
-                    .map(|child| SubagentSummary {
-                        title: child
-                            .title
-                            .or(child.description)
-                            .unwrap_or_else(|| "Subagent".into()),
-                        id: child.session_id,
-                        state: child.state.wire_str().into(),
-                    })
-                    .collect();
+                // Children work only under a running worker; stopped sessions
+                // skip the scan.
+                if acp_worker_state == crate::daemon::AcpWorkerState::Running {
+                    let mut active = state.acp_event_store.active_subagents(&inst.id);
+                    session.subagents_total = active.len();
+                    session.subagents = active
+                        .split_off(active.len().saturating_sub(5))
+                        .into_iter()
+                        .map(|child| SubagentSummary {
+                            title: child
+                                .title
+                                .or(child.description)
+                                .unwrap_or_else(|| "Subagent".into()),
+                            id: child.session_id,
+                            state: child.state.wire_str().into(),
+                        })
+                        .collect();
+                }
                 session.pending_approvals = settleable_approvals(state, &inst.id, acp_worker_state)
                     .into_iter()
                     .map(|approval| PendingApproval {

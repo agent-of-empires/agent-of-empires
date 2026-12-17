@@ -26,7 +26,7 @@ use crate::tui::components::{
 use crate::tui::responsive;
 use crate::tui::styles::{has_min_contrast, Theme};
 
-/// The subagents to list (the daemon sends the newest, oldest first) and how many are left out.
+/// The working subagents to list (the daemon sends the newest, oldest first) and how many are left out.
 fn subagent_window(
     (subagents, total): &(Vec<crate::daemon::SubagentSummary>, usize),
 ) -> (&[crate::daemon::SubagentSummary], usize) {
@@ -2084,7 +2084,7 @@ impl HomeView {
             .collect()
     }
 
-    /// The subagents under a session row, then "+N earlier". Display-only.
+    /// The working subagents under a session row, then "+N more". Display-only.
     fn subagent_lines(
         &self,
         id: &str,
@@ -2107,11 +2107,10 @@ impl HomeView {
         let mut lines: Vec<Line<'static>> = shown
             .iter()
             .map(|child| {
-                let glyph = match child.state.as_str() {
-                    "running" => "●",
-                    "requires_action" => "!",
-                    "idle" => "○",
-                    _ => "·",
+                let glyph = if child.state == "requires_action" {
+                    "!"
+                } else {
+                    "●"
                 };
                 Line::from(Span::styled(
                     format!(
@@ -2124,7 +2123,7 @@ impl HomeView {
             .collect();
         if hidden > 0 {
             lines.push(Line::from(Span::styled(
-                format!("{prefix}+{hidden} earlier"),
+                format!("{prefix}+{hidden} more"),
                 style,
             )));
         }

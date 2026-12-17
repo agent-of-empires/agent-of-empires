@@ -27,22 +27,22 @@ afterEach(() => {
 });
 
 describe("SessionRow subagents", () => {
-  it("lists the newest subagents as display-only rows with their state", () => {
+  it("lists the newest working subagents as display-only rows with their state", () => {
     const subagents = Array.from({ length: 5 }, (_, i) => ({
       id: `c${i + 1}`,
       title: `Child ${i + 1}`,
-      state: i === 4 ? ("running" as const) : ("idle" as const),
+      state: i === 4 ? ("requires_action" as const) : ("running" as const),
     }));
     renderRow(ws({ subagents, subagents_total: 6 }));
     const rows = screen.getAllByTestId("sidebar-subagent-row");
     expect(rows.map((r) => r.textContent)).toEqual([
-      "○Child 1, idle",
-      "○Child 2, idle",
-      "○Child 3, idle",
-      "○Child 4, idle",
-      "●Child 5, running",
+      "●Child 1, running",
+      "●Child 2, running",
+      "●Child 3, running",
+      "●Child 4, running",
+      "!Child 5, requires action",
     ]);
-    expect(screen.getByText("+1 earlier")).not.toBeNull();
+    expect(screen.getByText("+1 more")).not.toBeNull();
     expect(rows.every((r) => r.closest("a")?.getAttribute("data-testid") === "sidebar-session-row")).toBe(true);
   });
 });

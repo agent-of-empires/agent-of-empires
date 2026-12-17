@@ -156,9 +156,9 @@ export interface SessionResponse {
   next_wakeup_reason?: string;
   monitor_active?: boolean;
   monitor_description?: string;
-  /** The structured Session's subagents, oldest first; absent when none. */
+  /** The structured Session's newest five working subagents, oldest first; absent when none. */
   subagents?: SubagentSummary[];
-  /** How many subagents the Session has announced; `subagents` lists the newest. */
+  /** How many subagents are working; `subagents` lists the newest. */
   subagents_total?: number;
   /** One-line explanation when a lifecycle action took a non-default path,
    *  e.g. a start that fell back to a fresh conversation because the stored
@@ -170,7 +170,7 @@ export interface SessionResponse {
 export interface SubagentSummary {
   id: string;
   title: string;
-  state: "running" | "requires_action" | "idle" | "unknown";
+  state: "running" | "requires_action";
 }
 
 export interface PlanSummary {
