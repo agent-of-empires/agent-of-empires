@@ -174,8 +174,9 @@ pub(crate) struct RuntimeBase {
     pub daemon_down_markers: &'static [&'static str],
     /// Case-insensitive stderr substrings for socket permission errors.
     pub permission_denied_markers: &'static [&'static str],
-    /// Case-sensitive stderr substrings for `--init` refused because the init program is missing.
-    pub missing_init_markers: &'static [&'static str],
+    /// Case-sensitive stderr substrings for a refused `--init`. Only refusals that leave no
+    /// container behind belong here: the retry uses the same name.
+    pub init_refusal_markers: &'static [&'static str],
 }
 
 const ALL_RUN_FLAGS: &[RunFlag] = &[
@@ -214,7 +215,7 @@ impl RuntimeBase {
             "permission denied while trying to connect to the docker daemon socket",
             "permission denied while trying to connect to the docker api",
         ],
-        missing_init_markers: &[],
+        init_refusal_markers: &[],
     };
 
     pub const APPLE_CONTAINER: Self = Self {
@@ -238,7 +239,8 @@ impl RuntimeBase {
         not_found_markers: &["notfound: \"container with id", "container not found"],
         daemon_down_markers: &["connect to container daemon"],
         permission_denied_markers: &["permission denied"],
-        missing_init_markers: &[],
+        // Before 0.10.0.
+        init_refusal_markers: &["Unknown option '--init'"],
     };
 
     pub const PODMAN: Self = Self {
@@ -264,10 +266,12 @@ impl RuntimeBase {
         daemon_down_markers: &["connect to Podman socket", "Cannot connect to Podman."],
         // Placeholder: Podman surfaces the OS socket error, which contains this.
         permission_denied_markers: &["permission denied"],
-        // No lookup result, or a configured `init_path` that does not exist.
-        missing_init_markers: &[
+        // No lookup result, a configured `init_path` that does not exist, or a PID namespace
+        // shared through `containers.conf` or the pod.
+        init_refusal_markers: &[
             "lookup init binary",
             "container-init binary not found on the host",
+            "cannot add init binary as PID 1",
         ],
     };
 
@@ -282,8 +286,8 @@ impl RuntimeBase {
             .any(|m| lower.contains(m))
     }
 
-    fn init_is_missing(&self, stderr: &str) -> bool {
-        self.missing_init_markers.iter().any(|m| stderr.contains(m))
+    fn refuses_init(&self, stderr: &str) -> bool {
+        self.init_refusal_markers.iter().any(|m| stderr.contains(m))
     }
 
     /// A failed pull's socket problem. Only a daemon-down marker or a permission error that
@@ -809,18 +813,26 @@ impl RuntimeBase {
         };
         let mut args = self.create_args(name, image, config, cgroup_parent);
         let mut output = run(&args)?;
-        // Podman refuses before it creates anything, so the name is still free.
+        let stderr = String::from_utf8_lossy(&output.stderr);
         if !output.status.success()
             && !chooses_pid1(&config.run_policy.extra_run_args)
-            && self.init_is_missing(&String::from_utf8_lossy(&output.stderr))
+            && self.refuses_init(&stderr)
         {
             tracing::warn!(
                 target: "containers.runtime",
                 runtime = %self.name,
                 %name,
-                "no init program found; creating the container without one, so orphaned processes stay as zombies. Install the `catatonit` package where the runtime runs"
+                reason = %sanitize_stderr(&stderr),
+                "`--init` refused; creating the container without an init, so orphaned processes can stay as zombies"
             );
-            args.retain(|arg| arg != "--init");
+            // Leaving the flag out would let a configured default turn the init back on.
+            args.retain_mut(|arg| {
+                if arg != "--init" {
+                    return true;
+                }
+                *arg = "--init=false".to_string();
+                self.init_takes_value
+            });
             output = run(&args)?;
         }
 
@@ -2085,6 +2097,7 @@ mod tests {
                 None => "exit 1".to_string(),
             };
             let refuse_init = self.init_refusal.map_or(String::new(), |stderr| {
+                let stderr = stderr.replace('\'', r"'\''");
                 format!("case \" $* \" in *' --init '*) echo '{stderr}' >&2; exit 125 ;; esac; ")
             });
             let name = if self.docker { "docker" } else { "podman" };
@@ -2406,26 +2419,41 @@ mod tests {
     #[cfg(unix)]
     #[test]
     #[serial_test::parallel]
-    fn run_create_drops_its_init_only_when_podman_has_no_init_program() {
+    fn run_create_turns_its_init_off_only_after_a_known_refusal() {
         let _env = crate::session::test_support::EnvGuard::read_lock();
         const LOOKUP: &str =
             "Error: lookup init binary: exec: \"catatonit\": executable file not found in $PATH";
         const CONFIGURED: &str = "Error: container-init binary not found on the host: stat /usr/libexec/podman/catatonit: no such file or directory";
-        // (docker, refusal, extra_run_args, `run` calls with and without `--init`)
-        let cases: [(bool, &str, &[&str], &[bool]); 5] = [
-            (false, LOOKUP, &[], &[true, false]),
-            (false, CONFIGURED, &[], &[true, false]),
-            (false, "Error: statfs /gone: no such file", &[], &[true]),
-            (false, LOOKUP, &["--init"], &[true]),
-            (true, LOOKUP, &[], &[true]),
+        const SHARED_PID: &str =
+            "Error: cannot add init binary as PID 1 (PID namespace isn't private)";
+        const UNKNOWN: &str = "Error: Unknown option '--init'";
+        // (base, refusal, extra_run_args, init argument of each `run` call)
+        let cases: [(&RuntimeBase, &str, &[&str], &[&str]); 8] = [
+            (&PODMAN, LOOKUP, &[], &["--init", "--init=false"]),
+            (&PODMAN, CONFIGURED, &[], &["--init", "--init=false"]),
+            (&PODMAN, SHARED_PID, &[], &["--init", "--init=false"]),
+            (&APPLE, UNKNOWN, &[], &["--init", ""]),
+            (&APPLE, "Error: Unknown option '--x'", &[], &["--init"]),
+            (
+                &PODMAN,
+                "Error: statfs /gone: no such file",
+                &[],
+                &["--init"],
+            ),
+            (&PODMAN, SHARED_PID, &["--init"], &["--init"]),
+            (&DOCKER, LOOKUP, &[], &["--init"]),
         ];
-        for (docker, refusal, extra, expected) in cases {
-            let fake = Spec {
-                docker,
+        for (base, refusal, extra, expected) in cases {
+            let mut fake = Spec {
+                docker: base.binary != "podman",
                 init_refusal: Some(refusal),
                 ..spec()
             }
             .build();
+            fake.runtime = RuntimeBase {
+                binary: fake.runtime.binary,
+                ..*base
+            };
             let config = ContainerConfig {
                 run_policy: RunPolicy {
                     extra_run_args: strings(extra),
@@ -2434,14 +2462,18 @@ mod tests {
                 ..Default::default()
             };
             let result = fake.runtime.run_create("c1", "alpine:latest", &config);
-            let inits: Vec<bool> = fake
-                .log()
+            let log = fake.log();
+            let inits: Vec<&str> = log
                 .iter()
                 .filter(|line| line.contains(" run -d --name c1 "))
-                .map(|line| line.contains(" --init "))
+                .map(|line| {
+                    line.split(' ')
+                        .find(|word| word.starts_with("--init"))
+                        .unwrap_or_default()
+                })
                 .collect();
-            assert_eq!(inits, expected, "{refusal} {extra:?}");
-            if expected.contains(&false) {
+            assert_eq!(inits, expected, "{} {refusal} {extra:?}", base.name);
+            if expected.len() == 2 {
                 assert_eq!(result.unwrap(), "fake-id");
             } else {
                 let error = result.unwrap_err();
