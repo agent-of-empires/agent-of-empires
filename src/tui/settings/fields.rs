@@ -20,83 +20,47 @@ use crate::tui::styles::available_themes;
 
 use super::SettingsScope;
 
-/// Categories of settings, one per tab. `schema_name` matches the per-field
-/// `category` the schema emits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SettingsCategory {
-    Theme,
-    Updates,
-    Telemetry,
-    Worktree,
-    Sandbox,
-    Tmux,
-    Systemd,
-    Session,
-    Agents,
-    Interaction,
-    Sound,
-    StatusHooks,
-    Hooks,
-    Web,
-    Acp,
-    Mcp,
-    Diff,
-    Logging,
-    Plugins,
-    Keybinds,
-}
+/// A shared Settings page. Its id and label come from the same layout as the web dashboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SettingsCategory(&'static str);
 
 impl SettingsCategory {
-    pub fn label(&self) -> &'static str {
-        match self {
-            Self::Theme => "Theme",
-            Self::Updates => "Updates",
-            Self::Telemetry => "Telemetry",
-            Self::Worktree => "Worktree",
-            Self::Sandbox => "Sandbox",
-            Self::Tmux => "Tmux",
-            Self::Systemd => "Systemd",
-            Self::Session => "Session",
-            Self::Agents => "Agents",
-            Self::Interaction => "Interaction",
-            Self::Sound => "Sound",
-            Self::StatusHooks => "Status Hooks",
-            Self::Hooks => "Lifecycle Hooks",
-            Self::Web => "Web",
-            Self::Acp => "ACP",
-            Self::Mcp => "MCP",
-            Self::Diff => "Diff",
-            Self::Logging => "Logging",
-            Self::Plugins => "Plugins",
-            Self::Keybinds => "Keybinds",
-        }
+    pub const DEFAULTS: Self = Self("defaults");
+    pub const HOOKS: Self = Self("hooks");
+    pub const IDLE_AND_SLEEP: Self = Self("idle-and-sleep");
+    pub const LAYOUT: Self = Self("layout");
+    pub const LOGS: Self = Self("logs");
+    pub const MCP_SERVERS: Self = Self("mcp-servers");
+    pub const NOTIFICATIONS: Self = Self("notifications");
+    pub const PLUGINS: Self = Self("plugins");
+    pub const PROFILES: Self = Self("profiles");
+    pub const SANDBOX: Self = Self("sandbox");
+    pub const SKILLS: Self = Self("skills");
+    pub const THEME: Self = Self("theme");
+    pub const TMUX: Self = Self("tmux");
+    pub const TRASH: Self = Self("trash");
+    pub const TUI_KEYS_AND_LIVE_SEND: Self = Self("tui-keys-and-live-send");
+    pub const UPDATES: Self = Self("updates");
+    pub const USAGE_DATA: Self = Self("usage-data");
+    pub const WEB_TERMINAL: Self = Self("web-terminal");
+    pub const WORKTREES: Self = Self("worktrees");
+
+    pub(super) fn from_page(page: &crate::session::config::settings_schema::SettingsPage) -> Self {
+        Self(page.id)
     }
 
-    /// The `category` string the schema emits for this tab. `Hooks` and
-    /// `Keybinds` have no schema fields, so their names are only for completeness.
-    fn schema_name(&self) -> &'static str {
-        match self {
-            Self::Theme => "Theme",
-            Self::Updates => "Updates",
-            Self::Worktree => "Worktree",
-            Self::Sandbox => "Sandbox",
-            Self::Tmux => "Tmux",
-            Self::Systemd => "Systemd",
-            Self::Session => "Session",
-            Self::Agents => "Agents",
-            Self::Interaction => "Interaction",
-            Self::Sound => "Sound",
-            Self::StatusHooks => "Status Hooks",
-            Self::Hooks => "Lifecycle Hooks",
-            Self::Web => "Web",
-            Self::Acp => "Acp",
-            Self::Mcp => "Mcp",
-            Self::Diff => "Diff",
-            Self::Telemetry => "Telemetry",
-            Self::Logging => "Logging",
-            Self::Plugins => "Plugins",
-            Self::Keybinds => "Keybinds",
-        }
+    pub fn id(self) -> &'static str {
+        self.0
+    }
+
+    pub fn label(self) -> &'static str {
+        crate::session::config::settings_schema::settings_page(self.0)
+            .map_or(self.0, |page| page.label)
+    }
+
+    fn web_notice(self) -> Option<&'static str> {
+        crate::session::config::settings_schema::settings_page(self.0)
+            .and_then(|page| page.web_notice)
     }
 }
 
@@ -800,11 +764,7 @@ pub fn build_fields_for_category(
         effective_json: &effective_json,
     };
 
-    // Lifecycle hooks are the entire Hooks tab (not schema-backed).
-    if category == SettingsCategory::Hooks {
-        return build_hook_rows(&ctx);
-    }
-    if category == SettingsCategory::Keybinds {
+    if category == SettingsCategory::TUI_KEYS_AND_LIVE_SEND {
         // `[keybinds]` is global, but the hotkey mode, leader and exit chord it is checked
         // against can come from the profile, as they do for the running home view.
         return build_keybind_rows(&crate::session::merge_configs(base.clone(), overrides));
@@ -813,8 +773,8 @@ pub fn build_fields_for_category(
     let mut primary: Vec<SettingField> = Vec::new();
     let mut advanced: Vec<SettingField> = Vec::new();
 
-    // Profile description sits at the very top of the Theme tab, profile-only.
-    if category == SettingsCategory::Theme && scope == SettingsScope::Profile {
+    // Profile description is the TUI-editable part of the Profiles page.
+    if category == SettingsCategory::PROFILES && scope == SettingsScope::Profile {
         primary.push(SettingField {
             kind: FieldKind::ProfileDescription,
             label: "Description".to_string(),
@@ -831,7 +791,10 @@ pub fn build_fields_for_category(
 
     for desc in crate::session::config::settings_schema::runtime_schema()
         .into_iter()
-        .filter(|d| d.category == category.schema_name())
+        .filter(|d| {
+            crate::session::config::settings_schema::tui_page_for_descriptor(d)
+                == Some(category.id())
+        })
         // Global-only fields (e.g. the theme) are not profile-overridable, so
         // only surface them under Global scope. Otherwise a Profile/Repo edit
         // would write an override the read path ignores, stranding the value
@@ -861,9 +824,31 @@ pub fn build_fields_for_category(
         }
     }
 
-    // Host environment list lives in the Session tab (root-level Config field).
-    if category == SettingsCategory::Session {
+    // Lifecycle hooks join schema-backed status hooks on the shared Hooks page.
+    if category == SettingsCategory::HOOKS {
+        primary.extend(build_hook_rows(&ctx));
+    }
+
+    // Host environment remains beside the other new-Session defaults.
+    if category == SettingsCategory::DEFAULTS {
         primary.push(build_host_environment_row(&ctx));
+    }
+
+    if scope != SettingsScope::Repo {
+        if let Some(notice) = category.web_notice() {
+            primary.insert(
+                0,
+                SettingField {
+                    kind: FieldKind::SectionMarker,
+                    label: "Set in Web dashboard".to_string(),
+                    description: notice.to_string(),
+                    value: FieldValue::ReadOnly("Web dashboard only".to_string()),
+                    category,
+                    has_override: false,
+                    inherited_display: None,
+                },
+            );
+        }
     }
 
     if advanced.is_empty() {
@@ -923,6 +908,19 @@ fn build_schema_row(
         None => json_at(ctx.effective_json, &desc.section, &desc.field),
     };
     let value = value_from_json(&desc.widget, current);
+    let value = if desc.web_only {
+        let display = schema_value_display(&desc.section, &desc.field, &value);
+        FieldValue::ReadOnly(display)
+    } else {
+        value
+    };
+    let mut description = desc.description.clone();
+    if desc.web_only {
+        if !description.is_empty() {
+            description.push(' ');
+        }
+        description.push_str("Set in the Web dashboard.");
+    }
     let has_override = desc.profile_overridable && ctx.has_override(&desc.section, &desc.field);
     let inherited_display = if has_override {
         let base_value = value_from_json(
@@ -948,7 +946,7 @@ fn build_schema_row(
             web_only: desc.web_only,
         },
         label: desc.label.clone(),
-        description: desc.description.clone(),
+        description,
         value,
         category,
         has_override,
@@ -965,7 +963,7 @@ fn build_keybind_rows(config: &Config) -> Vec<SettingField> {
         label: label.to_string(),
         description: description.to_string(),
         value: FieldValue::SectionHeader,
-        category: SettingsCategory::Keybinds,
+        category: SettingsCategory::TUI_KEYS_AND_LIVE_SEND,
         has_override: false,
         inherited_display: None,
     };
@@ -974,7 +972,7 @@ fn build_keybind_rows(config: &Config) -> Vec<SettingField> {
         label,
         description,
         value: FieldValue::ReadOnly(value),
-        category: SettingsCategory::Keybinds,
+        category: SettingsCategory::TUI_KEYS_AND_LIVE_SEND,
         has_override: false,
         inherited_display: None,
     };
@@ -1076,7 +1074,7 @@ fn build_hook_rows(ctx: &BuildCtx) -> Vec<SettingField> {
                 label: label.to_string(),
                 description: desc.to_string(),
                 value,
-                category: SettingsCategory::Hooks,
+                category: SettingsCategory::HOOKS,
                 has_override,
                 inherited_display,
             }
@@ -1110,7 +1108,7 @@ fn build_host_environment_row(ctx: &BuildCtx) -> SettingField {
              Sandbox > Environment variables instead. Profile value replaces the global list."
             .to_string(),
         value,
-        category: SettingsCategory::Session,
+        category: SettingsCategory::DEFAULTS,
         has_override,
         inherited_display,
     }
@@ -1167,6 +1165,9 @@ pub fn apply_field_to_config(
     global: &mut Config,
     profile: &mut ProfileConfig,
 ) {
+    if matches!(field.value, FieldValue::ReadOnly(_)) {
+        return;
+    }
     // Per-target logging is global-only and mutates the targets map directly.
     if let FieldKind::LoggingTarget(idx) = field.kind {
         apply_logging_target(global, idx, &field.value);
@@ -1300,6 +1301,9 @@ fn set_override_path(profile: &mut ProfileConfig, section: &str, field: &str, le
 /// Clear a profile/repo override, reverting the field to inherit the base.
 /// Returns the value display the caller may want (e.g. theme re-preview).
 pub fn clear_override(field: &SettingField, profile: &mut ProfileConfig) {
+    if matches!(field.value, FieldValue::ReadOnly(_)) {
+        return;
+    }
     match &field.kind {
         FieldKind::ProfileDescription => {
             profile.description = None;
@@ -1389,7 +1393,11 @@ mod tests {
     }
 
     fn idents(fields: &[SettingField]) -> Vec<String> {
-        fields.iter().map(|f| f.ident()).collect()
+        fields
+            .iter()
+            .filter(|field| field.label != "Set in Web dashboard")
+            .map(|field| field.ident())
+            .collect()
     }
 
     /// Whether a profile override sets `section.field`, checked through the
@@ -1422,7 +1430,7 @@ mod tests {
             label: "Memory Limit".to_string(),
             description: String::new(),
             value: FieldValue::OptionalText(None),
-            category: SettingsCategory::Sandbox,
+            category: SettingsCategory::SANDBOX,
             has_override: false,
             inherited_display: None,
         };
@@ -1452,7 +1460,7 @@ mod tests {
         };
         let build_with = |profile: &ProfileConfig| {
             let rows = build_fields_for_category(
-                SettingsCategory::Keybinds,
+                SettingsCategory::TUI_KEYS_AND_LIVE_SEND,
                 SettingsScope::Global,
                 &config,
                 profile,
@@ -1509,7 +1517,7 @@ mod tests {
         let profile = ProfileConfig::default();
         assert_eq!(
             idents(&build(
-                SettingsCategory::Mcp,
+                SettingsCategory::MCP_SERVERS,
                 SettingsScope::Global,
                 &profile
             )),
@@ -1517,40 +1525,53 @@ mod tests {
         );
         assert_eq!(
             idents(&build(
-                SettingsCategory::Mcp,
+                SettingsCategory::MCP_SERVERS,
                 SettingsScope::Profile,
                 &profile
             )),
             ["mcp.access"]
         );
         assert!(
-            build(SettingsCategory::Mcp, SettingsScope::Repo, &profile).is_empty(),
+            build(SettingsCategory::MCP_SERVERS, SettingsScope::Repo, &profile).is_empty(),
             "a repo cannot set either"
         );
     }
 
     #[test]
-    fn systemd_tab_lists_its_global_only_fields_under_global_scope_only() {
+    fn idle_page_keeps_systemd_fields_global_and_shares_idle_fields() {
         let profile = ProfileConfig::default();
+        let global = idents(&build(
+            SettingsCategory::IDLE_AND_SLEEP,
+            SettingsScope::Global,
+            &profile,
+        ));
+        let systemd: Vec<&str> = global
+            .iter()
+            .map(String::as_str)
+            .filter(|ident| ident.starts_with("systemd."))
+            .collect();
         assert_eq!(
-            idents(&build(
-                SettingsCategory::Systemd,
-                SettingsScope::Global,
-                &profile
-            )),
+            systemd,
             [
                 "systemd.enabled",
                 "systemd.survive_daemon_restart",
-                "__section.Advanced",
                 "systemd.slice",
                 "systemd.memory_max",
                 "systemd.tasks_max",
             ]
         );
+        for ident in [
+            "session.auto_stop_idle_secs",
+            "session.prevent_sleep_when_active",
+            "acp.auto_stop_idle_secs",
+        ] {
+            assert!(global.contains(&ident.to_string()), "missing {ident}");
+        }
         for scope in [SettingsScope::Profile, SettingsScope::Repo] {
+            let rows = idents(&build(SettingsCategory::IDLE_AND_SLEEP, scope, &profile));
             assert!(
-                build(SettingsCategory::Systemd, scope, &profile).is_empty(),
-                "{scope:?}"
+                rows.iter().all(|ident| !ident.starts_with("systemd.")),
+                "{scope:?}: {rows:?}"
             );
         }
     }
@@ -1559,12 +1580,12 @@ mod tests {
     fn repo_scope_hides_what_a_repo_may_not_override() {
         let profile = ProfileConfig::default();
         let repo = idents(&build(
-            SettingsCategory::Agents,
+            SettingsCategory::DEFAULTS,
             SettingsScope::Repo,
             &profile,
         ));
         let global = idents(&build(
-            SettingsCategory::Agents,
+            SettingsCategory::DEFAULTS,
             SettingsScope::Global,
             &profile,
         ));
@@ -1590,7 +1611,7 @@ mod tests {
         // A category whose whole section is not repo-overridable yields no
         // rows at all, so a direct Repo-scope call cannot produce a field
         // whose edit would strand at save.
-        for cat in [SettingsCategory::Tmux, SettingsCategory::Sound] {
+        for cat in [SettingsCategory::TMUX, SettingsCategory::NOTIFICATIONS] {
             assert!(
                 build(cat, SettingsScope::Repo, &profile).is_empty(),
                 "{cat:?} must yield zero repo-scope fields"
@@ -1696,12 +1717,12 @@ mod tests {
         // (category, ident, the profile override that sets it)
         let cases = [
             (
-                SettingsCategory::Updates,
+                SettingsCategory::UPDATES,
                 "updates.update_check_mode",
                 json!({"updates": {"update_check_mode": "off"}}),
             ),
             (
-                SettingsCategory::Worktree,
+                SettingsCategory::WORKTREES,
                 "worktree.enabled",
                 json!({"worktree": {"enabled": true}}),
             ),
@@ -1723,7 +1744,7 @@ mod tests {
         let mut global = Config::default();
         global.updates.update_check_mode = crate::session::config::UpdateCheckMode::Off;
         let fields = build_fields_for_category(
-            SettingsCategory::Updates,
+            SettingsCategory::UPDATES,
             SettingsScope::Profile,
             &global,
             &ProfileConfig::default(),
@@ -1733,7 +1754,7 @@ mod tests {
         // Global rows read the global value.
         global.worktree.enabled = true;
         let fields = build_fields_for_category(
-            SettingsCategory::Worktree,
+            SettingsCategory::WORKTREES,
             SettingsScope::Global,
             &global,
             &ProfileConfig::default(),
@@ -1748,7 +1769,7 @@ mod tests {
         let mut global = Config::default();
         let mut profile = profile_from(json!({"updates": {"update_check_mode": "off"}}));
         let f = field(
-            &build(SettingsCategory::Updates, SettingsScope::Profile, &profile),
+            &build(SettingsCategory::UPDATES, SettingsScope::Profile, &profile),
             "updates.update_check_mode",
         )
         .clone();
@@ -1759,7 +1780,7 @@ mod tests {
     #[test]
     fn status_hook_rows_read_and_apply_in_both_scopes() {
         let global_rows = build(
-            SettingsCategory::StatusHooks,
+            SettingsCategory::HOOKS,
             SettingsScope::Global,
             &ProfileConfig::default(),
         );
@@ -1769,11 +1790,7 @@ mod tests {
         ));
 
         let profile = profile_from(json!({"status_hooks": {"on_waiting": "notify-send hi"}}));
-        let profile_rows = build(
-            SettingsCategory::StatusHooks,
-            SettingsScope::Profile,
-            &profile,
-        );
+        let profile_rows = build(SettingsCategory::HOOKS, SettingsScope::Profile, &profile);
         let f = field(&profile_rows, "status_hooks.on_waiting");
         assert!(f.has_override);
         assert!(matches!(
@@ -1801,9 +1818,9 @@ mod tests {
     fn clearing_an_optional_profile_value_inherits_and_saves() {
         let _app = crate::session::test_support::isolate_app_dir();
         for (category, section, name) in [
-            (SettingsCategory::Sandbox, "sandbox", "default_image"),
-            (SettingsCategory::Sandbox, "sandbox", "cpu_limit"),
-            (SettingsCategory::StatusHooks, "status_hooks", "on_waiting"),
+            (SettingsCategory::SANDBOX, "sandbox", "default_image"),
+            (SettingsCategory::SANDBOX, "sandbox", "cpu_limit"),
+            (SettingsCategory::HOOKS, "status_hooks", "on_waiting"),
         ] {
             let mut global = Config::default();
             let mut profile = profile_from(json!({ section: { name: "set" } }));
@@ -1864,7 +1881,7 @@ mod tests {
     #[test]
     fn default_tool_options_mirror_the_agent_registry() {
         let fields = build(
-            SettingsCategory::Agents,
+            SettingsCategory::DEFAULTS,
             SettingsScope::Global,
             &ProfileConfig::default(),
         );
@@ -1881,17 +1898,48 @@ mod tests {
     }
 
     #[test]
-    fn fields_land_on_their_tabs_and_sections() {
-        let fields = build(
-            SettingsCategory::Acp,
+    fn web_only_fields_are_read_only_and_browser_managed_pages_explain_why() {
+        for (category, ident) in [
+            (SettingsCategory::LAYOUT, "web.auto_open_diff_pane"),
+            (SettingsCategory::WEB_TERMINAL, "web.mobile_key_bar"),
+        ] {
+            let rows = build(category, SettingsScope::Global, &ProfileConfig::default());
+            let field = field(&rows, ident);
+            assert!(matches!(field.value, FieldValue::ReadOnly(_)), "{ident}");
+            assert!(field.description.ends_with("Set in the Web dashboard."));
+            assert!(field.tags().contains(&"Web dashboard only"));
+
+            let mut global = Config::default();
+            let before = serde_json::to_value(&global).unwrap();
+            let mut profile = ProfileConfig::default();
+            apply_field_to_config(field, SettingsScope::Global, &mut global, &mut profile);
+            assert_eq!(serde_json::to_value(&global).unwrap(), before, "{ident}");
+        }
+
+        let skills = build(
+            SettingsCategory::SKILLS,
             SettingsScope::Global,
             &ProfileConfig::default(),
         );
-        let header = fields
+        let notice = &skills[0];
+        assert_eq!(notice.label, "Set in Web dashboard");
+        assert!(notice.description.contains("skills library"));
+        assert!(matches!(notice.value, FieldValue::ReadOnly(_)));
+        assert!(matches!(
+            field(&skills, "skills.auto_propagate").value,
+            FieldValue::Bool(_)
+        ));
+    }
+
+    #[test]
+    fn fields_land_on_their_shared_pages_and_sections() {
+        let profile = ProfileConfig::default();
+        let tab = |cat| idents(&build(cat, SettingsScope::Global, &profile));
+        let defaults = tab(SettingsCategory::DEFAULTS);
+        let header = defaults
             .iter()
-            .position(|f| matches!(f.value, FieldValue::SectionHeader))
-            .expect("acp should contain an Advanced section header");
-        assert_eq!(fields[header].label, "Advanced");
+            .position(|ident| ident == "__section.Advanced")
+            .expect("Defaults should contain an Advanced section header");
         for (ident, before) in [
             ("acp.default_agent", true),
             ("acp.replay_events", true),
@@ -1900,61 +1948,52 @@ mod tests {
             ("acp.max_concurrent_workers", false),
             ("acp.silent_orphan_grace_secs", false),
         ] {
-            let pos = fields.iter().position(|f| f.ident() == ident).unwrap();
+            let pos = defaults.iter().position(|id| id == ident).unwrap();
             assert_eq!(pos < header, before, "{ident}");
         }
-
-        let profile = ProfileConfig::default();
-        let tab = |cat| idents(&build(cat, SettingsScope::Global, &profile));
-
-        // (tab, idents it must carry)
-        let expected = [
-            (
-                SettingsCategory::Agents,
-                &[
-                    "session.default_tool",
-                    "session.agent_extra_args",
-                    "session.agent_command_override",
-                    "session.custom_agents",
-                    "session.agent_detect_as",
-                    "session.agent_hooks",
-                ][..],
-            ),
-            (
-                SettingsCategory::Interaction,
-                &[
-                    "session.default_attach_mode",
-                    "session.new_session_mode",
-                    "session.click_action",
-                    "session.live_send_exit_chord",
-                    "session.mouse_capture",
-                    "session.host_tab_title",
-                ][..],
-            ),
-            (SettingsCategory::Session, &["environment"][..]),
-        ];
-        for (cat, wanted) in expected {
-            let rows = tab(cat);
-            for ident in wanted {
-                assert!(rows.contains(&ident.to_string()), "{cat:?} missing {ident}");
-            }
-        }
-
-        // And those moved off the Session tab stay off it.
-        let session = tab(SettingsCategory::Session);
         for ident in [
             "session.default_tool",
             "session.agent_extra_args",
             "session.default_attach_mode",
             "session.live_send_exit_chord",
+            "acp.default_agent",
+            "environment",
         ] {
-            assert!(!session.contains(&ident.to_string()), "{ident} moved off");
+            assert!(
+                defaults.contains(&ident.to_string()),
+                "Defaults missing {ident}"
+            );
         }
 
-        // The Hooks tab is exactly the lifecycle hooks.
-        assert_eq!(
-            tab(SettingsCategory::Hooks),
-            vec!["hooks.on_create", "hooks.on_launch", "hooks.on_destroy"]
-        );
+        let worktrees = tab(SettingsCategory::WORKTREES);
+        let idle = tab(SettingsCategory::IDLE_AND_SLEEP);
+        let trash = tab(SettingsCategory::TRASH);
+        for ident in [
+            "session.tie_workdir_to_name",
+            "session.pre_trust_agent_folders",
+        ] {
+            assert!(worktrees.contains(&ident.to_string()));
+            assert!(!defaults.contains(&ident.to_string()));
+        }
+        for ident in ["session.auto_stop_idle_secs", "acp.auto_stop_idle_secs"] {
+            assert!(idle.contains(&ident.to_string()));
+            assert!(!defaults.contains(&ident.to_string()));
+        }
+        for field in crate::session::config::settings_schema::TRASH_FIELDS {
+            let ident = format!("session.{field}");
+            assert!(trash.contains(&ident), "Trash missing {ident}");
+            assert!(!defaults.contains(&ident), "{ident} duplicated on Defaults");
+        }
+
+        let hooks = tab(SettingsCategory::HOOKS);
+        for ident in [
+            "status_hooks.enabled",
+            "status_hooks.on_waiting",
+            "hooks.on_create",
+            "hooks.on_launch",
+            "hooks.on_destroy",
+        ] {
+            assert!(hooks.contains(&ident.to_string()), "Hooks missing {ident}");
+        }
     }
 }

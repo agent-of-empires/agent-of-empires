@@ -155,6 +155,9 @@ pub struct SettingsView {
 
     pub(super) categories: Vec<CategoryRow>,
 
+    /// First visible row in the categories pane on short terminals.
+    pub(super) categories_scroll_offset: usize,
+
     /// Always the index of a `Tab` row; navigation helpers keep it so.
     pub(super) selected_category: usize,
 
@@ -288,6 +291,7 @@ impl SettingsView {
             scope: SettingsScope::Global,
             focus: SettingsFocus::Categories,
             categories,
+            categories_scroll_offset: 0,
             selected_category: 0,
             fields: Vec::new(),
             selected_field: 0,
@@ -330,72 +334,45 @@ impl SettingsView {
         Ok(view)
     }
 
-    /// Categories grouped under section dividers. Status Hooks, Tmux and Sound
-    /// are dropped in Repo scope: `REPO_OVERRIDABLE_SECTIONS` excludes them, so
-    /// a repo edit there would strand at save.
+    /// Shared web groups and page order, filtered only where a scope has no editable content.
     fn categories_for_scope(scope: SettingsScope) -> Vec<CategoryRow> {
-        let mut rows: Vec<CategoryRow> = Vec::new();
-        let push_section = |rows: &mut Vec<CategoryRow>, label: &'static str| {
-            rows.push(CategoryRow::Section(label));
+        let visible = |id: &str| {
+            if scope == SettingsScope::Global {
+                return true;
+            }
+            if id == "defaults" {
+                return true;
+            }
+            if id == "hooks" {
+                return true;
+            }
+            if id == "profiles" {
+                return scope == SettingsScope::Profile;
+            }
+            crate::session::config::settings_schema::schema_ref()
+                .iter()
+                .any(|d| {
+                    crate::session::config::settings_schema::tui_page_for_descriptor(d) == Some(id)
+                        && d.profile_overridable
+                        && (scope != SettingsScope::Repo
+                            || crate::session::config::repo_config::repo_may_override_field(
+                                &d.section, &d.field,
+                            ))
+                })
         };
-        let push_tab = |rows: &mut Vec<CategoryRow>, cat: SettingsCategory| {
-            rows.push(CategoryRow::Tab(cat));
-        };
-
-        push_section(&mut rows, "Appearance");
-        push_tab(&mut rows, SettingsCategory::Theme);
-
-        push_section(&mut rows, "Sessions");
-        push_tab(&mut rows, SettingsCategory::Session);
-        push_tab(&mut rows, SettingsCategory::Agents);
-        push_tab(&mut rows, SettingsCategory::Interaction);
-        // `[keybinds]` is global-only.
-        if scope == SettingsScope::Global {
-            push_tab(&mut rows, SettingsCategory::Keybinds);
+        let mut rows = Vec::new();
+        for group in crate::session::config::settings_schema::SETTINGS_GROUPS {
+            let section = rows.len();
+            rows.push(CategoryRow::Section(group.label));
+            for page in group.pages {
+                if page.tui && visible(page.id) {
+                    rows.push(CategoryRow::Tab(SettingsCategory::from_page(page)));
+                }
+            }
+            if rows.len() == section + 1 {
+                rows.pop();
+            }
         }
-        push_tab(&mut rows, SettingsCategory::Diff);
-        push_tab(&mut rows, SettingsCategory::Acp);
-        if scope == SettingsScope::Global {
-            push_tab(&mut rows, SettingsCategory::Mcp);
-        }
-
-        push_section(&mut rows, "Hooks");
-        push_tab(&mut rows, SettingsCategory::Hooks);
-        if scope != SettingsScope::Repo {
-            push_tab(&mut rows, SettingsCategory::StatusHooks);
-        }
-
-        push_section(&mut rows, "Environment");
-        push_tab(&mut rows, SettingsCategory::Sandbox);
-        push_tab(&mut rows, SettingsCategory::Worktree);
-        if scope != SettingsScope::Repo {
-            push_tab(&mut rows, SettingsCategory::Tmux);
-        }
-        // Every systemd field is global-only, so other scopes would show an empty tab.
-        if scope == SettingsScope::Global {
-            push_tab(&mut rows, SettingsCategory::Systemd);
-        }
-
-        push_section(&mut rows, "Notifications");
-        if scope != SettingsScope::Repo {
-            push_tab(&mut rows, SettingsCategory::Sound);
-        }
-        push_tab(&mut rows, SettingsCategory::Web);
-
-        push_section(&mut rows, "System");
-        push_tab(&mut rows, SettingsCategory::Updates);
-        // Telemetry is an install-level consent toggle, not a per-profile or
-        // per-repo setting, so it only appears under the Global scope.
-        if scope == SettingsScope::Global {
-            push_tab(&mut rows, SettingsCategory::Telemetry);
-        }
-        push_tab(&mut rows, SettingsCategory::Logging);
-        // Plugin enable/disable is stored in the global config, so the manager
-        // tab (which stages toggles into it) only appears under Global scope.
-        if scope == SettingsScope::Global {
-            push_tab(&mut rows, SettingsCategory::Plugins);
-        }
-
         rows
     }
 
@@ -476,7 +453,7 @@ impl SettingsView {
                 &self.profile_config,
             ),
             SettingsScope::Repo => (
-                SettingsScope::Profile,
+                SettingsScope::Repo,
                 &self.resolved_base,
                 &self.repo_as_profile,
             ),
@@ -493,7 +470,7 @@ impl SettingsView {
         // Master-detail on the Plugins tab: the fields pane tracks the
         // manager's selected plugin, so only that plugin's settings render
         // beneath the list (moving the list selection swaps the pane).
-        if category == SettingsCategory::Plugins {
+        if category == SettingsCategory::PLUGINS {
             let selected = self.plugin_manager.selected().map(|p| p.id.clone());
             self.fields.retain(|f| {
                 f.schema_section()
@@ -928,7 +905,7 @@ impl SettingsView {
                 // prompt even if the toggle was left untouched, so the one-time
                 // standalone popup doesn't reappear for someone who reviewed it
                 // here and chose to leave it off.
-                if self.current_category() == SettingsCategory::Telemetry {
+                if self.current_category() == SettingsCategory::USAGE_DATA {
                     self.global_config.app_state.has_responded_to_telemetry = true;
                 }
                 let has_responded_to_telemetry =
@@ -1216,7 +1193,7 @@ impl SettingsView {
         // A hit inside the Plugins category belongs to one plugin's virtual
         // section: select that plugin's manager row first, then rebuild so
         // the master-detail filter keeps the target field.
-        if self.current_category() == SettingsCategory::Plugins
+        if self.current_category() == SettingsCategory::PLUGINS
             && self
                 .plugin_manager
                 .select_plugin_owning_ident(&hit.field_ident)
@@ -1235,7 +1212,7 @@ impl SettingsView {
         // A hit inside the Plugins category targets a plugin settings field,
         // not the manager pane above it: give the field list the sub-focus so
         // the jump lands on an editable row.
-        self.plugins_fields_focus = self.current_category() == SettingsCategory::Plugins;
+        self.plugins_fields_focus = self.current_category() == SettingsCategory::PLUGINS;
         self.close_search();
     }
 }
@@ -1368,35 +1345,54 @@ mod plugin_enabled_changes_tests {
 mod categories_for_scope_tests {
     use super::{CategoryRow, SettingsCategory, SettingsScope, SettingsView};
 
-    /// StatusHooks, Tmux and Sound are gated off Repo scope: their sections
-    /// are not repo-overridable, so a Repo tab would strand edits at save.
-    /// Systemd holds only global-only fields, so it shows under Global alone.
+    fn labels(rows: &[CategoryRow]) -> Vec<String> {
+        rows.iter()
+            .map(|row| match row {
+                CategoryRow::Section(label) => format!("section:{label}"),
+                CategoryRow::Tab(category) => category.id().to_string(),
+            })
+            .collect()
+    }
+
     #[test]
-    fn repo_scope_drops_non_repo_overridable_categories() {
+    fn global_scope_uses_the_shared_web_groups_and_order() {
+        let expected: Vec<String> = crate::session::config::settings_schema::SETTINGS_GROUPS
+            .iter()
+            .flat_map(|group| {
+                std::iter::once(format!("section:{}", group.label)).chain(
+                    group
+                        .pages
+                        .iter()
+                        .filter(|page| page.tui)
+                        .map(|page| page.id.to_string()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            labels(&SettingsView::categories_for_scope(SettingsScope::Global)),
+            expected
+        );
+    }
+
+    #[test]
+    fn scoped_navigation_keeps_only_pages_with_editable_content() {
         let has_tab = |rows: &[CategoryRow], cat| rows.iter().any(|r| r.as_tab() == Some(cat));
         let repo = SettingsView::categories_for_scope(SettingsScope::Repo);
         let global = SettingsView::categories_for_scope(SettingsScope::Global);
-        for cat in [
-            SettingsCategory::StatusHooks,
-            SettingsCategory::Tmux,
-            SettingsCategory::Sound,
-        ] {
+        for cat in [SettingsCategory::TMUX, SettingsCategory::NOTIFICATIONS] {
             assert!(!has_tab(&repo, cat), "{cat:?} must be absent under Repo");
             assert!(
                 has_tab(&global, cat),
                 "{cat:?} must be present under Global"
             );
         }
-        assert!(
-            has_tab(&repo, SettingsCategory::Sandbox),
-            "repo-overridable"
-        );
-        let profile = SettingsView::categories_for_scope(SettingsScope::Profile);
-        for cat in [SettingsCategory::Systemd, SettingsCategory::Keybinds] {
-            assert!(has_tab(&global, cat), "{cat:?}");
-            assert!(!has_tab(&profile, cat), "{cat:?} is global-only");
-            assert!(!has_tab(&repo, cat), "{cat:?} is global-only");
+        for cat in [SettingsCategory::SANDBOX, SettingsCategory::HOOKS] {
+            assert!(has_tab(&repo, cat), "{cat:?} has repo-editable fields");
         }
+        let profile = SettingsView::categories_for_scope(SettingsScope::Profile);
+        assert!(has_tab(&profile, SettingsCategory::IDLE_AND_SLEEP));
+        assert!(!has_tab(&profile, SettingsCategory::TUI_KEYS_AND_LIVE_SEND));
+        assert!(!has_tab(&repo, SettingsCategory::TUI_KEYS_AND_LIVE_SEND));
     }
 }
 
@@ -1443,7 +1439,7 @@ mod loaded_value_tests {
         view.selected_category = view
             .categories
             .iter()
-            .position(|row| row.as_tab() == Some(SettingsCategory::Session))
+            .position(|row| row.as_tab() == Some(SettingsCategory::DEFAULTS))
             .expect("the Session tab is visible for the global scope");
         view.rebuild_fields();
         assert!(
@@ -1736,9 +1732,9 @@ mod dirty_tracking_tests {
                 view.snapshot_baseline();
                 view.plugin_manager = crate::tui::dialogs::PluginManagerDialog::embedded();
                 let category = if editor == "unrelated" {
-                    SettingsCategory::Worktree
+                    SettingsCategory::WORKTREES
                 } else {
-                    SettingsCategory::Plugins
+                    SettingsCategory::PLUGINS
                 };
                 view.selected_category = view
                     .categories
@@ -1972,7 +1968,7 @@ mod dirty_tracking_tests {
             let plugins_idx = view
                 .categories
                 .iter()
-                .position(|r| *r == CategoryRow::Tab(SettingsCategory::Plugins))
+                .position(|r| *r == CategoryRow::Tab(SettingsCategory::PLUGINS))
                 .expect("Plugins tab exists in Global scope");
             view.selected_category = plugins_idx;
             view.rebuild_fields();
@@ -1988,7 +1984,7 @@ mod dirty_tracking_tests {
             );
             assert_ne!(
                 view.current_category(),
-                SettingsCategory::Plugins,
+                SettingsCategory::PLUGINS,
                 "the Global-only Plugins tab falls back to another tab in Profile scope"
             );
         }

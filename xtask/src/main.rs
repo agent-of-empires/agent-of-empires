@@ -19,6 +19,8 @@ enum Commands {
     GenDocs,
     /// Generate the web dashboard's setting-name types from the settings schema
     GenSettingsKeys,
+    /// Generate the shared Settings navigation used by the TUI and web dashboard
+    GenSettingsLayout,
     /// Generate the web dashboard's live-stream wire types from the Rust ones
     GenLiveWire,
     /// Generate the web dashboard's runtime protocol constant from the daemon's
@@ -55,6 +57,7 @@ fn main() {
     match args.command {
         Commands::GenDocs => generate_cli_docs(),
         Commands::GenSettingsKeys => generate_settings_keys(),
+        Commands::GenSettingsLayout => generate_settings_layout(),
         Commands::GenLiveWire => generate_live_wire(),
         Commands::GenRuntimeProtocol => generate_runtime_protocol(),
         Commands::GenMetaSchema => generate_meta_schema(),
@@ -441,6 +444,19 @@ fn generate_meta_schema() {
     )
     .expect("Failed to write the _meta.aoe schema");
     println!("Generated _meta.aoe schema at {META_SCHEMA_PATH}");
+}
+
+const SETTINGS_LAYOUT_PATH: &str = "web/src/lib/generated/settingsLayout.ts";
+
+fn generate_settings_layout() {
+    let path = Path::new(SETTINGS_LAYOUT_PATH);
+    fs::create_dir_all(path.parent().unwrap()).expect("Failed to create generated directory");
+    fs::write(
+        path,
+        agent_of_empires::session::config::settings_schema::layout::typescript_declarations(),
+    )
+    .expect("Failed to write Settings layout");
+    println!("Generated Settings layout at {}", path.display());
 }
 
 const SETTINGS_KEYS_PATH: &str = "web/src/lib/generated/settingsKeys.ts";

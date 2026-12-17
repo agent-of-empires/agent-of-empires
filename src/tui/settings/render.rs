@@ -379,13 +379,13 @@ impl SettingsView {
         let layout = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
-                Constraint::Length(21), // Categories
+                Constraint::Length(26), // Categories
                 Constraint::Min(40),    // Fields
             ])
             .split(area);
 
         self.render_categories(frame, layout[0], theme);
-        if self.current_category() == SettingsCategory::Plugins {
+        if self.current_category() == SettingsCategory::PLUGINS {
             let focused = self.focus == SettingsFocus::Fields;
             // Master-detail: the manager list on top, the selected plugin's
             // fields beneath. While the manager captures input (discover mode,
@@ -452,12 +452,25 @@ impl SettingsView {
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
+        let viewport = inner.height as usize;
+        if self.selected_category < self.categories_scroll_offset {
+            self.categories_scroll_offset = self.selected_category;
+        } else if self.selected_category >= self.categories_scroll_offset + viewport {
+            self.categories_scroll_offset = self.selected_category + 1 - viewport;
+        }
+        self.categories_scroll_offset = self
+            .categories_scroll_offset
+            .min(self.categories.len().saturating_sub(viewport));
+        let offset = self.categories_scroll_offset;
+
         // Sections are non-selectable dividers sharing the tabs' horizontal
         // slot, so they read as headings above the tabs that follow.
         let items: Vec<ListItem> = self
             .categories
             .iter()
             .enumerate()
+            .skip(offset)
+            .take(viewport)
             .map(|(i, row)| match row {
                 CategoryRow::Section(label) => {
                     // `theme.text`, not dimmed, so dividers read as headings
@@ -489,10 +502,17 @@ impl SettingsView {
 
         // Hit rect per Tab row, mirroring the List's top-down layout from
         // `inner.y`. Section dividers are skipped.
-        for (i, row) in self.categories.iter().enumerate() {
-            if matches!(row, CategoryRow::Tab(_)) && (i as u16) < inner.height {
+        for (i, row) in self
+            .categories
+            .iter()
+            .enumerate()
+            .skip(offset)
+            .take(viewport)
+        {
+            if matches!(row, CategoryRow::Tab(_)) {
+                let y = inner.y + (i - offset) as u16;
                 self.category_rects
-                    .push((i, Rect::new(inner.x, inner.y + i as u16, inner.width, 1)));
+                    .push((i, Rect::new(inner.x, y, inner.width, 1)));
             }
         }
 
@@ -551,33 +571,34 @@ impl SettingsView {
         }
 
         let current_category = self.current_category();
-        let warning_offset = if current_category == SettingsCategory::Sound && is_ssh_session() {
-            let warning = vec![
-                Line::from(vec![
-                    Span::styled("⚠ ", Style::default().fg(theme.waiting)),
-                    Span::styled(
-                        "Warning: Audio playback doesn't work over SSH",
-                        Style::default().fg(theme.waiting),
-                    ),
-                ]),
-                Line::from(vec![Span::styled(
-                    "  Sounds require local terminal with audio output.",
-                    Style::default().fg(theme.dimmed),
-                )]),
-                Line::from(""),
-            ];
-            let warning_widget = Paragraph::new(warning);
-            let warning_area = Rect {
-                x: inner.x,
-                y: inner.y,
-                width: inner.width,
-                height: 3,
+        let warning_offset =
+            if current_category == SettingsCategory::NOTIFICATIONS && is_ssh_session() {
+                let warning = vec![
+                    Line::from(vec![
+                        Span::styled("⚠ ", Style::default().fg(theme.waiting)),
+                        Span::styled(
+                            "Warning: Audio playback doesn't work over SSH",
+                            Style::default().fg(theme.waiting),
+                        ),
+                    ]),
+                    Line::from(vec![Span::styled(
+                        "  Sounds require local terminal with audio output.",
+                        Style::default().fg(theme.dimmed),
+                    )]),
+                    Line::from(""),
+                ];
+                let warning_widget = Paragraph::new(warning);
+                let warning_area = Rect {
+                    x: inner.x,
+                    y: inner.y,
+                    width: inner.width,
+                    height: 3,
+                };
+                frame.render_widget(warning_widget, warning_area);
+                3u16
+            } else {
+                0u16
             };
-            frame.render_widget(warning_widget, warning_area);
-            3u16
-        } else {
-            0u16
-        };
 
         let fields_viewport_height = inner.height.saturating_sub(warning_offset);
         self.fields_viewport_height = fields_viewport_height;
@@ -1580,7 +1601,7 @@ mod field_height_tests {
             label: "Test Label".to_string(),
             description: "alpha beta gamma delta".to_string(),
             value: FieldValue::Bool(false),
-            category: SettingsCategory::Interaction,
+            category: SettingsCategory::DEFAULTS,
             has_override: false,
             inherited_display: None,
         };
@@ -1605,7 +1626,7 @@ mod field_height_tests {
             label: "Section".to_string(),
             description: "alpha beta gamma delta".to_string(),
             value: FieldValue::SectionHeader,
-            category: SettingsCategory::Acp,
+            category: SettingsCategory::DEFAULTS,
             has_override: false,
             inherited_display: None,
         };
@@ -1652,7 +1673,7 @@ mod status_message_tests {
             label: label.to_string(),
             description: desc.to_string(),
             value: FieldValue::Bool(false),
-            category: SettingsCategory::Sandbox,
+            category: SettingsCategory::SANDBOX,
             has_override: false,
             inherited_display: None,
         }
@@ -1669,9 +1690,59 @@ mod status_message_tests {
             .draw(|f| view.render_content(f, f.area(), &theme))
             .unwrap();
         let text = buffer_text(terminal.backend().buffer());
-        for label in ["Lifecycle Hooks", "Status Hooks", "ACP"] {
-            assert!(text.contains(&format!(" {label} ")), "{label}:\n{text}");
+        for page in crate::session::config::settings_schema::SETTINGS_GROUPS
+            .iter()
+            .flat_map(|group| group.pages)
+            .filter(|page| page.tui)
+        {
+            assert!(text.contains(page.label), "{}:\n{text}", page.label);
         }
+    }
+
+    #[test]
+    #[serial]
+    fn category_nav_scrolls_to_follow_the_selected_page() {
+        use super::super::CategoryRow;
+
+        let (_temp, _guard, mut view) = fresh_view();
+        view.selected_category = view
+            .categories
+            .iter()
+            .rposition(|row| matches!(row, CategoryRow::Tab(_)))
+            .expect("at least one page");
+        view.rebuild_fields();
+        let theme = load_theme("empire");
+        let mut terminal = Terminal::new(TestBackend::new(120, 12)).unwrap();
+        terminal
+            .draw(|f| view.render_content(f, f.area(), &theme))
+            .unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(
+            text.contains("CityHall"),
+            "last page is off screen:
+{text}"
+        );
+        assert!(
+            !text.contains("> Theme"),
+            "start should scroll away:
+{text}"
+        );
+
+        view.selected_category = view
+            .categories
+            .iter()
+            .position(|row| matches!(row, CategoryRow::Tab(_)))
+            .unwrap();
+        view.rebuild_fields();
+        terminal
+            .draw(|f| view.render_content(f, f.area(), &theme))
+            .unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(
+            text.contains("> Theme"),
+            "first page did not return:
+{text}"
+        );
     }
 
     /// Schema flags render as tags on the label line, and a plain row has none.
@@ -2140,7 +2211,7 @@ mod status_message_tests {
             label: "Environment Variables".to_string(),
             description: "Env entries for the sandbox.".to_string(),
             value: FieldValue::List(Vec::new()),
-            category: SettingsCategory::Sandbox,
+            category: SettingsCategory::SANDBOX,
             has_override: false,
             inherited_display: None,
         }];
@@ -2172,14 +2243,14 @@ mod status_message_tests {
         view.search_input = Some(tui_input::Input::new("sandbox".to_string()));
         view.search_hits = vec![
             SearchHit {
-                category: SettingsCategory::Sandbox,
+                category: SettingsCategory::SANDBOX,
                 field_ident: "sandbox.default_image".to_string(),
                 field_label: "Default Image".to_string(),
                 category_label: "Sandbox",
                 value_display: "SEARCHVALUE".to_string(),
             },
             SearchHit {
-                category: SettingsCategory::Sandbox,
+                category: SettingsCategory::SANDBOX,
                 field_ident: "sandbox.custom_instruction".to_string(),
                 field_label: "Custom Instruction".to_string(),
                 category_label: "Sandbox",
@@ -2236,7 +2307,7 @@ mod status_message_tests {
             label: "Environment Variables".to_string(),
             description: "Env entries.".to_string(),
             value: FieldValue::List(vec!["AAA".to_string(), "BBB".to_string()]),
-            category: SettingsCategory::Sandbox,
+            category: SettingsCategory::SANDBOX,
             has_override: false,
             inherited_display: None,
         }];
@@ -2293,7 +2364,7 @@ mod status_message_tests {
             label: "Memory Limit".to_string(),
             description: "Memory ceiling for sandbox containers.".to_string(),
             value: FieldValue::OptionalText(Some("not-a-size".to_string())),
-            category: SettingsCategory::Sandbox,
+            category: SettingsCategory::SANDBOX,
             has_override: false,
             inherited_display: None,
         }];
@@ -2342,17 +2413,17 @@ mod status_message_tests {
         let (_temp, _guard, mut view) = fresh_view();
         let tabs: Vec<usize> = (0..view.categories.len())
             .filter(|&i| {
-                matches!(view.categories[i], CategoryRow::Tab(c) if c != SettingsCategory::Plugins)
+                matches!(view.categories[i], CategoryRow::Tab(c) if c != SettingsCategory::PLUGINS)
             })
             .collect();
         let mut both_ends = Vec::new();
-        // Panel widths of an 80- and a 120-column terminal (the categories take 20).
+        // Panel widths of an 80- and a 120-column terminal, less the category column.
         for (width, height) in [(60u16, 30u16), (100, 30), (60, 9)] {
             for &tab in &tabs {
                 view.selected_category = tab;
                 view.rebuild_fields();
                 view.fields_scroll_offset = 0;
-                let tall = paint_fields(&mut view, width, 400);
+                let tall = paint_fields(&mut view, width, 1200);
                 let content = content_height(&view);
                 assert!(
                     content <= view.fields_viewport_height,

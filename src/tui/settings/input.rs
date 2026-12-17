@@ -65,7 +65,7 @@ impl SettingsView {
         // The Plugins category hosts the plugin manager above the active
         // plugins' fields. Tab toggles sub-focus; the manager owns every key
         // while it holds it, otherwise keys fall through to field handling.
-        if self.current_category() == SettingsCategory::Plugins
+        if self.current_category() == SettingsCategory::PLUGINS
             && self.focus == SettingsFocus::Fields
         {
             // Scope keys still switch scope here, except while the manager
@@ -803,7 +803,7 @@ impl SettingsView {
             self.selected_field = idx;
             // On the Plugins tab the click must also move sub-focus, or the
             // keyboard would keep driving the manager above.
-            if self.current_category() == SettingsCategory::Plugins {
+            if self.current_category() == SettingsCategory::PLUGINS {
                 self.plugins_fields_focus = true;
             }
             // A checkbox row toggles on click; other types stay select-only,
@@ -1137,7 +1137,7 @@ mod tests {
             assert_eq!(view.selected_field, field_before);
         }
 
-        /// Default Agent lives on the Agents tab, so the jump also has to
+        /// Default Agent lives on Defaults, so the jump also has to
         /// cross categories cleanly.
         #[test]
         #[serial]
@@ -1149,7 +1149,7 @@ mod tests {
             let first = view.search_hits.first().expect("hits for 'sandbox'");
             assert_eq!(
                 first.category,
-                crate::tui::settings::SettingsCategory::Sandbox,
+                crate::tui::settings::SettingsCategory::SANDBOX,
                 "{:?}",
                 first.field_label
             );
@@ -1171,8 +1171,8 @@ mod tests {
             );
             assert_eq!(
                 view.current_category(),
-                crate::tui::settings::SettingsCategory::Agents,
-                "must jump to the Agents tab (where Default Agent lives)"
+                crate::tui::settings::SettingsCategory::DEFAULTS,
+                "must jump to Defaults (where Default Agent lives)"
             );
             assert_eq!(
                 view.fields[view.selected_field].ident(),
@@ -1198,14 +1198,14 @@ mod tests {
             );
             assert_eq!(
                 view.current_category(),
-                crate::tui::settings::SettingsCategory::Session,
-                "Down from Theme should land on Session, skipping the Sessions section header"
+                crate::tui::settings::SettingsCategory::LAYOUT,
+                "Down from Theme should land on Layout in the shared Appearance group"
             );
             press(&mut view, KeyCode::Up);
             assert_eq!(
                 view.current_category(),
-                crate::tui::settings::SettingsCategory::Theme,
-                "Up from Session should return to Theme, skipping the Sessions/Appearance headers"
+                crate::tui::settings::SettingsCategory::THEME,
+                "Up from Layout should return to Theme within Appearance"
             );
         }
 
