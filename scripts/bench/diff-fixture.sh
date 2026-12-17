@@ -18,7 +18,9 @@ git add big.lock
 git -c user.name=bench -c user.email=bench@example.com commit -q -m "add big.lock"
 
 git checkout -q -b bench
-{ seq 1 10000 | sed 's/^/dep-/'; seq 1 10000 | sed 's/^/new-/'; } > big.lock
+# Keep 10000 of the 23000 lines evenly spread and add a new line after each,
+# so hunks alternate across the whole file (about +10000/-13000).
+seq 1 23000 | awk '{ k = int($1 * 10000 / 23000); if (k != int(($1 - 1) * 10000 / 23000)) { print "dep-" $1; print "new-" k } }' > big.lock
 
 for i in $(seq 1 100); do
   mkdir -p "untracked/$i"
