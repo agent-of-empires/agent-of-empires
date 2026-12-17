@@ -3965,7 +3965,12 @@ mod tests {
             .unwrap()
             .success());
         assert_eq!(only_pane_id(name), first);
-        send(TmuxKey::Literal("stale".into()));
+        worker.send(TmuxKey::Literal("stale".into()));
+        wait_until(
+            "pinned worker rejects the lost pane",
+            std::time::Duration::from_secs(5),
+            || worker.pinned_pane_lost(),
+        );
         // An ordinary write fences the observation of the still-live replacement.
         crate::tmux::InputPane::Resolved(&first)
             .send_literal("fence")
