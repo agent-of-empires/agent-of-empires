@@ -2071,8 +2071,6 @@ impl HomeView {
         )
     }
 
-    /// One list row, with `attention` counted once for the frame.
-    #[allow(clippy::too_many_arguments)]
     /// Line count of each list row: a session row plus its display-only subagent lines.
     pub(super) fn list_row_heights(&self, list_len: usize) -> Vec<usize> {
         self.flat_items[..list_len]
@@ -2136,6 +2134,8 @@ impl HomeView {
         lines
     }
 
+    /// One list row, with `attention` counted once for the frame.
+    #[allow(clippy::too_many_arguments)]
     fn render_list_line(
         &self,
         item: &Item,
