@@ -2109,6 +2109,19 @@ impl AcpState {
     /// belongs to, so it replaces the transcript tailer's heuristics and,
     /// unlike them, may reopen an idle agent that was messaged again.
     fn apply_subagent(&mut self, mut subagent: SubagentRecord, at: Timestamp) {
+        // A replay on a new connection announces a child without the link,
+        // model and background flag the log already holds.
+        if let Some(existing) = self
+            .subagents
+            .iter()
+            .find(|s| s.session_id == subagent.session_id)
+        {
+            subagent.parent_tool_call_id = subagent
+                .parent_tool_call_id
+                .or_else(|| existing.parent_tool_call_id.clone());
+            subagent.model = subagent.model.or_else(|| existing.model.clone());
+            subagent.background |= existing.background;
+        }
         if let Some(tool_call_id) = subagent.parent_tool_call_id.as_deref() {
             if let Some(agent) = self
                 .background_agents
@@ -3266,6 +3279,22 @@ mod tests {
             started_at: Timestamp::now(),
             workflow: None,
         }
+    }
+
+    /// A `session/load` replay announces a known child bare; it keeps its card.
+    #[test]
+    fn a_replayed_child_keeps_the_card_link_the_log_holds() {
+        let mut bare = subagent(SubagentState::Idle, Some("cancelled"));
+        let Event::SubagentUpdated {
+            subagent: record, ..
+        } = &mut bare
+        else {
+            unreachable!()
+        };
+        record.parent_tool_call_id = None;
+        let s = applied([subagent(SubagentState::Running, None), bare]);
+        assert_eq!(s.subagents[0].parent_tool_call_id.as_deref(), Some("tc1"));
+        assert_eq!(s.subagents[0].state, SubagentState::Idle);
     }
 
     fn subagent(state: SubagentState, stop_reason: Option<&str>) -> Event {
