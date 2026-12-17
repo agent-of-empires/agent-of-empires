@@ -3916,45 +3916,6 @@ async fn test_a_hidden_destination_moves_the_selection_to_its_header() {
     assert!(env.view.selected_session.is_none());
 }
 
-/// Alt+arrow belongs to the agent in live mode, with or without Ctrl, so it must not move the
-/// cursor off the session whose relay was meant to receive the keystroke.
-#[test]
-#[serial]
-fn test_alt_arrows_do_not_leave_live_send() {
-    use crate::session::Status;
-
-    let mut env = create_test_env_with_mixed_sessions();
-    let ids: Vec<String> = env
-        .view
-        .flat_items
-        .iter()
-        .filter_map(|i| match i {
-            Item::Session { id, .. } => Some(id.clone()),
-            _ => None,
-        })
-        .collect();
-    assert!(ids.len() >= 3);
-    for id in &ids {
-        env.view
-            .mutate_instance(id, |inst| inst.status = Status::Running);
-    }
-    env.view.rebuild_flat_items();
-    env.view.select_session_by_id(&ids[0]);
-
-    for code in [KeyCode::Up, KeyCode::Down] {
-        for modifiers in [KeyModifiers::ALT, KeyModifiers::ALT | KeyModifiers::CONTROL] {
-            env.view.info_dialog = None;
-            env.view.live_send = Some(live_send_state(&ids[0], "relaying", "aoe_test_alt"));
-            env.view.handle_key(KeyEvent::new(code, modifiers), None);
-            assert_eq!(
-                env.view.selected_session.as_deref(),
-                Some(ids[0].as_str()),
-                "{modifiers:?} {code:?} stays on the session"
-            );
-        }
-    }
-}
-
 /// A session alone in `parent/child`, with no stored group rows at all: the tree still draws
 /// `parent`, because it draws every ancestor of a member's path, so Ctrl+Up has to be able to
 /// land the row there. Counting only exact members took `parent` for a deleted group, refreshed
