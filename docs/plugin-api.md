@@ -337,7 +337,7 @@ Current limits of a takeover's rows, which core does not yet apply:
 - The first fill of a new store uses the fallback's copy lists. An explicit array replaces the lists for later refreshes, but cannot leave a fallback file out of a new store's first fill.
 - The managed environment check reads only the fallback's rows, so a differing `config_dir_env_var` is not enforced.
 
-The install and update consent prompt lists each declared row: its source, its destination and the files copied.
+The install and update consent prompt lists each row a launch applies: its source, its destination and the files copied.
 
 ### Report and reply files
 

@@ -694,6 +694,16 @@ pub(crate) fn takes_over(plugin_id: &str, integration: &AgentIntegrationContribu
         && aoe_plugin_api::PluginId::new(plugin_id).is_ok_and(|id| id.is_reserved_namespace())
 }
 
+/// Whether a launch applies `integration`'s `sandbox_mounts`, which is what
+/// consent may list as copied.
+pub(crate) fn applies_sandbox_mounts(
+    plugin_id: &str,
+    integration: &AgentIntegrationContribution,
+) -> bool {
+    takes_over(plugin_id, integration)
+        && crate::session::config::container_config::sandbox_mounts_apply(integration)
+}
+
 /// Digest of the bundled env every inheriting takeover in `integrations` keeps,
 /// so a grant is bound to it. `None` when no takeover inherits.
 pub(crate) fn inherited_env_policy(
@@ -1031,9 +1041,7 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             trust.sandbox
         ));
     }
-    let applied_mounts = if takes_over
-        && crate::session::config::container_config::sandbox_mounts_apply(integration)
-    {
+    let applied_mounts = if applies_sandbox_mounts(plugin_id, integration) {
         &integration.sandbox_mounts[..]
     } else {
         &[]
