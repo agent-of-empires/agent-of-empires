@@ -141,20 +141,11 @@ struct Fake {
     arrived: Semaphore,
     release: Semaphore,
     stream_release: Semaphore,
-    stream_closed: Semaphore,
 }
 
 impl Fake {
     fn resource(&self) -> String {
         format!("{}/mcp", self.base)
-    }
-}
-
-struct StreamClosed(Arc<Fake>);
-
-impl Drop for StreamClosed {
-    fn drop(&mut self) {
-        self.0.stream_closed.add_permits(1);
     }
 }
 
@@ -176,7 +167,6 @@ impl FakeOAuth {
             arrived: Semaphore::new(0),
             release: Semaphore::new(0),
             stream_release: Semaphore::new(0),
-            stream_closed: Semaphore::new(0),
         });
         let app = Router::new()
             .route("/mcp", any(mcp))
@@ -250,10 +240,6 @@ impl FakeOAuth {
 
     pub fn release_stream(&self) {
         self.fake.stream_release.add_permits(1);
-    }
-
-    pub async fn stream_closed(&self) {
-        self.fake.stream_closed.acquire().await.unwrap().forget();
     }
 
     pub fn authorized_initializes(&self) -> usize {
@@ -379,21 +365,20 @@ async fn mcp(
 }
 
 fn event_stream(fake: Arc<Fake>, id: serde_json::Value) -> Response {
-    let closed = StreamClosed(fake);
     let first =
         format!("event: message\ndata: {{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}\n\n");
-    let events = futures_util::stream::unfold((0u8, closed), move |(step, closed)| {
+    let events = futures_util::stream::unfold((0u8, fake), move |(step, fake)| {
         let first = first.clone();
         async move {
             let event = match step {
                 0 => first,
                 1 => {
-                    closed.0.stream_release.acquire().await.ok()?.forget();
+                    fake.stream_release.acquire().await.ok()?.forget();
                     SECOND_EVENT.to_string()
                 }
                 _ => return None,
             };
-            Some((Ok::<_, std::convert::Infallible>(event), (step + 1, closed)))
+            Some((Ok::<_, std::convert::Infallible>(event), (step + 1, fake)))
         }
     });
     (

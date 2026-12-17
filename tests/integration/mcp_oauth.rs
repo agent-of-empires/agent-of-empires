@@ -2,13 +2,13 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use agent_of_empires::mcp_oauth::{self, Discovery, OAuthError, OAuthHttp, Pkce};
+use agent_of_empires::mcp_oauth::{self, Discovery, OAuthError, Pkce};
 use agent_of_empires::server::mcp_auth::{
     CallbackInput, LoginError, LoginManager, LoginNotifier, LoginStarted, RedirectMode, TokenError,
 };
 use agent_of_empires::session::mcp::mcp_auth::{McpAuthKey, McpAuthKeyId};
 use agent_of_empires::session::mcp::mcp_auth_store::{
-    AuthServerMetadata, ClientRegistration, McpAuthStore, StoredLogin, TokenSet,
+    AuthServerMetadata, ClientRegistration, McpAuthStore, StoredLogin,
 };
 use agent_of_empires::session::mcp::mcp_model::McpProvenance;
 use reqwest::header;
@@ -42,25 +42,6 @@ async fn authorize(discovery: &Discovery, client: &ClientRegistration) -> (Strin
     };
     assert_eq!(param("state"), "state-1");
     (param("code"), pkce)
-}
-
-async fn login(fake: &FakeOAuth, http: &OAuthHttp) -> (Discovery, ClientRegistration, TokenSet) {
-    let discovery = mcp_oauth::discover(http, &fake.resource()).await.unwrap();
-    let client = mcp_oauth::register_client(http, &discovery, REDIRECT_URI)
-        .await
-        .unwrap();
-    let (code, pkce) = authorize(&discovery, &client).await;
-    let token = mcp_oauth::exchange_code(
-        http,
-        &discovery,
-        &client,
-        REDIRECT_URI,
-        &code,
-        &pkce.verifier,
-    )
-    .await
-    .unwrap();
-    (discovery, client, token)
 }
 
 #[tokio::test]
@@ -3570,7 +3551,6 @@ enum ScriptedReply {
     Result,
     Accepted,
     Status(u16),
-    Hang,
     Gated(std::sync::Arc<tokio::sync::Semaphore>, Box<ScriptedReply>),
 }
 
@@ -3677,7 +3657,6 @@ impl ScriptedMcp {
                             ScriptedReply::Result => (200, String::new(), result.to_string()),
                             ScriptedReply::Accepted => (202, String::new(), String::new()),
                             ScriptedReply::Status(status) => (status, String::new(), String::new()),
-                            ScriptedReply::Hang => std::future::pending().await,
                             ScriptedReply::Gated(..) => unreachable!(),
                         };
                         let response = format!(
