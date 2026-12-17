@@ -1966,22 +1966,6 @@ impl SuggestionsView {
         }
         detail
     }
-
-    #[cfg(test)]
-    pub(super) fn idle_for_test() -> Self {
-        Self::empty()
-    }
-
-    /// The areas the last render recorded and the detail's scroll state.
-    #[cfg(test)]
-    pub(super) fn wheel_state_for_test(&self) -> (Rect, Rect, u16, u16) {
-        (
-            self.list_area.get(),
-            self.detail_area.get(),
-            self.detail_scroll,
-            self.detail_scroll_max.get(),
-        )
-    }
 }
 
 /// How often the Home list reloads the suggestions snapshot.
@@ -2555,12 +2539,6 @@ impl SuggestionsFeed {
             }
         });
         Self::with_worker(worker)
-    }
-
-    #[cfg(test)]
-    pub(super) fn failed_load_for_test(message: &str) -> Self {
-        let seeded = Res::Snapshot(Err(message.into()));
-        Self::with_worker(Worker::seeded_for_test("test-suggestions-feed", seeded))
     }
 
     /// A reload the user asked for, so its failure is shown.

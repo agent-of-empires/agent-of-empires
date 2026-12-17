@@ -80,6 +80,43 @@ async fn trash_then_restore_round_trip() {
     );
 }
 
+/// A daemon trash whose worktree move landed degraded reaches the TUI runtime dialog.
+#[tokio::test]
+#[serial]
+async fn trash_relocation_warning_reaches_the_dialog() {
+    let mut env = create_test_env_with_sessions(2);
+    let state = native_state(&["test"]).await;
+    apply_published(&mut env.view, &state).await;
+    let id = env.view.instance_at(0).id.clone();
+    let mut respond = env.view.session_feed.request_driver_for_test();
+    env.view.trash_session_by_id(&id);
+    let (status, headers, value) = request_with_headers(
+        &state,
+        "POST",
+        &format!("/api/sessions/{id}/trash"),
+        serde_json::json!({"kill_pane":true}),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {value}");
+    let mut outcome: crate::daemon::TrashOutcome =
+        serde_json::from_value(value["outcome"].clone()).unwrap();
+    outcome.relocation = crate::daemon::TrashRelocationOutcome::Relocated {
+        warning: Some("submodule x is not repointed".to_string()),
+    };
+    let receipt = crate::daemon::MutationReceipt {
+        cursor: super::pickers_groups_sort::receipt_cursor(&headers),
+        outcome,
+    };
+    assert!(respond(Ok(
+        crate::tui::session_feed::SessionCommandOutcome::Trashed(receipt)
+    ))
+    .is_some());
+    env.view.apply_session_feed();
+    apply_published(&mut env.view, &state).await;
+    let dialog = env.view.info_dialog.as_ref().expect("runtime dialog");
+    assert!(dialog.message().contains("submodule x is not repointed"));
+}
+
 /// A plain session's no-relocation teardown releases its durable Trash reservation
 /// before the worker publishes completion.
 #[tokio::test]

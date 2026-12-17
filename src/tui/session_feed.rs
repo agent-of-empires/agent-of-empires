@@ -2861,13 +2861,6 @@ impl SessionFeed {
             .map_or(2, |snapshot| snapshot.cursor.revision + 1)
     }
 
-    /// What a reconnect leaves behind: no applied snapshot until the new connection's first.
-    #[cfg(test)]
-    pub(crate) fn forget_applied_for_test(&mut self) {
-        (self.sender, self.receiver) = tokio::sync::watch::channel(None);
-        self.applied = None;
-    }
-
     #[cfg(test)]
     pub(crate) fn set_mutation_permission_for_test(&self, allowed: bool) {
         set_grant(&self.grant, allowed);

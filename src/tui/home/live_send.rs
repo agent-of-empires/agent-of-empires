@@ -39,9 +39,6 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 /// cross-process uniqueness.
 static LIVE_SEND_WORKER_COUNTER: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
-#[cfg(test)]
-static LIVE_CAPTURE_WORKER_TEST_COUNTER: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
 #[cfg(all(unix, feature = "e2e-tests"))]
 mod vt_arm_test_support;
 
@@ -1129,8 +1126,6 @@ pub(in crate::tui) struct LiveCaptureWorker {
     /// counter and replaces a worker that stops advancing.
     cycles: std::sync::Arc<std::sync::atomic::AtomicU64>,
     #[cfg(test)]
-    test_id: u64,
-    #[cfg(test)]
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -2030,9 +2025,6 @@ impl LiveCaptureWorker {
             clipboard_capture_enabled,
             cycles,
             #[cfg(test)]
-            test_id: LIVE_CAPTURE_WORKER_TEST_COUNTER
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            #[cfg(test)]
             thread: Some(thread),
         }
     }
@@ -2234,30 +2226,6 @@ impl LiveCaptureWorker {
     #[cfg(test)]
     pub(in crate::tui) fn current_generation_for_test(&self) -> u64 {
         self.target.generation
-    }
-    #[cfg(test)]
-    pub(in crate::tui) fn stop_for_test(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        self.nudge();
-        if let Some(thread) = self.thread.take() {
-            thread.join().expect("capture worker must stop cleanly");
-        }
-    }
-
-    #[cfg(test)]
-    pub(in crate::tui) fn id_for_test(&self) -> u64 {
-        self.test_id
-    }
-    #[cfg(test)]
-    pub(in crate::tui) fn set_cycles_for_test(&self, cycles: u64) {
-        self.cycles
-            .store(cycles, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Hand-publish a frame into the mailbox for consumer-side tests.
-    #[cfg(test)]
-    pub(in crate::tui) fn inject_frame_for_test(&self, budget: usize, content: &str) {
-        self.inject_frame_with_cursor_for_test(budget, content, None);
     }
 
     #[cfg(test)]
