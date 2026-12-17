@@ -40,7 +40,8 @@ describe("SessionRow subagents", () => {
     expect(rows.every((r) => r.closest("a")?.getAttribute("data-testid") === "sidebar-session-row")).toBe(true);
     expect(screen.getByTestId("sidebar-subagent-rows").getAttribute("aria-hidden")).toBe("true");
     const link = screen.getByTestId("sidebar-session-row");
-    expect(link.getAttribute("aria-label") ?? link.textContent).not.toContain("Child 1");
+    expect(link.getAttribute("href")).not.toBeNull();
+    expect(screen.queryByRole("link", { name: /Child 1/ })).toBeNull();
     const description = link
       .getAttribute("aria-describedby")!
       .split(" ")
