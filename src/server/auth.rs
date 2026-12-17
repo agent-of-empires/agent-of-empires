@@ -13,7 +13,6 @@ use axum::{
 use super::principal::Principal;
 use super::AppState;
 use crate::session::mcp::mcp_auth::McpAuthKeyId;
-pub(crate) use crate::util::constant_time_eq;
 
 /// Build a Set-Cookie header value with optional Secure flag for HTTPS tunnels.
 fn build_cookie(token: &str, secure: bool, max_age_secs: u64) -> String {

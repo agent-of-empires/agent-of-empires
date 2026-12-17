@@ -5,25 +5,9 @@
 //! bind address or allowed host is involved. The directory is mounted, not the socket, so a
 //! socket recreated by a daemon restart shows up in running containers.
 
-/// Where every sandbox container mounts the socket directory, read-only.
-pub const CONTAINER_DIR: &str = "/aoe/plugin-mcp";
-pub const SOCKET_FILE: &str = "mcp.sock";
-pub const FORWARDER_FILE: &str = "forward.mjs";
-pub const OAUTH_ROUTE_ARG: &str = "--oauth";
 /// The only `Host` the socket router accepts; the forwarder sends it.
 #[cfg(target_os = "linux")]
 pub const SOCKET_HOST: &str = "aoe-plugin-mcp.invalid";
-pub const TOKEN_ENV: &str = "AOE_PLUGIN_MCP_TOKEN";
-pub const SESSION_ENV: &str = "AOE_PLUGIN_MCP_SESSION";
-pub const HEADERS_ENV: &str = "AOE_PLUGIN_MCP_HEADERS";
-
-pub fn container_socket() -> String {
-    format!("{CONTAINER_DIR}/{SOCKET_FILE}")
-}
-
-pub fn container_forwarder() -> String {
-    format!("{CONTAINER_DIR}/{FORWARDER_FILE}")
-}
 
 #[cfg(target_os = "linux")]
 pub use linux::*;
@@ -31,11 +15,9 @@ pub use linux::*;
 #[cfg(target_os = "linux")]
 mod linux {
     use std::io::Write;
-    use std::os::fd::{AsRawFd, OwnedFd};
-    use std::os::unix::fs::{
-        DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
-    };
-    use std::path::{Path, PathBuf};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    use std::path::Path;
     use std::sync::Arc;
 
     use axum::extract::{Request, State};
@@ -44,110 +26,15 @@ mod linux {
     use axum::response::{IntoResponse, Response};
     use tokio::net::UnixListener;
 
-    use super::{CONTAINER_DIR, FORWARDER_FILE, SOCKET_FILE, SOCKET_HOST};
-    use crate::containers::{InspectedContainer, VolumeMount};
+    use super::SOCKET_HOST;
+    use crate::containers::InspectedContainer;
     use crate::server::daemon_endpoint::SandboxSocket;
     use crate::server::state::AppState;
+    use crate::session::mcp::plugin_socket::{
+        anchored, host_dir, open_dir, real_path, CONTAINER_DIR, FORWARDER_FILE, SOCKET_FILE,
+    };
 
     pub(crate) const FORWARDER: &str = include_str!("../../assets/plugin-mcp/forward.mjs");
-    const DIR_NAME: &str = "plugin-mcp";
-
-    fn host_dir() -> anyhow::Result<PathBuf> {
-        Ok(crate::session::get_app_dir()?.join(DIR_NAME))
-    }
-
-    /// Opens `dir`, created private to this user if missing, only when it is a real directory
-    /// owned by this user that nobody else can write, under the ancestors the daemon socket
-    /// directory accepts; later operations go through the handle, so a swapped path cannot
-    /// redirect them. Returns the handle with the checked real path: only that path may reach
-    /// a container runtime, which would resolve a symlink again at mount time. Never removed:
-    /// running containers mount it.
-    fn open_dir(dir: &Path) -> std::io::Result<(OwnedFd, PathBuf)> {
-        let dir = &real_path(dir)?;
-        match std::fs::DirBuilder::new().mode(0o700).create(dir) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
-        let refused = |path: &Path, mode: u32, cause: &str, remedy: &str| {
-            std::io::Error::other(format!(
-                "{} is {cause} (mode {:04o}).\nResolve this by: {remedy}",
-                path.display(),
-                mode & 0o7777
-            ))
-        };
-        let owner = nix::unistd::geteuid().as_raw();
-        for ancestor in dir.ancestors().skip(1) {
-            let meta = std::fs::symlink_metadata(ancestor)?;
-            if !meta.is_dir()
-                || !crate::daemon::host_transport::trusted_ancestor(meta.uid(), meta.mode(), owner)
-            {
-                return Err(refused(
-                    ancestor,
-                    meta.mode(),
-                    "not a directory only this user or root can write",
-                    &format!("chmod go-w {}", ancestor.display()),
-                ));
-            }
-        }
-        // O_NOFOLLOW: the path itself must be the directory, not a link to one.
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(dir)
-            .map_err(|e| {
-                std::io::Error::other(format!("{} is not a real directory: {e}", dir.display()))
-            })?;
-        let meta = file.metadata()?;
-        if meta.uid() != owner {
-            return Err(refused(
-                dir,
-                meta.mode(),
-                "owned by another user",
-                "run as the directory's owner",
-            ));
-        }
-        if meta.mode() & 0o022 != 0 {
-            return Err(refused(
-                dir,
-                meta.mode(),
-                "writable by its group or by others",
-                &format!("chmod go-w {}", dir.display()),
-            ));
-        }
-        let fd = OwnedFd::from(file);
-        let here = anchored(&fd, ".")?;
-        if std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))? != *dir {
-            return Err(std::io::Error::other(format!(
-                "{} changed while it was being checked",
-                dir.display()
-            )));
-        }
-        std::fs::set_permissions(here, std::fs::Permissions::from_mode(0o700))?;
-        Ok((fd, dir.clone()))
-    }
-
-    /// `dir` with every symlink in its parents resolved; the last component stays as named,
-    /// so it can never be a link. Symlinks in the user's own configured path
-    /// (`/home -> /var/home`, a linked XDG dir) are no attack surface once the real path is
-    /// checked and opened through a handle.
-    fn real_path(dir: &Path) -> std::io::Result<PathBuf> {
-        let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
-            return Err(std::io::Error::other(format!(
-                "{} has no parent directory",
-                dir.display()
-            )));
-        };
-        Ok(std::fs::canonicalize(parent)?.join(name))
-    }
-
-    fn anchored(dir: &OwnedFd, child: &str) -> std::io::Result<PathBuf> {
-        let base = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
-        if !base.exists() {
-            return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
-        }
-        Ok(base.join(child))
-    }
 
     /// Replaces the forwarder through a unique temporary file, so concurrent writers never
     /// trip over each other. Only a daemon that bound the socket writes it.
@@ -163,25 +50,6 @@ mod linux {
         tmp.as_file().sync_all()?;
         tmp.persist(&script).map_err(|e| e.error)?;
         Ok(())
-    }
-
-    /// The read-only mount every sandbox gets, so a session can use plugin MCP servers no
-    /// matter when the daemon starts serving them. Only ensures the directory: any aoe
-    /// process builds container configs, and the forwarder belongs to the bound daemon.
-    pub(crate) fn sandbox_volume() -> Option<VolumeMount> {
-        let prepared = host_dir().and_then(|dir| Ok(open_dir(&dir)?.1));
-        match prepared {
-            Ok(dir) => Some(VolumeMount {
-                host_path: dir.to_string_lossy().into_owned(),
-                container_path: CONTAINER_DIR.to_string(),
-                read_only: true,
-            }),
-            Err(error) => {
-                tracing::warn!(target: "plugin.mcp", error = %format_args!("{error:#}"),
-                    "plugin MCP socket directory unavailable; sandboxes get no plugin MCP mount");
-                None
-            }
-        }
     }
 
     /// How the session's container reaches the socket. Blocking: asks the container runtime.
@@ -432,11 +300,17 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::containers::VolumeMount;
         use crate::server::session_credential::McpSessionSecret;
         use crate::server::test_helpers::vecs;
         use crate::server::test_support;
+        use crate::session::mcp::plugin_socket::{
+            sandbox_volume, HEADERS_ENV, OAUTH_ROUTE_ARG, SESSION_ENV, TOKEN_ENV,
+        };
         use crate::session::Instance;
         use serde_json::Value;
+        use std::os::unix::fs::DirBuilderExt;
+        use std::path::PathBuf;
         use tower::ServiceExt;
 
         const TOKEN: &str = "socket-test-token";
@@ -609,9 +483,9 @@ mod linux {
                 std::fs::write(&script, forwarder).unwrap();
                 let mut child = match std::process::Command::new("node")
                     .arg(&script)
-                    .args([socket.to_str().unwrap(), super::super::OAUTH_ROUTE_ARG, key])
-                    .env(super::super::TOKEN_ENV, "derived")
-                    .env(super::super::SESSION_ENV, "sess-1")
+                    .args([socket.to_str().unwrap(), OAUTH_ROUTE_ARG, key])
+                    .env(TOKEN_ENV, "derived")
+                    .env(SESSION_ENV, "sess-1")
                     .envs(env.iter().copied())
                     .stdin(std::process::Stdio::piped())
                     .stdout(std::process::Stdio::piped())
@@ -880,7 +754,7 @@ mod linux {
                 &socket,
                 &"c".repeat(64),
                 FORWARDER,
-                &[(super::super::HEADERS_ENV, &headers)],
+                &[(HEADERS_ENV, &headers)],
             ) else {
                 return;
             };

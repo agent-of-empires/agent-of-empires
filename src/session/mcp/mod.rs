@@ -7,5 +7,6 @@ pub mod mcp_model;
 pub mod mcp_overrides;
 pub mod mcp_state;
 pub mod mcp_toggle;
+pub(crate) mod plugin_socket;
 pub mod project_mcp;
 pub mod session_credential;

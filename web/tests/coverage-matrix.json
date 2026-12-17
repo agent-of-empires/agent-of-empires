@@ -1003,7 +1003,7 @@
       "kind": "live-playwright",
       "risk": "high",
       "specs": ["tests/live/auth.spec.ts"],
-      "components": ["src/server/token.rs"]
+      "components": ["src/daemon/access_token.rs"]
     },
     {
       "id": "settings.layers",

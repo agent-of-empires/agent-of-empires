@@ -233,7 +233,7 @@ impl ContainerConfig {
         let fingerprinted = self
             .volumes
             .iter()
-            .filter(|v| v.container_path != crate::server::plugin_mcp_socket::CONTAINER_DIR);
+            .filter(|v| v.container_path != crate::session::mcp::plugin_socket::CONTAINER_DIR);
         for volume in fingerprinted {
             for value in [&volume.host_path, &volume.container_path] {
                 digest.update((value.len() as u64).to_le_bytes());
@@ -335,7 +335,7 @@ mod tests {
         with.volumes.push(repo);
         with.volumes.push(VolumeMount {
             host_path: "/app/plugin-mcp".into(),
-            container_path: crate::server::plugin_mcp_socket::CONTAINER_DIR.into(),
+            container_path: crate::session::mcp::plugin_socket::CONTAINER_DIR.into(),
             read_only: true,
         });
         assert_eq!(with.mount_fingerprint(), without.mount_fingerprint());

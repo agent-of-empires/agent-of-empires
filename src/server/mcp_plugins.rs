@@ -1366,7 +1366,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     mod forwarder {
         use super::*;
-        use crate::server::plugin_mcp_socket::{FORWARDER, SESSION_ENV, SOCKET_HOST, TOKEN_ENV};
+        use crate::server::plugin_mcp_socket::{FORWARDER, SOCKET_HOST};
+        use crate::session::mcp::plugin_socket::{SESSION_ENV, TOKEN_ENV};
         use axum::response::IntoResponse;
         use std::path::{Path, PathBuf};
         use tokio::io::AsyncWriteExt;
