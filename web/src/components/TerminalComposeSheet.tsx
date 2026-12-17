@@ -137,6 +137,7 @@ export function TerminalComposeSheet({
         setRefused({ text: RECEIPT_FAILURE[result], local: false });
         return;
       }
+      setRefused(null);
       if (editRevision.current !== revision || textRef.current?.value !== text) return;
       // A tapped Send drops the keyboard; the hardware chord keeps typing in the terminal.
       if (!keepTyping) textRef.current.blur();

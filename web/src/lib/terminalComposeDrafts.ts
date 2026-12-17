@@ -122,12 +122,13 @@ export function clearComposeDraftIfHeld(key: string, text: string): boolean {
 export function captureComposeDraftClear(key: string, text: string): () => boolean {
   const local = unstored.get(key);
   const stored = safeGetItem(key);
-  const legacy = safeGetItem(oldKey(key));
-  return () =>
-    unstored.get(key) === local &&
-    safeGetItem(key) === stored &&
-    safeGetItem(oldKey(key)) === legacy &&
-    clearComposeDraftIfHeld(key, text);
+  const separator = stored?.indexOf(SEP) ?? -1;
+  if (!local && (separator === -1 || stored?.slice(separator + 1) !== text)) return () => false;
+  return () => {
+    if (unstored.get(key) !== local || safeGetItem(key) !== stored) return false;
+    shownOld.delete(key);
+    return clearComposeDraftIfHeld(key, text);
+  };
 }
 
 /** The draft the sheet opens with and whether storage holds it. Old-key text it returns is what this page's next

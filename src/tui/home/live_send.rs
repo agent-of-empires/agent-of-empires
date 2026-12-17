@@ -4,9 +4,8 @@
 //! through this module's translator, which produces a `TmuxAction` for whichever
 //! transport the pane has armed.
 //!
-//! Input goes through tmux commands guarded by the admitted pane, even when a VT
-//! channel renders its output. Cursor keys may use the VT channel's cursor mode
-//! when it observes that same pane.
+//! Input stays bound to the admitted pane even when VT renders its output.
+//! tmux encodes named keys.
 //!
 //! The user exits with one of the configured exit chords, a comma-separated list of chord
 //! specs whose default is `C-q` alone: mobile-friendly, passes through restrictive SSH
@@ -406,6 +405,18 @@ pub(super) enum TmuxAction {
         cols: u16,
         rows: u16,
     },
+}
+
+impl TmuxAction {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Literal(_) => "literal",
+            Self::Named(_) | Self::NamedRepeat { .. } => "named",
+            Self::HexBytes(_) => "bytes",
+            Self::Paste(_) => "paste",
+            Self::Resize { .. } => "resize",
+        }
+    }
 }
 
 /// Fold a batch of `WorkerMsg`s into the smallest ordering-preserving sequence of
@@ -2299,7 +2310,7 @@ fn dispatch_batch(
                 tracing::warn!(
                     target: "tui.live_send",
                     error = %err,
-                    action = ?action,
+                    action = action.kind(),
                     "live-send dispatch failed; rest of batch dropped",
                 );
                 if actions.any(|action| matches!(action, TmuxAction::Resize { .. })) {
@@ -2441,7 +2452,7 @@ pub(super) fn send_key_oneshot(
                 tracing::warn!(
                     target: "tui.live_send",
                     error = %err,
-                    action = ?action,
+                    action = action.kind(),
                     "passive-preview wheel forward fork failed; notch dropped",
                 );
             }
