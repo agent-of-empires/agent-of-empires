@@ -5395,4 +5395,150 @@ Final prose line.\n";
         let pane = "\x1b[38;5;174m✶\x1b[39m \x1b[38;5;180mWorking…\x1b[38;5;174m \x1b[38;5;246m(4s · ↓\x1b[39m \x1b[38;5;246m88 tokens)\x1b[39m\n\x1b[39m  \x1b[38;5;246mesc\x1b[39m \x1b[38;5;246mto\x1b[39m \x1b[38;5;246minterrupt\x1b[39m";
         assert_eq!(detect_claude_status(pane), Status::Running);
     }
+
+    #[test]
+    fn antigravity_composer_mode_quoted_prose_and_hook_reconciliation() {
+        let top_rule = "─".repeat(60);
+        let bottom_rule = format!("{} ctx 54% ──", "─".repeat(48));
+        let quoted_scrollback = "\
+Discussed phrases: Do you trust the contents of this project? Yes, I trust this folder
+Also: permission request, enter to select, execute?, esc to cancel, google sign-in, approval required";
+        let detect_agy = |raw: &str, hook_obs: Option<HookObservation>| {
+            let clean = strip_ansi(raw);
+            let d = super::super::detect::detect(
+                "antigravity",
+                &clean,
+                &Observation::new("", hook_obs, true),
+            )
+            .expect("antigravity has a manifest");
+            (d.rule, d.status, d.visible, d.mode.map(str::to_owned))
+        };
+
+        let running_pane = format!(
+            "{quoted_scrollback}\n\n\u{28FE}  Running command...\n└ Tip: Press ctrl+b to send a long task to the background.\n{top_rule}\n>\n{bottom_rule}\nesc to cancel   auto · Orchestrator · Gemini 4 Carbon · high · ▃ 36%(12h)"
+        );
+        assert_eq!(
+            detect_agy(&running_pane, None),
+            (
+                "composer_cancel_hint",
+                Some(Status::Running),
+                true,
+                Some("auto".to_string()),
+            )
+        );
+
+        let composer_only_running = format!(
+            "{quoted_scrollback}\n{top_rule}\n>\n{bottom_rule}\nesc to cancel   accept-edits · Gemini 4 Neon · high"
+        );
+        assert_eq!(
+            detect_agy(&composer_only_running, None),
+            (
+                "composer_cancel_hint",
+                Some(Status::Running),
+                true,
+                Some("accept-edits".to_string()),
+            )
+        );
+
+        for (footer, expected_mode) in [
+            (
+                "? for shortcuts   auto · Gemini 4 Neon · high · ▃ 37%(12h)",
+                Some("auto"),
+            ),
+            (
+                "? for shortcuts   accept-edits · Gemini 4 Neon · high",
+                Some("accept-edits"),
+            ),
+            (
+                "? for shortcuts   plan · Orchestrator · Gemini 4 Carbon · high",
+                Some("plan"),
+            ),
+            ("? for shortcuts   Gemini 4 Neon · high", None),
+        ] {
+            let idle_pane = format!("{quoted_scrollback}\n{top_rule}\n>\n{bottom_rule}\n{footer}");
+            assert_eq!(
+                detect_agy(&idle_pane, None),
+                (
+                    "no_rule",
+                    Some(Status::Idle),
+                    false,
+                    expected_mode.map(str::to_owned),
+                ),
+                "{footer}"
+            );
+        }
+
+        let swarm_bar_idle = format!(
+            "{top_rule}\n>\n{bottom_rule}\n  ● Swarm(Test)  ready · alt+s board · alt+x dismiss\n{top_rule}\n\x1b[39m? for shortcuts\x1b[0m   auto · Gemini 4 Neon · high · ▄ 41%(12h)"
+        );
+        assert_eq!(
+            detect_agy(&swarm_bar_idle, None),
+            (
+                "no_rule",
+                Some(Status::Idle),
+                false,
+                Some("auto".to_string()),
+            )
+        );
+
+        let trust_dialog = "\
+Accessing workspace:
+
+/tmp/aoe-agy-untrusted
+
+Do you trust the contents of this project?
+
+Antigravity CLI requires permission to read, edit, and execute files here.
+
+> Yes, I trust this folder
+  No, exit
+
+  ↑/↓ Navigate · enter Confirm";
+        let question_modal = "\
+Question 1/2: Which target environment?
+> 1. Staging
+  2. Production
+
+  ↑/↓ Navigate · enter Confirm · esc to discard";
+        let edit_modal = "Do you want to proceed?\n\n> Yes, accept this change\n  No, deny access";
+        let permission_modal =
+            "Tool execution\n\n> Yes, allow once\n  No, deny access\n\n↑/↓ Navigate · esc to cancel";
+
+        for (screen, expected_rule) in [
+            (trust_dialog, "folder_trust_prompt"),
+            (question_modal, "question_prompt"),
+            (edit_modal, "approval_prompt"),
+            (permission_modal, "approval_prompt"),
+            (
+                "┃ self needs approval for Bash\n┃ ctrl+k approve · alt+j manage",
+                "approval_required",
+            ),
+        ] {
+            let (rule, status, visible, mode) = detect_agy(screen, None);
+            assert_eq!(
+                (rule, status, visible, mode),
+                (expected_rule, Some(Status::Waiting), true, None),
+                "{screen}"
+            );
+        }
+
+        let parked =
+            format!("{top_rule}\n>\n{bottom_rule}\n? for shortcuts   auto · Gemini 4 Neon · high");
+        assert_eq!(
+            detect_agy(&parked, hook(Status::Running, secs(5))).1,
+            Some(Status::Running)
+        );
+        assert_eq!(
+            detect_agy(&parked, hook(Status::Running, secs(45))).1,
+            Some(Status::Idle)
+        );
+        assert_eq!(
+            detect_agy(&parked, hook(Status::Waiting, secs(5))).1,
+            Some(Status::Idle)
+        );
+        assert_eq!(
+            detect_agy("Loading modal...", hook(Status::Waiting, secs(5))).1,
+            Some(Status::Waiting)
+        );
+    }
 }

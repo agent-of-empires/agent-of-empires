@@ -896,9 +896,13 @@ pub static AGENTS: &[AgentDef<'static>] = &[
         ..agent("qwen", "qwen", "npm install -g @qwen-code/qwen-code")
     },
     AgentDef {
+        oneshot_flag: Some("-p"),
+        oneshot_flag_takes_prompt: true,
+        model_flag: Some("--model"),
         aliases: &["agy"],
         yolo: Some(YoloMode::CliFlag("--dangerously-skip-permissions")),
         detect_status: status_detection::detect_antigravity_status,
+        ready_markers: &["? for shortcuts"],
         display_name: "Antigravity CLI",
         ..agent(
             "antigravity",
@@ -1902,6 +1906,24 @@ mod tests {
         assert!(!matches(
             " \u{276f} No, exit\n   Yes, I trust this folder\n Enter to confirm \u{b7} Esc to cancel"
         ));
+    }
+
+    #[test]
+    fn antigravity_ready_markers_match_idle_footer_and_reject_trust_and_running_footers() {
+        let markers = ready_markers("antigravity");
+        let matches = |screen: &str| {
+            let screen = crate::tmux::utils::strip_ansi(screen).to_lowercase();
+            markers.iter().any(|m| screen.contains(m))
+        };
+        assert!(matches(
+            "? for shortcuts\x1b[39m   \x1b[33mauto\x1b[2m\x1b[39m \u{b7} Gemini 4 Neon \u{b7} high"
+        ));
+        for blocked in [
+            "esc to cancel   auto \u{b7} Orchestrator \u{b7} Gemini 4 Carbon \u{b7} high",
+            "Do you trust the contents of this project?\n> Yes, I trust this folder\n  No, exit\n  \u{2191}/\u{2193} Navigate \u{b7} enter Confirm",
+        ] {
+            assert!(!matches(blocked), "unexpectedly ready on: {blocked}");
+        }
     }
 
     #[test]
