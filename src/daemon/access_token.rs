@@ -201,27 +201,27 @@ pub(crate) async fn write_secret_file(path: &std::path::Path, contents: &str) {
 
 #[cfg(unix)]
 async fn try_write_secret_file(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    use tokio::io::AsyncWriteExt;
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(path)
-        .await?;
-    // Tighten before emptying, so a loosened file never holds the new secret.
-    // A refused chmod (odd filesystem) must neither empty nor block the write.
-    if let Err(error) = file
-        .set_permissions(std::fs::Permissions::from_mode(0o600))
-        .await
-    {
-        tracing::warn!(target: "auth.token", path = %path.display(), %error, "could not restrict secret file to 0600");
-    }
-    file.set_len(0).await?;
-    file.write_all(contents.as_bytes()).await?;
-    // write_all can return while the blocking write is still queued.
-    file.flush().await
+    let (dir, name) = path
+        .parent()
+        .zip(path.file_name())
+        .ok_or_else(|| std::io::Error::other("secret file path has no parent"))?;
+    let (dir, name, bytes) = (
+        dir.to_owned(),
+        name.to_owned(),
+        contents.as_bytes().to_vec(),
+    );
+    // A fresh 0600 inode cuts off any reader that held the old, looser file open.
+    tokio::task::spawn_blocking(move || {
+        crate::session::replace_file_no_follow_as(
+            &dir,
+            std::path::Path::new(&name),
+            &bytes,
+            nix::sys::stat::Mode::from_bits_truncate(0o600),
+        )
+    })
+    .await
+    .map_err(std::io::Error::other)?
+    .map_err(std::io::Error::other)
 }
 
 #[cfg(not(unix))]
