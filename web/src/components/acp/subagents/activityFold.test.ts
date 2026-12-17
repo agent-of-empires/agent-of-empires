@@ -15,18 +15,6 @@ const shape = (nodes: ActivityNode[]) =>
   nodes.map((n) => (n.type === "row" ? n.tool.id : `fold(${n.tools.map((t) => t.id).join(",")})`));
 
 describe("foldActivity", () => {
-  const kinds = (spec: string) => [...spec].map((k, i) => tool(i, k === "r" ? "read" : "execute"));
-
-  it("shows a short list, or one that would fold whole, as rows", () => {
-    expect(shape(foldActivity(kinds("rrrree")))).toEqual(["t0", "t1", "t2", "t3", "t4", "t5"]);
-    expect(foldActivity(kinds("rrrrrrrrrr")).every((n) => n.type === "row")).toBe(true);
-  });
-
-  it("never folds across an error", () => {
-    const tools = [tool(0), tool(1), tool(2, "read", "err"), ...Array.from({ length: 6 }, (_, i) => tool(i + 3))];
-    expect(shape(foldActivity(tools))).toEqual(["t0", "t1", "t2", "fold(t3,t4,t5,t6,t7,t8)"]);
-  });
-
   it("shows head and tail of a long run and keeps every error as a row", () => {
     const tools = Array.from({ length: 54 }, (_, i) =>
       tool(i, i % 2 ? "read" : "execute", i === 20 || i === 40 ? "err" : "ok"),

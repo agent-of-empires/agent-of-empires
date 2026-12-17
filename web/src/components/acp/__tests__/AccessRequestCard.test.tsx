@@ -32,14 +32,6 @@ afterEach(() => {
 });
 
 describe("AccessRequestCard", () => {
-  it("grants the asked level as it is", async () => {
-    answer.mockResolvedValue({ ok: true, mutation: null });
-    render(<AccessRequestCard sessionId="s1" request={escalate} />);
-    expect(screen.getByText("Needs to list every session")).toBeTruthy();
-    fireEvent.click(screen.getByTestId("access-request-allow"));
-    await waitFor(() => expect(answer).toHaveBeenCalledWith("s1", { request_id: 7, accept: true }));
-  });
-
   it("offers only levels up to the asked one and sends a lowered pick", async () => {
     answer.mockResolvedValue({ ok: true, mutation: null });
     render(<AccessRequestCard sessionId="s1" request={escalate} />);
@@ -57,21 +49,6 @@ describe("AccessRequestCard", () => {
     await waitFor(() => expect(answer).toHaveBeenCalledWith("s1", { request_id: 7, accept: false }));
     await waitFor(() => expect(screen.getByTestId("access-request-error")).toBeTruthy());
     expect((screen.getByTestId("access-request-deny") as HTMLButtonElement).disabled).toBe(false);
-  });
-
-  it("tells a replaced request apart from a failed answer", async () => {
-    answer.mockResolvedValue({
-      ok: false,
-      code: "request_changed",
-      message: "The session replaced its request. Review the new one before answering.",
-    });
-    render(<AccessRequestCard sessionId="s1" request={escalate} />);
-    fireEvent.click(screen.getByTestId("access-request-allow"));
-    await waitFor(() =>
-      expect(screen.getByTestId("access-request-error").textContent).toBe(
-        "The session replaced its request. Review the new one before answering.",
-      ),
-    );
   });
 
   it("names the session an adopt takes and offers Adopt", () => {

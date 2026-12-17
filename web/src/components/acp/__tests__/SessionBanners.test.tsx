@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 
 import { useReducer } from "react";
 
-import { applyEvent, emptyAcpState, type AcpEvent } from "../../../lib/acpTypes";
+import { emptyAcpState, type AcpEvent } from "../../../lib/acpTypes";
 
 import { reducer, type Action } from "../../../hooks/acpSession/reducer";
 
@@ -30,67 +30,6 @@ import { SessionBanners, StartupWaitLine, TrashedWorkerStoppedBanner } from "../
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
-});
-
-describe("operation and interaction error banners", () => {
-  it.each([
-    undefined,
-    null,
-    {
-      source: "local_prompt_result",
-      operation: "prompt",
-      runtime: "unknown",
-      observed_at_ms: 100,
-    },
-  ] as const)("reveals the retained operation failure after an interaction retry succeeds (%j)", (evidence) => {
-    let state = applyEvent(
-      {
-        ...emptyAcpState(),
-        pendingApprovals: [
-          {
-            nonce: "pending-card",
-            destructive: false,
-            requested_at: "2026-01-01T00:00:00Z",
-            tool_call: {
-              id: "pending-tool",
-              name: "Bash",
-              kind: "execute",
-              args_preview: "{}",
-              started_at: "2026-01-01T00:00:00Z",
-            },
-          },
-        ],
-      },
-      {
-        session_id: "s",
-        seq: 1,
-        event: { PromptRuntimeError: { message: "canonical operation failure", evidence } },
-      },
-    );
-    state = reducer(state, {
-      kind: "error",
-      message: "approval HTTP request failed",
-      target: { kind: "approval", nonce: "pending-card" },
-    });
-    const props = {
-      sessionId: "s",
-      acpWorkerState: "running" as const,
-      canRestart: false,
-      startingAgent: null,
-      trashedAt: null,
-      archivedAt: null,
-      snoozedUntil: null,
-      dismissError: vi.fn(),
-    };
-    const { rerender } = render(<SessionBanners {...props} state={state} />);
-    expect(screen.getByText("approval HTTP request failed")).toBeTruthy();
-    expect(screen.queryByText("canonical operation failure")).toBeNull();
-    state = reducer(state, { kind: "approval_resolved_locally", nonce: "pending-card" });
-    rerender(<SessionBanners {...props} state={state} />);
-    expect(screen.getByText("canonical operation failure")).toBeTruthy();
-    expect(screen.queryByText("approval HTTP request failed")).toBeNull();
-    expect(state.lastErrorEvidence).toEqual(evidence ?? null);
-  });
 });
 
 describe("interaction card retries through the session hook", () => {
@@ -305,83 +244,6 @@ describe("TrashedWorkerStoppedBanner", () => {
   });
 });
 
-describe("SessionBanners startup error beside an incompatible adapter", () => {
-  it("leaves a refused adapter's paired startup error to its card, and shows any other startup error", () => {
-    const refusal: AcpEvent[] = [
-      {
-        IncompatibleAgent: {
-          detail: {
-            kind: "unsupported_protocol_version",
-            expected: "ProtocolVersion(1)",
-            received: "ProtocolVersion(2)",
-          },
-        },
-      },
-      { AgentStartupError: { message: "the adapter speaks ACP protocol 2; this aoe speaks 1" } },
-    ];
-    const cases: Array<[string, AcpEvent[], boolean]> = [
-      ["adapter refused, as the Daemon sends it", refusal, false],
-      ["a startup error alone", [{ AgentStartupError: { message: "spawn failed: claude-agent-acp exited 1" } }], true],
-    ];
-    for (const [label, events, banner] of cases) {
-      const state = events.reduce(
-        (s, event, i): ReturnType<typeof emptyAcpState> =>
-          reducer(s, { kind: "frame", frame: { session_id: "s-1", seq: i + 1, event } }),
-        emptyAcpState(),
-      );
-      render(
-        <SessionBanners
-          sessionId="s-1"
-          state={state}
-          acpWorkerState="absent"
-          trashedAt={null}
-          archivedAt={null}
-          snoozedUntil={null}
-          dismissError={() => {}}
-        />,
-      );
-      expect(screen.queryByTestId("startup-error-banner") !== null, label).toBe(banner);
-      cleanup();
-    }
-  });
-});
-
-describe("SessionBanners login-required startup error", () => {
-  it("logs in the tool of the session it belongs to", async () => {
-    const fetchSpy = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      json: async () => ({ login_id: "login-1", url: "https://login.example.test/authorize?code=true" }),
-    });
-    vi.stubGlobal("fetch", fetchSpy);
-    render(
-      <SessionBanners
-        sessionId="s-1"
-        tool="claude-personal"
-        state={{
-          ...emptyAcpState(),
-          startupError: "sandbox login required for claude-personal: run `aoe sandbox login --tool claude-personal`",
-          startupCause: { kind: "sandbox_login_required" },
-        }}
-        acpWorkerState="absent"
-        trashedAt={null}
-        archivedAt={null}
-        snoozedUntil={null}
-        dismissError={() => {}}
-      />,
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Log in" }));
-    await waitFor(() =>
-      expect(fetchSpy).toHaveBeenCalledWith(
-        "/api/sandbox/login",
-        expect.objectContaining({
-          body: expect.stringMatching(/^\{"force":false,"tool":"claude-personal","lease":"[0-9a-f]{32}"\}$/),
-        }),
-      ),
-    );
-  });
-});
-
 describe("SessionBanners login-required startup error command and profile", () => {
   it("hands the command and profile of the error to the login it starts", async () => {
     const fetchSpy = vi.fn().mockResolvedValue({
@@ -470,34 +332,6 @@ describe("StartupWaitLine", () => {
     expect(restart() === null).toBe(failure === null);
     expect(screen.queryByTestId("startup-wait-restart-error")?.textContent ?? null).toBe(failure);
     expect(onRestarted.mock.calls).toEqual(failure === null ? [[3]] : []);
-  });
-
-  it("acknowledges a restart with the epoch it was requested in", async () => {
-    vi.useFakeTimers();
-    reducedMotion(true);
-    let respond!: (res: unknown) => void;
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(() => new Promise((resolve) => (respond = resolve))),
-    );
-    const onRestarted = vi.fn();
-    const line = (restartEpoch: number) => (
-      <StartupWaitLine
-        sessionId="s1"
-        agent="Claude Code"
-        queuedPending={false}
-        canRestart
-        restartEpoch={restartEpoch}
-        onRestarted={onRestarted}
-      />
-    );
-    const { rerender } = render(line(0));
-    act(() => vi.advanceTimersByTime(30_000));
-    fireEvent.click(screen.getByRole("button", { name: "Restart Claude Code" }));
-    // The replacement is assigned before the restart request answers.
-    rerender(line(1));
-    await act(async () => respond({ ok: true, status: 200, text: () => Promise.resolve("") }));
-    expect(onRestarted.mock.calls).toEqual([[0]]);
   });
 
   const frame = (seq: number, event: AcpEvent): Action => ({

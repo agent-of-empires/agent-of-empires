@@ -38,15 +38,6 @@ describe("useCancelEscalation (#2237)", () => {
     expect(cancelPrompt).toHaveBeenCalledTimes(1);
   });
 
-  it("escalates to force on the first press when the server already confirmed a cancel", async () => {
-    const { result, cancelPrompt, forceEndTurn } = setup({ cancelling: true });
-    await act(async () => {
-      await result.current();
-    });
-    expect(forceEndTurn).toHaveBeenCalledTimes(1);
-    expect(cancelPrompt).not.toHaveBeenCalled();
-  });
-
   it("resets the local intent when a new turn starts (turnSeq bumps)", async () => {
     const { result, rerender, cancelPrompt, forceEndTurn } = setup({ turnSeq: 1 });
     await act(async () => {

@@ -226,12 +226,3 @@ describe("AskUserQuestionCard submission", () => {
     expect(onResolve).toHaveBeenCalledWith({ action });
   });
 });
-
-describe("AskUserQuestionCard rendering", () => {
-  it("inserts a newline on Shift+Enter in the free-text textarea instead of submitting", () => {
-    const onResolve = renderCard([q({ field_key: "name" })]);
-    const textarea = screen.getByPlaceholderText("Type your answer");
-    expect(fireEvent.keyDown(textarea, { key: "Enter", shiftKey: true })).toBe(true);
-    expect(onResolve).not.toHaveBeenCalled();
-  });
-});

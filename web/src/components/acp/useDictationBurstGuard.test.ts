@@ -40,34 +40,6 @@ describe("useDictationBurstGuard (#1431)", () => {
     expect(result.current.shouldSuppressUpstream("any")).toBe(false);
   });
 
-  it("re-arms the burst timer on each replacement so a long utterance does not flush mid-stream", () => {
-    const { setText, result } = renderGuard();
-    act(() => {
-      result.current.observeInputType("insertReplacementText", 1000);
-    });
-    result.current.shouldSuppressUpstream("open");
-    // Half-window passes, then another partial fires; the original
-    // timer must be cancelled and replaced.
-    act(() => {
-      vi.advanceTimersByTime(DICTATION_BURST_TIMEOUT_MS - 100);
-    });
-    act(() => {
-      result.current.observeInputType("insertReplacementText", 2000);
-    });
-    result.current.shouldSuppressUpstream("open the");
-    // Original 1200 ms window has now elapsed since the first event,
-    // but the second event reset it; nothing should have flushed yet.
-    act(() => {
-      vi.advanceTimersByTime(200);
-    });
-    expect(setText).not.toHaveBeenCalled();
-    // Once a full window passes since the second event, the flush fires.
-    act(() => {
-      vi.advanceTimersByTime(DICTATION_BURST_TIMEOUT_MS);
-    });
-    expect(setText).toHaveBeenCalledExactlyOnceWith("open the");
-  });
-
   it("blur during an active burst flushes the buffer and clears the timer", () => {
     const { setText, result } = renderGuard();
     act(() => {

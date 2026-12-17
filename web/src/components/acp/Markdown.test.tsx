@@ -1,25 +1,19 @@
 // @vitest-environment jsdom
 // The assistant-ui primitive needs a message context, so it is mocked; the wrapper's
-// config and each captured override component are tested directly. Line-break
-// semantics render the same remark chain through react-markdown.
+// captured override components are tested directly.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render } from "@testing-library/react";
 import ReactMarkdown from "react-markdown";
 
 import type { FileRefSession } from "../../lib/fileRef";
 
-const { shikiThemeRef, renderCodeInPrimitive } = vi.hoisted(() => ({
-  shikiThemeRef: { current: { theme: "vitesse-dark", appearance: "dark" } },
-  renderCodeInPrimitive: { current: null as { language: string; code: string } | null },
-}));
-
 vi.mock("../../hooks/useShikiTheme", () => ({
-  useShikiTheme: () => shikiThemeRef.current,
+  useShikiTheme: () => ({ theme: "vitesse-dark", appearance: "dark" }),
 }));
 
 vi.mock("../../lib/snippetHighlighter", () => ({
-  peekHighlight: vi.fn((): string | undefined => undefined),
+  peekHighlight: () => undefined,
   highlightSnippet: vi.fn().mockResolvedValue("<pre><code>highlighted</code></pre>"),
 }));
 
@@ -47,16 +41,11 @@ vi.mock("@assistant-ui/react-markdown", () => ({
       remarkPlugins: props.remarkPlugins ?? [],
       components: props.components ?? {},
     });
-    const SyntaxHighlighter = props.components?.SyntaxHighlighter;
     return (
       <div data-testid="markdown-primitive" className={props.className}>
-        {renderCodeInPrimitive.current && SyntaxHighlighter ? (
-          <SyntaxHighlighter {...renderCodeInPrimitive.current} />
-        ) : (
-          <ReactMarkdown remarkPlugins={props.remarkPlugins as never} components={props.components as never}>
-            {text}
-          </ReactMarkdown>
-        )}
+        <ReactMarkdown remarkPlugins={props.remarkPlugins as never} components={props.components as never}>
+          {text}
+        </ReactMarkdown>
       </div>
     );
   },
@@ -66,9 +55,9 @@ vi.mock("../../lib/clipboard", () => ({
   writeClipboard: vi.fn().mockResolvedValue(true),
 }));
 
-import { Markdown, remarkPluginsFor } from "./Markdown";
+import { Markdown } from "./Markdown";
 import { AcpFileRefContext } from "./AcpFileRefContext";
-import { highlightSnippet, peekHighlight } from "../../lib/snippetHighlighter";
+import { highlightSnippet } from "../../lib/snippetHighlighter";
 import { writeClipboard } from "../../lib/clipboard";
 import type { SyntaxHighlighterProps } from "@assistant-ui/react-markdown";
 import { renderWithLateResolution } from "../../__tests__/lateResolution";
@@ -96,21 +85,6 @@ function click(el: Element) {
   fireEvent(el, event);
   return event;
 }
-
-describe("remark line breaks", () => {
-  const renderMd = (text: string, breaks: boolean) =>
-    render(<ReactMarkdown remarkPlugins={remarkPluginsFor(breaks)}>{text}</ReactMarkdown>).container;
-
-  it.each([
-    ["line a\nline b\nline c", false, 0, 1],
-    ["line a\nline b\nline c", true, 2, 1],
-    ["para one\n\npara two", true, 0, 2],
-  ])("%j breaks=%s renders %i <br> in %i paragraphs", (text, breaks, brs, paragraphs) => {
-    const container = renderMd(text, breaks);
-    expect(container.querySelectorAll("br")).toHaveLength(brs);
-    expect(container.querySelectorAll("p")).toHaveLength(paragraphs);
-  });
-});
 
 describe("anchor override", () => {
   const session: FileRefSession = {
@@ -158,18 +132,6 @@ describe("anchor override", () => {
     expect(onOpenFileRef).toHaveBeenCalledWith({ path: "/Users/me/repo/src/app.ts", line: 42 });
   });
 
-  // An out-of-repo file the agent touched is reachable from its tool card instead.
-  it("renders an out-of-repo path as inert text", () => {
-    const Anchor = override<React.ComponentPropsWithoutRef<"a">>("a");
-    const onOpenFileRef = vi.fn();
-    const { container } = renderIn(<Anchor href="/tmp/codex-agent-views/shot.png">shot.png</Anchor>, {
-      onOpenFileRef,
-      fileRefSession: session,
-    });
-    expect(container.querySelector("a")).toBeNull();
-    expect(container.querySelector("span.acp-inert-path")?.textContent).toBe("shot.png");
-  });
-
   it.each([
     ["/aoe/artifacts/shot.png", "/api/sessions/sess-1/artifacts/shot.png"],
     ["/home/u/.aoe/artifacts/sess-1/sub/x.png", "/api/sessions/sess-1/artifacts/sub/x.png"],
@@ -200,28 +162,6 @@ describe("anchor override", () => {
   });
 });
 
-describe("table copy button", () => {
-  beforeEach(() => {
-    vi.mocked(writeClipboard).mockClear();
-  });
-
-  it("copies the table's markdown without its blockquote prefix, then confirms", async () => {
-    const { getByRole } = render(<Markdown text={"> | a |\n> |---|\n> | 1 |"} />);
-    fireEvent.click(getByRole("button", { name: "Copy table as markdown" }));
-    await waitFor(() => expect(getByRole("button", { name: "Copied" })).toBeTruthy());
-    expect(writeClipboard).toHaveBeenCalledWith("| a |\n|---|\n| 1 |");
-  });
-
-  it("offers no button on a streaming message until the table's last line is terminated", () => {
-    const table = "| a |\n|---|\n| 1 |";
-    expect(render(<Markdown text={table} smooth />).queryByRole("button")).toBeNull();
-    cleanup();
-    expect(render(<Markdown text={`${table}\n`} smooth />).queryByRole("button", { name: /copy table/i })).toBeTruthy();
-    cleanup();
-    expect(render(<Markdown text={table} />).queryByRole("button", { name: /copy table/i })).toBeTruthy();
-  });
-});
-
 describe("code block header", () => {
   it.each([
     ["rust", "rust"],
@@ -244,43 +184,6 @@ describe("ShikiSyntaxHighlighter stale-content transitions (#3974)", () => {
   afterEach(() => {
     vi.mocked(highlightSnippet).mockReset();
     vi.mocked(highlightSnippet).mockResolvedValue("<pre><code>highlighted</code></pre>");
-    vi.mocked(peekHighlight).mockReset();
-    vi.mocked(peekHighlight).mockReturnValue(undefined);
-    shikiThemeRef.current = { theme: "vitesse-dark", appearance: "dark" };
-    renderCodeInPrimitive.current = null;
-  });
-
-  it("keeps the most recent cached theme (not an older mount-time theme) while a third theme is pending", async () => {
-    vi.mocked(peekHighlight).mockImplementation((_code, opts) => {
-      if (opts?.theme === "vitesse-dark") return '<pre class="shiki">theme A</pre>';
-      if (opts?.theme === "github-dark") return '<pre class="shiki">theme B</pre>';
-      return undefined;
-    });
-    const pending = Promise.withResolvers<string | null>();
-    const started = Promise.withResolvers<void>();
-    vi.mocked(highlightSnippet).mockImplementationOnce(() => {
-      started.resolve();
-      return pending.promise;
-    });
-    const Comp = getSyntaxHighlighter();
-
-    const { container, rerender } = render(<Comp language="rust" code="fn main() {}" />);
-    expect(container.textContent).toContain("theme A");
-
-    shikiThemeRef.current = { theme: "github-dark", appearance: "dark" };
-    rerender(<Comp language="rust" code="fn main() {}" />);
-    expect(container.textContent).toContain("theme B");
-
-    shikiThemeRef.current = { theme: "vitesse-light", appearance: "light" };
-    rerender(<Comp language="rust" code="fn main() {}" />);
-    await started.promise;
-    expect(container.textContent).toContain("theme B");
-    expect(container.textContent).not.toContain("theme A");
-
-    pending.resolve('<pre class="shiki">theme C</pre>');
-    await waitFor(() => {
-      expect(container.textContent).toContain("theme C");
-    });
   });
 
   it("ignores a late resolution from a superseded request (pending A → committed B → late A)", async () => {

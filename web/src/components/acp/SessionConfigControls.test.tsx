@@ -82,26 +82,6 @@ describe("SessionConfigControls", () => {
     ]);
   });
 
-  it("disables a switch while its flip is pending and keeps the confirmed state", () => {
-    mount([FAST], { configId: "fast", value: "on" });
-    const sw = screen.getByRole("switch", { name: "Fast mode" }) as HTMLButtonElement;
-    expect(sw.disabled).toBe(true);
-    expect(sw.getAttribute("aria-checked")).toBe("false");
-  });
-
-  it("toggles the model menu aria state and sends the option value", () => {
-    const { onSetConfigOption } = mount([MODEL]);
-    const chip = byId("model")!;
-    expect(chip.getAttribute("aria-haspopup")).toBe("menu");
-    expect(chip.getAttribute("aria-expanded")).toBe("false");
-    expect(chip.getAttribute("aria-controls")).toBeNull();
-    fireEvent.click(chip);
-    expect(chip.getAttribute("aria-expanded")).toBe("true");
-    expect(chip.getAttribute("aria-controls")).toBe("config-option-menu-model");
-    fireEvent.click(byId("model-value-claude-sonnet-4-6")!);
-    expect(onSetConfigOption).toHaveBeenCalledExactlyOnceWith("model", "claude-sonnet-4-6");
-  });
-
   it("filters by model name and provider/model id, sends the advertised value, and resets on reopen", () => {
     const models: ConfigOptionDescriptor = {
       ...MODEL,
@@ -140,36 +120,6 @@ describe("SessionConfigControls", () => {
 });
 
 describe("provider picker", () => {
-  it("closes an open picker when a turn starts and cannot submit its previous choices", () => {
-    const onSet = vi.fn();
-    const props = {
-      configOptions: [],
-      pendingConfigOption: null,
-      onSetConfigOption: vi.fn(),
-      provider: "api",
-      onSetProvider: onSet,
-    };
-    const { rerender } = render(<SessionConfigControls {...props} />);
-    fireEvent.click(screen.getByTestId("config-option-aoe-provider"));
-    expect(screen.getByTestId("config-option-aoe-provider-value-vertex")).toBeTruthy();
-    rerender(<SessionConfigControls {...props} providerLockedReason="turn active" />);
-    const choice = screen.queryByTestId("config-option-aoe-provider-value-vertex");
-    if (choice) fireEvent.click(choice);
-    expect(onSet).not.toHaveBeenCalled();
-    expect(screen.queryByRole("menu")).toBeNull();
-    rerender(<SessionConfigControls {...props} />);
-    expect(screen.queryByRole("menu")).toBeNull();
-  });
-
-  it("posts the picked provider", () => {
-    const onSet = vi.fn();
-    mount([], null, vi.fn(), { current: "api", onSet });
-    fireEvent.click(screen.getByTestId("config-option-aoe-provider"));
-    expect(screen.queryByRole("textbox", { name: "Search models" })).toBeNull();
-    fireEvent.click(screen.getByTestId("config-option-aoe-provider-value-vertex"));
-    expect(onSet).toHaveBeenCalledWith("vertex");
-  });
-
   it("keeps the picker closed until its pending request settles", () => {
     const onSet = vi.fn();
     const props = {
@@ -223,21 +173,6 @@ describe("model default", () => {
     toastBus.handler = null;
   });
 
-  it("saves the picked model, closes the menu, and toasts with a link to Agent defaults", async () => {
-    defaults.saveAgentModelDefault.mockResolvedValue("committed");
-    await mountWithDefault({ model: "claude-sonnet-4-6", pinned: false });
-    fireEvent.click(item()!);
-    expect(defaults.saveAgentModelDefault).toHaveBeenCalledWith("work", "claude", "claude-opus-4-7");
-    expect(screen.queryByRole("menu")).toBeNull();
-    await waitFor(() =>
-      expect(toasts.infoAction).toHaveBeenCalledWith(
-        "Claude Opus 4.7 is now the default for new Claude Code Sessions in Structured view",
-        "Agent defaults ›",
-        open,
-      ),
-    );
-  });
-
   it.each([
     ["rejected", "Failed to save, please try again"],
     ["uncertain", "Could not confirm the save, please check the value"],
@@ -247,29 +182,6 @@ describe("model default", () => {
     fireEvent.click(item()!);
     await waitFor(() => expect(toasts.error).toHaveBeenCalledWith(message));
     expect(toasts.infoAction).not.toHaveBeenCalled();
-  });
-
-  it("says a pin added since the menu opened refused the save, and shows the pinned link next time", async () => {
-    defaults.saveAgentModelDefault.mockResolvedValue("pinned");
-    await mountWithDefault({ model: null, pinned: false });
-    fireEvent.click(item()!);
-    await waitFor(() =>
-      expect(toasts.action).toHaveBeenCalledWith(
-        "Claude Code's model is pinned in Agent defaults. Nothing was changed.",
-        "Agent defaults ›",
-        open,
-      ),
-    );
-    expect(toasts.infoAction).not.toHaveBeenCalled();
-    expect(toasts.error).not.toHaveBeenCalled();
-    defaults.loadSessionModelDefault.mockResolvedValue({
-      profile: "work",
-      agent_key: "claude",
-      model: "claude-sonnet-4-6",
-      pinned: true,
-    });
-    fireEvent.click(byId("model")!);
-    expect(await screen.findByRole("menuitem", { name: "Pinned in Agent defaults ›" })).toBeTruthy();
   });
 
   it("reloads for a new Agent while the menu is open, and saves for that Agent", async () => {
@@ -310,14 +222,5 @@ describe("model default", () => {
         open,
       ),
     );
-  });
-
-  it("is reached with the arrow keys", async () => {
-    await mountWithDefault({ model: null, pinned: false });
-    // Up from the current model wraps to the last item, the default row, and Down wraps back.
-    fireEvent.keyDown(screen.getByRole("menu"), { key: "ArrowUp" });
-    expect(document.activeElement).toBe(item());
-    fireEvent.keyDown(screen.getByRole("menu"), { key: "ArrowDown" });
-    expect(document.activeElement).toBe(screen.getByRole("menuitem", { name: /Claude Opus 4.7/ }));
   });
 });

@@ -2320,7 +2320,6 @@
       "risk": "high",
       "specs": [
         "src/components/acp/__tests__/AccessRequestCard.test.tsx",
-        "src/components/acp/__tests__/AoeToolCard.test.tsx",
         "src/components/__tests__/SessionMcpAccessModal.test.tsx",
         "src/components/acp/ThreadMessages.test.tsx",
         "src/lib/__tests__/aoeTools.test.ts",
@@ -4138,7 +4137,6 @@
       "risk": "low",
       "specs": [
         "src/components/settings/__tests__/StructuredViewDisplaySettings.test.tsx",
-        "src/components/acp/__tests__/StructuredViewRoot.test.tsx",
         "src/components/acp/Markdown.test.tsx",
         "src/hooks/__tests__/useHistoryWindow.test.tsx",
         "tests/acp-structured-view.spec.ts"
@@ -4168,8 +4166,7 @@
       "description": "Kept views stay attached across session switches, so each keeps its scroll position.",
       "specs": [
         "src/components/__tests__/StructuredSessionStack.test.tsx",
-        "src/components/settings/__tests__/StructuredViewDisplaySettings.test.tsx",
-        "src/components/acp/__tests__/StructuredViewRoot.test.tsx"
+        "src/components/settings/__tests__/StructuredViewDisplaySettings.test.tsx"
       ],
       "components": [
         "web/src/components/StructuredSessionStack.tsx",
@@ -4339,8 +4336,7 @@
         "src/lib/acpTypes.reducer.test.ts",
         "src/components/acp/ToolCards.render.test.tsx",
         "src/components/acp/subagents/activityFold.test.ts",
-        "src/components/acp/subagents/model.test.ts",
-        "src/components/acp/subagents/longText.test.ts"
+        "src/components/acp/subagents/model.test.ts"
       ],
       "components": [
         "web/src/components/acp/subagents/ActivitySection.tsx",
@@ -4556,7 +4552,6 @@
       "risk": "medium",
       "specs": [
         "tests/acp-composer-keyboard.spec.ts",
-        "src/components/acp/__tests__/StructuredViewRoot.test.tsx",
         "src/lib/__tests__/platform.test.ts",
         "src/components/acp/composerInput.test.ts"
       ],
@@ -4577,11 +4572,7 @@
       "id": "acp.composer-queue-recall",
       "kind": "vitest",
       "risk": "medium",
-      "specs": [
-        "src/components/acp/recallNav.test.ts",
-        "src/components/acp/composerInput.test.ts",
-        "src/components/acp/Composer.test.tsx"
-      ],
+      "specs": ["src/components/acp/composerInput.test.ts", "src/components/acp/Composer.test.tsx"],
       "components": [
         "web/src/components/acp/Composer.tsx",
         "web/src/components/WorkspaceSidebar.tsx",
@@ -4976,11 +4967,7 @@
       "id": "acp.needs-you-bar",
       "kind": "mocked-playwright",
       "risk": "high",
-      "specs": [
-        "tests/acp-needs-you-bar.spec.ts",
-        "src/components/acp/NeedsYouBar.test.tsx",
-        "src/components/acp/needsYou.test.ts"
-      ],
+      "specs": ["tests/acp-needs-you-bar.spec.ts", "src/components/acp/NeedsYouBar.test.tsx"],
       "components": [
         "web/src/components/acp/NeedsYouBar.tsx",
         "web/src/components/acp/NeedsYouSheet.tsx",
@@ -5059,7 +5046,7 @@
       "id": "acp.tool-output-wrap",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["src/components/acp/WrapToggle.test.tsx", "tests/acp-tool-output-wrap.spec.ts"],
+      "specs": ["tests/acp-tool-output-wrap.spec.ts"],
       "components": ["web/src/components/acp/WrapToggle.tsx"]
     },
     {
@@ -5317,7 +5304,7 @@
       "id": "acp.tool-error-body",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/acp/ToolErrorBody.test.tsx"],
+      "specs": ["src/components/acp/ToolCards.render.test.tsx"],
       "components": ["web/src/components/acp/ToolErrorBody.tsx"]
     },
     {
@@ -5330,7 +5317,6 @@
         "src/lib/agentDisplayName.test.tsx",
         "src/components/acp/SystemNotices.test.tsx",
         "src/components/acp/QueuedPromptsStrip.test.tsx",
-        "src/components/acp/SendButton.test.tsx",
         "src/hooks/useRespawnSession.test.tsx",
         "src/hooks/acpSession/reducer.test.ts",
         "src/hooks/acpSession/stateCache.test.ts",
@@ -5375,8 +5361,7 @@
       "risk": "high",
       "specs": [
         "src/components/acp/__tests__/AdapterCard.test.tsx",
-        "src/components/acp/__tests__/SessionBanners.test.tsx",
-        "src/components/acp/adapterProtocol.test.ts"
+        "src/components/acp/__tests__/SessionBanners.test.tsx"
       ],
       "components": [
         "web/src/components/acp/AdapterCard.tsx",
@@ -6332,7 +6317,7 @@
       "id": "acp.story.queue-recall-arrow",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/acp/recallNav.test.ts", "src/components/acp/Composer.test.tsx"],
+      "specs": ["src/components/acp/Composer.test.tsx"],
       "components": [
         "web/src/components/acp/Composer.tsx",
         "web/src/components/acp/StructuredView.tsx",

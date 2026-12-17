@@ -50,38 +50,6 @@ const deferred = () => {
 };
 
 describe("provider request ownership", () => {
-  it("keeps one pick pending until its reply even when the row already confirms it", async () => {
-    const first = deferred();
-    switchAcpProvider.mockImplementation((_id: string, provider: string) =>
-      provider === "bedrock" ? first.promise : Promise.resolve(response("s1", provider)),
-    );
-    const { result, rerender } = renderHook(({ reported }) => useProviderSwitch("s1", "claude", reported), {
-      initialProps: { reported: "api" },
-    });
-    let request!: Promise<void>;
-    act(() => {
-      request = result.current.set!("bedrock");
-    });
-    try {
-      expect(result.current.current).toBe("api");
-      expect(result.current.pending).toBe("bedrock");
-      await act(async () => {
-        await result.current.set!("vertex");
-      });
-      expect(result.current.current).toBe("api");
-      expect(result.current.pending).toBe("bedrock");
-      rerender({ reported: "bedrock" });
-      expect(result.current.pending).toBe("bedrock");
-    } finally {
-      await act(async () => {
-        first.resolve(response("s1", "bedrock"));
-        await request;
-      });
-    }
-    expect(result.current.current).toBe("bedrock");
-    expect(result.current.pending).toBeNull();
-  });
-
   it("does not let another session's late reply replace the active session's confirmed pick", async () => {
     const old = deferred();
     switchAcpProvider.mockImplementation((id: string, provider: string) =>

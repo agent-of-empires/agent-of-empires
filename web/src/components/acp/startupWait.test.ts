@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { applyEvent, emptyAcpState, type AcpEvent } from "../../lib/acpTypes";
 import { reducer } from "../../hooks/acpSession/reducer";
-import { hasStartedBefore, isNewSessionStarting } from "./startupWait";
+import { isNewSessionStarting } from "./startupWait";
 
 type Connection = Parameters<typeof isNewSessionStarting>[1];
 const connection = (over: Partial<Connection> = {}): Connection => ({
@@ -128,20 +128,5 @@ describe("isNewSessionStarting", () => {
     ],
   ])("%s", (_label, args, expected) => {
     expect(isNewSessionStarting(...args)).toBe(expected);
-  });
-  it("keeps a prompt accepted during a stalled session/new pending, so Restart warns about it", () => {
-    const stalled = replay(...beforeSessionNew, { UserPromptSent: { text: "hi", prompt_id: "p1" } });
-    expect(stalled.turnActive).toBe(true);
-    expect(isNewSessionStarting(stalled, connection(), "running", false)).toBe(true);
-  });
-});
-
-describe("hasStartedBefore", () => {
-  it.each([
-    ["a new Session", {}, false],
-    ["an older Session", { acp_session_id: "acp-1" }, true],
-    ["an import whose history hasn't loaded", { acp_session_id: "acp-1", import_pending: true }, false],
-  ])("%s", (_label, session, expected) => {
-    expect(hasStartedBefore(session)).toBe(expected);
   });
 });

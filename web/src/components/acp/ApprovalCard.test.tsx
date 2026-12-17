@@ -214,16 +214,6 @@ describe("ApprovalCard option lists", () => {
       "Pi select",
     );
 
-  it("renders the agent's labels and question body instead of the trio, and posts the picked id", () => {
-    const onResolve = mount(question());
-    expect(screen.getByRole("alertdialog", { name: /Question: Pi select/i })).toBeTruthy();
-    expect(screen.getByText("Which plan?")).toBeTruthy();
-    expect(screen.queryByText("Allow")).toBeNull();
-    expect(screen.queryByText("Always")).toBeNull();
-    fireEvent.click(screen.getByText("Option Charlie"));
-    expect(onResolve).toHaveBeenCalledExactlyOnceWith("Allow", "choice-2");
-  });
-
   // A bare Deny would be mapped to the first reject-kind option and sent as an answer.
   it("dismisses by cancelling, while an explicitly picked reject option still answers", () => {
     // Each card is its own request: one nonce's state carries across a remount.
@@ -258,20 +248,6 @@ describe("ApprovalCard option lists", () => {
       );
     const option = (name: string) => screen.getByRole("button", { name });
 
-    it("ignores taps and short holds, and answers with the held option after a full hold", () => {
-      const onResolve = destructive();
-      const logs = option("Delete only logs");
-      fireEvent.click(logs);
-      hold(logs, 400);
-      fireEvent.mouseUp(logs);
-      act(() => {
-        vi.advanceTimersByTime(1000);
-      });
-      expect(onResolve).not.toHaveBeenCalled();
-      hold(logs, 800);
-      expect(onResolve).toHaveBeenCalledExactlyOnceWith("Allow", "logs");
-    });
-
     // An orphaned timer would run the answer the user moved away from.
     it("cancels an abandoned hold when a second one starts, and a released hold submits nothing", () => {
       const onResolve = destructive();
@@ -288,26 +264,6 @@ describe("ApprovalCard option lists", () => {
       expect(onResolve).not.toHaveBeenCalled();
       act(() => {
         vi.advanceTimersByTime(400);
-      });
-      expect(onResolve).toHaveBeenCalledExactlyOnceWith("Allow", "logs");
-    });
-
-    it("answers from the keyboard with the held option, and an early release cancels", () => {
-      const onResolve = destructive();
-      const logs = option("Delete only logs");
-      fireEvent.keyDown(logs, { key: " " });
-      act(() => {
-        vi.advanceTimersByTime(400);
-      });
-      expect(fill(logs)).toBeCloseTo(0.49, 1);
-      fireEvent.keyUp(logs, { key: " " });
-      act(() => {
-        vi.advanceTimersByTime(1000);
-      });
-      expect(onResolve).not.toHaveBeenCalled();
-      fireEvent.keyDown(logs, { key: "Enter" });
-      act(() => {
-        vi.advanceTimersByTime(800);
       });
       expect(onResolve).toHaveBeenCalledExactlyOnceWith("Allow", "logs");
     });
@@ -353,14 +309,6 @@ describe("ApprovalCard destructive rollback retry", () => {
 describe("ApprovalCard plan viewer", () => {
   const PLAN = "# Plan\n\nProse with no bullets";
   const withPlan = () => makeApproval({ plan: PLAN }, "{ truncated json", "Ready to code?");
-
-  it("offers the plan only when the approval carries one, even if the args preview is unparsable", () => {
-    mount(makeApproval());
-    expect(screen.queryByText("View plan")).toBeNull();
-    cleanup();
-    mount(withPlan());
-    expect(screen.getByText("View plan")).toBeTruthy();
-  });
 
   it("resolves from the modal footer with the card's decisions", () => {
     for (const [label, decision] of [

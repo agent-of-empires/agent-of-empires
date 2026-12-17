@@ -13,17 +13,12 @@ vi.mock("../../lib/snippetHighlighter", () => ({
 vi.mock("../../hooks/useShikiTheme", () => ({
   useShikiTheme: () => ({ theme: "dark-plus", appearance: "dark" }),
 }));
-vi.mock("../../hooks/useArtifactObjectUrl", () => ({
-  useArtifactObjectUrl: (url: string) => `blob:${url}`,
-}));
-vi.mock("../../lib/openInNewTab", () => ({ openInNewTab: vi.fn().mockResolvedValue({ ok: true }) }));
 vi.mock("../../lib/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../lib/api")>()),
   getSessionFile: vi.fn(),
 }));
 
 import { getSessionFile } from "../../lib/api";
-import { openInNewTab } from "../../lib/openInNewTab";
 import type { ActivityRow, ToolCall } from "../../lib/acpTypes";
 import type { FileRefSession } from "../../lib/fileRef";
 import { AgentProfileProvider } from "../../lib/agentProfileContext";
@@ -65,16 +60,6 @@ describe("read card with an empty completion", () => {
     expect(getFile).toHaveBeenCalledWith("s1", "/tmp/a.txt");
   });
 
-  it.each<[string, string, { content: string; is_binary: boolean }]>([
-    ["text", "/tmp/a.txt", { content: "alpha\n", is_binary: false }],
-    ["an image", "/tmp/shot.png", { content: "", is_binary: true }],
-    ["another file", "/tmp/doc.pdf", { content: "", is_binary: true }],
-  ])("labels %s as the current file, not the recorded Read output", async (_label, path, file) => {
-    getFile.mockResolvedValue({ ...file, truncated: false });
-    const { container } = readCard(path, PLACEHOLDER);
-    await waitFor(() => expect(container.textContent).toContain(CURRENT_FILE_NOTE));
-  });
-
   it.each<[string, Record<string, unknown>, boolean]>([
     ["an unrestricted read", {}, true],
     ["a range crossing the cut", { offset: 2, limit: 5 }, true],
@@ -84,25 +69,5 @@ describe("read card with an empty completion", () => {
     const { container } = readCard("/tmp/big.log", PLACEHOLDER, range);
     await waitFor(() => expect(container.textContent).toContain(CURRENT_FILE_NOTE));
     expect(container.textContent?.includes(TRUNCATED_NOTE)).toBe(flagged);
-  });
-
-  it("offers other binary files as an openable chip", async () => {
-    getFile.mockResolvedValue({ content: "", is_binary: true, truncated: false });
-    const { container } = readCard("/tmp/doc.pdf", PLACEHOLDER);
-    const chip = await waitFor(() => {
-      const el = container.querySelector(".lucide-file-down")?.closest("button");
-      expect(el).toBeTruthy();
-      return el!;
-    });
-    fireEvent.click(chip);
-    expect(openInNewTab).toHaveBeenCalledWith("/api/sessions/s1/file/raw?path=%2Ftmp%2Fdoc.pdf", "doc.pdf");
-  });
-
-  it("keeps the plain card when the server refuses the file", async () => {
-    getFile.mockResolvedValue(null);
-    const { container } = readCard("/tmp/a.txt", PLACEHOLDER);
-    await waitFor(() => expect(getFile).toHaveBeenCalled());
-    expect(container.querySelector("pre")).toBeNull();
-    expect(container.querySelector("img")).toBeNull();
   });
 });

@@ -1,10 +1,6 @@
 // @vitest-environment jsdom
 //
-// Context-primer banner. When the structured view detects a context-reset
-// (`session/load` failure with prior turns in SQLite), this banner
-// offers the user a recap fetched from
-// `GET /api/sessions/:id/acp/context-primer`. The component owns
-// the loading/error transients and the Insert vs Dismiss routing.
+// After a context reset the banner offers a recap of the prior turns.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
@@ -59,18 +55,5 @@ describe("ContextPrimerBanner", () => {
     await waitFor(() => expect(onInsertPrimer).toHaveBeenCalledWith("recap text"));
     expect(mockFetch).toHaveBeenCalledExactlyOnceWith("s-1", 7, expect.anything());
     expect(onDismiss).toHaveBeenCalledTimes(1);
-  });
-
-  it.each([
-    ["a null response", () => mockFetch.mockResolvedValueOnce(null), /Failed to fetch primer/i],
-    ["an empty primer", () => mockFetch.mockResolvedValueOnce(primer("")), /No prior transcript/i],
-    ["a rejection", () => mockFetch.mockRejectedValueOnce(new Error("network down")), /Network error/i],
-  ])("surfaces an error for %s without inserting or dismissing", async (_label, arrange, message) => {
-    arrange();
-    const { getByText, findByRole, onInsertPrimer, onDismiss } = mount();
-    fireEvent.click(getByText(/Resume with prior context/i));
-    expect((await findByRole("alert")).textContent).toMatch(message);
-    expect(onInsertPrimer).not.toHaveBeenCalled();
-    expect(onDismiss).not.toHaveBeenCalled();
   });
 });

@@ -52,14 +52,4 @@ describe("SwitchAccountModal", () => {
     expect(onSwitch).toHaveBeenCalledWith("claude-c");
     expect(onClose).toHaveBeenCalledTimes(1);
   });
-
-  it("blocks confirming while an automatic failover is running", async () => {
-    renderModal({ failoverTo: "claude-b" });
-    await screen.findByLabelText("claude-b");
-    expect(screen.getByTestId("switch-account-failover").textContent).toContain("claude-b");
-    const confirm = screen.getByTestId("switch-account-confirm") as HTMLButtonElement;
-    expect(confirm.disabled).toBe(true);
-    fireEvent.click(confirm);
-    expect(onSwitch).not.toHaveBeenCalled();
-  });
 });

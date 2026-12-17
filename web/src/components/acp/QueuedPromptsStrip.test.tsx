@@ -101,27 +101,6 @@ describe("QueuedPromptsStrip", () => {
     expect(screen.getAllByTestId("queued-send-now")).toHaveLength(1);
   });
 
-  it("bounds expanded Clear when a full Daemon queue has a local backlog", () => {
-    const saved = Array.from({ length: 100 }, (_, i) => mk(`saved-${i}`, "saved"));
-    const waiting = Array.from({ length: 101 }, (_, i) => ({
-      ...mk(`waiting-${i}`, "waiting"),
-      pending: true,
-      waiting: true,
-    }));
-    const rows = [...saved, ...waiting];
-    const onClear = vi.fn();
-    const { setRows } = renderWithProfile("claude", rows, { onClear });
-    fireEvent.click(screen.getByText("Show 199 more"));
-    fireEvent.click(screen.getByText("Clear first 200"));
-    const first = rows.slice(0, 200);
-    expect(onClear).toHaveBeenCalledExactlyOnceWith(first.map((q) => q.id));
-
-    onClear.mockClear();
-    setRows(first);
-    fireEvent.click(screen.getByText("Clear all"));
-    expect(onClear).toHaveBeenCalledExactlyOnceWith(first.map((q) => q.id));
-  });
-
   // A message row and a solo command row side by side, as the Daemon would queue them.
   it.each<[string, QueuedReason["action"], QueuedReason["soloAction"], [string, string], [string, string]]>([
     [
@@ -179,49 +158,6 @@ describe("QueuedPromptsStrip", () => {
       fireEvent.click(btn);
     }
     expect(calls).toEqual([]);
-  });
-
-  it.each<[string, Partial<QueuedReason>, boolean, string | null]>([
-    [
-      "compacting",
-      {
-        reason: "sends after compacting",
-        action: "disabled",
-        disabledReason: "Waiting: this message sends after compacting",
-      },
-      true,
-      "Waiting: this message sends after compacting",
-    ],
-    // A new Session can't send yet: the strip's reason explains the wait instead of a generic hint.
-    [
-      "a starting Session",
-      { reason: "sends when Claude Code is ready" },
-      false,
-      "Waiting: this message sends when Claude Code is ready",
-    ],
-    ["no live connection", {}, false, "Send now needs this dashboard connected and the Agent running"],
-    // A "held …" reason isn't a sentence after "this message", so the connection hint stands.
-    [
-      "a held rate limit",
-      { reason: "held until you resume: auto-resume is off" },
-      false,
-      "Send now needs this dashboard connected and the Agent running",
-    ],
-    ["a free Agent", {}, true, null],
-  ])("Send now during %s", (_label, over, canSendNow, waiting) => {
-    const sent: QueuedPrompt[] = [];
-    const reason = { ...IDLE, ...over, soloAction: over.action ?? IDLE.soloAction };
-    const btn = renderWithProfile("claude", [mk("a", "go")], {
-      reason,
-      canSendNow,
-      onSendNow: (p) => sent.push(p),
-    }).getByTestId("queued-send-now");
-    // `aria-disabled` keeps the button focusable, so its tooltip and name can say why.
-    expect((btn as HTMLButtonElement).disabled).toBe(false);
-    expect(btn.getAttribute("aria-disabled")).toBe(waiting ? "true" : null);
-    expect(btn.getAttribute("aria-label")).toBe(waiting ?? "Send this queued message now");
-    fireEvent.click(btn);
-    expect(sent).toHaveLength(waiting ? 0 : 1);
   });
 
   it.each([

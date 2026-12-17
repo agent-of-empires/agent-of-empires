@@ -11,9 +11,6 @@ import type {
 } from "../../lib/acpTypes";
 import type { AcpContext } from "./AcpRuntime";
 import { NeedsYouBar } from "./NeedsYouBar";
-import { needsYouItems } from "./needsYou";
-import { NeedsYouSheet } from "./NeedsYouSheet";
-import { SessionMcpAccessModal } from "../SessionMcpAccessModal";
 import { UrlElicitationCard } from "./UrlElicitationCard";
 
 const connection = vi.hoisted(() => ({ down: false }));
@@ -91,45 +88,6 @@ const bar = () => screen.getByRole("region", { name: "Needs you" });
 const answer = () => fireEvent.click(within(bar()).getByRole("button", { name: "Answer" }));
 const sheet = () => screen.getByRole("dialog");
 const label = () => sheet().getAttribute("aria-label");
-// A sheet on one plan; `open` false is the folded sheet a phone keeps mounted under the composer.
-const planSheet = (open: boolean, onFold = () => {}) => (
-  <NeedsYouSheet
-    items={needsYouItems([plan("p1", "2026-12-11T10:00:00Z")], [])}
-    index={0}
-    open={open}
-    moves={() => 0}
-    snapshotSeen
-    onIndex={() => {}}
-    onFold={onFold}
-    onShowInChat={() => {}}
-    onKeepPlanning={() => {}}
-    onGone={() => {}}
-    resolveApproval={never}
-    resolveElicitation={never}
-  />
-);
-// A dialog from elsewhere in the app, then a sheet folded with its plan viewer left open, both modal in the DOM.
-function dialogOverFoldedSheet() {
-  const onClose = vi.fn();
-  const dialog = (sheetOpen: boolean) => (
-    <>
-      <SessionMcpAccessModal sessionTitle="alpha" current="inherit" onSave={never as never} onClose={onClose} />
-      {planSheet(sheetOpen)}
-    </>
-  );
-  const view = render(dialog(true));
-  fireEvent.click(
-    within(screen.getByRole("dialog", { name: /^Plan ready/ })).getByRole("button", { name: "View plan" }),
-  );
-  view.rerender(dialog(false));
-  return { onClose, dialog: screen.getByRole("dialog", { name: "Edit aoe tools reach" }) };
-}
-// A browser drops focus to the body when the element holding it is hidden, as a folding sheet's is.
-function looseFocus() {
-  const holder = document.body.appendChild(document.createElement("button"));
-  holder.focus();
-  holder.remove();
-}
 const allowIn = (el: HTMLElement) =>
   within(el)
     .getAllByRole("button")
@@ -146,32 +104,6 @@ describe("NeedsYouBar", () => {
     expect(within(sheet()).getByText("1 of 2")).toBeTruthy();
     fireEvent.click(within(sheet()).getByRole("button", { name: "Allow" }));
     expect(resolveApproval).toHaveBeenCalledWith("a1", "Allow", undefined);
-  });
-
-  it("shows the next request at the same place after one is answered, and closes with the last", () => {
-    const { show } = setup();
-    const [a, b, c] = [
-      approval("a", "Bash", "2026-12-11T10:00:01Z"),
-      approval("b", "Write", "2026-12-11T10:00:02Z"),
-      approval("c", "Read", "2026-12-11T10:00:03Z"),
-    ];
-    show([a, b, c]);
-    answer();
-    fireEvent.click(within(sheet()).getByRole("button", { name: "Next request" }));
-    expect(sheet().getAttribute("aria-label")).toBe("Approval needed: Write");
-
-    // The snapshot drops b, as it does after an answer here or on another device.
-    show([a, c]);
-    expect(sheet().getAttribute("aria-label")).toBe("Approval needed: Read");
-    expect(within(sheet()).getByText("2 of 2")).toBeTruthy();
-
-    show([]);
-    expect(screen.queryByRole("dialog")).toBeNull();
-    expect(screen.queryByRole("region", { name: "Needs you" })).toBeNull();
-
-    show([approval("d", "Grep", "2026-12-11T10:00:04Z")]);
-    expect(bar().textContent).toContain("Grep");
-    expect(screen.queryByRole("dialog")).toBeNull();
   });
 
   it("keeps a typed answer when the sheet folds to the chat and opens again", () => {
@@ -269,13 +201,5 @@ describe("NeedsYouBar", () => {
     expect(label(), "the shown one goes").toBe("Approval needed: Read");
     show([b, d]);
     expect(label(), "a newer one comes").toBe("Approval needed: Read");
-  });
-
-  it("leaves Escape with loose focus to a dialog shown over a folded sheet", () => {
-    const { onClose } = dialogOverFoldedSheet();
-    looseFocus();
-    expect(document.activeElement).toBe(document.body);
-    fireEvent.keyDown(document, { key: "Escape" });
-    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

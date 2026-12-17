@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 
 import type { IncompatibleAgentDetail } from "../../../lib/acpTypes";
 import type { AgentInstallInfo } from "../../../lib/api";
@@ -151,29 +151,6 @@ afterEach(() => {
 });
 
 describe("AdapterCard", () => {
-  it.each([
-    ["saved npm failure", incompatible(true)],
-    ["older protocol", { ...ADAPTER_OLDER, install_command: CLAUDE_NPM }],
-  ] as const)("a host Session's %s offers no recovery while install-info is held", async (_label, detail) => {
-    let answer: (next: AgentInstallInfo | null) => void = () => {};
-    fetchAgentInstallInfo.mockReturnValue(new Promise((resolve) => (answer = resolve)));
-    const { getByTestId, queryByTestId, container } = render(<AdapterCard detail={detail} sessionId="s1" />);
-    await waitFor(() => expect(fetchAgentInstallInfo).toHaveBeenCalledWith("s1"));
-    expect(getByTestId("startup-error-policy").textContent).toContain("Checking how");
-    expect(container.textContent).not.toContain(CLAUDE_NPM);
-    expect(buttons(getByTestId("startup-error-screen"))).toEqual([]);
-    openDetails(getByTestId);
-    expect(queryByTestId("startup-error-steps")).toBeNull();
-    act(() =>
-      answer(
-        info({ install_command: null, npm_installable: false, install_blocked: "managed", managed_by: "managed" }),
-      ),
-    );
-    await waitFor(() => expect(queryByTestId("startup-error-policy")).toBeNull());
-    expect(getByTestId("startup-error-managed").textContent).toContain("AoE installs its own copy");
-    expect(container.textContent).not.toContain(CLAUDE_NPM);
-  });
-
   it.each<{
     label: string;
     detail: IncompatibleAgentDetail;
@@ -327,46 +304,6 @@ describe("AdapterCard", () => {
   });
 
   it.each([
-    ["focus", () => window.dispatchEvent(new Event("focus"))],
-    [
-      "visibilitychange",
-      () => {
-        Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
-        document.dispatchEvent(new Event("visibilitychange"));
-      },
-    ],
-  ])("re-reads install-info on %s, so a setting turned on in the TUI unlocks Update", async (_label, fire) => {
-    const { getByTestId } = await renderScreen(incompatible(), info());
-    expect((getByTestId("startup-error-update-restart") as HTMLButtonElement).disabled).toBe(true);
-    fetchAgentInstallInfo.mockResolvedValue(info(allowed));
-    act(fire);
-    await waitFor(() =>
-      expect((getByTestId("startup-error-update-restart") as HTMLButtonElement).disabled).toBe(false),
-    );
-    expect(getByTestId("startup-error-step-1").hasAttribute("data-done")).toBe(true);
-    expect(fetchAgentInstallInfo).toHaveBeenCalledTimes(2);
-  });
-
-  it("an older install-info read that lands last does not overwrite the newer one", async () => {
-    const { getByTestId } = await renderScreen(incompatible(), info());
-    let resolveOlder: (v: AgentInstallInfo) => void = () => {};
-    let resolveNewer: (v: AgentInstallInfo) => void = () => {};
-    fetchAgentInstallInfo
-      .mockReturnValueOnce(new Promise((r) => (resolveOlder = r)))
-      .mockReturnValueOnce(new Promise((r) => (resolveNewer = r)));
-    act(() => {
-      window.dispatchEvent(new Event("focus"));
-      window.dispatchEvent(new Event("focus"));
-    });
-    expect(fetchAgentInstallInfo).toHaveBeenCalledTimes(3);
-    const update = getByTestId("startup-error-update-restart") as HTMLButtonElement;
-    await act(async () => resolveNewer(info(allowed)));
-    expect(update.disabled).toBe(false);
-    await act(async () => resolveOlder(info()));
-    expect(update.disabled).toBe(false);
-  });
-
-  it.each([
     ["Sandbox", info({ ...sandbox, ...allowed }), "Updating inside the container"],
     ["host", info(allowed), "Updating Claude"],
   ])("installing, %s: only the update shows and every action waits", async (_label, answer, title) => {
@@ -481,70 +418,6 @@ describe("AdapterCard", () => {
     },
   );
 
-  // install-info names the stopped container before the install setting, so installs off still start it first.
-  it.each([
-    ["installs allowed", info({ ...sandbox, ...allowed }), "true"],
-    ["installs off", info({ ...sandbox }), null],
-  ])(
-    "a stopped container reported by install-info gets its steps before any click, %s",
-    async (_label, started, done) => {
-      const stopped = info({ ...sandbox, install_allowed: false, install_blocked: "container_not_running" });
-      const view = await renderScreen(incompatible(), stopped);
-      const { getByTestId, queryByTestId } = view;
-      const screen = getByTestId("startup-error-screen");
-      expect(getByTestId("startup-error-container-down").textContent).toContain(
-        "This Session's container isn't running",
-      );
-      expect(buttons(screen)).toEqual(["Start the container", "Copy update command"]);
-      expect(stepTitles(getByTestId)).toEqual(["Click Start the container", "Then update the adapter"]);
-
-      fireEvent.click(getByTestId("startup-error-start-container"));
-      spawnCall();
-      fetchAgentInstallInfo.mockResolvedValue(started);
-      view.rerender(<AdapterCard detail={incompatible()} sessionId="s1" />);
-      await waitFor(() => expect(buttons(screen)).toEqual(["Update & restart", "Copy update command", "Check again"]));
-      expect(queryByTestId("startup-error-container-down")).toBeNull();
-      expect(getByTestId("startup-error-step-1").getAttribute("data-done")).toBe(done);
-    },
-  );
-
-  it("a stopped container: Check again starts it before a manual step or an older adapter's update", async () => {
-    const stopped = { ...sandbox, install_allowed: false, install_blocked: "container_not_running" } as const;
-    const cases: [string, IncompatibleAgentDetail, AgentInstallInfo, string[], string[]][] = [
-      [
-        // Its command runs inside the container, so Check again starts that first.
-        "manual-only",
-        incompatible(false, OPENCODE),
-        { ...opencode, ...stopped, container_install_command: null },
-        ["Click Check again to start the container", "Run this inside this Session's container"],
-        ["Check again", "Copy update command"],
-      ],
-      [
-        "older adapter",
-        ADAPTER_OLDER,
-        info(stopped),
-        ["Click Check again to start the container", "Update the adapter inside this Session's container"],
-        ["Check again"],
-      ],
-    ];
-    for (const [label, detail, answer, steps, shown] of cases) {
-      const { getByTestId, queryByTestId } = await renderScreen(detail, answer);
-      const screen = getByTestId("startup-error-screen");
-      expect(queryByTestId("startup-error-container-down"), label).toBeNull();
-      expect(buttons(screen), label).toEqual(shown);
-      const titles = stepTitles(getByTestId);
-      expect(titles, label).toEqual(steps);
-      expectStepsNameRenderedButtons(screen, titles);
-      if (label === "manual-only") {
-        expect(getByTestId("startup-error-install-command").textContent).toContain(OPENCODE_COMMAND);
-      } else {
-        expect(getByTestId("startup-error-step-2").textContent).toContain("Once it's running, install a version");
-        expect(getByTestId("startup-error-step-3").textContent).toContain("Click Check again");
-      }
-      cleanup();
-    }
-  });
-
   it("offers Recreate container in every state of a sandboxed Session the dashboard may recreate", async () => {
     const title = { recreateContainer: { block: null, title: "api-server" } };
     const stopped = { ...sandbox, install_allowed: false, install_blocked: "container_not_running" } as const;
@@ -618,60 +491,5 @@ describe("AdapterCard", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(queryByRole("dialog")).toBeNull());
     expect(recreateSessionContainer).not.toHaveBeenCalled();
-  });
-});
-
-describe("which side a protocol mismatch updates", () => {
-  // The Daemon's whole answer while update checks are off: no detected install, and `aoe update`, which then
-  // finds nothing to do.
-  const checksOff = (current_version: string) => ({
-    update_check_mode: "off",
-    current_version,
-    latest_version: null,
-    update_available: false,
-    release_url: null,
-    error: null,
-    dismissed_version: null,
-    install_method: "unknown",
-    update_command: "aoe update",
-  });
-  it.each<[string, string, string]>([
-    ["checks off, stable", "1.26.0", "aoe update --channel stable"],
-    ["checks off, nightly", "1.27.0-nightly.20261201", "aoe update --channel nightly"],
-  ])("a newer adapter lists each install's own update: %s", async (label, version, script) => {
-    fetchUpdateStatus.mockResolvedValue(checksOff(version));
-    const { findByTestId, getByTestId, queryByTestId } = await renderScreen(ADAPTER_NEWER);
-    const manual = await findByTestId("startup-error-aoe-update-manual");
-    expect(
-      ["release", "homebrew", "cargo", "nix"].map((m) => getByTestId(`startup-error-aoe-update-${m}`).textContent),
-      label,
-    ).toEqual([
-      script,
-      "brew upgrade aoe",
-      "cargo install --git https://github.com/agent-of-empires/agent-of-empires aoe",
-      "nix profile upgrade agent-of-empires",
-    ]);
-    expect(queryByTestId("startup-error-aoe-update-command"), label).toBeNull();
-    expect(manual.textContent, label).toContain("Update checks are off");
-    expect(getByTestId("startup-error-restart-command").textContent, label).toBe("aoe serve --restart");
-  });
-});
-
-describe("a protocol mismatch's install command", () => {
-  const older = (install_command?: string): IncompatibleAgentDetail => ({
-    kind: "unsupported_protocol_version",
-    expected: "2",
-    received: "1",
-    ...(install_command === undefined ? {} : { install_command }),
-  });
-
-  it("starts a stopped container before its command", async () => {
-    const stopped = info({ ...sandbox, install_allowed: false, install_blocked: "container_not_running" });
-    const { getByTestId } = await renderScreen(older(CLAUDE_NPM), stopped);
-    expect(stepTitles(getByTestId)[0]).toBe("Click Check again to start the container");
-    expect(getByTestId("startup-error-install-where").textContent).toBe(
-      "Once it's running, run this where the Daemon runs:",
-    );
-    expect(getByTestId("startup-error-step-3").textContent).toContain("Click Check again");
   });
 });

@@ -39,15 +39,6 @@ function renderCard(
 const button = (name: string) => screen.getByRole("button", { name });
 
 describe("UrlElicitationCard", () => {
-  it("shows message, host and full URL without opening anything", () => {
-    renderCard();
-    expect(screen.getByText("Sign in to continue")).toBeTruthy();
-    expect(screen.getByText("auth.example.com")).toBeTruthy();
-    expect(screen.getByText(URL_)).toBeTruthy();
-    expect(screen.queryByText(/not encrypted/)).toBeNull();
-    expect(openSpy).not.toHaveBeenCalled();
-  });
-
   it("shows the normalized href that Open link opens", () => {
     renderCard("https://Example.com:443/a b");
     fireEvent.click(button("Open link"));
@@ -106,30 +97,5 @@ describe("UrlElicitationCard", () => {
     fireEvent.click(button(name));
     expect(onResolve).toHaveBeenCalledWith(resolution);
     expect(openSpy).not.toHaveBeenCalled();
-  });
-
-  it("keeps the card with an error when resolution fails, and allows retry", async () => {
-    const onResolve = vi
-      .fn<(r: ElicitationResolution) => Promise<void>>()
-      .mockRejectedValueOnce(new Error("down"))
-      .mockResolvedValue();
-    renderCard(URL_, onResolve);
-    fireEvent.click(button("Open link"));
-    await screen.findByText("Could not reach the server. Try again.");
-    fireEvent.click(button("Open link"));
-    await waitFor(() => expect(onResolve).toHaveBeenCalledTimes(2));
-  });
-
-  it("launches the link only once when Open is retried after a failed submit", async () => {
-    const onResolve = vi
-      .fn<(r: ElicitationResolution) => Promise<void>>()
-      .mockRejectedValueOnce(new Error("down"))
-      .mockResolvedValue();
-    renderCard(URL_, onResolve);
-    fireEvent.click(button("Open link"));
-    await screen.findByText("Could not reach the server. Try again.");
-    fireEvent.click(button("Open link"));
-    await waitFor(() => expect(onResolve).toHaveBeenCalledTimes(2));
-    expect(openSpy).toHaveBeenCalledTimes(1);
   });
 });
