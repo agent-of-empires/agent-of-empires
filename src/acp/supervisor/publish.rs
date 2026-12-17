@@ -1,6 +1,6 @@
 //! Supervisor-authored events, each allocated the session's next seq.
 
-use tracing::info;
+use tracing::{info, warn};
 
 use super::{
     publish_next_persisted, publish_with_next_seq, BroadcastSink, Persisted, PromptDisposition,
@@ -539,12 +539,12 @@ fn publish_background_agent_detached<S: BroadcastSink>(
     agent_id: String,
     warning: &str,
 ) {
-    publish_next_persisted(
+    let (_, stored) = publish_next_persisted(
         sink,
         next_seqs,
         session_id,
         &Event::BackgroundAgentCompleted {
-            agent_id,
+            agent_id: agent_id.clone(),
             status: BackgroundAgentStatus::Detached,
             tools: Vec::new(),
             result: None,
@@ -552,6 +552,14 @@ fn publish_background_agent_detached<S: BroadcastSink>(
             ended_at: crate::time::Timestamp::now(),
         },
     );
+    if !stored {
+        warn!(
+            target: "acp.supervisor",
+            session = %session_id,
+            agent = %agent_id,
+            "background sub-agent detach was not stored; the next attach retries"
+        );
+    }
 }
 
 /// The attach-path counterpart of [`detach_orphaned_background_agents_on`]:
