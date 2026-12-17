@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { type ShortcutDef, type ShortcutKeyEvent, matchShortcut } from "../shortcuts";
+import { SHORTCUTS, type ShortcutDef, type ShortcutKeyEvent, formatHelpShortcut, matchShortcut } from "../shortcuts";
 
 // Ctrl+Q matches only while an embedded terminal or structured composer owns focus; bare keys remain textless.
 const ev = (partial: Partial<ShortcutKeyEvent>): ShortcutKeyEvent => ({
@@ -10,6 +10,43 @@ const ev = (partial: Partial<ShortcutKeyEvent>): ShortcutKeyEvent => ({
   altKey: false,
   shiftKey: false,
   ...partial,
+});
+
+describe("label formatting (locked byte-for-byte against pre-refactor output)", () => {
+  const helpMac: Record<string, string> = {
+    palette: "⌘K",
+    sidebar: "⌘B",
+    sidebarFocus: "⌃Q",
+    rightPanel: "⌘⌥B",
+    terminalFocus: "⌘`",
+    terminalSwitcher: "⌘⇧`",
+    new: "n",
+    newScratch: "⌘⇧N",
+    diff: "D",
+    settings: "s",
+    escape: "Esc",
+    help: "?",
+  };
+  const helpOther: Record<string, string> = {
+    palette: "CtrlK",
+    sidebar: "CtrlB",
+    sidebarFocus: "CtrlQ",
+    rightPanel: "CtrlAltB",
+    terminalFocus: "Ctrl`",
+    terminalSwitcher: "CtrlShift`",
+    new: "n",
+    newScratch: "CtrlShiftN",
+    diff: "D",
+    settings: "s",
+    escape: "Esc",
+    help: "?",
+  };
+  for (const s of SHORTCUTS) {
+    it(`${s.id} renders the expected help (mac/other) strings`, () => {
+      expect(formatHelpShortcut(s.chord, true)).toBe(helpMac[s.id]);
+      expect(formatHelpShortcut(s.chord, false)).toBe(helpOther[s.id]);
+    });
+  }
 });
 
 describe("matchShortcut behavior", () => {
@@ -146,12 +183,7 @@ describe("matchShortcut behavior", () => {
       expected: "escape",
     },
     { name: "n -> new", event: ev({ key: "n" }), mac: true, expected: "new" },
-    {
-      name: "a -> jumpAttention",
-      event: ev({ key: "a" }),
-      mac: true,
-      expected: "jumpAttention",
-    },
+    { name: "a -> no match", event: ev({ key: "a" }), mac: true, expected: null },
     {
       name: "N (no mod) -> no match (case sensitive)",
       event: ev({ key: "N" }),

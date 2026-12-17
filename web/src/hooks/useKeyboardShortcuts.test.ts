@@ -15,7 +15,6 @@ function mount() {
   const actions = {
     onNew: vi.fn(),
     onFocusSidebar: vi.fn(),
-    onJumpToAttention: vi.fn(),
     onNewScratch: vi.fn(),
     onDiff: vi.fn(),
     onEscape: vi.fn(),
@@ -71,6 +70,28 @@ describe("useKeyboardShortcuts", () => {
     for (const [name, fn] of Object.entries(actions)) expect(fn, name).toHaveBeenCalledTimes(name === expected ? 1 : 0);
     form.remove();
     unmount();
+  });
+
+  it.each([
+    { selector: '[data-term="agent"]', label: "agent terminal" },
+    { selector: '[data-term="paired"]', label: "paired terminal" },
+    { selector: "[data-session-composer]", label: "structured composer" },
+  ])("returns focus to the sidebar from the $label", ({ selector }) => {
+    const { actions, unmount } = mount();
+    const container = document.createElement("div");
+    if (selector === '[data-term="agent"]') container.dataset.term = "agent";
+    else if (selector === '[data-term="paired"]') container.dataset.term = "paired";
+    else container.dataset.sessionComposer = "";
+    const input = document.createElement("textarea");
+    container.appendChild(input);
+    document.body.appendChild(container);
+
+    const event = dispatch(input, { key: "q", code: "KeyQ", ctrlKey: true });
+
+    expect(event.defaultPrevented).toBe(true);
+    expect(actions.onFocusSidebar).toHaveBeenCalledOnce();
+    unmount();
+    container.remove();
   });
 
   it("keeps bare shortcuts textless", () => {

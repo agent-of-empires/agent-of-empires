@@ -27,26 +27,31 @@ const TABS = [
 ];
 
 // Sends its tabs once the host says it draws them, and lists the picks it hears.
-const FIXTURE = `<!doctype html><p id="picks">picks:</p><script>
+const fixture = (tabs: typeof TABS, selected: string | null) => `<!doctype html><p id="picks">picks:</p><script>
 const { port1, port2 } = new MessageChannel();
 port1.onmessage = ({ data }) => {
   if (data.event === "context" && data.data.headerTabs)
-    port1.postMessage({ aoeBridge: 1, id: 2, method: "header.tabs", params: ${JSON.stringify({ tabs: TABS, selected: "all" })} });
+    port1.postMessage({ aoeBridge: 1, id: 2, method: "header.tabs", params: ${JSON.stringify({ tabs, selected })} });
   if (data.event === "tab") document.getElementById("picks").textContent += " " + data.data.id;
 };
 parent.postMessage({ aoeBridge: 1, id: 1, method: "ready", params: { nonce: location.hash.slice(1) } }, "*", [port2]);
 </script>`;
 
-async function openDesks(page: Page, size: { width: number; height: number }) {
+async function openDesks(
+  page: Page,
+  size: { width: number; height: number },
+  placement = "sidebar",
+  body = fixture(TABS, "all"),
+) {
   await page.setViewportSize(size);
   await mockStaticApis(page);
   await mockSessionShellApis(page);
   await mockSessionsList(page, () => [{ id: "sess-a", title: "Ethiopians", project_path: "/tmp/agent-of-empires" }]);
   await page.route("**/api/plugins/ui-state", (r) =>
-    r.fulfill({ json: { entries: [], notifications: [], pages: [DESKS] } }),
+    r.fulfill({ json: { entries: [], notifications: [], pages: [{ ...DESKS, placement }] } }),
   );
   await page.route(`**${DESKS.url}/ticket`, (r) => r.fulfill({ status: 204 }));
-  await page.route(`**${DESKS.url}`, (r) => r.fulfill({ contentType: "text/html", body: FIXTURE }));
+  await page.route(`**${DESKS.url}`, (r) => r.fulfill({ contentType: "text/html", body }));
   await page.goto("/plugins/acme.desks/desks");
   const tablist = page.getByRole("tablist", { name: "Desks" });
   await expect(tablist).toBeVisible();
@@ -103,4 +108,36 @@ test("a wide header shows the tabs in place of the title, folding them as it nar
   await page.getByRole("menuitem", { name: "Manage desks" }).click();
   await expect(tab("Manage desks")).toBeFocused();
   await expect(picks).toHaveText("picks: build review manage");
+});
+
+test("focus on a tab that moves behind +N goes to its button, and focus elsewhere stays", async ({ page }) => {
+  const icons = fixture([{ id: "manage", title: "Manage desks", icon: "settings-2", iconOnly: true }], null);
+  const { tab } = await openDesks(page, { width: 1280, height: 600 }, "header", icons);
+  const more = page.getByRole("button", { name: /more tab/ });
+  await tab("Manage desks").focus();
+  await page.setViewportSize({ width: 390, height: 600 });
+  await expect(more).toBeFocused();
+
+  await page.setViewportSize({ width: 1280, height: 600 });
+  await expect(tab("Manage desks")).toBeFocused();
+  await page.locator("[data-testid=plugin-page-frame]").focus();
+  await page.setViewportSize({ width: 390, height: 600 });
+  await expect(more).toBeVisible();
+  await expect(page.locator("[data-testid=plugin-page-frame]")).toBeFocused();
+});
+
+test("Tab and Shift+Tab leave the +N menu and close it", async ({ page }) => {
+  const { tab } = await openDesks(page, { width: 390, height: 844 });
+  const more = page.getByRole("button", { name: /more tab/ });
+  for (const [key, neighbour] of [
+    ["Tab", page.getByRole("button", { name: "More options" })],
+    ["Shift+Tab", tab("All")],
+  ] as const) {
+    await more.focus();
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("menuitem").first()).toBeFocused();
+    await page.keyboard.press(key);
+    await expect(page.getByRole("menu")).toHaveCount(0);
+    await expect(neighbour).toBeFocused();
+  }
 });

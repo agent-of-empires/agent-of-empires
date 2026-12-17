@@ -6,7 +6,6 @@ import {
   compareWorkspacesByCustomOrder,
   compareWorkspacesByLastActivity,
   headerTimeMs,
-  nextAttentionSessionId,
   sessionNeedsAttention,
   workspaceAttentionCount,
   workspaceIsPinned,
@@ -139,18 +138,6 @@ describe("attention badges and jump", () => {
     [{ status: "Idle", unread: true, ...archived }, false],
   ])("sessionNeedsAttention(%o) is %s with the unread indicator on", (over, expected) => {
     expect(sessionNeedsAttention(session(over), undefined, true)).toBe(expected);
-  });
-
-  it.each<[string[], string | null, string | null]>([
-    [[], "a", null],
-    [["b", "d"], "b", "d"],
-    [["a", "c"], "c", "a"],
-    [["d"], "b", "d"],
-    [["c", "d"], null, "c"],
-    [["c"], "zzz", "c"],
-    [["b"], "b", "b"],
-  ])("nextAttentionSessionId(%o, active=%s) is %s", (attention, active, expected) => {
-    expect(nextAttentionSessionId(["a", "b", "c", "d"], new Set(attention), active)).toBe(expected);
   });
 });
 

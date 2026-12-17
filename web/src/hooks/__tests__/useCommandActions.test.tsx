@@ -22,8 +22,6 @@ function baseArgs(overrides: Partial<Args> = {}): Args {
     onNewSession: vi.fn(),
     onNewScratch: vi.fn(),
     onSelectSession: vi.fn(),
-    onJumpToAttention: vi.fn(),
-    hasAttentionSession: false,
     onSessionStateAction: vi.fn(),
     onToggleDiff: vi.fn(),
     onOpenSettings: vi.fn(),
@@ -46,7 +44,6 @@ describe("useCommandActions focus mode", () => {
     "action:new-session",
     "action:new-scratch-session",
     "action:go-dashboard",
-    "action:jump-attention",
     "action:toggle-sidebar",
     "session:b",
   ];
@@ -57,7 +54,6 @@ describe("useCommandActions focus mode", () => {
     const actions = actionsFor({
       sessions,
       activeSessionId: "a",
-      hasAttentionSession: true,
       onEnterFocusMode,
       onOpenFocusWindow,
     });
@@ -84,7 +80,6 @@ describe("useCommandActions focus mode", () => {
     const actions = actionsFor({
       sessions,
       activeSessionId: "a",
-      hasAttentionSession: true,
       focusMode: true,
       onExitFocusMode,
     });
@@ -99,7 +94,7 @@ describe("useCommandActions focus mode", () => {
   });
 });
 
-describe("useCommandActions creation and attention commands", () => {
+describe("useCommandActions creation commands", () => {
   it("hides both creation commands in read-only mode", () => {
     const ids = actionsFor({ readOnly: true }).map((a) => a.id);
     expect(ids).not.toContain("action:new-session");

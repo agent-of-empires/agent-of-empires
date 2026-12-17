@@ -93,7 +93,11 @@ const VIDEO_FIXTURE = `<!doctype html><p>video fixture</p><script>
 const clip = "data:video/webm;base64,${CLIP}";
 const blob = new Blob([Uint8Array.from(atob(clip.split(",")[1]), (c) => c.charCodeAt(0))], { type: "video/webm" });
 const refused = [];
-document.addEventListener("securitypolicyviolation", (e) => refused.push(e.effectiveDirective + " " + e.blockedURI));
+const bothRefused = new Promise((resolve) => {
+  document.addEventListener("securitypolicyviolation", (e) => {
+    if (refused.push(e.effectiveDirective + " " + e.blockedURI) === 2) resolve();
+  });
+});
 const play = (src) => new Promise((resolve) => {
   const v = document.createElement("video");
   v.muted = v.playsInline = true;
@@ -107,6 +111,8 @@ const play = (src) => new Promise((resolve) => {
   const data = await play(clip);
   const object = await play(URL.createObjectURL(blob));
   const network = [await play("https://media.example/clip.webm"), await play(new URL("/plugin-clip.webm", location.href).href)];
+  // The policy's events can come after the video's errors.
+  await bothRefused;
   parent.postMessage({ kind: "video", data, object, network, refused }, "*");
 })();
 </script>`;
@@ -825,6 +831,34 @@ test.describe("Plugin pages (#4460)", () => {
     await page.keyboard.type("ed");
     await expect.poll(() => Buffer.concat(live.liveInput).toString()).toBe("drafted");
     expect(await page.evaluate(() => (window as typeof window & { __WS_COUNT__: number }).__WS_COUNT__)).toBe(sockets);
+  });
+
+  test("beside a wide sidebar, the split keeps its session usable with Panels open and at its smallest", async ({
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      if (window.origin === "null") return;
+      localStorage.setItem("aoe-sidebar-width", "480");
+      localStorage.setItem("aoe-plugin-page-split-beside:acme.kit/board", "true");
+    });
+    await mockApis(page, [{ ...PAGE, placement: "sidebar" }]);
+    await openPanelsByDefault(page);
+    await page.route(`**${PAGE.url}`, (r) =>
+      r.fulfill({ contentType: "text/html", headers: { "content-security-policy": PAGE_CSP }, body: BRIDGE_FIXTURE }),
+    );
+    await page.goto("/plugins/acme.kit/board?session=sess-a");
+
+    // Half of 800px has no room for the panels' column, so they cover the session until closed.
+    const pane = page.getByTestId("plugin-page-split-session");
+    await expect(pane.getByTestId("right-dock-sheet")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(pane.getByTestId("right-dock-sheet")).toHaveCount(0);
+
+    await page.setViewportSize({ width: 1024, height: 800 });
+    await page.getByRole("separator", { name: "Resize split" }).press("Home");
+    for (const name of ["Show session below", "Close session"]) {
+      await expect(pane.getByRole("button", { name })).toBeInViewport({ ratio: 1 });
+    }
   });
 
   test("split pane offers Retry when the Trash read for the opened session fails", async ({ page }) => {

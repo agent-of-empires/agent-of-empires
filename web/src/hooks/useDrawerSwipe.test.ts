@@ -3,7 +3,7 @@
 import { renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { useDrawerSwipe, type DrawerSwipeState } from "./useDrawerSwipe";
+import { feedDrawerSwipe, useDrawerSwipe, type DrawerSwipeState } from "./useDrawerSwipe";
 
 const ORIGINAL_WIDTH = window.innerWidth;
 
@@ -81,5 +81,27 @@ describe("useDrawerSwipe", () => {
     swipe(start, ...moves);
     if (action) expect(onAction).toHaveBeenCalledExactlyOnceWith(action);
     else expect(onAction).not.toHaveBeenCalled();
+  });
+
+  it("a cancel snaps a live drag back without the action, and neither a page nor the window ends the other's drag", () => {
+    const onAction = vi.fn();
+    const onTrack = vi.fn();
+    renderHook(() => useDrawerSwipe(CLOSED, onAction, onTrack));
+    const page = (phase: "start" | "move" | "cancel", x: number) =>
+      feedDrawerSwipe({ phase, x, y: 100, time: 0, roomLeft: false, roomRight: false, selection: false });
+
+    page("start", 150);
+    page("move", 320);
+    dispatchTouch("touchend", []);
+    expect(onTrack).toHaveBeenLastCalledWith(170, false);
+    page("cancel", 0);
+    expect(onTrack).toHaveBeenLastCalledWith(null, false);
+
+    swipe([150, 100], [320, 100]);
+    page("cancel", 0);
+    expect(onTrack).toHaveBeenLastCalledWith(170, false);
+    dispatchTouch("touchcancel", []);
+    expect(onTrack).toHaveBeenLastCalledWith(null, false);
+    expect(onAction).not.toHaveBeenCalled();
   });
 });

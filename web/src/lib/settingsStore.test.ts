@@ -207,11 +207,59 @@ describe("settings store", () => {
       await act(async () => void (await loadSettings(profile)));
     }
 
-    // B's refetch stays out, so B shows what it has cached.
+    // A reads the saved list once more; B's refetch stays out, so B shows what it has cached.
+    vi.mocked(fetchSettings).mockResolvedValueOnce(muted([]));
     await act(async () => {
       await saveField("A", "web", "notify_muted_plugins", ["acme.desks"], async () => "committed");
     });
     expect(shown()).toEqual(muted(["acme.desks"]));
+  });
+
+  it("changes only the plugins switched here in a list another window has saved since", async () => {
+    let saved: string[] = [];
+    vi.mocked(fetchSettings).mockImplementation(async () => ({ web: { notify_muted_plugins: saved } }));
+    const store = async (value: unknown): Promise<SaveOutcome> => {
+      saved = value as string[];
+      return "committed";
+    };
+    await act(async () => void (await loadSettings("A")));
+    const { result } = renderHook(() => useProfileSettings("A"));
+    const shown = () => (result.current.settings?.web as { notify_muted_plugins: string[] }).notify_muted_plugins;
+
+    saved = ["acme.build"];
+    await act(async () => void (await saveField("A", "web", "notify_muted_plugins", ["acme.desks"], store)));
+    expect(saved).toEqual(["acme.build", "acme.desks"]);
+    await waitFor(() => expect(shown()).toEqual(saved));
+
+    // The other window lets build notify again; this one does the same for desks before it knows.
+    saved = ["acme.desks"];
+    await act(async () => void (await saveField("A", "web", "notify_muted_plugins", ["acme.build"], store)));
+    expect(saved).toEqual([]);
+  });
+
+  it.each([
+    ["does not save a list read before another profile's newer mute", "B", "committed"],
+    ["keeps a queued mute when the save before it is rejected", "A", "rejected"],
+  ] as const)("%s", async (_, profile, firstOutcome) => {
+    let saved: string[] = [];
+    const read = async () => ({ web: { notify_muted_plugins: saved } });
+    const mute = (as: string, ids: string[], outcome: SaveOutcome) =>
+      saveField(as, "web", "notify_muted_plugins", ids, async (value) => {
+        if (outcome === "committed") saved = value as string[];
+        return outcome;
+      });
+    vi.mocked(fetchSettings).mockImplementation(read);
+    for (const p of ["A", "B"]) await act(async () => void (await loadSettings(p)));
+
+    const late = deferred<Awaited<ReturnType<typeof read>>>();
+    vi.mocked(fetchSettings).mockReturnValueOnce(late.promise);
+    const first = mute("A", ["acme.desks"], firstOutcome);
+    await waitFor(() => expect(fetchSettings).toHaveBeenCalledTimes(3));
+    const second = mute(profile, ["acme.desks", "acme.build"], "committed");
+    if (profile === "B") await act(async () => void (await second));
+    late.resolve({ web: { notify_muted_plugins: [] } });
+    await act(async () => void (await Promise.all([first, second])));
+    expect(saved).toEqual(["acme.desks", "acme.build"]);
   });
 
   it("settles overlapping rejected global edits back to the server value, one mirror at a time", async () => {

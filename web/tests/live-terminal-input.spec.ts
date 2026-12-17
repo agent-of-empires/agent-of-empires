@@ -275,6 +275,27 @@ test.describe("Live terminal wrapped link (desktop)", () => {
   });
 });
 
+test.describe("Live terminal link taps (mobile)", () => {
+  test.use(iPhone13);
+
+  test("a real tap on a printed URL opens it in a new tab", async ({ page }) => {
+    // Tap-to-click skips links, so the anchor still opens under a finger.
+    await setupLink(page, true);
+    const [x, y] = await hittableCentre(page, `a[href="${LINK}"]`);
+    // A link tap moves no focus: the input stays focused if it was, unfocused if not.
+    const input = page.getByLabel("Live terminal input");
+    const focused = () => input.evaluate((el) => el === document.activeElement);
+    for (const keyboardOpen of [false, true]) {
+      if (keyboardOpen) await input.focus();
+      const [popup] = await Promise.all([page.context().waitForEvent("page"), page.touchscreen.tap(x, y)]);
+      await popup.waitForLoadState();
+      expect(popup.url()).toBe(LINK);
+      expect(await focused()).toBe(keyboardOpen);
+      await popup.close();
+    }
+  });
+});
+
 // #3342: rows rendered as one `white-space: pre` run take their column
 // positions from whatever font supplied each glyph, so a glyph missing from the
 // configured font falls back to a non-1-cell advance and shifts every later

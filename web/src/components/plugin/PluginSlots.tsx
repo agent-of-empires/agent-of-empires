@@ -137,7 +137,7 @@ export function PluginHomePanes() {
                 {...pluginLinkProps(safe)}
                 className={`${HOME_PANE_TITLE} flex items-center gap-2 hover:bg-surface-700/40 focus-visible:!-outline-offset-2`}
               >
-                <span className="min-w-0 truncate">{title}</span>
+                <span className="min-w-0 wrap-anywhere">{title}</span>
                 <ArrowUpRight className="size-3.5 shrink-0 text-text-dim" aria-hidden />
               </a>
             )}

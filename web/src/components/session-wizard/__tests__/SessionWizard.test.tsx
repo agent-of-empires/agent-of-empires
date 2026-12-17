@@ -228,6 +228,29 @@ describe("SessionWizard companion extension offer", () => {
     await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
     expect(decideAgentExtension).toHaveBeenCalledWith(expect.objectContaining({ action: "skip" }));
   });
+
+  it.each([
+    ["Install", {}, "Companion extension install not confirmed. It may still finish, so this session may not have it."],
+    ["Install", { message: "a file is in the way" }, "Companion extension not installed: a file is in the way"],
+    ["Skip", {}, "Companion extension not saved: the Daemon did not confirm it"],
+  ])("says what became of %s when it fails with %o, and still creates the session", async (name, failure, text) => {
+    vi.mocked(fetchAgentExtensionOffer).mockResolvedValueOnce({ ok: true, offer });
+    vi.mocked(decideAgentExtension).mockResolvedValueOnce({ ok: false, ...failure });
+    const error = vi.fn();
+    toastBus.handler = { push: vi.fn(), error, info: vi.fn(), openLink: vi.fn() };
+    onTestFinished(() => {
+      toastBus.handler = null;
+    });
+    renderWizard();
+
+    await launch();
+
+    await openOffer();
+    fireEvent.click(screen.getByRole("button", { name }));
+    await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+    expect(error).toHaveBeenCalledWith(text);
+    expect(screen.queryByTestId("agent-extension-dialog")).toBeNull();
+  });
 });
 
 describe("SessionWizard native import late defaults", () => {

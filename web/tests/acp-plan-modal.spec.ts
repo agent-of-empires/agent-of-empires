@@ -1,9 +1,10 @@
 // Plan modal on an ExitPlanMode approval: focus entry, Tab containment, Escape
-// and focus restore, and reaching every answer on a short phone.
+// and focus restore, a covered session's plan, and reaching every answer on a short phone.
 
 import type { Page } from "@playwright/test";
-import { test, expect } from "./helpers/mockedTest";
+import { test, expect, pressShortcut } from "./helpers/mockedTest";
 import { mockAcpSession, openStructuredSession } from "./helpers/acpMock";
+import { mockSessionsList } from "./helpers/sessions";
 
 const TITLE = "plan-modal";
 const PLAN = `# Plan\n\nRead [PLAN.md](/tmp/${TITLE}/PLAN.md) first.\n\n- step one\n- step two`;
@@ -53,6 +54,47 @@ test("plan modal takes focus, contains Tab, and returns focus on Escape", async 
   await page.keyboard.press("Escape");
   await expect(dialog).toBeHidden();
   await expect(opener).toBeFocused();
+});
+
+test("a retained plan modal in a covered session ignores Escape meant for the active one", async ({ page }) => {
+  await page.addInitScript(() => {
+    window.localStorage.setItem("aoe-web-settings", JSON.stringify({ persistentStructuredViews: true }));
+  });
+  const mock = await mockAcpSession(page, {
+    sessionId: "sess-a",
+    title: "plan-a",
+    reducedState: { pending_approvals: [approval] },
+  });
+  // Registered after the ACP mock so this two-session list wins; both sessions share its approval.
+  await mockSessionsList(page, () =>
+    ["sess-a", "sess-b"].map((id) => ({
+      id,
+      title: id === "sess-a" ? "plan-a" : "plan-b",
+      project_path: `/tmp/${id}`,
+      group_path: "/tmp",
+      status: "Waiting",
+      view: "structured",
+      acp_worker_state: "running",
+      claude_fullscreen: false,
+    })),
+  );
+  await openStructuredSession(page, mock);
+  await page.getByRole("button", { name: "View plan" }).click();
+  await expect(page.getByTestId("plan-modal")).toHaveCount(1);
+
+  await pressShortcut(page, "ControlOrMeta+k");
+  await page
+    .getByRole("dialog", { name: /command palette/i })
+    .getByRole("option", { name: /plan-b/ })
+    .click();
+  await expect(page).toHaveURL(/\/session\/sess-b$/);
+  await expect(page.getByTestId("plan-modal")).toBeHidden();
+  await page.getByRole("button", { name: "View plan" }).click();
+  await expect(page.getByTestId("plan-modal")).toHaveCount(2);
+
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("plan-modal")).toHaveCount(1);
+  await expect(page.locator('[inert] [data-testid="plan-modal"]')).toHaveCount(1);
 });
 
 test.describe("short phone", () => {

@@ -35,8 +35,6 @@ feature_uses! {
     SnoozeToggle => "snooze_toggle",
     UnreadToggle => "unread_toggle",
     RowReorder => "row_reorder",
-    JumpFinished => "jump_finished",
-    AttentionJump => "attention_jump",
     ProjectPinToggle => "project_pin_toggle",
     HideStoppedToggle => "hide_stopped_toggle",
     PreviewInfoToggle => "preview_info_toggle",

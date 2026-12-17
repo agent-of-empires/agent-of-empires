@@ -17,11 +17,14 @@ interface Unconfirmed {
   section: string;
   field: string;
   value: unknown;
-  send: () => Promise<SaveOutcome>;
+  send: Send;
   attempts: number;
   /** Called once a fetch shows the edit saved, for a caller whose own confirmation came up empty. */
   onConfirmed?: () => void;
 }
+
+/** Writes the value it is given, which for `isMutedPlugins` is not always the one on screen. */
+type Send = (value: unknown) => Promise<SaveOutcome>;
 
 /** Resends of an unconfirmed edit before it is left unresolved, still on screen, for the user to settle. */
 const MAX_ATTEMPTS = 3;
@@ -30,9 +33,11 @@ export const UNCERTAIN_ERROR = `${CONFIRM_ERROR} the save, please check the valu
 export const REJECTED_ERROR = "Failed to save, please try again";
 const PLUGIN_PREFIX = "plugin:";
 
+const isMutedPlugins = (section: string, field: string) => section === "web" && field === "notify_muted_plugins";
+
 /** Saved for every profile at once. A list is saved whole, so a stale copy of one would undo other edits. */
 const isGlobal = (section: string, field: string) =>
-  section.startsWith(PLUGIN_PREFIX) || (section === "web" && field === "notify_muted_plugins");
+  section.startsWith(PLUGIN_PREFIX) || isMutedPlugins(section, field);
 
 /** Plugin settings live under `plugins.<id>.settings` rather than a section of their own. */
 function readField(settings: Settings, section: string, field: string): unknown {
@@ -82,6 +87,41 @@ interface Entry {
   loading: Promise<boolean>;
   afterDrain: (() => void)[];
   loadSeq: number;
+}
+
+type Switches = Map<string, boolean>;
+
+/** Plugins switched in this window whose save is not settled: id to whether it is now muted. */
+const switched: Switches = new Map();
+
+function noteSwitches(before: unknown, after: unknown) {
+  const was = (before as string[] | undefined) ?? [];
+  const now = after as string[];
+  for (const id of was) if (!now.includes(id)) switched.set(id, false);
+  for (const id of now) if (!was.includes(id)) switched.set(id, true);
+}
+
+function withSwitches(list: unknown, switches: Switches): string[] {
+  const ids = new Set((list as string[] | undefined) ?? []);
+  for (const [id, muted] of switches) ids[muted ? "add" : "delete"](id);
+  return [...ids];
+}
+
+/**
+ * Another window may have saved the list since this one loaded it, so put only this window's switches into it.
+ * `switches` are those unsettled at the edit: a save that settles meanwhile must not take one out of this send.
+ */
+async function sendSwitches(profile: string, switches: Switches, send: Send, superseded: () => boolean) {
+  const settings = await fetchSettings(profile);
+  if (superseded()) return "committed";
+  if (!settings) return "uncertain";
+  const outcome = await send(withSwitches(readField(settings, "web", "notify_muted_plugins"), switches));
+  // Show what the other window saved.
+  entry(profile).needsReconcile = true;
+  if (outcome !== "uncertain") {
+    for (const [id, muted] of switches) if (switched.get(id) === muted) switched.delete(id);
+  }
+  return outcome;
 }
 
 const entries = new Map<string, Entry>();
@@ -174,14 +214,18 @@ function settle(e: Entry, fetched: Settings): { settings: Settings; resend: Unco
   const resend: Unconfirmed[] = [];
   const unresolved: string[] = [];
   for (const [key, u] of e.unconfirmed) {
-    if (same(readField(fetched, u.section, u.field), u.value)) {
+    const saved = readField(fetched, u.section, u.field);
+    const list = isMutedPlugins(u.section, u.field);
+    const value = list ? withSwitches(saved, switched) : u.value;
+    if (same(saved, value)) {
       e.unconfirmed.delete(key);
+      if (list) switched.clear();
       u.onConfirmed?.();
       continue;
     }
-    settings = writeField(settings, u.section, u.field, u.value);
+    settings = writeField(settings, u.section, u.field, value);
     if (u.attempts >= MAX_ATTEMPTS) unresolved.push(`${u.section}.${u.field}`);
-    else resend.push(u);
+    else resend.push({ ...u, value });
   }
   e.needsReconcile = e.unconfirmed.size > 0;
   return { settings, resend, unresolved };
@@ -242,7 +286,7 @@ export async function saveField(
   section: string,
   field: string,
   value: unknown,
-  send: () => Promise<SaveOutcome>,
+  send: Send,
   attempts = 0,
   onConfirmed?: () => void,
 ): Promise<boolean> {
@@ -260,12 +304,17 @@ export async function saveField(
     error: e.unconfirmed.size > 0 ? e.view.error : null,
     settings: base && writeField(base, section, field, value),
   });
+  const list = isMutedPlugins(section, field);
+  if (list) noteSwitches(base && readField(base, section, field), value);
+  const switches = new Map(switched);
   const settleMirror = mirrorGlobalField(e, section, field, value);
   const mirrorGen = e.mirrorGen.get(key);
-  // A newer global edit mirrored in while this send waited its turn owns the field now.
-  const request = e.tail.then((): Promise<SaveOutcome> | SaveOutcome =>
-    e.mirrorGen.get(key) === mirrorGen ? send() : "committed",
-  );
+  // A newer global edit mirrored in while this send waited owns the field now.
+  const superseded = () => e.mirrorGen.get(key) !== mirrorGen;
+  const request = e.tail.then((): Promise<SaveOutcome> | SaveOutcome => {
+    if (superseded()) return "committed";
+    return list ? sendSwitches(profile, switches, send, superseded) : send(value);
+  });
   e.tail = request.catch(() => undefined);
   const outcome = await request.catch((): SaveOutcome => "uncertain");
   e.gen++;
@@ -287,4 +336,5 @@ export async function saveField(
 
 export function resetSettingsStore(): void {
   entries.clear();
+  switched.clear();
 }

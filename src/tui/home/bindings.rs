@@ -67,8 +67,6 @@ pub enum ActionId {
     MoveRowUp,
     MoveRowDown,
     UndoOrderChange,
-    JumpPrevFinished,
-    JumpNextFinished,
     ToggleSnooze,
     /// Toggle the selected session's unread marker (read -> manual-unread;
     /// unread -> read). Gated behind the `session.unread_indicator` config
@@ -90,7 +88,6 @@ pub enum ActionId {
     OpenSystemHealth,
     SortPicker,
     GroupBy,
-    NextWaiting,
     /// Open the plugin manager (palette only; no default chord).
     Plugins,
     /// Open the skills manager (palette only; no default chord).
@@ -147,7 +144,6 @@ impl ActionId {
             ActionId::ToggleArchive => F::ArchiveToggle,
             ActionId::TogglePin => F::PinToggle,
             ActionId::MoveRowUp | ActionId::MoveRowDown => F::RowReorder,
-            ActionId::JumpPrevFinished | ActionId::JumpNextFinished => F::JumpFinished,
             ActionId::ToggleSnooze => F::SnoozeToggle,
             ActionId::ToggleUnread => F::UnreadToggle,
             ActionId::ToggleContainer => F::ContainerTerminalToggle,
@@ -155,7 +151,6 @@ impl ActionId {
             ActionId::ToggleDiagnostics => F::DiagnosticsToggle,
             ActionId::ToggleHideStopped => F::HideStoppedToggle,
             ActionId::OpenSystemHealth => F::SystemHealth,
-            ActionId::NextWaiting => F::AttentionJump,
             ActionId::ToggleProjectPin => F::ProjectPinToggle,
             ActionId::Fork => F::Fork,
             ActionId::AutoName => F::AutoName,
@@ -260,15 +255,6 @@ const fn ctrl_code(code: KeyCode) -> Chord {
     }
 }
 
-const fn alt_code(code: KeyCode) -> Chord {
-    Chord {
-        code,
-        ctrl: false,
-        alt: true,
-        shift: false,
-    }
-}
-
 const fn shift_code(code: KeyCode) -> Chord {
     Chord {
         code,
@@ -350,8 +336,7 @@ fn chord_matches(c: &Chord, key: &KeyEvent) -> bool {
     // when Ctrl or Alt is held. Otherwise `k('q')` would also match Ctrl+Q
     // (reserved for exiting live-send mode, #1569) and `k('d')` would match
     // Ctrl+D, letting a modified chord trigger a bare-letter action. The Alt
-    // term is what keeps Alt+Up/Alt+Down (the custom-sort reorder chords) from
-    // also firing on the unmodified arrows.
+    // term keeps Alt+Up, which belongs to the agent in live mode, off the arrows.
     key.code == c.code
         && key.modifiers.contains(KeyModifiers::CONTROL) == c.ctrl
         && key.modifiers.contains(KeyModifiers::ALT) == c.alt
@@ -544,7 +529,7 @@ pub fn core_shadows(chord: &Chord) -> bool {
 
 /// Human-readable label for a binding's primary chord in the given mode, e.g.
 /// `"D"`, `"Ctrl+D"`, `"F5"`. Returns `""` if the action has no binding in the
-/// requested mode (e.g. `NextWaiting` in strict).
+/// requested mode.
 pub fn label(id: ActionId, strict: bool) -> String {
     keybinds::with_active(|km| label_in(km, id, strict))
 }
@@ -693,36 +678,6 @@ pub static BINDINGS: &[Binding] = &[
         palette: Some(PaletteMeta {
             title: "Move row down",
             keywords: &["order", "reorder", "move", "down"],
-            group: PaletteGroup::Actions,
-        }),
-    },
-    Binding {
-        id: ActionId::JumpPrevFinished,
-        non_strict: &[alt_code(KeyCode::Up)],
-        strict: &[alt_code(KeyCode::Up)],
-        context: Context::Always,
-        help: Some(HelpMeta {
-            section: HelpSection::Attention,
-            desc: "Previous just-finished session",
-        }),
-        palette: Some(PaletteMeta {
-            title: "Previous just-finished session",
-            keywords: &["finished", "done", "idle", "jump", "prev"],
-            group: PaletteGroup::Actions,
-        }),
-    },
-    Binding {
-        id: ActionId::JumpNextFinished,
-        non_strict: &[alt_code(KeyCode::Down)],
-        strict: &[alt_code(KeyCode::Down)],
-        context: Context::Always,
-        help: Some(HelpMeta {
-            section: HelpSection::Attention,
-            desc: "Next just-finished session",
-        }),
-        palette: Some(PaletteMeta {
-            title: "Next just-finished session",
-            keywords: &["finished", "done", "idle", "jump", "next"],
             group: PaletteGroup::Actions,
         }),
     },
@@ -1378,21 +1333,6 @@ pub static BINDINGS: &[Binding] = &[
             group: PaletteGroup::Views,
         }),
     },
-    Binding {
-        id: ActionId::NextWaiting,
-        non_strict: &[k('w')],
-        strict: &[],
-        context: Context::Always,
-        help: Some(HelpMeta {
-            section: HelpSection::Attention,
-            desc: "Jump to next waiting/error/idle",
-        }),
-        palette: Some(PaletteMeta {
-            title: "Jump to next session that needs you or just finished",
-            keywords: &["jump", "next", "waiting", "idle", "error", "needs"],
-            group: PaletteGroup::Views,
-        }),
-    },
     // Tips overlay. No key chords: it is reached from the palette, the badge and the `?`
     // screen, so it never shadows a typing-guard key. `help` is None because the overlay
     // skips keyless rows and gives it a bespoke row in `components/help.rs`.
@@ -1608,8 +1548,6 @@ pub fn palette_id(id: ActionId) -> &'static str {
         ActionId::MoveRowUp => "move-row-up",
         ActionId::MoveRowDown => "move-row-down",
         ActionId::UndoOrderChange => "undo-order-change",
-        ActionId::JumpPrevFinished => "previous-finished",
-        ActionId::JumpNextFinished => "next-finished",
         ActionId::ToggleSnooze => "snooze",
         ActionId::ToggleUnread => "toggle-unread",
         ActionId::TogglePreviewInfo => "toggle-preview-info",
@@ -1624,7 +1562,6 @@ pub fn palette_id(id: ActionId) -> &'static str {
         ActionId::GroupBy => "pick-group-by",
         ActionId::Help => "help",
         ActionId::ResolveIndeterminate => "resolve-indeterminate",
-        ActionId::NextWaiting => "next-waiting",
         ActionId::Quit => "quit",
         ActionId::ToolPicker => "tool-picker",
         ActionId::SearchStart => "search",
@@ -1671,6 +1608,86 @@ mod tests {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
     }
 
+    fn ctrl_key(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    #[test]
+    fn parse_chord_reads_the_shared_tmux_grammar() {
+        let chord = |code, ctrl, alt, shift| {
+            Some(Chord {
+                code,
+                ctrl,
+                alt,
+                shift,
+            })
+        };
+        let k = KeyCode::Char;
+        let cases = [
+            ("Ctrl+K", chord(k('k'), true, false, false)),
+            ("C-k", chord(k('k'), true, false, false)),
+            ("Shift+D", chord(k('D'), false, false, false)),
+            ("Ctrl+Shift+G", chord(k('G'), true, false, false)),
+            ("q", chord(k('q'), false, false, false)),
+            ("Q", chord(k('q'), false, false, false)),
+            ("F5", chord(KeyCode::F(5), false, false, false)),
+            ("M-Up", chord(KeyCode::Up, false, true, false)),
+            ("Alt+Down", chord(KeyCode::Down, false, true, false)),
+            ("S-PageUp", shift_code(KeyCode::PageUp).into()),
+            ("Shift+PgDn", shift_code(KeyCode::PageDown).into()),
+            ("C-Up", ctrl_code(KeyCode::Up).into()),
+            ("Ctrl+Alt+K", chord(k('k'), true, true, false)),
+            ("S-Space", chord(k(' '), false, false, true)),
+            ("S-1", chord(k('1'), false, false, true)),
+            ("", None),
+            ("Ctrl+", None),
+            ("Ctrl+K+J", None),
+            ("Super+K", None),
+        ];
+        for (input, want) in cases {
+            assert_eq!(parse_chord(input), want, "{input:?}");
+        }
+        // Declared chords round-trip through the grammar.
+        for b in BINDINGS {
+            for c in b.non_strict.iter().chain(b.strict) {
+                if matches!(c.code, KeyCode::Up | KeyCode::PageUp | KeyCode::PageDown) {
+                    let spec = format!(
+                        "{}{}{}{:?}",
+                        if c.ctrl { "C-" } else { "" },
+                        if c.alt { "M-" } else { "" },
+                        if c.shift { "S-" } else { "" },
+                        c.code
+                    );
+                    assert_eq!(parse_chord(&spec).as_ref(), Some(c), "{spec}");
+                }
+            }
+        }
+        // Literal separator keys and spaced tokens still declare and match.
+        for (spec, event) in [
+            ("-", key('-')),
+            ("Ctrl+-", ctrl_key('-')),
+            ("Ctrl + J", ctrl_key('j')),
+        ] {
+            assert!(parse_chord(spec).is_some(), "{spec:?}");
+            assert!(keybind_matches(spec, &event), "{spec:?}");
+        }
+        // Shift on a caseless key is kept, not dropped to the bare key.
+        assert!(!keybind_matches("S-Space", &key(' ')));
+        assert_eq!(
+            format_chord(&parse_chord("S-Space").unwrap()),
+            "Shift+Space"
+        );
+        assert_eq!(format_chord(&parse_chord("S-1").unwrap()), "Shift+1");
+        // A modified chord is not claimed by the bare-letter binding it resembles.
+        assert!(!core_shadows(&parse_chord("M-n").unwrap()));
+        assert!(!core_shadows(&parse_chord("M-Up").unwrap()));
+        assert!(!core_shadows(&parse_chord("C-x").unwrap()));
+        // Shift narrows a plugin chord only against a core chord that requires it.
+        assert!(core_shadows(&parse_chord("C-S-Up").unwrap()));
+        assert!(!core_shadows(&parse_chord("PageUp").unwrap()));
+        assert!(core_shadows(&parse_chord("S-PageUp").unwrap()));
+    }
+
     #[test]
     fn strict_bare_lowercase_action_letters_are_unbound() {
         // They fall through to the dispatcher's typing-guard, not an action.
@@ -1680,5 +1697,103 @@ mod tests {
         ] {
             assert_eq!(resolve(&key(ch), true, &c), None, "strict bare '{ch}'");
         }
+    }
+
+    #[test]
+    fn labels_match_mode() {
+        assert_eq!(label(ActionId::Diff, false), "D");
+        assert_eq!(label(ActionId::Diff, true), "Ctrl+D");
+        assert_eq!(label(ActionId::Delete, true), "D");
+        assert_eq!(label(ActionId::Projects, false), "p");
+        assert_eq!(label(ActionId::Projects, true), "P");
+        assert_eq!(label(ActionId::Profiles, true), "Ctrl+P");
+        assert_eq!(label(ActionId::Restart, false), "e");
+    }
+
+    /// Modified chords spell out their key: without this the arrow bindings reach help and
+    /// the palette with an empty label, which is how they were invisible when first added.
+    #[test]
+    fn modified_chords_render_a_visible_key_label() {
+        for (id, expected) in [
+            (ActionId::MoveRowUp, "Ctrl+Up"),
+            (ActionId::MoveRowDown, "Ctrl+Down"),
+        ] {
+            for strict in [false, true] {
+                assert_eq!(label(id, strict), expected, "{id:?} strict={strict}");
+            }
+        }
+        assert_eq!(label(ActionId::TogglePin, false), "f");
+    }
+
+    #[test]
+    fn app_and_live_chords_resolve_in_their_own_context() {
+        let ev = |code, modifiers| KeyEvent::new(code, modifiers);
+        let live = Ctx {
+            preview_scroll: true,
+            ..ctx()
+        };
+        let cases = [
+            // (event, resolves in the list, resolves in live-send)
+            (
+                ev(KeyCode::Char('k'), KeyModifiers::CONTROL),
+                Some(ActionId::OpenCommandPalette),
+                Some(ActionId::OpenCommandPalette),
+            ),
+            (
+                ev(KeyCode::Char('K'), KeyModifiers::CONTROL),
+                Some(ActionId::OpenCommandPalette),
+                Some(ActionId::OpenCommandPalette),
+            ),
+            (
+                ev(KeyCode::PageUp, KeyModifiers::SHIFT),
+                None,
+                Some(ActionId::PreviewScrollUp),
+            ),
+            (
+                ev(KeyCode::PageDown, KeyModifiers::SHIFT),
+                None,
+                Some(ActionId::PreviewScrollDown),
+            ),
+            (ev(KeyCode::PageUp, KeyModifiers::NONE), None, None),
+            (
+                ev(KeyCode::PageUp, KeyModifiers::SHIFT | KeyModifiers::CONTROL),
+                None,
+                None,
+            ),
+            (ev(KeyCode::Up, KeyModifiers::ALT), None, None),
+            (ev(KeyCode::Down, KeyModifiers::ALT), None, None),
+            (ev(KeyCode::Char('w'), KeyModifiers::NONE), None, None),
+        ];
+        for strict in [false, true] {
+            for (key, in_list, in_live) in &cases {
+                assert_eq!(resolve(key, strict, &ctx()), *in_list, "{key:?} list");
+                assert_eq!(resolve(key, strict, &live), *in_live, "{key:?} live");
+            }
+        }
+        // App-owned: never resolves in Home (so plugins keep Ctrl+X), yet App still matches it.
+        for c in [&ctx(), &live] {
+            assert_eq!(resolve_action(&ctrl_key('x'), false, c), None);
+        }
+        // Ctrl+E cancels a sandbox image pull in both modes, and nothing else claims it.
+        for strict in [false, true] {
+            for c in [&ctx(), &live] {
+                assert_eq!(resolve_action(&ctrl_key('e'), strict, c), None);
+            }
+            assert!(is_bound(ActionId::CancelImagePull, strict, &ctrl_key('e')));
+            assert_eq!(label(ActionId::CancelImagePull, strict), "Ctrl+E");
+            for b in BINDINGS
+                .iter()
+                .filter(|b| b.id != ActionId::CancelImagePull)
+            {
+                assert!(!is_bound(b.id, strict, &ctrl_key('e')), "{:?}", b.id);
+            }
+        }
+        assert!(is_bound(
+            ActionId::DismissUpdateBanner,
+            false,
+            &ctrl_key('x')
+        ));
+        assert!(!is_bound(ActionId::DismissUpdateBanner, false, &key('x')));
+        assert_eq!(label(ActionId::PreviewScrollUp, false), "Shift+PgUp");
     }
 }

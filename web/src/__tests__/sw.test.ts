@@ -153,6 +153,29 @@ describe("service worker push handler (#2491)", () => {
     expect(close).toHaveBeenCalled();
   });
 
+  it.each<[string, string, boolean, string[]]>([
+    ["shows only the newer", "https://fcm.googleapis.com/fcm/send/x", false, ["new"]],
+    ["sends only the newer to a visible window", "https://fcm.googleapis.com/fcm/send/x", true, ["new"]],
+    ["on Apple shows the older under its own tag", "https://web.push.apple.com/QGuQ", true, ["new", "stale:old"]],
+  ])("when a newer notify overtakes one still looking for windows: %s", async (_case, endpoint, visible, expected) => {
+    const { handlers, showNotification, matchAll, getSubscription } = loadSw();
+    getSubscription.mockResolvedValue({ endpoint });
+    const seen: string[] = [];
+    showNotification.mockImplementation((title: string, o: { tag: string }) => {
+      seen.push(o.tag.endsWith(":stale") ? `stale:${title}` : title);
+    });
+    const postMessage = (m: { payload: { title: string } }) => seen.push(m.payload.title);
+    const windows = visible ? [{ visibilityState: "visible", focused: true, postMessage }] : [];
+    let release = (_: unknown) => {};
+    matchAll.mockReturnValueOnce(new Promise((resolve) => (release = resolve))).mockResolvedValue(windows);
+
+    const older = dispatchPush(handlers, { title: "old", tag: "plugin:a:1", seq: 1 });
+    await dispatchPush(handlers, { title: "new", tag: "plugin:a:1", seq: 2 });
+    release(windows);
+    await older;
+    expect(seen).toEqual(expected);
+  });
+
   it("ignores a clear with no tag without throwing or showing", async () => {
     const { handlers, showNotification, getNotifications } = loadSw();
     await dispatchPush(handlers, { kind: "clear", seq: 1 });

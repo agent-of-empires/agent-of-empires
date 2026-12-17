@@ -1465,34 +1465,6 @@ async fn add_project_admission_refuses_second_attach_until_canonical_completion(
 
 #[test]
 #[serial]
-fn test_non_strict_w_jumps_to_next_waiting() {
-    // #1524: in non-strict mode `w` must jump to the next waiting/idle session (#796) rather
-    // than snoozing the cursor's session. Snooze lives on `h`/`H`.
-    use crate::session::Status;
-
-    let (mut env, running, _waiting) = env_running_then_waiting();
-    env.view.cursor = running;
-    env.view.update_selected();
-
-    env.view.handle_key(key(KeyCode::Char('w')), None);
-
-    assert!(
-        env.view.snooze_duration_dialog.is_none(),
-        "`w` must jump, not open the snooze dialog"
-    );
-    let landed = match env.view.flat_items.get(env.view.cursor) {
-        Some(Item::Session { id, .. }) => env.view.get_instance(id).map(|i| i.status),
-        _ => None,
-    };
-    assert_eq!(
-        landed,
-        Some(Status::Waiting),
-        "`w` should land the cursor on the Waiting session"
-    );
-}
-
-#[test]
-#[serial]
 fn test_strict_mode_ctrl_d_r_p_reach_secondary_actions() {
     // normalize_strict_key used to fold Ctrl+D/R/P to bare 'D'/'R'/'P', colliding with the
     // Shift+letter primary arms, so Ctrl+D fired delete instead of diff, Ctrl+R rename
