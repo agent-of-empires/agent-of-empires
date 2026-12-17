@@ -33,6 +33,7 @@ jobs:
     outputs:
       # The publish matrix. One job per plugin, so each PR carries one plugin.
       ids: ${{ steps.pin.outputs.ids }}
+      started: ${{ steps.pin.outputs.started }}
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
       - uses: runs-on/action@v2.7.1
@@ -55,6 +56,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"
           OUT="$RUNNER_TEMP/pin"
           rm -rf "$OUT"
           mkdir -p "$OUT"
@@ -129,16 +131,22 @@ jobs:
       # Git stores refs as paths, so these branches cannot live under
       # `featured-pins`: that ref already exists for the older combined PR, and
       # while it does, no `featured-pins/<id>` ref can be created at all.
-      - name: Compare the pin branch with this pin set
+      - name: Compare main and the pin branch with this pin set
         id: superseded
         env:
           BRANCH: featured-pin/${{ matrix.id }}
           ID: ${{ matrix.id }}
           PIN: ${{ runner.temp }}/pin
+          STARTED: ${{ needs.pin.outputs.started }}
         run: |
           set -euo pipefail
           echo "superseded=false" >> "$GITHUB_OUTPUT"
           echo "carried=false" >> "$GITHUB_OUTPUT"
+          git fetch -q --depth=1 origin main
+          git show FETCH_HEAD:plugins/featured.toml > "$RUNNER_TEMP/main.toml"
+          : > "$RUNNER_TEMP/branch.toml"
+          : > "$RUNNER_TEMP/base.toml"
+          BRANCH_TIME=0
           # The branch's base commit holds the pins it was cut with, so the pins
           # it gained are the ones it started without; a pin revoked on `main`
           # since then is also missing from the local snapshot, but it is not a
@@ -146,65 +154,74 @@ jobs:
           # in its first parent, so take the second, which is `main` itself.
           # An absent branch has no pin set to guard, but any other fetch failure
           # means the check did not happen, and publishing blind can drop a pin.
-          if ! FETCH_ERROR="$(git fetch -q --depth=2 origin "$BRANCH" 2>&1)"; then
-            case "$FETCH_ERROR" in
-              *"couldn't find remote ref"*) exit 0 ;;
-            esac
+          if FETCH_ERROR="$(git fetch -q --depth=2 origin "$BRANCH" 2>&1)"; then
+            BASE="FETCH_HEAD^"
+            if git rev-parse -q --verify "FETCH_HEAD^2" > /dev/null; then
+              BASE="FETCH_HEAD^2"
+            fi
+            BRANCH_TIME="$(git show -s --format=%ct FETCH_HEAD)"
+            git show "FETCH_HEAD:plugins/featured.toml" > "$RUNNER_TEMP/branch.toml" 2>/dev/null || :
+            git show "$BASE:plugins/featured.toml" > "$RUNNER_TEMP/base.toml" 2>/dev/null || :
+          elif [[ "$FETCH_ERROR" != *"couldn't find remote ref"* ]]; then
             echo "::error title=Featured pins::could not fetch $BRANCH, so its pin set was not checked: $FETCH_ERROR"
             exit 1
           fi
-          if ! git show "FETCH_HEAD:plugins/featured.toml" > "$RUNNER_TEMP/branch.toml" 2>/dev/null; then
-            exit 0
-          fi
-          BASE="FETCH_HEAD^"
-          if git rev-parse -q --verify "FETCH_HEAD^2" > /dev/null; then
-            BASE="FETCH_HEAD^2"
-          fi
-          git show "$BASE:plugins/featured.toml" > "$RUNNER_TEMP/base.toml" 2>/dev/null || : > "$RUNNER_TEMP/base.toml"
           # Generation runs outside the per-plugin group, so a run that read an
-          # older release list can reach the push last. Its pin set is a subset
-          # of the newer one, so publishing it would drop pins and rewrite the
-          # review surface from stale input.
+          # older release list can reach the push last. Publishing it would drop
+          # or revert pins and rewrite the review surface from stale input.
           # `carried` answers the other question, whether this plugin's pins on
           # the branch already match the ones about to be pushed. It looks at
           # this plugin alone: the branch was cut from an older `main`, so another
           # plugin's pins merged since then also differ from the local copy, and
           # a push for them would restart this PR's CI and dismiss its approval.
-          python3 - "$RUNNER_TEMP/branch.toml" "$RUNNER_TEMP/base.toml" "$PIN/$ID.toml" "$ID" <<'PY'
+          python3 - "$RUNNER_TEMP" "$PIN/$ID.toml" "$ID" "$((BRANCH_TIME > STARTED))" <<'PY'
           import os, sys
 
           try:
               import tomllib
           except ImportError:
-              print("::warning::tomllib is unavailable, so the pin branch was not compared with this pin set")
+              print("::warning::tomllib is unavailable, so main and the pin branch were not compared with this pin set")
               raise SystemExit(0)
 
-          branch_path, base_path, local_path, plugin = sys.argv[1:5]
+          temp, local_path, plugin, branch_is_later = sys.argv[1:5]
 
-          def entries(path):
+          def entry(path):
               try:
                   with open(path, "rb") as file:
-                      return dict(tomllib.load(file)["plugins"][plugin]["versions"])
+                      return dict(tomllib.load(file)["plugins"][plugin])
               except (OSError, KeyError, TypeError, tomllib.TOMLDecodeError):
-                  return None
+                  return {}
+
+          def output(line):
+              with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                  out.write(line + "\n")
+
+          # The push that changed the entry started a run that pins from there.
+          if entry(f"{temp}/main.toml") != entry("plugins/featured.toml"):
+              output("superseded=true")
+              print(f"::notice title=Featured pins::{plugin} changed on main since this run started; a later run pins its new releases.")
+              raise SystemExit(0)
 
           branch_map, base_map, local_map = (
-              entries(path) for path in (branch_path, base_path, local_path)
+              entry(path).get("versions", {})
+              for path in (f"{temp}/branch.toml", f"{temp}/base.toml", local_path)
           )
           # `carried` compares the versions with their hashes, so a tag that moved
           # refreshes the branch under the PR body that already names its new tree.
-          if branch_map is not None and branch_map == local_map:
-              with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-                  out.write("carried=true\n")
-          # `newer` compares version keys only, against the pins the branch gained
-          # on top of its base: a pin this snapshot lacks means the snapshot is
-          # older, while a changed hash for the same version is newer input and
-          # must publish.
-          newer = sorted((set(branch_map or ()) - set(base_map or ())) - set(local_map or ()))
+          if branch_map and branch_map == local_map:
+              output("carried=true")
+          # `newer` looks at the pins the branch gained on top of its base. A pin
+          # this snapshot lacks means the snapshot is older. A different hash for
+          # the same version means a moved tag, and the later read of it wins.
+          newer = sorted(
+              version
+              for version in branch_map.keys() - base_map.keys()
+              if version not in local_map
+              or (branch_is_later == "1" and branch_map[version] != local_map[version])
+          )
           if not newer:
               raise SystemExit(0)
-          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-              out.write("superseded=true\n")
+          output("superseded=true")
           print(f"::warning title=Featured pins::{plugin} keeps {', '.join(newer)} from {os.environ['BRANCH']}; newer releases of it wait until that pin set is published.")
           PY
 

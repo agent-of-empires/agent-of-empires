@@ -20,7 +20,7 @@ release-plz force-pushes the release PR on every update, so edits made on its br
 
 `.github/workflows/featured-pins.yml` keeps `plugins/featured.toml` current on `main` with one PR per plugin, on branch `featured-pin/<plugin id>`. It runs on every push to `main`, every three hours, and on `workflow_dispatch`. A plugin release moves no branch here, so the schedule is the trigger that notices one.
 
-One PR per plugin keeps a held or unpinnable release from delaying the others: each branch carries only its plugin's pins, and each review is about that plugin's source trees. The run pins all plugins in one job, then opens or updates each branch and PR independently.
+One PR per plugin keeps a held or unpinnable release from delaying the others: each branch carries only its plugin's pins, and each review is about that plugin's source trees. The run pins all plugins in one job, then opens or updates each branch and PR independently. It skips a plugin whose entry changed on `main` since the run started; the run for that change pins it.
 
 The pins live on `main` rather than in the release PR because a nightly builds `main`: a pin carried only by the release PR reaches no binary until the next stable release, a week away at typical cadence, while a merged pin reaches the next nightly. The release PR that is open at the time picks the pins up on its next refresh.
 
