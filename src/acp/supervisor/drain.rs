@@ -420,6 +420,7 @@ impl<S: BroadcastSink> Drain<S> {
         let mut end = StreamEnd::default();
         let mut rate_limit_write = None;
         let mut established = false;
+        let mut first_seen_children = std::collections::HashSet::new();
         let retirement = lease.retirement();
         loop {
             let _received = retirement.drain_event.lock().await;
@@ -499,10 +500,13 @@ impl<S: BroadcastSink> Drain<S> {
                 }
             }
             // The load's restored children precede the assignment; the log may already hold them.
+            // Only a child's first update: a later one would be compared with a
+            // disk row that earlier queued writes have not replaced yet.
             if let (false, Event::SubagentUpdated { subagent, .. }) = (established, &event) {
-                if self
-                    .sink
-                    .subagent_update_is_redundant(&self.session_id, subagent)
+                if first_seen_children.insert(subagent.session_id.clone())
+                    && self
+                        .sink
+                        .subagent_update_is_redundant(&self.session_id, subagent)
                 {
                     continue;
                 }
