@@ -51,6 +51,8 @@ For a sandboxed session, a **Host** / **Container** control on the dock's tab st
 
 If the WebSocket drops (network blip, tunnel re-auth, daemon restart), the terminal reconnects on a fast-start retry ladder (200ms, 400ms, 800ms, 1.5s, 3s, 6s, 10s) so transient warm-up failures recover in well under five seconds. A **Reconnecting…** banner shows only once a drop outlasts two seconds, so a phone resuming from the background redials quietly, and not while the dashboard's Daemon unreachable banner already says so. Once the ladder is spent, **Connection lost** offers **Retry**; an exited agent shows **Agent exited** with **Restart** instead of looping.
 
+Keystrokes typed during a redial are not queued for the new pane. If the connection drops before Compose confirms delivery, the draft stays in the browser. Check the pane before retrying: some or all of the input may already have reached it.
+
 ### Terminal WebSocket close codes
 
 When the browser fails to reach a working terminal, the disconnect banner shows the close code returned by the server:
@@ -66,6 +68,8 @@ When the browser fails to reach a working terminal, the disconnect banner shows 
 With `aoe serve --read-only`, existing agent and paired terminals keep streaming output. The dashboard does not create or restart panes, claim ownership, renew ownership heartbeats, resize panes, or send keyboard, paste, or mouse input. Delete and triage actions are hidden too.
 
 Compose drafts remain editable, but Send is disabled. Unsent input and unfinished clipboard gestures do not replay when writing becomes available again. An upload or terminal creation accepted before the policy changed remains accepted.
+
+An archived session can still show its agent's terminal if the pane was kept running. Opening the view does not start a pane or enable input. Unarchive the session to use the terminal again.
 
 ## On mobile
 
