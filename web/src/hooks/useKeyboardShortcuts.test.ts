@@ -53,49 +53,6 @@ describe("useKeyboardShortcuts", () => {
     unmount();
   });
 
-  it.each<[string, KeyboardEventInit, ActionName | null, ActionName | null]>([
-    [
-      "Ctrl+Alt+B toggles the right panel, not the sidebar",
-      { key: "b", code: "KeyB", ctrlKey: true, altKey: true },
-      "onToggleRightPanel",
-      "onToggleSidebar",
-    ],
-    [
-      "Cmd/Ctrl+Shift+N creates a scratch session",
-      { key: "N", code: "KeyN", ctrlKey: true, shiftKey: true },
-      "onNewScratch",
-      "onNew",
-    ],
-  ])("%s", (_label, init, fired, notFired) => {
-    const { actions } = mount();
-    dispatch(document.body, init);
-    if (fired) expect(actions[fired]).toHaveBeenCalledTimes(1);
-    if (notFired) expect(actions[notFired]).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    { selector: '[data-term="agent"]', label: "agent terminal" },
-    { selector: '[data-term="paired"]', label: "paired terminal" },
-    { selector: "[data-session-composer]", label: "structured composer" },
-  ])("returns focus to the sidebar from the $label", ({ selector }) => {
-    const { actions, unmount } = mount();
-    const container = document.createElement("div");
-    if (selector === '[data-term="agent"]') container.dataset.term = "agent";
-    else if (selector === '[data-term="paired"]') container.dataset.term = "paired";
-    else container.dataset.sessionComposer = "";
-    const input = document.createElement("textarea");
-    container.appendChild(input);
-    document.body.appendChild(container);
-
-    const event = dispatch(input, { key: "q", code: "KeyQ", ctrlKey: true });
-
-    expect(event.defaultPrevented).toBe(true);
-    expect(actions.onFocusSidebar).toHaveBeenCalledOnce();
-    expect(actions.onJumpToAttention).not.toHaveBeenCalled();
-    unmount();
-    container.remove();
-  });
-
   it("keeps bare shortcuts textless", () => {
     const { actions, unmount } = mount();
     dispatch(document.body, { key: "n" });

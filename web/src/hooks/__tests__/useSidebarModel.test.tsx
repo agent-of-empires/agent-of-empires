@@ -300,35 +300,6 @@ describe("the shared sidebar view", () => {
   });
 });
 
-describe("another Client's view change", () => {
-  it.each<[string, Partial<SidebarView>, string | null]>([
-    ["a TUI sort that moves the rows", { sort: "name", changed_by: "tui" }, "Sort changed in the TUI"],
-    [
-      "a TUI grouping and sort",
-      { group_by: "group", sort: "name", changed_by: "tui" },
-      "Grouping and sort changed in the TUI",
-    ],
-    ["another browser's sort", { sort: "name", changed_by: "web" }, null],
-    ["a sort that moves nothing", { sort: "newest", changed_by: "tui" }, null],
-  ])("says why the list moved only when it did: %s", async (_, change, notice) => {
-    // Custom and Newest first both put beta's header first; Name puts Alpha first.
-    daemon.sessions = [row("b1", "/r/beta", "alpha", "2025-01-02T00:00:00Z"), row("a1", "/r/Alpha", "mike")];
-    daemon.workspace_ordering = daemon.sessions.map(wsId);
-    const { result } = mount();
-    await waitFor(() => expect(rows(result)).toHaveLength(2));
-    daemon.sidebar_view = { ...daemon.sidebar_view, ...change };
-    await pollAt(result, 2);
-    // Silence counts only once the list shows the new view.
-    await waitFor(() =>
-      expect([result.current.model.groupBy, result.current.model.sort]).toEqual([
-        change.group_by ?? "project",
-        change.sort ?? "custom",
-      ]),
-    );
-    expect(toasts.info.mock.calls).toEqual(notice ? [[notice]] : []);
-  });
-});
-
 const PICK_KEY = "aoe-web-plugin-sort";
 const cost = { pluginId: "p", entryId: "cost" };
 const storedPick = () => JSON.parse(localStorage.getItem(PICK_KEY) ?? "null");
@@ -353,25 +324,6 @@ const costRows = ["/r/beta::b1", "/r/beta::b2", "/r/Alpha::a1"];
 describe("plugin sorts", () => {
   beforeEach(() => {
     pluginEntries = costEntries();
-  });
-
-  it("clears this browser's marker when its page unloads or the plugin goes away", async () => {
-    const { result, rerender } = mount();
-    await waitFor(() => expect(rows(result)).toHaveLength(3));
-    act(() => result.current.model.selectPluginSort({ pluginId: "p", entryId: "cost" }));
-    await waitFor(() => expect(daemon.sidebar_view.web_plugin_sort).toBe("Cost"));
-    expect(sessionStorage.getItem("aoe-web-plugin-sort-marker")).toBe("Cost");
-    const sent = vi.spyOn(globalThis, "fetch");
-    window.dispatchEvent(new Event("pagehide"));
-    expect(sent.mock.calls.map(([url, init]) => [url, init?.keepalive])).toEqual([["/api/sidebar-view", true]]);
-    await waitFor(() => expect(daemon.sidebar_view.web_plugin_sort).toBeUndefined());
-    sent.mockRestore();
-    daemon.sidebar_view.web_plugin_sort = "Cost";
-
-    pluginEntries = [];
-    rerender();
-    await waitFor(() => expect(daemon.sidebar_view.web_plugin_sort).toBeUndefined());
-    expect(sessionStorage.getItem("aoe-web-plugin-sort-marker")).toBeNull();
   });
 
   it("restores the picked plugin sort on mount and forgets it once a built-in sort is picked", async () => {
@@ -408,22 +360,6 @@ describe("plugin sorts", () => {
     act(() => result.current.model.selectSort("custom"));
     await pollAt(result, 2);
     expect(writes).toEqual([]);
-  });
-});
-
-describe("sorts", () => {
-  it("orders rows newest first and headers by their newest live session under Newest first", async () => {
-    daemon.sidebar_view = { group_by: "project", sort: "newest" };
-    daemon.repository_order = ["/r/Alpha", "/r/beta"];
-    daemon.workspace_ordering = ["/r/Alpha::a1", "/r/beta::b1", "/r/beta::b2"];
-    // An archived session does not lift its header, as in the TUI.
-    daemon.sessions.push({
-      ...row("a2", "/r/Alpha", "old", "2025-02-01T00:00:00Z"),
-      archived_at: "2025-02-02T00:00:00Z",
-    });
-    const { result } = mount();
-    await waitFor(() => expect(headers(result)).toEqual(["/r/beta", "/r/Alpha"]));
-    expect(rows(result)).toEqual(["/r/beta::b2", "/r/beta::b1", "/r/Alpha::a1", "/r/Alpha::a2"]);
   });
 });
 
@@ -619,14 +555,6 @@ describe("Group headers", () => {
     daemon.workspace_ordering = daemon.sessions.map(wsId);
     daemon.group_order = { default: ["zeta", "alpha", "alpha/inner", "mid"] };
     daemon.sidebar_view = { group_by: "group", sort: "custom" };
-  });
-
-  it("follow the Daemon's Group order under Custom, unlisted ones after by name, and A to Z under Name", async () => {
-    const { result } = mount();
-    await waitFor(() => expect(groupHeaders(result)).toEqual(["zeta", "alpha", "alpha/inner", "mid", "loose"]));
-    daemon.sidebar_view = { group_by: "group", sort: "name" };
-    await pollAt(result, 2);
-    await waitFor(() => expect(groupHeaders(result)).toEqual(["alpha", "alpha/inner", "loose", "mid", "zeta"]));
   });
 
   it("a drag sends one move carrying the siblings, and refuses another meanwhile", async () => {

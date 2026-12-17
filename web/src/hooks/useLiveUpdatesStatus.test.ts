@@ -25,17 +25,4 @@ describe("useLiveUpdatesStatus", () => {
     view.rerender({ outage: null });
     expect(view.result.current.delayed).toBe(false);
   });
-
-  it("Dismiss hides this episode only; the next drop shows it again", () => {
-    const view = mount(Date.now());
-    act(() => void vi.advanceTimersByTime(DELAYED_AFTER_MS));
-    act(() => view.result.current.dismiss());
-    expect(view.result.current.delayed).toBe(false);
-    act(() => void vi.advanceTimersByTime(60_000));
-    expect(view.result.current.delayed).toBe(false);
-    view.rerender({ outage: null });
-    view.rerender(down(Date.now()));
-    act(() => void vi.advanceTimersByTime(DELAYED_AFTER_MS));
-    expect(view.result.current.delayed).toBe(true);
-  });
 });

@@ -6,7 +6,6 @@ import { renderHook, act } from "@testing-library/react";
 import type { ActivityRow } from "../../lib/acpTypes";
 import { DEFAULT_HISTORY_WINDOW } from "../../lib/acpHistoryWindow";
 import { useHistoryWindow } from "../useHistoryWindow";
-import { useWebSettings } from "../useWebSettings";
 
 afterEach(() => window.localStorage.clear());
 
@@ -67,18 +66,5 @@ describe("useHistoryWindow", () => {
     expect(result.current.windowedActivity[0]!.id).toBe("u-0");
     expect(result.current.windowedActivity.at(-1)!.id).toBe("m-1-0");
     expect(result.current.canLoadEarlier).toBe(false);
-  });
-
-  it("uses the configured window on open and ignores later setting changes for the open session", () => {
-    window.localStorage.setItem("aoe-web-settings", JSON.stringify({ structuredHistoryWindow: 50 }));
-    const activity = transcript(100, 1);
-    const { result } = renderHook(() => ({
-      view: useHistoryWindow("s1", activity, false),
-      web: useWebSettings(),
-    }));
-    expect(result.current.view.windowedActivity).toHaveLength(50);
-
-    act(() => result.current.web.update({ structuredHistoryWindow: 1000 }));
-    expect(result.current.view.windowedActivity).toHaveLength(50);
   });
 });

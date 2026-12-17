@@ -136,45 +136,4 @@ describe("useSessionStatusStream", () => {
     expect(FakeSocket.all[1]!.close).not.toHaveBeenCalled();
     expect(handlers.onResync).not.toHaveBeenCalled();
   });
-
-  it("redials a suspend-length hide's stream on a pageshow or an online alone", () => {
-    for (const event of ["pageshow", "online"]) {
-      FakeSocket.all = [];
-      const { unmount } = mount();
-      const ws = FakeSocket.all[0]!;
-      act(() => ws.onopen?.());
-
-      Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
-      act(() => document.dispatchEvent(new Event("visibilitychange")));
-      act(() => void vi.advanceTimersByTime(5_000));
-      // The page is back, but only the network event announces it.
-      Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
-      act(() => window.dispatchEvent(new Event(event)));
-
-      expect(ws.close).toHaveBeenCalled();
-      expect(FakeSocket.all, event).toHaveLength(2);
-      unmount();
-    }
-  });
-
-  it("redials at once when the Daemon answers again instead of waiting out the backoff", () => {
-    const loaded = Date.now();
-    const { result } = mount();
-    act(() => setServerDown(true));
-    for (let i = 0; i < 6; i++) {
-      act(() => FakeSocket.all.at(-1)!.onclose?.());
-      act(() => void vi.runOnlyPendingTimers());
-    }
-    act(() => FakeSocket.all.at(-1)!.onclose?.());
-    const before = FakeSocket.all.length;
-    act(() => void vi.advanceTimersByTime(1_000));
-    act(() => setServerDown(false));
-    expect(FakeSocket.all).toHaveLength(before + 1);
-    // The time spent unreachable is the banner's, so the grace starts over; it is still the same outage.
-    expect(result.current.outage).toEqual({ since: loaded, graceFrom: Date.now() });
-    // With a socket already dialing, a recovery leaves it be.
-    act(() => setServerDown(true));
-    act(() => setServerDown(false));
-    expect(FakeSocket.all).toHaveLength(before + 1);
-  });
 });

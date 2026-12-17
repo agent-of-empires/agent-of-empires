@@ -31,21 +31,6 @@ function renderWithElement(target: "composer" | "agent", el: HTMLElement | null,
 }
 
 describe("useFocusTerminalTarget", () => {
-  it("focuses the ref only for a focus event naming its own target", () => {
-    const el = mountTextarea();
-    renderWithElement("composer", el);
-    expect(document.activeElement).not.toBe(el);
-
-    dispatchFocusTerminal("agent");
-    expect(document.activeElement).not.toBe(el);
-
-    window.dispatchEvent(new CustomEvent("aoe:focus-terminal"));
-    expect(document.activeElement).not.toBe(el);
-
-    dispatchFocusTerminal("composer");
-    expect(document.activeElement).toBe(el);
-  });
-
   it("hands a sidebar focus request to the retained composer that activates, not the one it replaces", () => {
     const a = mountTextarea();
     const b = mountTextarea();

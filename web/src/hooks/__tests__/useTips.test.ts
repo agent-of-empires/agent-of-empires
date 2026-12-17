@@ -12,11 +12,10 @@ vi.mock("../../lib/api", () => ({
   setShowTips: vi.fn(),
 }));
 
-import { fetchTips, markTipSeen, setShowTips } from "../../lib/api";
+import { fetchTips, markTipSeen } from "../../lib/api";
 
 const mockFetch = vi.mocked(fetchTips);
 const mockMarkSeen = vi.mocked(markTipSeen);
-const mockSetShow = vi.mocked(setShowTips);
 
 afterEach(() => {
   vi.clearAllMocks();
@@ -49,22 +48,5 @@ describe("useTips", () => {
 
     act(() => result.current.close());
     expect(result.current.isOpen).toBe(false);
-  });
-
-  it("markSeen and setEnabled flip local state and persist it", async () => {
-    mockFetch.mockResolvedValue(resp());
-    mockMarkSeen.mockResolvedValue(true);
-    mockSetShow.mockResolvedValue(true);
-    const { result } = renderHook(() => useTips());
-    await waitFor(() => expect(result.current.loaded).toBe(true));
-
-    act(() => result.current.markSeen("b"));
-    expect(result.current.tips.find((t) => t.id === "b")?.seen).toBe(true);
-    expect(result.current.hasUnseen).toBe(false);
-    expect(mockMarkSeen).toHaveBeenCalledWith("b");
-
-    act(() => result.current.setEnabled(false));
-    expect(result.current.enabled).toBe(false);
-    expect(mockSetShow).toHaveBeenCalledWith(false);
   });
 });

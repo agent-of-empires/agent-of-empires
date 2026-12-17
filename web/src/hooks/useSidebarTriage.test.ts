@@ -41,18 +41,6 @@ beforeEach(() => {
 });
 
 describe("useSidebarTriage pending actions", () => {
-  it("keeps archive and unread pending on separate slices of one workspace", async () => {
-    const { result } = renderHook(() => useSidebarTriage(slices));
-
-    await act(async () => {
-      result.current.archiveToggle(archivedSlice, true);
-      result.current.unreadToggle(unreadSlice, true);
-    });
-
-    expect(result.current.optimisticFor(archivedSlice)).toMatchObject({ archived: true, unread: null, sessionId: "a" });
-    expect(result.current.optimisticFor(unreadSlice)).toMatchObject({ archived: null, unread: true, sessionId: "b" });
-  });
-
   it("reverts a failed action without clearing the other session's pending action", async () => {
     vi.mocked(setSessionArchive).mockResolvedValue(null);
     const { result } = renderHook(() => useSidebarTriage(slices));

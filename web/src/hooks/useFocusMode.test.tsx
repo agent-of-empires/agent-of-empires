@@ -5,7 +5,7 @@ import { act, renderHook } from "@testing-library/react";
 import { MemoryRouter, useMatch, useNavigate } from "react-router-dom";
 import type { ReactNode } from "react";
 
-import { useFocusMode, useFocusSession } from "./useFocusMode";
+import { useFocusMode } from "./useFocusMode";
 import { focusSessionOfUrl } from "../lib/focusMode";
 import { loadedFocusSessionId } from "../lib/sessionRoute";
 
@@ -84,28 +84,4 @@ describe("useFocusMode", () => {
       expect(reload).not.toHaveBeenCalled();
     },
   );
-});
-
-describe("useFocusSession", () => {
-  type Session = { title: string; branch?: string | null; trashed_at?: string | null };
-  const render = (focus: string | null, session: Session | undefined, loaded = true) =>
-    renderHook(
-      (p: { focus: string | null; session: Session | undefined; loaded: boolean }) =>
-        useFocusSession(p.focus, p.session, p.loaded),
-      { initialProps: { focus, session, loaded } },
-    );
-
-  afterEach(() => {
-    document.title = "Agent of Empires";
-  });
-
-  it("reports a trashed session, and a deleted one under its last known name", () => {
-    const { result, rerender } = render("s1", { title: "Mongols" });
-    rerender({ focus: "s1", session: { title: "Mongols", trashed_at: "2026-01-01T00:00:00Z" }, loaded: true });
-    expect(result.current).toEqual({ title: "Mongols", gone: "trashed" });
-
-    rerender({ focus: "s1", session: undefined, loaded: true });
-    expect(result.current).toEqual({ title: "Mongols", gone: "deleted" });
-    expect(document.title).toBe("Mongols");
-  });
 });

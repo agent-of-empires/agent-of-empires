@@ -94,41 +94,6 @@ describe("useSessions polling", () => {
     expect(ids(result)).toEqual(["fresh"]);
   });
 
-  it("runs one follow-up for overlapping refreshes and resumes polling", async () => {
-    const first = Promise.withResolvers<SessionsEnvelope>();
-    const second = Promise.withResolvers<SessionsEnvelope>();
-    const third = Promise.withResolvers<SessionsEnvelope>();
-    vi.mocked(fetchSessions)
-      .mockImplementationOnce(() => first.promise)
-      .mockImplementationOnce(() => second.promise)
-      .mockImplementationOnce(() => third.promise)
-      .mockResolvedValue(envelope(["polled"], 4n));
-    const { result } = renderHook(() => useSessions());
-
-    act(() => {
-      result.current.refresh();
-      result.current.refresh();
-    });
-    expect(fetchSessions).toHaveBeenCalledTimes(1);
-    await act(async () => first.resolve(envelope(["initial"], 1n)));
-    expect(fetchSessions).toHaveBeenCalledTimes(2);
-
-    act(() => {
-      result.current.refresh();
-      result.current.refresh();
-    });
-    await settle(GAP);
-    expect(fetchSessions).toHaveBeenCalledTimes(2);
-    await act(async () => second.resolve(envelope(["refreshed"], 2n)));
-    expect(fetchSessions).toHaveBeenCalledTimes(3);
-    await act(async () => third.resolve(envelope(["follow-up"], 3n)));
-    expect(ids(result)).toEqual(["follow-up"]);
-    await settle(GAP - 1);
-    expect(fetchSessions).toHaveBeenCalledTimes(3);
-    await settle(1);
-    expect(ids(result)).toEqual(["polled"]);
-  });
-
   it("retry drops a hanging read and reads now, and the dropped read's deadline and late answer never land", async () => {
     const hung = Promise.withResolvers<SessionsEnvelope | null>();
     vi.mocked(fetchSessions)

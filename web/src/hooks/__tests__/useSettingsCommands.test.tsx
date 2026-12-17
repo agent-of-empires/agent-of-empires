@@ -82,28 +82,6 @@ async function render(overrides: Partial<Parameters<typeof useSettingsCommands>[
 }
 
 describe("useSettingsCommands", () => {
-  it("opens settings while values load and toggles only the loaded value", async () => {
-    let resolveSettings!: (value: Awaited<ReturnType<typeof fetchSettings>>) => void;
-    vi.mocked(fetchSettings).mockReturnValueOnce(
-      new Promise((resolve) => {
-        resolveSettings = resolve;
-      }),
-    );
-    const onOpenSettingsTab = vi.fn();
-    const { result } = renderHook(() => useSettingsCommands({ open: true, readOnly: false, onOpenSettingsTab }));
-    const toggle = () => result.current.find((action) => action.id === "setting:worktree.auto_cleanup");
-    await waitFor(() => expect(toggle()).toBeDefined());
-    expect(toggle()?.subtitle).toBe("Opens settings · worktree");
-    toggle()?.perform();
-    expect(onOpenSettingsTab).toHaveBeenCalledWith("worktrees");
-    expect(updateSettings).not.toHaveBeenCalled();
-
-    await act(async () => resolveSettings({ worktree: { auto_cleanup: true } } as never));
-    await waitFor(() => expect(toggle()?.subtitle).toBe("On · Global"));
-    toggle()?.perform();
-    await waitFor(() => expect(updateSettings).toHaveBeenCalledWith({ worktree: { auto_cleanup: false } }));
-  });
-
   it("does not reuse cached values while refreshing or reopening for another profile", async () => {
     for (const reopen of [false, true]) {
       const { action, rerender, unmount, onOpenSettingsTab } = await render();

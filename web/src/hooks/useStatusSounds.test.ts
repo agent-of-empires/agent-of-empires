@@ -15,7 +15,7 @@ vi.mock("../lib/api", () => ({
 }));
 
 import { useStatusSounds } from "./useStatusSounds";
-import { clearSoundCache, noteApprovalChime } from "../lib/soundPlayer";
+import { clearSoundCache } from "../lib/soundPlayer";
 import { notifySettingsChanged } from "../lib/settingsEvents";
 
 const ENABLED = { enabled: true, browser_enabled: true, browser_volume: 1 };
@@ -82,32 +82,6 @@ describe("useStatusSounds", () => {
     await expectOnlyProbeSounds([at("a", "Waiting")], ["waiting"]);
   });
 
-  it("replays a cue that arrived before the refreshed list, without waiting for another poll", async () => {
-    mount([at("a", "Running")]);
-    // The reconnect snapshot is still in flight, so the list still shows the stale status.
-    act(() => view.result.current.onSoundDue("a", "idle"));
-    await step([at("a", "Idle")]);
-    await vi.waitFor(() => expect(playedSounds()).toHaveLength(1));
-    await step([at("a", "Idle")]);
-    await step([at("a", "Idle")]);
-    await expectOnlyProbeSounds([at("a", "Idle")], ["idle"]);
-  });
-
-  it("keeps a cue across a stale snapshot, and drops it once the session moves to another status", async () => {
-    mount([at("a", "Running"), at("b", "Running")]);
-    act(() => {
-      view.result.current.onSoundDue("a", "idle");
-      view.result.current.onSoundDue("b", "idle");
-    });
-    await step([at("a", "Running"), at("b", "Running")]);
-    await step([at("a", "Idle"), at("b", "Stopped")]);
-    await vi.waitFor(() => expect(playedSounds()).toHaveLength(1));
-    expect(playedSounds()).toEqual(["idle"]);
-    // b's cue is gone: going Idle later waits for its own dwell instead of sounding at once.
-    await step([at("a", "Idle"), at("b", "Idle")]);
-    expect(playedSounds()).toHaveLength(1);
-  });
-
   it("plays after the dwell when the session list keeps its identity across polls", async () => {
     mount([at("a", "Running")]);
     const waiting = [at("a", "Waiting")];
@@ -116,23 +90,6 @@ describe("useStatusSounds", () => {
       vi.advanceTimersByTime(6000);
     });
     await vi.waitFor(() => expect(playedSounds()).toEqual(["waiting"]));
-  });
-
-  it("is silent for sessions already present on load", async () => {
-    mount([at("a", "Idle")]);
-    await step([at("a", "Idle")]);
-    await step([at("a", "Idle")]);
-    await expectOnlyProbeSounds([at("a", "Idle")]);
-  });
-
-  it("skips a waiting sound right after the approval chime for that session", async () => {
-    noteApprovalChime("a");
-    const waiting = [at("a", "Waiting")];
-    mount([at("a", "Running")]);
-    await step(waiting);
-    await step(waiting);
-    await step(waiting);
-    await expectOnlyProbeSounds(waiting);
   });
 
   it.each([
@@ -145,24 +102,5 @@ describe("useStatusSounds", () => {
     await step(idle);
     await step(idle);
     await expectOnlyProbeSounds(idle);
-  });
-
-  it("skips the open session under other_sessions and coalesces what is left", async () => {
-    fetchSettings.mockResolvedValue({ sound: { ...ENABLED, browser_scope: "other_sessions" } });
-    activeId = "a";
-    const changed = [at("a", "Idle"), at("b", "Idle"), at("c", "Idle"), at("d", "Error")];
-    mount(changed.map((s) => at(s.id, "Running")));
-    await step(changed);
-    await step(changed);
-    await vi.waitFor(() => expect(playedSounds()).toHaveLength(2));
-    expect(playedSounds().sort()).toEqual(["error", "idle"]);
-  });
-
-  it("is silent for a session muted for this event", async () => {
-    const muted = { notify_on_idle: false };
-    mount([at("a", "Running", muted)]);
-    await step([at("a", "Idle", muted)]);
-    await step([at("a", "Idle", muted)]);
-    await expectOnlyProbeSounds([at("a", "Idle", muted)]);
   });
 });

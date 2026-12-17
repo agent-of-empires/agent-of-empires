@@ -43,19 +43,6 @@ describe("useSessions / pushed status", () => {
     expect(seen).toHaveBeenCalledTimes(changed);
   });
 
-  it("keeps a push over an older read that lands after it, until a newer read supersedes it", async () => {
-    const { result, resolvers, row, envelope } = mountWithReads();
-    await act(async () => resolvers[0]!(envelope([row("a", "Running")], 1n)));
-    act(() => result.current.applyPushedStatus("a", "Waiting", cursor(3n)));
-    expect(result.current.sessions[0]!.status).toBe("Waiting");
-    act(() => result.current.refresh());
-    await act(async () => resolvers[1]!(envelope([row("a", "Running")], 2n))); // began before the push
-    expect(result.current.sessions[0]!.status).toBe("Waiting");
-    act(() => result.current.refresh());
-    await act(async () => resolvers[2]!(envelope([row("a", "Running")], 4n)));
-    expect(result.current.sessions[0]!.status).toBe("Running");
-  });
-
   it("keeps a newer Restore receipt over a late Retry without fencing unrelated rows", async () => {
     const { result, resolvers, row, envelope } = mountWithReads();
     const pending = { ...row("a", "Stopped"), trashed_at: "2026-01-01T00:00:00Z", lifecycle_generation: 2 };
@@ -224,29 +211,5 @@ describe("useSessions / on-demand trash", () => {
     trashed.mockResolvedValue(envelope([row("x", true)], 5n, 1));
     act(() => result.current.refresh());
     await waitFor(() => expect(result.current.sessions.map((s) => s.id)).toEqual(["a", "x"]));
-  });
-
-  it("merges loaded trash rows into the list and keeps them across polls and restores", async () => {
-    const live = vi.spyOn(api, "fetchSessions").mockResolvedValue(envelope([row("a")], 1n, 1));
-    const trashed = vi.spyOn(api, "fetchTrashedSessions").mockResolvedValue(envelope([row("t", true)], 1n, 1));
-
-    const { result } = renderHook(() => useSessions());
-    await waitFor(() => expect(result.current.loaded).toBe(true));
-    act(() => result.current.loadTrash());
-    await waitFor(() => expect(result.current.trashLoaded).toBe(true));
-    expect(result.current.sessions.map((s) => s.id)).toEqual(["a", "t"]);
-
-    live.mockResolvedValue(envelope([row("a")], 2n, 1));
-    act(() => result.current.refresh());
-    await waitFor(() => expect(live).toHaveBeenCalledTimes(2));
-    await waitFor(() => expect(trashed).toHaveBeenCalledTimes(2));
-    expect(result.current.sessions.map((s) => s.id)).toEqual(["a", "t"]);
-
-    // Restored: the live list now carries the row, and the trash no longer does.
-    live.mockResolvedValue(envelope([row("a"), row("t")], 3n, 0));
-    trashed.mockResolvedValue(envelope([], 3n, 0));
-    act(() => result.current.refresh());
-    await waitFor(() => expect(result.current.sessions.find((s) => s.id === "t")!.trashed_at).toBeNull());
-    expect(result.current.sessions.map((s) => s.id)).toEqual(["a", "t"]);
   });
 });

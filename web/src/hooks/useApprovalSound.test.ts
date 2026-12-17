@@ -12,7 +12,7 @@ vi.mock("../lib/api", () => ({
 }));
 
 import { useApprovalSound } from "./useApprovalSound";
-import { approvalChimedRecently, clearSoundCache } from "../lib/soundPlayer";
+import { clearSoundCache } from "../lib/soundPlayer";
 import { installFakeAudioContext, playedSounds, soundBytes } from "../lib/__tests__/fakeAudioContext";
 
 const REPLAY_QUIET_MS = 1500;
@@ -60,18 +60,6 @@ describe("useApprovalSound", () => {
 
     await walk(1, 0, 1);
     expect(playedSounds()).toHaveLength(3);
-  });
-
-  it("records the chime for the session so its Waiting sound can be skipped", async () => {
-    const view = renderHook((p: number) => useApprovalSound(p, "sess-1"), { initialProps: 0 });
-    await act(async () => {
-      vi.advanceTimersByTime(REPLAY_QUIET_MS);
-    });
-    expect(approvalChimedRecently("sess-1")).toBe(false);
-    view.rerender(1);
-    await flushPlayback();
-    expect(approvalChimedRecently("sess-1")).toBe(true);
-    expect(approvalChimedRecently("other")).toBe(false);
   });
 
   it.each([

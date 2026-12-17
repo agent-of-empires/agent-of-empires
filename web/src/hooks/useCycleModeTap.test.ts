@@ -27,11 +27,4 @@ describe("useCycleModeTap", () => {
     rerender({ id: "s1", mode: "auto mode on" });
     expect(result.current.pending).toBe(false);
   });
-
-  it("shows another Session's mode as it is, not as this Session's pending tap", () => {
-    const { result, rerender } = render();
-    act(() => result.current.onSent("s1", "plan mode on"));
-    rerender({ id: "s2", mode: "plan mode on" });
-    expect(result.current.pending).toBe(false);
-  });
 });

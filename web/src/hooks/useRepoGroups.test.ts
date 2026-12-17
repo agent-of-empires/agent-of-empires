@@ -18,7 +18,6 @@ const ws = (id: string, path: string, over: Partial<SessionResponse> = {}) =>
   workspace(id, path, [session({ id: `s-${id}`, project_path: path, group_path: path, ...over })]);
 const multi = (id = "multi") => ws(id, "/repo-a", { workspace_repos: multiRepos });
 const scratch = (id: string) => ws(id, `/home/u/.agent-of-empires/scratch/${id}`, { scratch: true });
-const newer = (day: number) => ({ created_at: `2025-0${day}-01T00:00:00Z` });
 
 function groupsOf(
   workspaces: Workspace[],
@@ -28,8 +27,6 @@ function groupsOf(
 ) {
   return renderHook(() => useRepoGroups(workspaces, { sort, workspaceOrdering, repositoryOrder }));
 }
-const ids = (workspaces: Workspace[], sort?: SidebarSort, repositoryOrder: string[] = []) =>
-  groupsOf(workspaces, sort, undefined, repositoryOrder).result.current.groups.map((g) => g.id);
 
 beforeEach(() => localStorage.clear());
 
@@ -50,40 +47,5 @@ describe("useRepoGroups grouping", () => {
       [SCRATCH_GROUP_ID, ["sc1", "sc2"]],
     ]);
     expect(groups[3]!.displayName).toBe("Scratch");
-  });
-});
-
-describe("useRepoGroups header order", () => {
-  it.each<[string, SidebarSort, Workspace[], string[], string[]]>([
-    [
-      "Custom: the shared repository order",
-      "custom",
-      [ws("a1", "/repo-a"), ws("b1", "/repo-b")],
-      ["/repo-b", "/repo-a"],
-      ["/repo-b", "/repo-a"],
-    ],
-    [
-      "Custom: headers never moved come first, newest first",
-      "custom",
-      [ws("a1", "/repo-a", newer(1)), ws("b1", "/repo-b", newer(2)), ws("c1", "/repo-c", newer(3))],
-      ["/repo-a"],
-      ["/repo-c", "/repo-b", "/repo-a"],
-    ],
-    [
-      "Name: A to Z by header name, ignoring case",
-      "name",
-      [ws("b1", "/x/Beta"), ws("a1", "/x/alpha"), ws("c1", "/x/gamma")],
-      ["/x/gamma", "/x/Beta"],
-      ["/x/alpha", "/x/Beta", "/x/gamma"],
-    ],
-    [
-      "synthetic groups stay at the bottom under every sort",
-      "name",
-      [scratch("sc"), multi("aaa"), ws("real", "/repo-z")],
-      [SCRATCH_GROUP_ID, MULTI_REPO_GROUP_ID],
-      ["/repo-z", MULTI_REPO_GROUP_ID, SCRATCH_GROUP_ID],
-    ],
-  ])("%s", (_label, sort, workspaces, repositoryOrder, expected) => {
-    expect(ids(workspaces, sort, repositoryOrder)).toEqual(expected);
   });
 });

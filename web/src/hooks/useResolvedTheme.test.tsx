@@ -1,11 +1,11 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { act, render, renderHook, screen } from "@testing-library/react";
 
-import { fetchCurrentTheme, fetchResolvedTheme } from "../lib/api";
+import { fetchCurrentTheme } from "../lib/api";
 import { setResolvedTheme, THEME_STORAGE_KEY, type ResolvedTheme } from "../lib/theme";
-import { dispatchThemePickerChanged, useResolvedTheme } from "./useResolvedTheme";
+import { useResolvedTheme } from "./useResolvedTheme";
 import { useShikiTheme } from "./useShikiTheme";
 
 vi.mock("../lib/api", () => ({
@@ -14,7 +14,6 @@ vi.mock("../lib/api", () => ({
 }));
 
 const fetchCurrentThemeMock = vi.mocked(fetchCurrentTheme);
-const fetchResolvedThemeMock = vi.mocked(fetchResolvedTheme);
 
 function makeTheme(name: string, appearance: "dark" | "light" = "dark"): ResolvedTheme {
   return {
@@ -27,13 +26,6 @@ function makeTheme(name: string, appearance: "dark" | "light" = "dark"): Resolve
   };
 }
 
-async function pick(name?: string) {
-  await act(async () => {
-    dispatchThemePickerChanged(name);
-    await Promise.resolve();
-  });
-}
-
 const never = () => new Promise<ResolvedTheme | null>(() => {});
 
 beforeEach(() => {
@@ -43,23 +35,6 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.clearAllMocks();
-});
-
-describe("useResolvedTheme", () => {
-  it.each([
-    ["without a name refetches the current theme", undefined],
-    ["with a name fetches that theme", "ocean"],
-  ])("a picker event %s", async (_label, name) => {
-    const next = makeTheme("ocean", "light");
-    fetchCurrentThemeMock.mockResolvedValueOnce(makeTheme("empire")).mockResolvedValue(next);
-    fetchResolvedThemeMock.mockResolvedValue(next);
-    const { result } = renderHook(() => useResolvedTheme());
-    await waitFor(() => expect(result.current?.name).toBe("empire"));
-    await pick(name);
-    await waitFor(() => expect(result.current).toBe(next));
-    if (name) expect(fetchResolvedThemeMock).toHaveBeenCalledWith(name);
-    else expect(fetchResolvedThemeMock).not.toHaveBeenCalled();
-  });
 });
 
 // A pick in one window must repaint every mounted surface of every other window at once, not

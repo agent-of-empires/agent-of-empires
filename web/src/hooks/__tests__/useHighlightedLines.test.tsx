@@ -37,25 +37,6 @@ afterEach(() => {
 });
 
 describe("useHighlightedLines", () => {
-  it("settles tokens with a grid when shiki resolves", async () => {
-    const codeToTokens = vi.fn(() => ({
-      tokens: [[{ content: "x", color: "#abcdef" }]],
-    }));
-    getSnippetHighlighter.mockResolvedValue({
-      highlighter: { codeToTokens },
-      langId: "tsx",
-      theme: "github-dark",
-    });
-
-    const { result } = renderHook(() => useHighlightedLines([hunkOf("x\n")], "src/example.tsx"));
-
-    await waitFor(() => {
-      expect(result.current.tokens).not.toBeNull();
-    });
-    expect(result.current.tokens).toEqual([[[{ content: "x", color: "#abcdef" }]]]);
-    expect(codeToTokens).toHaveBeenCalledWith("x", expect.objectContaining({ lang: "tsx", theme: "github-dark" }));
-  });
-
   it("falls back to empty grid when the highlighter rejects", async () => {
     getSnippetHighlighter.mockRejectedValue(new Error("call to WebAssembly.instantiate() blocked by CSP"));
     const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});

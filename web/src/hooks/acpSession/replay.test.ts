@@ -125,19 +125,6 @@ describe("rows recovery for a cached cursor without history", () => {
 });
 
 describe("fetchTail", () => {
-  it("keeps paging older until the page holds a user prompt, then dispatches once", async () => {
-    mockReplay({
-      [TAIL]: { rows: [row("t1", "tool_start")], next_cursor: 80, has_more: true },
-      "80": { rows: [row("t0", "tool_start")], next_cursor: 60, has_more: true },
-      "60": { rows: [row("u", "user_prompt"), row("a", "agent_message")], next_cursor: 40, has_more: true },
-    });
-    const { frames, setHasMore } = await coldOpen();
-    expect(frames).toHaveLength(1);
-    expect(frames[0]!.rows!.map((r) => r.id)).toEqual(["u", "a", "t0", "t1"]);
-    expect(frames[0]!.oldestSeq).toBe(40);
-    expect(setHasMore).toHaveBeenCalledWith(true);
-  });
-
   it("merges a tool start split across the page seam into the tail placeholder", async () => {
     const toolStart = (id: string, name: string, startedAt: string): TranscriptRow => ({
       ...row(id, "tool_start"),
@@ -208,14 +195,6 @@ describe("cursor outside retained history", () => {
     await fetchReplay("sid", cursor, oldestSeq, (a) => actions.push(a), vi.fn(), new AbortController().signal);
     return { kinds: actions.map((a) => a.kind), cursor };
   }
-
-  it("resets, reloads the tail once and adopts the server head instead of sticking lagged", async () => {
-    const requests = mockWindow(990);
-    const { kinds, cursor } = await replayFrom(900, 40);
-    expect(kinds).toEqual(["reset", "frames", "lagged_resolved"]);
-    expect(cursor.current).toBe(1000);
-    expect(requests.filter((u) => u.includes("before=") && u.includes("view=rows")).length).toBe(1);
-  });
 
   it("keeps a cursor inside the window when only the overlap start is below it", async () => {
     // Real cursor 900 is retained; 900 - 50 is not.

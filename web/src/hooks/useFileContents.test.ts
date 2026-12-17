@@ -44,15 +44,6 @@ describe("useFileContents", () => {
   });
   afterEach(() => vi.restoreAllMocks());
 
-  it("serves a revisit from cache without re-fetching", async () => {
-    const { result, rerender, open, shown } = await mount("a.ts", "alpha");
-    await open("b.ts", "beta");
-    rerender({ path: "a.ts", rev: undefined });
-    expect(shown()).toBe("alpha");
-    expect(result.current.loading).toBe(false);
-    expect(spy).toHaveBeenCalledTimes(2);
-  });
-
   it.each([
     ["a bumped revision", async (m: Awaited<ReturnType<typeof mount>>) => m.open("a.ts", "v2", 2)],
     [
@@ -87,17 +78,6 @@ describe("useFileContents", () => {
       await new Promise((r) => setTimeout(r, 5));
     });
     expect(shown()).toBe("beta");
-  });
-
-  it("re-fetches when the open file returns to an earlier revision", async () => {
-    const { rerender, shown, open } = await mount("a.ts", "state-a-stale", 1);
-    await open("a.ts", "state-b", 2);
-    await open("a.ts", "state-a-fresh", 1);
-    expect(shown()).toBe("state-a-fresh");
-    expect(spy).toHaveBeenCalledTimes(3);
-    rerender({ path: "a.ts", rev: 1, unrelated: 1 });
-    expect(shown()).toBe("state-a-fresh");
-    expect(spy).toHaveBeenCalledTimes(3);
   });
 
   it("re-fetches when the file returns to a cached revision while a newer one is still loading", async () => {

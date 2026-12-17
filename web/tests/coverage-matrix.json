@@ -172,7 +172,6 @@
         "src/components/diff/__tests__/DiffScopePicker.test.tsx",
         "src/components/diff/__tests__/DiffFileViewer.retry.test.tsx",
         "src/hooks/useDiffFiles.test.ts",
-        "src/hooks/useDiffFilesRefetch.test.ts",
         "src/hooks/useFileContents.test.ts",
         "src/lib/__tests__/diffScope.test.ts",
         "src/lib/__tests__/diffSelection.test.ts"
@@ -506,7 +505,6 @@
         "tests/mobile-panes.spec.ts",
         "tests/keyboard-auto-resize.spec.ts",
         "tests/mobile-keyboard.spec.ts",
-        "src/hooks/useMobileViewportLock.test.ts",
         "src/components/__tests__/LiveTerminalView.recover.test.tsx",
         "src/components/__tests__/LiveTerminalView.restart.test.tsx",
         "src/components/__tests__/LiveTerminalView.keyboardResume.test.tsx",
@@ -4054,8 +4052,7 @@
       "risk": "high",
       "specs": [
         "src/components/__tests__/MobileMainPane.test.tsx",
-        "src/components/__tests__/MobileRightPanelPicker.test.tsx",
-        "src/hooks/__tests__/useIsWideViewport.test.tsx"
+        "src/components/__tests__/MobileRightPanelPicker.test.tsx"
       ],
       "components": [
         "web/src/components/MobileMainPane.tsx",

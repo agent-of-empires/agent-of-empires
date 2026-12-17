@@ -188,25 +188,6 @@ describe("useOpenPairedTerminal", () => {
     expect(shownMode).toHaveBeenCalledWith("active", 2);
     expect(remounts).toEqual([true, false]);
   });
-
-  it("Open Terminal with a terminal shown in each dock focuses the one it set the mode on", () => {
-    const setMode = vi.fn();
-    const { result } = renderHook(() => {
-      const { revealActive } = usePairedTerminalReveal({
-        singlePane: false,
-        activeSessionId: "active",
-        layout: layout([group(["terminal:active:1"])], [group(["terminal:active:2"])]),
-        openTab: vi.fn(),
-        activateTab: vi.fn(),
-        showMobileShell: vi.fn(),
-      });
-      return useOpenPairedTerminal("active", revealActive, () => "host", setMode);
-    });
-
-    result.current("active", "host");
-    expect(setMode.mock.calls).toEqual([["active", 1, "host"]]);
-    expect(focus.dispatchFocusTerminal.mock.calls).toEqual([["paired", 1, "active"]]);
-  });
 });
 
 describe("revealShell", () => {

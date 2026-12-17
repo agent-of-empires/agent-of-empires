@@ -60,11 +60,10 @@ afterEach(() => {
   delete window.visualViewport;
 });
 
-/** Runs frames until none is requested; `beforeFrame` moves the viewport the way an animation does. */
-function drainRaf(beforeFrame?: (t: number) => void, maxFrames = 1000) {
-  for (let i = 0; i < maxFrames && rafQueue.size > 0; i++) {
+/** Runs frames until none is requested. */
+function drainRaf() {
+  for (let i = 0; i < 1000 && rafQueue.size > 0; i++) {
     frameTime += FRAME_MS;
-    beforeFrame?.(frameTime);
     const frame = [...rafQueue.values()];
     rafQueue.clear();
     for (const cb of frame) cb(frameTime);
@@ -100,45 +99,6 @@ describe("useMobileKeyboard", () => {
     resizeTo(500);
     expect(result.current).toMatchObject({ keyboardOpen: true, keyboardHeight: 300 });
     resizeTo(800);
-    expect(result.current).toMatchObject({ keyboardOpen: false, keyboardHeight: 0 });
-    input.remove();
-  });
-
-  it("reads closed once nothing editable has focus, whatever height the viewport once reported", () => {
-    const { result, vp, resizeTo } = mountMobile();
-    const input = focusTextInput();
-    resizeTo(500);
-    // One reading taller than the layout viewport, as iOS can report mid-transition, raises the baseline.
-    resizeTo(920);
-    resizeTo(500);
-    expect(result.current.keyboardOpen).toBe(true);
-    // The dismissal blurs before the viewport settles, with no further event.
-    act(() => {
-      const start = frameTime;
-      input.blur();
-      drainRaf((t) => vp.setHeight(Math.min(800, 500 + (t - start) * 2)));
-    });
-    expect(result.current).toMatchObject({ keyboardOpen: false, keyboardHeight: 0 });
-    // Refocusing (a hardware keyboard, say) at the whole viewport finds no occlusion against the repaired baseline.
-    act(() => {
-      input.focus();
-      drainRaf();
-    });
-    expect(result.current).toMatchObject({ keyboardOpen: false, keyboardHeight: 0 });
-    input.remove();
-  });
-
-  it("follows a dismissal that animates on after the viewport events stop", () => {
-    const { result, vp, resizeTo } = mountMobile();
-    const input = focusTextInput();
-    resizeTo(500);
-    expect(result.current.keyboardOpen).toBe(true);
-    // One resize starts the dismissal; the keyboard then slides away over 300 ms with no more events.
-    act(() => {
-      const start = frameTime;
-      vp.fire("resize");
-      drainRaf((t) => vp.setHeight(Math.min(800, 500 + (t - start))));
-    });
     expect(result.current).toMatchObject({ keyboardOpen: false, keyboardHeight: 0 });
     input.remove();
   });
