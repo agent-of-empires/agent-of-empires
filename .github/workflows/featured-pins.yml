@@ -34,6 +34,7 @@ jobs:
       # The publish matrix. One job per plugin, so each PR carries one plugin.
       ids: ${{ steps.pin.outputs.ids }}
       started: ${{ steps.pin.outputs.started }}
+      failed: ${{ steps.pin.outputs.failed }}
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
       - uses: runs-on/action@v2.7.1
@@ -77,16 +78,13 @@ jobs:
             cp plugins/featured.toml "$OUT/$id.toml"
             # A per-plugin failure must not fail the job: `publish` needs this one,
             # so a hard failure here would hold back every other plugin's pins.
-            # Naming the plugin keeps a repeating failure visible every run.
+            # That plugin's `publish` job fails instead.
             if ! "$BIN" --index "$OUT/$id.toml" --only "$id" --summary "$OUT/$id.md"; then
               echo "::error title=Featured pins::$id was not pinned; see the log above."
-              FAILED="$FAILED $id"
+              FAILED="$FAILED\"$id\","
             fi
           done <<< "$IDS"
-          # One unpinnable upstream release must not hold back the others' pins.
-          if [ -n "$FAILED" ]; then
-            echo "::warning title=Featured pins::Pinned every release that could be hashed; retried on the next run:$FAILED"
-          fi
+          echo "failed=[${FAILED%,}]" >> "$GITHUB_OUTPUT"
 
       # Only the per-plugin index copies and their summaries cross to the job
       # that publishes: no build workspace, and no state a dependency's build
@@ -322,3 +320,12 @@ jobs:
           gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" \
             --title "chore(plugins): pin featured plugin releases for $ID" \
             --body-file "$RUNNER_TEMP/body.md"
+
+      # Last, so the pins that did land are published first.
+      - name: Fail if a release could not be pinned
+        if: contains(fromJson(needs.pin.outputs.failed), matrix.id)
+        env:
+          ID: ${{ matrix.id }}
+        run: |
+          echo "::error title=Featured pins::$ID has releases that were not pinned; see the pin job's log. The next run retries them."
+          exit 1
