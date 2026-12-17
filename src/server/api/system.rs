@@ -4815,4 +4815,72 @@ mod tests {
         assert_eq!(body["error"], "not_found");
         assert!(!profiles.join("fresh").exists());
     }
+    #[cfg(unix)]
+    async fn browse(
+        state: &Arc<AppState>,
+        path: &std::path::Path,
+        limit: Option<usize>,
+        show_hidden: bool,
+    ) -> (StatusCode, serde_json::Value) {
+        let query = BrowseQuery {
+            path: path.to_string_lossy().into_owned(),
+            limit,
+            filter: None,
+            show_hidden,
+        };
+        let response = browse_filesystem(State(state.clone()), axum::extract::Query(query))
+            .await
+            .into_response();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn browse_filesystem_refuses_paths_that_resolve_outside_home() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (home, outside) = (root.join("home"), root.join("outside"));
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, home.join("escape")).unwrap();
+        let _home = crate::session::test_support::isolate_home(&home);
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        for path in [outside, home.join("escape")] {
+            let (status, body) = browse(&state, &path, None, false).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{}", path.display());
+            assert_eq!(body["message"], "Path is outside the home directory");
+        }
+        let (status, _) = browse(&state, &home, None, false).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn browse_filesystem_hides_dotdirs_and_caps_the_listing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        for name in [".hidden", "a", "b", "c"] {
+            std::fs::create_dir(home.join(name)).unwrap();
+        }
+        let _home = crate::session::test_support::isolate_home(&home);
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let names = |body: &serde_json::Value| -> Vec<String> {
+            let entries = body["entries"].as_array().unwrap();
+            entries
+                .iter()
+                .map(|e| e["name"].as_str().unwrap().into())
+                .collect()
+        };
+        let (_, body) = browse(&state, &home, None, false).await;
+        assert_eq!(names(&body), ["a", "b", "c"]);
+        let (_, body) = browse(&state, &home, None, true).await;
+        assert!(names(&body).contains(&".hidden".to_string()));
+        let (_, body) = browse(&state, &home, Some(2), false).await;
+        assert_eq!(names(&body), ["a", "b"]);
+        assert_eq!(body["has_more"], true);
+    }
 }
