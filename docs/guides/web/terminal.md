@@ -61,7 +61,8 @@ When the browser fails to reach a working terminal, the disconnect banner shows 
 | ---- | ----------------- | ----------------------------------------------------------------------------------------- | -------------------------- |
 | 1001 | `server shutdown` | Daemon is shutting down (SIGINT/SIGTERM).                                                 | Retry with normal backoff. |
 | 1013 | `tmux_not_ready`  | Pane did not become capturable within 2s. Usually a benign warm-up on first session open. | Retry with normal backoff. |
-| 4001 | `pty_dead`        | The live view was running but the pane permanently exited.                                | Show "Click retry" banner. |
+| 1013 | `capture_lost`    | An established live view lost its pane while the Session lives on (for example a rename moved the agent to another tmux name). | Redial with normal backoff. |
+| 4001 | `pty_dead`        | The pane is gone for good: it exited, its shell was killed, or the Session is Stopped with no tmux session.   | Show "Agent exited" or "Click retry". |
 
 ## Read-only mode
 
