@@ -26,6 +26,16 @@ use crate::tui::components::{
 use crate::tui::responsive;
 use crate::tui::styles::{has_min_contrast, Theme};
 
+const MAX_SUBAGENT_ROWS: usize = 5;
+
+/// The newest subagents to list (the roster is oldest first) and how many are left out.
+fn subagent_window(
+    subagents: &[crate::daemon::SubagentSummary],
+) -> (&[crate::daemon::SubagentSummary], usize) {
+    let hidden = subagents.len().saturating_sub(MAX_SUBAGENT_ROWS);
+    (&subagents[hidden..], hidden)
+}
+
 /// Derive a frame offset from a session's creation timestamp so that
 /// sessions started at different times show visually distinct spinner positions.
 fn session_offset(created_at: &Timestamp) -> usize {
@@ -1797,8 +1807,8 @@ impl HomeView {
         // trying to scroll to a shelf index. No list row ends up selected in
         // that case, because the real `self.cursor` never matches a list index.
         let list_cursor = self.cursor.min(list_len.saturating_sub(1));
-        let scroll = crate::tui::components::scroll::calculate_scroll(
-            list_len,
+        let scroll = crate::tui::components::scroll::calculate_weighted_scroll(
+            &self.list_row_heights(list_len),
             list_cursor,
             list_visible_height,
         );
@@ -1845,6 +1855,9 @@ impl HomeView {
                 line = line.style(Style::default().bg(bg));
             }
             lines.push(line);
+            if let Item::Session { id, depth } = item {
+                lines.extend(self.subagent_lines(id, *depth, theme, inner.width, pin_gutter));
+            }
         }
         if scroll.has_more_below {
             let remaining = list_len - scroll.scroll_offset - scroll.list_visible;
@@ -2060,6 +2073,69 @@ impl HomeView {
 
     /// One list row, with `attention` counted once for the frame.
     #[allow(clippy::too_many_arguments)]
+    /// Line count of each list row: a session row plus its display-only subagent lines.
+    pub(super) fn list_row_heights(&self, list_len: usize) -> Vec<usize> {
+        self.flat_items[..list_len]
+            .iter()
+            .map(|item| match item {
+                Item::Session { id, .. } => {
+                    1 + self.structured_subagents.get(id).map_or(0, |s| {
+                        let (shown, hidden) = subagent_window(s);
+                        shown.len() + usize::from(hidden > 0)
+                    })
+                }
+                _ => 1,
+            })
+            .collect()
+    }
+
+    /// The newest subagents under a session row, then "+N earlier". Display-only.
+    fn subagent_lines(
+        &self,
+        id: &str,
+        depth: usize,
+        theme: &Theme,
+        width: u16,
+        pin_gutter: bool,
+    ) -> Vec<Line<'static>> {
+        let Some(subagents) = self.structured_subagents.get(id) else {
+            return Vec::new();
+        };
+        let (shown, hidden) = subagent_window(subagents);
+        let prefix = format!(
+            "{}{}  ",
+            if pin_gutter { "  " } else { "" },
+            get_indent(depth)
+        );
+        let budget = (width as usize).saturating_sub(rendered_width(&prefix) + 2);
+        let style = Style::default().fg(theme.dimmed);
+        let mut lines: Vec<Line<'static>> = shown
+            .iter()
+            .map(|child| {
+                let glyph = match child.state.as_str() {
+                    "running" => "●",
+                    "requires_action" => "!",
+                    "idle" => "○",
+                    _ => "·",
+                };
+                Line::from(Span::styled(
+                    format!(
+                        "{prefix}{glyph} {}",
+                        truncate_to_width(&child.title, budget)
+                    ),
+                    style,
+                ))
+            })
+            .collect();
+        if hidden > 0 {
+            lines.push(Line::from(Span::styled(
+                format!("{prefix}+{hidden} earlier"),
+                style,
+            )));
+        }
+        lines
+    }
+
     fn render_list_line(
         &self,
         item: &Item,

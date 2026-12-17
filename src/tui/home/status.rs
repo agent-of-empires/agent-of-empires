@@ -910,6 +910,8 @@ impl HomeView {
                                     self.instances.keys().map(String::as_str).collect();
                                 self.structured_pending_approvals
                                     .retain(|id, _| ids.contains(id.as_str()));
+                                self.structured_subagents
+                                    .retain(|id, _| ids.contains(id.as_str()));
                                 // Every profile's rows, not just the shown ones: a draft
                                 // goes only with its row.
                                 let live: std::collections::HashSet<_> = snapshot
@@ -1046,6 +1048,17 @@ impl HomeView {
         } else if self.structured_pending_approvals.get(&row.id) != Some(&row.pending_approvals) {
             self.structured_pending_approvals
                 .insert(row.id.clone(), row.pending_approvals.clone());
+            changed = true;
+        }
+        if row.view != crate::session::View::Structured
+            || row.archived_at.is_some()
+            || row.trashed_at.is_some()
+            || row.subagents.is_empty()
+        {
+            changed |= self.structured_subagents.remove(&row.id).is_some();
+        } else if self.structured_subagents.get(&row.id) != Some(&row.subagents) {
+            self.structured_subagents
+                .insert(row.id.clone(), row.subagents.clone());
             changed = true;
         }
         changed
