@@ -33,7 +33,6 @@ jobs:
     outputs:
       # The publish matrix. One job per plugin, so each PR carries one plugin.
       ids: ${{ steps.pin.outputs.ids }}
-      started: ${{ steps.pin.outputs.started }}
       failed: ${{ steps.pin.outputs.failed }}
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
@@ -57,7 +56,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"
           OUT="$RUNNER_TEMP/pin"
           rm -rf "$OUT"
           mkdir -p "$OUT"
@@ -76,6 +74,7 @@ jobs:
             [ -n "$id" ] || continue
             # A per-plugin copy, so one PR's diff holds only that plugin's pins.
             cp plugins/featured.toml "$OUT/$id.toml"
+            date +%s > "$OUT/$id.time"
             # A per-plugin failure must not fail the job: `publish` needs this one,
             # so a hard failure here would hold back every other plugin's pins.
             # That plugin's `publish` job fails instead.
@@ -98,6 +97,7 @@ jobs:
           path: |
             ${{ runner.temp }}/pin/*.toml
             ${{ runner.temp }}/pin/*.md
+            ${{ runner.temp }}/pin/*.time
           if-no-files-found: error
           retention-days: 1
 
@@ -135,7 +135,6 @@ jobs:
           BRANCH: featured-pin/${{ matrix.id }}
           ID: ${{ matrix.id }}
           PIN: ${{ runner.temp }}/pin
-          STARTED: ${{ needs.pin.outputs.started }}
         run: |
           set -euo pipefail
           echo "superseded=false" >> "$GITHUB_OUTPUT"
@@ -144,7 +143,8 @@ jobs:
           git show FETCH_HEAD:plugins/featured.toml > "$RUNNER_TEMP/main.toml"
           : > "$RUNNER_TEMP/branch.toml"
           : > "$RUNNER_TEMP/base.toml"
-          BRANCH_TIME=0
+          READ="$(cat "$PIN/$ID.time")"
+          BRANCH_READ=0
           # The branch's base commit holds the pins it was cut with, so the pins
           # it gained are the ones it started without; a pin revoked on `main`
           # since then is also missing from the local snapshot, but it is not a
@@ -153,11 +153,14 @@ jobs:
           # An absent branch has no pin set to guard, but any other fetch failure
           # means the check did not happen, and publishing blind can drop a pin.
           if FETCH_ERROR="$(git fetch -q --depth=2 origin "$BRANCH" 2>&1)"; then
+            PINS="FETCH_HEAD"
             BASE="FETCH_HEAD^"
             if git rev-parse -q --verify "FETCH_HEAD^2" > /dev/null; then
+              PINS="FETCH_HEAD^"
               BASE="FETCH_HEAD^2"
             fi
-            BRANCH_TIME="$(git show -s --format=%ct FETCH_HEAD)"
+            # The author date of a pin commit is when its tags were read.
+            BRANCH_READ="$(git show -s --format=%at "$PINS")"
             git show "FETCH_HEAD:plugins/featured.toml" > "$RUNNER_TEMP/branch.toml" 2>/dev/null || :
             git show "$BASE:plugins/featured.toml" > "$RUNNER_TEMP/base.toml" 2>/dev/null || :
           elif [[ "$FETCH_ERROR" != *"couldn't find remote ref"* ]]; then
@@ -172,7 +175,7 @@ jobs:
           # this plugin alone: the branch was cut from an older `main`, so another
           # plugin's pins merged since then also differ from the local copy, and
           # a push for them would restart this PR's CI and dismiss its approval.
-          python3 - "$RUNNER_TEMP" "$PIN/$ID.toml" "$ID" "$((BRANCH_TIME > STARTED))" <<'PY'
+          python3 - "$RUNNER_TEMP" "$PIN/$ID.toml" "$ID" "$((BRANCH_READ > READ))" <<'PY'
           import os, sys
 
           try:
@@ -266,7 +269,7 @@ jobs:
               echo
               cat "$PIN/$ID.md"
             } > "$RUNNER_TEMP/message.txt"
-            git commit -F "$RUNNER_TEMP/message.txt"
+            git commit --date="@$(cat "$PIN/$ID.time") +0000" -F "$RUNNER_TEMP/message.txt"
             # The write credential rides this one push, not the checkout.
             git -c 'credential.helper=!f() { echo username=x-access-token; echo password=$TOKEN; }; f' \
               push --force origin "HEAD:$BRANCH"
