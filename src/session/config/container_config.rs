@@ -46,6 +46,8 @@ struct AgentConfigMount {
     tool_name: &'static str,
     host_rel: String,
     container_suffix: String,
+    /// The container env var naming this mount, held to `/root/<container_suffix>`.
+    config_dir_env_var: Option<String>,
     /// Only these regular configuration files may be refreshed from the host.
     copy_files: Vec<String>,
     seed_files: &'static [(&'static str, &'static str)],
@@ -65,6 +67,9 @@ struct AgentConfigMount {
     /// Known native state paths/globs relative to this mount, for resource alias checks.
     native_state_paths: Vec<String>,
     host_process_markers: Vec<String>,
+    /// Instruction files whose imports are seeded with them.
+    follow_imports_in: Vec<String>,
+    retains_native_resume: bool,
 }
 
 /// A row of [`BUILTIN_MOUNTS`], written as literals.
@@ -72,50 +77,192 @@ struct BuiltinMount {
     tool_name: &'static str,
     host_rel: &'static str,
     container_suffix: &'static str,
+    config_dir_env_var: Option<&'static str>,
     copy_files: &'static [&'static str],
     seed_files: &'static [(&'static str, &'static str)],
     copy_dirs: &'static [&'static str],
-    keychain_credential: Option<(&'static str, &'static str)>,
-    home_seed_files: &'static [(&'static str, &'static str)],
     preserve_files: &'static [&'static str],
-    shared_credential_files: &'static [&'static str],
-    login: Option<&'static AgentLogin>,
     credential_pairs: &'static [(&'static str, &'static str)],
     sqlite_seed_files: &'static [&'static str],
     native_state_paths: &'static [&'static str],
     host_process_markers: &'static [&'static str],
+    follow_imports_in: &'static [&'static str],
+    retains_native_resume: bool,
+}
+
+fn owned(list: &[impl AsRef<str>]) -> Vec<String> {
+    list.iter().map(|item| item.as_ref().to_owned()).collect()
 }
 
 impl From<&BuiltinMount> for AgentConfigMount {
     fn from(row: &BuiltinMount) -> Self {
-        let owned = |list: &[&str]| list.iter().map(|item| (*item).to_owned()).collect();
         Self {
             tool_name: row.tool_name,
             host_rel: row.host_rel.to_owned(),
             container_suffix: row.container_suffix.to_owned(),
+            config_dir_env_var: row.config_dir_env_var.map(str::to_owned),
             copy_files: owned(row.copy_files),
             seed_files: row.seed_files,
             copy_dirs: owned(row.copy_dirs),
-            keychain_credential: row.keychain_credential,
-            home_seed_files: row.home_seed_files.to_vec(),
+            keychain_credential: None,
+            home_seed_files: Vec::new(),
             preserve_files: owned(row.preserve_files),
-            shared_credential_files: row.shared_credential_files,
-            login: row.login,
+            shared_credential_files: &[],
+            login: None,
             credential_pairs: row.credential_pairs,
             sqlite_seed_files: row.sqlite_seed_files,
             native_state_paths: owned(row.native_state_paths),
             host_process_markers: owned(row.host_process_markers),
+            follow_imports_in: owned(row.follow_imports_in),
+            retains_native_resume: row.retains_native_resume,
         }
     }
 }
 
-static AGENT_CONFIG_MOUNTS: LazyLock<Vec<AgentConfigMount>> =
-    LazyLock::new(|| BUILTIN_MOUNTS.iter().map(AgentConfigMount::from).collect());
+/// A declared row; credentials come only from [`CREDENTIAL_RESIDUE`].
+fn declared_mount(
+    tool_name: &'static str,
+    row: &aoe_plugin_api::agent_integration::AgentSandboxMount,
+) -> AgentConfigMount {
+    use aoe_plugin_api::agent_integration::HomeSeed;
+    AgentConfigMount {
+        tool_name,
+        host_rel: row.host_dir.clone(),
+        container_suffix: row.container_dir.clone(),
+        config_dir_env_var: row.config_dir_env_var.clone(),
+        copy_files: row.copy_files.clone(),
+        seed_files: &[],
+        copy_dirs: row.copy_dirs.clone(),
+        keychain_credential: None,
+        home_seed_files: row
+            .home_seed_files
+            .iter()
+            .map(|file| {
+                let content = match file.seed {
+                    HomeSeed::ClaudeOnboarding => claude::ONBOARDING_SEED,
+                    HomeSeed::GithubCredentialGitconfig => SANDBOX_GITCONFIG_SEED,
+                };
+                (file.seed.file_name(), content)
+            })
+            .collect(),
+        preserve_files: row.preserve_files.clone(),
+        shared_credential_files: &[],
+        login: None,
+        credential_pairs: &[],
+        sqlite_seed_files: &[],
+        native_state_paths: row.native_state.clone(),
+        host_process_markers: row.host_process_markers.clone(),
+        follow_imports_in: row.follow_imports_in.clone(),
+        retains_native_resume: row.retains_native_resume,
+    }
+}
 
-/// The sole source-copy registry, in table order. Unknown root files never
-/// gain copy authority.
+/// Credentials a declaration cannot carry (#5317), merged onto their tool's rows.
+struct CredentialResidue {
+    tool_name: &'static str,
+    /// Keychain credentials seed the existing shared OAuth-token mount.
+    keychain_credential: Option<(&'static str, &'static str)>,
+    shared_credential_files: &'static [&'static str],
+    login: Option<&'static AgentLogin>,
+}
+
+const CREDENTIAL_RESIDUE: &[CredentialResidue] = &[CredentialResidue {
+    tool_name: "claude",
+    keychain_credential: Some(("Claude Code-credentials", ".credentials.json")),
+    shared_credential_files: &[".credentials.json"],
+    login: Some(&claude::LOGIN),
+}];
+
+static AGENT_CONFIG_MOUNTS: LazyLock<Vec<AgentConfigMount>> = LazyLock::new(|| {
+    let mut rows: Vec<AgentConfigMount> = crate::plugin::bundled_agents::sandbox_mounts()
+        .map(|(tool, row)| declared_mount(tool, row))
+        .chain(BUILTIN_MOUNTS.iter().map(AgentConfigMount::from))
+        .collect();
+    for row in &mut rows {
+        if let Some(residue) = CREDENTIAL_RESIDUE
+            .iter()
+            .find(|residue| residue.tool_name == row.tool_name)
+        {
+            row.keychain_credential = residue.keychain_credential;
+            row.shared_credential_files = residue.shared_credential_files;
+            row.login = residue.login;
+        }
+    }
+    rows
+});
+
+/// The sole source-copy registry, in table order: the bundled fallbacks'
+/// declared rows, then [`BUILTIN_MOUNTS`]. Unknown root files never gain copy
+/// authority. Store roots and content roles resolve here, never from a plugin.
 fn agent_config_mounts() -> &'static [AgentConfigMount] {
     &AGENT_CONFIG_MOUNTS
+}
+
+/// The rows a launch seeds: [`agent_config_mounts`], with the rows `declared`
+/// lists in place of its tool's when it takes over a bundled fallback. Each
+/// row must keep a fallback row's directories, so stores never move; a
+/// declaration that does not is ignored.
+fn launch_config_mounts(
+    declared: Option<&aoe_plugin_api::agent_integration::AgentIntegrationContribution>,
+) -> std::borrow::Cow<'static, [AgentConfigMount]> {
+    let rows = agent_config_mounts();
+    let Some(entry) = declared.filter(|entry| {
+        !entry.sandbox_mounts.is_empty() && crate::plugin::bundled_agents::contains(&entry.tool)
+    }) else {
+        return rows.into();
+    };
+    let plain = |path: &String| {
+        Path::new(path)
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+    };
+    let mut declared_rows = Vec::new();
+    for row in &entry.sandbox_mounts {
+        let pinned = rows.iter().find(|pinned| {
+            pinned.tool_name == entry.tool
+                && pinned.host_rel == row.host_dir
+                && pinned.container_suffix == row.container_dir
+        });
+        let lists = [
+            &row.copy_files,
+            &row.copy_dirs,
+            &row.preserve_files,
+            &row.native_state,
+            &row.host_process_markers,
+            &row.follow_imports_in,
+        ];
+        let Some(pinned) = pinned.filter(|_| lists.iter().all(|list| list.iter().all(plain)))
+        else {
+            tracing::warn!(target: "plugin.agents", tool = %entry.tool, host_dir = %row.host_dir,
+                "a takeover's sandbox mount must keep a fallback row's directories and plain relative paths; ignoring its sandbox_mounts");
+            return rows.into();
+        };
+        let mut mount = declared_mount(pinned.tool_name, row);
+        // Fallback markers stay skipped, so a takeover only widens the fence.
+        for marker in &pinned.host_process_markers {
+            if !mount.host_process_markers.contains(marker) {
+                mount.host_process_markers.push(marker.clone());
+            }
+        }
+        declared_rows.push(AgentConfigMount {
+            keychain_credential: pinned.keychain_credential,
+            shared_credential_files: pinned.shared_credential_files,
+            login: pinned.login,
+            seed_files: pinned.seed_files,
+            credential_pairs: pinned.credential_pairs,
+            sqlite_seed_files: pinned.sqlite_seed_files,
+            ..mount
+        });
+    }
+    let mut merged = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row.tool_name != entry.tool {
+            merged.push(row.clone());
+        } else if !declared_rows.is_empty() {
+            merged.append(&mut declared_rows);
+        }
+    }
+    merged.into()
 }
 
 /// MCP servers reach sandboxed agents only through ACP forwarding, so Claude's host
@@ -123,85 +270,46 @@ fn agent_config_mounts() -> &'static [AgentConfigMount] {
 /// still copied verbatim, a known gap.
 const BUILTIN_MOUNTS: &[BuiltinMount] = &[
     BuiltinMount {
-        tool_name: "claude",
-        host_rel: ".claude",
-        container_suffix: ".claude",
-        copy_files: &["settings.json", "CLAUDE.md", "keybindings.json"],
-        seed_files: &[],
-        copy_dirs: &["plugins", "skills", "hooks", "agents", "commands"],
-        // Keychain credentials seed the existing shared OAuth-token mount.
-        keychain_credential: Some(("Claude Code-credentials", ".credentials.json")),
-        // Onboarding is home-level. IS_SANDBOX makes Claude use the separately
-        // mounted gitconfig; its helper forwards GH_TOKEN only for github.com get.
-        home_seed_files: &[
-            (".claude.json", claude::ONBOARDING_SEED),
-            (".sandbox-gitconfig", SANDBOX_GITCONFIG_SEED),
-        ],
-        preserve_files: &["settings.json"],
-        shared_credential_files: &[".credentials.json"],
-        login: Some(&claude::LOGIN),
-        credential_pairs: &[],
-        sqlite_seed_files: &[],
-        native_state_paths: &[
-            "projects",
-            "history.jsonl",
-            "file-history",
-            "session-env",
-            "todos",
-            "debug",
-            "statsig",
-            "paste-cache",
-            "shell-snapshots",
-            "tasks",
-        ],
-        host_process_markers: &[".in_use", ".last_inuse_sweep"],
-    },
-    BuiltinMount {
         tool_name: "opencode",
         host_rel: ".local/share/opencode",
         container_suffix: ".local/share/opencode",
+        config_dir_env_var: None,
         copy_files: &["auth.json", "mcp-auth.json"],
         seed_files: &[],
         copy_dirs: &[],
-        keychain_credential: None,
-        home_seed_files: &[],
         preserve_files: &[],
-        shared_credential_files: &[],
-        login: None,
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: &["opencode.db*", "storage", "log", "snapshot"],
         host_process_markers: &[],
+        follow_imports_in: &[],
+        retains_native_resume: true,
     },
     BuiltinMount {
         tool_name: "opencode",
         host_rel: ".config/opencode",
         container_suffix: ".config/opencode",
+        config_dir_env_var: None,
         copy_files: &["opencode.json", "opencode.jsonc", "config.json"],
         seed_files: &[],
         copy_dirs: &[],
-        keychain_credential: None,
-        home_seed_files: &[],
         preserve_files: &[],
-        shared_credential_files: &[],
-        login: None,
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: &[],
         host_process_markers: &[],
+        follow_imports_in: &[],
+        retains_native_resume: false,
     },
     BuiltinMount {
         tool_name: "codex",
         host_rel: ".codex",
         container_suffix: ".codex",
+        config_dir_env_var: None,
         copy_files: &["config.toml", "auth.json", "hooks.json", "AGENTS.md"],
         seed_files: &[],
         copy_dirs: &[],
-        keychain_credential: None,
-        home_seed_files: &[],
         preserve_files: &[],
-        shared_credential_files: &[],
-        login: None,
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: &[
@@ -216,11 +324,14 @@ const BUILTIN_MOUNTS: &[BuiltinMount] = &[
             "tmp",
         ],
         host_process_markers: &[],
+        follow_imports_in: &[],
+        retains_native_resume: true,
     },
     BuiltinMount {
         tool_name: "gemini",
         host_rel: ".gemini",
         container_suffix: ".gemini",
+        config_dir_env_var: None,
         copy_files: &[
             "settings.json",
             "oauth_creds.json",
@@ -232,37 +343,35 @@ const BUILTIN_MOUNTS: &[BuiltinMount] = &[
         ],
         seed_files: &[],
         copy_dirs: &[],
-        keychain_credential: None,
-        home_seed_files: &[],
         preserve_files: &[],
-        shared_credential_files: &[],
-        login: None,
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: &["tmp", "history", "sessions", "cache"],
         host_process_markers: &[],
+        follow_imports_in: &[],
+        retains_native_resume: false,
     },
     BuiltinMount {
         tool_name: "vibe",
         host_rel: ".vibe",
         container_suffix: ".vibe",
+        config_dir_env_var: None,
         copy_files: &["config.toml", ".env", "hooks.toml", "AGENTS.md"],
         seed_files: &[],
         copy_dirs: &[],
-        keychain_credential: None,
-        home_seed_files: &[],
         preserve_files: &[],
-        shared_credential_files: &[],
-        login: None,
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: &["logs", "sessions", "history"],
         host_process_markers: &[],
+        follow_imports_in: &[],
+        retains_native_resume: false,
     },
     BuiltinMount {
         tool_name: "cursor",
         host_rel: ".cursor",
         container_suffix: ".cursor",
+        config_dir_env_var: Some("CURSOR_CONFIG_DIR"),
         copy_files: &[
             "cli-config.json",
             "auth.json",
@@ -272,20 +381,19 @@ const BUILTIN_MOUNTS: &[BuiltinMount] = &[
         ],
         seed_files: &[],
         copy_dirs: &[],
-        keychain_credential: None,
-        home_seed_files: &[],
         preserve_files: &[],
-        shared_credential_files: &[],
-        login: None,
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: &["chats", "projects", "agent-transcripts", "store.db*"],
         host_process_markers: &[],
+        follow_imports_in: &[],
+        retains_native_resume: false,
     },
     BuiltinMount {
         tool_name: "copilot",
         host_rel: ".copilot",
         container_suffix: ".copilot",
+        config_dir_env_var: None,
         copy_files: &[
             "config.json",
             "config",
@@ -295,20 +403,19 @@ const BUILTIN_MOUNTS: &[BuiltinMount] = &[
         ],
         seed_files: &[],
         copy_dirs: &[],
-        keychain_credential: None,
-        home_seed_files: &[],
         preserve_files: &[],
-        shared_credential_files: &[],
-        login: None,
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: &["session-state", "sessions", "history.jsonl", "logs"],
         host_process_markers: &[],
+        follow_imports_in: &[],
+        retains_native_resume: false,
     },
     BuiltinMount {
         tool_name: "pi",
         host_rel: ".pi",
         container_suffix: ".pi",
+        config_dir_env_var: None,
         copy_files: &[
             "agent/auth.json",
             "agent/models.json",
@@ -331,20 +438,19 @@ const BUILTIN_MOUNTS: &[BuiltinMount] = &[
             "agent/npm",
             "agent/git",
         ],
-        keychain_credential: None,
-        home_seed_files: &[],
         preserve_files: &[],
-        shared_credential_files: &[],
-        login: None,
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: &["agent/sessions", "agent/pi-debug.log", "agent/tmp"],
         host_process_markers: &[],
+        follow_imports_in: &[],
+        retains_native_resume: false,
     },
     BuiltinMount {
         tool_name: "omp",
         host_rel: ".omp",
         container_suffix: ".omp",
+        config_dir_env_var: None,
         copy_files: &[
             ".env",
             "auth-broker.token",
@@ -401,11 +507,7 @@ const BUILTIN_MOUNTS: &[BuiltinMount] = &[
             "agent/themes",
             "agent/agents",
         ],
-        keychain_credential: None,
-        home_seed_files: &[],
         preserve_files: &[],
-        shared_credential_files: &[],
-        login: None,
         credential_pairs: &[],
         sqlite_seed_files: &["agent/agent.db"],
         native_state_paths: &[
@@ -419,11 +521,14 @@ const BUILTIN_MOUNTS: &[BuiltinMount] = &[
             "agent/crashes",
         ],
         host_process_markers: &[],
+        follow_imports_in: &["agent/AGENTS.md", "agent/WATCHDOG.md"],
+        retains_native_resume: false,
     },
     BuiltinMount {
         tool_name: "hermes",
         host_rel: ".hermes",
         container_suffix: ".hermes",
+        config_dir_env_var: None,
         copy_files: &[
             "config.yaml",
             ".env",
@@ -433,11 +538,7 @@ const BUILTIN_MOUNTS: &[BuiltinMount] = &[
         ],
         seed_files: &[],
         copy_dirs: &[],
-        keychain_credential: None,
-        home_seed_files: &[],
         preserve_files: &["shell-hooks-allowlist.json"],
-        shared_credential_files: &[],
-        login: None,
         credential_pairs: &[],
         sqlite_seed_files: &[],
         // Hermes native state is declared by its own rule catalogue
@@ -445,11 +546,14 @@ const BUILTIN_MOUNTS: &[BuiltinMount] = &[
         // before this list is ever read.
         native_state_paths: &[],
         host_process_markers: &[],
+        follow_imports_in: &[],
+        retains_native_resume: false,
     },
     BuiltinMount {
         tool_name: "droid",
         host_rel: ".factory",
         container_suffix: ".factory",
+        config_dir_env_var: None,
         copy_files: &[
             "settings.json",
             "settings.local.json",
@@ -459,11 +563,7 @@ const BUILTIN_MOUNTS: &[BuiltinMount] = &[
         ],
         seed_files: &[],
         copy_dirs: &[],
-        keychain_credential: None,
-        home_seed_files: &[],
         preserve_files: &[],
-        shared_credential_files: &[],
-        login: None,
         credential_pairs: &[
             ("auth.v2.file", "auth.v2.key"),
             ("mcp-oauth.v2.file", "mcp-oauth.v2.key"),
@@ -471,28 +571,30 @@ const BUILTIN_MOUNTS: &[BuiltinMount] = &[
         sqlite_seed_files: &[],
         native_state_paths: &["sessions", "history.json", "logs", "cache"],
         host_process_markers: &[],
+        follow_imports_in: &[],
+        retains_native_resume: false,
     },
     BuiltinMount {
         tool_name: "kiro",
         host_rel: ".kiro",
         container_suffix: ".kiro",
+        config_dir_env_var: None,
         copy_files: &[],
         seed_files: &[],
         copy_dirs: &["agents", "steering", "prompts", "settings"],
-        keychain_credential: None,
-        home_seed_files: &[],
         preserve_files: &[],
-        shared_credential_files: &[],
-        login: None,
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: &["sessions", "logs", "cache"],
         host_process_markers: &[],
+        follow_imports_in: &[],
+        retains_native_resume: false,
     },
     BuiltinMount {
         tool_name: "qwen",
         host_rel: ".qwen",
         container_suffix: ".qwen",
+        config_dir_env_var: None,
         copy_files: &[
             "settings.json",
             "oauth_creds.json",
@@ -502,20 +604,19 @@ const BUILTIN_MOUNTS: &[BuiltinMount] = &[
         ],
         seed_files: &[],
         copy_dirs: &[],
-        keychain_credential: None,
-        home_seed_files: &[],
         preserve_files: &[],
-        shared_credential_files: &[],
-        login: None,
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: &["sessions", "tmp", "cache", "history"],
         host_process_markers: &[],
+        follow_imports_in: &[],
+        retains_native_resume: false,
     },
     BuiltinMount {
         tool_name: "antigravity",
         host_rel: ".gemini/antigravity-cli",
         container_suffix: ".gemini/antigravity-cli",
+        config_dir_env_var: None,
         copy_files: &[
             "antigravity-oauth-token",
             "settings.json",
@@ -527,11 +628,7 @@ const BUILTIN_MOUNTS: &[BuiltinMount] = &[
         ],
         seed_files: &[],
         copy_dirs: &["plugins"],
-        keychain_credential: None,
-        home_seed_files: &[],
         preserve_files: &["antigravity-oauth-token"],
-        shared_credential_files: &[],
-        login: None,
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: &[
@@ -547,40 +644,40 @@ const BUILTIN_MOUNTS: &[BuiltinMount] = &[
             "logs",
         ],
         host_process_markers: &[],
+        follow_imports_in: &[],
+        retains_native_resume: false,
     },
     BuiltinMount {
         tool_name: "kimi",
         host_rel: ".kimi-code",
         container_suffix: ".kimi-code",
+        config_dir_env_var: None,
         copy_files: &["config.toml"],
         seed_files: &[],
         copy_dirs: &["skills"],
-        keychain_credential: None,
-        home_seed_files: &[],
         preserve_files: &[],
-        shared_credential_files: &[],
-        login: None,
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: &["sessions", "session_index.jsonl", "logs", "cache", "agents"],
         host_process_markers: &[],
+        follow_imports_in: &[],
+        retains_native_resume: false,
     },
     BuiltinMount {
         tool_name: "prime-agent",
         host_rel: ".prime/agent",
         container_suffix: ".prime/agent",
+        config_dir_env_var: Some("PRIME_AGENT_CODING_AGENT_DIR"),
         copy_files: &["auth.json", "settings.json", "models.json", "AGENTS.md"],
         seed_files: &[],
         copy_dirs: &["skills"],
-        keychain_credential: None,
-        home_seed_files: &[],
         preserve_files: &[],
-        shared_credential_files: &[],
-        login: None,
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: &["sessions", "kernel-venv"],
         host_process_markers: &[],
+        follow_imports_in: &[],
+        retains_native_resume: false,
     },
 ];
 
@@ -1267,7 +1364,9 @@ fn carried_state(mount: &AgentConfigMount) -> &'static [&'static str] {
 
 /// Only these carried formats retain an established native resume path.
 pub(crate) fn agent_retains_native_resume(agent: &str) -> bool {
-    matches!(agent, "claude" | "opencode" | "codex")
+    agent_config_mounts()
+        .iter()
+        .any(|mount| mount.tool_name == agent && mount.retains_native_resume)
 }
 
 pub(crate) fn retry_source_change<T>(seed: impl FnMut() -> Result<T>) -> Result<T> {
@@ -1467,9 +1566,9 @@ pub(crate) fn sandbox_config_mount(
     session_config: &super::SessionConfig,
 ) -> Option<(PathBuf, Vec<String>, Vec<String>)> {
     let agent = resolve_active_agent(tool, None, session_config)?;
-    let mount = agent_config_mounts()
-        .iter()
-        .find(|mount| mount.tool_name == agent.name)?;
+    let plugin_agent = declared_sandbox_agent(tool, None, session_config);
+    let mounts = launch_config_mounts(plugin_agent.as_ref().map(|agent| agent.contribution()));
+    let mount = mounts.iter().find(|mount| mount.tool_name == agent.name)?;
     let home = dirs::home_dir()?;
     let host_root = session_config
         .agent_config_dir_for(tool, &home)
@@ -2303,10 +2402,9 @@ pub(crate) fn refresh_agent_configs_for_instance<'a>(
     };
     let declared = profile_config.session.agent_config_dir_for(tool, &home);
     let fold = fold.under(profile_config.sandbox.shared_credential);
-    for mount in agent_config_mounts()
-        .iter()
-        .filter(|mount| mount.tool_name == agent.name)
-    {
+    let plugin_agent = declared_sandbox_agent(tool, command, &profile_config.session);
+    let mounts = launch_config_mounts(plugin_agent.as_ref().map(|agent| agent.contribution()));
+    for mount in mounts.iter().filter(|mount| mount.tool_name == agent.name) {
         let result = match declared.as_ref() {
             Some(directory) => prepare_sandbox_dir_from(
                 mount,
@@ -3310,10 +3408,9 @@ fn validate_managed_container_environment(
     require_path("HOME", container_home)?;
     if let Some(agent) = active_agent {
         for &(key, expected) in agent.container_env.iter().filter(|(key, _)| {
-            matches!(
-                *key,
-                "CLAUDE_CONFIG_DIR" | "CURSOR_CONFIG_DIR" | "PRIME_AGENT_CODING_AGENT_DIR"
-            )
+            agent_config_mounts()
+                .iter()
+                .any(|mount| mount.config_dir_env_var.as_deref() == Some(*key))
         }) {
             require_path(key, expected)?;
         }
@@ -3557,7 +3654,7 @@ pub(crate) fn build_container_config(
     // Bind only the resolved agent's config, including declared custom roots.
     let declared_config_dir =
         profile_session_config.agent_config_dir_for(agent_selection.tool, &home);
-    // Agent definitions are in BUILTIN_MOUNTS. Add new agents there.
+    let mounts = launch_config_mounts(plugin_agent.as_ref().map(|agent| agent.contribution()));
     let mut active_sandbox_config: Option<(&AgentConfigMount, PathBuf)> = None;
     let auto_propagate = launch_config.global.skills.auto_propagate;
     let mut shared_credential_mounts = Vec::new();
@@ -3585,10 +3682,7 @@ pub(crate) fn build_container_config(
     let credential_fold = agent_selection
         .credential_fold
         .under(profile_config.sandbox.shared_credential);
-    for mount in agent_config_mounts()
-        .iter()
-        .filter(|m| m.tool_name == config_tool)
-    {
+    for mount in mounts.iter().filter(|m| m.tool_name == config_tool) {
         let container_path = agent_config_container_path(mount, CONTAINER_HOME, &environment);
 
         let sandbox_dir = match declared_config_dir.as_ref() {
@@ -7462,6 +7556,152 @@ sandbox = "pane_scoped"
             "the mount must be named for the provider: {:?}",
             config.environment
         );
+    }
+
+    /// The Claude row the bundled fallback declares is the row the table held,
+    /// so sandbox-v2 stores and what they seed stay as they were.
+    #[test]
+    fn the_declared_claude_row_keeps_the_former_table_values() {
+        let rows = agent_config_mounts();
+        assert_eq!(rows[0].tool_name, "claude", "Claude stays first");
+        assert_eq!(rows.iter().filter(|m| m.tool_name == "claude").count(), 1);
+        let m = &rows[0];
+        assert_eq!(
+            (m.host_rel.as_str(), m.container_suffix.as_str()),
+            (".claude", ".claude")
+        );
+        assert_eq!(m.config_dir_env_var.as_deref(), Some("CLAUDE_CONFIG_DIR"));
+        assert_eq!(
+            m.copy_files,
+            ["settings.json", "CLAUDE.md", "keybindings.json"]
+        );
+        assert_eq!(
+            m.copy_dirs,
+            ["plugins", "skills", "hooks", "agents", "commands"]
+        );
+        assert_eq!(m.preserve_files, ["settings.json"]);
+        assert_eq!(
+            m.native_state_paths,
+            [
+                "projects",
+                "history.jsonl",
+                "file-history",
+                "session-env",
+                "todos",
+                "debug",
+                "statsig",
+                "paste-cache",
+                "shell-snapshots",
+                "tasks"
+            ]
+        );
+        assert_eq!(m.host_process_markers, [".in_use", ".last_inuse_sweep"]);
+        assert_eq!(m.follow_imports_in, ["CLAUDE.md"]);
+        assert!(m.retains_native_resume);
+        assert_eq!(
+            m.home_seed_files,
+            [
+                (".claude.json", claude::ONBOARDING_SEED),
+                (".sandbox-gitconfig", SANDBOX_GITCONFIG_SEED)
+            ]
+        );
+        assert_eq!(
+            m.keychain_credential,
+            Some(("Claude Code-credentials", ".credentials.json"))
+        );
+        assert_eq!(m.shared_credential_files, [".credentials.json"]);
+        assert!(m
+            .login
+            .is_some_and(|login| std::ptr::eq(login, &claude::LOGIN)));
+        assert!(m.seed_files.is_empty() && m.credential_pairs.is_empty());
+        assert!(m.sqlite_seed_files.is_empty());
+    }
+
+    fn claude_takeover(api: u32, host_dir: &str, extra: &str) -> String {
+        format!(
+            "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\n\
+             api_version = {api}\n{extra}[[agent_integrations]]\ntool = \"claude\"\n\
+             command = \"claude-next\"\n{}[agent_integrations.launch]\n\
+             oneshot_flag = \"-p\"\n[[agent_integrations.sandbox_mounts]]\n\
+             host_dir = \"{host_dir}\"\ncontainer_dir = \".claude\"\n\
+             copy_files = [\"settings.json\"]\n",
+            if extra.is_empty() {
+                ""
+            } else {
+                "provider_versions = [\">=0.1.0\"]\n"
+            }
+        )
+    }
+
+    /// A takeover's rows replace the fallback's only on the fallback's own
+    /// directories, and keep the credentials core owns.
+    #[test]
+    fn a_takeover_row_replaces_the_fallback_only_on_its_directories() {
+        for (host_dir, replaced) in [(".claude", true), (".claude-next", false)] {
+            let manifest =
+                aoe_plugin_api::PluginManifest::from_toml_str(&claude_takeover(53, host_dir, ""))
+                    .unwrap();
+            let mounts = launch_config_mounts(manifest.agent_integrations.first());
+            let claude: Vec<_> = mounts.iter().filter(|m| m.tool_name == "claude").collect();
+            assert_eq!(claude.len(), 1);
+            assert_eq!(claude[0].host_rel, ".claude");
+            assert_eq!(claude[0].copy_files.len() == 1, replaced, "{host_dir}");
+            assert!(claude[0].login.is_some(), "{host_dir}");
+            assert_eq!(mounts.len(), agent_config_mounts().len());
+        }
+    }
+
+    /// A takeover that declares its Claude mount gets it at the native path,
+    /// beside the hook directory its provider reports into (#6060).
+    #[test]
+    #[serial_test::serial]
+    fn a_claude_takeover_mounts_its_declared_row_and_its_hook_directory() {
+        let (_hg, _base_path, hook_tmp) = BaseGuard::ready();
+        let temporary = TempDir::new().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temporary.path());
+        let home = TempDir::new().unwrap();
+        let _home = crate::session::test_support::isolate_home(home.path());
+        let capability = "capabilities = [\"session.integration\"]\n";
+        crate::session::test_support::install_agent_plugin(
+            "aoe.claude",
+            &claude_takeover(53, ".claude", capability),
+        );
+        let project = TempDir::new().unwrap();
+        git2::Repository::init(project.path()).unwrap();
+        let id = "claude-takeover-mount";
+        let config = build_container_config(
+            project.path().to_str().unwrap(),
+            &SandboxInfo {
+                provider: None,
+                enabled: true,
+                container_id: None,
+                image: "test:latest".to_string(),
+                container_name: "test-container".to_string(),
+                extra_env: None,
+                custom_instruction: None,
+                before_start_env: Vec::new(),
+                before_start_hook_env: Vec::new(),
+                container_workdir: None,
+                workspace_root_identity: None,
+            },
+            ContainerAgentSelection::new("claude", Some("claude-next")),
+            SandboxYolo::default(),
+            id,
+            None,
+            "",
+        )
+        .unwrap();
+        let store = sandbox_dir_for(&agent_config_mounts()[0], home.path(), Some(id)).unwrap();
+        let mounted = |host: &Path, target: &str| {
+            config.volumes.iter().any(|volume| {
+                fs::canonicalize(&volume.host_path).ok() == fs::canonicalize(host).ok()
+                    && volume.container_path == target
+            })
+        };
+        assert!(mounted(&store, "/root/.claude"), "{:?}", config.volumes);
+        let hooks = format!("{}/{id}", crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER);
+        assert!(mounted(&hook_tmp.path().join("aoe-hooks").join(id), &hooks));
     }
 
     /// A stored command keeps the execution and store owner its tool's own
