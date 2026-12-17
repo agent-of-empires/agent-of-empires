@@ -2624,10 +2624,11 @@ mod tests {
         );
         worker.send(TmuxKey::Literal("STALE-WORKER".into()));
         wait_until(
-            "worker leaves live mode",
+            "worker reports the lost pane",
             std::time::Duration::from_secs(5),
-            || worker.lock_lost(),
+            || worker.pane_lost(),
         );
+        assert!(!worker.lock_lost());
         dispatch_input(
             &session,
             &TmuxAction::Literal("FRESH".into()),
