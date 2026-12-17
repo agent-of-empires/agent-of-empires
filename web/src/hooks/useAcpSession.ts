@@ -273,16 +273,20 @@ function forgetSettledOrder(sessionId: string, order: QueueAdmissionOrder): void
   if (!order.clear && !order.pending.size) queueAdmissionOrder.delete(sessionId);
 }
 
-function orderQueueAdmission(sessionId: string, task: (promptId: string) => Promise<void>): Promise<void> {
+const CLEAR_UNCONFIRMED_MESSAGE = "Clear is unconfirmed. Your message was not sent.";
+
+/** Resolves true when the task ran, false when an unconfirmed Clear refused it. */
+function orderQueueAdmission(sessionId: string, task: (promptId: string) => Promise<void>): Promise<boolean> {
   const order = admissionOrder(sessionId);
   const promptId = newRandomId();
   const clear = order.clear;
   const run = clear
-    ? clear.allowAdmission.then((allow) => {
-        if (allow) return task(promptId);
-        reportError("Clear is unconfirmed. Your message was not sent.");
+    ? clear.allowAdmission.then(async (allow) => {
+        if (!allow) return false;
+        await task(promptId);
+        return true;
       })
-    : task(promptId);
+    : task(promptId).then(() => true);
   order.pending.add(promptId);
   const settle = () => {
     if (order.pending.delete(promptId)) forgetSettledOrder(sessionId, order);
@@ -304,7 +308,7 @@ function orderPromptSend(
   text: string,
   attachments: PromptAttachmentInput[] | undefined,
   send: (id: string, text: string, afterEarlier: boolean) => Promise<void>,
-): Promise<void> {
+): Promise<boolean> {
   const order = admissionOrder(sessionId);
   const earlier = order.lastSend;
   let mustWait = earlier !== undefined;
@@ -917,7 +921,7 @@ export function useAcpSession(
       }
       // Set by the callback below, so a send that never reaches it stays refused.
       let outcome: PromptSendOutcome = { kind: "refused", message: null };
-      await orderPromptSend(sessionId, text, attachments, async (promptId, sent, afterEarlier) => {
+      const admitted = await orderPromptSend(sessionId, text, attachments, async (promptId, sent, afterEarlier) => {
         // The reconciler skips snoozed sessions, so wake them before sending.
         if (snoozedUntilRef.current && !(await setSessionSnooze(sessionId, null))) {
           const message = "Could not wake this session. Please retry, or unsnooze from the sidebar.";
@@ -987,6 +991,16 @@ export function useAcpSession(
         }
         outcome = { kind: "accepted", promptId, queued: false };
       });
+      if (!admitted) {
+        return {
+          kind: "unsent",
+          text,
+          attachments,
+          rowId: null,
+          message: CLEAR_UNCONFIRMED_MESSAGE,
+          reason: "Clear is unconfirmed",
+        };
+      }
       return outcome;
     },
     [sessionId, archivedAtRef, snoozedUntilRef, dispatchPromptNow],
@@ -1219,7 +1233,7 @@ export function useAcpSession(
       if (prompt.attachments?.some((a) => !a.dataB64)) return;
       // The daemon consumes the row once it accepts the send, so the drain can't also deliver it
       // and a plugin-sent row keeps the sender it stored.
-      await orderQueueAdmission(sid, async () => {
+      const admitted = await orderQueueAdmission(sid, async () => {
         dispatch({ kind: "dequeue_prompt", id: prompt.id });
         const result = await dispatchPromptNow(prompt.id, prompt.text, prompt.attachments, prompt.id);
         // The daemon keeps the row until it accepts the send.
@@ -1236,6 +1250,7 @@ export function useAcpSession(
           showServerQueued(sid, prompt.id, prompt.text, prompt.attachments);
         }
       });
+      if (!admitted) reportError(CLEAR_UNCONFIRMED_MESSAGE);
     },
     [sessionIdRef, state.turnActive, steerable, cancelPrompt, dispatchPromptNow],
   );

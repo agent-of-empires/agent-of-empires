@@ -1815,8 +1815,12 @@ describe("server queue", () => {
     hook.unmount();
     const reopened = await openSession(id);
     expect(reopened.result.current.queueClearState).toBe("resumable");
-    await reopened.result.current.sendPrompt("/compact");
-    expect(reportError).toHaveBeenCalledWith("Clear is unconfirmed. Your message was not sent.");
+    await expect(reopened.result.current.sendPrompt("/compact")).resolves.toMatchObject({
+      kind: "unsent",
+      text: "/compact",
+      rowId: null,
+      message: "Clear is unconfirmed. Your message was not sent.",
+    });
 
     serverQueue.clear();
     serverQueue.set("current", row("current", "current server row"));
