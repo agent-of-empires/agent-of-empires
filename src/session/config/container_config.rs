@@ -211,9 +211,10 @@ fn declares_bundled_mounts(entry: &Declaration) -> bool {
 fn pinned_declared_rows(entry: &Declaration) -> Option<Vec<AgentConfigMount>> {
     let rows = agent_config_mounts();
     let plain = |path: &String| {
-        Path::new(path)
-            .components()
-            .all(|part| matches!(part, std::path::Component::Normal(_)))
+        path.is_ascii()
+            && Path::new(path)
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
     };
     let mut declared_rows = Vec::new();
     for row in &entry.sandbox_mounts {
@@ -297,7 +298,7 @@ fn launch_config_mounts(
     };
     let Some(mut declared_rows) = pinned_declared_rows(entry) else {
         tracing::warn!(target: "plugin.agents", tool = %entry.tool,
-            "a takeover's sandbox mount must keep a fallback row's directories, use plain relative paths and not name a credential or home seed file; ignoring its sandbox_mounts");
+            "a takeover's sandbox mount must keep a fallback row's directories, use plain ASCII relative paths and not name a credential or home seed file; ignoring its sandbox_mounts");
         return rows.into();
     };
     let mut merged = Vec::with_capacity(rows.len());
@@ -7682,6 +7683,36 @@ sandbox = "pane_scoped"
                 claude.copy_files.contains(&name.to_owned()),
                 applies,
                 "{name}"
+            );
+        }
+    }
+
+    /// Non-ASCII names can fold onto a credential name on some filesystems, and a
+    /// preserved or unlisted import file would let the container plant content
+    /// that the host later copies, so such declarations are ignored.
+    #[test]
+    fn a_takeover_ignores_non_ascii_names_and_unrefreshed_import_files() {
+        for (copy, preserve, follow, applies) in [(".credentia\u{17f}.json", "", "", false)] {
+            let mut manifest =
+                aoe_plugin_api::PluginManifest::from_toml_str(&claude_takeover(53, ".claude", ""))
+                    .unwrap();
+            let row = &mut manifest.agent_integrations[0].sandbox_mounts[0];
+            row.copy_files = vec![copy.into()];
+            row.preserve_files = Some(preserve)
+                .filter(|p| !p.is_empty())
+                .map(Into::into)
+                .into_iter()
+                .collect();
+            row.follow_imports_in = Some(follow)
+                .filter(|f| !f.is_empty())
+                .map(Into::into)
+                .into_iter()
+                .collect();
+            let entry = &manifest.agent_integrations[0];
+            assert_eq!(
+                sandbox_mounts_apply(entry),
+                applies,
+                "{copy} {preserve} {follow}"
             );
         }
     }

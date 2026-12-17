@@ -1674,8 +1674,10 @@ fn validate_agent_sandbox_mounts(
             ("container_dir", &mount.container_dir),
         ] {
             check(
-                declaration_rel_path_ok(dir),
-                format!("{at}.{field} must be a relative directory with no `.` or `..` segment"),
+                declaration_rel_path_ok(dir) && dir.is_ascii(),
+                format!(
+                    "{at}.{field} must be an ASCII relative directory with no `.` or `..` segment"
+                ),
             );
         }
         check(
@@ -1718,6 +1720,10 @@ fn validate_agent_sandbox_mounts(
                 check(
                     declaration_rel_path_ok(entry) && plain && wild,
                     format!("{at}.{field} entry {entry:?} must be a relative path with no `.` or `..` segment{}", if glob { " and only `*` wildcards" } else { " and no wildcard" }),
+                );
+                check(
+                    entry.is_ascii(),
+                    format!("{at}.{field} entry {entry:?} must be ASCII"),
                 );
             }
         }
