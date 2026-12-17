@@ -66,6 +66,13 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 "a setting cannot be both `tui_only` and `web_only`",
             ));
         }
+        // Only the global writer applies add/remove.
+        if attrs.validate.as_deref() == Some("string_set") && overridable {
+            return Err(syn::Error::new_spanned(
+                field,
+                "`string_set` needs `global_only`",
+            ));
+        }
         let label = attrs.label.unwrap_or_else(|| humanize(&field_name));
         let description = attrs
             .desc
@@ -361,6 +368,7 @@ fn build_validation(
         "security_opt_list" => quote!(ValidationKind::SecurityOptList),
         "network" => quote!(ValidationKind::Network),
         "systemd_slice" => quote!(ValidationKind::SystemdSlice),
+        "string_set" => quote!(ValidationKind::StringSet),
         range if range.starts_with("range:") => {
             let parts: Vec<&str> = range.trim_start_matches("range:").split(':').collect();
             if parts.is_empty() || parts.len() > 2 {
