@@ -938,7 +938,7 @@ export function SettingsView({
               <div>
                 <h4 className={CAPTION}>Server defaults</h4>
                 <p className="px-1 -mt-1 text-[13px] md:text-body text-text-secondary">
-                  Which session events send a push notification, for every browser.
+                  What sends a push notification, for every browser.
                 </p>
               </div>
               {settings && (

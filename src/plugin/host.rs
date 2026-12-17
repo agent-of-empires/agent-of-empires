@@ -243,6 +243,13 @@ impl PluginHost {
         self.api.auto_start_wakes()
     }
 
+    /// The phone notifications workers ask for.
+    pub(crate) fn phone_pushes(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<crate::plugin::phone_push::PhonePush> {
+        self.api.phone_pushes()
+    }
+
     /// The profile workers publish suggestions under; takes no lock.
     pub(crate) fn suggestions_profile(&self) -> String {
         self.api.suggestions_profile()

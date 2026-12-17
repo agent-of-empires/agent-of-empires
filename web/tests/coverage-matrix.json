@@ -1660,6 +1660,14 @@
       "components": ["web/src/components/NotificationSettings.tsx"]
     },
     {
+      "id": "settings.notifications.plugins",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": ["src/components/settings/__tests__/PluginNotificationsWidget.test.tsx", "src/__tests__/sw.test.ts"],
+      "components": ["web/src/components/settings/PluginNotificationsWidget.tsx", "web/public/sw.js"],
+      "notes": "The Daemon's side (silenced plugins, cap, tag, in-use rule and link) is in src/server/plugin_push.rs and src/plugin/phone_push.rs."
+    },
+    {
       "id": "sessions.focus-mode",
       "kind": "mocked-playwright",
       "risk": "medium",
