@@ -751,11 +751,12 @@ fn reject_response(rej: PatchRejection) -> axum::response::Response {
 /// and whether the persisted logging config changed, so the caller can decide
 /// whether to reapply the temporary runtime filters.
 fn apply_machine_patch(
-    patch: &serde_json::Value,
+    mut patch: serde_json::Value,
 ) -> anyhow::Result<(crate::session::Config, bool)> {
     crate::session::update_config(|config| -> anyhow::Result<_> {
         let mut current = serde_json::to_value(&*config)?;
-        crate::session::config::settings_schema::merge_json(&mut current, patch);
+        crate::session::config::settings_schema::resolve_string_sets(&current, &mut patch);
+        crate::session::config::settings_schema::merge_json(&mut current, &patch);
         // The target editor sends the complete map, including removals.
         if let Some(targets) = patch.pointer("/logging/targets") {
             current["logging"]["targets"] = if targets.is_null() {
@@ -1046,7 +1047,7 @@ async fn save_settings_patch(
         let landed = tokio::spawn(async move {
             let ran = write
                 .run(move |applied| {
-                    let result = apply_machine_patch(&written);
+                    let result = apply_machine_patch(written);
                     if result.is_ok() {
                         record_applied(applied, stamp.as_ref(), "", &recorded);
                         #[cfg(test)]
@@ -5077,6 +5078,44 @@ primitive_schema_version = 3
         assert_eq!(save("tab3.1", consent(false)).await, StatusCode::CONFLICT);
         assert!(crate::session::get_telemetry_settings().enabled);
         crate::telemetry::consent::set_consent(false).unwrap();
+    }
+
+    /// #7274: two windows that switch plugins without reading in between keep each other's switch.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn muting_a_plugin_keeps_the_mutes_other_windows_saved() {
+        use serde_json::json;
+        let home = tempfile::TempDir::new().unwrap();
+        let _home = crate::session::test_support::isolate_home(home.path());
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let (ok, bad) = (StatusCode::OK, StatusCode::BAD_REQUEST);
+        for (value, status, muted) in [
+            (json!({"add": ["a.x"], "remove": []}), ok, vec!["a.x"]),
+            (json!({"add": ["b.y"]}), ok, vec!["a.x", "b.y"]),
+            (json!({"add": ["b.y"]}), ok, vec!["a.x", "b.y"]),
+            (json!({"remove": ["a.x"]}), ok, vec!["b.y"]),
+            (json!({"add": ["a.x"], "toggle": []}), bad, vec!["b.y"]),
+            (json!({"add": [1]}), bad, vec!["b.y"]),
+            (json!([1]), bad, vec!["b.y"]),
+            (json!(["c.z"]), ok, vec!["c.z"]),
+        ] {
+            let response = update_settings(
+                State(state.clone()),
+                axum::extract::Query(SettingsQuery {
+                    profile: None,
+                    layer: Some("machine".into()),
+                }),
+                HeaderMap::new(),
+                None,
+                None,
+                Ok(Json(json!({"web": {"notify_muted_plugins": value}}))),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), status, "{value}");
+            let saved = crate::session::Config::load().unwrap().web;
+            assert_eq!(saved.notify_muted_plugins, muted, "{value}");
+        }
     }
 
     #[tokio::test]

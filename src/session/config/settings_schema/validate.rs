@@ -5,6 +5,7 @@
 //! is rejected (no silent clamping), so a client always knows whether its value
 //! was accepted.
 
+use serde::Deserialize;
 use serde_json::Value;
 
 use super::{ObjectFieldDescriptor, ValidationKind};
@@ -28,6 +29,15 @@ impl std::fmt::Display for ValidationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.reason)
     }
+}
+
+/// The entries a client adds to and removes from a [`ValidationKind::StringSet`] field, so that two
+/// clients saving at once keep each other's.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct StringSetPatch {
+    pub(super) add: Vec<String>,
+    pub(super) remove: Vec<String>,
 }
 
 /// Validate `value` against `kind`. The value is the raw JSON the client sent
@@ -64,7 +74,12 @@ pub fn validate_value(kind: &ValidationKind, value: &Value) -> Result<(), Valida
                 .ok_or_else(|| ValidationError::new("expected a string"))?;
             Ok(())
         }
-        ValidationKind::StringListValue => {
+        ValidationKind::StringSet if value.is_object() => {
+            StringSetPatch::deserialize(value).map(drop).map_err(|_| {
+                ValidationError::new("expected only `add` and `remove`, each a list of strings")
+            })
+        }
+        ValidationKind::StringListValue | ValidationKind::StringSet => {
             let arr = value
                 .as_array()
                 .ok_or_else(|| ValidationError::new("expected a list of strings"))?;

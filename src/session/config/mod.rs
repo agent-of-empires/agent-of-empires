@@ -2764,6 +2764,7 @@ pub struct WebConfig {
     #[setting(
         label = "Notifications from plugins",
         widget = "custom:plugin-notifications",
+        validate = "string_set",
         global_only,
         summary = "Turn a plugin off to silence it on your devices. Its messages in the dashboard still show."
     )]

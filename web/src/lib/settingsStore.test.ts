@@ -321,8 +321,7 @@ describe("settings store", () => {
       await act(async () => void (await loadSettings(profile)));
     }
 
-    // A reads the saved list once more; B's refetch stays out, so B shows what it has cached.
-    vi.mocked(fetchSettings).mockResolvedValueOnce(muted([]));
+    // The refetches stay out, so B shows what it has cached.
     await act(async () => {
       await saveField("A", "web", "notify_muted_plugins", ["acme.desks"], async () => "committed");
     });
@@ -333,7 +332,8 @@ describe("settings store", () => {
     let saved: string[] = [];
     vi.mocked(fetchSettings).mockImplementation(async () => ({ web: { notify_muted_plugins: saved } }));
     const store = async (value: unknown): Promise<SaveOutcome> => {
-      saved = value as string[];
+      const { add, remove } = value as { add: string[]; remove: string[] };
+      saved = [...saved.filter((id) => !remove.includes(id)), ...add];
       return "committed";
     };
     await act(async () => void (await loadSettings("A")));
@@ -351,29 +351,21 @@ describe("settings store", () => {
     expect(saved).toEqual([]);
   });
 
-  it.each([
-    ["does not save a list read before another profile's newer mute", "B", "committed"],
-    ["keeps a queued mute when the save before it is rejected", "A", "rejected"],
-  ] as const)("%s", async (_, profile, firstOutcome) => {
-    let saved: string[] = [];
-    const read = async () => ({ web: { notify_muted_plugins: saved } });
-    const mute = (as: string, ids: string[], outcome: SaveOutcome) =>
-      saveField(as, "web", "notify_muted_plugins", ids, async (value) => {
-        if (outcome === "committed") saved = value as string[];
-        return outcome;
-      });
-    vi.mocked(fetchSettings).mockImplementation(read);
-    for (const p of ["A", "B"]) await act(async () => void (await loadSettings(p)));
+  it("sends a queued mute together with the unsettled one before it, also when that is rejected", async () => {
+    vi.mocked(fetchSettings).mockResolvedValueOnce({ web: { notify_muted_plugins: ["acme.old"] } });
+    await act(async () => void (await loadSettings("A")));
+    const held = deferred<SaveOutcome>();
+    const send = vi.fn<(value: unknown) => Promise<SaveOutcome>>();
+    send.mockReturnValueOnce(held.promise).mockResolvedValueOnce("committed");
 
-    const late = deferred<Awaited<ReturnType<typeof read>>>();
-    vi.mocked(fetchSettings).mockReturnValueOnce(late.promise);
-    const first = mute("A", ["acme.desks"], firstOutcome);
-    await waitFor(() => expect(fetchSettings).toHaveBeenCalledTimes(3));
-    const second = mute(profile, ["acme.desks", "acme.build"], "committed");
-    if (profile === "B") await act(async () => void (await second));
-    late.resolve({ web: { notify_muted_plugins: [] } });
+    const first = saveField("A", "web", "notify_muted_plugins", ["acme.old", "acme.desks"], send);
+    const second = saveField("A", "web", "notify_muted_plugins", ["acme.desks"], send);
+    held.resolve("rejected");
     await act(async () => void (await Promise.all([first, second])));
-    expect(saved).toEqual(["acme.desks", "acme.build"]);
+    expect(send.mock.calls).toEqual([
+      [{ add: ["acme.desks"], remove: [] }],
+      [{ add: ["acme.desks"], remove: ["acme.old"] }],
+    ]);
   });
 
   it("restores another profile's plugin value when the edit is rejected", async () => {
