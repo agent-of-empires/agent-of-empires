@@ -48,7 +48,7 @@ const CAP_SESSION_PROMPT: &str = "session.prompt";
 const CAP_SESSION_UNATTENDED: &str = "session.unattended";
 const CAP_SESSION_MESSAGE: &str = "session.message";
 const CAP_SESSION_TRANSCRIPT_READ: &str = "session.transcript.read";
-const CAP_SESSION_TRANSCRIPT_PROVIDE: &str = "session.transcript.provide";
+pub(crate) const CAP_SESSION_TRANSCRIPT_PROVIDE: &str = "session.transcript.provide";
 
 /// Bounds on one appended turn, so a plugin cannot fill the log in a single call. A tool
 /// entry emits two events and every call ends the turn with one more, so the entry cap keeps

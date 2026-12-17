@@ -1429,8 +1429,8 @@ curl -sS \
 
 What this Session's runtime can serve each Client, so a Client attaches to a
 surface that exists instead of inferring one from the view. Every value comes
-from the runtime alone: no `[[agent_integrations]]` declaration changes the
-document, and the read touches no instance directory.
+from the runtime and the agent's `[[agent_integrations]]` declaration, and the
+read touches no instance directory.
 
 **Response fields**
 
@@ -1444,12 +1444,10 @@ document, and the read touches no instance directory.
 `live_send` and `attachment` are `single` and `many` today: they are constants
 until the attachment record exists, which is a later change.
 
-On a `worker` runtime, `structured.transcript`, `prompt` and `plan` name
-`worker`, because that runtime's event log and ACP dispatch carry them. On a
-`pane` runtime all three are `none` today: core parses no provider transcript
-into its event log, and this surface has no way to deliver a composer prompt
-into a pane. A terminal prompt still reaches the pane by other paths, such as a
-keystroke or `create_session`'s initial prompt.
+`structured.transcript` is `worker` on a `worker` runtime, `plugin` on a `pane`
+runtime whose agent integration declares `session.transcript.provide`, and
+`none` where nothing feeds one. `prompt` and `plan` name `worker` where the
+Daemon's event log and ACP dispatch carry them, and `none` where nothing does.
 `approvals` is `control` on a `worker` runtime and `none` on a `pane` runtime: a
 pane integration's prompt is read and answered by the TUI in process, so the
 Daemon serves no approval path a Client could reach. `keys` is false, because a
