@@ -624,6 +624,62 @@ async fn canonical_fork_refusals_do_not_create_sessions() -> anyhow::Result<()> 
 
 #[tokio::test]
 #[serial_test::serial]
+async fn tool_ensure_refuses_restricted_or_degraded_runtime() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    for (read_only, cityhall, degraded, status, code) in [
+        (
+            true,
+            false,
+            false,
+            StatusCode::FORBIDDEN,
+            Some(crate::daemon::ApiErrorCode::ReadOnly),
+        ),
+        (
+            false,
+            true,
+            false,
+            StatusCode::FORBIDDEN,
+            Some(crate::daemon::ApiErrorCode::CityhallMode),
+        ),
+        (false, false, true, StatusCode::SERVICE_UNAVAILABLE, None),
+    ] {
+        let row = Instance::new("denied tool", "/unused-tool-project");
+        let id = row.id.clone();
+        let state =
+            crate::server::test_support::build_test_app_state_configured(vec![row], |state| {
+                state.read_only = read_only;
+                state.cityhall_mode = cityhall;
+            });
+        if degraded {
+            *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Degraded {
+                code: crate::daemon::ReloadFailureCode::Metadata,
+                profiles: Vec::new(),
+            };
+        }
+        let response = ensure_tool(
+            State(state),
+            Path(id),
+            Ok(Json(crate::daemon::EnsureToolBody {
+                tool_name: "probe".into(),
+                size: None,
+                adoption: None,
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), status);
+        assert_eq!(
+            crate::daemon::ApiErrorCode::from_headers(status, response.headers(), false),
+            code
+        );
+        assert!(!response
+            .headers()
+            .contains_key(crate::daemon::RUNTIME_REVISION_HEADER));
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn metadata_commit_rejects_partial_rows_without_rewriting_them() -> anyhow::Result<()> {
     let _guard = crate::session::test_support::isolate_app_dir();
     let mut row = Instance::new("complete commit", "/tmp/complete-commit");
@@ -6869,6 +6925,207 @@ fn moved_worktree_fixture() -> anyhow::Result<(
     row.status = Status::Idle;
     row.worktree_info = Some(worktree("recorded", main.to_string_lossy(), None));
     Ok((root, row, moved, original_mount))
+}
+
+#[tokio::test]
+#[serial_test::serial]
+#[cfg(unix)]
+async fn set_worktree_name_quiesces_worker_on_recovered_branch_only_edit() -> anyhow::Result<()> {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _tie = crate::session::test_support::TieWorkdirToNameGuard::set(false);
+    let (root, mut row, moved, original_mount) = moved_worktree_fixture()?;
+    let main = std::path::PathBuf::from(&row.worktree_info.as_ref().unwrap().main_repo_path);
+    let main_alias = root.path().join("repo-alias");
+    std::os::unix::fs::symlink(&main, &main_alias)?;
+    row.worktree_info.as_mut().unwrap().main_repo_path = main_alias.to_str().unwrap().into();
+    let decoy_path = root.path().join("decoy");
+    let decoy = git2::Repository::clone(main.to_str().unwrap(), &decoy_path)?;
+    decoy.branch("recorded", &decoy.head()?.peel_to_commit()?, false)?;
+    let ambient_id = root.path().join("ambient-id");
+    let _docker = crate::session::test_support::install_login_shell_path_command(
+        root.path(),
+        "docker",
+        &format!(
+            "#!/bin/sh\nif [ -f {path} ]; then cat {path}; else echo 'Error: No such container' >&2; exit 1; fi\n",
+            path = shell_words::quote(ambient_id.to_str().unwrap()),
+        ),
+    );
+    crate::session::config::update_config(|config| {
+        config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+    })?;
+    let (pin, calls) =
+        crate::session::test_support::fake_sandbox_pin(root.path(), "pinned-id", 0, "");
+    let runtime_state = root.path().join("runtime-state");
+    std::fs::write(&runtime_state, "true")?;
+    std::fs::write(
+        &pin.runtime.program,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> runtime-calls\ncase \"$4\" in '{{.Id}}') echo pinned-id;; '{{.State.Running}}') cat runtime-state;; esac\nif [ \"$1\" = rm ]; then\n  if [ -f late-target ]; then ln -s \"$(cat late-target)\" claimant; fi\n  if [ -f replace-checkout ]; then mv moved saved-checkout && mkdir moved; fi\nfi\n",
+    )?;
+    row.sandbox_pin = Some(pin);
+    let (dev, ino) = crate::process::metadata_identity(&original_mount);
+    row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+        "enabled": true,
+        "container_id": "pinned-id",
+        "image": "fixture",
+        "container_name": "fixture",
+        "workspace_root_identity": { "dev": dev, "ino": ino },
+    }))?);
+    row.view = crate::session::View::Structured;
+    let id = row.id.clone();
+    let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row]);
+    let claimant = root.path().join("claimant");
+    storage.update(|rows, _| {
+        rows.push(Instance::new("Late claimant", claimant.to_str().unwrap()));
+        Ok(())
+    })?;
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    let edit = |rename_branch| {
+        set_worktree_name(
+            State(state.clone()),
+            Path(id.clone()),
+            Ok(Json(SetWorktreeNameBody {
+                name: "moved".into(),
+                rename_branch,
+                expected_profile: Some("default".into()),
+            })),
+        )
+    };
+    let before = std::fs::read(storage.sessions_path())?;
+    state.acp_supervisor.test_insert_worker(&id).await;
+    assert!(state.acp_supervisor.is_running(&id).await);
+    let no_op = edit(false).await.into_response();
+    assert_eq!(
+        no_op.headers()[crate::daemon::ERROR_CODE_HEADER],
+        crate::daemon::ApiErrorCode::WorktreeNameUnchanged.as_str()
+    );
+    assert!(state.acp_supervisor.is_running(&id).await);
+    assert!(
+        !calls.exists(),
+        "no-op must not probe or discard the sandbox"
+    );
+    assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    let held = edit(true).await.into_response();
+    assert_eq!(
+        held.headers()[crate::daemon::ERROR_CODE_HEADER],
+        crate::daemon::ApiErrorCode::SessionRunning.as_str()
+    );
+    assert!(std::fs::read_to_string(&calls)?
+        .ends_with("container inspect -f {{.State.Running}} pinned-id\n"));
+    assert!(state.acp_supervisor.is_running(&id).await);
+    assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    assert_eq!(
+        git2::Repository::open(&moved)?.head()?.shorthand()?,
+        "recorded"
+    );
+
+    std::fs::write(&runtime_state, "false")?;
+    std::fs::write(&ambient_id, "replacement")?;
+    let replacement = edit(true).await.into_response();
+    assert_eq!(
+        replacement.headers()[crate::daemon::ERROR_CODE_HEADER],
+        crate::daemon::ApiErrorCode::WorktreeEditConflict.as_str()
+    );
+    std::fs::remove_file(ambient_id)?;
+    let repo = git2::Repository::open(&main)?;
+    repo.branch("moved", &repo.head()?.peel_to_commit()?, false)?;
+    let conflict = edit(true).await.into_response();
+    assert_eq!(
+        conflict.headers()[crate::daemon::ERROR_CODE_HEADER],
+        crate::daemon::ApiErrorCode::WorktreeEditConflict.as_str()
+    );
+    repo.find_branch("moved", git2::BranchType::Local)?
+        .delete()?;
+    {
+        let alias = main_alias.clone();
+        *super::rename::AFTER_WORKTREE_OBSERVATION.lock().unwrap() = Some((
+            id.clone(),
+            Box::new(move || {
+                std::fs::remove_file(&alias).unwrap();
+                std::os::unix::fs::symlink(decoy_path, alias).unwrap();
+            }),
+        ));
+    }
+    let retargeted = edit(true).await.into_response();
+    let retargeted = assert_response_status(
+        retargeted,
+        StatusCode::CONFLICT,
+        "main repository retargeted",
+    )
+    .await;
+    let body = axum::body::to_bytes(retargeted.into_body(), usize::MAX).await?;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body)?["error"],
+        "superseded"
+    );
+    assert!(decoy
+        .find_branch("recorded", git2::BranchType::Local)
+        .is_ok());
+    assert!(decoy.find_branch("moved", git2::BranchType::Local).is_err());
+    assert_eq!(
+        git2::Repository::open(&moved)?.head()?.shorthand()?,
+        "recorded"
+    );
+    std::fs::remove_file(&main_alias)?;
+    std::os::unix::fs::symlink(&main, &main_alias)?;
+    assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    assert!(state.acp_supervisor.is_running(&id).await);
+    assert!(!std::fs::read_to_string(&calls)?
+        .lines()
+        .any(|line| line.starts_with("rm ")));
+    for (marker, code) in [
+        ("late-target", "worktree_edit_failed"),
+        ("replace-checkout", "superseded"),
+    ] {
+        let marker = root.path().join(marker);
+        std::fs::write(&marker, moved.to_str().unwrap())?;
+        let refused = edit(true).await.into_response();
+        let refused = assert_response_status(refused, StatusCode::CONFLICT, code).await;
+        let body = axum::body::to_bytes(refused.into_body(), usize::MAX).await?;
+        let body: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(body["error"], code);
+        assert!(body["message"]
+            .as_str()
+            .unwrap()
+            .contains("The stopped sandbox was removed"));
+        assert_eq!(std::fs::read(storage.sessions_path())?, before);
+        if code == "superseded" {
+            std::fs::remove_dir(&moved)?;
+            std::fs::rename(root.path().join("saved-checkout"), &moved)?;
+        } else {
+            std::fs::remove_file(&claimant)?;
+        }
+        std::fs::remove_file(marker)?;
+        assert_eq!(
+            git2::Repository::open(&moved)?.head()?.shorthand()?,
+            "recorded"
+        );
+        assert!(!state.acp_supervisor.is_running(&id).await);
+        state.acp_supervisor.test_insert_worker(&id).await;
+    }
+    let response = edit(true).await.into_response();
+    let response =
+        assert_response_status(response, StatusCode::OK, "recovered branch-only edit").await;
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+    let body: serde_json::Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(body["outcome"]["new_path"], moved.to_str().unwrap());
+    assert_eq!(body["outcome"]["new_branch"], "moved");
+    assert_eq!(
+        git2::Repository::open(&moved)?.head()?.shorthand()?,
+        "moved"
+    );
+    assert_eq!(storage.load()?[0].project_path, moved.to_str().unwrap());
+    assert!(
+        !state.acp_supervisor.is_running(&id).await,
+        "worker still holds the old cwd"
+    );
+    let log = std::fs::read_to_string(calls)?;
+    assert_eq!(
+        log.lines()
+            .filter(|line| line.starts_with("rm "))
+            .collect::<Vec<_>>(),
+        ["rm -v pinned-id"; 3]
+    );
+    Ok(())
 }
 
 #[tokio::test]

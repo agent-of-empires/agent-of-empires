@@ -2246,6 +2246,70 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn earlier_alias_representatives_preserve_empty_readiness_and_failed_load_latches() {
+        use super::super::reload::reload_state_instances_from_disk;
+        use super::super::state::StatusSource;
+        for unreadable in [false, true] {
+            let home = TempHome::new();
+            let outside = tempfile::tempdir().unwrap();
+            let root = home.app_dir().join("profiles");
+            std::fs::create_dir_all(&root).unwrap();
+            if unreadable {
+                std::fs::write(outside.path().join("sessions.json"), b"not JSON").unwrap();
+            }
+            std::os::unix::fs::symlink(outside.path(), root.join("outside-z")).unwrap();
+            let state = super::super::test_support::build_test_app_state(Vec::new());
+            super::super::test_support::accept_runtime_read_cache_for_test(&state).await;
+            std::os::unix::fs::symlink(outside.path(), root.join("outside-a")).unwrap();
+            let renamed = cached_snapshot(&state).await;
+            assert_eq!(
+                renamed
+                    .profiles
+                    .iter()
+                    .map(|profile| profile.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["outside-a"]
+            );
+            assert_eq!(renamed.profiles[0].aliases, ["outside-z"]);
+            assert_eq!(cached_data_healthy(&renamed, "outside-a"), !unreadable);
+            assert!(renamed.sessions.is_empty());
+            std::fs::write(outside.path().join("sessions.json"), b"[]").unwrap();
+            assert_eq!(
+                cached_data_healthy(&cached_snapshot(&state).await, "outside-a"),
+                !unreadable
+            );
+            state
+                .mutation_epoch
+                .store(1, std::sync::atomic::Ordering::SeqCst);
+            async {
+                let (loaded, metadata) =
+                    crate::server::reload::load_profiles_for_reload(&state.file_watch);
+                reload_state_instances_from_disk(
+                    &state,
+                    loaded,
+                    vec![],
+                    StatusSource::DiskOnly,
+                    0,
+                    metadata,
+                    Default::default(),
+                )
+                .await
+            }
+            .await;
+            assert_eq!(
+                cached_data_healthy(&cached_snapshot(&state).await, "outside-a"),
+                !unreadable
+            );
+            super::super::test_support::accept_runtime_read_cache_for_test(&state).await;
+            assert!(cached_data_healthy(
+                &cached_snapshot(&state).await,
+                "outside-a"
+            ));
+        }
+    }
+
     async fn socket_pair() -> (ReadSocket, tokio_tungstenite::WebSocketStream<UnixStream>) {
         let (server, peer) = UnixStream::pair().unwrap();
         let server = tokio_tungstenite::WebSocketStream::from_raw_socket(

@@ -2106,6 +2106,355 @@ mod tests {
         instance.kill_clean_in(&store).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn store_fork_requires_durable_publication_and_preserves_recovery_and_peer_pins() {
+        if std::env::var_os("AOE_FROZEN_NATIVE_TEST_CHILD").is_some() {
+            crate::process::exec_frozen_environment().unwrap();
+            return;
+        }
+        let Ok(python) = which::which("python3") else {
+            crate::test_require::skip_or_fail("python3 not available");
+            return;
+        };
+        if which::which("tmux").is_err() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        use crate::session::instance::test_helpers::{seed_disk_for_sidecar_test, tool_instance};
+        const PARENT: &str = "ses_parent00000000000000000000000";
+        const CHILD: &str = "ses_child000000000000000000000000";
+        const SEED: &str = "ses_seed0000000000000000000000000";
+        for (fail_adoption, fail_final, peer_pin) in [
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+            (false, false, true),
+        ] {
+            let logs = crate::session::test_support::LogCapture::start();
+            let directory = tempfile::tempdir().unwrap();
+            let _home = crate::session::test_support::isolate_home(directory.path());
+            let project = directory.path().join("project");
+            std::fs::create_dir(&project).unwrap();
+            let project = project.canonicalize().unwrap();
+            let database = directory.path().join("opencode.db");
+            let connection = rusqlite::Connection::open(&database).unwrap();
+            connection.execute_batch("CREATE TABLE session_v2(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, workspace_id TEXT, parent_id TEXT, fork_session_id TEXT, fork_boundary TEXT, slug TEXT NOT NULL, directory TEXT NOT NULL, path TEXT, title TEXT, version TEXT NOT NULL, share_url TEXT, metadata TEXT, cost REAL, agent TEXT, model TEXT, time_created INTEGER, time_updated INTEGER)").unwrap();
+            connection.execute("INSERT INTO session_v2(id,project_id,directory,slug,version,time_created,time_updated) VALUES (?1,'project',?2,'parent','2.0.24',0,0)", rusqlite::params![PARENT, project.to_str().unwrap()]).unwrap();
+            let record = directory.path().join("launch.json");
+            let forks = directory.path().join("forks");
+            let native = format!(
+                r#"#!{}
+import json, os, socket, sqlite3, sys
+if sys.argv[1:] == ['--help']: print('--auto --session'); sys.exit(0)
+if sys.argv[1:] == ['--version']: print('2.0.24+31bdd8e'); sys.exit(0)
+if sys.argv[1] == 'serve':
+    server = socket.socket()
+    server.bind(('127.0.0.1', int(sys.argv[sys.argv.index('--port') + 1])))
+    server.listen()
+    server.settimeout(15)
+    while True:
+        stream, _ = server.accept()
+        with stream:
+            stream.settimeout(2)
+            request = b''
+            while b'\r\n\r\n' not in request:
+                part = stream.recv(8192)
+                if not part: raise RuntimeError("incomplete request headers")
+                request += part
+            headers, payload = request.split(b'\r\n\r\n', 1)
+            length = next((int(line.split(b':', 1)[1]) for line in headers.split(b'\r\n') if line.lower().startswith(b'content-length:')), 0)
+            while len(payload) < length:
+                part = stream.recv(length - len(payload))
+                if not part: raise RuntimeError("incomplete request body")
+                payload += part
+            if request.startswith(b'POST '):
+                with sqlite3.connect(os.environ['OPENCODE_DB']) as db:
+                    db.execute("INSERT INTO session_v2(id,project_id,directory,slug,version,time_created,time_updated) SELECT 'ses_child000000000000000000000000',project_id,directory,'child',version,0,0 FROM session_v2 WHERE id='ses_parent00000000000000000000000'")
+                with open(os.environ['FORK_COUNT'], 'a') as log: log.write('fork\n')
+            body = b'{{"data":{{"id":"ses_child000000000000000000000000"}}}}'
+            stream.sendall(b'HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ' + str(len(body)).encode() + b'\r\n\r\n' + body)
+else:
+    with open(os.environ['FORK_RECORD'] + '.pid', 'w') as log: log.write(str(os.getpid()))
+    with open(os.environ['FORK_RECORD'] + '.births', 'a') as log: log.write(json.dumps(dict(pid=os.getpid(), argv=sys.argv[1:])) + '\n')
+    with open(os.environ['FORK_RECORD'] + '.tmp', 'w') as log: json.dump(sys.argv[1:], log)
+    os.replace(os.environ['FORK_RECORD'] + '.tmp', os.environ['FORK_RECORD'])
+    while True:
+        payload = os.read(0, 4096)
+        if not payload: break
+        with open(os.environ['FORK_RECORD'] + '.input', 'ab') as log: log.write(payload)
+"#,
+                python.display()
+            );
+            let _path = crate::session::test_support::install_login_shell_path_command(
+                directory.path(),
+                "opencode",
+                &native,
+            );
+            let profile = "fork-publication";
+            let config =
+                crate::session::config::profile_config::get_profile_config_path(profile).unwrap();
+            std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+            let environment = vec![
+                format!("OPENCODE_DB={}", database.display()),
+                format!("FORK_RECORD={}", record.display()),
+                format!("FORK_COUNT={}", forks.display()),
+            ];
+            std::fs::write(config, format!("environment={}\n[session]\nagent_hooks=false\nsmart_rename=false\nname_agent_session=false\nopencode_preassign_session_id=false\n", serde_json::to_string(&environment).unwrap())).unwrap();
+            let mut instance = tool_instance("opencode", project.to_str().unwrap());
+            instance.source_profile = profile.into();
+            let parent = instance.asserted_resume_binding(PARENT, None).unwrap();
+            instance.set_agent_conversation(Some(SEED.into()), None, None);
+            instance.resume_intent = ResumeIntent::Fork {
+                from: PARENT.into(),
+            };
+            instance.resume_binding = Some(parent.clone());
+            let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(
+                instance.tmux_session().unwrap().name(),
+            );
+            seed_disk_for_sidecar_test(profile, &instance);
+            let _helper = frozen_test_helper(
+                directory.path(),
+                concat!(module_path!(), "::store_fork_requires_durable_publication_and_preserves_recovery_and_peer_pins"),
+            );
+            let reached = std::rc::Rc::new(std::cell::Cell::new(false));
+            let observed = reached.clone();
+            let launch_record = record.clone();
+            let physical = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let captured = physical.clone();
+            let expected_parent = parent.clone();
+            let invocations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let captured_invocations = invocations.clone();
+            let observer = test_support::FinalizeObserver::install(
+                instance.id.clone(),
+                move |instance, phase| {
+                    if !matches!(phase, test_support::FinalizePhase::Before) {
+                        return;
+                    }
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+                    let argv: Vec<String> = loop {
+                        if let Ok(bytes) = std::fs::read(&launch_record) {
+                            if let Ok(argv) = serde_json::from_slice(&bytes) {
+                                break argv;
+                            }
+                        }
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "native child did not launch"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    };
+                    assert!(argv.windows(2).any(|pair| pair == ["--session", CHILD]));
+                    let (pane, state, _shell) = crate::tmux::utils::observe_pane(
+                        instance.tmux_session().unwrap().name(),
+                        &crate::tmux::TmuxCommandDeadline::new(),
+                    )
+                    .unwrap()
+                    .expect("the invoked native agent owns a real pane");
+                    let census = crate::tmux::tmux_command()
+                        .args([
+                            "list-panes", "-a", "-F",
+                            "#{session_id}|#{session_name}|#{pane_id}|#{pane_pid}|#{pane_dead}|#{session_windows}|#{window_panes}|#{window_linked}|#{pid}",
+                        ])
+                        .output()
+                        .unwrap();
+                    assert!(census.status.success(), "{census:?}");
+                    let first = captured_invocations.borrow().is_empty();
+                    captured_invocations
+                        .borrow_mut()
+                        .push(String::from_utf8(census.stdout).unwrap());
+                    let owned = crate::tmux::utils::probe_owned_pane(
+                        instance.tmux_session().unwrap().name(),
+                        &pane,
+                        &crate::tmux::TmuxCommandDeadline::new(),
+                    )
+                    .unwrap()
+                    .expect("the exact captured native birth must still be owned");
+                    assert_eq!(state, crate::tmux::utils::PaneProbe::Alive);
+                    assert_eq!(owned.state, crate::tmux::utils::PaneProbe::Alive);
+                    assert!(
+                        owned.exclusive,
+                        "case ({fail_adoption}, {fail_final}, {peer_pin}); all callbacks/census: {:?}",
+                        captured_invocations.borrow()
+                    );
+                    let native_pid =
+                        std::fs::read_to_string(launch_record.with_extension("json.pid"))
+                            .unwrap()
+                            .parse::<u32>()
+                            .unwrap();
+                    let native_birth = crate::process::process_birth_identity(native_pid)
+                        .unwrap()
+                        .expect("the ready native child has a kernel birth");
+                    if first {
+                        *captured.borrow_mut() = Some((
+                            pane,
+                            native_pid,
+                            native_birth,
+                            instance.lifecycle_generation,
+                        ));
+                    }
+                    if fail_adoption {
+                        assert_eq!(instance.agent_session_id.as_deref(), Some(CHILD));
+                        assert!(matches!(instance.resume_intent, ResumeIntent::Fork { .. }));
+                        assert_eq!(
+                            instance
+                                .resume_binding
+                                .as_ref()
+                                .map(|binding| binding.session_id.as_str()),
+                            Some(PARENT)
+                        );
+                    }
+                    observed.set(true);
+                    if peer_pin && first {
+                        crate::session::storage::Storage::new_unwatched(profile)
+                            .unwrap()
+                            .update(|rows, _| {
+                                let row =
+                                    rows.iter_mut().find(|row| row.id == instance.id).unwrap();
+                                row.set_agent_conversation(
+                                    Some(PARENT.into()),
+                                    Some(parent.clone()),
+                                    None,
+                                );
+                                row.resume_intent = ResumeIntent::Use(PARENT.into());
+                                row.resume_binding = Some(parent.clone());
+                                Ok(())
+                            })
+                            .unwrap();
+                    }
+                },
+            );
+            let faults = super::super::sid_persist::test_support::WriteFailures::install(
+                instance.id.clone(),
+                fail_adoption,
+                fail_final,
+            );
+            let result = if fail_adoption {
+                instance.restart_with_size_opts(None, false).map(|_| ())
+            } else {
+                instance.start_with_size_opts(None, false).map(|_| ())
+            };
+            assert!(
+                reached.get(),
+                "case ({fail_adoption}, {fail_final}, {peer_pin}): {result:?}\n{}",
+                logs.contents()
+            );
+            assert_eq!(result.is_ok(), !fail_final && !peer_pin, "{result:?}");
+            let storage = crate::session::storage::Storage::new_unwatched(profile).unwrap();
+            let disk = storage.load().unwrap().remove(0);
+            if fail_final || peer_pin {
+                if peer_pin {
+                    assert_eq!(invocations.borrow().len(), 1, "{:?}", invocations.borrow());
+                    let (pane, native_pid, native_birth, generation) =
+                        physical.borrow_mut().take().unwrap();
+                    let observe = || {
+                        crate::tmux::utils::observe_pane(
+                            instance.tmux_session().unwrap().name(),
+                            &crate::tmux::TmuxCommandDeadline::new(),
+                        )
+                        .unwrap()
+                        .expect("peer pin must retain the original physical target")
+                    };
+                    let (retained, state, _shell) = observe();
+                    assert_eq!(retained, pane);
+                    assert_eq!(state, crate::tmux::utils::PaneProbe::Alive);
+                    let owned = crate::tmux::utils::probe_owned_pane(
+                        instance.tmux_session().unwrap().name(),
+                        &pane,
+                        &crate::tmux::TmuxCommandDeadline::new(),
+                    )
+                    .unwrap()
+                    .expect("peer pin must retain the same owned native birth");
+                    assert!(owned.exclusive);
+                    assert!(
+                        crate::process::process_birth_is_live(native_pid, &native_birth).unwrap()
+                    );
+                    assert_eq!(disk.lifecycle_generation, generation);
+                    assert_eq!(disk.agent_session_binding.as_ref(), Some(&expected_parent));
+                    assert_eq!(disk.resume_binding.as_ref(), Some(&expected_parent));
+                    assert!(!record.with_extension("json.input").exists());
+                    let births = || {
+                        std::fs::read_to_string(record.with_extension("json.births"))
+                            .unwrap()
+                            .lines()
+                            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                            .collect::<Vec<_>>()
+                    };
+                    let initial_births = births();
+                    assert_eq!(initial_births.len(), 1, "{initial_births:?}");
+                    assert_eq!(
+                        initial_births[0]["pid"].as_u64(),
+                        Some(u64::from(native_pid))
+                    );
+                    let retry = instance.start_with_size_opts(None, false).unwrap_err();
+                    assert_eq!(
+                        retry.downcast_ref::<LaunchIndeterminateCause>(),
+                        Some(&LaunchIndeterminateCause::OwnershipUnproven),
+                        "a refused publication must not authorize reuse or another launch"
+                    );
+                    let after = storage.load().unwrap().remove(0);
+                    assert_eq!(after.lifecycle_generation, generation);
+                    assert_eq!(after.conversation_state(), disk.conversation_state());
+                    assert_eq!(
+                        crate::tmux::utils::observe_pane(
+                            instance.tmux_session().unwrap().name(),
+                            &crate::tmux::TmuxCommandDeadline::new(),
+                        )
+                        .unwrap()
+                        .unwrap()
+                        .0,
+                        pane
+                    );
+                    assert!(
+                        crate::process::process_birth_is_live(native_pid, &native_birth).unwrap()
+                    );
+                    assert!(!record.with_extension("json.input").exists());
+                    assert_eq!(
+                        births(),
+                        initial_births,
+                        "retry must not invoke another native agent"
+                    );
+                } else {
+                    assert!(
+                        !instance.tmux_session().unwrap().exists(),
+                        "failed IO publication must clean only its own physical birth: {result:?}"
+                    );
+                }
+                assert_eq!(disk.status, Status::Error);
+                if peer_pin {
+                    assert_eq!(disk.agent_session_id.as_deref(), Some(PARENT));
+                    assert_eq!(disk.resume_intent, ResumeIntent::Use(PARENT.into()));
+                } else if fail_adoption {
+                    assert_eq!(disk.agent_session_id.as_deref(), Some(SEED));
+                    assert_eq!(
+                        disk.resume_intent,
+                        ResumeIntent::Fork {
+                            from: PARENT.into()
+                        }
+                    );
+                } else {
+                    assert_eq!(disk.agent_session_id.as_deref(), Some(CHILD));
+                    assert_eq!(disk.resume_intent, ResumeIntent::Default);
+                    drop(faults);
+                    drop(observer);
+                    std::fs::remove_file(&record).unwrap();
+                    let resumed = instance.start_with_size_opts(None, false).unwrap();
+                    assert!(matches!(resumed, LaunchSidOutcome::Existing { sid } if sid == CHILD));
+                    assert_eq!(
+                        storage.load().unwrap()[0].agent_session_id.as_deref(),
+                        Some(CHILD)
+                    );
+                }
+            } else {
+                assert_eq!(disk.agent_session_id.as_deref(), Some(CHILD));
+                assert_eq!(disk.resume_intent, ResumeIntent::Default);
+                assert_eq!(disk.active_execution, instance.active_execution);
+            }
+            assert_eq!(std::fs::read_to_string(forks).unwrap(), "fork\n");
+        }
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn native_start_requires_a_tracked_row_even_for_a_preexisting_live_pane(

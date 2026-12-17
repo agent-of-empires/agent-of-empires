@@ -2,6 +2,22 @@
 
 use super::*;
 
+#[test]
+fn duplicate_session_ids_are_excluded_from_home_map() {
+    let mut first = Instance::new("first", "/tmp/first");
+    first.id = "duplicate-id".to_string();
+    first.source_profile = "alpha".to_string();
+    let mut second = first.clone();
+    second.source_profile = "beta".to_string();
+    let unique = Instance::new("unique", "/tmp/unique");
+    let unique_id = unique.id.clone();
+
+    let map = HomeView::build_instances_map(vec![first, unique, second]);
+
+    assert!(!map.contains_key("duplicate-id"));
+    assert!(map.contains_key(&unique_id));
+}
+
 /// The app-level global keybindings defer Ctrl+C to live-send via this
 /// predicate (#2894). It is true only while live mode owns the keyboard: an
 /// overlay opened on top of live mode takes focus back, and Ctrl+C should

@@ -1487,6 +1487,23 @@ mod tests {
     }
 
     #[test]
+    fn same_authority_normalizes_default_ports_and_ipv6() {
+        let allow = vecs(&["example.com", "::1"]);
+        for (host, origin) in [
+            ("example.com", "https://example.com:443"),
+            ("example.com:80", "http://example.com"),
+            ("[::1]", "http://[::1]:80"),
+            ("[::1]:8080", "http://[::1]:8080"),
+        ] {
+            assert_eq!(
+                evaluate_access(Some(host), Some(origin), &allow, &[]),
+                AccessDecision::Allow,
+                "host {host}, origin {origin}"
+            );
+        }
+    }
+
+    #[test]
     fn excluded_ip_literals_still_denied() {
         let allow = vecs(&["localhost"]);
         for bad in ["0.0.0.0", "169.254.169.254", "fe80::1"] {
@@ -1506,6 +1523,13 @@ mod tests {
             ),
             AccessDecision::DenyOrigin
         );
+    }
+
+    #[test]
+    fn concrete_bind_host_is_allowed() {
+        let (h, o) = resolve_access_policy("192.168.1.5", 8080, &[], &[], None);
+        assert!(h.contains(&"192.168.1.5".to_string()));
+        assert!(o.contains(&"http://192.168.1.5:8080".to_string()));
     }
 
     #[test]

@@ -816,6 +816,42 @@ mod tests {
         }
     }
 
+    /// Groups that agree keep their own order, even where their indices overlap; groups that
+    /// disagree fall back to the lower index, then the newer row.
+    #[test]
+    fn merging_keeps_each_groups_order() {
+        let at = |index: u64, created: &str, workspace: &str| -> Placed {
+            (
+                index,
+                Reverse(Timestamp::parse_rfc3339(created).ok()),
+                workspace.to_owned(),
+            )
+        };
+        let (old, new) = ("2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z");
+        for (groups, expected) in [
+            (
+                vec![
+                    vec![at(0, new, "w")],
+                    vec![at(0, old, "x"), at(1, old, "w")],
+                ],
+                &["x", "w"][..],
+            ),
+            (
+                vec![
+                    vec![at(0, old, "a"), at(1, old, "b")],
+                    vec![at(0, new, "b"), at(1, new, "a")],
+                ],
+                &["b", "a"],
+            ),
+            (
+                vec![vec![at(0, old, "a"), at(1, old, "b"), at(2, old, "a")]],
+                &["a", "b"],
+            ),
+        ] {
+            assert_eq!(merge_group_orders(groups.clone()), expected, "{groups:?}");
+        }
+    }
+
     /// With no TUI or dashboard order, the removed sort v068 kept seeds one that shows the
     /// rows as that sort did, and is then dropped.
     #[test]

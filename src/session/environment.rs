@@ -990,6 +990,32 @@ mod tests {
         );
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn inherited_host_env_derives_colorfgbg_from_theme() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        let config_path = crate::session::config::config_path().expect("config path");
+        std::fs::create_dir_all(config_path.parent().expect("app dir")).expect("app dir");
+        let colorfgbg = || {
+            inherited_host_env("")
+                .into_iter()
+                .find(|(k, _)| k == "COLORFGBG")
+                .map(|(_, v)| v)
+        };
+
+        for (host, theme, want) in [
+            (None, "catppuccin-latte", "0;15"),
+            (None, "dracula", "15;0"),
+            (Some("7;0"), "catppuccin-latte", "7;0"),
+        ] {
+            std::fs::write(&config_path, format!("[theme]\nname = \"{theme}\"\n"))
+                .expect("write config");
+            let _env = EnvGuard::set(&[("COLORFGBG", host.unwrap_or(""))]);
+            assert_eq!(colorfgbg().as_deref(), Some(want), "{host:?} {theme}");
+        }
+    }
+
     /// Regression test: when an instance is created under a non-default profile and
     /// has no per-session `extra_env` overrides, the docker env args must come from
     /// THAT profile's `sandbox.environment`, not from the user's globally configured

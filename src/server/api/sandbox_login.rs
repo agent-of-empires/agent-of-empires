@@ -1007,6 +1007,51 @@ mod tests {
         assert!(env.fake.cleaned().exists(), "the last leave ends it");
     }
 
+    /// Starts a hanging exchange on a login two dialogs share and waits until it runs.
+    async fn exchange_in_progress(env: &Env, login_id: &str) -> tokio::task::JoinHandle<Response> {
+        let helper = env
+            .state
+            .session_service
+            .sandbox_login
+            .running_login(login_id)
+            .expect("running");
+        let submit = tokio::spawn(submit_sandbox_login_code(
+            State(Arc::clone(&env.state)),
+            None,
+            None,
+            Path(login_id.to_string()),
+            Ok(Json(SubmitCodeBody {
+                code: "hang-forever".to_string(),
+            })),
+        ));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !helper.is_submitting() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the exchange starts");
+        submit
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn sandbox_login_api_the_outcome_read_waits_for_an_exchange_in_progress() {
+        let env = env_with(HelperTimeouts {
+            after_code: Duration::from_millis(600),
+            ..HelperTimeouts::default()
+        });
+        let (_, first) = start(&env).await;
+        let login_id = first["login_id"].as_str().unwrap().to_string();
+        let submit = exchange_in_progress(&env, &login_id).await;
+
+        // The exchange times out without a credential: the read answers with that, not `pending`.
+        let (status, body) = call(&env.app, Method::GET, &format!("{BASE}/{login_id}"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["outcome"], "failed");
+        submit.await.expect("the exchange settles");
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn sandbox_login_api_other_login_ids_never_touch_the_running_login() {

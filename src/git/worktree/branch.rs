@@ -565,6 +565,53 @@ mod tests {
         }
     }
 
+    #[test]
+    fn detect_default_branch_candidates() {
+        for (branches, want) in [
+            (&["main"][..], "main"),
+            (&["master"][..], "master"),
+            (&["develop"][..], "develop"),
+        ] {
+            let (_dir, git_wt) =
+                repo_with_default_metadata(false, Some(branches[0]), &[], branches);
+            assert_eq!(git_wt.detect_default_branch().unwrap(), want);
+        }
+
+        // A remote's stated default beats local `main` at the same commit.
+        let remote_dir = TempDir::new().unwrap();
+        let remote = Repository::init_bare(remote_dir.path()).unwrap();
+        let oid = commit(
+            &remote,
+            Some("refs/heads/develop"),
+            &[("file.txt", b"hello")],
+            &[],
+            None,
+        );
+        remote
+            .branch("main", &remote.find_commit(oid).unwrap(), true)
+            .unwrap();
+        remote.set_head("refs/heads/develop").unwrap();
+        let local_dir = TempDir::new().unwrap();
+        let local =
+            Repository::clone(remote_dir.path().to_str().unwrap(), local_dir.path()).unwrap();
+        local
+            .branch("main", &local.find_commit(oid).unwrap(), true)
+            .unwrap();
+        let git_wt = GitWorktree::new(local_dir.path().to_path_buf()).unwrap();
+        assert_eq!(git_wt.detect_default_branch().unwrap(), "develop");
+
+        // HEAD on unrelated history still yields a candidate.
+        let (dir, repo) = init_repo();
+        let orphan = commit(&repo, None, &[("orphan.txt", b"orphan")], &[], None);
+        repo.set_head_detached(orphan).unwrap();
+        let info = GitWorktree::new(dir.path().to_path_buf())
+            .unwrap()
+            .detect_default_branch_info()
+            .unwrap();
+        assert!(info.name == "main" || info.name == "master", "{info:?}");
+        assert!(info.remote.is_none());
+    }
+
     /// #1029: with a stale fork `origin`, the fresher `upstream/main` wins.
     #[test]
     fn detect_default_branch_picks_upstream_over_stale_origin() {

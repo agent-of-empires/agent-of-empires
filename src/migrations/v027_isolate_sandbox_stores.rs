@@ -4208,6 +4208,55 @@ gemini = "{}"
         );
     }
 
+    /// A retirement a live mount defers must not be lost: the cohort stays
+    /// pending, and the pass that follows retires the root once the mount is
+    /// gone instead of stamping it current and leaving the shared store forever.
+    #[test]
+    #[serial_test::serial]
+    fn a_deferred_retirement_is_retried_by_a_later_pass() {
+        let (temp, _app_guard, app, home) = isolated();
+        let project = temp.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let id = "3333333333333333";
+        let root = home.join(".gemini/sandbox");
+        fs::create_dir_all(root.join(id)).unwrap();
+        fs::write(root.join(id).join("own"), b"own").unwrap();
+        fs::write(
+            app.join("sessions.json"),
+            format!(
+                r#"[{{"id":"{id}","tool":"gemini","project_path":"{}","sandbox_info":{{"enabled":true}}}}]"#,
+                project.display()
+            ),
+        )
+        .unwrap();
+
+        let expose = |sources: Option<Vec<std::path::PathBuf>>| {
+            super::super::v033_isolate_sandbox_content::EXPOSED_SOURCES
+                .with(|hook| *hook.borrow_mut() = sources);
+        };
+        expose(Some(vec![home.clone()]));
+        run_in(&app, &home, &|_| Ok(false)).unwrap();
+        let rows: Value = read_rows(&app);
+        assert_eq!(
+            rows[0]
+                .get("sandbox_store_generation")
+                .and_then(Value::as_u64),
+            Some(1),
+            "a deferred retirement keeps its cohort on the pending generation: {rows}"
+        );
+        assert!(app.join(JOURNAL).is_file(), "the root stays pending");
+        assert!(root.join(id).is_dir(), "nothing moved while it was exposed");
+
+        expose(None);
+        run_in(&app, &home, &|_| Ok(false)).unwrap();
+        assert!(
+            !root.exists(),
+            "the next pass retires the shared store once nothing exposes it"
+        );
+        assert!(!app.join(JOURNAL).exists());
+        assert!(home.join(".gemini/sandbox-v2").join(id).is_dir());
+    }
+
     /// A publish its quarantine defers must lose nothing either: the displaced
     /// original keeps the destination from being renamed onto it, so the pass
     /// publishes nothing and the row is retried with both stores intact.

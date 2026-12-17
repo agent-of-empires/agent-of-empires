@@ -1329,6 +1329,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_refresh_counts_until_reported_or_expired() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state(tmp.path());
+        state.mark_refreshing("a");
+        state.mark_refreshing("b");
+        state.clear_refreshing("a");
+        assert_eq!(
+            state.refreshing_providers(),
+            HashSet::from(["b".to_string()])
+        );
+        let later = Instant::now() + REFRESH_TTL + Duration::from_secs(1);
+        assert!(
+            state.refreshing_providers_at(later).is_empty(),
+            "a silent worker expires"
+        );
+    }
+
     fn provider_ctx(generation: u64) -> PluginRpcContext {
         PluginRpcContext {
             ui_generation: generation,

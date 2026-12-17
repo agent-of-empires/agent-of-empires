@@ -2294,6 +2294,69 @@ mod tests {
         }
     }
 
+    fn launch(
+        auth_mode: AuthMode,
+        behind_proxy: bool,
+        remote: bool,
+        has_passphrase: bool,
+    ) -> ServeLaunch {
+        ServeLaunch {
+            schema: super::super::serve::SERVE_LAUNCH_SCHEMA,
+            pid: 1,
+            instance_id: None,
+            profile: "default".into(),
+            core_only: false,
+            host: "127.0.0.1".into(),
+            port: 8080,
+            auth_mode,
+            has_passphrase,
+            behind_proxy,
+            allow_plaintext_remote: false,
+            read_only: false,
+            cityhall: false,
+            remote,
+            tunnel_name: None,
+            tunnel_url: None,
+            no_tailscale: false,
+            tailnet: false,
+            funnel_port: None,
+            allowed_host: Vec::new(),
+            allowed_origin: Vec::new(),
+            birth: None,
+            additional_fields: serde_json::Map::new(),
+        }
+    }
+
+    #[test]
+    fn passphrase_wall_and_core_only_have_no_printable_entry() {
+        // (auth, behind_proxy, remote, has_passphrase, unsupported). The passphrase wall covers
+        // loopback, and a token daemon with a passphrase still requires the login cookie.
+        for (auth, proxy, remote, has_passphrase, unsupported) in [
+            (AuthMode::Passphrase, true, false, true, true),
+            (AuthMode::Passphrase, false, false, true, true),
+            (AuthMode::Token, true, false, false, false),
+            (AuthMode::Token, false, true, true, true),
+            (AuthMode::Token, false, true, false, false),
+            (AuthMode::None, true, false, false, false),
+            (AuthMode::None, false, false, false, false),
+        ] {
+            let reason = unsupported_auth(&launch(auth, proxy, remote, has_passphrase));
+            assert_eq!(
+                reason.is_some(),
+                unsupported,
+                "{auth:?} proxy={proxy} remote={remote} passphrase={has_passphrase}: {reason:?}"
+            );
+        }
+        let reason = unsupported_auth(&launch(AuthMode::Passphrase, false, false, true)).unwrap();
+        assert!(reason.contains("loopback"), "{reason}");
+        assert!(reason.contains("--auth token"), "{reason}");
+
+        let mut core = launch(AuthMode::None, false, false, false);
+        core.core_only = true;
+        let reason = unsupported_auth(&core).unwrap();
+        assert!(reason.contains("core-only"), "{reason}");
+    }
+
     #[tokio::test]
     async fn probe_does_not_follow_a_redirect() {
         use std::sync::atomic::{AtomicUsize, Ordering};

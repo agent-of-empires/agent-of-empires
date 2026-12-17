@@ -1054,6 +1054,31 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn a_key_matching_no_server_is_kept_and_listed_as_unknown() {
+        let f = fixture().await;
+        let reply = put(&f.app, "global", json!({"key": "ghost", "enabled": false})).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
+
+        let ghost = row(&f.app, "", "ghost").await;
+        assert_eq!(ghost["unknown"], true);
+        assert_eq!(decision(&ghost), (false, "global"));
+        assert_eq!(row(&f.app, "", "docs").await["unknown"], false);
+
+        let reply = put(
+            &f.app,
+            "global",
+            json!({"key": "Team Docs", "enabled": false}),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
+        assert_eq!(
+            decision(&row(&f.app, "", "Team Docs").await),
+            (false, "global")
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn a_browser_session_without_elevation_cannot_write_a_toggle() {
         use base64::Engine;
 

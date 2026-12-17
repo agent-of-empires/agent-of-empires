@@ -2525,6 +2525,19 @@ mod tests {
         Arc::new(crate::acp::event_store::EventStore::open(&db_path, 100).expect("event store"))
     }
 
+    fn handoff_test_app_state(prior: Vec<Instance>) -> Arc<AppState> {
+        let event_store = handoff_test_event_store(&prior[0].id);
+        crate::server::test_support::build_test_app_state_impl_with_event_store(
+            prior,
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some(event_store),
+            |_| {},
+            |supervisor| supervisor,
+        )
+    }
+
     async fn pending_handoff(
         row: &Instance,
         pid: u32,
@@ -2699,6 +2712,126 @@ mod tests {
             assert_eq!(stored.agent_session_id, None, "{}", row.title);
             assert!(!stored.terminal_rebind_pending);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn disable_without_context_retires_an_unborn_producer_without_journal_debt(
+    ) -> anyhow::Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_app_state(|state| {
+            state.has_acknowledged_agent_hooks = true
+        })?;
+        let project = tempfile::tempdir()?;
+        let mut row = Instance::new("unborn terminal handoff", project.path().to_str().unwrap());
+        row.view = View::Structured;
+        row.source_profile = "default".into();
+        row.command = "sleep 60".into();
+        assert!(
+            row.acp_session_id.is_none(),
+            "this transition has no context to keep"
+        );
+        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(
+            crate::tmux::Session::generate_name(&row.id, &row.title),
+        );
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = handoff_test_app_state(vec![row.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let producer = state
+            .acp_supervisor
+            .reserve_spawn(
+                &row.id,
+                crate::acp::supervisor::ResumeKind::SpawnFirst,
+                crate::process::worker_registry::ResumeAuthority::Explicit,
+            )
+            .await?;
+        let lease = producer.lease().clone();
+        lease.set_admission(Some(crate::acp::supervisor::LaunchAdmission {
+            store: Arc::new(crate::session::Storage::open_unwatched(
+                &row.source_profile,
+            )?),
+            generation: row.lifecycle_generation,
+            namespace: Some(state.profile_namespace.clone()),
+        }));
+        let cancellation = lease.cancellation().clone();
+        let disabling = acp_disable(
+            State(state.clone()),
+            Path(row.id.clone()),
+            Default::default(),
+        );
+        tokio::pin!(disabling);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                response = &mut disabling => anyhow::bail!("terminal handoff answered before producer settlement: {}", response.into_response().status()),
+                _ = cancellation.cancelled() => Ok::<_, anyhow::Error>(()),
+            }
+        }).await??;
+        assert!(futures_util::poll!(&mut disabling).is_pending());
+        drop(producer);
+        assert!(lease.was_cancelled_before_birth());
+        assert!(lease.spawned_runner().is_none());
+        assert_eq!(
+            lease.prime(),
+            crate::acp::runner_lifecycle::PrimeOwnership::NotPrime
+        );
+        state.acp_supervisor.retry_pending_teardowns().await;
+        let response = tokio::time::timeout(std::time::Duration::from_secs(10), disabling)
+            .await?
+            .into_response();
+        if response.status() != StatusCode::OK {
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+            anyhow::bail!(
+                "no-context terminal handoff failed with {status}: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+        assert!(response
+            .headers()
+            .contains_key(crate::daemon::RUNTIME_REVISION_HEADER));
+        let storage = crate::session::Storage::open_unwatched("default")?;
+        let stored = storage.load()?;
+        let terminal = stored
+            .iter()
+            .find(|candidate| candidate.id == row.id)
+            .unwrap();
+        assert_eq!(terminal.view, View::Terminal);
+        assert!(terminal.lifecycle_generation > row.lifecycle_generation);
+        assert!(terminal.lifecycle_reservation.is_none());
+        let snapshot = state.runtime.snapshot(&state).await?;
+        let terminal = snapshot
+            .value
+            .contents
+            .sessions
+            .iter()
+            .find(|candidate| candidate.id == row.id)
+            .unwrap();
+        assert_eq!(terminal.view, View::Terminal);
+        assert_eq!(
+            terminal.agent_pane.state,
+            crate::session::PanePresence::Alive
+        );
+        state.acp_supervisor.forget_session(&row.id)?;
+        assert!(state
+            .acp_supervisor
+            .capture_retirement(&row.id)?
+            .lease
+            .is_none());
+        let next = state
+            .acp_supervisor
+            .reserve_spawn(
+                &row.id,
+                crate::acp::supervisor::ResumeKind::SpawnFirst,
+                crate::process::worker_registry::ResumeAuthority::Explicit,
+            )
+            .await?;
+        drop(next);
+        assert!(state
+            .acp_supervisor
+            .capture_retirement(&row.id)?
+            .lease
+            .is_none());
         Ok(())
     }
 

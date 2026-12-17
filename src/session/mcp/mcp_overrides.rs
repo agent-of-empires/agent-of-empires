@@ -612,6 +612,40 @@ mod tests {
         ));
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn reconcile_keeps_unknown_keys_on_retained_managed_servers() {
+        let _home = set_tmp_home();
+        let path = global_mcp_path().unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{ "mcpServers": {
+                "keep": { "type": "http", "url": "https://old", "headers": {"A": "1"},
+                          "timeout": 30,
+                          "_aoe": {"managed_by": "cityhall", "audit_id": "A"} },
+                "stale": { "type": "http", "url": "https://s", "_aoe": {"managed_by": "cityhall"} },
+                "mine": { "command": "m" }
+            } }"#,
+        )
+        .unwrap();
+
+        let removed =
+            reconcile_cityhall_servers(&[http("keep", "https://new", &[("B", "2")])]).unwrap();
+        assert_eq!(removed, vec!["stale"]);
+
+        let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            root["mcpServers"],
+            serde_json::json!({
+                "keep": { "type": "http", "url": "https://new", "headers": {"B": "2"},
+                          "timeout": 30,
+                          "_aoe": {"managed_by": "cityhall", "audit_id": "A"} },
+                "mine": { "command": "m" }
+            })
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]

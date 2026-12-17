@@ -867,6 +867,59 @@ mod tests {
 
     #[test]
     #[serial(hook_base)]
+    fn atomic_reply_stays_owner_readable_under_restrictive_umask() {
+        const CHILD_BASE: &str = "AOE_HOOK_ATOMIC_UMASK_CHILD_BASE";
+        const NAME: &str = "integration-omp.agent-of-empires.reply.json";
+        const RESPONSE: &[u8] = br#"{"response":{"kind":"approval","choice":"allow"}}"#;
+        if let Some(base) = std::env::var_os(CHILD_BASE) {
+            let _guard = BaseGuard::with_base(base.into());
+            let dir = open_instance_dir("atomic_reply").unwrap();
+            // Only this isolated, single-test child changes its process umask.
+            nix::sys::stat::umask(Mode::from_bits_truncate(0o777));
+            write_atomic(dir.as_fd(), NAME, RESPONSE).unwrap();
+            return;
+        }
+
+        let (_guard, base, _tmp) = BaseGuard::ready();
+        let dir = open_instance_dir("atomic_reply").unwrap();
+        let module = module_path!().split_once("::").unwrap().1;
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                &format!("{module}::atomic_reply_stays_owner_readable_under_restrictive_umask"),
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_BASE, &base);
+        let output = crate::process::run_with_timeout_process_group(
+            &mut command,
+            std::time::Duration::from_secs(20),
+        )
+        .unwrap()
+        .expect("restrictive-umask child timed out");
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let (metadata, bytes) = read_file_with_metadata_at(dir.as_fd(), NAME, 4096)
+            .unwrap()
+            .expect("child must publish the completed reply");
+        assert_eq!(metadata.permissions().mode() & 0o7777, 0o600);
+        assert_eq!(bytes, RESPONSE);
+        assert_eq!(
+            std::fs::read_dir(base.join("atomic_reply"))
+                .unwrap()
+                .count(),
+            1,
+            "atomic write must not leave a temporary file"
+        );
+    }
+
+    #[test]
+    #[serial(hook_base)]
     fn concurrent_writers_no_corruption() {
         let (_g, base, _tmp) = BaseGuard::ready();
         let dir = open_instance_dir("conc").unwrap();

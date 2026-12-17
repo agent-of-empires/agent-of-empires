@@ -4869,6 +4869,110 @@ mod tests {
         );
     }
 
+    /// Zoom keeps content, cursor and input on the agent pane.
+    #[test]
+    #[serial_test::serial]
+    fn a_zoomed_pane_falls_back_to_the_plain_capture() {
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+
+        let guard = TmuxTestSession::new("aoe_test_composite_zoom");
+        let session = start_composite_session(guard.name(), 40, 8, "sh -c 'echo ALPHA; sleep 30'");
+        wait_for_pane_text(&session, "ALPHA");
+        split_composite_session(&session, "sh -c 'echo BRAVO; sleep 30'");
+        wait_for_composite_text(&session, "BRAVO");
+
+        // Control: unzoomed, both panes, and one line per window row.
+        let unzoomed = session
+            .capture_window_composited(10)
+            .expect("composite unzoomed");
+        assert!(
+            unzoomed.contains("ALPHA") && unzoomed.contains("BRAVO"),
+            "control: split should composite both panes:\n{unzoomed}"
+        );
+
+        let zoom_target = session
+            .all_pane_ids(2, &crate::tmux::TmuxCommandDeadline::new())
+            .into_iter()
+            .nth(1)
+            .expect("second pane id");
+        let zoom = crate::tmux::tmux_command()
+            .args(["resize-pane", "-Z", "-t", &zoom_target])
+            .status()
+            .expect("tmux resize-pane -Z");
+        assert!(zoom.success(), "zoom must land or this tests nothing");
+        assert_eq!(
+            String::from_utf8_lossy(
+                &crate::tmux::tmux_command()
+                    .args([
+                        "display-message",
+                        "-p",
+                        "-t",
+                        &format!("{}:^", session.name),
+                        "-F",
+                        "#{window_zoomed_flag}",
+                    ])
+                    .output()
+                    .expect("zoom probe")
+                    .stdout
+            )
+            .trim(),
+            "1",
+            "tmux did not report the window as zoomed"
+        );
+
+        let zoomed = session
+            .capture_window_composited(10)
+            .expect("composite zoomed");
+        assert!(
+            !zoomed.contains('─') && !zoomed.contains('│'),
+            "zoomed frame painted border fill over the window:\n{zoomed}"
+        );
+        assert!(zoomed.contains("ALPHA") && !zoomed.contains("BRAVO"));
+        let agent = super::super::utils::first_pane_id_with_deadline(
+            &session.name,
+            &crate::tmux::TmuxCommandDeadline::new(),
+        )
+        .expect("agent pane");
+        let tty = crate::tmux::tmux_command()
+            .args(["display-message", "-p", "-t", &agent, "#{pane_tty}"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            session.pane_tty().unwrap(),
+            String::from_utf8_lossy(&tty.stdout).trim()
+        );
+        assert_eq!(
+            session.capture_window_composited_with_cursor(10).unwrap().1,
+            session.capture_pane_with_cursor(10).unwrap().1
+        );
+        assert!(crate::tmux::tmux_command()
+            .args(["set-window-option", "-t", &agent, "pane-base-index", "1"])
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(
+            session.pane_tty().unwrap(),
+            String::from_utf8_lossy(&tty.stdout).trim()
+        );
+
+        // Unzooming restores the composite rather than latching the fallback.
+        assert!(crate::tmux::tmux_command()
+            .args(["resize-pane", "-Z", "-t", &zoom_target])
+            .status()
+            .expect("tmux unzoom")
+            .success());
+        let restored = session
+            .capture_window_composited(10)
+            .expect("composite after unzoom");
+        assert!(
+            restored.contains("ALPHA") && restored.contains("BRAVO"),
+            "unzoom did not restore the composite:\n{restored}"
+        );
+    }
+
     /// #5850: a tmux client without a UTF-8 locale prints every byte outside printable ASCII
     /// as `_`. The locale reaches only a child test process, never this one's environment.
     #[test]

@@ -143,6 +143,55 @@ impl LineBuffer {
 mod tests {
     use super::*;
 
+    fn layer(id: &str, done: bool) -> LayerUpdate {
+        LayerUpdate {
+            id: id.into(),
+            done,
+        }
+    }
+
+    /// A layer reported done before its announcement counts once announced; an id never
+    /// announced stays uncounted, and the late announcement alone doesn't start unpacking.
+    #[test]
+    fn a_layer_done_before_its_announcement_counts_once_announced() {
+        use PullPhase::*;
+        let snap = |phase, done, known| ProgressSnapshot {
+            phase: Some(phase),
+            layers_done: Some(done),
+            layers_known: Some(known),
+        };
+        let cases: Vec<(&str, Vec<LayerUpdate>, ProgressSnapshot)> = vec![
+            (
+                "cached layer reported early",
+                vec![layer("a", false), layer("b", true), layer("b", false)],
+                snap(Downloading, 1, 2),
+            ),
+            (
+                "repeated early report",
+                vec![layer("b", true), layer("b", true), layer("b", false)],
+                snap(Downloading, 1, 1),
+            ),
+            (
+                "its own later done line",
+                vec![layer("b", true), layer("b", false), layer("b", true)],
+                snap(Unpacking, 1, 1),
+            ),
+            (
+                "never announced",
+                vec![layer("a", false), layer("c", true)],
+                snap(Downloading, 0, 1),
+            ),
+        ];
+        for (case, events, expected) in cases {
+            let mut progress = Progress::default();
+            for event in events {
+                progress.apply(event);
+                assert!(progress.done.is_subset(&progress.known), "{case}");
+            }
+            assert_eq!(progress.snapshot(), expected, "{case}");
+        }
+    }
+
     const CANCEL: &str =
         include_str!("../../tests/fixtures/pull-progress/docker-29.5.2-cancel.txt");
     const RETRY: &str = include_str!("../../tests/fixtures/pull-progress/docker-29.5.2-retry.txt");
