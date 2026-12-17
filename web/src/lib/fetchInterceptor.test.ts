@@ -278,6 +278,29 @@ describe("installFetchErrorToasts", () => {
       expect(clearToken).not.toHaveBeenCalled();
     });
 
+    it("a 401 whose body the switch to LoginPage aborts does not ask for a token", async () => {
+      storedToken = "tok";
+      await install();
+      const poll = new AbortController();
+      const cutOff = new ReadableStream<Uint8Array>({
+        start(body) {
+          poll.signal.addEventListener("abort", () => body.error(new DOMException("aborted", "AbortError")));
+        },
+      });
+      original
+        .mockResolvedValueOnce(new Response(cutOff, { status: 401 }))
+        .mockResolvedValueOnce(json(401, { error: "login_required" }));
+      // LoginPage replaces the dashboard, whose sessions poll is still reading its own 401.
+      const onLogin = listen(mod.LOGIN_REQUIRED_EVENT).mockImplementation(() => poll.abort());
+      const onExpired = listen(mod.TOKEN_EXPIRED_EVENT);
+      const reading = window.fetch("/api/sessions", { signal: poll.signal });
+      await window.fetch("/api/plugins/ui-state");
+      expect((await reading).status).toBe(401);
+      expect(onLogin).toHaveBeenCalledOnce();
+      expect(onExpired).not.toHaveBeenCalled();
+      expect(clearToken).not.toHaveBeenCalled();
+    });
+
     it.each<[string, string | null, () => [RequestInfo, RequestInit?]]>([
       ["init headers, token stored", "tok", () => ["/api/sessions", { headers: { Authorization: "Bearer own" } }]],
       ["init headers, no token", null, () => ["/api/sessions", { headers: { Authorization: "Bearer own" } }]],

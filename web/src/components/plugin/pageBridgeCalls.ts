@@ -1,23 +1,30 @@
 // The page bridge's call runner: runs a call resolveRequest allowed. See docs/plugin-api.md#page-bridge.
 
 import {
+  callPluginWorker,
   fetchPluginUiState,
   fetchPluginSessions,
   invokePluginAction,
   setSessionArchive,
   trashSession,
 } from "../../lib/api";
-import { BridgeRefusal, type BridgeCall } from "../../lib/pluginBridge";
+import { BridgeRefusal, type BridgeCall, type PageTabs } from "../../lib/pluginBridge";
 import { openExternalHref } from "../../lib/pluginHref";
 import type { SessionMenuRequest } from "./PluginSessionMenu";
 
 export type MenuArgs = Omit<SessionMenuRequest, "key" | "onClose">;
 
+/** How many `request` calls one page may have running. The worker answers them over a single pipe. */
+const MAX_WORKER_REQUESTS = 4;
+
 export interface PageHost {
+  /** The page's running `request` calls. One object per open page, so a poll does not reset the count. */
+  workerRequests: { running: number };
   /** `newTab` opens the session page in a new browser tab, split view or not. */
   openSession: (id: string, newTab: boolean) => void;
   /** Resolves with the picked page item's id, or null. */
   openMenu: (request: Omit<MenuArgs, "source">) => Promise<string | null>;
+  setTabs: (tabs: PageTabs) => void;
 }
 
 export async function runCall(call: BridgeCall, pluginId: string, host: PageHost): Promise<unknown> {
@@ -32,7 +39,11 @@ export async function runCall(call: BridgeCall, pluginId: string, host: PageHost
     case "plugins.uiState": {
       const reply = await fetchPluginUiState();
       if (!reply) throw new Error("ui state unavailable");
-      return reply;
+      // `hidden` reveals one of a plugin's settings, so only that plugin's pages get it.
+      const pages = reply.pages?.map(({ hidden, ...page }) =>
+        page.plugin_id === pluginId ? { ...page, hidden } : page,
+      );
+      return { ...reply, pages };
     }
     case "action": {
       // Always the frame's own plugin: a page can never reach another plugin's worker.
@@ -40,11 +51,29 @@ export async function runCall(call: BridgeCall, pluginId: string, host: PageHost
       if (!reply) throw new Error("action refused");
       return reply;
     }
+    case "request": {
+      const { workerRequests } = host;
+      if (workerRequests.running >= MAX_WORKER_REQUESTS) {
+        throw new BridgeRefusal("busy", `At most ${MAX_WORKER_REQUESTS} requests can run at a time.`);
+      }
+      workerRequests.running += 1;
+      try {
+        // As with `action`, always the frame's own plugin.
+        const reply = await callPluginWorker(pluginId, call.name, call.params);
+        if (!reply.ok) throw new BridgeRefusal("failed", reply.message ?? "request failed.");
+        return reply.result;
+      } finally {
+        workerRequests.running -= 1;
+      }
+    }
     case "openSession":
       host.openSession(call.sessionId, call.newTab);
       return null;
     case "openUrl":
       return { opened: openExternalHref(call.url) };
+    case "header.tabs":
+      host.setTabs({ tabs: call.tabs, selected: call.selected });
+      return null;
     // Null, not the session row, which is wider than the summary sessions.list hands a page.
     case "session.archive":
       await requireListed(pluginId, call.sessionId);

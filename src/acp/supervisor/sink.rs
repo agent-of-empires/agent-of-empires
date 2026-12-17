@@ -173,7 +173,7 @@ pub struct ChannelSink {
 
 struct Persister {
     writer_progress: Notify,
-    tx: broadcast::Sender<crate::server::AcpBroadcastFrame>,
+    tx: broadcast::Sender<crate::acp::protocol::AcpBroadcastFrame>,
     event_store: Arc<EventStore>,
     /// Live control-state projection read by prompt dispatch.
     control_cache: Arc<crate::acp::control_cache::ControlStateCache>,
@@ -296,7 +296,7 @@ impl DrainWrites<'_> {
 
 impl ChannelSink {
     pub fn new(
-        tx: broadcast::Sender<crate::server::AcpBroadcastFrame>,
+        tx: broadcast::Sender<crate::acp::protocol::AcpBroadcastFrame>,
         event_store: Arc<EventStore>,
         control_cache: Arc<crate::acp::control_cache::ControlStateCache>,
     ) -> Self {
@@ -880,7 +880,7 @@ impl Persister {
         };
         self.control_cache
             .record_start_error(session_id, start_error);
-        let _ = self.tx.send(crate::server::AcpBroadcastFrame {
+        let _ = self.tx.send(crate::acp::protocol::AcpBroadcastFrame {
             session_id: session_id.to_string(),
             seq,
             event: Arc::new(event.clone()),

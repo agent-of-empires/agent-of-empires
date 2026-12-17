@@ -2611,6 +2611,34 @@ pub fn parent_and_argv0(pid: u32) -> Option<(u32, String)> {
     }
 }
 
+/// Read the controlling terminal's foreground group ID, which is its leader's PID.
+/// A group can outlive its leader; callers needing a live process must verify it.
+pub(crate) fn foreground_group_leader(pane_pid: u32) -> anyhow::Result<Option<u32>> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        platform::foreground_group_leader(pane_pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pane_pid;
+        Ok(None)
+    }
+}
+
+/// Read Linux's executable file identity, independent of the process's birth.
+/// On macOS the birth identity already changes across exec.
+pub(crate) fn foreground_image_identity(pid: u32) -> anyhow::Result<Option<String>> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::foreground_image_identity(pid)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        Ok(None)
+    }
+}
+
 /// Get the foreground process group leader PID for a given shell PID
 /// This finds the actual process that has the terminal foreground
 pub fn get_foreground_pid(shell_pid: u32) -> Option<u32> {

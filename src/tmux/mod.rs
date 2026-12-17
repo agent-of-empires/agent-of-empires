@@ -21,7 +21,7 @@ pub(crate) mod wraps;
 
 pub use composite::PaneGeom;
 pub use detect::{HookObservation, InputLine, InputLineWait, Observation, ObservationKey};
-pub(crate) use session::{peel_trailing_semicolons, submit_text, SubmitText};
+pub(crate) use session::{submit_text, InputPane, SubmitText};
 pub use session::{
     PaneCursor, PaneEnvMutation, ReadyIn, Session, SIZE_OWNER_HEARTBEAT, SIZE_OWNER_TTL,
     VT_OWNER_TTL,
@@ -1012,7 +1012,7 @@ fn is_aoe_session(name: &str) -> bool {
 /// carries. Immutable across renames: only the title portion of the name
 /// moves, so this is the durable handle from a session row to its panes.
 fn id_suffix(session_id: &str) -> String {
-    format!("_{}", crate::cli::truncate_id(session_id, 8))
+    format!("_{}", crate::util::truncate_id(session_id, 8))
 }
 
 /// How one kind of aoe tmux session's name is shaped for one session id, so a
@@ -1844,9 +1844,7 @@ fn parse_pane_metadata(output: &str) -> HashMap<String, PaneMetadata> {
         if !session_id
             .strip_prefix('$')
             .is_some_and(|id| !id.is_empty() && id.bytes().all(|ch| ch.is_ascii_digit()))
-            || !pane_id
-                .strip_prefix('%')
-                .is_some_and(|id| !id.is_empty() && id.bytes().all(|ch| ch.is_ascii_digit()))
+            || !utils::is_pane_id(pane_id)
         {
             continue;
         }

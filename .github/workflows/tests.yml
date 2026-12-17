@@ -113,13 +113,19 @@ jobs:
       - uses: taiki-e/install-action@v2.90.11
         with:
           tool: cargo-nextest
+      # Both runner images ship these. Installing only what is missing keeps the
+      # job independent of the package servers.
       - name: Install runtime test prerequisites
-        run: sudo apt-get update && sudo apt-get install -y tmux jq python3
+        run: |
+          dpkg -s tmux jq python3 >/dev/null 2>&1 ||
+            { sudo apt-get update && sudo apt-get install -y tmux jq python3; }
       - name: Check tmux
         run: tmux -V
       - name: Install isolated namespace test prerequisites
         if: matrix.leg == 'core-rest' || matrix.leg == 'web-e2e'
-        run: sudo apt-get install -y bubblewrap iproute2 apparmor
+        run: |
+          dpkg -s bubblewrap iproute2 apparmor >/dev/null 2>&1 ||
+            { sudo apt-get update && sudo apt-get install -y bubblewrap iproute2 apparmor; }
       # RunsOn appends `. /etc/environment` to /etc/profile, so every login shell
       # resets PATH and aoe's login-shell launches lose the e2e stub dirs.
       - name: Keep inherited PATH in login shells
@@ -155,6 +161,19 @@ jobs:
         if: matrix.leg == 'core-rest'
         working-directory: acp-worker/aoe-agent
         run: npm ci
+      # GitHub-hosted runners have 16 GB of memory and 3 GB of swap. rustc takes
+      # about 15 GB for the lib tests alone, and a runner that runs out of memory
+      # hangs until the job times out. /mnt is a separate disk on some runners and
+      # on the root disk on the rest; both have room.
+      - name: Add swap (GitHub-hosted)
+        if: runner.environment == 'github-hosted'
+        run: |
+          sudo fallocate -l 8G /mnt/aoe-swapfile
+          sudo chmod 600 /mnt/aoe-swapfile
+          sudo mkswap /mnt/aoe-swapfile
+          sudo swapon /mnt/aoe-swapfile
+          free -m
+          df -h / /mnt
       # Built before the 10 minute suite so a bad download fails fast.
       - name: Cache tmux 3.8
         id: tmux-vt-cache
@@ -166,6 +185,7 @@ jobs:
       - name: Install tmux 3.8 for VT revocation
         if: matrix.leg == 'web-e2e' && steps.tmux-vt-cache.outputs.cache-hit != 'true'
         run: |
+          sudo apt-get update
           sudo apt-get install -y build-essential bison libevent-dev libncurses-dev pkg-config
           cd "$RUNNER_TEMP"
           curl -fsSLO --retry 5 --retry-all-errors --retry-delay 3 https://github.com/tmux/tmux/releases/download/3.8/tmux-3.8.tar.gz
@@ -186,7 +206,13 @@ jobs:
       # trade wall time for flake risk on tests that wait on an ACP handshake.
       - name: Build tests (web, e2e)
         if: matrix.leg == 'web-e2e'
-        run: cargo test --features web,e2e-tests --test e2e --test integration --lib --no-run
+        run: |
+          # The lib and its tests do not fit in a GitHub-hosted runner's memory
+          # together, so the tests compile first there.
+          if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
+            cargo test --features web,e2e-tests --lib --no-run
+          fi
+          cargo test --features web,e2e-tests --test e2e --test integration --lib --no-run
       - name: Cargo test (web, e2e only)
         if: matrix.leg == 'web-e2e' && github.event_name != 'push'
         env:
@@ -268,7 +294,13 @@ jobs:
               > "$RUNNER_TEMP/no-node/$stub"
             chmod +x "$RUNNER_TEMP/no-node/$stub"
           done
-          PATH="$RUNNER_TEMP/no-node:$PATH" cargo nextest run --no-run
+          export PATH="$RUNNER_TEMP/no-node:$PATH"
+          # Lib tests first, as in the web-e2e build. It stays in this step so
+          # build.rs never runs without the stubs.
+          if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
+            cargo nextest run --lib --no-run
+          fi
+          cargo nextest run --no-run
       - name: Cargo test (default features, everything except e2e)
         if: matrix.leg == 'core-rest' && github.event_name != 'push'
         # Echo the temp root so a silently-dropped TMPDIR is visible in the log
@@ -787,7 +819,7 @@ jobs:
         with:
           manifest-key: playwright-live
       - name: Install tmux
-        run: sudo apt-get update && sudo apt-get install -y tmux
+        run: dpkg -s tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }
       # Debug build instead of --release: --release with LTO and
       # codegen-units=1 cost ~6 min on the GitHub runner; debug builds
       # the same binary in ~2 min with no relevant runtime difference

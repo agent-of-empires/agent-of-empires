@@ -140,7 +140,7 @@ test.describe("Live updates delayed", () => {
     {
       name: "a plugin page with a Session in the split",
       url: "/plugins/acme.kit/board?session=s-1",
-      controls: ["Split view", "Toggle terminal pane", "Panes"],
+      controls: ["Toggle terminal pane", "Panes"],
     },
   ]) {
     test(`${name} keeps its header controls beside the status, a dot below 1024px`, async ({ page }) => {
@@ -153,9 +153,6 @@ test.describe("Live updates delayed", () => {
       );
       await page.route(`**${BOARD.url}/ticket`, (r) => r.fulfill({ status: 204 }));
       await page.route(`**${BOARD.url}`, (r) => r.fulfill({ contentType: "text/html", body: "<p>board</p>" }));
-      await page.addInitScript(() => {
-        if (window.origin !== "null") localStorage.setItem("aoe-plugin-page-split:acme.kit/board", "true");
-      });
       await page.goto(url);
       const header = page.getByRole("banner");
       const dot = header.getByRole("button", { name: TEXT });

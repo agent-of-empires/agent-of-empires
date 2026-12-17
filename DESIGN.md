@@ -48,7 +48,7 @@ the brand even when product surfaces use a different theme.
 
 Themes are flat TOML palettes. Builtins live in `themes/builtin/`; user themes
 live in the app directory under `themes/`. The schema and loader are in
-`src/tui/styles/themes.rs`. Optional metadata selects dark or light appearance
+`src/theme/themes.rs`. Optional metadata selects dark or light appearance
 and a Shiki syntax theme.
 
 The TUI reads `Theme` directly. The server maps it to `ResolvedTheme`, whose CSS
@@ -105,7 +105,7 @@ content. It is denser and quieter than the marketing site.
   `text-status-running`, and `border-surface-700`.
 - Primary and secondary text meet WCAG AAA (7:1) against every surface they
   sit on, with primary always ahead of secondary; dim text meets AA (4.5:1).
-  The theme projection in `src/tui/styles/resolved.rs` lifts each role until
+  The theme projection in `src/theme/resolved.rs` lifts each role until
   it does.
 - The open session's sidebar row must meet WCAG's 3:1 non-text contrast
   against every surface its indicator can sit on. A surface-ramp step alone
@@ -136,7 +136,8 @@ content. It is denser and quieter than the marketing site.
   agent pane and each dock group are `surface-900` cards with a 12px radius, a
   faint border and 8px gaps, as in Claude Code desktop. The header and sidebar
   sit on the canvas without borders. Tabs are plain text, the active one
-  brighter; a count follows its label (`Diff 3`).
+  brighter; a count follows its label (`Diff 3`). A plugin page's tabs in the
+  header follow this too, and sit in the title's pill on a phone.
 - The sidebar reads like Claude Code desktop's: **New session** and **Search**
   rows first, one List options button by the Sessions label, quiet sentence-case
   section labels, inset rounded rows, and the open session as a soft filled

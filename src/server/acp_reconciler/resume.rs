@@ -507,7 +507,11 @@ async fn build_spawn_request(
             inst.agent_provider.clone(),
             inst.selected_claude_store_pin(),
             inst.clone(),
-            target.stored_acp_session_id.is_none()
+            // A view switch may have recorded the terminal conversation without seeing it.
+            target
+                .stored_acp_session_id
+                .as_ref()
+                .is_none_or(|stored| inst.agent_session_id.as_ref() == Some(stored))
                 && (inst.agent_session_id.is_some() || inst.pi_session_path.is_some()),
             inst.workspace_info.clone(),
         )
@@ -854,6 +858,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(req.model.as_deref(), Some("claude-opus-5"));
+    }
+
+    /// Without it, a failed load of a switched conversation starts a new one unannounced.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn build_spawn_request_expects_the_conversation_a_view_switch_recorded() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        for (case, stored, terminal, expected) in [
+            ("switched", Some("sid"), Some("sid"), true),
+            ("no stored id", None, Some("sid"), true),
+            ("its own conversation", Some("acp"), Some("sid"), false),
+            ("structured only", Some("acp"), None, false),
+        ] {
+            let mut inst = Instance::new(case, "/tmp/aoe-prior-conversation");
+            inst.source_profile = "default".into();
+            inst.view = crate::session::View::Structured;
+            inst.acp_session_id = stored.map(Into::into);
+            inst.agent_session_id = terminal.map(Into::into);
+            crate::server::test_support::seed_instances_on_disk_for_test(
+                "default",
+                vec![inst.clone()],
+            );
+            let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
+            let req = build_spawn_request(
+                &state.session_service,
+                &ResumeTarget::from_instance(&inst),
+                LaunchOrigin::Unattended,
+            )
+            .await
+            .unwrap();
+            assert_eq!(req.prior_conversation, expected, "{case}");
+        }
     }
 
     #[tokio::test]

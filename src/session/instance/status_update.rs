@@ -2107,6 +2107,65 @@ provider_versions = ["^18"]
         crate::hooks::cleanup_hook_status_dir(&inst.id);
     }
 
+    /// #3738: a dev server left running must not hold Running past the limit, whether the Daemon
+    /// watched the limit pass over an unchanged screen or restarted in between.
+    #[test]
+    #[serial_test::serial]
+    fn claude_background_shell_hold_ends_for_a_running_and_a_restarted_daemon() {
+        let home = crate::session::test_support::isolate_app_dir();
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let secs = std::time::Duration::from_secs;
+        let limit = tmux::detect::rule_max_age("claude", "background_shell")
+            .expect("background_shell declares a bound");
+
+        let mut inst = Instance::new("aoe_test_6910_shell_hold", "/tmp");
+        inst.tool = "claude".into();
+        inst.view = crate::session::View::Terminal;
+        let name = tmux::Session::generate_name(&inst.id, &inst.title);
+        let cache = crate::tmux::SessionCacheGuard::capture();
+        cache.force_present(&[name.as_str()]);
+
+        let rule = "─".repeat(60);
+        let pane_file = home.path().join("pane.txt");
+        std::fs::write(
+            &pane_file,
+            format!("✻ Worked for 21m 25s · 1 shell still running\n\n{rule}\n❯ \n{rule}\nend\n"),
+        )
+        .expect("write pane fixture");
+        let _pane = spawn_pane(
+            &name,
+            &format!("cat {}; sleep 300", shell_quote(&pane_file)),
+        );
+        assert!(wait_for_pane(&name, "end"), "the fixture never painted");
+        let metadata = live_pane_metadata(&name, "claude", Some(100));
+
+        write_hook_status(&inst.id, "idle");
+        inst.update_status_with_metadata(Some(&metadata), None);
+        assert_eq!(inst.status, Status::Running, "just after Stop");
+        let stored = serde_json::to_string(&inst).expect("store the row");
+
+        set_hook_status_mtime(&inst.id, std::time::SystemTime::now() - limit - secs(1));
+        // The last poll saw this same write just before the limit.
+        let modified = HookRead::load(&inst.id)
+            .and_then(|hook| hook.modified)
+            .expect("hook mtime");
+        let stamp = inst.detection.hook.as_mut().expect("the poll stamps it");
+        stamp.modified = modified;
+        stamp.read_at = modified + limit - secs(1);
+        inst.update_status_with_metadata(Some(&metadata), None);
+        assert_eq!(inst.status, Status::Idle, "running Daemon");
+
+        let mut restarted: Instance = serde_json::from_str(&stored).expect("load the row");
+        assert_eq!(restarted.status, Status::Running, "fixture invariant");
+        restarted.update_status_with_metadata(Some(&metadata), None);
+        assert_eq!(restarted.status, Status::Idle, "restarted Daemon");
+
+        crate::hooks::cleanup_hook_status_dir(&inst.id);
+    }
+
     /// A plugin that writes hook files keeps that signal when it also declares
     /// pane rules: a declared manifest has no hook rule, so the pane stays the
     /// fallback instead of outranking the agent's own report.
@@ -3347,7 +3406,7 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
             latched.unknown_since = Some(std::time::Instant::now() - Duration::from_secs(60));
             latched.update_status_with_metadata_inner(None, None);
             assert_eq!(latched.last_error.as_deref(), Some(gone.as_str()));
-            assert!(crate::cli::session::is_terminated(
+            assert!(is_terminated(
                 latched.status,
                 &latched.last_error,
                 false,
@@ -3460,7 +3519,7 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
             inst.unknown_since = Some(std::time::Instant::now() - Duration::from_secs(60));
             inst.update_status_with_metadata_inner(None, None);
             assert_eq!(inst.last_error.as_deref(), Some(gone.as_str()));
-            assert!(crate::cli::session::is_terminated(
+            assert!(is_terminated(
                 inst.status,
                 &inst.last_error,
                 false,
@@ -3577,7 +3636,7 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
         // refusing stays Gone. Every row runs before the assertion.
         {
             let terminated = |inst: &Instance| {
-                crate::cli::session::is_terminated(
+                is_terminated(
                     inst.status,
                     &inst.last_error,
                     false,

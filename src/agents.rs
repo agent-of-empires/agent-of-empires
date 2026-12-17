@@ -328,9 +328,8 @@ pub struct ResolvedHookEvent {
     pub status: Option<HookStatus>,
     pub identity_field: Option<HookIdentityField>,
     pub waiting_tools: Vec<String>,
-    /// Binary of the agent whose config declares this event. The identity publisher carries it
-    /// so a nested agent of another kind cannot publish into the pane's sidecar, and Claude's
-    /// status writers use it to bind to the pane's `session_id`.
+    /// Binary of the agent whose config declares this event. The hooks carry it so they write only
+    /// in that agent's pane, and Claude's status writers also bind to the pane's `session_id`.
     pub publisher: Option<String>,
 }
 
@@ -424,6 +423,8 @@ pub struct AgentDef<'a> {
     pub instruction_flag: Option<&'a str>,
     /// One argv token placed before the prompt; never contains a `{}` placeholder.
     pub oneshot_flag: Option<&'a str>,
+    /// A plugin's declaration that `oneshot_flag` takes the prompt as its value.
+    pub oneshot_flag_takes_prompt: bool,
     pub model_flag: Option<&'a str>,
     pub set_default_command: bool,
     pub detect_status: fn(&str) -> Status,
@@ -621,6 +622,7 @@ const fn agent(
         spans_agent_generations: false,
         instruction_flag: None,
         oneshot_flag: None,
+        oneshot_flag_takes_prompt: false,
         model_flag: None,
         set_default_command: false,
         detect_status: status_detection::detect_hook_only_status,
@@ -1039,10 +1041,11 @@ impl AgentDef<'_> {
         }
     }
 
-    /// Value-binding `-p` (copilot, gemini, kimi, vibe) takes the prompt as its value, so model
-    /// args must trail the prompt.
+    /// Value-binding `-p` (copilot, gemini, kimi, vibe, or as a plugin declares) takes the prompt as its
+    /// value, so model args must trail the prompt.
     pub fn oneshot_flag_binds_prompt(&self) -> bool {
-        matches!(self.name, "copilot" | "gemini" | "kimi" | "vibe")
+        self.oneshot_flag_takes_prompt
+            || matches!(self.name, "copilot" | "gemini" | "kimi" | "vibe")
     }
 
     /// Documented flag naming the agent's own session at launch. Gated by

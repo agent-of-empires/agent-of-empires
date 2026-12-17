@@ -196,6 +196,20 @@ pub struct TranscriptPrefixState {
     steering: bool,
 }
 
+/// The fields that decide which group and message start a chunk row gets.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptGrouping {
+    open_message_group: Option<String>,
+    last_message_id: Option<String>,
+    turn_has_message_text: bool,
+    open_thought_group: Option<String>,
+    last_thought_id: Option<String>,
+    thought_start_pending: bool,
+    turn_active: bool,
+    turn_has_output: bool,
+    steering: bool,
+}
+
 /// Folds the ACP `Event` stream into an ordered [`TranscriptRow`] list.
 #[derive(Debug, Clone, Default)]
 pub struct TranscriptModel {
@@ -237,6 +251,13 @@ pub struct TranscriptModel {
 impl TranscriptModel {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn with_steering(steering: bool) -> Self {
+        Self {
+            steering,
+            ..Self::default()
+        }
     }
 
     pub fn rows(&self) -> &[TranscriptRow] {
@@ -315,6 +336,69 @@ impl TranscriptModel {
             turn_active: *turn_active,
             turn_has_output: *turn_has_output,
             steering: *steering,
+        }
+    }
+
+    pub fn grouping(&self) -> TranscriptGrouping {
+        let Self {
+            rows: _,
+            row_ids: _,
+            row_seq: _,
+            tool_start_seq: _,
+            tools: _,
+            retained_orphans: _,
+            elicitation_tool_ids: _,
+            open_message_group,
+            last_message_id,
+            turn_has_message_text,
+            open_thought_group,
+            last_thought_id,
+            thought_start_pending,
+            last_seq: _,
+            turn_active,
+            turn_has_output,
+            steering,
+            prior_rows_unseen: _,
+        } = self;
+        TranscriptGrouping {
+            open_message_group: open_message_group.clone(),
+            last_message_id: last_message_id.clone(),
+            turn_has_message_text: *turn_has_message_text,
+            open_thought_group: open_thought_group.clone(),
+            last_thought_id: last_thought_id.clone(),
+            thought_start_pending: *thought_start_pending,
+            turn_active: *turn_active,
+            turn_has_output: *turn_has_output,
+            steering: *steering,
+        }
+    }
+
+    /// A model that holds only `grouping`, so it names groups as one that
+    /// observed everything up to `last_seq` would.
+    pub fn from_grouping(grouping: TranscriptGrouping, last_seq: u64) -> Self {
+        let TranscriptGrouping {
+            open_message_group,
+            last_message_id,
+            turn_has_message_text,
+            open_thought_group,
+            last_thought_id,
+            thought_start_pending,
+            turn_active,
+            turn_has_output,
+            steering,
+        } = grouping;
+        Self {
+            open_message_group,
+            last_message_id,
+            turn_has_message_text,
+            open_thought_group,
+            last_thought_id,
+            thought_start_pending,
+            turn_active,
+            turn_has_output,
+            steering,
+            last_seq,
+            ..Self::default()
         }
     }
 
@@ -1642,6 +1726,18 @@ mod tests {
         (model, deltas)
     }
 
+    fn chunk_groups(rows: &[TranscriptRow]) -> Vec<(String, String, bool)> {
+        rows.iter()
+            .filter(|r| {
+                matches!(
+                    r.kind,
+                    TranscriptRowKind::Message | TranscriptRowKind::Thinking
+                )
+            })
+            .map(|r| (r.id.clone(), r.group_id.clone(), r.message_start))
+            .collect()
+    }
+
     /// A model restored from a stored prefix at any `c <= since` renders the
     /// rest of the log exactly as one that observed everything up to `since`.
     #[test]
@@ -1662,9 +1758,18 @@ mod tests {
         let log = [
             prompt("one"),
             message("hi", Some("m-1")),
+            message("there", Some("m-1")),
             Event::AgentThoughtChunk {
                 text: "hmm".into(),
                 message_id: Some("th-1".into()),
+            },
+            Event::AgentThoughtChunk {
+                text: "more".into(),
+                message_id: Some("th-1".into()),
+            },
+            Event::AgentThoughtChunk {
+                text: "next".into(),
+                message_id: Some("th-2".into()),
             },
             started(tool("span", "Bash")),
             content("span", "partial"),
@@ -1695,6 +1800,8 @@ mod tests {
             prompt("three"),
             completed("reuse", true, "second"),
             message("x", None),
+            message("y", None),
+            message("z", Some("m-3")),
             stopped("end_turn"),
         ];
         for since in 0..=log.len() {
@@ -1712,6 +1819,13 @@ mod tests {
                 assert_eq!(masked(&deltas), masked(&expected_deltas), "{case}");
                 assert_eq!(masked(model.rows()), masked(expected.rows()), "{case}");
                 assert_eq!(model.prefix_state(), expected.prefix_state(), "{case}");
+                let from_grouping = TranscriptModel::from_grouping(prefix.grouping(), c as u64);
+                let (grouped, _) = resume(from_grouping, &log, c, since);
+                assert_eq!(
+                    chunk_groups(grouped.rows()),
+                    chunk_groups(expected.rows()),
+                    "{case}: grouping"
+                );
             }
         }
     }
@@ -1774,6 +1888,18 @@ mod tests {
                 let below = fold(log[..c].to_vec());
                 let stitched: Vec<_> = below.rows().iter().chain(seeded.rows()).cloned().collect();
                 assert_eq!(groups(&stitched), groups(full.rows()), "c {c}: {log:?}");
+                let (grouped, _) = resume(
+                    TranscriptModel::from_grouping(prefix.grouping(), c as u64),
+                    &log,
+                    c,
+                    c,
+                );
+                let stitched: Vec<_> = below.rows().iter().chain(grouped.rows()).cloned().collect();
+                assert_eq!(
+                    groups(&stitched),
+                    groups(full.rows()),
+                    "c {c}: from grouping: {log:?}"
+                );
             }
         }
     }

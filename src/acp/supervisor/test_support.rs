@@ -523,7 +523,7 @@ impl BroadcastSink for StoppedHook {
 pub(super) fn channel_sink() -> (
     Arc<ChannelSink>,
     Arc<EventStore>,
-    broadcast::Receiver<crate::server::AcpBroadcastFrame>,
+    broadcast::Receiver<crate::acp::protocol::AcpBroadcastFrame>,
     tempfile::TempDir,
 ) {
     channel_sink_with_cache(Arc::new(crate::acp::control_cache::ControlStateCache::new()))
@@ -534,7 +534,7 @@ pub(super) fn channel_sink_with_cache(
 ) -> (
     Arc<ChannelSink>,
     Arc<EventStore>,
-    broadcast::Receiver<crate::server::AcpBroadcastFrame>,
+    broadcast::Receiver<crate::acp::protocol::AcpBroadcastFrame>,
     tempfile::TempDir,
 ) {
     let tmp = tempfile::TempDir::new().unwrap();
