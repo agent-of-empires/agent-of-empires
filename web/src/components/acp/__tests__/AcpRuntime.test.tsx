@@ -305,9 +305,10 @@ describe("AcpRuntime", () => {
     });
 
     it.each([
-      ["text typed", "newer", false],
-      ["a file staged", "", true],
-    ])("stays in the transcript labelled Not sent, with why, over %s meanwhile", async (_label, text, stage) => {
+      ["text typed", "newer", false, null],
+      ["a file staged", "", true, null],
+      ["text another tab saved", "", false, "theirs"],
+    ])("stays in the transcript labelled Not sent, with why, over %s meanwhile", async (_label, text, stage, saved) => {
       session.activity = [];
       const field = typed(text);
       const release = answer(unsent("row-1"));
@@ -315,11 +316,13 @@ describe("AcpRuntime", () => {
       await flush();
       await click(view, "append");
       if (stage) await click(view, "stage");
+      if (saved) window.localStorage.setItem("acp:draft:sess-unsent-typed", saved);
       await release();
       expect(unsentRows.markPromptNotSent).toHaveBeenCalledWith("row-1", "go", undefined, "Refused (400): too long");
       expect(unsentRows.showSendFailure).not.toHaveBeenCalled();
       expect(unsentRows.forgetUnsentPrompt).not.toHaveBeenCalled();
       expect(field.load).not.toHaveBeenCalled();
+      expect(window.localStorage.getItem("acp:draft:sess-unsent-typed")).toBe(saved);
     });
 
     it.each([
