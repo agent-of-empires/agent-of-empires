@@ -33,7 +33,6 @@ pub(crate) fn session_response_from_instance(inst: &Instance) -> SessionResponse
             load().session(),
             &crate::json_probe::Memo::default(),
         );
-        response.claude_fullscreen = inst.tool == "claude" && response.agent_profile.fullscreen;
     }
     response
 }
@@ -235,7 +234,6 @@ pub(super) fn session_response_from_instance_with_plan(
             &inst.tool,
             &inst.effective_acp_agent_with(crate::session::config::SessionConfig::default),
         ),
-        claude_fullscreen: inst.tool == "claude" && agent_profile_wire.fullscreen,
         agent_profile: agent_profile_wire,
         // A session converted by `attach_project` (#3103) has a real
         // `workspace_info`, so both repos list here with no special case.
