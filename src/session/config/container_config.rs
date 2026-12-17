@@ -6,6 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use anyhow::{Context, Result};
 
@@ -40,19 +41,19 @@ const SANDBOX_GITCONFIG_SEED: &str = r#"[credential "https://github.com"]
 /// Positive configuration/resource policy for one native config mount.
 /// Runtime paths below are alias guards, never a negative copy policy or proof
 /// that a pre-existing sandbox history belongs to its current instance.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct AgentConfigMount {
     tool_name: &'static str,
-    host_rel: &'static str,
-    container_suffix: &'static str,
+    host_rel: String,
+    container_suffix: String,
     /// Only these regular configuration files may be refreshed from the host.
-    copy_files: &'static [&'static str],
+    copy_files: Vec<String>,
     seed_files: &'static [(&'static str, &'static str)],
     /// Approved code/resource collections, seeded only while individually absent.
-    copy_dirs: &'static [&'static str],
+    copy_dirs: Vec<String>,
     keychain_credential: Option<(&'static str, &'static str)>,
-    home_seed_files: &'static [(&'static str, &'static str)],
-    preserve_files: &'static [&'static str],
+    home_seed_files: Vec<(&'static str, &'static str)>,
+    preserve_files: Vec<String>,
     /// Shared rotating credentials retain their existing separately locked flow.
     shared_credential_files: &'static [&'static str],
     /// The agent's sandbox login, when it has one.
@@ -62,16 +63,66 @@ struct AgentConfigMount {
     /// Seed-once consistent snapshots, not raw database/sidecar copies.
     sqlite_seed_files: &'static [&'static str],
     /// Known native state paths/globs relative to this mount, for resource alias checks.
+    native_state_paths: Vec<String>,
+    host_process_markers: Vec<String>,
+}
+
+/// A row of [`BUILTIN_MOUNTS`], written as literals.
+struct BuiltinMount {
+    tool_name: &'static str,
+    host_rel: &'static str,
+    container_suffix: &'static str,
+    copy_files: &'static [&'static str],
+    seed_files: &'static [(&'static str, &'static str)],
+    copy_dirs: &'static [&'static str],
+    keychain_credential: Option<(&'static str, &'static str)>,
+    home_seed_files: &'static [(&'static str, &'static str)],
+    preserve_files: &'static [&'static str],
+    shared_credential_files: &'static [&'static str],
+    login: Option<&'static AgentLogin>,
+    credential_pairs: &'static [(&'static str, &'static str)],
+    sqlite_seed_files: &'static [&'static str],
     native_state_paths: &'static [&'static str],
     host_process_markers: &'static [&'static str],
 }
 
-/// The sole source-copy registry. Unknown root files never gain copy authority.
+impl From<&BuiltinMount> for AgentConfigMount {
+    fn from(row: &BuiltinMount) -> Self {
+        let owned = |list: &[&str]| list.iter().map(|item| (*item).to_owned()).collect();
+        Self {
+            tool_name: row.tool_name,
+            host_rel: row.host_rel.to_owned(),
+            container_suffix: row.container_suffix.to_owned(),
+            copy_files: owned(row.copy_files),
+            seed_files: row.seed_files,
+            copy_dirs: owned(row.copy_dirs),
+            keychain_credential: row.keychain_credential,
+            home_seed_files: row.home_seed_files.to_vec(),
+            preserve_files: owned(row.preserve_files),
+            shared_credential_files: row.shared_credential_files,
+            login: row.login,
+            credential_pairs: row.credential_pairs,
+            sqlite_seed_files: row.sqlite_seed_files,
+            native_state_paths: owned(row.native_state_paths),
+            host_process_markers: owned(row.host_process_markers),
+        }
+    }
+}
+
+static AGENT_CONFIG_MOUNTS: LazyLock<Vec<AgentConfigMount>> =
+    LazyLock::new(|| BUILTIN_MOUNTS.iter().map(AgentConfigMount::from).collect());
+
+/// The sole source-copy registry, in table order. Unknown root files never
+/// gain copy authority.
+fn agent_config_mounts() -> &'static [AgentConfigMount] {
+    &AGENT_CONFIG_MOUNTS
+}
+
 /// MCP servers reach sandboxed agents only through ACP forwarding, so Claude's host
 /// `.claude.json` is never copied. Other agents' MCP-bearing config files below are
 /// still copied verbatim, a known gap.
-const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
-    AgentConfigMount {
+const BUILTIN_MOUNTS: &[BuiltinMount] = &[
+    BuiltinMount {
         tool_name: "claude",
         host_rel: ".claude",
         container_suffix: ".claude",
@@ -105,7 +156,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         ],
         host_process_markers: &[".in_use", ".last_inuse_sweep"],
     },
-    AgentConfigMount {
+    BuiltinMount {
         tool_name: "opencode",
         host_rel: ".local/share/opencode",
         container_suffix: ".local/share/opencode",
@@ -122,7 +173,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         native_state_paths: &["opencode.db*", "storage", "log", "snapshot"],
         host_process_markers: &[],
     },
-    AgentConfigMount {
+    BuiltinMount {
         tool_name: "opencode",
         host_rel: ".config/opencode",
         container_suffix: ".config/opencode",
@@ -139,7 +190,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         native_state_paths: &[],
         host_process_markers: &[],
     },
-    AgentConfigMount {
+    BuiltinMount {
         tool_name: "codex",
         host_rel: ".codex",
         container_suffix: ".codex",
@@ -166,7 +217,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         ],
         host_process_markers: &[],
     },
-    AgentConfigMount {
+    BuiltinMount {
         tool_name: "gemini",
         host_rel: ".gemini",
         container_suffix: ".gemini",
@@ -191,7 +242,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         native_state_paths: &["tmp", "history", "sessions", "cache"],
         host_process_markers: &[],
     },
-    AgentConfigMount {
+    BuiltinMount {
         tool_name: "vibe",
         host_rel: ".vibe",
         container_suffix: ".vibe",
@@ -208,7 +259,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         native_state_paths: &["logs", "sessions", "history"],
         host_process_markers: &[],
     },
-    AgentConfigMount {
+    BuiltinMount {
         tool_name: "cursor",
         host_rel: ".cursor",
         container_suffix: ".cursor",
@@ -231,7 +282,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         native_state_paths: &["chats", "projects", "agent-transcripts", "store.db*"],
         host_process_markers: &[],
     },
-    AgentConfigMount {
+    BuiltinMount {
         tool_name: "copilot",
         host_rel: ".copilot",
         container_suffix: ".copilot",
@@ -254,7 +305,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         native_state_paths: &["session-state", "sessions", "history.jsonl", "logs"],
         host_process_markers: &[],
     },
-    AgentConfigMount {
+    BuiltinMount {
         tool_name: "pi",
         host_rel: ".pi",
         container_suffix: ".pi",
@@ -290,7 +341,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         native_state_paths: &["agent/sessions", "agent/pi-debug.log", "agent/tmp"],
         host_process_markers: &[],
     },
-    AgentConfigMount {
+    BuiltinMount {
         tool_name: "omp",
         host_rel: ".omp",
         container_suffix: ".omp",
@@ -369,7 +420,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         ],
         host_process_markers: &[],
     },
-    AgentConfigMount {
+    BuiltinMount {
         tool_name: "hermes",
         host_rel: ".hermes",
         container_suffix: ".hermes",
@@ -395,7 +446,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         native_state_paths: &[],
         host_process_markers: &[],
     },
-    AgentConfigMount {
+    BuiltinMount {
         tool_name: "droid",
         host_rel: ".factory",
         container_suffix: ".factory",
@@ -421,7 +472,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         native_state_paths: &["sessions", "history.json", "logs", "cache"],
         host_process_markers: &[],
     },
-    AgentConfigMount {
+    BuiltinMount {
         tool_name: "kiro",
         host_rel: ".kiro",
         container_suffix: ".kiro",
@@ -438,7 +489,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         native_state_paths: &["sessions", "logs", "cache"],
         host_process_markers: &[],
     },
-    AgentConfigMount {
+    BuiltinMount {
         tool_name: "qwen",
         host_rel: ".qwen",
         container_suffix: ".qwen",
@@ -461,7 +512,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         native_state_paths: &["sessions", "tmp", "cache", "history"],
         host_process_markers: &[],
     },
-    AgentConfigMount {
+    BuiltinMount {
         tool_name: "antigravity",
         host_rel: ".gemini/antigravity-cli",
         container_suffix: ".gemini/antigravity-cli",
@@ -497,7 +548,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         ],
         host_process_markers: &[],
     },
-    AgentConfigMount {
+    BuiltinMount {
         tool_name: "kimi",
         host_rel: ".kimi-code",
         container_suffix: ".kimi-code",
@@ -514,7 +565,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         native_state_paths: &["sessions", "session_index.jsonl", "logs", "cache", "agents"],
         host_process_markers: &[],
     },
-    AgentConfigMount {
+    BuiltinMount {
         tool_name: "prime-agent",
         host_rel: ".prime/agent",
         container_suffix: ".prime/agent",
@@ -934,7 +985,7 @@ fn shadowed_copy_is_folded(shared_root: &Path, store: &Path, name: &str) -> bool
 
 /// The login of the agent whose shared credential file is called `name`.
 fn login_for_credential_file(name: &str) -> Option<&'static AgentLogin> {
-    AGENT_CONFIG_MOUNTS
+    agent_config_mounts()
         .iter()
         .find(|mount| mount.shared_credential_files.contains(&name))
         .and_then(|mount| mount.login)
@@ -996,7 +1047,7 @@ fn sandbox_dir_for(
     home: &Path,
     instance_id: Option<&str>,
 ) -> Result<PathBuf> {
-    let sandbox_dir = home.join(mount.host_rel).join(SANDBOX_SUBDIR);
+    let sandbox_dir = home.join(&mount.host_rel).join(SANDBOX_SUBDIR);
     let Some(instance_id) = instance_id else {
         return Ok(sandbox_dir);
     };
@@ -1006,7 +1057,7 @@ fn sandbox_dir_for(
         )
     })?;
     Ok(home
-        .join(mount.host_rel)
+        .join(&mount.host_rel)
         .join(SANDBOX_PRIVATE_SUBDIR)
         .join(instance_id))
 }
@@ -1017,7 +1068,7 @@ pub(crate) fn sandbox_store_dir(
     instance_id: &str,
 ) -> Result<Option<PathBuf>> {
     crate::session::validate_instance_id(instance_id)?;
-    let Some(mount) = AGENT_CONFIG_MOUNTS
+    let Some(mount) = agent_config_mounts()
         .iter()
         .find(|mount| mount.tool_name == tool)
     else {
@@ -1026,7 +1077,7 @@ pub(crate) fn sandbox_store_dir(
     Ok(Some(if let Some(dir) = declared_config_dir {
         dir.join(SANDBOX_PRIVATE_SUBDIR).join(instance_id)
     } else {
-        home.join(mount.host_rel)
+        home.join(&mount.host_rel)
             .join(SANDBOX_PRIVATE_SUBDIR)
             .join(instance_id)
     }))
@@ -1043,17 +1094,17 @@ pub(crate) fn sandbox_store_migration_paths(
 ) -> Result<Vec<(PathBuf, PathBuf)>> {
     crate::session::validate_instance_id(instance_id)?;
     let mut paths = Vec::new();
-    for mount in AGENT_CONFIG_MOUNTS
+    for mount in agent_config_mounts()
         .iter()
         .filter(|mount| mount.tool_name == tool)
     {
         let shared = declared_config_dir
             .map(|dir| dir.join(SANDBOX_SUBDIR))
-            .unwrap_or_else(|| home.join(mount.host_rel).join(SANDBOX_SUBDIR));
+            .unwrap_or_else(|| home.join(&mount.host_rel).join(SANDBOX_SUBDIR));
         let private = declared_config_dir
             .map(|dir| dir.join(SANDBOX_PRIVATE_SUBDIR).join(instance_id))
             .unwrap_or_else(|| {
-                home.join(mount.host_rel)
+                home.join(&mount.host_rel)
                     .join(SANDBOX_PRIVATE_SUBDIR)
                     .join(instance_id)
             });
@@ -1076,13 +1127,13 @@ pub(crate) fn sandbox_store_roots(
     declared_config_dir: Option<&Path>,
 ) -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    for mount in AGENT_CONFIG_MOUNTS
+    for mount in agent_config_mounts()
         .iter()
         .filter(|mount| mount.tool_name == tool)
     {
         let root = declared_config_dir
             .map(|dir| dir.join(SANDBOX_PRIVATE_SUBDIR))
-            .unwrap_or_else(|| home.join(mount.host_rel).join(SANDBOX_PRIVATE_SUBDIR));
+            .unwrap_or_else(|| home.join(&mount.host_rel).join(SANDBOX_PRIVATE_SUBDIR));
         if !roots.contains(&root) {
             roots.push(root);
         }
@@ -1120,14 +1171,14 @@ pub(crate) fn sandbox_content_roots(
     };
     let declared = session.agent_config_dir_for(tool, home);
     let mut roots: Vec<ContentRoot> = Vec::new();
-    for mount in AGENT_CONFIG_MOUNTS
+    for mount in agent_config_mounts()
         .iter()
         .filter(|mount| mount.tool_name == agent.name)
     {
         let host = canonical_expected_path(
             &declared
                 .clone()
-                .unwrap_or_else(|| home.join(mount.host_rel)),
+                .unwrap_or_else(|| home.join(&mount.host_rel)),
         )?;
         let path = canonical_expected_path(&host.join(SANDBOX_PRIVATE_SUBDIR))?.join(instance);
         if let Some(root) = roots.iter_mut().find(|root| root.path == path) {
@@ -1161,14 +1212,14 @@ pub(crate) fn expand_content_roles(
             return Ok(());
         };
         let declared = session.agent_config_dir_for(tool, home);
-        for mount in AGENT_CONFIG_MOUNTS
+        for mount in agent_config_mounts()
             .iter()
             .filter(|mount| mount.tool_name == agent.name)
         {
             let host = canonical_expected_path(
                 &declared
                     .clone()
-                    .unwrap_or_else(|| home.join(mount.host_rel)),
+                    .unwrap_or_else(|| home.join(&mount.host_rel)),
             )?;
             for root in roots.iter_mut().filter(|root| root.host == host) {
                 root.roles.push(mount.container_suffix.to_owned());
@@ -1180,7 +1231,7 @@ pub(crate) fn expand_content_roles(
         add_tool(tool)?;
     }
     for tool in session.agent_config_dir.keys() {
-        if !AGENT_CONFIG_MOUNTS
+        if !agent_config_mounts()
             .iter()
             .any(|mount| mount.tool_name == tool)
         {
@@ -1195,7 +1246,7 @@ pub(crate) fn expand_content_roles(
 }
 
 pub(crate) fn content_role_agent(role: &str) -> Option<&'static str> {
-    AGENT_CONFIG_MOUNTS
+    agent_config_mounts()
         .iter()
         .find(|mount| mount.container_suffix == role)
         .map(|mount| mount.tool_name)
@@ -1204,7 +1255,7 @@ pub(crate) fn content_role_agent(role: &str) -> Option<&'static str> {
 /// v027 copied shared stores for most agents, including sandbox-only dirs.
 /// Codex was already private; Claude and OpenCode keep their existing carry.
 fn carried_state(mount: &AgentConfigMount) -> &'static [&'static str] {
-    match (mount.tool_name, mount.container_suffix) {
+    match (mount.tool_name, mount.container_suffix.as_str()) {
         ("claude", ".claude") => &["projects"],
         ("opencode", ".local/share/opencode") => {
             &["opencode.db", "opencode.db-wal", "opencode.db-shm"]
@@ -1306,36 +1357,34 @@ fn seed_content_roles(
     };
     let output = crate::session::anchored_fs::AnchoredDir::open(destination)?;
     let mut carried = BTreeSet::new();
-    for mount in AGENT_CONFIG_MOUNTS
+    for mount in agent_config_mounts()
         .iter()
-        .filter(|mount| root.roles.iter().any(|role| role == mount.container_suffix))
+        .filter(|mount| root.roles.contains(&mount.container_suffix))
     {
         if source.exists() {
             let mut seed = || -> Result<()> {
                 let mut boundary =
                     NativeStateBoundary::new(source, mount, home, session, destination)?;
                 let stopped = matches!(mode, ContentSeedMode::StoppedOriginal);
-                let files = if stopped {
+                let mut files: Vec<&str> = mount.copy_files.iter().map(String::as_str).collect();
+                if stopped {
                     boundary = boundary.for_stopped_original(&root.host, mount)?;
-                    let mut files = mount.copy_files.to_vec();
                     files.extend(mount.home_seed_files.iter().map(|(name, _)| *name));
                     files.extend(mount.shared_credential_files.iter().copied());
-                    std::borrow::Cow::Owned(files)
+                }
+                let preserve: Vec<&str> = if matches!(mode, ContentSeedMode::OwnedExtension) {
+                    files.clone()
                 } else {
-                    std::borrow::Cow::Borrowed(mount.copy_files)
+                    mount.preserve_files.iter().map(String::as_str).collect()
                 };
-                let preserve = if matches!(mode, ContentSeedMode::OwnedExtension) {
-                    files.as_ref()
-                } else {
-                    mount.preserve_files
-                };
+                let directories: Vec<&str> = mount.copy_dirs.iter().map(String::as_str).collect();
                 sync_agent_config(
                     source,
                     destination,
                     &files,
                     mount.seed_files,
-                    mount.copy_dirs,
-                    preserve,
+                    &directories,
+                    &preserve,
                     &boundary,
                 )?;
                 seed::seed_credential_pairs(
@@ -1379,7 +1428,7 @@ fn seed_content_roles(
                 seed()?;
             }
         }
-        for &(name, content) in mount.seed_files.iter().chain(mount.home_seed_files) {
+        for &(name, content) in mount.seed_files.iter().chain(&mount.home_seed_files) {
             let path = Path::new(name);
             output.create_child(path.parent().unwrap_or(Path::new("")))?;
             // A retired original is carried forward with its old `.claude.json`,
@@ -1416,22 +1465,22 @@ fn seed_content_roles(
 pub(crate) fn sandbox_config_mount(
     tool: &str,
     session_config: &super::SessionConfig,
-) -> Option<(PathBuf, &'static [&'static str], &'static [&'static str])> {
+) -> Option<(PathBuf, Vec<String>, Vec<String>)> {
     let agent = resolve_active_agent(tool, None, session_config)?;
-    let mount = AGENT_CONFIG_MOUNTS
+    let mount = agent_config_mounts()
         .iter()
         .find(|mount| mount.tool_name == agent.name)?;
     let home = dirs::home_dir()?;
     let host_root = session_config
         .agent_config_dir_for(tool, &home)
-        .unwrap_or_else(|| home.join(mount.host_rel));
-    Some((host_root, mount.copy_files, mount.copy_dirs))
+        .unwrap_or_else(|| home.join(&mount.host_rel));
+    Some((host_root, mount.copy_files.clone(), mount.copy_dirs.clone()))
 }
 
 /// Tool names with a config mount, deduplicated in table order.
 pub(crate) fn agent_config_mount_tools() -> Vec<&'static str> {
     let mut tools: Vec<&'static str> = Vec::new();
-    for mount in AGENT_CONFIG_MOUNTS {
+    for mount in agent_config_mounts() {
         if !tools.contains(&mount.tool_name) {
             tools.push(mount.tool_name);
         }
@@ -1468,7 +1517,7 @@ fn prepare_sandbox_dir(
     session_config: &super::SessionConfig,
     workspace: &Path,
 ) -> Result<PathBuf> {
-    let host_dir = home.join(mount.host_rel);
+    let host_dir = home.join(&mount.host_rel);
     let sandbox_dir = sandbox_dir_for(mount, home, instance_id)?;
     prepare_sandbox_dir_from(
         mount,
@@ -1499,7 +1548,7 @@ fn prepare_sandbox_dir_from(
     let _admission = crate::migrations::v033_isolate_sandbox_content::guard_preparation(
         &host_dir,
         &sandbox_dir,
-        mount.container_suffix,
+        &mount.container_suffix,
     )?;
     seed_sandbox_dir_from(
         mount,
@@ -1561,10 +1610,22 @@ fn seed_sandbox_dir_from(
             sync_agent_config(
                 &host_dir,
                 &sandbox_dir,
-                mount.copy_files,
+                &mount
+                    .copy_files
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
                 mount.seed_files,
-                mount.copy_dirs,
-                mount.preserve_files,
+                &mount
+                    .copy_dirs
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                &mount
+                    .preserve_files
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
                 &boundary,
             )?;
             seed::seed_credential_pairs(
@@ -1626,7 +1687,7 @@ fn seed_sandbox_dir_from(
         }
     }
 
-    for &(filename, content) in mount.home_seed_files {
+    for &(filename, content) in &mount.home_seed_files {
         let path = sandbox_dir.join(filename);
         if !path.exists() {
             std::fs::write(&path, content)?;
@@ -1655,7 +1716,7 @@ fn sync_managed_skills_into_sandbox(
     let Some(root) = crate::session::skills_model::primary_root_for_agent(mount.tool_name) else {
         return;
     };
-    let Some(suffix) = root.relative_path.strip_prefix(mount.host_rel) else {
+    let Some(suffix) = root.relative_path.strip_prefix(mount.host_rel.as_str()) else {
         tracing::debug!(target: "session.skills",
             agent = mount.tool_name,
             root = root.id,
@@ -1939,7 +2000,7 @@ pub(crate) fn agent_shares_credential_file(
 }
 
 fn agent_mounts_share_credential_file(agent: &str) -> bool {
-    AGENT_CONFIG_MOUNTS
+    agent_config_mounts()
         .iter()
         .any(|mount| mount.tool_name == agent && !mount.shared_credential_files.is_empty())
 }
@@ -2052,7 +2113,7 @@ pub(crate) fn login_target_with_session(
         .filter(|c| !c.is_empty())
         .map_or_else(|| session.launch_command_for(tool), str::to_string);
     login_target_in(
-        AGENT_CONFIG_MOUNTS,
+        agent_config_mounts(),
         session,
         tool,
         Some(command.as_str()).filter(|c| !c.is_empty()),
@@ -2100,7 +2161,7 @@ pub(crate) fn default_login_tool(profile: &str) -> Option<String> {
 /// The agents that declare a sandbox login, once each.
 pub(crate) fn login_capable_agents() -> impl Iterator<Item = &'static str> {
     let mut seen = Vec::new();
-    AGENT_CONFIG_MOUNTS
+    agent_config_mounts()
         .iter()
         .filter(|mount| mount.login.is_some())
         .map(|mount| mount.tool_name)
@@ -2242,7 +2303,7 @@ pub(crate) fn refresh_agent_configs_for_instance<'a>(
     };
     let declared = profile_config.session.agent_config_dir_for(tool, &home);
     let fold = fold.under(profile_config.sandbox.shared_credential);
-    for mount in AGENT_CONFIG_MOUNTS
+    for mount in agent_config_mounts()
         .iter()
         .filter(|mount| mount.tool_name == agent.name)
     {
@@ -2293,7 +2354,7 @@ fn should_refresh_codex_hooks(mount: &AgentConfigMount, sandbox_dir: &Path, home
     if !agent_format_is_codex_json(mount.tool_name) {
         return false;
     }
-    let host_hooks = home.join(mount.host_rel).join("hooks.json");
+    let host_hooks = home.join(&mount.host_rel).join("hooks.json");
     let sandbox_hooks = sandbox_dir.join("hooks.json");
     host_hooks.exists() || sandbox_hooks.exists()
 }
@@ -2350,7 +2411,7 @@ fn apply_folder_trust_config(
     is_yolo_mode: bool,
     staged: bool,
 ) -> Result<()> {
-    match (mount.tool_name, mount.host_rel) {
+    match (mount.tool_name, mount.host_rel.as_str()) {
         ("codex", ".codex") if is_yolo_mode => crate::hooks::trust_codex_project(
             &sandbox_dir.join("config.toml"),
             container_workspace_path,
@@ -2467,7 +2528,7 @@ pub(crate) fn ensure_folder_trust_config_for_active_agent(
     // below is mounted at the built-in default, which that agent never opens.
     let agent_config_dir = session_config.agent_config_dir_for(tool, &home);
 
-    for mount in AGENT_CONFIG_MOUNTS
+    for mount in agent_config_mounts()
         .iter()
         .filter(|m| m.tool_name == config_tool)
     {
@@ -3047,7 +3108,7 @@ fn overlaps_bound_mount(target: &str, bound: &[VolumeMount]) -> bool {
 }
 
 /// What a plugin-declared sandbox mounts, staged per session outside the host
-/// config because the agent has no `AGENT_CONFIG_MOUNTS` entry: its hooks file in
+/// config because the agent has no [`agent_config_mounts`] entry: its hooks file in
 /// one directory and its trust file in another.
 struct DeclaredSandboxMounts {
     volumes: Vec<VolumeMount>,
@@ -3496,7 +3557,7 @@ pub(crate) fn build_container_config(
     // Bind only the resolved agent's config, including declared custom roots.
     let declared_config_dir =
         profile_session_config.agent_config_dir_for(agent_selection.tool, &home);
-    // Agent definitions are in AGENT_CONFIG_MOUNTS. Add new agents there.
+    // Agent definitions are in BUILTIN_MOUNTS. Add new agents there.
     let mut active_sandbox_config: Option<(&AgentConfigMount, PathBuf)> = None;
     let auto_propagate = launch_config.global.skills.auto_propagate;
     let mut shared_credential_mounts = Vec::new();
@@ -3524,7 +3585,7 @@ pub(crate) fn build_container_config(
     let credential_fold = agent_selection
         .credential_fold
         .under(profile_config.sandbox.shared_credential);
-    for mount in AGENT_CONFIG_MOUNTS
+    for mount in agent_config_mounts()
         .iter()
         .filter(|m| m.tool_name == config_tool)
     {
@@ -3582,7 +3643,7 @@ pub(crate) fn build_container_config(
 
         // Home-level seed files are mounted as individual files at the container
         // home directory (already written by prepare_sandbox_dir).
-        for &(filename, _) in mount.home_seed_files {
+        for &(filename, _) in &mount.home_seed_files {
             let file_path = sandbox_dir.join(filename);
             if file_path.exists() {
                 volumes.push(VolumeMount {
@@ -3685,7 +3746,7 @@ pub(crate) fn build_container_config(
                     active_sandbox_config
                         .as_ref()
                         .and_then(|(mount, sandbox_dir)| {
-                            let prefix = Path::new(mount.host_rel).join(SANDBOX_SUBDIR);
+                            let prefix = Path::new(&mount.host_rel).join(SANDBOX_SUBDIR);
                             let relative = Path::new(sidecar.sandbox_config_subpath)
                                 .strip_prefix(prefix)
                                 .ok()?;
@@ -3753,7 +3814,7 @@ pub(crate) fn build_container_config(
                         .as_ref()
                         .and_then(|(mount, sandbox_dir)| {
                             Path::new(hook_cfg.settings_rel_path)
-                                .strip_prefix(mount.host_rel)
+                                .strip_prefix(&mount.host_rel)
                                 .ok()
                                 .map(|relative| sandbox_dir.join(relative))
                         });
@@ -4646,7 +4707,7 @@ mod tests {
         preserved: &[&str],
     ) -> Result<()> {
         fs::create_dir_all(sandbox)?;
-        let mount = AGENT_CONFIG_MOUNTS
+        let mount = agent_config_mounts()
             .iter()
             .find(|mount| mount.tool_name == "claude")
             .unwrap();
@@ -4681,7 +4742,7 @@ mod tests {
     ) -> Result<PathBuf> {
         prepare_owned_fixture_from(
             mount,
-            home.join(mount.host_rel),
+            home.join(&mount.host_rel),
             sandbox_dir_for(mount, home, instance)?,
             home,
             fold,
@@ -4698,7 +4759,7 @@ mod tests {
         session: &super::super::SessionConfig,
         workspace: &Path,
     ) -> Result<PathBuf> {
-        certify_fixture_content(&sandbox, mount.container_suffix)?;
+        certify_fixture_content(&sandbox, &mount.container_suffix)?;
         super::prepare_sandbox_dir_from(mount, host, sandbox, home, fold, true, session, workspace)
     }
     fn setup_host_dir(dir: &TempDir) -> std::path::PathBuf {
@@ -4841,7 +4902,7 @@ mod tests {
         let host = dir.path().join(".local/share/opencode");
         let sandbox = host.join(SANDBOX_SUBDIR);
         fs::create_dir_all(&host).unwrap();
-        let mount = AGENT_CONFIG_MOUNTS
+        let mount = agent_config_mounts()
             .iter()
             .find(|m| m.tool_name == "opencode" && m.host_rel == ".local/share/opencode")
             .expect("opencode data-dir mount");
@@ -4995,7 +5056,7 @@ mod tests {
     // Config-referenced hook scripts must accompany the config into the sandbox.
     #[test]
     fn test_claude_mount_copies_hooks_alongside_settings() {
-        let claude_mount = AGENT_CONFIG_MOUNTS
+        let claude_mount = agent_config_mounts()
             .iter()
             .find(|m| m.tool_name == "claude")
             .expect("claude mount must exist");
@@ -5015,10 +5076,22 @@ mod tests {
         sync_fixture(
             &host,
             &sandbox,
-            claude_mount.copy_files,
+            &claude_mount
+                .copy_files
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
             &[],
-            claude_mount.copy_dirs,
-            claude_mount.preserve_files,
+            &claude_mount
+                .copy_dirs
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            &claude_mount
+                .preserve_files
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
         )
         .unwrap();
 
@@ -5047,7 +5120,7 @@ mod tests {
         .enumerate()
         {
             let sandbox = dir.path().join(format!("sandbox-{index}"));
-            let mount = AGENT_CONFIG_MOUNTS
+            let mount = agent_config_mounts()
                 .iter()
                 .find(|mount| mount.tool_name == tool && mount.container_suffix == role)
                 .unwrap();
@@ -5145,10 +5218,11 @@ mod tests {
     /// The Claude mount without its Keychain source, so a developer's own
     /// login never reaches the assertions on macOS.
     fn claude_mount_without_keychain() -> AgentConfigMount {
-        let mut mount = *AGENT_CONFIG_MOUNTS
+        let mut mount = agent_config_mounts()
             .iter()
             .find(|mount| mount.tool_name == "claude")
-            .unwrap();
+            .unwrap()
+            .clone();
         mount.keychain_credential = None;
         mount
     }
@@ -5391,7 +5465,7 @@ mod tests {
         fs::create_dir_all(&store).unwrap();
         fs::write(host.join(".credentials.json"), credential(5000)).unwrap();
         fs::write(store.join(".credentials.json"), credential(4000)).unwrap();
-        let mount = AGENT_CONFIG_MOUNTS
+        let mount = agent_config_mounts()
             .iter()
             .find(|mount| mount.tool_name == "claude")
             .unwrap();
@@ -7143,7 +7217,7 @@ sandbox = "SANDBOX"
     // on the host) it would outlive the session, so that arm trusts one path.
     #[test]
     fn test_apply_folder_trust_config_gemini_disable_is_staged_only() {
-        let mount = AGENT_CONFIG_MOUNTS
+        let mount = agent_config_mounts()
             .iter()
             .find(|m| m.tool_name == "gemini")
             .unwrap();
@@ -7193,7 +7267,7 @@ sandbox = "SANDBOX"
             workspace_root_identity: None,
         };
         for agent in crate::agents::native_agents().filter(|agent| !agent.host_only) {
-            let mounts: Vec<_> = AGENT_CONFIG_MOUNTS
+            let mounts: Vec<_> = agent_config_mounts()
                 .iter()
                 .filter(|mount| mount.tool_name == agent.name)
                 .collect();
@@ -7218,7 +7292,7 @@ sandbox = "SANDBOX"
                 let target = if agent.name == "codex" {
                     Path::new("/root/.codex").join(&id)
                 } else {
-                    Path::new("/root").join(mount.container_suffix)
+                    Path::new("/root").join(&mount.container_suffix)
                 };
                 assert!(
                     config.volumes.iter().any(|volume| {
@@ -7624,7 +7698,7 @@ trusted_hash = "keep"
     fn test_refresh_codex_sandbox_hooks_honors_codex_feature_opt_out() {
         let temp = TempDir::new().unwrap();
         let profile_config = crate::session::config::Config::default();
-        let mount = AGENT_CONFIG_MOUNTS
+        let mount = agent_config_mounts()
             .iter()
             .find(|mount| mount.tool_name == "codex")
             .unwrap();

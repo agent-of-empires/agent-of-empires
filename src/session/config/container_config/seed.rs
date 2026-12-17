@@ -14,7 +14,7 @@ use crate::session::anchored_fs::AnchoredDir;
 use crate::session::capture;
 use crate::session::config::SessionConfig;
 
-use super::{AgentConfigMount, AGENT_CONFIG_MOUNTS, SANDBOX_PRIVATE_SUBDIR, SANDBOX_SUBDIR};
+use super::{agent_config_mounts, AgentConfigMount, SANDBOX_PRIVATE_SUBDIR, SANDBOX_SUBDIR};
 
 mod guard;
 mod hermes;
@@ -50,7 +50,7 @@ pub(super) struct NativeStateBoundary {
     patterns: Vec<(PathBuf, Arc<NativeRule>, StateOrigin)>,
     routes: Vec<(PathBuf, PathBuf)>,
     hermes: hermes::Scopes,
-    host_process_markers: &'static [&'static str],
+    host_process_markers: Vec<String>,
 }
 
 impl NativeStateBoundary {
@@ -67,7 +67,7 @@ impl NativeStateBoundary {
             patterns: Vec::new(),
             routes: Vec::new(),
             hermes: hermes::Scopes::default(),
-            host_process_markers: &[],
+            host_process_markers: Vec::new(),
         })
     }
 
@@ -93,8 +93,8 @@ impl NativeStateBoundary {
     ) -> Result<Self> {
         let mut boundary = Self::for_source(source, destination)?;
         boundary.hermes.default_root = Some(canonical_expected_path(&home.join(".hermes"))?);
-        for registered in AGENT_CONFIG_MOUNTS {
-            boundary.add_root(&home.join(registered.host_rel), registered)?;
+        for registered in agent_config_mounts() {
+            boundary.add_root(&home.join(&registered.host_rel), registered)?;
         }
         boundary.add_declared_roots(config, home, mount)?;
         for profile in crate::session::list_profiles()? {
@@ -160,7 +160,7 @@ impl NativeStateBoundary {
         Ok(self)
     }
     fn add_seeded_source(&mut self, source: &Path, mount: &AgentConfigMount) -> Result<()> {
-        self.host_process_markers = mount.host_process_markers;
+        self.host_process_markers = mount.host_process_markers.clone();
         if mount.tool_name == "hermes" {
             hermes::register_source(self, source)
         } else {
@@ -180,7 +180,7 @@ impl NativeStateBoundary {
             };
             let mut classified = false;
             if let Some(agent) = super::resolve_executed_agent(tool, None, config) {
-                for mount in AGENT_CONFIG_MOUNTS
+                for mount in agent_config_mounts()
                     .iter()
                     .filter(|mount| mount.tool_name == agent.name)
                 {
@@ -198,7 +198,7 @@ impl NativeStateBoundary {
                 && canonical_expected_path(&root)?
                     == canonical_expected_path(self.source_root.path())?
             {
-                for mount in AGENT_CONFIG_MOUNTS
+                for mount in agent_config_mounts()
                     .iter()
                     .filter(|mount| mount.tool_name == active_mount.tool_name)
                 {
@@ -217,7 +217,7 @@ impl NativeStateBoundary {
             return Ok(());
         }
         self.add_storage_root(root)?;
-        for name in mount.native_state_paths {
+        for name in &mount.native_state_paths {
             self.add_state_rule(
                 root,
                 Arc::new(NativeRule::new(name, None)?),
@@ -993,7 +993,7 @@ pub(super) fn carry_selected_sandbox_state(
                     boundary,
                     &resume.id,
                     cwd,
-                    mount.container_suffix,
+                    &mount.container_suffix,
                 )? {
                     kimi_records.push((resume.tool.clone(), record));
                 }
@@ -1109,7 +1109,7 @@ impl ResourceCopy<'_> {
                 .boundary
                 .host_process_markers
                 .iter()
-                .any(|marker| name == *marker)
+                .any(|marker| name == marker.as_str())
             {
                 continue;
             }
@@ -1544,7 +1544,7 @@ pub(super) fn seed_configured_resources(
             if let Some(settings) =
                 read_document(&destination, Path::new("agent/settings.json"), false)?
             {
-                let base = home.join(mount.container_suffix).join("agent");
+                let base = home.join(&mount.container_suffix).join("agent");
                 for kind in ["extensions", "skills", "prompts", "themes"] {
                     for entry in settings
                         .get(kind)
@@ -1669,7 +1669,7 @@ pub(super) fn seed_configured_resources(
             if let Some(settings) = read_document(&destination, Path::new("settings.json"), false)?
             {
                 if let Some(names) = settings.pointer("/context/fileName") {
-                    let base = home.join(mount.container_suffix);
+                    let base = home.join(&mount.container_suffix);
                     for name in names.as_str().into_iter().chain(
                         names
                             .as_array()
@@ -1781,8 +1781,8 @@ impl ResourceSeed<'_> {
             base.join(raw)
         };
         let resolved = lexical_normalize(&resolved);
-        let host_native = self.home.join(self.mount.container_suffix);
-        let container_native = Path::new("/root").join(self.mount.container_suffix);
+        let host_native = self.home.join(&self.mount.container_suffix);
+        let container_native = Path::new("/root").join(&self.mount.container_suffix);
         let relative = resolved
             .strip_prefix(&host_native)
             .or_else(|_| resolved.strip_prefix(&container_native))
@@ -2068,7 +2068,7 @@ mod tests {
         fs::hard_link(&authored, source.join("settings.json")).unwrap();
         fs::write(active.join("auth.json"), b"LOCAL_AUTH").unwrap();
         let mut boundary = NativeStateBoundary::for_source(&source, &active).unwrap();
-        let mount = AGENT_CONFIG_MOUNTS
+        let mount = agent_config_mounts()
             .iter()
             .find(|mount| mount.tool_name == "hermes")
             .unwrap();
@@ -2104,7 +2104,7 @@ mod tests {
         fs::create_dir_all(source.join("plugins")).unwrap();
         std::os::unix::fs::symlink(outside.join("secret"), source.join("plugins/leak.json"))
             .unwrap();
-        let mount = AGENT_CONFIG_MOUNTS
+        let mount = agent_config_mounts()
             .iter()
             .find(|mount| mount.tool_name == "claude")
             .unwrap();
@@ -2153,7 +2153,7 @@ mod tests {
         fs::write(source.join("settings.json"), b"{}").unwrap();
         fs::write(&host_file, b"HOST_BYTES").unwrap();
         std::os::unix::fs::symlink(&host_file, active.join("settings.json")).unwrap();
-        let mount = AGENT_CONFIG_MOUNTS
+        let mount = agent_config_mounts()
             .iter()
             .find(|mount| mount.tool_name == "claude")
             .unwrap();
@@ -2216,7 +2216,7 @@ mod tests {
         std::os::unix::fs::symlink(outside.join("secret"), source.join("CLAUDE.md")).unwrap();
         std::os::unix::fs::symlink(outside.join("tree"), source.join("plugins")).unwrap();
         std::os::unix::fs::symlink(outside.join("tree"), source.join("workspace")).unwrap();
-        let mount = AGENT_CONFIG_MOUNTS
+        let mount = agent_config_mounts()
             .iter()
             .find(|mount| mount.tool_name == "claude")
             .unwrap();
@@ -2243,7 +2243,7 @@ mod tests {
             "a declared directory that leaves the store must not be walked"
         );
 
-        let hermes = AGENT_CONFIG_MOUNTS
+        let hermes = agent_config_mounts()
             .iter()
             .find(|mount| mount.tool_name == "hermes")
             .unwrap();
@@ -2314,7 +2314,7 @@ mod tests {
         )
         .unwrap();
 
-        let mount = AGENT_CONFIG_MOUNTS
+        let mount = agent_config_mounts()
             .iter()
             .find(|mount| mount.tool_name == "claude")
             .unwrap();
@@ -2382,7 +2382,7 @@ mod tests {
         let input = original.join("auth.json");
         fs::write(&input, b"OTHER_INSTANCE_CONTEXT").unwrap();
         fs::hard_link(&input, nested.join("sessions/foreign.json")).unwrap();
-        let mount = AGENT_CONFIG_MOUNTS
+        let mount = agent_config_mounts()
             .iter()
             .find(|mount| mount.tool_name == "hermes")
             .unwrap();
@@ -2417,7 +2417,7 @@ mod tests {
         let marker = version.join(".in_use/4242");
         fs::write(&marker, b"").unwrap();
         fs::write(source.join("plugins/.last_inuse_sweep"), b"").unwrap();
-        let mount = AGENT_CONFIG_MOUNTS
+        let mount = agent_config_mounts()
             .iter()
             .find(|mount| mount.tool_name == "claude")
             .unwrap();
