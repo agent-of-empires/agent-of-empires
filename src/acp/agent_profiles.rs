@@ -48,6 +48,9 @@ pub struct Execution {
     pub yolo_mode_id: Option<String>,
     /// May fall back to Claude's mode taxonomy when the agent advertises no modes.
     pub legacy_mode_fallback: bool,
+    /// The worker was launched through the agent's own valid `agent_acp_cmd`. Not sent to
+    /// clients; it decides whether [`live_execution`] reads the configured reset alias.
+    pub own_command: bool,
 }
 
 impl Execution {
@@ -697,8 +700,8 @@ impl SessionProfile {
     }
 }
 
-/// The execution prompts run with, given the one `agent` was pinned with: a custom agent on its
-/// own `agent_acp_cmd` takes the reset alias `session` configures now, since the daemon drives
+/// The execution prompts run with, given the one `agent` was pinned with: a worker launched
+/// through the custom agent's own `agent_acp_cmd` takes the reset alias `session` configures now, since the daemon drives
 /// that reset itself and no adapter can disagree with it. Every other field, and every other
 /// agent, keeps its pin.
 pub(crate) fn live_execution(
@@ -706,7 +709,7 @@ pub(crate) fn live_execution(
     session: &crate::session::config::SessionConfig,
     agent: &str,
 ) -> Execution {
-    if session.runs_own_acp_cmd(agent) {
+    if pinned.own_command && session.runs_own_acp_cmd(agent) {
         let live = &resolve_with_config(agent, session).execution;
         pinned.clear_aliases.clone_from(&live.clear_aliases);
         pinned.clear_requires_driven_reset = live.clear_requires_driven_reset;
@@ -737,6 +740,7 @@ pub(crate) fn resolve_session(
                 "declared aliases overlap the clear and compact commands; keeping core's execution"),
         }
     }
+    execution.own_command = session.runs_own_acp_cmd(agent);
     SessionProfile {
         profile,
         execution,

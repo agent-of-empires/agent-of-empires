@@ -417,7 +417,10 @@ impl<S: BroadcastSink> Supervisor<S> {
                 config.proxy = None;
                 config.degraded = Some(name.clone());
                 // The adapter runs without the plugin's proxy, so it runs core's fields.
-                config.execution = Some(resolved.profile.execution.clone());
+                config.execution = Some(crate::acp::agent_profiles::Execution {
+                    own_command: resolved.execution.own_command,
+                    ..resolved.profile.execution.clone()
+                });
                 degraded = Some(name);
                 launched =
                     (self.launcher)(config.clone(), AcpSessionId(session_id.to_string())).await;
@@ -2371,16 +2374,20 @@ pub(super) fn record_pin(
 }
 
 /// Core's execution for `agent` under the session's config: what an adapter runs without its
-/// plugin. Reads configuration, so call it off the runtime.
+/// plugin. A record from before `own_command` existed takes it from the config now. Reads
+/// configuration, so call it off the runtime.
 pub(super) fn core_execution(
     agent: &str,
     source_profile: Option<&str>,
     project: &std::path::Path,
 ) -> crate::acp::agent_profiles::Execution {
     let cfg = resolve_config_with_repo_or_warn(source_profile.unwrap_or_default(), project);
-    crate::acp::agent_profiles::resolve_with_config(agent, &cfg.session)
-        .execution
-        .clone()
+    crate::acp::agent_profiles::Execution {
+        own_command: cfg.session.runs_own_acp_cmd(agent),
+        ..crate::acp::agent_profiles::resolve_with_config(agent, &cfg.session)
+            .execution
+            .clone()
+    }
 }
 #[cfg(test)]
 mod tests {
