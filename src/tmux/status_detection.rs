@@ -2919,6 +2919,11 @@ Allow once
             ),
             (question.to_string(), "approval_prompt", Status::Waiting),
             (CLAUDE_CONFIG_PICKER.to_string(), "no_rule", Status::Idle),
+            (
+                format!("{quoted}\n{CLAUDE_CONFIG_PICKER}"),
+                "no_rule",
+                Status::Idle,
+            ),
             (boxed(quoted, ""), "ready_prompt", Status::Idle),
             (
                 boxed(quoted, "half typed, enter to continue"),

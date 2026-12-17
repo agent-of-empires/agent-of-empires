@@ -177,7 +177,8 @@ contains = [
 
 # Claude's own setup before its first prompt: the theme, the sign-in method (no
 # footer), a `Press Enter to continue` page, the Bypass Permissions warning,
-# where Enter exits Claude. A box at column 0 means the text is quoted.
+# where Enter exits Claude. A box at column 0 means the text is quoted; an open
+# menu hides that box, so the sign-in heading needs its first option after it.
 [[rules]]
 id = "setup_screen"
 state = "waiting"
@@ -186,7 +187,7 @@ region = "whole_recent"
 visible = true
 any = [
   { region = "bottom_non_empty_lines(3)", regex = ['(?i)\benter\s+to\s+continue\b'] },
-  { region = "collapsed_recent", contains = ["select login method:"] },
+  { region = "collapsed_recent", regex = ['(?i)select login method:\s+(?:\x{276F}\s*)?1\.'] },
   { region = "collapsed_recent", contains = ["running in bypass permissions mode", "yes, i accept"] },
 ]
 not = [{ region = "prompt_box_body", line_regex = ['^\x{276F}'] }]
