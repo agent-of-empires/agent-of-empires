@@ -752,16 +752,18 @@ pub(crate) async fn respawn_paired_if_dead(
         .ok_or(crate::session::LifecycleReservationError::Superseded)?;
     let worker_state = state.clone();
     anyhow::ensure!(
-        instance.created_at == inst.created_at && instance.source_profile == inst.source_profile,
+        instance.source_profile == inst.source_profile,
         crate::session::LifecycleReservationError::Superseded
     );
+    let selected = (inst.created_at, inst.lifecycle_generation);
     let target = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let native = super::session_store::NativeSessionStore::open(
             worker_state,
             &instance.source_profile,
             None,
         )?;
-        let (terminal, _) = instance.start_terminal_with_size_indexed_in(index, None, &native)?;
+        let (terminal, _) =
+            instance.start_terminal_with_size_indexed_in(index, None, &native, Some(selected))?;
         let (_ownership, receipt) = sample_auxiliary_after_ensure(
             &native,
             &mut instance,
@@ -1070,38 +1072,56 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn stale_container_socket_cannot_adopt_a_peer_generation() -> anyhow::Result<()> {
+    async fn stale_shell_socket_cannot_adopt_a_peer_generation() -> anyhow::Result<()> {
         if !crate::tmux::is_tmux_available() {
             crate::test_require::skip_or_fail("tmux not available");
             return Ok(());
         }
         let _home = crate::session::test_support::isolate_app_dir();
-        let mut selected = crate::session::Instance::new("container selection", "/tmp");
-        selected.source_profile = "default".into();
-        selected.sandbox_info = Some(serde_json::from_value(serde_json::json!({
-            "enabled": true, "image": "test-image", "container_name": "selection"
-        }))?);
-        let mut current = selected.clone();
-        current.lifecycle_generation += 1;
-        let index = 0;
-        let name = crate::tmux::ContainerTerminalSession::generate_name_indexed(
-            &current.id,
-            &current.title,
-            index,
-        );
-        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(name.clone());
-        crate::tmux::Session::from_name(&name).create("/tmp", Some("cat"), "default")?;
-        let state =
-            crate::server::test_support::build_native_test_app_state(vec![current.clone()]).await;
-        let refused = respawn_container_if_dead(&state, &selected.id, &selected, index)
-            .await
-            .expect_err("stale socket adopted the peer's terminal");
-        assert!(
-            refused.is::<crate::session::LifecycleReservationError>(),
-            "{refused:#}"
-        );
-        let terminal = respawn_container_if_dead(&state, &current.id, &current, index).await?;
-        assert_eq!(terminal.name, name);
+        for container in [false, true] {
+            let mut selected = crate::session::Instance::new("shell selection", "/tmp");
+            selected.source_profile = "default".into();
+            let index = 0;
+            let name = if container {
+                selected.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+                    "enabled": true, "image": "test-image", "container_name": "selection"
+                }))?);
+                crate::tmux::ContainerTerminalSession::generate_name_indexed(
+                    &selected.id,
+                    &selected.title,
+                    index,
+                )
+            } else {
+                crate::tmux::TerminalSession::generate_name_indexed(
+                    &selected.id,
+                    &selected.title,
+                    index,
+                )
+            };
+            let mut current = selected.clone();
+            current.lifecycle_generation += 1;
+            let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(name.clone());
+            crate::tmux::Session::from_name(&name).create("/tmp", Some("cat"), "default")?;
+            let state =
+                crate::server::test_support::build_native_test_app_state(vec![current.clone()])
+                    .await;
+            let stale = if container {
+                respawn_container_if_dead(&state, &selected.id, &selected, index).await
+            } else {
+                respawn_paired_if_dead(&state, &selected.id, &selected, index).await
+            };
+            let refused = stale.expect_err("stale socket adopted the peer's terminal");
+            assert!(
+                refused.is::<crate::session::LifecycleReservationError>(),
+                "{refused:#}"
+            );
+            let terminal = if container {
+                respawn_container_if_dead(&state, &current.id, &current, index).await?
+            } else {
+                respawn_paired_if_dead(&state, &current.id, &current, index).await?
+            };
+            assert_eq!(terminal.name, name);
+        }
         Ok(())
     }
 

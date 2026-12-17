@@ -2093,8 +2093,19 @@ impl Session {
     pub(crate) fn send_observed_input_bytes(
         receipt: &crate::session::LegacyToolObservation,
         bytes: &[u8],
+        accepted: impl FnOnce(),
     ) -> Result<()> {
-        Self::send_observed_input_bytes_while(receipt, bytes, || Ok(()))
+        let mut accepted = Some(accepted);
+        Self::send_guarded_raw_bytes(
+            receipt,
+            bytes,
+            || Ok(()),
+            || {
+                if let Some(accepted) = accepted.take() {
+                    accepted();
+                }
+            },
+        )
     }
 
     pub(crate) fn send_observed_input_bytes_while(
@@ -2208,12 +2219,19 @@ impl Session {
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Result<()> {
         let (target, mut condition) = Self::input_scope(receipt)?;
-        // A key consumed by a tmux mode or copied to sibling panes is not a receipt-bound write.
+        let target_word = InputPane::word(&target);
+        let mut effect = String::new();
         if verb == "send-keys" {
-            let exclusive = "#{&&:#{==:#{pane_in_mode},0},#{==:#{synchronize-panes},0}}";
+            let mode = "#{||:#{==:#{pane_in_mode},0},#{==:#{pane_mode},copy-mode}}";
+            let exclusive = format!("#{{&&:{mode},#{{==:#{{synchronize-panes}},0}}}}");
             condition = format!("#{{&&:{condition},{exclusive}}}");
+            // Leave copy mode in the same guarded command queue as the input.
+            let quit = InputPane::quoted(&format!("copy-mode -q -t {target_word}"));
+            effect.push_str(&format!(
+                "if-shell -t {target_word} -F '#{{==:#{{pane_mode}},copy-mode}}' {quit} ; "
+            ));
         }
-        let mut effect = format!("{verb} -t {}", InputPane::word(&target));
+        effect.push_str(&format!("{verb} -t {target_word}"));
         for arg in args {
             effect.push(' ');
             effect.push_str(&InputPane::word(arg));
@@ -5808,7 +5826,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn guarded_input_refuses_tmux_modes_that_do_not_write_only_to_the_receipt() -> Result<()> {
+    fn guarded_input_exits_copy_mode_without_broadcasting_to_synchronized_panes() -> Result<()> {
         if !tmux_available() {
             crate::test_require::skip_or_fail("tmux not available");
             return Ok(());
@@ -5830,17 +5848,14 @@ mod tests {
         let receipt = session.observe_input_pane(&pane)?;
 
         command(&["set-window-option", "-t", &pane, "synchronize-panes", "on"])?;
-        assert!(Session::send_observed_input_bytes(&receipt, b"wrong-pane")
-            .unwrap_err()
-            .is::<InputTargetChanged>());
+        assert!(
+            Session::send_observed_input_bytes(&receipt, b"wrong-pane", || {})
+                .unwrap_err()
+                .is::<InputTargetChanged>()
+        );
         command(&["set-window-option", "-t", &pane, "synchronize-panes", "off"])?;
         command(&["copy-mode", "-t", &pane])?;
-        assert!(Session::send_observed_input_bytes(&receipt, b"wrong-mode")
-            .unwrap_err()
-            .is::<InputTargetChanged>());
-        command(&["send-keys", "-t", &pane, "-X", "cancel"])?;
-
-        Session::send_observed_input_bytes(&receipt, b"fresh\r")?;
+        Session::send_observed_input_bytes(&receipt, b"fresh\r", || {})?;
         wait_for_text(&session, "received:<fresh>", "guarded receiver", |s| {
             s.capture_pane(20)
         });
@@ -5887,7 +5902,7 @@ mod tests {
             |s| s.capture_pane(20),
         );
         command(&["kill-session", "-t", &format!("={}", source.name())])?;
-        assert!(Session::send_observed_input_bytes(&original, b"stale").is_err());
+        assert!(Session::send_observed_input_bytes(&original, b"stale", || {}).is_err());
         assert_eq!(
             command(&["display-message", "-p", "-t", &pane, "#{pane_id}"])?.trim(),
             pane
@@ -5924,7 +5939,7 @@ mod tests {
         )
         .expect_err("second chunk requires a fresh authorization check");
         assert_eq!(error.to_string(), "lease revoked");
-        Session::send_observed_input_bytes(&receipt, b"!")?;
+        Session::send_observed_input_bytes(&receipt, b"!", || {})?;
         wait_for_text(&session, "wire-done", "raw reader completion", |s| {
             s.capture_pane(20)
         });
@@ -5985,7 +6000,7 @@ mod tests {
         wait_for_text(&session, "wire-ready", "raw reader", |s| s.capture_pane(20));
         let receipt = session.observe_input_pane(&pane)?;
         let payload = vec![b'x'; 4096];
-        Session::send_observed_input_bytes(&receipt, &payload)?;
+        Session::send_observed_input_bytes(&receipt, &payload, || {})?;
         InputPane::Observed(&receipt).send_keys(&["M-#"])?;
         wait_for_text(&session, "wire-done", "raw reader completion", |s| {
             s.capture_pane(20)

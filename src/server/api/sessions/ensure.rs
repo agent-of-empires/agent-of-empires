@@ -526,6 +526,7 @@ pub async fn ensure_terminal(
             index,
             body.size.map(|size| (size.cols.get(), size.rows.get())),
             &native,
+            None,
         )?;
         Ok((terminal, created, instance))
     })

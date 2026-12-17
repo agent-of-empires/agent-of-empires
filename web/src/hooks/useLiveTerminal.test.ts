@@ -693,7 +693,7 @@ describe("read-only policy", () => {
     },
   );
 
-  it("drops buffered input when its socket is replaced but accepts fresh input", () => {
+  it("does not accept input on a redial before the new socket confirms ownership", () => {
     const { result } = mount();
     const first = FakeWS.sockets[0]!;
     act(() => expect(result.current.sendData("old")).toBe(true));
@@ -706,11 +706,19 @@ describe("read-only policy", () => {
     });
     act(() => window.dispatchEvent(new Event("online")));
     const next = FakeWS.sockets[1]!;
+    act(() => {
+      expect(result.current.sendData("dialing")).toBe(false);
+      expect(result.current.sendPaste("dialing paste", false)).toBe(false);
+    });
     next.open();
-    act(() => expect(result.current.sendData("fresh")).toBe(true));
+    act(() => {
+      expect(result.current.sendData("unconfirmed")).toBe(false);
+      expect(result.current.sendPaste("unconfirmed paste", false)).toBe(false);
+    });
     next.deliver({ type: "size_owner", is_owner: true });
+    act(() => expect(result.current.sendData("fresh")).toBe(true));
     expect(next.bytes()).toEqual(["fresh"]);
-    expect(next.json()).not.toContainEqual({ type: "paste", text: "disconnected", submit: true });
+    expect(next.json().filter((message) => message.type === "paste")).toEqual([]);
   });
 
   it.each([

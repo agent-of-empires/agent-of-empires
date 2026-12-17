@@ -1224,6 +1224,7 @@ impl SessionService {
         &self,
         id: &str,
         selected: impl Fn(&Instance) -> bool + Send + 'static,
+        still_bound: impl FnOnce() -> bool + Send + 'static,
     ) -> anyhow::Result<()> {
         // The snapshot lags a peer's commit, so an already-ignored row is the only case
         // that needs no store read here; anything else asks the canonical store.
@@ -1251,6 +1252,10 @@ impl SessionService {
             use crate::session::SessionStore;
             let native = super::session_store::NativeSessionStore::open(state, &profile, None)?;
             let store: &dyn SessionStore = &native;
+            let _lifecycle = store.storage().acquire_instance_lifecycle_lock(&id)?;
+            if !still_bound() {
+                return Ok(());
+            }
             store.update(|rows, _| {
                 if let Some(row) = rows.iter_mut().find(|row| row.id == id && selected(row)) {
                     if row.is_ignored() {
@@ -9527,7 +9532,7 @@ blocked_markers = ["reached the concurrent session limit"]
         assert!(!state.instances.read().await[0].is_ignored());
 
         service
-            .touch_after_direct_input_if("peer-typed", |_| true)
+            .touch_after_direct_input_if("peer-typed", |_| true, || true)
             .await
             .unwrap();
 
@@ -9565,7 +9570,7 @@ blocked_markers = ["reached the concurrent session limit"]
             crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
             state
                 .session_service
-                .touch_after_direct_input_if(id, |_| true)
+                .touch_after_direct_input_if(id, |_| true, || true)
                 .await
                 .unwrap();
 

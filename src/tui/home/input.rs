@@ -8004,7 +8004,7 @@ impl HomeView {
             return false;
         };
         let lock_lost = worker.lock_lost();
-        if !lock_lost && !worker.pinned_pane_lost() {
+        if !lock_lost && !worker.pane_lost() {
             return false;
         }
         let Some(state) = self.live_send.clone() else {

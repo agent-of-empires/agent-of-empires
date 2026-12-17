@@ -647,9 +647,9 @@ pub(crate) fn observe_input_pane(
     deadline: &crate::tmux::TmuxCommandDeadline,
 ) -> Result<crate::session::LegacyToolObservation> {
     let (first, state, _) =
-        observe_pane(session_name, deadline)?.context("terminal pane is unavailable")?;
+        observe_pane(session_name, deadline)?.ok_or(crate::tmux::InputTargetChanged)?;
     if pane == first.identity.pane_id {
-        anyhow::ensure!(state == PaneProbe::Alive, "terminal pane is not alive");
+        anyhow::ensure!(state == PaneProbe::Alive, crate::tmux::InputTargetChanged);
         return Ok(first);
     }
     let (selected, state, _) = observe_pane_target(
@@ -662,7 +662,7 @@ pub(crate) fn observe_input_pane(
         state == PaneProbe::Alive
             && selected.identity.session_id == first.identity.session_id
             && selected.server == first.server,
-        "terminal pane no longer belongs to the selected session"
+        crate::tmux::InputTargetChanged
     );
     Ok(selected)
 }

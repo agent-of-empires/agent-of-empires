@@ -4,19 +4,9 @@
 //! through this module's translator, which produces a `TmuxAction` for whichever
 //! transport the pane has armed.
 //!
-//! While a VT channel carries input (`[tmux] vt_live`, tmux 3.8+, unix) the action is
-//! encoded to raw terminal bytes and written into the pane socket, bypassing tmux's key
-//! translation, so the encoder honors the pane's DECCKM itself. That is the default:
-//! ordinary batches use the live input channel as their single writer. A batch containing
-//! `Paste` uses tmux for the entire batch to preserve ordering. Recovery captures and
-//! sends through tmux by pane ID: the session's VT channel may belong to another pane.
-//!
-//! Otherwise each action forks `tmux send-keys`: plain characters literally, every other
-//! key by tmux key name with `C-` / `M-` prefixes. That covers tmux older than 3.8 (where
-//! writing to a dead pane's input takes the server down), a pane whose forwarder never
-//! connected, and `vt_live` turned off. A long-lived `tmux -C` connection was tried
-//! (#1485) and EOF'd within milliseconds on macOS tmux 3.x, so one fork per coalesced
-//! batch is the portable model; held keys and pastes coalesce into one fork.
+//! Input goes through tmux commands guarded by the admitted pane, even when a VT
+//! channel renders its output. Cursor keys may use the VT channel's cursor mode
+//! when it observes that same pane.
 //!
 //! The user exits with one of the configured exit chords, a comma-separated list of chord
 //! specs whose default is `C-q` alone: mobile-friendly, passes through restrictive SSH
@@ -522,6 +512,7 @@ pub(in crate::tui) struct LiveSendWorker {
     /// surface. The UI loop polls it and exits live mode; the worker never steals back
     /// after entry, so a web "take over" wins instead of ping-ponging.
     lock_lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pane_lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Set by the worker when resize-window fails or times out. Paint consumes
     /// the flag and schedules a bounded retry for the same geometry.
     resize_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -539,6 +530,8 @@ impl LiveSendWorker {
         let (tx, rx) = channel::<WorkerMsg>();
         let lock_lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_lock_lost = std::sync::Arc::clone(&lock_lost);
+        let pane_lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread_pane_lost = std::sync::Arc::clone(&pane_lost);
         let resize_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_resize_failed = std::sync::Arc::clone(&resize_failed);
         let pinned_pane = pinned_pane.map(|identity| {
@@ -599,19 +592,16 @@ impl LiveSendWorker {
                 still_owner
             };
             let target_lost = |pane: Option<&crate::session::LegacyToolObservation>| {
-                let matches_physical = || {
-                    pane.is_some_and(|pane| {
-                        session
-                            .observe_input_pane(&pane.identity.pane_id)
-                            .is_ok_and(|current| current == *pane)
-                    })
+                let Some(pane) = pane else {
+                    return false;
                 };
-                if let Some(pin) = &input_pane {
-                    return pane.is_some() && pin.confirm_loss(|_| matches_physical());
-                }
-                let lost = pane.is_some() && !matches_physical();
+                let lost = input_target_lost(&session, pane);
                 if lost {
-                    thread_lock_lost.store(true, Ordering::Relaxed);
+                    if let Some(pin) = &input_pane {
+                        pin.lost.store(true, Ordering::Relaxed);
+                    } else {
+                        thread_pane_lost.store(true, Ordering::Relaxed);
+                    }
                 }
                 lost
             };
@@ -705,7 +695,7 @@ impl LiveSendWorker {
                                     if let Some(pin) = &input_pane {
                                         pin.lost.store(true, Ordering::Relaxed);
                                     } else {
-                                        thread_lock_lost.store(true, Ordering::Relaxed);
+                                        thread_pane_lost.store(true, Ordering::Relaxed);
                                     }
                                     break;
                                 }
@@ -745,7 +735,7 @@ impl LiveSendWorker {
                             let deadline = crate::tmux::TmuxCommandDeadline::new();
                             session
                                 .matches_agent_pane(identity, &deadline)
-                                .unwrap_or(false)
+                                .unwrap_or(true)
                         }) {
                             break;
                         }
@@ -769,6 +759,7 @@ impl LiveSendWorker {
             tx,
             pinned_pane,
             lock_lost,
+            pane_lost,
             resize_failed,
         }
     }
@@ -783,13 +774,15 @@ impl LiveSendWorker {
         self.pinned_pane.as_ref().map(|pane| &pane.identity)
     }
 
-    pub(super) fn pinned_pane_lost(&self) -> bool {
-        self.pinned_pane
-            .as_ref()
-            .is_some_and(|pane| pane.lost.load(std::sync::atomic::Ordering::Relaxed))
+    pub(super) fn pane_lost(&self) -> bool {
+        self.pane_lost.load(std::sync::atomic::Ordering::Relaxed)
+            || self
+                .pinned_pane
+                .as_ref()
+                .is_some_and(|pane| pane.lost.load(std::sync::atomic::Ordering::Relaxed))
     }
 
-    /// Whether this worker lost its pane or size ownership. The UI exits live mode.
+    /// Whether this worker lost size ownership.
     pub(super) fn lock_lost(&self) -> bool {
         self.lock_lost.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -2367,14 +2360,8 @@ fn dispatch_batch(
                     tracing::warn!(target: "tui.live_send", error = %err, "live-send resize failed");
                     continue;
                 }
-                if let Some(pane) = input_pane {
-                    if err.is::<crate::tmux::InputTargetChanged>()
-                        || !session
-                            .observe_input_pane(&pane.identity.pane_id)
-                            .is_ok_and(|current| current == *pane)
-                    {
-                        return ResizeDispatchResult::TargetLost;
-                    }
+                if input_pane.is_some_and(|pane| input_target_lost(session, pane)) {
+                    return ResizeDispatchResult::TargetLost;
                 }
                 tracing::warn!(
                     target: "tui.live_send",
@@ -2390,6 +2377,18 @@ fn dispatch_batch(
         }
     }
     resize_result
+}
+
+fn input_target_lost(
+    session: &crate::tmux::Session,
+    pane: &crate::session::LegacyToolObservation,
+) -> bool {
+    let probe = || match session.observe_input_pane(&pane.identity.pane_id) {
+        Ok(current) => Some(current != *pane),
+        Err(error) if error.is::<crate::tmux::InputTargetChanged>() => Some(true),
+        Err(_) => None,
+    };
+    probe().or_else(probe) == Some(true)
 }
 
 fn capture_input_pane(tmux_name: &str) -> anyhow::Result<crate::session::LegacyToolObservation> {
@@ -3973,7 +3972,7 @@ mod tests {
         wait_until(
             "pinned worker rejects the lost pane",
             std::time::Duration::from_secs(5),
-            || worker.pinned_pane_lost(),
+            || worker.pane_lost(),
         );
         // An ordinary write fences the observation of the still-live replacement.
         crate::tmux::InputPane::Resolved(&first)

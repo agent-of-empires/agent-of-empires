@@ -27,6 +27,7 @@ import { stripAnsi } from "../lib/ansi";
 import { usableAgentProfile } from "../lib/agentProfile";
 import { highlightsFreeTextOption } from "../lib/freeTextOption";
 import { cursorLineIndex } from "../lib/liveMouse";
+import { useTerminalConnectionBanner } from "../hooks/useConnectionBanner";
 import { TerminalConnectionBanners } from "./TerminalConnectionBanners";
 import { SessionErrorPanel } from "./SessionErrorPanel";
 import { Spinner } from "./Dialog";
@@ -274,7 +275,8 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     if (claimingTimerRef.current) clearTimeout(claimingTimerRef.current);
     claimingTimerRef.current = setTimeout(() => setClaiming(false), CLAIMING_TIMEOUT_MS);
   }, [claimAfterResize, coarse]);
-  const [blockedHold, setBlockedHold] = useState<string | null>(null);
+  const banner = useTerminalConnectionBanner(live.state, live.maxRetries);
+  const [blockedHold, setBlockedHold] = useState<{ text: string; typed: boolean } | null>(null);
   const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(
     () => () => {
@@ -289,17 +291,26 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
       : live.state.connected && !live.state.ownerKnown
         ? "Not sent: still connecting."
         : "Not sent: terminal not connected.";
-  const noteBlocked = useCallback(() => {
-    setBlockedHold(blockedReason);
-    if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
-    holdTimerRef.current = setTimeout(() => {
-      holdTimerRef.current = null;
-      setBlockedHold(null);
-    }, BLOCKED_HOLD_MS);
-  }, [blockedReason]);
+  const noteBlocked = useCallback(
+    (typed = false) => {
+      if (typed && banner !== null) return;
+      setBlockedHold({ text: blockedReason, typed });
+      if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = setTimeout(() => {
+        holdTimerRef.current = null;
+        setBlockedHold(null);
+      }, BLOCKED_HOLD_MS);
+    },
+    [banner, blockedReason],
+  );
   // Holding control drops the hold at once: no notice may resize a terminal this tab sizes.
   const holdShown =
-    blockedHold !== null && !claiming && (readOnly || notOwner || !live.state.connected) ? blockedHold : null;
+    blockedHold !== null &&
+    !claiming &&
+    (!blockedHold.typed || banner === null) &&
+    (readOnly || notOwner || !live.state.connected)
+      ? blockedHold.text
+      : null;
   const { sendData, sendPaste, submitPaste, sendKeysNow, manualReconnect, reconnectAndClaim } = live;
   // Automatic redials keep the dismissal; only a reconnect the user asked for brings the notice back.
   const reconnect = useCallback(() => {
@@ -309,7 +320,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   const sendDataOrReport = useCallback(
     (data: string) => {
       const ok = sendData(data);
-      if (!ok) noteBlocked();
+      if (!ok) noteBlocked(true);
       return ok;
     },
     [sendData, noteBlocked],
@@ -637,15 +648,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
         }`}
       />
 
-      <TerminalConnectionBanners
-        connected={live.state.connected}
-        reconnecting={live.state.reconnecting}
-        retryCount={live.state.retryCount}
-        maxRetries={live.maxRetries}
-        onRetry={reconnect}
-        paneDead={live.state.paneDead}
-        onRestart={readOnly ? undefined : retryEnsure}
-      />
+      <TerminalConnectionBanners banner={banner} onRetry={reconnect} onRestart={readOnly ? undefined : retryEnsure} />
 
       {(ensureWarning || session.initial_prompt_error) && (
         <div className="absolute left-0 right-0 top-12 z-20 flex flex-col items-center gap-2 px-3 pointer-events-none">

@@ -287,17 +287,29 @@ struct InputWake {
 }
 
 impl InputWake {
-    fn spawn(wake: (Arc<AppState>, String), route: Option<Arc<LiveInputRoute>>) -> Self {
+    fn spawn(
+        wake: (Arc<AppState>, String),
+        route: Option<Arc<LiveInputRoute>>,
+        tmux_name: String,
+    ) -> Self {
         let (requests, mut queued) = tokio::sync::mpsc::channel::<()>(1);
         let worker = tokio::spawn(async move {
             let (state, id) = wake;
             while queued.recv().await.is_some() {
-                let route = route.clone();
+                let selected = route.clone();
+                let bound = route.clone();
+                let name = tmux_name.clone();
                 if let Err(error) = state
                     .session_service
-                    .touch_after_direct_input_if(&id, move |row| {
-                        route.as_ref().is_none_or(|route| route.matches(row))
-                    })
+                    .touch_after_direct_input_if(
+                        &id,
+                        move |row| selected.as_ref().is_none_or(|route| route.matches(row)),
+                        move || {
+                            bound
+                                .as_ref()
+                                .is_none_or(|route| route.still_bound(&name).unwrap_or(false))
+                        },
+                    )
                     .await
                 {
                     warn!(target: "terminal.ws", session = %id, %error,
@@ -306,12 +318,6 @@ impl InputWake {
             }
         });
         Self { requests, worker }
-    }
-
-    /// A full queue already holds a wake that runs after this input, so a dropped request
-    /// is not a missed one.
-    fn request(&self) {
-        let _ = self.requests.try_send(());
     }
 
     /// Closing the sender lets a queued wake, or one already reading the store, finish, so
@@ -756,6 +762,8 @@ enum CaptureOutcome {
     /// The pane looks gone (dead channel, or an empty capture). Counts toward
     /// the dead-probe threshold before the connection closes.
     Dead,
+    /// An inconclusive capture is neither a fresh frame nor evidence of pane death.
+    Unverified,
 }
 
 static LIVE_CLIENT_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1053,15 +1061,25 @@ impl LiveInputRoute {
             && row.source_profile == self.profile
     }
 
-    fn send_bytes(&self, name: &str, bytes: &[u8]) -> anyhow::Result<()> {
+    fn still_bound(&self, name: &str) -> anyhow::Result<bool> {
+        let receipt = &self.pane;
+        let deadline = crate::tmux::TmuxCommandDeadline::new();
+        match crate::tmux::utils::observe_input_pane(name, &receipt.identity.pane_id, &deadline) {
+            Ok(observed) => Ok(observed == *receipt),
+            Err(error) if error.is::<crate::tmux::InputTargetChanged>() => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn send_bytes(&self, name: &str, bytes: &[u8], accepted: impl FnOnce()) -> anyhow::Result<()> {
         #[cfg(unix)]
         if let Some(app_cursor) = crate::tmux::vt::cursor_mode_for_pane(name, &self.pane) {
             let bytes = translate_cursor_keys(bytes, app_cursor);
-            return crate::tmux::Session::send_observed_input_bytes(&self.pane, &bytes);
+            return crate::tmux::Session::send_observed_input_bytes(&self.pane, &bytes, accepted);
         }
         #[cfg(not(unix))]
         let _ = name;
-        crate::tmux::Session::send_observed_input_bytes(&self.pane, bytes)
+        crate::tmux::Session::send_observed_input_bytes(&self.pane, bytes, accepted)
     }
 
     fn paste(
@@ -1193,7 +1211,7 @@ async fn handle_live_ws_inner(
         None
     };
 
-    let wake = wake.map(|wake| InputWake::spawn(wake, route.clone()));
+    let wake = wake.map(|wake| InputWake::spawn(wake, route.clone(), tmux_name.clone()));
     let settings = Arc::new(LiveSettings::new());
     // Identifies this connection in the cross-process size-owner lock (shared
     // with the web PTY attach and the native TUI via tmux user options).
@@ -1531,16 +1549,33 @@ async fn handle_live_ws_inner(
             let mut grid_incomplete = false;
             #[cfg(unix)]
             {
-                if (live_grid.is_some() || vt_pipe_owned || output_rx.is_some() || pane0.is_some())
+                if (live_grid.is_some()
+                    || vt_pipe_owned
+                    || output_rx.is_some()
+                    || pane0.is_some()
+                    || capture_route.is_some())
                     && pane_count.1.elapsed() >= PANE_COUNT_PROBE_INTERVAL
                 {
                     let name = capture_tmux.clone();
+                    let route = capture_route.clone();
                     // Advance the probe clock even on failure, or a tmux that cannot answer
                     // would be re-forked on every capture cycle instead of once a second.
-                    let probed = tokio::task::spawn_blocking(move || window_pane_probe(&name))
-                        .await
-                        .ok()
-                        .flatten();
+                    let Ok((bound, probed)) = tokio::task::spawn_blocking(move || {
+                        if let Some(route) = route.as_ref() {
+                            if matches!(route.still_bound(&name), Ok(false)) {
+                                return (false, None);
+                            }
+                        }
+                        (true, window_pane_probe(&name))
+                    })
+                    .await
+                    else {
+                        break;
+                    };
+                    if !bound {
+                        close_unbound_input(&capture_tx, &capture_cancelled).await;
+                        break;
+                    }
                     pane_count = (
                         probed.as_ref().map(|p| p.count).or(pane_count.0),
                         Instant::now(),
@@ -1557,9 +1592,10 @@ async fn handle_live_ws_inner(
                             pane0 = None;
                             dirty = true;
                         }
-                        if capture_osc52
-                            .as_ref()
-                            .is_some_and(|ch| ch.target() != probe.pane0)
+                        if capture_route.is_none()
+                            && capture_osc52
+                                .as_ref()
+                                .is_some_and(|ch| ch.target() != probe.pane0)
                         {
                             let old = capture_osc52.take();
                             let route = capture_route.clone();
@@ -1647,6 +1683,11 @@ async fn handle_live_ws_inner(
                                 )
                             }
                             Ok(_) => CaptureOutcome::Dead,
+                            Err(error) if error.is::<crate::tmux::InputTargetChanged>() => {
+                                close_unbound_input(&capture_tx, &capture_cancelled).await;
+                                break;
+                            }
+                            Err(_) if capture_route.is_some() => CaptureOutcome::Unverified,
                             Err(_) => break,
                         }
                     }
@@ -1678,6 +1719,11 @@ async fn handle_live_ws_inner(
                         CaptureOutcome::Frame(capture.content, capture.cursor, capture.wrapped)
                     }
                     Ok(Ok(_)) => CaptureOutcome::Dead,
+                    Ok(Err(error)) if error.is::<crate::tmux::InputTargetChanged>() => {
+                        close_unbound_input(&capture_tx, &capture_cancelled).await;
+                        break;
+                    }
+                    Ok(Err(_)) if capture_route.is_some() => CaptureOutcome::Unverified,
                     _ => break,
                 };
             }
@@ -1718,6 +1764,7 @@ async fn handle_live_ws_inner(
             }
 
             match outcome {
+                CaptureOutcome::Unverified => {}
                 CaptureOutcome::Frame(content, cursor, wrapped) => {
                     dead_probes = 0;
                     let cursor = cursor.filter(|c| c.position_reliable);
@@ -2209,8 +2256,13 @@ async fn handle_live_ws_inner(
                             close_unbound_input(&out_tx, &capture_stop).await;
                             break;
                         };
+                        let wake_on_input = wake.as_ref().map(|wake| wake.requests.clone());
                         let sent = tokio::task::spawn_blocking(move || {
-                            let result = route.send_bytes(&name, &data);
+                            let result = route.send_bytes(&name, &data, || {
+                                if let Some(requests) = wake_on_input {
+                                    let _ = requests.try_send(());
+                                }
+                            });
                             if let Err(error) = &result {
                                 warn!(target: "terminal.ws", tmux = %name, %error, "bound input refused");
                             }
@@ -2220,9 +2272,6 @@ async fn handle_live_ws_inner(
                         if !matches!(sent, Ok(Ok(()))) {
                             close_unbound_input(&out_tx, &capture_stop).await;
                             break;
-                        }
-                        if let Some(wake) = wake.as_ref() {
-                            wake.request();
                         }
                         // Capture the echo promptly rather than waiting out
                         // the current sleep.
@@ -2816,7 +2865,7 @@ mod tests {
         row.source_profile = "default".into();
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
         let route = LiveInputRoute::capture(row.clone(), guard.name())?;
-        route.send_bytes(guard.name(), b"first")?;
+        route.send_bytes(guard.name(), b"first", || {})?;
 
         let storage = crate::session::Storage::new_unwatched("default")?;
         row.lifecycle_generation += 1;
@@ -2825,7 +2874,7 @@ mod tests {
             Ok(())
         })?;
         let _send = storage.acquire_instance_lifecycle_lock(&row.id)?;
-        route.send_bytes(guard.name(), b"\r")?;
+        route.send_bytes(guard.name(), b"\r", || {})?;
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let screen = tmux.capture_pane(20)?;
@@ -2927,7 +2976,8 @@ mod tests {
                 .unwrap();
             assert!(respawn.status.success(), "{:?}", respawn.stderr);
             let replacement = tmux.observe_input_pane(target).unwrap();
-            crate::tmux::Session::send_observed_input_bytes(&replacement, b"PREFIX").unwrap();
+            crate::tmux::Session::send_observed_input_bytes(&replacement, b"PREFIX", || {})
+                .unwrap();
         });
         assert!(result.is_err(), "Enter must not reach the replacement pane");
         let next = LiveInputRoute::capture(row, guard.name())?;
@@ -4240,7 +4290,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
-    fn bound_websocket_closes_on_stale_binary_and_paste_frames() -> anyhow::Result<()> {
+    fn bound_websocket_closes_on_stale_input_or_idle_replacement() -> anyhow::Result<()> {
         use tokio_tungstenite::tungstenite::Message as Ws;
 
         if !crate::tmux::is_tmux_available() {
@@ -4266,16 +4316,26 @@ mod tests {
             .build()?;
         runtime.block_on(async {
             let timeout = crate::tmux::TMUX_COMMAND_TIMEOUT * 3;
-            for (fresh, stale, expected) in [
+            for (fresh, stale, expected, transport) in [
                 (
                     Ws::Binary(b"FRESH-KEY".to_vec().into()),
-                    Ws::Binary(b"STALE-KEY\r".to_vec().into()),
+                    Some(Ws::Binary(b"STALE-KEY\r".to_vec().into())),
                     b"FRESH-KEY".as_slice(),
+                    LiveTransport::Grid,
                 ),
                 (
                     Ws::Text(r#"{"type":"paste","text":"FRESH-PASTE","submit":false}"#.into()),
-                    Ws::Text(r#"{"type":"paste","text":"STALE-PASTE","submit":false}"#.into()),
+                    Some(Ws::Text(
+                        r#"{"type":"paste","text":"STALE-PASTE","submit":false}"#.into(),
+                    )),
                     b"FRESH-KEYFRESH-PASTE".as_slice(),
+                    LiveTransport::Grid,
+                ),
+                (
+                    Ws::Binary(b"IDLE".to_vec().into()),
+                    None,
+                    b"FRESH-KEYFRESH-PASTEIDLE".as_slice(),
+                    LiveTransport::Snapshot,
                 ),
             ] {
                 let mut server = spawn_live_server_for_row(
@@ -4283,7 +4343,7 @@ mod tests {
                     None,
                     false,
                     Some(InputSelection::Agent(row.clone())),
-                    LiveTransport::Grid,
+                    transport,
                 )
                 .await;
                 let (mut client, _) =
@@ -4307,7 +4367,9 @@ mod tests {
                     .output()?;
                 assert!(respawn.status.success(), "{:?}", respawn.stderr);
                 crate::tmux::test_helpers::wait_for_pane_command(&target, "cat");
-                ws_send(&mut client, stale).await;
+                if let Some(stale) = stale {
+                    ws_send(&mut client, stale).await;
+                }
                 let close = tokio::time::timeout(timeout, async {
                     loop {
                         if let Ws::Close(Some(frame)) = client.next().await.expect("open socket")? {
@@ -4326,7 +4388,7 @@ mod tests {
                 tokio::time::timeout(timeout, server.server).await??;
             }
 
-            assert_eq!(std::fs::read(&sink)?, b"FRESH-KEYFRESH-PASTE");
+            assert_eq!(std::fs::read(&sink)?, b"FRESH-KEYFRESH-PASTEIDLE");
             Ok(())
         })
     }
@@ -5060,8 +5122,8 @@ mod tests {
         let state = crate::server::test_support::build_test_app_state(vec![managed]);
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
 
-        let wake = InputWake::spawn((Arc::clone(&state), "typed".into()), None);
-        wake.request();
+        let wake = InputWake::spawn((Arc::clone(&state), "typed".into()), None, String::new());
+        wake.requests.try_send(()).unwrap();
         wake.stop().await;
 
         assert!(
@@ -5072,6 +5134,82 @@ mod tests {
                 .unwrap(),
             "accepted input must clear the canonical marker even if the tab closed"
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn partial_binary_input_wakes_only_the_pane_that_accepted_it() -> anyhow::Result<()> {
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let _home = crate::session::test_support::isolate_app_dir();
+        let dir = tempfile::tempdir()?;
+        for replaced in [false, true] {
+            let guard =
+                crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_ws_partial_input");
+            let session = crate::tmux::Session::from_name(guard.name());
+            let sink = dir.path().join(if replaced { "old" } else { "current" });
+            let reader = format!(
+                "stty raw -echo; exec cat >> {}",
+                crate::session::environment::shell_escape(&sink.to_string_lossy())
+            );
+            session.create("/tmp", Some(&reader), "default")?;
+            let pane = crate::tmux::test_helpers::only_pane_id(guard.name());
+            crate::tmux::test_helpers::wait_for_pane_command(&pane, "cat");
+
+            let mut row = crate::session::Instance::new("typed", "/tmp");
+            row.source_profile = "default".into();
+            row.parent_session_id = Some("manager".into());
+            row.ignore();
+            let id = row.id.clone();
+            let state =
+                crate::server::test_support::build_native_test_app_state(vec![row.clone()]).await;
+            let route = Arc::new(LiveInputRoute::capture(row, guard.name())?);
+            let wake = InputWake::spawn(
+                (Arc::clone(&state), id.clone()),
+                Some(route.clone()),
+                guard.name().to_owned(),
+            );
+            let result = route.send_bytes(guard.name(), &[b'x'; 3001], || {
+                wake.requests.try_send(()).unwrap();
+                // This task runs on one thread. The queued wake can't run until the
+                // pane transition and the second guarded chunk have both completed.
+                let output = crate::tmux::tmux_command()
+                    .args(["set-window-option", "-t", &pane, "synchronize-panes", "on"])
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{:?}", output.stderr);
+            });
+            assert!(result.unwrap_err().is::<crate::tmux::InputTargetChanged>());
+            let until = Instant::now() + crate::tmux::TMUX_COMMAND_TIMEOUT;
+            loop {
+                let received = std::fs::read(&sink).unwrap_or_default();
+                if received.len() >= 3000 {
+                    assert_eq!(received, vec![b'x'; 3000]);
+                    break;
+                }
+                assert!(
+                    Instant::now() < until,
+                    "accepted bytes did not reach the original pane"
+                );
+                std::thread::yield_now();
+            }
+            if replaced {
+                let output = crate::tmux::tmux_command()
+                    .args(["respawn-pane", "-k", "-t", &pane, &reader])
+                    .output()?;
+                assert!(output.status.success(), "{:?}", output.stderr);
+                crate::tmux::test_helpers::wait_for_pane_command(&pane, "cat");
+                assert!(!route.still_bound(guard.name())?);
+            }
+            wake.stop().await;
+            assert_eq!(
+                state.session_service.is_ignored_on_disk(&id).await?,
+                replaced
+            );
+        }
+        Ok(())
     }
 
     #[test]

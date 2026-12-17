@@ -2548,8 +2548,10 @@ impl VtChannel {
     ) -> Result<Arc<VtChannel>, VtUnavailable> {
         // A dead entry (the session was recreated) must not be reused.
         if let Some(ch) = lookup(session) {
-            if ch.matches_live_pane(deadline) {
-                return Ok(ch);
+            match ch.matches_live_pane(deadline) {
+                Ok(true) => return Ok(ch),
+                Ok(false) => {}
+                Err(_) => return Err(VtUnavailable::Other),
             }
         }
         // Serialize arming per session so the loser adopts the winner's channel.
@@ -2562,11 +2564,13 @@ impl VtChannel {
         let result = {
             let _armed = arm_lock.lock().unwrap();
             if let Some(ch) = lookup(session) {
-                if ch.matches_live_pane(deadline) {
-                    Ok(ch)
-                } else {
-                    ch.shutdown_with_deadline(deadline);
-                    Self::arm_and_register(session, deadline)
+                match ch.matches_live_pane(deadline) {
+                    Ok(true) => Ok(ch),
+                    Ok(false) => {
+                        ch.shutdown_with_deadline(deadline);
+                        Self::arm_and_register(session, deadline)
+                    }
+                    Err(_) => Err(VtUnavailable::Other),
                 }
             } else {
                 // No `?`: a failure must still prune ARM_LOCKS below.
@@ -2584,12 +2588,21 @@ impl VtChannel {
         result
     }
 
-    fn matches_live_pane(&self, deadline: &crate::tmux::TmuxCommandDeadline) -> bool {
-        self.lifecycle() == VtLifecycle::Live
-            && self.physical.as_ref().is_none_or(|physical| {
-                crate::tmux::utils::observe_input_pane(&self.name, &self.target, deadline)
-                    .is_ok_and(|observed| &observed == physical)
-            })
+    fn matches_live_pane(
+        &self,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> anyhow::Result<bool> {
+        if self.lifecycle() != VtLifecycle::Live {
+            return Ok(false);
+        }
+        let Some(physical) = &self.physical else {
+            return Ok(true);
+        };
+        match crate::tmux::utils::observe_input_pane(&self.name, &self.target, deadline) {
+            Ok(observed) => Ok(&observed == physical),
+            Err(error) if error.is::<crate::tmux::InputTargetChanged>() => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     fn arm_and_register(
@@ -4906,6 +4919,15 @@ mod tests {
             Some(before.target.as_str()),
         );
 
+        let unavailable = VtChannel::acquire_with_deadline(
+            guard.name(),
+            &crate::tmux::TmuxCommandDeadline::expiring_after_commands(0),
+        );
+        assert!(matches!(unavailable, Err(VtUnavailable::Other)));
+        assert!(
+            before.is_alive(),
+            "an unknown probe cannot shut down the shared channel"
+        );
         let after = VtChannel::acquire(guard.name()).expect("acquire after reordering");
         assert!(
             Arc::ptr_eq(&before, &after),

@@ -284,18 +284,26 @@ describe("LiveTerminalView control strip", () => {
     expect(strip()!.className).not.toContain("ring-brand");
   });
 
-  it("reports rejected typed input before the reconnect banner appears", async () => {
-    Object.assign(live.state, { connected: false, ownerKnown: false, reconnecting: true });
+  it("reports rejected keys only before the reconnect banner appears", async () => {
     const { rerender } = await mount();
     vi.useFakeTimers();
-    expect(strip()).toBeNull();
+    Object.assign(live.state, { connected: false, ownerKnown: false, reconnecting: true });
+    rerender(<View />);
     typeBlocked();
     expect(status()).toBe("Not sent: terminal not connected.");
     act(() => vi.advanceTimersByTime(1500));
     typeBlocked();
-    act(() => vi.advanceTimersByTime(1000));
-    expect(status()).toBe("Not sent: terminal not connected.");
-    Object.assign(live.state, { connected: true, ownerKnown: true, isOwner: true, reconnecting: false });
+    act(() => vi.advanceTimersByTime(500));
+    expect(screen.getByText("Reconnecting…")).toBeTruthy();
+    expect(strip()).toBeNull();
+    typeBlocked();
+    expect(strip()).toBeNull();
+    Object.assign(live.state, { reconnecting: false, retryCount: 7 });
+    rerender(<View />);
+    expect(screen.getByText("Connection lost")).toBeTruthy();
+    typeBlocked();
+    expect(strip()).toBeNull();
+    Object.assign(live.state, { connected: true, ownerKnown: true, isOwner: true, retryCount: 0 });
     rerender(<View />);
     expect(strip()).toBeNull();
   });

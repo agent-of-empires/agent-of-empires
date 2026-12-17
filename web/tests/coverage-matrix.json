@@ -863,6 +863,7 @@
       "components": [
         "web/src/components/LiveTerminalView.tsx",
         "web/src/components/LiveControlStrip.tsx",
+        "web/src/components/TerminalConnectionBanners.tsx",
         "web/src/components/live-terminal/useTerminalInput.ts",
         "web/src/hooks/useLiveTerminal.ts",
         "web/src/hooks/useCommandActions.ts",

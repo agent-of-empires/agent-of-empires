@@ -105,6 +105,7 @@ export function useLiveTerminal(
   const telemetrySeenRef = useRef(false);
   // Binary keystrokes and JSON paste messages, in send order.
   const pendingInputRef = useRef<(Uint8Array<ArrayBuffer> | string)[]>([]);
+  const firstSocketRef = useRef<WebSocket | null>(null);
   // Hold input until the server confirms this connection owns the pane.
   const ownerKnownRef = useRef(false);
   const claimAfterResizeRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -189,7 +190,7 @@ export function useLiveTerminal(
     setState(() => INITIAL_STATE);
 
     let disposed = false;
-    let hasDialed = false;
+    firstSocketRef.current = null;
     let resumeWindowEnd = 0;
     // Bumped on every hide, so a hide voids the redial an earlier resume asked for.
     let resumeEpoch = 0;
@@ -240,8 +241,7 @@ export function useLiveTerminal(
       if (resumeRedial === resumeEpoch) resumeWindowEnd = Date.now() + RESUME_DIAL_GRACE_MS;
       resumeRedial = -1;
       disposeInflater();
-      if (hasDialed) pendingInputRef.current = [];
-      hasDialed = true;
+      pendingInputRef.current = [];
       ownerKnownRef.current = false;
       // A replaced socket's onclose returns early, so its ownership must not outlive it here.
       setState((prev) =>
@@ -265,6 +265,7 @@ export function useLiveTerminal(
       if (bindingSecret) protocols.push(`aoe-device.${bindingSecret}`);
       const ws = new WebSocket(url, protocols);
       ws.binaryType = "arraybuffer";
+      firstSocketRef.current ??= ws;
       wsRef.current = ws;
 
       const flushPendingInput = () => {
@@ -536,8 +537,8 @@ export function useLiveTerminal(
         ws.send(message);
         return true;
       }
-      // A confirmed non-owner must not queue keystrokes for a later takeover.
-      if (ownerKnownRef.current && !isOwner) return false;
+      // Only the first socket can queue input: a redial might bind to a different pane.
+      if (ws !== firstSocketRef.current || ownerKnownRef.current) return false;
       const size = (item: Uint8Array | string) =>
         typeof item === "string" ? new TextEncoder().encode(item).byteLength : item.byteLength;
       const pending = pendingInputRef.current;
