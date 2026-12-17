@@ -902,7 +902,7 @@ pub trait ProcessControl: Send + Sync + 'static {
 
 #[derive(Default)]
 pub struct SystemProcessControl {
-    guards: std::sync::Mutex<HashMap<RunnerIdentity, crate::process::RunnerProcessGuard>>,
+    guards: std::sync::Mutex<HashMap<RunnerIdentity, Arc<crate::process::RunnerProcessGuard>>>,
 }
 
 impl SystemProcessControl {
@@ -911,17 +911,20 @@ impl SystemProcessControl {
         identity: RunnerIdentity,
         action: impl FnOnce(&crate::process::RunnerProcessGuard) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        let mut guards = self
-            .guards
-            .lock()
-            .map_err(|_| anyhow::anyhow!("runner guard lock poisoned"))?;
-        if let std::collections::hash_map::Entry::Vacant(entry) = guards.entry(identity) {
-            entry.insert(crate::process::RunnerProcessGuard::capture(
-                identity.pid,
-                identity.birth_fingerprint,
-            )?);
-        }
-        action(&guards[&identity])
+        let guard = {
+            let mut guards = self
+                .guards
+                .lock()
+                .map_err(|_| anyhow::anyhow!("runner guard lock poisoned"))?;
+            if let std::collections::hash_map::Entry::Vacant(entry) = guards.entry(identity) {
+                entry.insert(Arc::new(crate::process::RunnerProcessGuard::capture(
+                    identity.pid,
+                    identity.birth_fingerprint,
+                )?));
+            }
+            Arc::clone(&guards[&identity])
+        };
+        action(&guard)
     }
 }
 
@@ -930,18 +933,18 @@ impl ProcessControl for SystemProcessControl {
         if identity.pid == 0 {
             return false;
         }
-        self.with_guard(identity, |guard| guard.executing())
+        self.with_guard(identity, |guard| guard.stop_executing())
             .unwrap_or(true)
     }
 
     fn terminate_group(&self, identity: RunnerIdentity) {
-        if let Err(error) = self.with_guard(identity, |guard| guard.signal(libc::SIGTERM)) {
+        if let Err(error) = self.with_guard(identity, |guard| guard.signal_stop(libc::SIGTERM)) {
             tracing::warn!(pid = identity.pid, %error, "runner termination unproven");
         }
     }
 
     fn kill_group(&self, identity: RunnerIdentity) {
-        if let Err(error) = self.with_guard(identity, |guard| guard.signal(libc::SIGKILL)) {
+        if let Err(error) = self.with_guard(identity, |guard| guard.signal_stop(libc::SIGKILL)) {
             tracing::warn!(pid = identity.pid, %error, "runner termination unproven");
         }
     }
@@ -2068,6 +2071,123 @@ mod tests {
 
     fn identity(pid: u32, generation: u64) -> RunnerIdentity {
         RunnerIdentity::unattested(pid, generation)
+    }
+
+    /// A runner shell with a `setsid` child running `setup` then blocking. Kills the child
+    /// on drop only while its birth identity still matches.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    struct Escapee {
+        runner: std::process::Child,
+        child: u32,
+        birth: crate::process::ProcessBirthIdentity,
+        id: RunnerIdentity,
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    impl Escapee {
+        fn spawn(setup: &str) -> Self {
+            use std::io::{BufRead, BufReader};
+            use std::os::unix::process::CommandExt;
+            use std::process::{Command, Stdio};
+            let mut runner = Command::new("sh")
+                .arg("-c")
+                .arg(r#"perl -MPOSIX -e "$1" & echo $!; read _"#)
+                .arg("sh")
+                .arg(format!(
+                    r#"$|=1; POSIX::setsid(); {setup} print "ready\n"; sleep 600"#
+                ))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let stdout = runner.stdout.take().unwrap();
+            let (sender, lines) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    let _ = sender.send(line);
+                }
+            });
+            // The shell prints the child's pid and the child prints `ready`, in either order.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let (mut child, mut ready) = (None, false);
+            while child.is_none() || !ready {
+                let line = lines
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .expect("runner output ended or timed out before ready");
+                match line.trim() {
+                    "ready" => ready = true,
+                    pid => child = Some(pid.parse::<u32>().unwrap()),
+                }
+            }
+            let child = child.unwrap();
+            let birth = crate::process::process_birth_identity(child)
+                .unwrap()
+                .expect("running child");
+            let runner_birth = crate::process::runner_birth_identity(runner.id())
+                .unwrap()
+                .expect("running runner");
+            let id = RunnerIdentity {
+                birth_fingerprint: Some(crate::process::process_birth_fingerprint(&runner_birth)),
+                ..identity(runner.id(), 1)
+            };
+            Self {
+                runner,
+                child,
+                birth,
+                id,
+            }
+        }
+
+        fn child_up(&self) -> bool {
+            crate::process::process_executing(self.child).unwrap()
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    impl Drop for Escapee {
+        fn drop(&mut self) {
+            let _ = self.runner.kill();
+            let _ = self.runner.wait();
+            if crate::process::process_birth_is_live(self.child, &self.birth).unwrap_or(false) {
+                unsafe { libc::kill(self.child as i32, libc::SIGKILL) };
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn supervisor_stop_takes_a_setsid_child_down_with_its_runner() {
+        let mut escapee = Escapee::spawn("");
+        let control = SystemProcessControl::default();
+        control.terminate_group(escapee.id);
+        let _ = escapee.runner.wait();
+        wait_until("the stop to settle", || !control.is_alive(escapee.id));
+        control.kill_group(escapee.id);
+        assert!(!escapee.child_up(), "the setsid child survived the stop");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_setsid_child_that_ignores_term_keeps_the_runner_alive_until_kill() {
+        let mut escapee = Escapee::spawn(r#"$SIG{TERM}="IGNORE";"#);
+        let control = SystemProcessControl::default();
+        control.terminate_group(escapee.id);
+        let _ = escapee.runner.wait();
+        assert!(control.is_alive(escapee.id));
+        assert!(escapee.child_up());
+        control.kill_group(escapee.id);
+        wait_until("the KILL to land", || !control.is_alive(escapee.id));
+        assert!(!escapee.child_up());
     }
 
     #[cfg(unix)]
