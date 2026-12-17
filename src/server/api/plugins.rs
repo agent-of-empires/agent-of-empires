@@ -244,10 +244,9 @@ fn replace_bridge_script_tags(html: &str, src: &str, body: &str) -> String {
             continue;
         }
         if !html[start + 1..].starts_with(|c: char| c.is_ascii_alphabetic()) {
-            if html[start + 1..]
-                .get(..4)
-                .is_some_and(|t| t.eq_ignore_ascii_case("/svg"))
-            {
+            let rest = &html.as_bytes()[start + 1..];
+            let ends = |b: &u8| b.is_ascii_whitespace() || matches!(b, b'/' | b'>');
+            if rest.len() > 4 && rest[..4].eq_ignore_ascii_case(b"/svg") && ends(&rest[4]) {
                 open_svgs = open_svgs.saturating_sub(1);
             }
             i = start + 1;
@@ -258,8 +257,9 @@ fn replace_bridge_script_tags(html: &str, src: &str, body: &str) -> String {
             break;
         };
         i = tag.end;
-        // HTML ignores the slash of `<title/>`; inside an SVG it ends the element.
-        if open_svgs > 0 && tag.self_closing {
+        // HTML ignores the slash of `<title/>`; inside an SVG it ends the element. A script may be in a
+        // `foreignObject`, which is HTML again.
+        if open_svgs > 0 && tag.self_closing && !tag.name.eq_ignore_ascii_case("script") {
             continue;
         }
         if tag.name.eq_ignore_ascii_case("svg") && !tag.self_closing {
@@ -2727,13 +2727,16 @@ while not (p/'finish').exists():
             "<script>'<!--'</script>",
             // A title ends with its slash inside an SVG.
             "<svg><title/><path d='M0 0'/></svg>",
+            "<svg><svg-icon></svg-icon><title/></svg>",
+            // But a script in a `foreignObject` does not.
+            "<svg><foreignObject><script src=/plugin-page-bridge.js /></script></foreignObject></svg>",
         ];
         for before in after {
             let mut bytes =
                 format!("{before}<script src=/plugin-page-bridge.js></script>").into_bytes();
             inline_page_bridge(&mut bytes);
             let text = String::from_utf8(bytes).unwrap();
-            assert!(text.contains("aoePageBridge"), "{before}");
+            assert!(!text.contains("plugin-page-bridge.js"), "{before}");
         }
 
         let stays = [

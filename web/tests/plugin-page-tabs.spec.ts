@@ -174,14 +174,16 @@ test("focus on a tab that moves behind +N goes to its button, and focus elsewher
 test("Tab and Shift+Tab leave the +N menu and close it", async ({ page }) => {
   const { tab } = await openDesks(page, { width: 390, height: 844 });
   const more = page.getByRole("button", { name: /more tab/ });
-  for (const key of ["Tab", "Shift+Tab"]) {
+  for (const [key, neighbour] of [
+    ["Tab", page.getByRole("button", { name: "More options" })],
+    ["Shift+Tab", tab("All")],
+  ] as const) {
     await more.focus();
     await page.keyboard.press("Enter");
     await expect(page.getByRole("menuitem").first()).toBeFocused();
     await page.keyboard.press(key);
     await expect(page.getByRole("menu")).toHaveCount(0);
-    await expect(more).not.toBeFocused();
-    if (key === "Shift+Tab") await expect(tab("All")).toBeFocused();
+    await expect(neighbour).toBeFocused();
   }
 });
 
