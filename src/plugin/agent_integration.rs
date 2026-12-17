@@ -1221,6 +1221,12 @@ fn acp_consent_lines(acp: &AcpDeclaration, inherited: Option<AcpEnv>) -> Vec<Str
                 .join(", ")
         ));
     }
+    if let Some(initial) = &acp.profile.initial_mode {
+        lines.push(format!(
+            "    ACP initial mode: {}",
+            display_command(initial)
+        ));
+    }
     lines.push(format!(
         "    ACP failure policy: {}",
         match acp.failure_policy {
@@ -4347,6 +4353,7 @@ api_version = 36
                         id: "auto".into(),
                         approval_class: aoe_plugin_api::acp::ApprovalClass::Unattended,
                     }],
+                    initial_mode: None,
                 },
                 failure_policy: AcpFailurePolicy::Refuse,
             }),
