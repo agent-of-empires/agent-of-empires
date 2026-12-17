@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use similar::{ChangeTag, TextDiff};
+use similar::ChangeTag;
 
 use super::error::{GitError, Result};
 
@@ -80,6 +80,8 @@ pub struct FileDiff {
     pub file: DiffFile,
     pub hunks: Vec<DiffHunk>,
     pub is_binary: bool,
+    /// Shown instead of hunks when the diff was skipped or failed.
+    pub placeholder: Option<String>,
 }
 
 /// What a diff compares the working tree against.
@@ -359,6 +361,9 @@ pub fn check_merge_base_status(repo_path: &Path, base_branch: &str) -> Option<St
     }
 }
 
+/// Per-side size above which a file is not diffed.
+const MAX_DIFF_BYTES: usize = 1024 * 1024;
+
 /// Full diff for one file, against the merge-base of HEAD and the base.
 pub fn compute_file_diff(
     repo_path: &Path,
@@ -376,92 +381,77 @@ pub fn compute_file_diff(
         status,
     } = read_file_state(&repo, &workdir, file_path, DiffBase::Branch(base_branch))?;
 
+    let file = |additions, deletions| DiffFile {
+        path: file_path.to_path_buf(),
+        old_path: None,
+        status,
+        additions,
+        deletions,
+    };
+
     if is_binary {
         return Ok(FileDiff {
-            file: DiffFile {
-                path: file_path.to_path_buf(),
-                old_path: None,
-                status,
-                additions: 0,
-                deletions: 0,
-            },
+            file: file(0, 0),
             hunks: Vec::new(),
             is_binary: true,
+            placeholder: None,
         });
     }
 
-    // Compute diff using similar
-    let text_diff = TextDiff::from_lines(&old_content, &new_content);
-    let mut hunks = Vec::new();
-    let mut additions = 0;
-    let mut deletions = 0;
+    if old_content.len() > MAX_DIFF_BYTES || new_content.len() > MAX_DIFF_BYTES {
+        return Ok(FileDiff {
+            file: file(0, 0),
+            hunks: Vec::new(),
+            is_binary: false,
+            placeholder: Some("File too large to diff".to_string()),
+        });
+    }
 
-    for group in text_diff.grouped_ops(context_lines) {
-        let mut hunk_lines = Vec::new();
-        let mut old_start = None;
-        let mut new_start = None;
-        let mut old_count = 0;
-        let mut new_count = 0;
+    // libgit2's xdiff, not `similar`: see `compute_file_contents_against`.
+    let mut opts = git2::DiffOptions::new();
+    opts.context_lines(context_lines as u32);
+    let patch = git2::Patch::from_buffers(
+        old_content.as_bytes(),
+        Some(file_path),
+        new_content.as_bytes(),
+        Some(file_path),
+        Some(&mut opts),
+    )?;
+    let (_, additions, deletions) = patch.line_stats()?;
 
-        for op in &group {
-            for change in text_diff.iter_changes(op) {
-                let tag = change.tag();
-                let content = change.value().to_string();
-
-                // Track line counts
-                match tag {
-                    ChangeTag::Delete => {
-                        deletions += 1;
-                        old_count += 1;
-                    }
-                    ChangeTag::Insert => {
-                        additions += 1;
-                        new_count += 1;
-                    }
-                    ChangeTag::Equal => {
-                        old_count += 1;
-                        new_count += 1;
-                    }
-                }
-
-                // Track start lines
-                if old_start.is_none() {
-                    old_start = change.old_index();
-                }
-                if new_start.is_none() {
-                    new_start = change.new_index();
-                }
-
-                hunk_lines.push(DiffLine {
-                    tag,
-                    old_line_num: change.old_index().map(|i| i + 1),
-                    new_line_num: change.new_index().map(|i| i + 1),
-                    content,
-                });
-            }
-        }
-
-        if !hunk_lines.is_empty() {
-            hunks.push(DiffHunk {
-                old_start: old_start.map(|i| i + 1).unwrap_or(1),
-                old_lines: old_count,
-                new_start: new_start.map(|i| i + 1).unwrap_or(1),
-                new_lines: new_count,
-                lines: hunk_lines,
+    let mut hunks = Vec::with_capacity(patch.num_hunks());
+    for i in 0..patch.num_hunks() {
+        let (header, line_count) = patch.hunk(i)?;
+        let mut lines = Vec::with_capacity(line_count);
+        for j in 0..line_count {
+            let line = patch.line_in_hunk(i, j)?;
+            let tag = match line.origin() {
+                '+' => ChangeTag::Insert,
+                '-' => ChangeTag::Delete,
+                ' ' => ChangeTag::Equal,
+                _ => continue,
+            };
+            lines.push(DiffLine {
+                tag,
+                old_line_num: line.old_lineno().map(|n| n as usize),
+                new_line_num: line.new_lineno().map(|n| n as usize),
+                content: String::from_utf8_lossy(line.content()).into_owned(),
             });
         }
+        hunks.push(DiffHunk {
+            old_start: header.old_start() as usize,
+            old_lines: header.old_lines() as usize,
+            new_start: header.new_start() as usize,
+            new_lines: header.new_lines() as usize,
+            lines,
+        });
     }
 
     Ok(FileDiff {
-        file: DiffFile {
-            path: file_path.to_path_buf(),
-            old_path: None,
-            status,
-            additions,
-            deletions,
-        },
+        file: file(additions, deletions),
         hunks,
         is_binary: false,
+        placeholder: None,
     })
 }
 

@@ -249,7 +249,7 @@ impl DiffView {
     }
 
     pub fn get_current_diff(&mut self) -> Option<&FileDiff> {
-        let file = self.files.get(self.selected_file)?;
+        let file = self.files.get(self.selected_file)?.clone();
         let path = file.path.clone();
 
         if !self.diff_cache.contains_key(&path) {
@@ -271,8 +271,17 @@ impl DiffView {
                     self.diff_cache.insert(path.clone(), diff);
                 }
                 Err(e) => {
-                    self.error_message = Some(format!("Failed to compute diff: {}", e));
-                    return None;
+                    let message = format!("Failed to compute diff: {}", e);
+                    self.error_message = Some(message.clone());
+                    self.diff_cache.insert(
+                        path.clone(),
+                        FileDiff {
+                            file,
+                            hunks: Vec::new(),
+                            is_binary: false,
+                            placeholder: Some(message),
+                        },
+                    );
                 }
             }
         }
