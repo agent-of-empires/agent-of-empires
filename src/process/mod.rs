@@ -1688,6 +1688,17 @@ pub(crate) struct RunnerProcessGuard {
     members: parking_lot::Mutex<RunnerMembers>,
     #[cfg(target_os = "linux")]
     group_anchor: Option<platform::ProcessHandle>,
+    /// Descendants captured by the first supervisor stop signal; `None` until then.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    stop: parking_lot::Mutex<Option<StopState>>,
+}
+
+/// Descendants held across the TERM and KILL calls of one supervisor teardown.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct StopState {
+    descendants: Vec<Descendant>,
+    reservation: Option<HandleReservation<'static>>,
+    term_sent: bool,
 }
 
 /// Upper bound on handles kept for escaped descendants.
@@ -1811,6 +1822,7 @@ impl RunnerProcessGuard {
                 members: parking_lot::Mutex::new(RunnerMembers::default()),
                 #[cfg(target_os = "linux")]
                 group_anchor,
+                stop: parking_lot::Mutex::new(None),
             };
             if !obsolete {
                 #[cfg(target_os = "linux")]
@@ -1940,6 +1952,78 @@ impl RunnerProcessGuard {
             }
         }
         runner_group_executing(self.pid)
+    }
+
+    /// Whether the runner or a descendant captured by `signal_stop` still executes.
+    pub(crate) fn stop_executing(&self) -> anyhow::Result<bool> {
+        if self.executing()? {
+            return Ok(true);
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(state) = self.stop.lock().as_mut() {
+            let up = state
+                .descendants
+                .iter()
+                .any(|descendant| !descendant.handle.physically_exited().unwrap_or(false));
+            if up {
+                return Ok(true);
+            }
+            // Keep the `Some` so a retry does not rescan.
+            state.descendants.clear();
+            state.reservation = None;
+        }
+        Ok(false)
+    }
+
+    /// Signals the runner group and the descendants captured before the first signal, so a
+    /// `setsid` child dies with its runner. The group error is returned after both paths ran.
+    pub(crate) fn signal_stop(&self, signal: i32) -> anyhow::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let mut stop = self.stop.lock();
+            if stop.is_none() {
+                let reservation = HandleReservation::take(
+                    &RESERVED_HANDLES,
+                    MAX_DESCENDANT_HANDLES,
+                    platform::descriptor_budget(),
+                );
+                let (descendants, unproven) = discovery_or_incomplete(
+                    self.pid,
+                    self.capture_descendants(reservation.granted),
+                );
+                if unproven {
+                    tracing::warn!(
+                        target: "process.reap",
+                        pid = self.pid,
+                        "some descendants could not be captured; a setsid child may survive"
+                    );
+                }
+                *stop = Some(StopState {
+                    descendants,
+                    reservation: Some(reservation),
+                    term_sent: false,
+                });
+            }
+            let state = stop.as_mut().expect("initialized above");
+            let result = self.signal_reporting(signal);
+            let delivered = result.as_deref().unwrap_or(&[]);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            for descendant in &state.descendants {
+                // A second TERM can cut short a shutdown the first one started.
+                if signal == libc::SIGTERM
+                    && (state.term_sent || self.signal_covers(descendant.pid, delivered))
+                {
+                    continue;
+                }
+                let _ = descendant.handle.signal_owned(signal, deadline);
+            }
+            if signal == libc::SIGTERM {
+                state.term_sent = true;
+            }
+            result.map(|_| ())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        self.signal(signal)
     }
 
     pub(crate) fn signal(&self, signal: i32) -> anyhow::Result<()> {
