@@ -57,6 +57,8 @@ pub struct ResolvedAcpAgent {
     pub env: AcpEnv,
     pub compat: Option<AcpCompat>,
     pub modes: Vec<AcpMode>,
+    /// The declared mode a session starts in when no mode is requested.
+    pub initial_mode: Option<String>,
     pub failure_policy: ProxyFailurePolicy,
     pub adapter: Option<AcpAdapter>,
     /// The plugin proxy the runner launches ahead of `spec`.
@@ -106,6 +108,7 @@ impl ResolvedAcpAgent {
             },
             compat: None,
             modes: Vec::new(),
+            initial_mode: None,
             failure_policy: ProxyFailurePolicy::Refuse,
             adapter: None,
             proxy: None,
@@ -180,6 +183,7 @@ impl ResolvedAcpAgent {
             env,
             compat: acp.compat.clone(),
             modes: acp.profile.modes.clone(),
+            initial_mode: acp.profile.initial_mode.clone(),
             failure_policy,
             adapter: acp.adapter.clone(),
             proxy: Some(ProxySpec {
