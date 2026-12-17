@@ -147,6 +147,7 @@ impl PullSource {
     }
 }
 
+/// Holds the one located client and drops it after a failed request, so the next one locates again.
 #[derive(Clone, Default)]
 pub(crate) struct SharedSource {
     client: Arc<Mutex<Option<HttpClient>>>,
@@ -158,10 +159,24 @@ impl SharedSource {
         F: FnOnce() -> Fut,
         Fut: Future<Output = PullSource>,
     {
-        locate().await
+        let cached = self.lock().clone();
+        if let Some(client) = cached {
+            return PullSource::Daemon(client);
+        }
+        let source = locate().await;
+        if let PullSource::Daemon(client) = &source {
+            *self.lock() = Some(client.clone());
+        }
+        source
     }
 
-    fn clear(&self) {}
+    fn clear(&self) {
+        *self.lock() = None;
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<HttpClient>> {
+        self.client.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     pub(crate) async fn run(
         &self,
