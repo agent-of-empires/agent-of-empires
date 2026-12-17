@@ -2543,6 +2543,7 @@ async fn explicit_restart(
         expected_generation,
         RestartOrigin::Explicit,
         swap.as_ref().map(|(_, claim)| claim.clone()),
+        None,
     ))
     .await;
     if response.status().is_success() {
