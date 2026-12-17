@@ -600,14 +600,20 @@ impl EventStore {
         incoming: &SubagentRecord,
     ) -> bool {
         use rusqlite::OptionalExtension;
+        // Never wait on the writer: a stalled save would stall the drain. Not
+        // knowing only costs a redundant row.
+        let conn = match self.conn.try_lock() {
+            Ok(conn) => conn,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        };
         let json = logged(
-            self.conn()
-                .query_row(
-                    LOGGED_SUBAGENT_SQL,
-                    params![session_id, incoming.session_id],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional(),
+            conn.query_row(
+                LOGGED_SUBAGENT_SQL,
+                params![session_id, incoming.session_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional(),
             "subagent_update_is_redundant",
             session_id,
         )

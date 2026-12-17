@@ -117,7 +117,7 @@ pub trait BroadcastSink: Send + Sync + 'static {
         Vec::new()
     }
     /// Whether `record` would change nothing in the child's logged snapshot.
-    /// A plain read: a stale one only costs a redundant row.
+    /// A plain, nonblocking read: a stale or skipped one only costs a redundant row.
     fn subagent_update_is_redundant(&self, _session_id: &str, _record: &SubagentRecord) -> bool {
         false
     }
