@@ -896,7 +896,7 @@ impl PluginManagerDialog {
         let preview_id = id.clone();
         tokio::spawn(async move {
             let result = async {
-                let endpoint = crate::acp::client::daemon_manager::require_local_read_daemon()
+                let endpoint = crate::cli::daemon_start::require_local_read_daemon()
                     .await
                     .map_err(|e| format!("Update refused: {e}"))?;
                 let client = crate::acp::client::HttpClient::new(endpoint)

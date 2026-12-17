@@ -3,7 +3,8 @@
 use anyhow::Result;
 use clap::Args;
 
-use crate::acp::client::{require_daemon, HttpClient};
+use crate::acp::client::HttpClient;
+use crate::cli::daemon_start::require_daemon;
 use crate::daemon::{
     DeleteSessionBody, PurgeOutcome, RuntimeHealth, SessionResponse, TrashRelocationOutcome,
     TrashSessionBody, RUNTIME_PROTOCOL_VERSION,

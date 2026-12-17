@@ -4686,9 +4686,9 @@ mod tests {
         assert_eq!(managed_launch(me)?.schema, SERVE_LAUNCH_SCHEMA);
 
         // --no-autostart keeps its opt-out but still names the working command.
-        crate::acp::client::daemon_manager::set_autostart_disabled(true);
+        crate::cli::daemon_start::set_autostart_disabled(true);
         let opted_out = outdated_daemon_remedy(me);
-        crate::acp::client::daemon_manager::set_autostart_disabled(false);
+        crate::cli::daemon_start::set_autostart_disabled(false);
         assert_eq!(opted_out, R::Command);
         Ok(())
     }
