@@ -2858,11 +2858,9 @@ impl Session {
     }
 
     fn tmux_send(target: &str, args: &[&str]) -> Result<()> {
-        let output = crate::tmux::tmux_command()
-            .arg("send-keys")
-            .args(["-t", target])
-            .args(args)
-            .output()?;
+        let mut command = crate::tmux::tmux_command();
+        command.arg("send-keys").args(["-t", target]).args(args);
+        let output = crate::tmux::TmuxCommandDeadline::new().run(&mut command)?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);

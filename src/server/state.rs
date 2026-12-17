@@ -230,7 +230,8 @@ pub struct AppState {
     pub create_progress: super::create_progress::CreateProgressRegistry,
     /// The decision each pane Session's published approval has taken, so a second
     /// answer under the same nonce is refused instead of replacing the reply the
-    /// provider is about to read. Process-scoped: the reply file is what outlives it.
+    /// provider is about to read. It persists to `pane_approvals.json` so an accepted
+    /// decision survives a restart; the reply file is the primary record.
     pub(crate) pane_approvals: super::api::PaneApprovals,
     /// Disk config resolutions performed by `list_sessions`, one per unique
     /// `(profile, project_path)` per request, accumulated monotonically.

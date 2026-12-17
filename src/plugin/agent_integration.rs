@@ -2326,8 +2326,7 @@ pub(crate) fn published_reply_choice(
         || reply.writer_pid != snapshot.writer_pid
         || reply.revision != snapshot.revision
         || reply.prompt_id != prompt.id()
-        // Older replies predate the nonce; their prompt id is all they carry.
-        || (!reply.nonce.is_empty() && reply.nonce != prompt_nonce(snapshot, prompt))
+        || reply.nonce != prompt_nonce(snapshot, prompt)
     {
         return None;
     }

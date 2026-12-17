@@ -499,7 +499,12 @@ impl NativeRuntime {
             let instances = state.instances.read().await;
             instances
                 .iter()
-                .filter(|inst| !inst.is_structured() && !inst.is_archived() && !inst.is_trashed())
+                .filter(|inst| {
+                    !inst.is_structured()
+                        && !inst.is_archived()
+                        && !inst.is_trashed()
+                        && crate::plugin::agent_integration::replies_configured(inst)
+                })
                 .cloned()
                 .collect()
         };
