@@ -292,7 +292,7 @@ pub struct SubscriptionStore {
     path: PathBuf,
     subs: RwLock<HashMap<String, Subscription>>,
     /// Serializes persistence so a later snapshot cannot be overwritten by an older write.
-    persist_lock: tokio::sync::Mutex<()>,
+    persist_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     /// Latest send result per endpoint. In memory only: it is diagnostic, and a restart
     /// resets it to "unknown" rather than writing the store file on every push.
     delivery: std::sync::Mutex<HashMap<String, DeliveryRecord>>,
@@ -476,18 +476,25 @@ impl SubscriptionStore {
     }
 
     async fn persist(&self) -> anyhow::Result<()> {
-        let _serialized = self.persist_lock.lock().await;
+        // Own the guard in a blocking task so a cancelled caller cannot release it mid-write.
+        let serialized = self.persist_lock.clone().lock_owned().await;
         let all: Vec<Subscription> = self.subs.read().await.values().cloned().collect();
         let body = serde_json::to_string_pretty(&all)?;
-        let tmp = self.path.with_extension("json.tmp");
-        tokio::fs::write(&tmp, &body).await?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).await?;
-        }
-        tokio::fs::rename(&tmp, &self.path).await?;
-        Ok(())
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || {
+            let _serialized = serialized;
+            let tmp = path.with_extension("json.tmp");
+            std::fs::write(&tmp, &body)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+            }
+            std::fs::rename(&tmp, &path)?;
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("push store persist task failed: {error}"))?
     }
 }
 
