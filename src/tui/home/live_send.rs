@@ -510,6 +510,27 @@ impl PinnedAgentPane {
     }
 }
 
+/// The pane last seen running a program, not a shell, and how often it was a shell since.
+#[derive(Default)]
+struct ShellWatch(Option<String>, u32);
+
+impl ShellWatch {
+    /// True from the second sight of the shell, as a relaunch may start through one. A pane
+    /// that was a shell all along never counts.
+    fn program_replaced(&mut self, session: &crate::tmux::Session) -> bool {
+        let deadline = crate::tmux::TmuxCommandDeadline::new();
+        let Ok(pane) = session.live_pane_target_with_deadline(&deadline) else {
+            return false;
+        };
+        match session.pane_process_is_shell(&pane, &deadline) {
+            Ok(Some(false)) => *self = Self(Some(pane), 0),
+            Ok(Some(true)) if self.0.as_ref() == Some(&pane) => self.1 += 1,
+            _ => {}
+        }
+        self.1 > 1
+    }
+}
+
 /// Coalesced one-shot tmux dispatcher. The grant lease is checked before
 /// acquiring size ownership and before each fork, including queued work.
 pub(in crate::tui) struct LiveSendWorker {
@@ -519,6 +540,8 @@ pub(in crate::tui) struct LiveSendWorker {
     /// surface. The UI loop polls it and exits live mode; the worker never steals back
     /// after entry, so a web "take over" wins instead of ping-ponging.
     lock_lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Set by the worker of an unpinned pane when a shell replaced its program.
+    shell_took_over: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Set by the worker when resize-window fails or times out. Paint consumes
     /// the flag and schedules a bounded retry for the same geometry.
     resize_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -536,6 +559,8 @@ impl LiveSendWorker {
         let (tx, rx) = channel::<WorkerMsg>();
         let lock_lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_lock_lost = std::sync::Arc::clone(&lock_lost);
+        let shell_took_over = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread_shell_took_over = std::sync::Arc::clone(&shell_took_over);
         let resize_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_resize_failed = std::sync::Arc::clone(&resize_failed);
         let pinned_pane = pinned_pane.map(|identity| {
@@ -570,6 +595,10 @@ impl LiveSendWorker {
                 return;
             }
             let session = crate::tmux::Session::from_name(&tmux_name);
+            let mut shell_watch = ShellWatch::default();
+            if input_pane.is_none() {
+                shell_watch.program_replaced(&session);
+            }
             // Entry is explicit user intent, so it forces the lock even over a live
             // holder. False means the session is missing or broken at entry, or another
             // surface won the confirm-read race; the retry on the next resize batch tells
@@ -688,8 +717,8 @@ impl LiveSendWorker {
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
                 // Detect a replaced foreground process even when nobody types.
-                if let Some(pane) = &input_pane {
-                    if last_pin_check.elapsed() >= crate::tmux::SIZE_OWNER_HEARTBEAT {
+                if last_pin_check.elapsed() >= crate::tmux::SIZE_OWNER_HEARTBEAT {
+                    if let Some(pane) = &input_pane {
                         if pane.confirm_loss(|identity| {
                             let deadline = crate::tmux::TmuxCommandDeadline::new();
                             session
@@ -698,8 +727,10 @@ impl LiveSendWorker {
                         }) {
                             break;
                         }
-                        last_pin_check = std::time::Instant::now();
+                    } else if shell_watch.program_replaced(&session) {
+                        thread_shell_took_over.store(true, Ordering::Relaxed);
                     }
+                    last_pin_check = std::time::Instant::now();
                 }
             }
             if let Some(sizing) = pinned_sizing {
@@ -718,6 +749,7 @@ impl LiveSendWorker {
             tx,
             pinned_pane,
             lock_lost,
+            shell_took_over,
             resize_failed,
         }
     }
@@ -736,6 +768,11 @@ impl LiveSendWorker {
         self.pinned_pane
             .as_ref()
             .is_some_and(|pane| pane.lost.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    pub(super) fn shell_took_over(&self) -> bool {
+        self.shell_took_over
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// True once the worker saw the size-owner lock held elsewhere. Sticky for the
@@ -3356,6 +3393,59 @@ mod tests {
             .success());
         assert_eq!(only_pane_id(fixture.name()), first);
         assert_eq!(capture(TmuxCommandDeadline::new()).as_deref(), Some(""));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn only_a_shell_that_replaced_the_program_counts() {
+        use crate::tmux::test_helpers::{
+            only_pane_id, require_tmux, settle_server, wait_for_pane_command, TmuxTestSession,
+        };
+        require_tmux!();
+        settle_server();
+        let tmux = |args: &[&str]| {
+            assert!(crate::tmux::tmux_command()
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        };
+        let five_seconds = std::time::Duration::from_secs(5);
+
+        let agent = TmuxTestSession::new("aoe_test_live_agent");
+        tmux(&["new-session", "-d", "-s", agent.name(), "exec cat"]);
+        let pane = only_pane_id(agent.name());
+        wait_for_pane_command(&pane, "cat");
+        let session = crate::tmux::Session::from_name(agent.name());
+        let mut watch = ShellWatch::default();
+        assert!(!watch.program_replaced(&session));
+        tmux(&["respawn-pane", "-k", "-t", &pane, "sh"]);
+        wait_until("the replacement shell", five_seconds, || {
+            watch.program_replaced(&session)
+        });
+
+        // The tool is a shell, and the user runs and ends a command in it.
+        let shell = TmuxTestSession::new("aoe_test_live_shell");
+        tmux(&["new-session", "-d", "-s", shell.name(), "sh"]);
+        let pane = only_pane_id(shell.name());
+        let session = crate::tmux::Session::from_name(shell.name());
+        let deadline = crate::tmux::TmuxCommandDeadline::new;
+        let at_prompt = || {
+            matches!(
+                session.pane_process_is_shell(&pane, &deadline()),
+                Ok(Some(true))
+            )
+        };
+        let mut watch = ShellWatch::default();
+        let mut never_counts = || (0..3).for_each(|_| assert!(!watch.program_replaced(&session)));
+        wait_until("the prompt", five_seconds, at_prompt);
+        never_counts();
+        tmux(&["send-keys", "-t", &pane, "cat", "Enter"]);
+        wait_for_pane_command(&pane, "cat");
+        never_counts();
+        tmux(&["send-keys", "-t", &pane, "C-c"]);
+        wait_until("the prompt after the command", five_seconds, at_prompt);
+        never_counts();
     }
 
     #[test]

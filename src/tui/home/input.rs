@@ -7842,7 +7842,11 @@ impl HomeView {
             return false;
         };
         let lock_lost = worker.lock_lost();
-        if !lock_lost && !worker.pinned_pane_lost() {
+        let pinned_pane_lost = worker.pinned_pane_lost();
+        let target = self.live_send.as_ref().map(|state| &state.target);
+        let shell_took_over =
+            worker.shell_took_over() && target == Some(&live_send::LiveSendTarget::Agent);
+        if !lock_lost && !pinned_pane_lost && !shell_took_over {
             return false;
         }
         let Some(state) = self.live_send.clone() else {
@@ -7856,7 +7860,11 @@ impl HomeView {
             self.teardown_live_send();
             self.info_dialog = Some(InfoDialog::new(
                 "Live mode ended",
-                "Can no longer confirm the agent in the original pane.",
+                if pinned_pane_lost {
+                    "Can no longer confirm the agent in the original pane."
+                } else {
+                    "The agent is gone. Its pane now runs a shell, which would get your text."
+                },
             ));
             return true;
         }
