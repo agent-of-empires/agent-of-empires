@@ -8,7 +8,8 @@
 //! same underlying state, so both views stay consistent; neither owns the
 //! other, which avoids an `AppState`/`PluginHost` reference cycle.
 
-use std::collections::{BTreeMap, HashMap};
+use indexmap::IndexMap;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use tokio::sync::RwLock;
@@ -100,7 +101,7 @@ struct MirroredFields {
     pending_turn_failure: Option<(u64, String, String, Option<String>)>,
     queued_prompts: Vec<crate::daemon::QueuedPromptEntry>,
     queued_prompt_next_seq: u64,
-    prompt_receipts: Option<BTreeMap<String, PromptReceipt>>,
+    prompt_receipts: Option<IndexMap<String, PromptReceipt>>,
     idle_dormant_since: Option<crate::time::Timestamp>,
     /// Mirrored as `disk || memory`: the flag only ever turns on.
     default_instructions_sent: bool,
@@ -251,6 +252,8 @@ impl Drop for PromptHandoffGuard<'_> {
     }
 }
 
+const PROMPT_RECEIPT_CAP: usize = 1_000;
+
 fn prompt_receipt_key(id: &str) -> String {
     use sha2::{Digest, Sha256};
     use std::fmt::Write;
@@ -261,6 +264,25 @@ fn prompt_receipt_key(id: &str) -> String {
         let _ = write!(key, "{byte:02x}");
     }
     key
+}
+
+fn evict_oldest_settled(receipts: &mut IndexMap<String, PromptReceipt>) {
+    let is_settled = |receipt: &PromptReceipt| {
+        matches!(receipt, PromptReceipt::Delivered | PromptReceipt::Cleared)
+    };
+    let settled = receipts.values().filter(|r| is_settled(r)).count();
+    let mut excess = settled.saturating_sub(PROMPT_RECEIPT_CAP);
+    if excess == 0 {
+        return;
+    }
+    receipts.retain(|_, receipt| {
+        if excess > 0 && is_settled(receipt) {
+            excess -= 1;
+            false
+        } else {
+            true
+        }
+    });
 }
 
 fn prompt_receipt(inst: &Instance, id: &str) -> Option<PromptReceipt> {
@@ -2826,18 +2848,23 @@ impl SessionService {
         let outcome = self
             .mutate_instance_persisted_with(id, false, |inst| {
                 let prior_queue = inst.queued_prompts.clone();
-                let receipts = inst.prompt_receipts.get_or_insert_with(BTreeMap::new);
-                let mut prior_receipts = Vec::with_capacity(ids.len());
+                let prior_receipts = inst.prompt_receipts.clone();
+                let receipts = inst.prompt_receipts.get_or_insert_with(IndexMap::new);
                 for id in ids {
                     let key = prompt_receipt_key(id);
-                    let previous = match receipt {
+                    match receipt {
                         // Clear may retire a held row, but cannot change an earlier outcome.
                         Some(PromptReceipt::Cleared) if receipts.contains_key(&key) => continue,
-                        Some(receipt) => receipts.insert(key.clone(), receipt),
-                        None => receipts.remove(&key),
-                    };
-                    prior_receipts.push((key, previous));
+                        Some(receipt) => {
+                            receipts.shift_remove(&key);
+                            receipts.insert(key, receipt);
+                        }
+                        None => {
+                            receipts.shift_remove(&key);
+                        }
+                    }
                 }
+                evict_oldest_settled(receipts);
                 if receipts.is_empty() {
                     inst.prompt_receipts = None;
                 }
@@ -2856,17 +2883,7 @@ impl SessionService {
                     });
                 }
                 let undo: Undo = Box::new(move |inst| {
-                    let receipts = inst.prompt_receipts.get_or_insert_with(BTreeMap::new);
-                    for (key, previous) in prior_receipts.into_iter().rev() {
-                        if let Some(previous) = previous {
-                            receipts.insert(key, previous);
-                        } else {
-                            receipts.remove(&key);
-                        }
-                    }
-                    if receipts.is_empty() {
-                        inst.prompt_receipts = None;
-                    }
+                    inst.prompt_receipts = prior_receipts;
                     inst.queued_prompts = prior_queue;
                 });
                 (removed, Some(undo))
