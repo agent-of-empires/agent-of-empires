@@ -111,9 +111,9 @@ async fn pause_assignment_for_test(
 /// the warning names only the outcome so child text never reaches the default level.
 fn log_smart_rename_outcome(
     session: &str,
-    result: &Result<(), crate::session::smart_rename::SmartRenameError>,
+    result: &Result<(), crate::server::smart_rename::SmartRenameError>,
 ) {
-    use crate::session::smart_rename::SmartRenameError;
+    use crate::server::smart_rename::SmartRenameError;
     match result {
         Ok(()) => {}
         Err(SmartRenameError::Skipped(reason)) => {
@@ -607,7 +607,7 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
                 .smart_rename_inflight
                 .lock()
                 .expect("smart_rename_inflight poisoned");
-            crate::session::smart_rename::should_trigger_smart_rename(
+            crate::server::smart_rename::should_trigger_smart_rename(
                 frame.event.as_ref(),
                 &frame.session_id,
                 &attempted,
@@ -643,7 +643,7 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
                     .runtime
                     .work
                     .spawn("server.acp_event_effect", async move {
-                        let result = crate::session::smart_rename::try_smart_rename(
+                        let result = crate::server::smart_rename::try_smart_rename(
                             state_for_rename,
                             session_id.clone(),
                             crate::session::smart_rename::SmartRenameInput {
@@ -674,7 +674,7 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
                 .summary_inflight
                 .lock()
                 .expect("summary_inflight poisoned");
-            crate::session::conversation_summary::should_trigger_summary(
+            crate::server::conversation_summary::should_trigger_summary(
                 frame.event.as_ref(),
                 &frame.session_id,
                 &inflight,
@@ -687,10 +687,10 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
                 .runtime
                 .work
                 .spawn("server.acp_event_effect", async move {
-                    crate::session::conversation_summary::try_conversation_summary(
+                    crate::server::conversation_summary::try_conversation_summary(
                         state_for_summary,
                         session_id,
-                        crate::session::conversation_summary::SummaryTrigger::Auto,
+                        crate::server::conversation_summary::SummaryTrigger::Auto,
                     )
                     .await;
                 });
@@ -7036,7 +7036,7 @@ mod tests {
     /// prompt text or credentials; the warning must name the outcome only.
     #[test]
     fn smart_rename_failure_log_never_carries_child_output() {
-        use crate::session::smart_rename::SmartRenameError;
+        use crate::server::smart_rename::SmartRenameError;
         let cases = [
             (
                 Err(SmartRenameError::Failed(

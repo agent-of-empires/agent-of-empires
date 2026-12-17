@@ -347,7 +347,7 @@ fn spawn_enabled_worker(
     let work = state.runtime.work.clone();
     work.spawn("server.acp_enable", async move {
         let exclusion =
-            match crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &session_id, false)
+            match crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &session_id, false)
                 .await
             {
                 Ok(exclusion) => exclusion,
@@ -417,7 +417,7 @@ async fn deferred_enable_request(
     expected: &Instance,
     agent_name: String,
     selected_conversation: Option<(String, crate::session::ExecutionBinding)>,
-    exclusion: crate::acp::sandbox::LaunchExclusion,
+    exclusion: crate::server::acp_sandbox::LaunchExclusion,
 ) -> Option<Result<(SpawnRequest, crate::acp::supervisor::ResumeReservation), EnableFailure>> {
     let session_id = expected.id.as_str();
     let instance = find_instance(state, session_id).await.filter(|row| {
@@ -458,7 +458,7 @@ async fn deferred_enable_request(
             }))
         }
     };
-    let (sandbox_info, exclusion) = match crate::acp::sandbox::ensure_container_for_session(
+    let (sandbox_info, exclusion) = match crate::server::acp_sandbox::ensure_container_for_session(
         native.clone(),
         instance.clone(),
         exclusion,
@@ -1752,21 +1752,26 @@ async fn terminal_handoff_request(
                 }
             }
             drop(exclusion);
-            let launch =
-                match crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &id, true).await
-                {
-                    Ok(launch) => launch,
-                    Err(error) if error.is::<crate::session::SessionGone>() => {
-                        return session_not_found()
-                    }
-                    Err(error) => return switch_unavailable(&error, SWITCH_UNAVAILABLE),
-                };
+            let launch = match crate::server::acp_sandbox::LaunchExclusion::acquire(
+                state.clone(),
+                &id,
+                true,
+            )
+            .await
+            {
+                Ok(launch) => launch,
+                Err(error) if error.is::<crate::session::SessionGone>() => {
+                    return session_not_found()
+                }
+                Err(error) => return switch_unavailable(&error, SWITCH_UNAVAILABLE),
+            };
             let (store, launch) = match launch_store_for(&state, &launching, launch).await {
                 Ok(opened) => opened,
                 Err(response) => return response,
             };
             let attesting = attest_after_container.then(|| launching.clone());
-            match crate::acp::sandbox::ensure_container_for_session(store, launching, launch).await
+            match crate::server::acp_sandbox::ensure_container_for_session(store, launching, launch)
+                .await
             {
                 Ok((info, launch)) => {
                     // Under the launch exclusion, against the workdir the build pinned.
@@ -5072,7 +5077,7 @@ mod tests {
             assert!(!working.is_idle_dormant());
             assert_eq!(working.lifecycle_generation, row.lifecycle_generation + 1);
             let exclusion =
-                crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &row.id, true)
+                crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &row.id, true)
                     .await
                     .unwrap();
             let (request, reservation) =
@@ -5098,7 +5103,7 @@ mod tests {
             let stopped = storage.load().unwrap().remove(0);
             assert!(stopped.lifecycle_generation > working.lifecycle_generation);
             let exclusion =
-                crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &row.id, true)
+                crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &row.id, true)
                     .await
                     .unwrap();
             assert!(
@@ -5190,7 +5195,7 @@ mod tests {
         let login = &state.session_service.sandbox_login;
         let mut notices = login.subscribe();
         let exclusion =
-            crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &inst.id, true)
+            crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &inst.id, true)
                 .await
                 .unwrap();
 
@@ -5246,7 +5251,7 @@ mod tests {
         let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
         let exclusion =
-            crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &inst.id, true)
+            crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &inst.id, true)
                 .await
                 .unwrap();
 
@@ -6393,12 +6398,14 @@ mod tests {
         launching.terminal_destination_preflight = true;
         launching.rebind_for_terminal_launch()?;
         let launch =
-            crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &row.id, true).await?;
+            crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &row.id, true)
+                .await?;
         let (store, launch) = launch_store_for(&state, &launching, launch)
             .await
             .map_err(|_| anyhow::anyhow!("launch store"))?;
         let Err(error) =
-            crate::acp::sandbox::ensure_container_for_session(store, launching, launch).await
+            crate::server::acp_sandbox::ensure_container_for_session(store, launching, launch)
+                .await
         else {
             panic!("the container cannot start");
         };
@@ -6442,12 +6449,14 @@ mod tests {
             launching.rebind_for_terminal_launch()?;
             launching.terminal_destination_preflight = true;
             let launch =
-                crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &row.id, true).await?;
+                crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &row.id, true)
+                    .await?;
             let (store, launch) = launch_store_for(&state, &launching, launch)
                 .await
                 .map_err(|_| anyhow::anyhow!("launch store"))?;
             let Err(error) =
-                crate::acp::sandbox::ensure_container_for_session(store, launching, launch).await
+                crate::server::acp_sandbox::ensure_container_for_session(store, launching, launch)
+                    .await
             else {
                 panic!("running {running}: the fake runtime creates nothing");
             };

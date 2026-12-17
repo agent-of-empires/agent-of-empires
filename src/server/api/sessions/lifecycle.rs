@@ -1364,7 +1364,7 @@ pub async fn force_smart_rename(
     if !structured {
         state.runtime.work.spawn(
             "server.terminal_smart_rename",
-            crate::session::smart_rename::try_terminal_smart_rename(
+            crate::server::smart_rename::try_terminal_smart_rename(
                 state.clone(),
                 profile,
                 id.clone(),
@@ -1397,8 +1397,8 @@ pub async fn force_smart_rename(
     }
     state.runtime.bump_projection();
 
-    use crate::session::smart_rename::SmartRenameError;
-    let Err(err) = crate::session::smart_rename::try_smart_rename(
+    use crate::server::smart_rename::SmartRenameError;
+    let Err(err) = crate::server::smart_rename::try_smart_rename(
         state.clone(),
         id.clone(),
         crate::session::smart_rename::SmartRenameInput {
@@ -1509,10 +1509,10 @@ pub async fn summarize_session(
     tracing::info!(target: "session.lifecycle", session = %id, "summary requested");
     state.runtime.work.spawn(
         "server.conversation_summary",
-        crate::session::conversation_summary::try_conversation_summary(
+        crate::server::conversation_summary::try_conversation_summary(
             state.clone(),
             id,
-            crate::session::conversation_summary::SummaryTrigger::Manual,
+            crate::server::conversation_summary::SummaryTrigger::Manual,
         ),
     );
     StatusCode::ACCEPTED.into_response()
