@@ -953,6 +953,52 @@ mod tests {
     }
 
     #[test]
+    fn file_diff_splits_distant_edits_into_hunks_with_line_numbers() {
+        let (dir, repo) = setup_test_repo();
+        let old: String = (1..=20).map(|n| format!("l{n}\n")).collect();
+        commit_file(&repo, "f.txt", &old, "twenty lines");
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.branch("base", &head, false).unwrap();
+        let new = old.replace("l2\n", "two\n").replace("l19\n", "");
+        fs::write(dir.path().join("f.txt"), new).unwrap();
+
+        let diff = compute_file_diff(dir.path(), Path::new("f.txt"), "base", 1).unwrap();
+        assert_eq!((diff.file.additions, diff.file.deletions), (1, 2));
+        let starts: Vec<_> = diff
+            .hunks
+            .iter()
+            .map(|h| (h.old_start, h.old_lines, h.new_start, h.new_lines))
+            .collect();
+        assert_eq!(starts, [(1, 3, 1, 3), (18, 3, 18, 2)]);
+        let lines: Vec<_> = diff.hunks[0]
+            .lines
+            .iter()
+            .map(|l| (l.tag, l.old_line_num, l.new_line_num, l.content.as_str()))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                (ChangeTag::Equal, Some(1), Some(1), "l1\n"),
+                (ChangeTag::Delete, Some(2), None, "l2\n"),
+                (ChangeTag::Insert, None, Some(2), "two\n"),
+                (ChangeTag::Equal, Some(3), Some(3), "l3\n"),
+            ]
+        );
+    }
+
+    #[test]
+    fn file_diff_over_the_size_cap_is_a_placeholder() {
+        let (dir, repo) = setup_test_repo();
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.branch("base", &head, false).unwrap();
+        fs::write(dir.path().join("big.txt"), "x\n".repeat(MAX_DIFF_BYTES)).unwrap();
+
+        let diff = compute_file_diff(dir.path(), Path::new("big.txt"), "base", 3).unwrap();
+        assert!(diff.hunks.is_empty());
+        assert!(diff.placeholder.is_some());
+    }
+
+    #[test]
     fn each_diff_base_compares_the_working_tree_against_its_own_tree() {
         let (dir, repo) = setup_test_repo();
         let head = repo.head().unwrap().peel_to_commit().unwrap();
