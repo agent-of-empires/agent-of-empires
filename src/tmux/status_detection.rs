@@ -2885,6 +2885,7 @@ Allow once
         let quoted =
             "\u{25cf} First run: Select login method: comes next, then Press Enter to continue.";
         let question = "Do you want to proceed?\n  \u{276f} 1. Yes\n    2. No\n\n  Esc to cancel";
+        let pasted = boxed("", "why does this fail?\n  \u{276f} npm test");
         // (screen, deciding rule, status)
         let cases = [
             (
@@ -2917,6 +2918,12 @@ Allow once
                 "folder_trust_prompt",
                 Status::Waiting,
             ),
+            // The submitted command stays at column 0 above its menu.
+            (
+                format!("\u{276f} /login\n{box_}\n{CLAUDE_LOGIN_SETUP}"),
+                "setup_screen",
+                Status::Waiting,
+            ),
             (question.to_string(), "approval_prompt", Status::Waiting),
             (CLAUDE_CONFIG_PICKER.to_string(), "no_rule", Status::Idle),
             (
@@ -2930,11 +2937,18 @@ Allow once
                 "live_prompt_box",
                 Status::Idle,
             ),
+            (
+                boxed("", &format!("why does it stop here?\n{CLAUDE_LOGIN_SETUP}")),
+                "live_prompt_box",
+                Status::Idle,
+            ),
+            (pasted.clone(), "live_prompt_box", Status::Idle),
         ];
         for (screen, rule, status) in cases {
             assert_eq!(claude_rule(&screen), rule, "{screen}");
             assert_eq!(detect_claude_status(&screen), status, "{screen}");
         }
+        assert_hook_all("claude", stale_wait(), Status::Idle, &[&pasted]);
     }
 
     #[test]
