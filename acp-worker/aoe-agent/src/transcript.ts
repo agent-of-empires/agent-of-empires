@@ -60,10 +60,17 @@ export async function appendHistory(
   const lines = messages.map((message) => JSON.stringify(message)).join("\n");
   const file = await open(
     transcriptPath(dir, sessionId),
-    constants.O_WRONLY | constants.O_APPEND,
+    constants.O_RDWR | constants.O_APPEND,
   );
   try {
-    await file.writeFile(lines + "\n");
+    const { size } = await file.stat();
+    let prefix = "";
+    if (size > 0) {
+      const last = Buffer.alloc(1);
+      await file.read(last, 0, 1, size - 1);
+      if (last[0] !== 0x0a) prefix = "\n";
+    }
+    await file.writeFile(prefix + lines + "\n");
   } finally {
     await file.close();
   }

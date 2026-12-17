@@ -130,6 +130,18 @@ test("keeps a finalized user-only turn but drops a torn user record", () =>
     ]);
   }));
 
+test("starts an append after a torn trailing line", () =>
+  inTmpDir(async (dir) => {
+    await createTranscript(dir, ID);
+    await writeFile(join(dir, FILE), '{"role":"assistant","content":[');
+    await appendHistory(dir, ID, [
+      { role: "user", content: "saved", complete: true } as never,
+    ]);
+    assert.deepEqual(await loadTranscript(dir, ID), [
+      { role: "user", content: "saved" },
+    ]);
+  }));
+
 test("skips malformed content parts", () =>
   inTmpDir(async (dir) => {
     await writeRecords(dir, [
