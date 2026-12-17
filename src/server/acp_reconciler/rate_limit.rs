@@ -1096,6 +1096,58 @@ mod tests {
         .is_none());
     }
 
+    /// An agent whose conversation AoE cannot locate in an account root has no account here: its
+    /// limit must not be written under, or read back from, the default Claude account.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_non_claude_agent_takes_no_part_in_the_account_limits() {
+        let id = "sess-non-claude-limits";
+        let (_home, state, _project, _registry) = failover_session(id, 0).await;
+        {
+            let mut rows = state.instances.write().await;
+            rows[0].tool = "codex".into();
+            rows[0].detect_as = "codex".into();
+        }
+        let row = state.instances.read().await[0].clone();
+        let claude_default = dirs::home_dir().unwrap().join(".claude");
+        let claude_key = claude_default.to_string_lossy().into_owned();
+        let now_ms = Timestamp::now().as_millis();
+        state.acp_event_store.record_account_limit(
+            &claude_key,
+            now_ms + 3_600_000,
+            "usage",
+            now_ms,
+            false,
+        );
+
+        assert_eq!(failover::account_key(&row), None);
+        assert_eq!(
+            failover::reported_wake(
+                &state,
+                &row,
+                &failover::ParkView {
+                    kind: "usage",
+                    own_ms: None,
+                    observed_at_ms: 0,
+                    generic: None,
+                }
+            )
+            .await
+            .wake,
+            None,
+            "the non-Claude park inherits no Claude deadline"
+        );
+
+        let mut attempted: HashSet<String> = [id.to_string()].into();
+        reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new()).await;
+        let claude = state.acp_event_store.account_state(&claude_key).unwrap();
+        assert_eq!(
+            claude.window("usage").map(|w| w.until_ms),
+            Some(now_ms + 3_600_000),
+            "the Claude account's window is untouched by the non-Claude park"
+        );
+    }
+
     /// Midnight UTC of the day `at` falls on, and that day as a status text names it ("Nov 18").
     fn utc_midnight(at: Timestamp) -> (Timestamp, String) {
         let midnight =

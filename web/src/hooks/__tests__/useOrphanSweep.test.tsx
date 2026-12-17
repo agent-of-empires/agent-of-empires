@@ -30,6 +30,20 @@ const swept = () => [...vi.mocked(sweepOrphanDrafts).mock.calls[0]![0]].sort();
 beforeEach(() => vi.clearAllMocks());
 
 describe("useOrphanSweep", () => {
+  it("sweeps with the live ids alone when the trash is empty", () => {
+    renderHook(() => useOrphanSweep(rows("a", "b"), true, false, 0));
+    expect(swept()).toEqual(["a", "b"]);
+    for (const sweep of [
+      sweepOrphanComments,
+      sweepOrphanPaneLayouts,
+      sweepOrphanDiffScopes,
+      sweepOrphanComposeDrafts,
+    ]) {
+      expect(sweep).toHaveBeenCalledWith(new Set(["a", "b"]));
+    }
+    expect(fetchAllSessions).not.toHaveBeenCalled();
+  });
+
   it("waits for the first list", () => {
     renderHook(() => useOrphanSweep([], false, false, 0));
     expect(sweepOrphanDrafts).not.toHaveBeenCalled();

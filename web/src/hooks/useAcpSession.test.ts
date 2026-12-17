@@ -12,7 +12,13 @@ import {
   STORAGE_KEY_PREFIX,
   getLiveQueueCount,
 } from "../lib/acpStateStorage";
-import { listServerQueue, reportAcpInteraction, WRITE_RECEIPT_DEADLINE_MS, type ServerQueuedPrompt } from "../lib/api";
+import {
+  listServerQueue,
+  reportAcpInteraction,
+  setSessionSnooze,
+  WRITE_RECEIPT_DEADLINE_MS,
+  type ServerQueuedPrompt,
+} from "../lib/api";
 import { RUNTIME_PROTOCOL_VERSION } from "../lib/generated/runtimeProtocol";
 import { reportError } from "../lib/toastBus";
 import type { SessionResponse } from "../lib/types";
@@ -174,6 +180,17 @@ describe("reconnect (#1130)", () => {
     await act(() => vi.advanceTimersByTimeAsync(acpRetryDelayMs(1)));
     await flushAsync();
     expect(sockets).toHaveLength(2);
+  });
+
+  it("does not show a stale retry count while redialing after resume", async () => {
+    const { result } = render("sess-resume");
+    await flushAsync();
+    sockets[0]!.drop();
+    expect(result.current.reconnecting).toBe(true);
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(result.current).toMatchObject({ reconnecting: false, retryCount: 0, status: "connecting" });
   });
 });
 
@@ -1220,6 +1237,28 @@ describe("sendPrompt outcomes", () => {
     expect(result.current.state.interactionError?.message).toMatch(/capacity/i);
   });
 
+  // A newer stop refused the prompt's start: a non-retryable 409, so the prompt is rejected with
+  // its banner and is never re-queued, where it could be delivered after a later start.
+  it("rejects a 409 resume_failed prompt without queueing it", async () => {
+    calls = installAcpFakes(({ url, method }) => {
+      if (url.includes("/acp/replay")) return json({ frames: [], lost: false, highest_seq: 0 });
+      if (url.includes("/acp/prompt")) {
+        return new Response("stop_fenced: the session was stopped again; start it to send this message", {
+          status: 409,
+          headers: { "AoE-Error-Code": "resume_failed" },
+        });
+      }
+      if (url.includes("/queue") && method === "GET") return json([]);
+      return undefined;
+    });
+    const { result } = render("sess-stop-fenced", "absent", null, null);
+    await flushAsync();
+    await act(() => result.current.sendPrompt("too late"));
+    await flushAsync();
+    expect(posts("/queue")).toHaveLength(0);
+    expect(result.current.state.interactionError?.message).toMatch(/stop_fenced/);
+  });
+
   // The armed park is the one a weekly limit produces (#3688 covers only the redelivery cap).
   describe.each([
     ["rate_limit_exhausted_retries", "cap"],
@@ -1681,6 +1720,29 @@ describe("server queue", () => {
       await finish();
     }
     expect(textsOnServer()).toEqual(["first", "second"]);
+  });
+
+  it("sends the next prompt and keeps the error when the earlier one can't wake a snoozed session", async () => {
+    serverBusy = true;
+    const wake = Promise.withResolvers<SessionResponse | null>();
+    vi.mocked(setSessionSnooze)
+      .mockReturnValueOnce(wake.promise)
+      .mockResolvedValueOnce({} as SessionResponse);
+    const hook = await openSession("sess-ordered-wake", "running", null, "2099-01-01T00:00:00Z");
+    const { send, settled } = sendingFrom(hook);
+    try {
+      send("first");
+      send("second");
+      await waitFor(() => expect(waitingTexts(hook)).toEqual(["second"]));
+      await act(async () => wake.resolve(null));
+      await waitFor(() => expect(promptTexts()).toEqual(["second"]));
+      expect(hook.result.current.state.interactionError?.message).toContain("Could not wake this session");
+    } finally {
+      await act(async () => {
+        wake.resolve(null);
+        await settled();
+      });
+    }
   });
 
   it("sends the next prompt when the earlier send throws", async () => {

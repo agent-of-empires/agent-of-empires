@@ -2763,6 +2763,14 @@
       ]
     },
     {
+      "id": "sidebar.label-contrast",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": ["tests/sidebar-chrome.spec.ts"],
+      "components": ["web/src/components/sidebar/SessionRow.tsx"],
+      "notes": "Archived and snoozed Idle labels retain italic styling and full effective opacity so their theme text contrast is preserved."
+    },
+    {
       "id": "sidebar.compact-mode",
       "kind": "mocked-playwright",
       "risk": "medium",
@@ -7296,6 +7304,14 @@
       "specs": ["tests/voice-read-only.spec.ts"],
       "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/VoiceMode.tsx"],
       "notes": "A read-only server still draws the composer microphone, and opening the panel says the dashboard cannot send a command instead of listening: recognition is never started and no prompt is sent. acp.voice-mode covers the loop itself."
+    },
+    {
+      "id": "acp.voice-mode-refused-send",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": ["tests/voice-refused-send.spec.ts"],
+      "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/VoiceMode.tsx"],
+      "notes": "A voice command the Daemon refuses reports that failure in the panel instead of waiting for a turn that never started, even when the banner an earlier refusal left carries the same words. acp.voice-mode covers the loop itself."
     },
     {
       "id": "settings.notifications.plugins",

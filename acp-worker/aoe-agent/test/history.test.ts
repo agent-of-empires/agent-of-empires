@@ -127,6 +127,22 @@ test("elides the output of older tool steps and keeps the recent ones", () => {
   );
 });
 
+test("drops a call the SDK marked invalid", () => {
+  const messages = turnMessages([
+    {
+      kind: "call",
+      step: 1,
+      call: { toolCallId: "c1", toolName: "Read", input: { path: 123 }, invalid: true },
+    },
+    {
+      kind: "result",
+      step: 1,
+      result: { toolCallId: "c1", toolName: "Read", output: "bad input", failed: true },
+    },
+  ]);
+  assert.deepEqual(messages, []);
+});
+
 test("bounds a large tool-call input field", () => {
   const huge = "x".repeat(MAX_TOOL_OUTPUT_CHARS * 2);
   const message = assistantMessage("", [

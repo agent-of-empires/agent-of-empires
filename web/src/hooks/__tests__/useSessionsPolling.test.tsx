@@ -127,6 +127,28 @@ describe("useSessions polling", () => {
     expect(result.current.error).toBe(false);
     expect(isServerDown()).toBe(false);
   });
+
+  it("a returning network drops a hanging read and reads now, before any banner shows", async () => {
+    vi.mocked(fetchSessions)
+      .mockResolvedValueOnce(envelope(["initial"], 1n))
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockResolvedValueOnce(envelope(["fresh"], 3n))
+      .mockImplementation(() => new Promise(() => {}));
+    const { result } = renderHook(() => useSessions());
+    await settle();
+    await settle(GAP);
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
+    expect(isServerDown()).toBe(false);
+
+    act(() => window.dispatchEvent(new Event("offline")));
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
+    act(() => window.dispatchEvent(new Event("online")));
+    expect(fetchSessions).toHaveBeenCalledTimes(3);
+    expect(vi.mocked(fetchSessions).mock.calls[1]![0]!.aborted).toBe(true);
+    await settle();
+    expect(ids(result)).toEqual(["fresh"]);
+    expect(isServerDown()).toBe(false);
+  });
 });
 
 describe("canonical session receipts", () => {

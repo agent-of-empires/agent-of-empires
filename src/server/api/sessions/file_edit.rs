@@ -1190,6 +1190,63 @@ mod tests {
     }
 
     #[test]
+    fn inspected_sandbox_mounts_distinguish_shared_and_separate_copies() {
+        use crate::containers::container_interface::{InspectedContainer, InspectedMount};
+        use crate::containers::VolumeMount;
+        let (_dir, roots, _instance) = fixture();
+        let path = roots[0].join("a.txt");
+        fs::write(&path, "a").unwrap();
+        let mut container = InspectedContainer {
+            id: "container".into(),
+            running: true,
+            runtime_handler: None,
+            bind_mounts: vec![VolumeMount {
+                host_path: roots[0].to_string_lossy().into_owned(),
+                container_path: "/workspace".into(),
+                read_only: false,
+            }],
+            ordinary_mounts: vec![],
+            opaque_mounts: vec![],
+        };
+        assert_eq!(sandbox_mount_reason(&container, &path), None);
+        container.bind_mounts[0].read_only = true;
+        assert_eq!(
+            sandbox_mount_reason(&container, &path),
+            Some("The Sandbox mounts this folder read-only")
+        );
+        container.bind_mounts[0].read_only = false;
+        for opaque in [false, true] {
+            let mount = InspectedMount {
+                kind: "volume".into(),
+                name: None,
+                source: None,
+                container_path: "/workspace".into(),
+                read_only: false,
+            };
+            if opaque {
+                container.opaque_mounts.push(mount);
+            } else {
+                container.ordinary_mounts.push(mount);
+            }
+            assert_eq!(
+                sandbox_mount_reason(&container, &path),
+                Some("The Sandbox uses a separate volume for this folder")
+            );
+            container.ordinary_mounts.clear();
+            container.opaque_mounts.clear();
+        }
+        container.bind_mounts.push(VolumeMount {
+            host_path: path.to_string_lossy().into_owned(),
+            container_path: "/workspace/a.txt".into(),
+            read_only: false,
+        });
+        assert_eq!(
+            sandbox_mount_reason(&container, &path),
+            Some("This file is mounted separately in the Sandbox")
+        );
+    }
+
+    #[test]
     fn cancelled_handler_keeps_instance_locked_until_the_save_finishes() {
         use std::future::{poll_fn, Future};
         use std::task::Poll;
