@@ -122,7 +122,8 @@ fn main() -> Result<()> {
     }
     agent_of_empires::cli::daemon_start::set_autostart_disabled(cli.no_autostart);
     if let Some(Commands::Serve(args)) = &mut cli.command {
-        args.take_daemon_child_passphrase();
+        // SAFETY: no runtime or background work has started.
+        unsafe { args.take_daemon_child_passphrase() };
     }
     seed_cityhall_env(&cli);
     tokio::runtime::Runtime::new()?.block_on(run_cli(cli, read_source))

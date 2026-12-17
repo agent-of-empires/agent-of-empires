@@ -279,12 +279,15 @@ enum LaunchMode {
 
 impl ServeArgs {
     /// Move the daemon child's env passphrase into `self` and unset it, so
-    /// processes the daemon spawns do not inherit it. Call before threads start.
-    pub fn take_daemon_child_passphrase(&mut self) {
+    /// processes the daemon spawns do not inherit it.
+    ///
+    /// # Safety
+    /// Call before any other thread reads the environment.
+    pub unsafe fn take_daemon_child_passphrase(&mut self) {
         if self.daemon_child
             && self.adopt_env_passphrase(std::env::var("AOE_SERVE_PASSPHRASE").ok())
         {
-            // SAFETY: no runtime or background work has started.
+            // SAFETY: forwarded to the caller.
             unsafe { std::env::remove_var("AOE_SERVE_PASSPHRASE") };
         }
     }
@@ -2854,12 +2857,14 @@ mod tests {
         // SAFETY: nextest runs each test in its own process.
         unsafe { std::env::set_var("AOE_SERVE_PASSPHRASE", "env") };
         let mut foreground = parse(&[]);
-        foreground.take_daemon_child_passphrase();
+        // SAFETY: nextest runs each test in its own process.
+        unsafe { foreground.take_daemon_child_passphrase() };
         assert!(foreground.passphrase.is_none());
         assert!(std::env::var_os("AOE_SERVE_PASSPHRASE").is_some());
 
         let mut child = parse(&["--daemon-child"]);
-        child.take_daemon_child_passphrase();
+        // SAFETY: nextest runs each test in its own process.
+        unsafe { child.take_daemon_child_passphrase() };
         assert_eq!(child.passphrase.as_deref(), Some("env"));
         assert!(std::env::var_os("AOE_SERVE_PASSPHRASE").is_none());
         assert!(!child.take_cli_secrets_from(&b""[..]).unwrap());
@@ -2867,7 +2872,8 @@ mod tests {
         // SAFETY: as above.
         unsafe { std::env::set_var("AOE_SERVE_PASSPHRASE", "env") };
         let mut with_argv = parse(&["--daemon-child", "--passphrase", "argv"]);
-        with_argv.take_daemon_child_passphrase();
+        // SAFETY: nextest runs each test in its own process.
+        unsafe { with_argv.take_daemon_child_passphrase() };
         assert_eq!(with_argv.passphrase.as_deref(), Some("argv"));
         assert!(std::env::var_os("AOE_SERVE_PASSPHRASE").is_none());
     }
