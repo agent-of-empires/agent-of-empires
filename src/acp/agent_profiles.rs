@@ -3,6 +3,7 @@
 use aoe_daemon_client::{AgentProfileWire, FreeTextOptionsWire, SpecialTitlesWire, WIRE_VERSION};
 use std::sync::{Arc, LazyLock};
 
+use crate::acp::resolved_agent::Provenance;
 use crate::json_probe::JsonProbe;
 
 /// Option labels that ask for typed text, and the marker of the highlighted option.
@@ -98,8 +99,9 @@ pub struct AgentProfile {
     pub oneshot_gate: Option<&'static str>,
     /// Case-insensitive line regexes of the startup banner dropped from a one-shot capture.
     pub oneshot_strip_patterns: &'static [&'static str],
-    /// Whether automation may treat the agent's mode taxonomy as reviewed. Core profiles only.
-    pub reviewed: bool,
+    /// Core has reviewed the agent's mode taxonomy. Read only through
+    /// [`SessionProfile::reviewed`], which also requires a trusted provenance.
+    taxonomy_reviewed: bool,
 }
 
 fn matches_alias(aliases: &[impl AsRef<str>], text: &str) -> bool {
@@ -264,7 +266,7 @@ impl AgentProfile {
             fullscreen_probe: None,
             oneshot_gate: None,
             oneshot_strip_patterns: &[],
-            reviewed: false,
+            taxonomy_reviewed: false,
         }
     }
 
@@ -395,7 +397,7 @@ pub static CLAUDE: CoreProfile = LazyLock::new(|| {
         });
         p.oneshot_gate = Some("claude code");
         p.oneshot_strip_patterns = CLAUDE_BANNER_PATTERNS;
-        p.reviewed = true;
+        p.taxonomy_reviewed = true;
     })
 });
 
@@ -435,7 +437,7 @@ pub static CODEX: CoreProfile = LazyLock::new(|| {
             read: strs(&["view_file", "read_file", "read"]),
             ..CardAliases::default()
         };
-        p.reviewed = true;
+        p.taxonomy_reviewed = true;
     })
 });
 
@@ -474,7 +476,7 @@ pub static GEMINI: CoreProfile = LazyLock::new(|| {
             fetch: strs(&["web_fetch"]),
             ..CardAliases::default()
         };
-        p.reviewed = true;
+        p.taxonomy_reviewed = true;
     })
 });
 
@@ -511,7 +513,7 @@ pub static KIMI: CoreProfile = LazyLock::new(|| {
         p.clear_aliases = strs(&["/new"]);
         p.yolo_mode_id = Some("yolo".into());
         p.native_config_agent = Some("kimi");
-        p.reviewed = true;
+        p.taxonomy_reviewed = true;
     })
 });
 
@@ -531,7 +533,7 @@ pub static AOE_AGENT: CoreProfile = LazyLock::new(|| {
         p.key = "aoe-agent".into();
         p.clear_aliases = strs(&["/clear"]);
         p.clear_requires_driven_reset = true;
-        p.reviewed = true;
+        p.taxonomy_reviewed = true;
     })
 });
 
@@ -635,6 +637,38 @@ fn core_profile(key: &str) -> Option<&'static Arc<AgentProfile>> {
 /// so it is what decides how prompts execute; clients get [`resolve_for`].
 pub fn resolve(key: &str) -> &'static AgentProfile {
     core_profile(key).unwrap_or(&DEFAULT)
+}
+
+/// The profile a session runs an ACP agent with, and how far the host trusts that agent.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SessionProfile {
+    pub(crate) profile: &'static AgentProfile,
+    pub(crate) provenance: Provenance,
+}
+
+impl SessionProfile {
+    /// Automation may trust the agent's mode taxonomy: core reviewed it, and core or a featured
+    /// plugin runs the agent.
+    pub(crate) fn reviewed(&self) -> bool {
+        self.profile.taxonomy_reviewed
+            && matches!(self.provenance, Provenance::Builtin | Provenance::Featured)
+    }
+}
+
+/// Resolve the picked ACP agent name `agent` for admission and prompt execution. The profile is
+/// core's for that name (plugin execution fields are not declarable yet); the provenance is the
+/// launched row's, and the user's `agent_acp_cmd` or a name no row serves is unverified.
+pub(crate) fn resolve_session(
+    registry: &crate::acp::AgentRegistry,
+    session: &crate::session::config::SessionConfig,
+    agent: &str,
+) -> SessionProfile {
+    SessionProfile {
+        profile: resolve_with_config(agent, session),
+        provenance: registry
+            .launched_row(agent, session)
+            .map_or(Provenance::Unverified, |row| row.provenance),
+    }
 }
 
 /// Where a resolved profile came from.

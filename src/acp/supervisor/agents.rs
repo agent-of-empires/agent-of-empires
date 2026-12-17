@@ -155,7 +155,8 @@ impl SessionAgent {
                 )
             }
         };
-        let profile = crate::acp::agent_profiles::resolve_with_config(&agent, session_config);
+        let profile =
+            crate::acp::agent_profiles::resolve_session(registry, session_config, &agent).profile;
         Classified { agent, profile }
     }
 
