@@ -10,7 +10,6 @@ import {
   fetchProfileAgents,
   fetchCreateProgress,
   fetchDockerStatus,
-  fetchGroups,
   fetchIsGitRepo,
   fetchProfiles,
   fetchProjects,

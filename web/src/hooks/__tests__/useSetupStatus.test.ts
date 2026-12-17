@@ -15,8 +15,6 @@ afterEach(() => {
 });
 afterAll(() => server.close());
 
-const status = (agent: boolean) => ({ finished: false, deferred: false, agent_installed: agent });
-
 it("a first read that never answers counts as failed after the deadline", async () => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
   server.use(http.get("*/api/setup", () => new Promise<Response>(() => {})));

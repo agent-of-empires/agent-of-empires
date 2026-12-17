@@ -12,13 +12,7 @@ import {
   STORAGE_KEY_PREFIX,
   getLiveQueueCount,
 } from "../lib/acpStateStorage";
-import {
-  listServerQueue,
-  reportAcpInteraction,
-  setSessionSnooze,
-  WRITE_RECEIPT_DEADLINE_MS,
-  type ServerQueuedPrompt,
-} from "../lib/api";
+import { listServerQueue, reportAcpInteraction, WRITE_RECEIPT_DEADLINE_MS, type ServerQueuedPrompt } from "../lib/api";
 import { RUNTIME_PROTOCOL_VERSION } from "../lib/generated/runtimeProtocol";
 import { reportError } from "../lib/toastBus";
 import type { SessionResponse } from "../lib/types";

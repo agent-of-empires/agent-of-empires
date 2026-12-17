@@ -788,8 +788,6 @@ describe("PluginPageView", () => {
       method: "header.tabs",
       params: { tabs, selected },
     });
-    const reply = (port: ReturnType<typeof fakePort>["port"]) =>
-      port.postMessage.mock.calls.map(([m]) => m).findLast((m) => m.id === "t");
     const selectedTab = () => screen.getByRole("tab", { selected: true });
 
     beforeEach(() => {
