@@ -396,12 +396,13 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   // A queued paste goes out only once this tab owns the pane, possibly much later, so Compose never queues and keeps the draft.
   const submitCompose = useCallback(
     (text: string) => {
-      if (!submitPaste(text)) {
+      const receipt = submitPaste(text);
+      if (!receipt) {
         noteBlocked();
         return false;
       }
       invalidateRetainedImeContext(inputRef.current);
-      return true;
+      return receipt;
     },
     [submitPaste, noteBlocked],
   );

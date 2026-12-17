@@ -707,9 +707,10 @@ fn observe_pane_target(
             "invalid physical pane identity"
         );
     }
+    anyhow::ensure!(!socket.is_empty(), "physical tmux socket unavailable");
     anyhow::ensure!(
-        observed_name == session_name && pane_id == pane && !socket.is_empty(),
-        "physical pane changed during inspection"
+        observed_name == session_name && pane_id == pane,
+        crate::tmux::InputTargetChanged
     );
     let state = classify_pane_probe(true, dead, &[]);
     anyhow::ensure!(

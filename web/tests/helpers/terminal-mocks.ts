@@ -218,7 +218,9 @@ export async function mockTerminalApis(
       }
       try {
         const control = JSON.parse(String(msg)) as LiveClientMessage;
-        if (control.type === "claim_if_vacant") {
+        if (control.type === "paste" && control.request_id !== undefined) {
+          send({ type: "paste_result", request_id: control.request_id, result: owned ? "delivered" : "refused" });
+        } else if (control.type === "claim_if_vacant") {
           sendOwner();
         } else if (control.type === "claim") {
           owned = true;

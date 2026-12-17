@@ -778,7 +778,7 @@ describe("read-only policy", () => {
     expect(claims(explicit)).toEqual([{ type: "claim" }]);
   });
 
-  it("sends a Compose paste only to a confirmed owner, never queueing it while ownership is pending", () => {
+  it("accepts only a correlated Compose receipt and never replays an unconfirmed submission", async () => {
     const { result, ws } = mount();
     expect(result.current.state.connected).toBe(true);
     act(() => expect(result.current.submitPaste("pending")).toBe(false));
@@ -786,8 +786,25 @@ describe("read-only policy", () => {
     act(() => expect(result.current.submitPaste("observer")).toBe(false));
     expect(ws.json().filter(({ type }) => type === "paste")).toEqual([]);
     ws.deliver({ type: "size_owner", is_owner: true });
-    act(() => expect(result.current.submitPaste("owner")).toBe(true));
-    expect(ws.json().filter(({ type }) => type === "paste")).toEqual([{ type: "paste", text: "owner", submit: true }]);
+    const receipt = result.current.submitPaste("owner");
+    expect(ws.json().filter(({ type }) => type === "paste")).toEqual([
+      { type: "paste", text: "owner", submit: true, request_id: 3 },
+    ]);
+    ws.deliver({ type: "paste_result", request_id: 2, result: "delivered" });
+    expect(result.current.submitPaste("duplicate")).toBe(false);
+    ws.deliver({ type: "paste_result", request_id: 3, result: "delivered" });
+    expect(await receipt).toBe("delivered");
+    const unconfirmed = result.current.submitPaste("without ack");
+    act(() => {
+      ws.close();
+      ws.onclose?.(new CloseEvent("close", { code: 1006 }));
+    });
+    expect(await unconfirmed).toBe("unconfirmed");
+    act(() => window.dispatchEvent(new Event("online")));
+    const next = FakeWS.sockets.at(-1)!;
+    next.open();
+    next.deliver({ type: "size_owner", is_owner: true });
+    expect(next.json().filter(({ type }) => type === "paste")).toEqual([]);
   });
 
   it("sends never-queued keys only to a confirmed owner, and replays none tapped while the socket was down", () => {

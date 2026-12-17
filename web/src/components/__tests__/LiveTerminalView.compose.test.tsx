@@ -22,7 +22,7 @@ const live = vi.hoisted(() => ({
   },
   sendData: vi.fn<(data: string) => boolean>(),
   sendPaste: vi.fn<(text: string, submit: boolean) => boolean>(),
-  submitPaste: vi.fn<(text: string) => boolean>(),
+  submitPaste: vi.fn<(text: string) => false | Promise<"delivered">>(),
 }));
 
 vi.mock("../../hooks/useLiveTerminal", () => ({
@@ -54,14 +54,14 @@ afterEach(() => {
 
 async function openCompose(sessionId: string, delivered: boolean) {
   live.sendPaste.mockReset().mockReturnValue(true);
-  live.submitPaste.mockReset().mockReturnValue(delivered);
+  live.submitPaste.mockReset().mockReturnValue(delivered ? Promise.resolve("delivered") : false);
   const error = vi.fn();
   toastBus.handler = { push: vi.fn(), error, info: vi.fn(), openLink: vi.fn() };
   render(<LiveTerminalView readOnly={false} session={makeSession({ id: sessionId })} />);
   fireEvent.click(await screen.findByRole("button", { name: "Compose" }));
   const text = screen.getByLabelText<HTMLTextAreaElement>("Message");
   fireEvent.input(text, { target: { value: "ship it" } });
-  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Send" })));
   return { error, text };
 }
 
@@ -101,13 +101,13 @@ describe("LiveTerminalView compose", () => {
   });
 
   it("stops the hidden input shadowing text typed before the compose send", async () => {
-    live.submitPaste.mockReset().mockReturnValue(true);
+    live.submitPaste.mockReset().mockResolvedValue("delivered");
     render(<LiveTerminalView readOnly={false} session={makeSession({ id: "compose-shadow" })} />);
     const input = await screen.findByLabelText<HTMLTextAreaElement>("Live terminal input");
     input.value = `${HIDDEN_INPUT_SENTINEL}abc`;
     fireEvent.click(screen.getByRole("button", { name: "Compose" }));
     fireEvent.input(screen.getByLabelText("Message"), { target: { value: "ship it" } });
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Send" })));
     expect(input.value).toBe(HIDDEN_INPUT_SENTINEL);
   });
 

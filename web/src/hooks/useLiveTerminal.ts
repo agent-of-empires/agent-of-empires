@@ -7,7 +7,7 @@ import { buttonMouseBytes, wheelMouseBytes } from "../lib/liveMouse";
 import { createFrameInflater, supportsFrameDeflate, type FrameInflater } from "../lib/frameStream";
 import { MAX_RETRIES, retryDelayMs } from "../lib/wsBackoff";
 import { reportTelemetrySeen } from "../lib/api";
-import type { LiveClientMessage, LivePane0, LiveServerMessage } from "../lib/generated/liveWire";
+import type { LiveClientMessage, LivePane0, LivePasteResult, LiveServerMessage } from "../lib/generated/liveWire";
 
 export type { LiveCursor, LivePane0 as LivePaneRect } from "../lib/generated/liveWire";
 
@@ -16,6 +16,7 @@ const encodeControl = (message: LiveClientMessage) => JSON.stringify(message);
 // Mirrors CLOSE_CODE_PTY_DEAD in src/server/pane.rs.
 const CLOSE_CODE_PTY_DEAD = 4001;
 const MAX_PENDING_INPUT_BYTES = 64 * 1024;
+const PASTE_RECEIPT_TIMEOUT_MS = 15_000;
 // A close handshake can stall for a minute on a dead network, so a redial stops waiting for it.
 const REDIAL_CLOSE_TIMEOUT_MS = 2000;
 // A resumed socket silent for this long is dead, whatever its readyState claims.
@@ -89,6 +90,11 @@ export function useLiveTerminal(
   const handleClipboard = useEffectEvent((text: string) => onClipboard?.(text));
   const handleGridTransport = useEffectEvent(() => onGridTransport?.());
   const wsRef = useRef<WebSocket | null>(null);
+  const pasteId = useRef(0);
+  const pasteReceipt = useRef<{
+    id: number;
+    finish: (result: LivePasteResult) => void;
+  } | null>(null);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryCountRef = useRef(0);
   // The live socket a user redial closed; its onclose reconnects instead of backing off.
@@ -241,6 +247,7 @@ export function useLiveTerminal(
       if (resumeRedial === resumeEpoch) resumeWindowEnd = Date.now() + RESUME_DIAL_GRACE_MS;
       resumeRedial = -1;
       disposeInflater();
+      pasteReceipt.current?.finish("unconfirmed");
       pendingInputRef.current = [];
       ownerKnownRef.current = false;
       // A replaced socket's onclose returns early, so its ownership must not outlive it here.
@@ -337,6 +344,11 @@ export function useLiveTerminal(
           if (msg.grid) handleGridTransport();
           return;
         }
+        if (msg.type === "paste_result") {
+          const pending = pasteReceipt.current;
+          if (pending?.id === msg.request_id) pending.finish(msg.result);
+          return;
+        }
         if (msg.type === "clipboard") {
           if (msg.text.length === 0) return;
           handleClipboard(msg.text);
@@ -411,6 +423,7 @@ export function useLiveTerminal(
 
       ws.onclose = (event: CloseEvent) => {
         if (disposed || wsRef.current !== ws) return;
+        pasteReceipt.current?.finish("unconfirmed");
         disposeInflater();
         if (probedSocket === ws) stopProbe();
         ownerKnownRef.current = false;
@@ -507,6 +520,7 @@ export function useLiveTerminal(
 
     return () => {
       disposed = true;
+      pasteReceipt.current?.finish("unconfirmed");
       claimOnOpenRef.current = false;
       cancelDeferredClaim();
       disposeInflater();
@@ -570,9 +584,22 @@ export function useLiveTerminal(
     [read],
   );
 
-  /** Like `sendPaste` with Enter, but never queued (`sendNow`). */
+  /** Never queue or retry a submission whose receipt is missing. */
   const submitPaste = useCallback(
-    (text: string) => sendNow(encodeControl({ type: "paste", text, submit: true })),
+    (text: string): false | Promise<LivePasteResult> => {
+      if (pasteReceipt.current) return false;
+      const id = (pasteId.current = (pasteId.current + 1) >>> 0);
+      if (!sendNow(encodeControl({ type: "paste", text, submit: true, request_id: id }))) return false;
+      return new Promise((resolve) => {
+        const finish = (result: LivePasteResult) => {
+          clearTimeout(timer);
+          pasteReceipt.current = null;
+          resolve(result);
+        };
+        const timer = setTimeout(() => finish("unconfirmed"), PASTE_RECEIPT_TIMEOUT_MS);
+        pasteReceipt.current = { id, finish };
+      });
+    },
     [sendNow],
   );
 

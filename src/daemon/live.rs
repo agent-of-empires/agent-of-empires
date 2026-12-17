@@ -126,6 +126,11 @@ pub enum LiveServerMessage {
         #[cfg_attr(feature = "typescript", ts(optional))]
         owner: Option<LiveOwnerKind>,
     },
+    #[serde(rename = "paste_result")]
+    PasteResult {
+        request_id: u32,
+        result: LivePasteResult,
+    },
     /// An OSC 52 copy from the pane, for the viewer's own clipboard.
     #[serde(rename = "clipboard")]
     Clipboard { text: String },
@@ -137,6 +142,16 @@ pub enum LiveServerMessage {
         #[cfg_attr(feature = "typescript", ts(optional))]
         reason: Option<LiveTransportReason>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum LivePasteResult {
+    Delivered,
+    Refused,
+    Partial,
+    Unconfirmed,
 }
 
 /// Client to daemon. Binary messages are pane input and carry no envelope.
@@ -178,6 +193,9 @@ pub enum LiveClientMessage {
         text: String,
         #[serde(default)]
         submit: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        request_id: Option<u32>,
     },
 }
 
@@ -192,6 +210,7 @@ pub fn typescript_declarations() -> String {
         LivePaneMeta::decl(&cfg),
         LiveTransportReason::decl(&cfg),
         LiveOwnerKind::decl(&cfg),
+        LivePasteResult::decl(&cfg),
         LiveServerMessage::decl(&cfg),
         LiveClientMessage::decl(&cfg),
     ];
@@ -365,8 +384,9 @@ mod tests {
                 LiveClientMessage::Paste {
                     text: "x".into(),
                     submit: true,
+                    request_id: Some(23),
                 },
-                serde_json::json!({"type": "paste", "text": "x", "submit": true}),
+                serde_json::json!({"type": "paste", "text": "x", "submit": true, "request_id": 23}),
             ),
         ];
         for (message, expected) in cases {
@@ -397,7 +417,8 @@ mod tests {
             paste,
             LiveClientMessage::Paste {
                 text: "x".into(),
-                submit: false
+                submit: false,
+                request_id: None,
             }
         );
     }

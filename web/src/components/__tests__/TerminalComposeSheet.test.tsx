@@ -2,7 +2,7 @@
 
 import { StrictMode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { TerminalComposeSheet } from "../TerminalComposeSheet";
 import { ToastBusBridge, ToastProvider } from "../Toasts";
 import { toastBus, type ToastApi } from "../../lib/toastBus";
@@ -18,7 +18,9 @@ afterEach(() => {
 const MINIMIZE = "Minimize. Your draft is kept";
 
 function renderSheet(draftKey: string, delivered = true) {
-  const onSubmit = vi.fn<(text: string) => boolean>(() => delivered);
+  const onSubmit = vi.fn<(text: string) => false | Promise<"delivered" | "partial">>(() =>
+    delivered ? Promise.resolve("delivered") : false,
+  );
   const onClose = vi.fn<(refocusTerminal: boolean) => void>();
   const utils = render(
     <TerminalComposeSheet
@@ -38,15 +40,25 @@ function renderSheet(draftKey: string, delivered = true) {
 }
 
 describe("TerminalComposeSheet", () => {
-  it("Send pastes the draft with Enter, drops the keyboard, then clears it", () => {
+  it("keeps a pending or partially delivered draft, then clears only on a delivery receipt", async () => {
     const first = renderSheet("deliver");
     expect(document.activeElement).toBe(first.text);
     expect(screen.getByRole("button", { name: "Send" })).toHaveProperty("disabled", true);
 
     first.type("fix the\nbug");
+    let accept!: (result: "partial") => void;
+    first.onSubmit.mockImplementationOnce(() => new Promise((resolve) => (accept = resolve)));
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     expect(first.onSubmit.mock.calls).toEqual([["fix the\nbug"]]);
-    expect(first.onClose).toHaveBeenCalledWith(false);
+    expect(first.onClose).not.toHaveBeenCalled();
+    expect(getComposeDraft("deliver")).toBe("fix the\nbug");
+    expect(screen.getByRole("button", { name: "Sending…" })).toHaveProperty("disabled", true);
+    await act(async () => accept("partial"));
+    expect(screen.getByRole("alert").textContent).toContain("Check the pane before retrying");
+    expect(first.onClose).not.toHaveBeenCalled();
+    expect(getComposeDraft("deliver")).toBe("fix the\nbug");
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(first.onClose).toHaveBeenCalledWith(false));
     expect(document.activeElement === first.text).toBe(false);
     first.unmount();
 
@@ -155,7 +167,7 @@ describe("TerminalComposeSheet", () => {
               draftKey="strict"
               title="api"
               bottomInset={0}
-              onSubmit={() => true}
+              onSubmit={() => Promise.resolve("delivered")}
               notSentReason=""
               canSend
               onClose={() => {}}
@@ -177,7 +189,7 @@ describe("TerminalComposeSheet", () => {
 
   it.each(["Send", "Discard draft"])(
     "%s from a sheet left open in another tab keeps the newer draft that tab saved",
-    (action) => {
+    async (action) => {
       toastBus.handler = { infoAction: vi.fn(() => () => {}) } as unknown as ToastApi;
       setComposeDraft("two-tabs", "older");
       const sheet = renderSheet("two-tabs");
@@ -187,7 +199,7 @@ describe("TerminalComposeSheet", () => {
       window.dispatchEvent(new StorageEvent("storage", { key: "two-tabs", newValue: "newer" }));
 
       fireEvent.click(screen.getByRole("button", { name: action }));
-      expect(sheet.onClose).toHaveBeenCalled();
+      await waitFor(() => expect(sheet.onClose).toHaveBeenCalled());
       expect(getComposeDraft("two-tabs")).toBe("newer");
       // An Undo would write the older text back over the newer draft.
       expect(toastBus.handler!.infoAction, "no Undo offered").not.toHaveBeenCalled();
@@ -248,14 +260,14 @@ describe("TerminalComposeSheet", () => {
     expect(renderSheet("undelivered").text.value).toBe("still here");
   });
 
-  it("sends on Ctrl or Cmd+Enter, keeping the terminal focused, and leaves a plain Enter as a newline", () => {
+  it("sends on Ctrl or Cmd+Enter, keeping the terminal focused, and leaves a plain Enter as a newline", async () => {
     const sheet = renderSheet("chord");
     sheet.type("go");
     expect(fireEvent.keyDown(sheet.text, { key: "Enter" })).toBe(true);
     expect(sheet.onSubmit).not.toHaveBeenCalled();
     fireEvent.keyDown(sheet.text, { key: "Enter", metaKey: true });
     expect(sheet.onSubmit).toHaveBeenCalledWith("go");
-    expect(sheet.onClose).toHaveBeenCalledWith(true);
+    await waitFor(() => expect(sheet.onClose).toHaveBeenCalledWith(true));
   });
 
   it.each([

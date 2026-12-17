@@ -2422,34 +2422,53 @@ async fn handle_live_ws_inner(
                                     settings.patch.store(true, Ordering::Relaxed);
                                 }
                             }
-                            LiveClientMessage::Paste { text, submit } => {
-                                if !input_allowed(read_only, settings.is_owner.load(Ordering::Relaxed)) {
-                                    continue;
-                                }
+                            LiveClientMessage::Paste { text, submit, request_id } => {
+                                use crate::daemon::live::LivePasteResult;
+                                let report = async |result| {
+                                    if let Some(request_id) = request_id {
+                                        let json = live_json(&LiveServerMessage::PasteResult { request_id, result });
+                                        let _ = out_tx.send(Message::Text(json.into())).await;
+                                    }
+                                };
                                 let text = paste_payload(text, submit);
-                                if text.is_empty() {
+                                if !input_allowed(read_only, settings.is_owner.load(Ordering::Relaxed)) || text.is_empty() {
+                                    report(LivePasteResult::Refused).await;
                                     continue;
                                 }
                                 let name = tmux_name.clone();
                                 let Some(route) = route.clone() else {
+                                    report(LivePasteResult::Refused).await;
                                     close_unbound_input(&out_tx, &capture_stop).await;
                                     break;
                                 };
                                 let wake_on_body = wake.as_ref().map(|wake| wake.requests.clone());
-                                // Awaited like binary input, so it lands after earlier keystrokes.
                                 let sent = tokio::task::spawn_blocking(move || {
+                                    let mut accepted = false;
                                     let result = route.paste(&text, submit, enter_delay_ms, || {
+                                        accepted = true;
                                         if let Some(requests) = wake_on_body {
                                             let _ = requests.try_send(());
                                         }
                                     });
-                                    if let Err(error) = &result {
-                                        warn!(target: "terminal.ws", tmux = %name, %error, "bound paste refused");
+                                    match result {
+                                        Ok(()) => LivePasteResult::Delivered,
+                                        Err(error) => {
+                                            warn!(target: "terminal.ws", tmux = %name, %error, "bound paste refused");
+                                            // A transport failure can occur after tmux accepted an effect.
+                                            if !error.is::<crate::tmux::InputTargetChanged>() {
+                                                LivePasteResult::Unconfirmed
+                                            } else if accepted {
+                                                LivePasteResult::Partial
+                                            } else {
+                                                LivePasteResult::Refused
+                                            }
+                                        }
                                     }
-                                    result
                                 })
-                                .await;
-                                if !matches!(sent, Ok(Ok(()))) {
+                                .await
+                                .unwrap_or(LivePasteResult::Unconfirmed);
+                                report(sent).await;
+                                if sent != LivePasteResult::Delivered {
                                     close_unbound_input(&out_tx, &capture_stop).await;
                                     break;
                                 }
@@ -4316,26 +4335,39 @@ mod tests {
             .build()?;
         runtime.block_on(async {
             let timeout = crate::tmux::TMUX_COMMAND_TIMEOUT * 3;
-            for (fresh, stale, expected, transport) in [
+            for (fresh, stale, expected, transport, remove) in [
                 (
                     Ws::Binary(b"FRESH-KEY".to_vec().into()),
                     Some(Ws::Binary(b"STALE-KEY\r".to_vec().into())),
                     b"FRESH-KEY".as_slice(),
                     LiveTransport::Grid,
+                    false,
                 ),
                 (
-                    Ws::Text(r#"{"type":"paste","text":"FRESH-PASTE","submit":false}"#.into()),
+                    Ws::Text(
+                        r#"{"type":"paste","text":"FRESH-PASTE","submit":false,"request_id":23}"#
+                            .into(),
+                    ),
                     Some(Ws::Text(
                         r#"{"type":"paste","text":"STALE-PASTE","submit":false}"#.into(),
                     )),
                     b"FRESH-KEYFRESH-PASTE".as_slice(),
                     LiveTransport::Grid,
+                    false,
                 ),
                 (
                     Ws::Binary(b"IDLE".to_vec().into()),
                     None,
                     b"FRESH-KEYFRESH-PASTEIDLE".as_slice(),
                     LiveTransport::Snapshot,
+                    false,
+                ),
+                (
+                    Ws::Binary(b"REMOVE".to_vec().into()),
+                    None,
+                    b"FRESH-KEYFRESH-PASTEIDLEREMOVE".as_slice(),
+                    LiveTransport::Snapshot,
+                    true,
                 ),
             ] {
                 let mut server = spawn_live_server_for_row(
@@ -4350,7 +4382,37 @@ mod tests {
                     tokio_tungstenite::connect_async(format!("ws://{}/live", server.address))
                         .await?;
                 assert!(resize_owner(&mut client, timeout).await);
+                let expects_receipt = matches!(fresh, Ws::Text(_));
                 ws_send(&mut client, fresh).await;
+                if expects_receipt {
+                    let receipt = tokio::time::timeout(timeout, async {
+                        loop {
+                            match client.next().await {
+                                Some(Ok(Ws::Text(message))) => {
+                                    let decoded =
+                                        serde_json::from_str::<LiveServerMessage>(&message);
+                                    if let Ok(receipt @ LiveServerMessage::PasteResult { .. }) =
+                                        decoded
+                                    {
+                                        break receipt;
+                                    }
+                                }
+                                Some(Ok(Ws::Close(_)) | Err(_)) | None => {
+                                    panic!("socket closed without a paste receipt");
+                                }
+                                _ => {}
+                            }
+                        }
+                    })
+                    .await?;
+                    assert_eq!(
+                        receipt,
+                        LiveServerMessage::PasteResult {
+                            request_id: 23,
+                            result: crate::daemon::live::LivePasteResult::Delivered,
+                        }
+                    );
+                }
                 let deadline = tokio::time::Instant::now() + timeout;
                 loop {
                     let landed = std::fs::read(&sink).unwrap_or_default();
@@ -4361,12 +4423,23 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
 
-                let command = format!("stty raw -echo; exec cat >> '{}'", sink.display());
-                let respawn = crate::tmux::tmux_command()
-                    .args(["respawn-pane", "-k", "-t", &target, &command])
-                    .output()?;
-                assert!(respawn.status.success(), "{:?}", respawn.stderr);
-                crate::tmux::test_helpers::wait_for_pane_command(&target, "cat");
+                if remove {
+                    let split = crate::tmux::tmux_command()
+                        .args(["split-window", "-d", "-t", &target, "cat"])
+                        .output()?;
+                    assert!(split.status.success(), "{:?}", split.stderr);
+                    let killed = crate::tmux::tmux_command()
+                        .args(["kill-pane", "-t", &target])
+                        .output()?;
+                    assert!(killed.status.success(), "{:?}", killed.stderr);
+                } else {
+                    let command = format!("stty raw -echo; exec cat >> '{}'", sink.display());
+                    let respawn = crate::tmux::tmux_command()
+                        .args(["respawn-pane", "-k", "-t", &target, &command])
+                        .output()?;
+                    assert!(respawn.status.success(), "{:?}", respawn.stderr);
+                    crate::tmux::test_helpers::wait_for_pane_command(&target, "cat");
+                }
                 if let Some(stale) = stale {
                     ws_send(&mut client, stale).await;
                 }
@@ -4388,7 +4461,7 @@ mod tests {
                 tokio::time::timeout(timeout, server.server).await??;
             }
 
-            assert_eq!(std::fs::read(&sink)?, b"FRESH-KEYFRESH-PASTEIDLE");
+            assert_eq!(std::fs::read(&sink)?, b"FRESH-KEYFRESH-PASTEIDLEREMOVE");
             Ok(())
         })
     }
