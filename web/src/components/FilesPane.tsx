@@ -1,106 +1,336 @@
-import { useCallback, useMemo, useRef, useState } from "react";
-import { flushSync } from "react-dom";
-import { sessionRawFileUrl } from "../lib/api";
-import { useFilesIndex } from "./acp/useFilesIndex";
-import { FileContentViewer } from "./diff/FileContentViewer";
+import { useCallback, useMemo, useRef, useState, type DragEvent, type KeyboardEvent, type ReactNode } from "react";
+import { File, FilePlus, FileSymlink, Folder, FolderPlus, RefreshCw } from "lucide-react";
+import { createSessionEntry, deleteSessionEntry, moveSessionEntry, sessionRawFileUrl } from "../lib/api";
+import { useWebSettings } from "../hooks/useWebSettings";
+import { toastBus } from "../lib/toastBus";
+import { BUTTON_GHOST_SM, BUTTON_SECONDARY_SM, INPUT } from "../lib/surfaces";
+import { Chevron } from "./diff/DiffFileRows";
 import { FileContextMenu, type PathMenuState } from "./diff/FileContextMenu";
 import { Centered } from "./diff/viewerChrome";
-import { INPUT } from "../lib/surfaces";
-import { BUTTON_SECONDARY_SM } from "../lib/surfaces";
+import { DeleteEntryConfirm } from "./files/DeleteEntryConfirm";
+import { isWithin, joinPath, parentOf, useFileTree, type TreeRow } from "./files/useFileTree";
+import { useLongPress } from "./sidebar/useLongPress";
 
 interface Props {
   sessionId: string | null;
-  structured?: boolean;
+  /** The session cannot change files: read-only dashboard, trashed or archived. */
+  readOnly?: boolean;
+  /** The file open in the main area, highlighted in the tree. */
+  selectedPath?: string | null;
+  onOpenFile: (path: string) => void;
+  onEntryMoved?: (from: string, to: string) => void;
+  onEntryDeleted?: (path: string) => void;
 }
 
-/** Browse the files under a session's project_path and view them. */
-export function FilesPane({ sessionId, structured }: Props) {
-  const { files, loading, error, reload } = useFilesIndex(sessionId ?? "");
-  const [filter, setFilter] = useState("");
-  const [selected, setSelected] = useState<string | null>(null);
-  // Row nodes by path, so closing the viewer can return focus to the row the
-  // user opened instead of dumping them at the top of the pane.
-  const rowRefs = useRef(new Map<string, HTMLButtonElement>());
-  const [menu, setMenu] = useState<PathMenuState | null>(null);
-  const closeMenu = useCallback(() => setMenu(null), []);
+/** What App hands the tree on desktop and phone alike. */
+export type FileTreeProps = Omit<Props, "sessionId">;
 
-  const shown = useMemo(() => {
-    const q = filter.trim().toLowerCase();
-    const list = q ? files.filter((f) => f.toLowerCase().includes(q)) : files;
-    return list.slice(0, 500);
-  }, [files, filter]);
+type Editing = { kind: "file" | "dir"; parent: string } | { kind: "rename"; path: string };
 
-  // The list is unmounted while the viewer is open, so flush the state change
-  // first: the row has to exist again before it can take focus.
-  const handleBack = (path: string) => {
-    flushSync(() => setSelected(null));
-    rowRefs.current.get(path)?.focus();
-  };
+// Carries the dragged entry's path; a separate type keeps drops of outside files and text out.
+const DRAG_TYPE = "application/x-aoe-project-path";
+const ROW =
+  "w-full flex items-center gap-1.5 pr-3 py-1 max-md:py-2.5 text-left font-mono md:text-meta max-md:text-[13px]";
+const indent = (depth: number) => ({ paddingLeft: `${depth * 16 + 12}px` });
 
+/** The session's project tree: browse it, open files in the main area, and manage entries. */
+export function FilesPane({ sessionId, ...props }: Props) {
   if (!sessionId) {
     return <Centered className="bg-surface-900 text-text-secondary">No active session</Centered>;
   }
+  return <ProjectTree sessionId={sessionId} {...props} />;
+}
 
-  if (selected) {
-    return (
-      <FileContentViewer
-        structured={structured}
-        sessionId={sessionId}
-        filePath={selected}
-        onBack={() => handleBack(selected)}
+function ProjectTree({
+  sessionId,
+  readOnly,
+  selectedPath,
+  onOpenFile,
+  onEntryMoved,
+  onEntryDeleted,
+}: Props & { sessionId: string }) {
+  const { settings } = useWebSettings();
+  const canEdit = settings.fileEditing && !readOnly;
+  const { root, rows, loaded, setOpen, load, refresh } = useFileTree(sessionId);
+  const [filter, setFilter] = useState("");
+  const [menu, setMenu] = useState<PathMenuState | null>(null);
+  const closeMenu = useCallback(() => setMenu(null), []);
+  const [editing, setEditing] = useState<Editing | null>(null);
+  const [deleting, setDeleting] = useState<TreeRow | null>(null);
+  const [dropTarget, setDropTarget] = useState<string | null>(null);
+  const rowRefs = useRef<(HTMLButtonElement | null)[]>([]);
+
+  const query = filter.trim().toLowerCase();
+  const shown: TreeRow[] = useMemo(
+    () =>
+      query
+        ? loaded
+            .filter((entry) => entry.path.toLowerCase().includes(query))
+            .map((entry) => ({ ...entry, name: entry.path, depth: 0, expanded: false }))
+        : rows,
+    [query, loaded, rows],
+  );
+
+  const fail = (action: string, error?: string) =>
+    toastBus.handler?.error(`Couldn't ${action}${error ? `: ${error}` : ""}`);
+
+  const startCreate = (kind: "file" | "dir", parent: string) => {
+    if (parent) setOpen(parent, true);
+    setFilter("");
+    setEditing({ kind, parent });
+  };
+
+  const move = async (from: string, to: string) => {
+    if (from === to) return;
+    const result = await moveSessionEntry(sessionId, from, to);
+    if (!result.ok) return fail(`move ${from}`, result.error);
+    load(parentOf(from));
+    load(parentOf(to));
+    onEntryMoved?.(from, to);
+  };
+
+  const commit = async (value: string) => {
+    const edit = editing;
+    setEditing(null);
+    const name = value.trim();
+    if (!edit || !name) return;
+    if (edit.kind === "rename") {
+      // A name containing "/" is a path from the project root, so renaming can also move.
+      return move(edit.path, name.includes("/") ? name : joinPath(parentOf(edit.path), name));
+    }
+    const path = joinPath(edit.parent, name);
+    const result = await createSessionEntry(sessionId, path, edit.kind);
+    if (!result.ok) return fail(`create ${path}`, result.error);
+    load(edit.parent);
+    if (edit.kind === "file") onOpenFile(path);
+  };
+
+  const remove = async (row: TreeRow) => {
+    setDeleting(null);
+    const result = await deleteSessionEntry(sessionId, row.path);
+    if (!result.ok) return fail(`delete ${row.path}`, result.error);
+    load(parentOf(row.path));
+    onEntryDeleted?.(row.path);
+  };
+
+  const activate = (row: TreeRow) => (row.kind === "dir" ? setOpen(row.path, !row.expanded) : onOpenFile(row.path));
+
+  const onRowKey = (e: KeyboardEvent, row: TreeRow, i: number) => {
+    const focus = (j: number) => rowRefs.current[j]?.focus();
+    if (e.key === "ArrowDown") focus(i + 1);
+    else if (e.key === "ArrowUp") focus(i - 1);
+    else if (row.kind === "dir" && (e.key === "ArrowRight" || e.key === "ArrowLeft")) {
+      setOpen(row.path, e.key === "ArrowRight");
+    } else if (canEdit && e.key === "F2") setEditing({ kind: "rename", path: row.path });
+    else if (canEdit && e.key === "Delete") setDeleting(row);
+    else return;
+    e.preventDefault();
+  };
+
+  const openMenu = (x: number, y: number, row: TreeRow) => {
+    const folder = row.kind === "dir" ? row.path : parentOf(row.path);
+    setMenu({
+      x,
+      y,
+      path: row.path,
+      open: row.kind === "dir" ? undefined : { url: sessionRawFileUrl(sessionId, row.path) },
+      actions: canEdit
+        ? [
+            { label: "New file", run: () => startCreate("file", folder) },
+            { label: "New folder", run: () => startCreate("dir", folder) },
+            { label: "Rename", run: () => setEditing({ kind: "rename", path: row.path }) },
+            { label: "Delete", run: () => setDeleting(row), danger: true },
+          ]
+        : undefined,
+    });
+  };
+  // iOS fires no contextmenu on a touch hold.
+  const pressed = useRef<TreeRow | null>(null);
+  const longPress = useLongPress(true, (x, y) => pressed.current && openMenu(x, y, pressed.current));
+
+  // Desktop drag and drop: onto a folder, a file (its folder), or the background (the project root).
+  const dropProps = (folder: string) =>
+    canEdit
+      ? {
+          onDragOver: (e: DragEvent) => {
+            if (!e.dataTransfer.types.includes(DRAG_TYPE)) return;
+            e.preventDefault();
+            e.stopPropagation();
+            setDropTarget(folder);
+          },
+          onDragLeave: () => setDropTarget((t) => (t === folder ? null : t)),
+          onDrop: (e: DragEvent) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setDropTarget(null);
+            const from = e.dataTransfer.getData(DRAG_TYPE);
+            const name = from.slice(from.lastIndexOf("/") + 1);
+            if (from && !isWithin(from, folder)) void move(from, joinPath(folder, name));
+          },
+        }
+      : {};
+
+  const nameInput = (depth: number, initial: string, icon: ReactNode) => (
+    <div className={`${ROW} bg-surface-800`} style={indent(depth)}>
+      <span className="w-3 shrink-0" />
+      {icon}
+      <input
+        autoFocus
+        defaultValue={initial}
+        aria-label={editing?.kind === "rename" ? "New name" : editing?.kind === "dir" ? "Folder name" : "File name"}
+        className={`${INPUT} !py-0.5 font-mono flex-1 min-w-0`}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") void commit(e.currentTarget.value);
+          else if (e.key === "Escape") setEditing(null);
+          else return;
+          e.preventDefault();
+          e.stopPropagation();
+        }}
+        onBlur={() => setEditing(null)}
       />
+    </div>
+  );
+
+  const newEntryRow = (parent: string, depth: number) =>
+    editing && editing.kind !== "rename" && editing.parent === parent
+      ? nameInput(
+          depth,
+          "",
+          editing.kind === "dir" ? <Folder className="size-3.5 shrink-0" /> : <File className="size-3.5 shrink-0" />,
+        )
+      : null;
+
+  const renderRow = (row: TreeRow, i: number) => {
+    const Icon = row.kind === "dir" ? Folder : row.kind === "symlink" ? FileSymlink : File;
+    const icon = <Icon className="size-3.5 shrink-0 text-text-dim" aria-hidden />;
+    if (editing?.kind === "rename" && editing.path === row.path) return nameInput(row.depth, row.name, icon);
+    const selected = row.path === selectedPath;
+    return (
+      <button
+        type="button"
+        ref={(el) => {
+          rowRefs.current[i] = el;
+        }}
+        draggable={canEdit}
+        onDragStart={(e) => {
+          e.dataTransfer.setData(DRAG_TYPE, row.path);
+          e.dataTransfer.effectAllowed = "move";
+        }}
+        {...dropProps(row.kind === "dir" ? row.path : parentOf(row.path))}
+        onClick={() => {
+          if (!longPress.fired.current) activate(row);
+        }}
+        {...longPress.handlers}
+        onTouchStart={(e) => {
+          pressed.current = row;
+          longPress.handlers.onTouchStart(e);
+        }}
+        onKeyDown={(e) => onRowKey(e, row, i)}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          openMenu(e.clientX, e.clientY, row);
+        }}
+        aria-expanded={row.kind === "dir" ? row.expanded : undefined}
+        aria-current={selected || undefined}
+        title={row.path}
+        data-path={row.path}
+        className={`${ROW} cursor-pointer select-none [-webkit-touch-callout:none] ${
+          dropTarget === row.path
+            ? "bg-brand-600/20 text-text-primary"
+            : selected
+              ? "bg-surface-850 text-text-primary"
+              : "text-text-secondary hover:bg-surface-800 hover:text-text-primary"
+        }`}
+        style={indent(row.depth)}
+      >
+        {row.kind === "dir" ? <Chevron collapsed={!row.expanded} /> : <span className="w-3 shrink-0" />}
+        {icon}
+        <span className="truncate">{row.name}</span>
+      </button>
     );
-  }
+  };
+
+  const body = () => {
+    if (root === "loading") return <Centered className="h-full text-text-secondary">Loading files...</Centered>;
+    if (root === "error") {
+      // A failed fetch must not read as "this session has no files".
+      return (
+        <Centered className="h-full flex-col gap-2 text-status-error-text">
+          <span>Could not load the file list</span>
+          <button type="button" onClick={refresh} className={BUTTON_SECONDARY_SM}>
+            Retry
+          </button>
+        </Centered>
+      );
+    }
+    if (shown.length === 0 && !editing) {
+      return (
+        <Centered className="h-full text-text-secondary">
+          {query ? "No matching files" : "No files in this session"}
+        </Centered>
+      );
+    }
+    return (
+      <>
+        {newEntryRow("", 0)}
+        {shown.map((row, i) => (
+          <div key={row.path}>
+            {renderRow(row, i)}
+            {row.kind === "dir" && row.expanded && newEntryRow(row.path, row.depth + 1)}
+          </div>
+        ))}
+      </>
+    );
+  };
 
   return (
     <div className="flex-1 flex flex-col bg-surface-900 overflow-hidden">
       <FileContextMenu menu={menu} onClose={closeMenu} />
-      <div className="px-3 py-2 border-b border-surface-700/50 shrink-0">
+      {deleting && (
+        <DeleteEntryConfirm
+          path={deleting.path}
+          folder={deleting.kind === "dir"}
+          onConfirm={() => void remove(deleting)}
+          onCancel={() => setDeleting(null)}
+        />
+      )}
+      <div className="px-3 py-2 border-b border-surface-700/50 shrink-0 flex items-center gap-1">
         <input
           type="text"
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
-          placeholder="Filter files..."
+          placeholder="Filter loaded files..."
           aria-label="Filter files"
-          className={`${INPUT} !py-1 font-mono`}
+          className={`${INPUT} !py-1 font-mono flex-1 min-w-0`}
         />
-      </div>
-      <div className="flex-1 min-h-0 overflow-auto">
-        {loading ? (
-          <Centered className="h-full text-text-secondary">Loading files...</Centered>
-        ) : error ? (
-          // A failed fetch must not read as "this session has no files".
-          <Centered className="h-full flex-col gap-2 text-status-error-text">
-            <span>Could not load the file list</span>
-            <button type="button" onClick={reload} className={BUTTON_SECONDARY_SM}>
-              Retry
-            </button>
-          </Centered>
-        ) : shown.length === 0 ? (
-          <Centered className="h-full text-text-secondary">
-            {files.length === 0 ? "No files in this session" : "No matching files"}
-          </Centered>
-        ) : (
-          shown.map((f) => (
+        {canEdit && (
+          <>
             <button
-              key={f}
               type="button"
-              ref={(el) => {
-                if (el) rowRefs.current.set(f, el);
-                else rowRefs.current.delete(f);
-              }}
-              onClick={() => setSelected(f)}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                setMenu({ x: e.clientX, y: e.clientY, path: f, open: { url: sessionRawFileUrl(sessionId, f) } });
-              }}
-              className="w-full text-left px-3 py-1 max-md:py-2.5 font-mono md:text-meta max-md:text-[13px] text-text-secondary hover:bg-surface-800 hover:text-text-primary truncate cursor-pointer"
-              title={f}
+              className={BUTTON_GHOST_SM}
+              title="New file"
+              aria-label="New file"
+              onClick={() => startCreate("file", "")}
             >
-              {f}
+              <FilePlus className="size-3.5" aria-hidden />
             </button>
-          ))
+            <button
+              type="button"
+              className={BUTTON_GHOST_SM}
+              title="New folder"
+              aria-label="New folder"
+              onClick={() => startCreate("dir", "")}
+            >
+              <FolderPlus className="size-3.5" aria-hidden />
+            </button>
+          </>
         )}
+        <button type="button" className={BUTTON_GHOST_SM} title="Refresh" aria-label="Refresh" onClick={refresh}>
+          <RefreshCw className="size-3.5" aria-hidden />
+        </button>
+      </div>
+      <div className={`flex-1 min-h-0 overflow-auto ${dropTarget === "" ? "bg-brand-600/10" : ""}`} {...dropProps("")}>
+        {body()}
       </div>
     </div>
   );

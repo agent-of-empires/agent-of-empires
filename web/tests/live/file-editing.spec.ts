@@ -1,7 +1,7 @@
 import { chmodSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { pickPhoneView } from "../helpers/phoneViews";
 import { join } from "node:path";
-import type { Dialog, Page } from "@playwright/test";
+import type { Page } from "@playwright/test";
 import { test, expect, type ServeHandle } from "../helpers/liveTest";
 import { listSessions, seedSessionViaAoeAdd } from "../helpers/aoeServe";
 import { openDeleteDialogFromRow } from "../helpers/trashMocks";
@@ -35,13 +35,13 @@ async function enableEditing(page: Page, serve: ServeHandle) {
       response.request().method() === "PATCH" &&
       JSON.parse(response.request().postDataJSON()["aoe-web-settings"] ?? "{}").fileEditing === true,
   );
-  await page.getByRole("checkbox", { name: "Edit project text files" }).check();
+  await page.getByRole("checkbox", { name: "Edit project files" }).check();
   await persisted;
   await page.getByRole("banner").getByRole("button", { name: /Back/ }).click();
   await expect(page).toHaveURL(`${serve.baseUrl}/`);
 }
 
-test("file editing is opt-in, persists exact bytes and mode, and guards dirty pane navigation", async ({
+test("file editing is opt-in, persists exact bytes and mode, and guards dirty navigation", async ({
   page,
   spawnServe,
 }, testInfo) => {
@@ -74,25 +74,7 @@ test("file editing is opt-in, persists exact bytes and mode, and guards dirty pa
   await expect(editor).toBeFocused();
   await editor.fill("changed\nsecond\n");
   page.once("dialog", (dialog) => dialog.dismiss());
-  await page.getByRole("button", { name: "Close files", exact: true }).click();
-  await expect(editor).toHaveValue("changed\nsecond\n");
-  page.once("dialog", (dialog) => dialog.dismiss());
   await page.getByRole("link").filter({ hasText: "file-second" }).click();
-  await expect(editor).toHaveValue("changed\nsecond\n");
-  // Selecting the already-active tab keeps the draft without a discard prompt.
-  const unexpectedDialogs: string[] = [];
-  const recordDialog = (dialog: Dialog) => {
-    unexpectedDialogs.push(dialog.message());
-    void dialog.dismiss();
-  };
-  page.on("dialog", recordDialog);
-  await page.getByRole("tab", { name: "Files", exact: true }).click();
-  page.off("dialog", recordDialog);
-  expect(unexpectedDialogs).toEqual([]);
-  await expect(editor).toHaveValue("changed\nsecond\n");
-  // Opening Diff in the edited pane's group would hide it; declining keeps the draft.
-  page.once("dialog", (dialog) => dialog.dismiss());
-  await openReviewPane(page, "diff");
   await expect(editor).toHaveValue("changed\nsecond\n");
   const currentUrl = page.url();
   const leaving = page.waitForEvent("dialog");

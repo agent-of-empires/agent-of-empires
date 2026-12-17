@@ -1,58 +1,65 @@
 // @vitest-environment jsdom
 
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { FilesPane } from "../FilesPane";
 import * as api from "../../lib/api";
 
-const filesMock = vi.hoisted(() => ({
-  files: ["docs/plan.md", "src/main.rs", "notes.md"],
-  loading: false,
-  error: false,
-  reload: vi.fn(),
-}));
-
-vi.mock("../acp/useFilesIndex", () => ({
-  useFilesIndex: () => filesMock,
-  fuzzyFilter: <T,>(items: T[]) => items,
-}));
-
-vi.mock("../../hooks/useShikiTheme", () => ({
-  useShikiTheme: () => ({ theme: "github-dark", appearance: "dark" }),
-}));
-vi.mock("../../lib/snippetHighlighter", () => ({
-  peekHighlight: () => undefined,
-  highlightSnippet: vi.fn().mockResolvedValue(null),
-}));
+const listing = (entries: api.DirEntry[]): api.DirListing => ({ entries, truncated: false });
 
 beforeEach(() => {
   window.localStorage.clear();
+  vi.spyOn(api, "listSessionDir").mockImplementation(async (_id, path) =>
+    path === ""
+      ? listing([
+          { name: "src", kind: "dir" },
+          { name: ".env", kind: "file" },
+        ])
+      : listing([{ name: "main.rs", kind: "file" }]),
+  );
 });
 afterEach(() => {
   vi.restoreAllMocks();
 });
 
+// Each case uses its own session: expanded folders are remembered per session for the page load.
 describe("FilesPane", () => {
-  // Preload the lazy markdown view so the first case does not race a cold import against waitFor's timeout.
-  beforeAll(() => import("../diff/MarkdownFileView"));
+  it("loads folders as they expand and opens files in the main area", async () => {
+    const onOpenFile = vi.fn();
+    render(<FilesPane sessionId="s1" onOpenFile={onOpenFile} />);
+    fireEvent.click(await screen.findByRole("button", { name: "src" }));
+    fireEvent.click(await screen.findByRole("button", { name: "main.rs" }));
 
-  it("opens a file in the viewer and returns focus to its row on close", async () => {
-    vi.spyOn(api, "getSessionFile").mockResolvedValue({
-      content: "# Plan",
-      is_binary: false,
-      truncated: false,
-    });
-    const { container } = render(<FilesPane sessionId="s1" />);
-    fireEvent.click(screen.getByRole("button", { name: "docs/plan.md" }));
-    await waitFor(() => {
-      expect(container.querySelector("h1")?.textContent).toBe("Plan");
-    });
-    expect(api.getSessionFile).toHaveBeenCalledWith("s1", "docs/plan.md", { editing: false });
+    expect(api.listSessionDir).toHaveBeenCalledWith("s1", "src");
+    expect(onOpenFile).toHaveBeenCalledWith("src/main.rs");
+  });
 
-    fireEvent.click(screen.getByRole("button", { name: "Back to files" }));
-    // The row the user opened regains focus, not the top of the pane.
-    await waitFor(() => {
-      expect(document.activeElement).toBe(screen.getByRole("button", { name: "docs/plan.md" }));
-    });
+  it("offers changes only with editing on, and renames through the Daemon", async () => {
+    const { unmount } = render(<FilesPane sessionId="s2" onOpenFile={vi.fn()} />);
+    fireEvent.contextMenu(await screen.findByRole("button", { name: ".env" }));
+    expect(screen.queryByRole("menuitem", { name: "Rename" })).toBeNull();
+    unmount();
+
+    window.localStorage.setItem("aoe-web-settings", JSON.stringify({ fileEditing: true }));
+    const move = vi.spyOn(api, "moveSessionEntry").mockResolvedValue({ ok: true });
+    const onEntryMoved = vi.fn();
+    render(<FilesPane sessionId="s2" onOpenFile={vi.fn()} onEntryMoved={onEntryMoved} />);
+    fireEvent.contextMenu(await screen.findByRole("button", { name: ".env" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Rename" }));
+    const input = screen.getByRole("textbox", { name: "New name" });
+    fireEvent.change(input, { target: { value: ".env.local" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    await waitFor(() => expect(onEntryMoved).toHaveBeenCalledWith(".env", ".env.local"));
+    expect(move).toHaveBeenCalledWith("s2", ".env", ".env.local");
+  });
+
+  it("distinguishes a failed fetch from an empty project, and retries", async () => {
+    vi.mocked(api.listSessionDir).mockResolvedValueOnce(null).mockResolvedValueOnce(listing([]));
+    render(<FilesPane sessionId="s3" onOpenFile={vi.fn()} />);
+
+    // Must not read as "this session has no files".
+    fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("No files in this session")).toBeTruthy();
   });
 });
