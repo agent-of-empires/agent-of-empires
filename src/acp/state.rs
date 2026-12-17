@@ -2130,6 +2130,10 @@ impl AcpState {
                 .or_else(|| existing.parent_tool_call_id.clone());
             subagent.model = subagent.model.or_else(|| existing.model.clone());
             subagent.background |= existing.background;
+            if subagent.state == SubagentState::Unknown {
+                subagent.state = existing.state;
+                subagent.stop_reason = existing.stop_reason.clone();
+            }
         }
         if let Some(tool_call_id) = subagent.parent_tool_call_id.as_deref() {
             if let Some(agent) = self
@@ -3290,7 +3294,7 @@ mod tests {
         }
     }
 
-    /// A `session/load` replay announces a known child bare; it keeps its card.
+    /// A `session/load` replay announces a known child bare or stateless; it keeps its card and state.
     #[test]
     fn a_replayed_child_keeps_the_card_link_the_log_holds() {
         let mut bare = subagent(SubagentState::Idle, Some("cancelled"));
@@ -3301,9 +3305,11 @@ mod tests {
             unreachable!()
         };
         record.parent_tool_call_id = None;
-        let s = applied([subagent(SubagentState::Running, None), bare]);
+        let stateless = subagent(SubagentState::Unknown, None);
+        let s = applied([subagent(SubagentState::Running, None), bare, stateless]);
         assert_eq!(s.subagents[0].parent_tool_call_id.as_deref(), Some("tc1"));
         assert_eq!(s.subagents[0].state, SubagentState::Idle);
+        assert_eq!(s.subagents[0].stop_reason.as_deref(), Some("cancelled"));
     }
 
     fn subagent(state: SubagentState, stop_reason: Option<&str>) -> Event {
