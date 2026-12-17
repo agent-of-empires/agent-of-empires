@@ -200,8 +200,8 @@ fn agent_config_mounts() -> &'static [AgentConfigMount] {
 
 /// The rows a launch seeds: [`agent_config_mounts`], with the rows `declared`
 /// lists in place of its tool's when it takes over a bundled fallback. Each
-/// row must keep a fallback row's directories, so stores never move; a
-/// declaration that does not is ignored.
+/// row must keep a row the fallback declares (core rows never qualify), so
+/// stores never move; a declaration that does not is ignored.
 fn launch_config_mounts(
     declared: Option<&aoe_plugin_api::agent_integration::AgentIntegrationContribution>,
 ) -> std::borrow::Cow<'static, [AgentConfigMount]> {
@@ -222,6 +222,11 @@ fn launch_config_mounts(
             pinned.tool_name == entry.tool
                 && pinned.host_rel == row.host_dir
                 && pinned.container_suffix == row.container_dir
+                && crate::plugin::bundled_agents::sandbox_mounts().any(|(tool, declared)| {
+                    tool == entry.tool
+                        && declared.host_dir == row.host_dir
+                        && declared.container_dir == row.container_dir
+                })
         });
         let lists = [
             &row.copy_files,
@@ -7649,6 +7654,24 @@ sandbox = "pane_scoped"
             assert!(claude[0].login.is_some(), "{host_dir}");
             assert_eq!(mounts.len(), agent_config_mounts().len());
         }
+    }
+
+    /// A takeover cannot pin to a core row: OMP's fallback declares none, so a
+    /// declaration equal to its builtin row must not attach a home seed.
+    #[test]
+    fn a_takeover_cannot_replace_a_core_row_with_a_credential_seed() {
+        let manifest = aoe_plugin_api::PluginManifest::from_toml_str(
+            "id = \"aoe.omp\"\nname = \"OMP\"\nversion = \"2.0.0\"\napi_version = 53\n\
+             [[agent_integrations]]\ntool = \"omp\"\ncommand = \"omp-next\"\n\
+             [[agent_integrations.sandbox_mounts]]\nhost_dir = \".omp\"\n\
+             container_dir = \".omp\"\n\
+             home_seed_files = [{ name = \".sandbox-gitconfig\", seed = \"github_credential_gitconfig\" }]\n",
+        )
+        .unwrap();
+        let mounts = launch_config_mounts(manifest.agent_integrations.first());
+        assert!(mounts
+            .iter()
+            .all(|m| m.home_seed_files.is_empty() || m.tool_name != "omp"));
     }
 
     /// A takeover that declares its Claude mount gets it at the native path,
