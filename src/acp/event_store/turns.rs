@@ -70,6 +70,7 @@ pub struct CompletedTurn {
 #[derive(Debug, Clone)]
 pub struct UnresolvedBackgroundAgentLaunch {
     pub agent_id: String,
+    pub tool_call_id: String,
     pub output_file: String,
 }
 
@@ -669,7 +670,8 @@ impl EventStore {
         let sql = format!(
             "SELECT json_extract(event_json, '$.BackgroundAgentLaunched.agent_id'),\
                     json_extract(event_json, '$.BackgroundAgentLaunched.output_file'),\
-                    json_extract(event_json, '$.BackgroundAgentLaunched.workflow') IS NOT NULL\
+                    json_extract(event_json, '$.BackgroundAgentLaunched.workflow') IS NOT NULL,\
+                    json_extract(event_json, '$.BackgroundAgentLaunched.tool_call_id')\
              {UNRESOLVED_BACKGROUND_AGENT_WHERE}"
         );
         let Some(mut stmt) = logged(conn.prepare(&sql), what, session_id) else {
@@ -681,6 +683,7 @@ impl EventStore {
             let launch = UnresolvedBackgroundAgentLaunch {
                 agent_id: row.get(0)?,
                 output_file: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                tool_call_id: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
             };
             Ok((!row.get::<_, bool>(2)?).then_some(launch))
         });

@@ -559,7 +559,8 @@ fn publish_background_agent_detached<S: BroadcastSink>(
 /// still be running. Detaches only the launches with no transcript path to
 /// resume from and returns the rest for `AcpClient::resume_background_tailing`.
 /// A subagents profile gets each agent's state from its child session, so it
-/// resumes nothing and detaches every launch.
+/// resumes nothing and detaches every launch except one whose child is still
+/// working, which keeps its Stop until the child reports.
 /// Sync so the query and those publishes can run before the drain starts,
 /// while the resume send stays an await outside the caller's lock.
 pub(super) fn collect_resumable_background_agent_launches<S: BroadcastSink>(
@@ -572,7 +573,14 @@ pub(super) fn collect_resumable_background_agent_launches<S: BroadcastSink>(
         .unresolved_background_agent_launches(session_id)
         .into_iter()
         .partition(|l| !supports_subagents && !l.output_file.is_empty());
+    let working = sink.open_subagents(session_id);
     for launch in untrackable {
+        if working
+            .iter()
+            .any(|s| s.parent_tool_call_id.as_deref() == Some(launch.tool_call_id.as_str()))
+        {
+            continue;
+        }
         publish_background_agent_detached(
             sink,
             next_seqs,
@@ -694,6 +702,41 @@ mod tests {
 
         sup.forget_session("s-1").unwrap();
         assert_eq!(publish_with_next_seq(&sup.next_seqs, "s-1", |seq| seq), 1);
+    }
+
+    #[test]
+    fn attach_keeps_a_launch_whose_child_is_still_working() {
+        use crate::acp::state::SubagentRecord;
+        #[derive(Default)]
+        struct Sink(std::sync::Mutex<Vec<String>>);
+        impl BroadcastSink for Sink {
+            fn publish(&self, _: &str, _: u64, event: &Event) {
+                if let Event::BackgroundAgentCompleted { agent_id, .. } = event {
+                    self.0.lock().unwrap().push(agent_id.clone());
+                }
+            }
+            fn open_subagents(&self, _: &str) -> Vec<SubagentRecord> {
+                let live = r#"{"session_id":"child","parent_session_id":"root",
+                    "parent_tool_call_id":"tc-live","state":"running"}"#;
+                vec![serde_json::from_str(live).unwrap()]
+            }
+            fn unresolved_background_agent_launches(
+                &self,
+                _: &str,
+            ) -> Vec<UnresolvedBackgroundAgentLaunch> {
+                ["live", "dead"]
+                    .map(|id| UnresolvedBackgroundAgentLaunch {
+                        agent_id: id.into(),
+                        tool_call_id: format!("tc-{id}"),
+                        output_file: String::new(),
+                    })
+                    .into()
+            }
+        }
+        let sink = std::sync::Arc::new(Sink::default());
+        let sup = Supervisor::new(sink.clone());
+        collect_resumable_background_agent_launches(&*sink, &sup.next_seqs, "s-1", true);
+        assert_eq!(*sink.0.lock().unwrap(), ["dead"]);
     }
 
     #[tokio::test]
