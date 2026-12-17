@@ -1031,7 +1031,7 @@ impl AgentDef<'_> {
 
     pub fn oneshot_model_flag(&self) -> Option<&str> {
         self.model_flag.or(match self.name {
-            "claude" | "copilot" | "prime-agent" | "vibe" => Some("--model"),
+            "copilot" | "prime-agent" | "vibe" => Some("--model"),
             "codex" | "gemini" | "opencode" | "kimi" => Some("-m"),
             _ => None,
         })
@@ -1049,18 +1049,13 @@ impl AgentDef<'_> {
             || matches!(self.name, "copilot" | "gemini" | "kimi" | "vibe")
     }
 
-    /// Documented flag naming the agent's own session at launch. Gated by
-    /// [`Self::supported_session_name_flag`], since an older install rejects it and exits.
-    fn session_name_flag(&self) -> Option<&str> {
-        self.session_name_flag
-    }
-
-    /// The launch's help must advertise a session-name flag before injection.
+    /// The declared flag naming the agent's own session, injected only when the launch's help
+    /// advertises it: an older install rejects it and exits.
     pub(crate) fn supported_session_name_flag(
         &self,
         command: &std::process::Command,
     ) -> Option<&str> {
-        let flag = self.session_name_flag()?;
+        let flag = self.session_name_flag?;
         with_agent_help(command, false, |help| help_advertises_flag(help, flag)).then_some(flag)
     }
 
@@ -1265,10 +1260,15 @@ impl AgentDef<'_> {
 
 fn help_advertises_flag(help: &str, flag: &str) -> bool {
     help.match_indices(flag).any(|(index, _)| {
-        help[index + flag.len()..]
+        let before_ok = help[..index]
+            .chars()
+            .next_back()
+            .is_none_or(|prev| !prev.is_alphanumeric() && prev != '-');
+        let after_ok = help[index + flag.len()..]
             .chars()
             .next()
-            .is_none_or(|next| next.is_whitespace() || next == '=' || next == ',')
+            .is_none_or(|next| next.is_whitespace() || next == '=' || next == ',');
+        before_ok && after_ok
     })
 }
 
@@ -2319,6 +2319,9 @@ mod tests {
                 "--extension",
                 true,
             ),
+            ("  --name <title>\n", "--name", true),
+            ("  --top-n <N>\n", "-n", false),
+            ("  -n, --name <title>\n", "-n", true),
         ];
         for (help, flag, expected) in cases {
             assert_eq!(help_advertises_flag(help, flag), expected, "{help:?}");
