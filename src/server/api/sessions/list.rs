@@ -173,6 +173,7 @@ pub(crate) async fn project_sessions(
                 .collect(),
         )
         .await;
+    let pinned_executions = state.acp_supervisor.pinned_executions().await;
 
     // Overlay custom-agent ACP and fork capability; built-ins were resolved in
     // the constructor. Distinct `(profile, project_path)` pairs resolve once via
@@ -231,6 +232,15 @@ pub(crate) async fn project_sessions(
                         session_cfg,
                     )
                 }
+            };
+            // A live worker executes what it was pinned with.
+            let profile = match pinned_executions.get(&inst.id) {
+                Some(execution) => {
+                    let mut pinned = (*profile).clone();
+                    pinned.execution = execution.clone();
+                    std::sync::Arc::new(pinned)
+                }
+                None => profile,
             };
             resp.agent_profile =
                 crate::acp::agent_profiles::to_wire(&profile, profile.probe_fullscreen(&probes));

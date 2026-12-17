@@ -3614,6 +3614,9 @@ impl SessionService {
                 std::path::PathBuf::from(&inst.project_path),
             )
         };
+        if let Some(pinned) = self.acp_supervisor.pinned(id).await {
+            return Some(pinned);
+        }
         let agent = match self.acp_supervisor.worker_agent_key(id).await {
             Some(key)
                 if text
