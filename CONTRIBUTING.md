@@ -131,6 +131,10 @@ Reviewers tag each requested change with a priority:
 - **P3**: a nit or optional improvement. Never blocks merge and needs no
   follow-up issue; mention it only when useful.
 
+A request for a test names the rule in
+[AGENTS.md](AGENTS.md#when-a-test-is-worth-having) it falls under; a missing
+test outside those rules is not a finding. A test those rules exclude is a P2.
+
 Every requested change states what would satisfy it. Documentation a PR leaves
 materially stale counts as a finding: give it the priority its impact warrants
 and name the document that must change. Do not ask for docs describing behavior

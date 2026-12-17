@@ -70,14 +70,6 @@
               "tests/**/*.rs"
             ]
           },
-          "web-change-updates-coverage-matrix": {
-            "include": [
-              "web/src/**/*.ts",
-              "web/src/**/*.tsx",
-              "web/tests/**/*.ts",
-              "web/tests/coverage-matrix.json"
-            ]
-          },
           "tests-isolated-from-host-state": {
             "include": [
               "src/**/*.rs",
