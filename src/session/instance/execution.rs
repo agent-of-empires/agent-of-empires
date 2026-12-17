@@ -3873,7 +3873,7 @@ mod tests {
             .native_launch_inputs(&agent, &crate::session::config::Config::default())
             .unwrap();
         let dir = inputs.environment.get("PI_CODING_AGENT_DIR").unwrap();
-        assert!(dir.ends_with("/pi") && dir.len() > 3, "{dir}");
+        assert_eq!(dir, &temp.path().join("pi").display().to_string());
     }
 
     #[test]

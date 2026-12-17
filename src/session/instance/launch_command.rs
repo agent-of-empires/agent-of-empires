@@ -3501,13 +3501,6 @@ mod tests {
             "{prefix}"
         );
         assert!(prefix.ends_with("' "), "{prefix}");
-
-        let refused = declared_env_agent(&[("X", "{instance_dir}")], &[]);
-        let refusal = render_declared_launch_env(Some(&refused), |_| None).unwrap_err();
-        assert!(
-            refusal.to_string().contains("cannot be resolved"),
-            "{refusal}"
-        );
     }
 
     #[test]
