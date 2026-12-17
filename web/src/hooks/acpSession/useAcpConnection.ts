@@ -12,7 +12,7 @@ import {
 } from "../../lib/acpTypes";
 import { getOrCreateDeviceBindingSecret } from "../../lib/deviceBinding";
 import { getToken } from "../../lib/token";
-import { listen } from "../domEvents";
+import { hiddenLongEnough, listen } from "../domEvents";
 import { useLatestRef } from "../useLatestRef";
 import { useOnline } from "../useOnline";
 import { toActivityRows, transcriptDeltaAction, type Action } from "./reducer";
@@ -166,20 +166,23 @@ export function useAcpConnection(
   const isOnline = useOnline();
 
   useEffect(() => {
+    const onResume = () => {
+      if (document.visibilityState !== "visible") return;
+      const hiddenAt = hiddenAtRef.current;
+      hiddenAtRef.current = 0;
+      // A socket the browser still reports OPEN or CONNECTING can be dead after a suspend.
+      if (hiddenLongEnough(hiddenAt)) redial();
+      else tryAutoReconnect();
+    };
     const onVisibility = () => {
       if (document.visibilityState === "hidden") {
         hiddenAtRef.current = Date.now();
         return;
       }
-      if (document.visibilityState !== "visible") return;
-      const hiddenAt = hiddenAtRef.current;
-      hiddenAtRef.current = 0;
-      // A socket the browser still reports OPEN or CONNECTING can be dead after a suspend.
-      if (hiddenAt !== 0) redial();
-      else tryAutoReconnect();
+      onResume();
     };
     const stopVisibility = listen(onVisibility, [document, "visibilitychange"]);
-    const stopPageshow = listen(() => tryAutoReconnect(), [window, "pageshow"]);
+    const stopPageshow = listen(onResume, [window, "pageshow"]);
     return () => {
       stopVisibility();
       stopPageshow();

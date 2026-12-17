@@ -7,6 +7,7 @@ vi.mock("../../lib/api", () => ({ fetchSessions: vi.fn() }));
 import { useSessions } from "../useSessions";
 import { fetchSessions, type SessionsEnvelope, type RuntimeCursor } from "../../lib/api";
 import { isServerDown, setServerDown } from "../../lib/connectionState";
+import { RESUME_HIDDEN_MIN_MS } from "../domEvents";
 
 const GAP = 3000;
 const DEADLINE = 15000;
@@ -227,7 +228,7 @@ describe("useSessions polling", () => {
   });
 
   it.each(["visibilitychange", "pageshow"])(
-    "a returning page (%s) drops a hanging read and reads now, before any banner shows",
+    "a page returning from a long hide (%s) drops a hanging read and reads now, before any banner shows",
     async (wake) => {
       vi.mocked(fetchSessions)
         .mockResolvedValueOnce(envelope(["initial"], 1n))
@@ -240,14 +241,14 @@ describe("useSessions polling", () => {
       expect(isServerDown()).toBe(false);
 
       act(() => {
-        if (wake === "visibilitychange") {
-          Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
-          document.dispatchEvent(new Event("visibilitychange"));
-          Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
-          document.dispatchEvent(new Event("visibilitychange"));
-        } else {
-          window.dispatchEvent(new Event("pageshow"));
-        }
+        Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+        document.dispatchEvent(new Event("visibilitychange"));
+        Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+      });
+      await settle(RESUME_HIDDEN_MIN_MS);
+      act(() => {
+        if (wake === "visibilitychange") document.dispatchEvent(new Event("visibilitychange"));
+        else window.dispatchEvent(new Event("pageshow"));
       });
       expect(fetchSessions).toHaveBeenCalledTimes(3);
       expect(vi.mocked(fetchSessions).mock.calls[1]![0]!.aborted).toBe(true);
@@ -256,6 +257,27 @@ describe("useSessions polling", () => {
       expect(isServerDown()).toBe(false);
     },
   );
+
+  it("a page returning from a short hide leaves a hanging read in flight", async () => {
+    vi.mocked(fetchSessions)
+      .mockResolvedValueOnce(envelope(["initial"], 1n))
+      .mockImplementationOnce(() => new Promise(() => {}));
+    renderHook(() => useSessions());
+    await settle();
+    await settle(GAP);
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
+
+    act(() => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+      document.dispatchEvent(new Event("visibilitychange"));
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+    });
+    await settle(RESUME_HIDDEN_MIN_MS - 1);
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    window.dispatchEvent(new Event("pageshow"));
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(fetchSessions).mock.calls[1]![0]!.aborted).toBe(false);
+  });
 
   it("a returning network drops a hanging read and reads now, before any banner shows", async () => {
     vi.mocked(fetchSessions)

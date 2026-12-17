@@ -17,7 +17,7 @@ import {
 } from "../lib/api";
 import type { GroupMove, GroupOrder } from "../lib/groupOrder";
 import { noteDaemonChanged, setServerDown } from "../lib/connectionState";
-import { listen } from "./domEvents";
+import { hiddenLongEnough, listen } from "./domEvents";
 import {
   applyViewPatch,
   DEFAULT_SIDEBAR_VIEW,
@@ -484,22 +484,23 @@ export function useSessions() {
     // A read sent before the network dropped may never answer, so its return retries at once, banner shown or not.
     const stopOnline = listen(retry, [window, "online"]);
     // A read still in flight through a suspend is the same: drop it on return before its deadline marks offline.
+    // With no read in flight, the status stream's own resume refetches the list.
     let hiddenAt = 0;
+    const onResume = () => {
+      if (document.visibilityState !== "visible") return;
+      const suspended = hiddenLongEnough(hiddenAt);
+      hiddenAt = 0;
+      if (suspended && controller) retry();
+    };
     const onVisibility = () => {
       if (document.visibilityState === "hidden") {
         hiddenAt = Date.now();
         return;
       }
-      if (document.visibilityState !== "visible") return;
-      const hidden = hiddenAt !== 0;
-      hiddenAt = 0;
-      if (hidden) retry();
-    };
-    const onPageshow = () => {
-      if (document.visibilityState === "visible") retry();
+      onResume();
     };
     const stopVisibility = listen(onVisibility, [document, "visibilitychange"]);
-    const stopPageshow = listen(onPageshow, [window, "pageshow"]);
+    const stopPageshow = listen(onResume, [window, "pageshow"]);
     void readList(true);
     return () => {
       stopOnline();
