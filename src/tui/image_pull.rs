@@ -1,5 +1,7 @@
 //! Reads, starts and cancels the sandbox image pull for the home screen, through the Daemon.
 
+use std::future::Future;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::acp::client::http::{SandboxImageAvailability, SandboxImageStatus};
@@ -142,6 +144,52 @@ impl PullSource {
                 false
             }
         }
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct SharedSource {
+    client: Arc<Mutex<Option<HttpClient>>>,
+}
+
+impl SharedSource {
+    async fn source_with<F, Fut>(&self, locate: F) -> PullSource
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = PullSource>,
+    {
+        locate().await
+    }
+
+    fn clear(&self) {}
+
+    pub(crate) async fn run(
+        &self,
+        image: &str,
+        request: PullRequest,
+        flight: Option<u64>,
+    ) -> PullAnswer {
+        let answer = self
+            .source_with(PullSource::locate)
+            .await
+            .run(image, request, flight)
+            .await;
+        if answer.report == PullReport::Unavailable {
+            self.clear();
+        }
+        answer
+    }
+
+    pub(crate) async fn dismiss(&self, digest: &str) -> bool {
+        let saved = self
+            .source_with(PullSource::locate)
+            .await
+            .dismiss(digest)
+            .await;
+        if !saved {
+            self.clear();
+        }
+        saved
     }
 }
 
@@ -946,5 +994,36 @@ mod tests {
         assert_eq!(watch.cancel_flight(), Some(7));
         assert_eq!(watch.cancel_refusal(), None);
         assert!(!watch.cancel_prompt(at), "the prompt came back on a poll");
+    }
+
+    #[tokio::test]
+    async fn shared_source_reuses_the_client_until_a_request_fails() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("missing.sock");
+        let located = AtomicUsize::new(0);
+        let locate = || async {
+            located.fetch_add(1, Ordering::SeqCst);
+            let endpoint = crate::daemon::local_unix_endpoint(socket.clone(), None);
+            PullSource::Daemon(HttpClient::new(endpoint).unwrap())
+        };
+        let source = SharedSource::default();
+
+        source.source_with(locate).await;
+        source.source_with(locate).await;
+        assert_eq!(
+            located.load(Ordering::SeqCst),
+            1,
+            "the client wasn't reused"
+        );
+
+        let answer = source.run("", PullRequest::Poll, None).await;
+        assert_eq!(answer.report, PullReport::Unavailable);
+        source.source_with(locate).await;
+        assert_eq!(
+            located.load(Ordering::SeqCst),
+            2,
+            "a failure didn't drop the client"
+        );
     }
 }
