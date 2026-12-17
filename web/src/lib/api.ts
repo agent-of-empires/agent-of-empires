@@ -1013,6 +1013,8 @@ export interface PluginAgentLaunch {
   oneshot_flag_takes_prompt?: boolean;
   instruction_flag?: string;
   model_flag?: string;
+  session_name_flag?: string;
+  oneshot_cheap_model?: string;
   yolo?: { kind: "flag"; flag: string } | { kind: "always" } | { kind: "env"; key: string; value: string };
   container_env?: Record<string, string>;
   /** Environment the launch adds on the host and in a sandbox, templated over
