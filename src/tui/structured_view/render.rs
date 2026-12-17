@@ -3520,6 +3520,36 @@ mod tests {
         }
     }
 
+    /// The kind decides the leading argument: a path-based call that also
+    /// carries a command string must not promote that string over the path.
+    #[test]
+    fn approval_body_entries_lead_with_the_kinds_own_target() {
+        let row = PendingApproval {
+            nonce: "n-1".into(),
+            title: "Edit".into(),
+            kind: "edit".into(),
+            args: serde_json::json!({ "command": "touch /tmp/x", "path": "src/a.rs" }).to_string(),
+            destructive: false,
+            options: Vec::new(),
+            choice: false,
+        };
+        let target = ToolTarget::Path("src/a.rs");
+        let entries = approval_body_entries(&row, Some(&target));
+        assert_eq!(
+            entries
+                .first()
+                .map(|(text, primary)| (text.as_str(), *primary)),
+            Some(("src/a.rs", true)),
+            "the edited path leads: {entries:?}"
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|(text, primary)| !*primary && text.contains("touch /tmp/x")),
+            "the command stays a detail: {entries:?}"
+        );
+    }
+
     /// Two agent messages render as two bubbles; one streamed message
     /// stays whole.
     #[test]

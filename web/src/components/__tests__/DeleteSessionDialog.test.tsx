@@ -83,6 +83,29 @@ describe("DeleteSessionDialog keyboard and a11y", () => {
   });
 });
 
+describe("DeleteSessionDialog presentation", () => {
+  it("renders workspace-shaped copy for multi-session workspaces", () => {
+    const { container } = setup({ affectedSessions: twoSessions([true, true]), isSandboxed: true, isScratch: true });
+    expect(screen.getByRole("heading").textContent).toBe("Delete Workspace");
+    expect(screen.getByTestId("delete-session-affected-count").textContent).toMatch(/all 2 sessions/);
+    expect(screen.getByTestId("delete-session-affected-list").textContent).toBe("agent-alphaagent-beta");
+    screen.getByRole("dialog", { description: "Permanently delete this workspace?" });
+    const text = container.textContent;
+    expect(text).not.toMatch(/Delete my-session\?/);
+    for (const copy of [
+      "Permanently delete this workspace?",
+      'Removes the workspace worktree for branch "feature/foo"',
+      'Removes the workspace branch "feature/foo"',
+      "Delete containers",
+      "Removes Docker sandbox containers, and any private agent store, for all sessions in this workspace",
+      "Keep scratch directories",
+      "Leaves scratch directories on disk; session records are still removed",
+    ]) {
+      expect(text).toContain(copy);
+    }
+  });
+});
+
 describe("DeleteSessionDialog confirm body", () => {
   it.each([
     ["delete-worktree off hides force", "delete-session-checkbox-worktree", body({ delete_worktree: false })],

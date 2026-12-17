@@ -3493,6 +3493,58 @@ mod tests {
         }
     }
 
+    #[test]
+    fn native_deferral_does_not_bypass_other_pending_or_queued_commands() {
+        for parent in [
+            SessionMutation::Stop,
+            SessionMutation::Unread(crate::daemon::UpdateUnreadBody { unread: true }),
+        ] {
+            let (mut feed, mut requests) = feed_with_native_lane();
+            let current = native_identity_snapshot(1);
+            feed.publish_for_test(SessionFeedResult::Snapshot(current.clone()));
+            feed.mark_snapshot_applied(current);
+            feed.submit("session".into(), parent).unwrap();
+            let _parent = requests.try_recv().unwrap();
+            assert!(feed.ensure_agent("session".into(), None).is_err());
+            assert!(requests.try_recv().is_err());
+        }
+        for parent in 0..3 {
+            let (mut feed, mut requests) = feed_with_native_lane();
+            let current = native_identity_snapshot(1);
+            feed.publish_for_test(SessionFeedResult::Snapshot(current.clone()));
+            feed.mark_snapshot_applied(current);
+            let _preparation = match parent {
+                0 => feed.start_agent("session".into(), None),
+                1 => feed.restart_agent("session".into(), Default::default()),
+                _ => feed.ensure_agent("session".into(), None),
+            }
+            .unwrap();
+            let _parent = requests.try_recv().unwrap();
+            assert!(feed
+                .ensure_auxiliary(
+                    "session".into(),
+                    AuxiliaryTarget::Host { index: 0 },
+                    None,
+                    None
+                )
+                .is_err());
+            assert!(requests.try_recv().is_err());
+        }
+        let (mut feed, mut requests) = feed_with_native_lane();
+        let current = native_identity_snapshot(1);
+        feed.publish_for_test(SessionFeedResult::Snapshot(current.clone()));
+        feed.mark_snapshot_applied(current);
+        feed.submit("session".into(), SessionMutation::Access)
+            .unwrap();
+        let _parent = requests.try_recv().unwrap();
+        feed.bulk_queue.push_back((
+            "session".into(),
+            SessionRequest::Mutation(SessionMutation::Stop),
+        ));
+        assert!(feed.ensure_agent("session".into(), None).is_err());
+        assert!(requests.try_recv().is_err());
+    }
+
     fn snapshot(epoch: &str, revision: u64) -> Arc<RuntimeSnapshot> {
         Arc::new(RuntimeSnapshot {
             cursor: RuntimeCursor {
