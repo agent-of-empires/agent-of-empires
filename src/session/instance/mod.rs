@@ -7,8 +7,6 @@
 use crate::session::CaptureStorage;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use crate::time::Timestamp;

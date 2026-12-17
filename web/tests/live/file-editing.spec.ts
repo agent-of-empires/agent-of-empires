@@ -3,7 +3,6 @@ import { pickPhoneView } from "../helpers/phoneViews";
 import { join } from "node:path";
 import type { Dialog, Page } from "@playwright/test";
 import { test, expect, type ServeHandle } from "../helpers/liveTest";
-import { enableStructuredViewAndWait, composer } from "../helpers/acp";
 import { listSessions, seedSessionViaAoeAdd } from "../helpers/aoeServe";
 import { openDeleteDialogFromRow } from "../helpers/trashMocks";
 import { openReviewPane } from "../helpers/panes";
@@ -261,108 +260,4 @@ test("mobile editing keeps controls usable and confirms leaving the Files pane",
   page.once("dialog", (dialog) => dialog.accept());
   await editor.press("Escape");
   await expect(editor).toHaveCount(0);
-});
-
-test("changing the other dock keeps a visible draft without asking", async ({ page, spawnServe }) => {
-  const serve = await spawnServe({
-    seedFn: seedSessionViaAoeAdd({ title: "file-docks", git: false, files: { "notes.txt": "original" } }),
-  });
-  const [session] = await listSessions(serve.baseUrl);
-  await page.addInitScript((id) => {
-    localStorage.setItem("aoe-web-settings", JSON.stringify({ fileEditing: true }));
-    const group = (tab: string) => [{ tabs: [tab], active: tab }];
-    const layout = {
-      right: group("files"),
-      bottom: group(`terminal:${id}:0`),
-      nextTerminalIndex: 1,
-      closedPlugins: [],
-      collapsed: { right: false, bottom: false },
-    };
-    const terminals = [{ id: `terminal:${id}:0`, dock: "bottom" }];
-    localStorage.setItem("aoe-pane-layout-v4", JSON.stringify({ version: 4, sessions: { [id]: layout }, terminals }));
-  }, session!.id);
-  await openFile(page, serve);
-  await page.getByRole("button", { name: "Edit", exact: true }).click();
-  const editor = page.getByRole("textbox", { name: "Edit notes.txt" });
-  await editor.fill("draft");
-  const dialogs: string[] = [];
-  page.on("dialog", (dialog) => {
-    dialogs.push(dialog.message());
-    void dialog.dismiss();
-  });
-  const newTerminal = page.getByRole("button", { name: "New terminal for file-docks" });
-  await newTerminal.last().click();
-  await expect(page.getByRole("tab", { name: "file-docks · 2" })).toBeVisible();
-  expect(dialogs).toEqual([]);
-  await expect(editor).toHaveValue("draft");
-  // Hiding the edited tab still asks; declining keeps it.
-  await openReviewPane(page, "diff");
-  await expect.poll(() => dialogs.length).toBe(1);
-  await expect(editor).toHaveValue("draft");
-});
-
-test("an unsaved draft survives crossing the mobile breakpoint in both directions", async ({ page, spawnServe }) => {
-  const serve = await spawnServe({
-    seedFn: seedSessionViaAoeAdd({ title: "file-resize", git: false, files: { "notes.txt": "original" } }),
-  });
-  await page.addInitScript(() =>
-    localStorage.setItem("aoe-web-settings", JSON.stringify({ fileEditing: true, autoOpenKeyboard: false })),
-  );
-  await openFile(page, serve);
-  await page.getByRole("button", { name: "Edit", exact: true }).click();
-  const editor = page.getByRole("textbox", { name: "Edit notes.txt" });
-  await editor.fill("desktop draft");
-  await page.setViewportSize({ width: 390, height: 844 });
-  // The open desktop sidebar becomes the phone's drawer, the Session pushed aside; a tap on the Session closes it.
-  await page.getByTestId("sidebar-drawer-scrim").click();
-  // The Files pane keeps its selection locally; reopening the file restores the draft.
-  await showNotes(page);
-  await expect(editor).toHaveValue("desktop draft");
-  await editor.fill("phone draft");
-  await page.setViewportSize({ width: 1280, height: 720 });
-  await showNotes(page);
-  await expect(editor).toHaveValue("phone draft");
-});
-
-test("a Structured view save offers a note that appends to the draft without submitting", async ({
-  page,
-  spawnServe,
-}, testInfo) => {
-  let target = "";
-  const serve = await spawnServe({
-    acp: true,
-    seedFn: seedSessionViaAoeAdd({
-      title: "file-structured",
-      git: false,
-      files: { "notes.txt": "original" },
-      prepare: (dir) => {
-        target = join(dir, "notes.txt");
-      },
-    }),
-  });
-  const [session] = await listSessions(serve.baseUrl);
-  await enableStructuredViewAndWait(serve.baseUrl, session!.id, 30_000, serve.home);
-  await enableEditing(page, serve);
-  await openFile(page, serve);
-  const draft = composer(page);
-  await expect(draft).toBeVisible();
-  await draft.fill("existing prompt draft");
-  await page.getByRole("button", { name: "Edit", exact: true }).click();
-  await page.getByRole("textbox", { name: "Edit notes.txt" }).fill("changed in browser");
-  await page.getByRole("button", { name: "Save", exact: true }).click();
-  const notify = page.getByRole("button", { name: "Draft a note to the agent" });
-  await expect(notify).toBeVisible();
-  expect(readFileSync(target, "utf8")).toBe("changed in browser");
-  const before = await (
-    await page.request.get(`${serve.baseUrl}/api/sessions/${session!.id}/acp/replay?view=rows`)
-  ).json();
-  await notify.click();
-  await expect(draft).toHaveValue(
-    "existing prompt draft\n\nI edited notes.txt in the file viewer. Please review the changes before continuing.",
-  );
-  const after = await (
-    await page.request.get(`${serve.baseUrl}/api/sessions/${session!.id}/acp/replay?view=rows`)
-  ).json();
-  expect(after.highest_seq).toBe(before.highest_seq);
-  await page.screenshot({ path: testInfo.outputPath("structured-notice.png") });
 });

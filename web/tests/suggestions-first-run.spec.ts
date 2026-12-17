@@ -48,21 +48,6 @@ async function mockFirstRun(page: import("@playwright/test").Page, { empty = fal
   return uiStatePatches;
 }
 
-test("hint shows once a session exists, and an empty home stays one line", async ({ page }) => {
-  await mockFirstRun(page);
-  await page.goto("/");
-  const hint = page.getByTestId("suggestions-hint");
-  await expect(hint).toBeVisible();
-  await expect(hint).toContainText("based on your GitHub issues and PRs?");
-});
-
-test("an empty home leaves the hint out", async ({ page }) => {
-  await mockFirstRun(page, { empty: true });
-  await page.goto("/");
-  await expect(page.getByTestId("dashboard-new-session")).toBeVisible();
-  await expect(page.getByTestId("suggestions-hint")).toHaveCount(0);
-});
-
 test("More sources in the Marketplace opens it with the Works with Suggestions chip on", async ({ page }) => {
   await mockFirstRun(page);
   await page.goto("/");

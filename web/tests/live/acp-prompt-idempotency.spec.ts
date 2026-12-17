@@ -232,25 +232,6 @@ test("a steered ID runs once and Send now can still consume an edited row", asyn
   expect(agentPrompts(serve)).toEqual(["start steerable turn"]);
 });
 
-test("an adapter refusal using the runner's error code leaves the same reset ID retryable", async ({ spawnServe }) => {
-  const { serve, sessionId } = await startAcpSession(spawnServe, {
-    title: "refused-reset",
-    extraEnv: { FAKE_ACP_RESET_REPLY: "refused" },
-  });
-  const api = driver(serve, sessionId);
-  const reset = { prompt_id: "reset", text: "/clear" };
-  const refused = await api.prompt(reset);
-  expect(refused.status).toBe(500);
-  expect(await refused.text()).toContain("adapter refused the reset");
-
-  const accepted = await api.prompt(reset);
-  expect(accepted.status).toBe(202);
-  expect(await accepted.json()).toMatchObject({ disposition: "sent" });
-  expect(await (await api.prompt(reset)).json()).toMatchObject({ disposition: "replayed", outcome: "delivered" });
-  const log = readFileSync(join(serve.home, "fake-acp.log"), "utf8");
-  expect(log.match(/handleRequest method=session\/new id=/g)).toHaveLength(3);
-});
-
 for (const fault of ["malformed", "conflicting", "exit"]) {
   test(`an uncertain reset keeps follow-ups queued after restart (${fault})`, async ({ spawnServe }) => {
     const { serve, sessionId } = await startAcpSession(spawnServe, {

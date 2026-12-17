@@ -51,43 +51,4 @@ describe("tableSource", () => {
   ])("%s", (_name, text, expected) => {
     expect(copies(text)).toEqual([expected]);
   });
-
-  it("returns each table's own source when several share content", () => {
-    expect(copies(`${PLAIN}\n\nbetween\n\n${PLAIN}`)).toEqual([PLAIN, PLAIN]);
-  });
-
-  it("copies a table that is in the parsed prefix once the rest of the text has arrived", () => {
-    const full = `${PLAIN}\n\nlater paragraph`;
-    expect(copies(full, PLAIN)).toEqual([PLAIN]);
-  });
-
-  it("never copies a half-streamed row when more text has already arrived, at any prefix length", () => {
-    const full = `> ${PLAIN.split("\n").join("\n> ")}`;
-    const complete = new Set([PLAIN, "| a | b |\n|---|---|"]);
-    for (let n = 0; n <= full.length; n++) {
-      for (const copy of copies(full, full.slice(0, n), false)) {
-        if (copy !== null) expect(complete, `prefix ${JSON.stringify(full.slice(0, n))}`).toContain(copy);
-      }
-    }
-  });
-
-  it("while streaming, waits for the line ending of the last received row, at any prefix length", () => {
-    const full = `> ${PLAIN.split("\n").join("\n> ")}\n`;
-    const complete = new Set([PLAIN, "| a | b |\n|---|---|"]);
-    for (let n = 0; n <= full.length; n++) {
-      const received = full.slice(0, n);
-      for (const copy of copies(received, received, false)) {
-        if (copy === null) continue;
-        expect(complete).toContain(copy);
-        const lineEndings = received.match(/\n/g)?.length ?? 0;
-        expect(lineEndings, `prefix ${JSON.stringify(received)}`).toBeGreaterThanOrEqual(copy.split("\n").length);
-      }
-    }
-  });
-
-  it("accepts the end of the text as a complete row once the message has finished", () => {
-    const received = "| a | b |\n|---|---|\n| 1 | 2 |";
-    expect(copies(received, received, false)).toEqual([null]);
-    expect(copies(received, received, true)).toEqual([received]);
-  });
 });

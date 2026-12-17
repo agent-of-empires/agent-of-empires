@@ -130,8 +130,8 @@ content. It is denser and quieter than the marketing site.
 - Sessions stay on the left. The right dock is the Session's review panel
   (Diff, Files, Background, plugins), with the terminal tabs stacked below
   them in the same dock, as in Conductor.
-  Below 1100px the right dock overlays the main area as a sheet rather than
-  squeezing a third column.
+  Below 1100px, or where the main area is under 680px wide, the right dock
+  overlays the main area as a sheet rather than squeezing a third column.
 - On desktop the app is a near-black canvas (`surface-950`) holding cards: the
   agent pane and each dock group are `surface-900` cards with a 12px radius, a
   faint border and 8px gaps, as in Claude Code desktop. The header and sidebar

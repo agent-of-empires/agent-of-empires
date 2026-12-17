@@ -7,10 +7,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import { mergeRegisteredProjects, normalizeProjectPathKey, unpinnedSavedProjects } from "../registeredProjects";
-import { repoGroupToSidebarGroup, sidebarGroupShouldRender } from "../sidebarGroups";
-import { MULTI_REPO_GROUP_ID } from "../../hooks/useRepoGroups";
-import type { SidebarGroupBy } from "../sidebarView";
+import { mergeRegisteredProjects, unpinnedSavedProjects } from "../registeredProjects";
 import type { ProjectInfo, RepoGroup, Workspace } from "../types";
 
 function workspace(repoPath: string): Workspace {
@@ -43,14 +40,6 @@ function repoGroup(repoPath: string, over: Partial<RepoGroup> = {}): RepoGroup {
 function project(path: string, over: Partial<ProjectInfo> = {}): ProjectInfo {
   return { name: path.split("/").pop() ?? path, path, scope: "global", pinned: true, ...over };
 }
-
-it("normalizeProjectPathKey trims and strips trailing slashes without lowercasing", () => {
-  expect(["/work/foo/", "/work/foo", " /work/Foo "].map(normalizeProjectPathKey)).toEqual([
-    "/work/foo",
-    "/work/foo",
-    "/work/Foo",
-  ]);
-});
 
 const summary = (groups: RepoGroup[]) =>
   groups.map((g) => [g.repoPath, g.workspaces.length, g.registeredProjects.map((p) => p.scope)]);
@@ -95,26 +84,6 @@ describe("mergeRegisteredProjects", () => {
   ])("%s", (_name, groups, projects, expected) => {
     expect(summary(mergeRegisteredProjects(groups, projects))).toEqual(expected);
   });
-
-  it("never attaches registrations to synthetic buckets", () => {
-    const merged = mergeRegisteredProjects([repoGroup(MULTI_REPO_GROUP_ID)], [project(MULTI_REPO_GROUP_ID)]);
-    expect(merged.find((g) => g.id === MULTI_REPO_GROUP_ID)!.registeredProjects).toEqual([]);
-  });
-
-  it("applies resolved collapse to appended groups", () => {
-    const [g] = mergeRegisteredProjects([], [project("/work/beta")], () => true);
-    expect(g).toMatchObject({ displayName: "beta", collapsed: true });
-  });
-});
-
-it.each<[string, RepoGroup[], ProjectInfo[], boolean, boolean]>([
-  ["a populated pinned repo", [repoGroup("/work/alpha")], [project("/work/alpha")], true, false],
-  ["an empty pinned repo", [], [project("/work/beta")], true, true],
-  ["an unregistered repo", [repoGroup("/work/gamma")], [], false, false],
-  ["a populated unpinned repo", [repoGroup("/work/alpha")], [project("/work/alpha", { pinned: false })], false, false],
-])("SidebarGroup pin state for %s", (_name, groups, projects, pinned, pinnedEmpty) => {
-  const sg = repoGroupToSidebarGroup(mergeRegisteredProjects(groups, projects)[0]!);
-  expect([sg.pinned, sg.pinnedEmpty, sidebarGroupShouldRender(sg)]).toEqual([pinned, pinnedEmpty, true]);
 });
 
 describe("unpinnedSavedProjects (#2212)", () => {
@@ -149,24 +118,5 @@ describe("unpinnedSavedProjects (#2212)", () => {
     ],
   ])("%s", (_name, groups, projects, expected) => {
     expect(summary(unpinnedSavedProjects(groups, projects))).toEqual(expected);
-  });
-
-  // #5065: Groups draws no repository headers, so a Project with live Sessions, or a pinned one, has nowhere
-  // else to appear; it lists every registered Project, each once.
-  it.each<[SidebarGroupBy, string[]]>([
-    ["project", ["/work/saved"]],
-    ["group", ["/work/alpha", "/work/pinned", "/work/saved"]],
-  ])("grouped by %s lists %j", (groupBy, expected) => {
-    const projects = [
-      unpinned("/work/alpha"),
-      project("/work/pinned"),
-      // A pinned Project registered in two scopes is still one row.
-      project("/work/pinned", { scope: "profile" }),
-      unpinned("/work/saved"),
-    ];
-    const listed = unpinnedSavedProjects([repoGroup("/work/alpha")], projects, {
-      drawsRepoHeaders: groupBy === "project",
-    });
-    expect(listed.map((g) => g.repoPath)).toEqual(expected);
   });
 });

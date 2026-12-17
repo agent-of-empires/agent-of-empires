@@ -600,11 +600,6 @@ async function handleRequest(msg) {
     }
 
     case "session/fork": {
-      // FAKE_ACP_FORK_FAIL rejects session/fork as a permanent agent-side failure.
-      if (process.env.FAKE_ACP_FORK_FAIL) {
-        sendError(id, -32000, "fork failed: parent session not found");
-        return;
-      }
       // A fresh `fork-` id proves session/fork, not session/new, minted the session.
       const forkedId = `fake-acp-fork-${randomBytes(4).toString("hex")}`;
       const result = { sessionId: forkedId };

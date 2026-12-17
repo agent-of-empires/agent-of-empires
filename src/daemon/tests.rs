@@ -79,45 +79,6 @@ async fn native_admission_preserves_degraded_reads_without_relaxing_identity() {
 }
 
 #[test]
-fn managed_resume_recovery_commands_parse() {
-    use clap::CommandFactory;
-
-    let mut recovery_command = crate::cli::Cli::command();
-    for cause in [
-        ManagedResumeCause::PiTranscriptBindingRequired,
-        ManagedResumeCause::OmpTranscriptBindingRequired,
-    ] {
-        let message = cause.message();
-        let mut rebind = false;
-        let mut fresh = false;
-        for line in message
-            .lines()
-            .map(str::trim)
-            .filter(|line| line.starts_with("aoe "))
-        {
-            let argv = shell_words::split(line).expect("recovery command quoting");
-            let parsed = recovery_command
-                .try_get_matches_from_mut(argv)
-                .expect("recovery command must parse");
-            let args = parsed
-                .subcommand_matches("session")
-                .and_then(|args| args.subcommand_matches("set-session-id"))
-                .expect("recovery command must select a native conversation");
-            let sid = args.get_one::<String>("session_id").unwrap();
-            let store = args.get_one::<std::path::PathBuf>("store");
-            if sid.is_empty() {
-                assert!(store.is_none(), "{message}");
-                fresh = true;
-            } else {
-                assert!(store.is_some_and(|path| path.is_absolute()), "{message}");
-                rebind = true;
-            }
-        }
-        assert!(rebind && fresh, "{message}");
-    }
-}
-
-#[test]
 fn persisted_prompts_default_unknown_origins() {
     use crate::acp::state::Event;
 

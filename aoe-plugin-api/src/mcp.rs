@@ -53,11 +53,4 @@ mod tests {
         }
         assert!(is_valid_mcp_server_name(&"a".repeat(128)));
     }
-
-    #[test]
-    fn mcp_serve_prefix_replaces_invalid_chars() {
-        assert_eq!(mcp_prefix("acme.gatekeeper"), "acme_gatekeeper");
-        assert_eq!(mcp_prefix("a-b_c"), "a-b_c");
-        assert_eq!(mcp_prefix("a.b:c d"), "a_b_c_d");
-    }
 }

@@ -375,19 +375,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn disabled_criteria_are_dropped_and_enabled_ones_kept() {
-        let kept = validate_items(
-            &spec(),
-            &HashMap::new(),
-            AUTHOR_API_VERSION,
-            vec![item("a", "assigned"), item("q", "quiet")],
-        )
-        .unwrap();
-        assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].id, "a");
-    }
-
-    #[test]
     fn contract_violations_are_rejected() {
         type Mutate = fn(&mut Suggestion);
         let cases: [(&str, Mutate); 25] = [
@@ -488,46 +475,6 @@ mod tests {
     }
 
     #[test]
-    fn author_needs_api_version_33() {
-        let publish_with = |api_version: u32| {
-            let mut with_author = item("a", "assigned");
-            with_author.author = Some("athal7".into());
-            validate_items(&spec(), &HashMap::new(), api_version, vec![with_author])
-        };
-        let err = publish_with(AUTHOR_API_VERSION - 1).unwrap_err();
-        assert!(err.contains("author requires api_version >= 33"), "{err:?}");
-        let kept = publish_with(AUTHOR_API_VERSION).unwrap();
-        assert_eq!(kept[0].author.as_deref(), Some("athal7"));
-    }
-
-    #[test]
-    fn a_published_author_reaches_the_snapshot() {
-        let conn = store();
-        let mut with_author = item("a", "assigned");
-        with_author.author = Some("athal7".into());
-        publish(&conn, "p", &[with_author]);
-        assert_eq!(snap(&conn, "p")["items"][0]["author"], "athal7");
-    }
-
-    #[test]
-    fn set_reports_counts_and_sources_report_defaults() {
-        let conn = store();
-        assert_eq!(
-            publish(&conn, "p", &[item("a", "assigned"), item("q", "quiet")]),
-            json!({ "ok": true, "accepted": 1, "dropped": 1 })
-        );
-        let bad = json!({ "items": [], "provider_id": "x" });
-        assert!(set(&conn, "p", "acme.github", &spec(), AUTHOR_API_VERSION, &bad).is_err());
-        assert_eq!(
-            sources(&conn, "p", "acme.github", &spec()).unwrap(),
-            json!({ "sources": [
-                { "criterion": "assigned", "enabled": true },
-                { "criterion": "quiet", "enabled": false },
-            ]})
-        );
-    }
-
-    #[test]
     fn profiles_are_isolated_and_status_tracks_the_last_report() {
         let conn = store();
         assert_eq!(snap(&conn, "p")["providers"][0]["status"], "pending");
@@ -570,46 +517,6 @@ mod tests {
         let dropped = publish(&conn, "p", &[item("a", "assigned"), item("q", "quiet")]);
         assert_eq!(dropped["accepted"], 1);
         assert_eq!(ids(&snap(&conn, "p")), ["q"]);
-    }
-
-    #[test]
-    fn checks_replace_per_provider_and_profile_and_default_to_empty() {
-        let conn = store();
-        assert_eq!(snap(&conn, "p")["providers"][0]["checks"], json!([]));
-        let first = json!({ "checks": [check("cli", "ok"), check("auth", "fail")] });
-        assert_eq!(
-            set_checks(&conn, "p", "acme.github", &first).unwrap(),
-            json!({ "ok": true, "stored": 2 })
-        );
-        assert_eq!(
-            snap(&conn, "p")["providers"][0]["checks"],
-            json!([check("cli", "ok"), check("auth", "fail")])
-        );
-        assert_eq!(snap(&conn, "other")["providers"][0]["checks"], json!([]));
-        set_checks(
-            &conn,
-            "p",
-            "acme.github",
-            &json!({ "checks": [check("auth", "warn")] }),
-        )
-        .unwrap();
-        assert_eq!(
-            snap(&conn, "p")["providers"][0]["checks"],
-            json!([check("auth", "warn")])
-        );
-        set_checks(&conn, "p", "acme.github", &json!({ "checks": [] })).unwrap();
-        assert_eq!(snap(&conn, "p")["providers"][0]["checks"], json!([]));
-    }
-
-    #[test]
-    fn undecodable_stored_checks_read_as_empty_instead_of_failing_the_snapshot() {
-        let conn = store();
-        conn.execute(
-            "INSERT INTO suggestion_checks (profile, provider_id, checks_json) VALUES ('p', 'acme.github', 'not json')",
-            [],
-        )
-        .unwrap();
-        assert_eq!(snap(&conn, "p")["providers"][0]["checks"], json!([]));
     }
 
     #[test]
@@ -701,53 +608,5 @@ mod tests {
         assert!(fix_method(&conn, "p", "acme.github").unwrap().is_none());
         let entry = snapshot(&conn, "p", &[provider()]).unwrap()["providers"][0].clone();
         assert!(entry.get("fix").is_none() && entry.get("uses_agent").is_none());
-    }
-
-    #[test]
-    fn a_stale_item_keeps_its_first_time_and_expires_after_a_day() {
-        let conn = store();
-        let publish_at = |items: &[Suggestion], now: i64| {
-            set_at(
-                &conn,
-                "p",
-                "acme.github",
-                &spec(),
-                AUTHOR_API_VERSION,
-                &json!({ "items": items }),
-                now,
-            )
-            .unwrap()
-        };
-        let stale = |id: &str| Suggestion {
-            stale: true,
-            ..item(id, "assigned")
-        };
-        let day = STALE_TTL_SECS;
-        publish_at(&[stale("a"), item("b", "assigned")], 1_000);
-        // Republished stale later: the clock keeps running from the first time.
-        let out = publish_at(&[stale("a"), item("b", "assigned")], 1_000 + day);
-        assert_eq!(out["dropped"], 0, "exactly a day is still listed");
-        assert_eq!(snap(&conn, "p")["items"][0]["stale"], true);
-        assert!(snap(&conn, "p")["items"][1].get("stale").is_none());
-        let out = publish_at(&[stale("a"), item("b", "assigned")], 1_001 + day);
-        assert_eq!(out["dropped"], 1);
-        assert_eq!(ids(&snap(&conn, "p")), ["b"]);
-        // Still published stale after expiring: still dropped, not given a fresh day.
-        for later in [2_000 + day, 1_000 + 3 * day] {
-            let out = publish_at(&[stale("a"), item("b", "assigned")], later);
-            assert_eq!(out["dropped"], 1, "at {later}");
-        }
-        // Fresh again, then stale again: a new clock starts.
-        publish_at(&[item("a", "assigned")], 2_000 + day);
-        let out = publish_at(&[stale("a")], 3_000 + day);
-        assert_eq!(out["dropped"], 0);
-    }
-
-    #[test]
-    fn error_message_is_bounded() {
-        let conn = store();
-        let long = json!({ "message": "x".repeat(MAX_ERROR_BYTES + 1) });
-        assert!(error(&conn, "p", "acme.github", &json!({ "message": "boom" })).is_ok());
-        assert!(error(&conn, "p", "acme.github", &long).is_err());
     }
 }

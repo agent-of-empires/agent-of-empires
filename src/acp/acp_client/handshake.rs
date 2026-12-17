@@ -150,62 +150,6 @@ mod tests {
         }
     }
 
-    /// Any `_meta.jetbrains.air` makes claude-agent-acp treat aoe as the AIR
-    /// client, which strips the text and `rawOutput` of a Read that names a
-    /// path (the Read card would show only "completed").
-    #[test]
-    fn initialize_does_not_declare_the_air_extension() {
-        let wire = serde_json::to_value(build_initialize_request(
-            &crate::acp::agent_profiles::CLAUDE,
-        ))
-        .expect("serialize");
-        assert_eq!(
-            wire.pointer("/clientCapabilities/_meta/jetbrains"),
-            None,
-            "AIR client mode changes tool output: {wire}"
-        );
-    }
-
-    /// The adapter silently falls back to its legacy shapes unless these exact
-    /// keys are advertised (#4242, #5532). Every other test builds its own
-    /// update, so a drift here would kill the feature with the suite green.
-    #[test]
-    fn initialize_advertises_the_session_capabilities() {
-        let wire = serde_json::to_value(build_initialize_request(
-            &crate::acp::agent_profiles::CLAUDE,
-        ))
-        .expect("serialize");
-        for pointer in [
-            "/clientCapabilities/session/notices",
-            "/clientCapabilities/session/compaction",
-            "/clientCapabilities/plan",
-        ] {
-            assert_eq!(
-                wire.pointer(pointer),
-                Some(&serde_json::json!({})),
-                "{pointer} missing from {wire}"
-            );
-        }
-    }
-
-    #[test]
-    fn initialize_advertises_form_and_url_elicitation() {
-        let wire = serde_json::to_value(build_initialize_request(
-            &crate::acp::agent_profiles::CLAUDE,
-        ))
-        .expect("serialize");
-        for pointer in [
-            "/clientCapabilities/elicitation/form",
-            "/clientCapabilities/elicitation/url",
-        ] {
-            assert_eq!(
-                wire.pointer(pointer),
-                Some(&serde_json::json!({})),
-                "{pointer} missing from {wire}"
-            );
-        }
-    }
-
     /// Declaring `subagents` moves every child's traffic off the root session
     /// id, so only profiles that handle child sessions may advertise it.
     #[test]

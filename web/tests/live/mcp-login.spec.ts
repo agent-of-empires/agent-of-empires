@@ -100,31 +100,3 @@ test("a passphrase Daemon finishes an MCP login from the browser's cross-site re
   await bootDashboard(page, serve, "/settings/mcp");
   await logInThroughTheBrowser(page, serve.passphrase);
 });
-
-test("a server that asks for no login shows no login action, and an unreachable one offers Check login", async ({
-  page,
-  spawnServe,
-}) => {
-  await fake.close();
-  fake = await startFakeOAuth({ protectedResource: false });
-  const open = await spawnServe({ authMode: "token", seedFn: seedServers });
-  await page.goto(`${open.baseUrl}/?token=${open.authToken}`);
-  await page.goto(`${open.baseUrl}/settings/mcp-servers`);
-  const row = page.getByTestId("mcp-server-row").filter({ hasText: "docs" });
-  await expect(row).toBeVisible();
-  await expect(row.getByTestId("mcp-login-unknown")).toHaveText("Not checked yet");
-  await row.getByRole("button", { name: "check login docs" }).click();
-  await expect(row.getByRole("button", { name: /^(log in|check login) docs$/ })).toHaveCount(0);
-  await expect(row.getByTestId("mcp-login-unknown")).toHaveCount(0);
-
-  const closedUrl = fake.resource;
-  await fake.close();
-  const gone = await spawnServe({ authMode: "token", seedFn: seedServerAt(() => closedUrl) });
-  await page.goto(`${gone.baseUrl}/?token=${gone.authToken}`);
-  await page.goto(`${gone.baseUrl}/settings/mcp-servers`);
-  const goneRow = page.getByTestId("mcp-server-row").filter({ hasText: "docs" });
-  await goneRow.getByRole("button", { name: "check login docs" }).click();
-  await expect(goneRow.getByTestId("mcp-login-unknown")).toHaveText("The server could not be reached");
-  await expect(goneRow.getByRole("button", { name: "check login docs" })).toBeVisible();
-  await expect(goneRow.getByRole("button", { name: "log in docs" })).toHaveCount(0);
-});

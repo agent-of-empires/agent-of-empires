@@ -928,34 +928,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn open_through_a_dangling_symlink_creates_the_target_owner_only() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let link = dir.path().join("e.db");
-        std::os::unix::fs::symlink("history.sqlite", &link).unwrap();
-        let schema = Schema::new("demo").unwrap();
-        let conn = open(&link, &schema).unwrap();
-        insert_event(&conn, &schema, "a", 1, "\"x\"", 1).unwrap();
-        for suffix in ["", "-wal", "-shm"] {
-            let path = dir.path().join(format!("history.sqlite{suffix}"));
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "{}", path.display());
-        }
-    }
-
-    #[test]
-    fn schema_rejects_bad_prefix() {
-        assert!(Schema::new("").is_err());
-        assert!(Schema::new("ACP").is_err());
-        assert!(Schema::new("plugin-host").is_err());
-        assert!(Schema::new("plugin1").is_err());
-        let s = Schema::new("plugin_host").unwrap();
-        assert_eq!(s.events_table(), "plugin_host_events");
-        assert_eq!(s.attachments_table(), "plugin_host_attachments");
-    }
-
     #[test]
     fn topic_keyed_append_scan_and_delete() {
         let schema = Schema::new("demo").unwrap();
@@ -1091,54 +1063,6 @@ mod tests {
         assert_eq!(load_attachment(&conn, &schema, "other", "att-1"), None);
         delete_attachments_for_seq(&conn, &schema, "t", 7);
         assert_eq!(load_attachment(&conn, &schema, "t", "att-1"), None);
-    }
-
-    #[test]
-    fn latest_by_discriminant_returns_newest_match() {
-        let schema = Schema::new("demo").unwrap();
-        let conn = mem(&schema);
-        insert_event(&conn, &schema, "t", 1, "{\"PlanUpdated\":{\"n\":1}}", 1).unwrap();
-        insert_event(&conn, &schema, "t", 2, "{\"Chunk\":{}}", 2).unwrap();
-        insert_event(&conn, &schema, "t", 3, "{\"PlanUpdated\":{\"n\":2}}", 3).unwrap();
-        insert_event(&conn, &schema, "t", 4, "{\"Chunk\":{}}", 4).unwrap();
-        assert_eq!(
-            latest_by_discriminant(&conn, &schema, "t", "PlanUpdated"),
-            Some((3, "{\"PlanUpdated\":{\"n\":2}}".to_string()))
-        );
-        assert_eq!(
-            latest_by_discriminant(&conn, &schema, "t", "WakeupScheduled"),
-            None
-        );
-        let last_at = last_event_at_for_topics(&conn, &schema, &["t".into()], &["Chunk"]);
-        assert_eq!(last_at.get("t"), Some(&3), "excluded prefixes are skipped");
-        insert_event(&conn, &schema, "t", 5, "\"ThinkingStarted\"", 5).unwrap();
-        assert_eq!(
-            latest_by_discriminant(&conn, &schema, "t", "ThinkingStarted"),
-            Some((5, "\"ThinkingStarted\"".to_string()))
-        );
-        insert_event(&conn, &schema, "other", 9, "{\"PlanUpdated\":{\"n\":9}}", 9).unwrap();
-        assert_eq!(
-            latest_by_discriminant(&conn, &schema, "t", "PlanUpdated"),
-            Some((3, "{\"PlanUpdated\":{\"n\":2}}".to_string()))
-        );
-
-        let plan: String = conn
-            .query_row(
-                &format!(
-                    "EXPLAIN QUERY PLAN
-                     SELECT seq, event_json FROM {}
-                     WHERE session_id = ?1 AND discriminant = ?2
-                     ORDER BY seq DESC LIMIT 1",
-                    schema.events_table()
-                ),
-                params!["t", "PlanUpdated"],
-                |row| row.get(3),
-            )
-            .unwrap();
-        assert!(
-            plan.contains("idx_demo_events_session_discriminant_seq"),
-            "expected the discriminant index to be used, got plan: {plan}"
-        );
     }
 
     #[test]

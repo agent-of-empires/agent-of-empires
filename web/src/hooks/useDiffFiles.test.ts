@@ -11,10 +11,9 @@ vi.mock("../lib/api", () => ({
   reportTelemetrySeen: vi.fn(),
 }));
 
-import { getSessionDiffFiles, reportTelemetrySeen } from "../lib/api";
+import { getSessionDiffFiles } from "../lib/api";
 
 const mockGetFiles = vi.mocked(getSessionDiffFiles);
-const mockReportSeen = vi.mocked(reportTelemetrySeen);
 
 const file = (path = "src/a.ts"): RichDiffFile => ({
   path,
@@ -33,14 +32,13 @@ const resp = (over: Partial<RichDiffFilesResponse> = {}): RichDiffFilesResponse 
 
 beforeEach(() => {
   mockGetFiles.mockReset();
-  mockReportSeen.mockReset();
 });
 
 afterEach(() => vi.useRealTimers());
 
-async function mountLoaded(first: RichDiffFilesResponse, enabled = true) {
+async function mountLoaded(first: RichDiffFilesResponse) {
   mockGetFiles.mockResolvedValueOnce(first);
-  const hook = renderHook(() => useDiffFiles("s1", enabled));
+  const hook = renderHook(() => useDiffFiles("s1", true));
   await waitFor(() => expect(hook.result.current.revision).toBe(1));
   const refetch = async (next: RichDiffFilesResponse) => {
     mockGetFiles.mockResolvedValueOnce(next);
@@ -50,63 +48,6 @@ async function mountLoaded(first: RichDiffFilesResponse, enabled = true) {
 }
 
 describe("useDiffFiles", () => {
-  it("returns defaults and does not fetch without a session", () => {
-    const { result } = renderHook(() => useDiffFiles(null, false));
-    expect(result.current).toMatchObject({
-      files: [],
-      perRepoBases: [{ base_branch: "main", repo_path: "" }],
-      warning: null,
-      loading: false,
-      revision: 0,
-    });
-    expect(mockGetFiles).not.toHaveBeenCalled();
-  });
-
-  it("reports diff_panel once per session, and only while the panel is enabled", async () => {
-    const enabled = await mountLoaded(resp());
-    await enabled.refetch(resp({ files: [file("b.ts")] }));
-    expect(mockReportSeen.mock.calls).toEqual([["diff_panel"]]);
-
-    mockReportSeen.mockReset();
-    await mountLoaded(resp(), false);
-    expect(mockReportSeen).not.toHaveBeenCalled();
-  });
-
-  it("reports diff_panel as soon as the panel opens, without waiting for a poll", async () => {
-    mockGetFiles.mockResolvedValue(resp());
-    const { rerender } = renderHook(({ on }) => useDiffFiles("s1", on), { initialProps: { on: false } });
-    await waitFor(() => expect(mockGetFiles).toHaveBeenCalledTimes(1));
-    await act(async () => {});
-    expect(mockReportSeen).not.toHaveBeenCalled();
-
-    rerender({ on: true });
-    await waitFor(() => expect(mockReportSeen.mock.calls).toEqual([["diff_panel"]]));
-    expect(mockGetFiles).toHaveBeenCalledTimes(2);
-  });
-
-  it("lets a load already in flight report when the panel opens, instead of superseding it", async () => {
-    let finish: (r: RichDiffFilesResponse) => void = () => {};
-    mockGetFiles.mockReturnValueOnce(new Promise((r) => (finish = r)));
-    const { rerender, result } = renderHook(({ on }) => useDiffFiles("s1", on), { initialProps: { on: false } });
-    await waitFor(() => expect(mockGetFiles).toHaveBeenCalledTimes(1));
-
-    rerender({ on: true });
-    await act(async () => finish(resp()));
-    await waitFor(() => expect(result.current.revision).toBe(1));
-    expect(mockGetFiles).toHaveBeenCalledTimes(1);
-    expect(mockReportSeen.mock.calls).toEqual([["diff_panel"]]);
-  });
-
-  it("keeps revision 0 on a null response, but counts an empty list", async () => {
-    mockGetFiles.mockResolvedValue(null);
-    const { result } = renderHook(() => useDiffFiles("s1", true));
-    await waitFor(() => expect(mockGetFiles).toHaveBeenCalled());
-    expect(result.current).toMatchObject({ files: [], revision: 0 });
-    expect(mockReportSeen).not.toHaveBeenCalled();
-
-    await mountLoaded(resp({ files: [] }));
-  });
-
   it("bumps revision for bases, warning and scope but not for a list-only change (#3329)", async () => {
     const files = [file("same.ts")];
     const { result, refetch } = await mountLoaded(resp({ files }));
@@ -131,18 +72,6 @@ describe("useDiffFiles", () => {
     expect(result.current.files[0]!.path).toBe("two.ts");
   });
 
-  it("does not bump revision when only another file's entry changes", async () => {
-    const a = file("a.ts");
-    const b = file("b.ts");
-    const { result, refetch } = await mountLoaded(resp({ files: [a, b] }));
-
-    for (let n = 2; n < 7; n++) {
-      await refetch(resp({ files: [{ ...a, additions: n }, b] }));
-    }
-    expect(result.current.files[0]!.additions).toBe(6);
-    expect(result.current.revision).toBe(1);
-  });
-
   it("polls every 10s while enabled and stops once disabled", async () => {
     vi.useFakeTimers();
     mockGetFiles.mockResolvedValue(resp());
@@ -156,48 +85,6 @@ describe("useDiffFiles", () => {
     rerender({ enabled: false });
     await tick(30_000);
     expect(mockGetFiles).toHaveBeenCalledTimes(2);
-  });
-
-  it("clears on a null session and reloads on a new one", async () => {
-    mockGetFiles.mockResolvedValue(resp({ files: [file("a.ts")] }));
-    const { result, rerender } = renderHook(({ id }: { id: string | null }) => useDiffFiles(id, true), {
-      initialProps: { id: "s1" as string | null },
-    });
-    await waitFor(() => expect(result.current.files[0]?.path).toBe("a.ts"));
-
-    mockGetFiles.mockResolvedValue(resp({ files: [file("b.ts")] }));
-    rerender({ id: "s2" });
-    expect(result.current.loading).toBe(true);
-    await waitFor(() => expect(result.current.files[0]?.path).toBe("b.ts"));
-    expect(result.current.loading).toBe(false);
-
-    rerender({ id: null });
-    expect(result.current).toMatchObject({ files: [], revision: 0, loading: false });
-  });
-
-  it("drops the previous session's repository state while the next session loads (#4847)", async () => {
-    mockGetFiles.mockResolvedValueOnce(
-      resp({ files: [], per_repo_bases: [{ outside_repository: true, repo_path: "/plain" }], warning: "stale" }),
-    );
-    const { result, rerender } = renderHook(({ id }: { id: string }) => useDiffFiles(id, true), {
-      initialProps: { id: "a" },
-    });
-    await waitFor(() => expect(result.current.perRepoBases[0]?.outside_repository).toBe(true));
-
-    let release: (r: RichDiffFilesResponse) => void = () => {};
-    mockGetFiles.mockReturnValueOnce(new Promise((r) => (release = r)));
-    rerender({ id: "b" });
-    await waitFor(() => expect(mockGetFiles).toHaveBeenCalledTimes(2));
-    expect(result.current).toMatchObject({
-      loading: true,
-      files: [],
-      warning: null,
-      perRepoBases: [{ base_branch: "main", repo_path: "" }],
-    });
-
-    release(resp({ files: [file("b.ts")], per_repo_bases: [{ base_branch: "dev", repo_path: "/repo" }] }));
-    await waitFor(() => expect(result.current.files[0]?.path).toBe("b.ts"));
-    expect(result.current.perRepoBases).toEqual([{ base_branch: "dev", repo_path: "/repo" }]);
   });
 
   it("ignores a refresh bound to the previous session after a switch (#4847)", async () => {

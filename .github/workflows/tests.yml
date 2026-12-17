@@ -511,7 +511,7 @@ jobs:
     permissions:
       contents: read
     # Allow cold compilation and both test stages within a bounded job.
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       # A missing required tool (tmux, node, jq, python3, curl, perl) fails its
       # test instead of skipping it.

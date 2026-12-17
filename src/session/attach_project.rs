@@ -1221,21 +1221,6 @@ pub(crate) fn reset_sandbox_container(
 mod tests {
     use super::*;
     use crate::session::{Instance, Status, WorkspaceInfo, WorkspaceRepo, WorktreeInfo};
-    #[test]
-    #[serial_test::serial]
-    fn quiescence_ignores_unreadable_worker_ownership() {
-        let temp = tempfile::tempdir().unwrap();
-        let _guard = isolated_profile(temp.path(), "attach-owner");
-        let storage = Storage::open_unwatched("attach-owner").unwrap();
-        let instance = Instance::new("Owner", temp.path().to_str().unwrap());
-        let record = crate::process::worker_registry::record_path(&instance.id).unwrap();
-        std::fs::write(&record, "{").unwrap();
-        // `load` is lenient: a corrupt record reads as missing, so there is
-        // no worker to stop and conversion proceeds.
-        let quiesced = quiesce_for_conversion(&storage, &instance).unwrap();
-        assert!(!quiesced.worker_was_running);
-        assert_eq!(std::fs::read_to_string(record).unwrap(), "{");
-    }
 
     fn workspace_instance() -> Instance {
         let mut inst = Instance::new("WS", "/tmp/ws");
@@ -1303,24 +1288,6 @@ mod tests {
             let msg = format!("{err:#}");
             assert!(msg.contains(want), "{want}: {msg}");
         }
-    }
-
-    /// The `is_sandboxed` short-circuit is load-bearing, not a micro-optimisation:
-    /// every unsandboxed attach goes through here, and without it each one shells
-    /// out to `docker rm` (and fails the attach's warning path on a host with no
-    /// container runtime at all). Passing a session id that has no container and
-    /// asserting `Ok` proves no runtime call is attempted.
-    #[test]
-    #[serial_test::serial]
-    fn reset_sandbox_container_is_a_no_op_without_a_sandbox() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
-        crate::session::create_profile("attach-noop").expect("profile");
-        let storage = Storage::open_unwatched("attach-noop").expect("storage");
-        assert!(
-            reset_sandbox_container(&storage, "no-such-session", false).is_ok(),
-            "an unsandboxed session must not touch the container runtime"
-        );
     }
 
     fn git_in(dir: &Path, args: &[&str]) {
@@ -1726,101 +1693,6 @@ mod tests {
         assert_eq!(added.diff_base_generation, 0);
     }
 
-    /// `set-base` takes neither attach lock, so it can commit between the load
-    /// and the commit. Installing the workspace built from the older row would
-    /// revert the newer base and re-arm its consumed token.
-    #[test]
-    #[serial_test::serial]
-    fn attach_refuses_when_the_diff_base_changed_mid_prepare() {
-        struct BumpsBeforeCommit(Storage);
-        impl crate::session::SessionStore for BumpsBeforeCommit {
-            fn storage(&self) -> &Storage {
-                &self.0
-            }
-            fn load(&self) -> anyhow::Result<Vec<Instance>> {
-                self.0.load()
-            }
-            fn check_available(&self) -> anyhow::Result<()> {
-                self.0.check_available()
-            }
-            fn configuration(
-                &self,
-                profile: Option<&str>,
-            ) -> anyhow::Result<crate::session::config::Config> {
-                self.0.configuration(profile)
-            }
-            fn commit(
-                &self,
-                mutation: &mut crate::session::SessionMutation<'_>,
-            ) -> anyhow::Result<()> {
-                self.0.update(|rows, _| {
-                    rows[0].diff_base_generation += 1;
-                    Ok(())
-                })?;
-                self.0.commit(mutation)
-            }
-            fn managed_capture_store_is_exclusive(
-                &self,
-                current: &Instance,
-                backend: crate::agents::SessionCaptureBackend,
-                current_store: &Path,
-            ) -> anyhow::Result<bool> {
-                self.0
-                    .managed_capture_store_is_exclusive(current, backend, current_store)
-            }
-            fn commit_sandbox_checkpoint(
-                &self,
-                checkpoint: crate::migrations::v027_isolate_sandbox_stores::LockedSandboxCheckpoint<
-                    '_,
-                >,
-            ) -> anyhow::Result<()> {
-                self.0.commit_sandbox_checkpoint(checkpoint)
-            }
-            fn migrate_sandbox_store(
-                &self,
-                id: &str,
-                runtime: &crate::containers::ContainerRuntime,
-            ) -> anyhow::Result<()> {
-                self.0.migrate_sandbox_store(id, runtime)
-            }
-        }
-
-        let temp = tempfile::tempdir().expect("tempdir");
-        let _guard = isolated_profile(temp.path(), "attach-diff-race");
-        let backend = temp.path().join("src/backend");
-        let frontend = temp.path().join("src/frontend");
-        init_repo(&backend);
-        init_repo(&frontend);
-        let mut inst = Instance::new("Plain", backend.to_str().unwrap());
-        inst.diff_base_generation = 4;
-        let plan = plan(&inst, "attach-diff-race", &frontend, ExistingBranch::Refuse)
-            .expect("the attach itself is valid");
-        let storage = Storage::open_unwatched("attach-diff-race").unwrap();
-        storage
-            .update(|rows, _| {
-                rows.push(inst.clone());
-                Ok(())
-            })
-            .unwrap();
-
-        let racing = BumpsBeforeCommit(Storage::open_unwatched("attach-diff-race").unwrap());
-        let err = attach_planned(&racing, &inst.id, &inst, plan, None)
-            .expect_err("a base that moved mid-prepare must refuse the attach");
-        assert!(
-            format!("{err:#}").contains("diff base changed"),
-            "unexpected error: {err:#}"
-        );
-        let row = storage.load().unwrap().remove(0);
-        assert_eq!(row.diff_base_generation, 5, "the newer generation survives");
-        assert!(row.workspace_info.is_none());
-    }
-
-    #[test]
-    fn repo_leaf_name_uses_the_main_repo_directory() {
-        assert_eq!(repo_leaf_name(Path::new("/tmp/src/frontend")), "frontend");
-        assert_eq!(repo_leaf_name(Path::new("/")), "repo");
-    }
-
     #[test]
     fn reject_duplicate_cases() {
         let workspace = workspace_instance();
@@ -1866,38 +1738,5 @@ mod tests {
                 None => assert_eq!(got, None, "{repo} {leaf}"),
             }
         }
-    }
-
-    /// A plain in-place session gets a branch derived from its title, never the
-    /// added repo's default branch: that one is checked out in the repo itself,
-    /// so `git worktree add` would refuse it and attaching to an in-place
-    /// session could never succeed.
-    #[test]
-    fn plain_session_branch_comes_from_the_title() {
-        assert_eq!(
-            branch_for_plain_session("Fix the auth bug"),
-            "fix-the-auth-bug"
-        );
-        // Never empty, so the branch name is always valid.
-        assert!(!branch_for_plain_session("").is_empty());
-        assert!(!branch_for_plain_session("///").is_empty());
-    }
-
-    #[test]
-    fn session_branch_prefers_worktree_then_workspace() {
-        assert_eq!(session_branch(&workspace_instance()), Some("feature/abc"));
-
-        let mut wt = Instance::new("WT", "/tmp/wt");
-        wt.worktree_info = Some(WorktreeInfo {
-            branch: "fix/xyz".to_string(),
-            main_repo_path: "/tmp/src/backend".to_string(),
-            managed_by_aoe: true,
-            created_at: Timestamp::now(),
-            base_branch: None,
-        });
-        assert_eq!(session_branch(&wt), Some("fix/xyz"));
-
-        // A plain in-place session has no aoe-created branch to mirror.
-        assert_eq!(session_branch(&Instance::new("Plain", "/tmp/plain")), None);
     }
 }

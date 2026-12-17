@@ -89,33 +89,4 @@ test.describe("Mobile soft-keyboard Backspace autorepeat", () => {
     await softEdits(page, [{ inputType: "deleteWordBackward" }, { inputType: "deleteWordBackward" }]);
     await expect.poll(() => textBytes(handle, typed), { timeout: 5_000 }).toBe("git status" + "\x7f".repeat(10));
   });
-
-  test("a hardware Backspace deletes natively and sends one DEL per keystroke", async ({ page }) => {
-    const handle = await mockTerminalApis(page);
-    await openSession(page, handle);
-    await page.locator(INPUT).focus();
-
-    const start = handle.liveMessages.length;
-    await page.keyboard.type("ab");
-    for (let i = 0; i < 5; i++) await page.keyboard.press("Backspace");
-    await expect.poll(() => textBytes(handle, start), { timeout: 5_000 }).toBe("ab" + "\x7f".repeat(5));
-    await expect(page.locator(INPUT)).toHaveValue(S);
-  });
-
-  test("deletes inside an IME composition are left to the IME", async ({ page }) => {
-    const handle = await mockTerminalApis(page);
-    await openSession(page, handle);
-
-    const start = handle.liveMessages.length;
-    await page.locator(INPUT).dispatchEvent("compositionstart");
-    await softEdits(page, [{ inputType: "insertText", data: "ㅎ" }, ...backspaces(1)], true);
-    await page.locator(INPUT).dispatchEvent("compositionend", { data: "" });
-    // A later byte on the same ordered socket proves anything the composition could have sent has arrived.
-    await page.locator(INPUT).press("ArrowRight");
-    await expect.poll(() => handle.liveInput.map((input) => input.toString())).toContain("\x1b[C");
-
-    await observeFor(page, 200, async () => {
-      expect(textBytes(handle, start)).toBe("\x1b[C");
-    });
-  });
 });

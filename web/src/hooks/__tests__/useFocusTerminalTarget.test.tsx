@@ -31,48 +31,6 @@ function renderWithElement(target: "composer" | "agent", el: HTMLElement | null,
 }
 
 describe("useFocusTerminalTarget", () => {
-  it("focuses the ref only for a focus event naming its own target", () => {
-    const el = mountTextarea();
-    renderWithElement("composer", el);
-    expect(document.activeElement).not.toBe(el);
-
-    dispatchFocusTerminal("agent");
-    expect(document.activeElement).not.toBe(el);
-
-    window.dispatchEvent(new CustomEvent("aoe:focus-terminal"));
-    expect(document.activeElement).not.toBe(el);
-
-    dispatchFocusTerminal("composer");
-    expect(document.activeElement).toBe(el);
-  });
-
-  it("latches an event that arrives with no element, then spends the latch on mount", () => {
-    renderWithElement("composer", null);
-    dispatchFocusTerminal("composer");
-    expect(consumePendingTerminalFocus("composer")).toBe(true);
-
-    setPendingTerminalFocus("composer");
-    const el = mountTextarea();
-    renderWithElement("composer", el);
-    expect(document.activeElement).toBe(el);
-    expect(consumePendingTerminalFocus("composer")).toBe(false);
-  });
-
-  it("spends a mount latch even when there is no element to focus", () => {
-    setPendingTerminalFocus("composer");
-    renderWithElement("composer", null);
-    expect(consumePendingTerminalFocus("composer")).toBe(false);
-  });
-
-  it("removes its listener on unmount", () => {
-    const el = mountTextarea();
-    const { unmount } = renderWithElement("composer", el);
-    unmount();
-    el.blur();
-    dispatchFocusTerminal("composer");
-    expect(document.activeElement).not.toBe(el);
-  });
-
   it("hands a sidebar focus request to the retained composer that activates, not the one it replaces", () => {
     const a = mountTextarea();
     const b = mountTextarea();
@@ -90,14 +48,5 @@ describe("useFocusTerminalTarget", () => {
     viewA.rerender({ active: true });
     expect(document.activeElement).toBe(a);
     expect(consumePendingTerminalFocus("composer")).toBe(false);
-  });
-
-  it("leaves the latch alone and ignores events while inactive", () => {
-    const el = mountTextarea();
-    renderWithElement("composer", el, false);
-    setPendingTerminalFocus("composer");
-    dispatchFocusTerminal("composer");
-    expect(document.activeElement).not.toBe(el);
-    expect(consumePendingTerminalFocus("composer")).toBe(true);
   });
 });

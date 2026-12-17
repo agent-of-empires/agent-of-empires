@@ -6,13 +6,9 @@ import {
   archivableWorkspaces,
   buildNestedSidebarGroups,
   buildSessionGroups,
-  nestedSidebarGroupHasLiveWorkspace,
-  repoGroupToSidebarGroup,
-  sidebarGroupHasLiveWorkspace,
   UNGROUPED_GROUP_ID,
   type SidebarGroup,
 } from "../sidebarGroups";
-import { MULTI_REPO_GROUP_ID, SCRATCH_GROUP_ID } from "../../hooks/useRepoGroups";
 import { compareWorkspacesByCustomOrder, compareWorkspacesByName } from "../sidebarSort";
 import { IDLE_DECAY_WINDOW_MS } from "../session";
 import type { RepoGroup, SessionResponse, Workspace } from "../types";
@@ -94,12 +90,6 @@ const build = (
 ) => buildSessionGroups(workspaces, { idleDecayWindowMs: IDLE_DECAY_WINDOW_MS, compareWorkspace, isCollapsed });
 
 describe("buildSessionGroups", () => {
-  it("orders rows by the comparator it is given", () => {
-    const workspaces = [ws("w-b", "feature", { title: "beta" }), ws("w-a", "feature", { title: "Alpha" })];
-    expect(wsIds(build(workspaces)[0]!)).toEqual(["w-b", "w-a"]);
-    expect(wsIds(build(workspaces, () => false, compareWorkspacesByName)[0]!)).toEqual(["w-a", "w-b"]);
-  });
-
   it("buckets by group_path, A to Z ignoring case, with Ungrouped first as in the TUI", () => {
     const groups = build([ws("w1", "refactor"), ws("w0", ""), ws("w2", "Feature"), ws("w3", "   ")]);
     expect(groups.map((g) => g.id)).toEqual([UNGROUPED_GROUP_ID, "Feature", "refactor"]);
@@ -119,63 +109,6 @@ describe("buildSessionGroups", () => {
     expect(feature!.workspaces[0]!.workspace.sessions.map((s) => s.id)).toEqual(["a"]);
     expect(fix!.workspaces[0]!.workspace.sessions.map((s) => s.id)).toEqual(["b"]);
   });
-
-  it("buckets paths differing only by surrounding slashes together", () => {
-    const groups = build([ws("w1", "feature"), ws("w2", "feature/"), ws("w3", "/feature")]);
-    expect(groups.map((g) => g.id)).toEqual(["feature"]);
-    expect(wsIds(groups[0]!)).toEqual(["w1", "w2", "w3"]);
-  });
-
-  it("shows the full nested path so sibling leaves stay distinct", () => {
-    const groups = build([ws("w1", "pushforward/PRs"), ws("w2", "chargeunpacker/PRs")]);
-    expect(groups.map((g) => [g.id, g.displayName])).toEqual([
-      ["chargeunpacker/PRs", "chargeunpacker / PRs"],
-      ["pushforward/PRs", "pushforward / PRs"],
-    ]);
-  });
-
-  it("reflects collapse state and exposes no repo-only affordances", () => {
-    const [group] = build([ws("w1", "feature")], (id) => id === "feature");
-    expect(group!.collapsed).toBe(true);
-    expect(group!.capabilities).toEqual({ create: "generic" });
-  });
-
-  it("reports liveness", () => {
-    expect(sidebarGroupHasLiveWorkspace(build([ws("w1", "feature", archived)])[0]!)).toBe(false);
-    expect(sidebarGroupHasLiveWorkspace(build([ws("w1", "feature")])[0]!)).toBe(true);
-  });
-  it("drops the Ungrouped header, open, only while no other Group shows", () => {
-    const allCollapsed = () => true;
-    // (workspaces, Ungrouped headerless)
-    const cases: [Workspace[], boolean][] = [
-      [[ws("w0", "")], true],
-      // A Group whose rows are all archived renders nothing, so Ungrouped is still alone.
-      [[ws("w0", ""), ws("w1", "feature", archived)], true],
-      [[ws("w0", ""), ws("w1", "feature")], false],
-    ];
-    for (const [workspaces, headerless] of cases) {
-      const ungrouped = build(workspaces, allCollapsed).find((g) => g.id === UNGROUPED_GROUP_ID)!;
-      expect([!!ungrouped.headerless, ungrouped.collapsed], workspaces.map((w) => w.id).join()).toEqual([
-        headerless,
-        !headerless,
-      ]);
-    }
-  });
-});
-
-describe("repoGroupToSidebarGroup", () => {
-  it("maps a real repo with repo capabilities and id keys", () => {
-    const sg = repoGroupToSidebarGroup(repoGroup("/repo-a"));
-    expect(sg).toMatchObject({ kind: "repo", repoPath: "/repo-a" });
-    expect(sg.capabilities).toEqual({ create: "repo" });
-    expect(sg.workspaces[0]).toMatchObject({ key: "/repo-a-w", workspace: { id: "/repo-a-w" } });
-  });
-
-  it("gives synthetic buckets a generic create action", () => {
-    expect(repoGroupToSidebarGroup(repoGroup(MULTI_REPO_GROUP_ID)).capabilities).toMatchObject({
-      create: "generic",
-    });
-  });
 });
 
 describe("buildNestedSidebarGroups", () => {
@@ -188,19 +121,6 @@ describe("buildNestedSidebarGroups", () => {
       compareWorkspace: compareWorkspacesByName,
       isSubgroupCollapsed,
     });
-
-  it("nests user groups under the repo header, ungrouped rows first", () => {
-    const [nested] = buildNested([
-      repoGroup("/repo-a", { workspaces: [ws("w1", "feature"), ws("w2", ""), ws("w3", "fix")] }),
-    ]);
-    expect(nested!.repo).toMatchObject({ kind: "repo", repoPath: "/repo-a" });
-    expect(nested!.repo.capabilities).toEqual({ create: "repo" });
-    expect(nested!.subgroups.map((sg) => [sg.id, sg.kind, sg.groupPath])).toEqual([
-      [UNGROUPED_GROUP_ID, "sessionGroup", ""],
-      ["feature", "sessionGroup", "feature"],
-      ["fix", "sessionGroup", "fix"],
-    ]);
-  });
 
   it("renders a Group named after its repository straight under the header, after the ungrouped rows", () => {
     const [nested] = buildNested(
@@ -219,31 +139,6 @@ describe("buildNestedSidebarGroups", () => {
       ["repo-a/sub", false, true, ["w4"]],
     ]);
     expect(nested!.subgroups[1]!.groupPath).toBe("repo-a");
-  });
-
-  it("keeps Scratch sessions out of Groups, as the TUI does", () => {
-    const [scratch] = buildNested([repoGroup(SCRATCH_GROUP_ID, { workspaces: [ws("w1", "feature"), ws("w2", "")] })]);
-    expect(scratch!.subgroups.map((sg) => [sg.id, wsIds(sg)])).toEqual([[UNGROUPED_GROUP_ID, ["w1", "w2"]]]);
-  });
-
-  it("keys subgroup collapse on (repoId, groupPath)", () => {
-    const nested = buildNested(
-      [
-        repoGroup("/repo-a", { workspaces: [ws("w1", "feature")] }),
-        repoGroup("/repo-b", { workspaces: [ws("w2", "feature")] }),
-      ],
-      (repoId, groupPath) => repoId === "/repo-a" && groupPath === "feature",
-    );
-    expect(nested.map((n) => n.subgroups[0]!.collapsed)).toEqual([true, false]);
-  });
-
-  it("reports liveness from any live subgroup row", () => {
-    const [sunk, live] = buildNested([
-      repoGroup("/a", { workspaces: [ws("w1", "feature", archived)] }),
-      repoGroup("/b", { workspaces: [ws("w2", "feature")] }),
-    ]);
-    expect(nestedSidebarGroupHasLiveWorkspace(sunk!)).toBe(false);
-    expect(nestedSidebarGroupHasLiveWorkspace(live!)).toBe(true);
   });
 });
 

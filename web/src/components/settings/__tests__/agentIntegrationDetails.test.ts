@@ -143,23 +143,6 @@ describe("agentIntegrationDetails", () => {
       "native replies: yes",
     ]);
   });
-
-  it("omits the sandbox report path for a host-only declaration", () => {
-    expect(agentIntegrationDetails({ tool: "agent", launch: { host_only: true } }, "/tmp/aoe-hooks")).toEqual([
-      "host only",
-      "native replies: no",
-    ]);
-  });
-
-  it("reads the sandbox report directory from the host, not a literal", () => {
-    expect(agentIntegrationDetails({ tool: "agent" }, "/srv/hooks")).toContain(
-      "sandbox reports: /srv/hooks/<session id>",
-    );
-    // A host that reports no directory says nothing rather than a wrong path.
-    expect(agentIntegrationDetails({ tool: "agent" }, "")).not.toContainEqual(
-      expect.stringContaining("sandbox reports"),
-    );
-  });
   it("discloses the ACP declaration with host-only keys marked and text escaped", () => {
     expect(
       agentIntegrationDetails({

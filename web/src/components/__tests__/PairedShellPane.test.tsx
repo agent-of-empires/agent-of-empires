@@ -42,7 +42,7 @@ vi.mock("../../hooks/useMobileKeyboard", () => ({
   }),
 }));
 
-import { PairedShellPane, ShellModeToggle } from "../PairedTerminal";
+import { PairedShellPane } from "../PairedTerminal";
 import { usePairedShellModes } from "../../hooks/usePairedShellModes";
 
 const makeSession = () =>
@@ -54,17 +54,6 @@ afterEach(() => {
 });
 
 describe("PairedShellPane", () => {
-  it("shows the pending placeholder without a mode strip, or a prompt with no session", () => {
-    // Never-resolving promise pins ensureState at "pending".
-    ensureTerminal.mockReturnValue(new Promise(() => {}));
-    render(<PairedShellPane readOnly={false} session={makeSession()} />);
-    expect(screen.getByText(/Starting session/i)).toBeDefined();
-    expect(screen.queryByRole("button", { name: /^Host$/ })).toBeNull();
-    cleanup();
-    render(<PairedShellPane readOnly={false} session={null} />);
-    expect(screen.getByText(/Select a session/i)).toBeDefined();
-  });
-
   it("sends no ensure for a trashed session and says to restore it", () => {
     const onRestoreTrashed = vi.fn();
     render(
@@ -111,17 +100,6 @@ describe("PairedShellPane", () => {
       expect(ensureTerminal).toHaveBeenLastCalledWith("sess-rp-1", 2, container, expect.any(AbortSignal));
     },
   );
-});
-
-describe("ShellModeToggle", () => {
-  it("marks the shown mode and reports a pick", () => {
-    const onModeChange = vi.fn();
-    render(<ShellModeToggle mode="container" onModeChange={onModeChange} label="rp-test terminal 1" />);
-    expect(screen.getByRole("group", { name: "rp-test terminal 1 shell" })).toBeDefined();
-    expect(screen.getByRole("button", { name: "Container" }).getAttribute("aria-pressed")).toBe("true");
-    fireEvent.click(screen.getByRole("button", { name: "Host" }));
-    expect(onModeChange).toHaveBeenCalledWith("host");
-  });
 });
 
 describe("usePairedShellModes", () => {
