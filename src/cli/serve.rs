@@ -278,6 +278,24 @@ enum LaunchMode {
 }
 
 impl ServeArgs {
+    /// Move the daemon child's env passphrase into `self` and unset it, so
+    /// processes the daemon spawns do not inherit it. Call before threads start.
+    pub fn take_daemon_child_passphrase(&mut self) {
+        if self.daemon_child
+            && self.adopt_env_passphrase(std::env::var("AOE_SERVE_PASSPHRASE").ok())
+        {
+            // SAFETY: no runtime or background work has started.
+            unsafe { std::env::remove_var("AOE_SERVE_PASSPHRASE") };
+        }
+    }
+
+    fn adopt_env_passphrase(&mut self, env: Option<String>) -> bool {
+        if self.passphrase.is_none() {
+            self.passphrase = env.clone();
+        }
+        env.is_some()
+    }
+
     /// Consume CLI-only secret inputs before any daemon lock is taken.
     pub fn take_cli_secrets(&mut self) -> Result<()> {
         if self.passphrase_stdin && std::io::stdin().is_terminal() {
@@ -2820,6 +2838,26 @@ pub fn cached_serve_mode_label() -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn daemon_child_adopts_env_passphrase_unless_argv_has_one() {
+        use clap::Parser;
+        let parse = |argv: &[&str]| {
+            let mut full = vec!["aoe", "serve", "--daemon-child"];
+            full.extend_from_slice(argv);
+            match crate::cli::Cli::try_parse_from(full).unwrap().command {
+                Some(crate::cli::Commands::Serve(args)) => args,
+                other => panic!("not serve: {other:?}"),
+            }
+        };
+        let mut from_env = parse(&[]);
+        assert!(from_env.adopt_env_passphrase(Some("env".into())));
+        assert_eq!(from_env.passphrase.as_deref(), Some("env"));
+        let mut from_argv = parse(&["--passphrase", "argv"]);
+        assert!(from_argv.adopt_env_passphrase(Some("env".into())));
+        assert_eq!(from_argv.passphrase.as_deref(), Some("argv"));
+        assert!(!parse(&[]).adopt_env_passphrase(None));
+    }
+
     #[test]
     fn hooks_are_never_asked_from_the_tui_a_daemon_child_or_foreground() {
         use clap::Parser;

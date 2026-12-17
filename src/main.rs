@@ -121,6 +121,9 @@ fn main() -> Result<()> {
         unsafe { agent_of_empires::acp::client::discovery::export_daemon_url(url) };
     }
     agent_of_empires::cli::daemon_start::set_autostart_disabled(cli.no_autostart);
+    if let Some(Commands::Serve(args)) = &mut cli.command {
+        args.take_daemon_child_passphrase();
+    }
     seed_cityhall_env(&cli);
     tokio::runtime::Runtime::new()?.block_on(run_cli(cli, read_source))
 }
