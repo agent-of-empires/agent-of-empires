@@ -2381,13 +2381,15 @@ contains = "working"
 id = "acme.capture"
 name = "Capture"
 version = "1.0.0"
-api_version = 21
+api_version = 52
 [[agent_integrations]]
 tool = "example-helper"
 command = "TOKEN=local example-helper --flag"
 [agent_integrations.launch]
 oneshot_flag = "-p"
 model_flag = "--model"
+session_name_flag = "--label"
+oneshot_cheap_model = "tiny"
 aliases = ["other-helper"]
 [agent_integrations.launch.yolo]
 kind = "flag"
@@ -2429,6 +2431,8 @@ deny = [{ kind = "literal", value = "n" }]
                 assert_eq!(definition.aliases, ["other-helper"]);
                 assert_eq!(definition.oneshot_flag, Some("-p"));
                 assert_eq!(definition.oneshot_model_flag(), Some("--model"));
+                assert_eq!(definition.session_name_flag, Some("--label"));
+                assert_eq!(definition.oneshot_cheap_model(), Some("tiny"));
                 let capture = definition.session_support.unwrap().capture.unwrap();
                 assert_eq!(capture.backend, crate::agents::SessionCaptureBackend::Omp);
                 assert_eq!(
