@@ -1067,8 +1067,14 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             .iter()
             .map(|file| file.name.clone())
             .collect();
+        let refreshed: Vec<String> = mount
+            .copy_files
+            .iter()
+            .filter(|name| !mount.preserve_files.contains(name))
+            .cloned()
+            .collect();
         let parts: Vec<String> = [
-            list("refreshed each launch", &mount.copy_files),
+            list("refreshed each launch", &refreshed),
             list("seeded when absent", &mount.copy_dirs),
             list("kept once present", &mount.preserve_files),
             list("imports followed in", &mount.follow_imports_in),
@@ -4182,7 +4188,7 @@ api_version = 36
         let applied = shown("aoe.claude", &integration("claude", ".claude"));
         assert!(
             applied.contains(
-                "  sandbox mount: copies ~/.claude into the sandbox at /root/.claude (refreshed each launch: settings.json, a\\u{1b}b; seeded when absent: skills; kept once present: settings.json; imports followed in: CLAUDE.md; home files: .claude.json)"
+                "  sandbox mount: copies ~/.claude into the sandbox at /root/.claude (refreshed each launch: a\\u{1b}b; seeded when absent: skills; kept once present: settings.json; imports followed in: CLAUDE.md; home files: .claude.json)"
             ),
             "{applied}"
         );

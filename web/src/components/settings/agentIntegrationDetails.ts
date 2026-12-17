@@ -151,7 +151,7 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
   }
   for (const mount of agent.sandbox_mounts ?? []) {
     const lists: [string, string[] | undefined][] = [
-      ["refreshed each launch", mount.copy_files],
+      ["refreshed each launch", mount.copy_files?.filter((name) => !mount.preserve_files?.includes(name))],
       ["seeded when absent", mount.copy_dirs],
       ["kept once present", mount.preserve_files],
       ["imports followed in", mount.follow_imports_in],
