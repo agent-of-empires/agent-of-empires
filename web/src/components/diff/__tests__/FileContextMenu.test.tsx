@@ -4,11 +4,13 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { FileContextMenu, type PathMenuState } from "../FileContextMenu";
 import { toastBus } from "../../../lib/toastBus";
 
-function stubClipboard() {
-  Object.defineProperty(window, "isSecureContext", { value: true, configurable: true });
+function stubClipboard(secure: boolean, execResult = true) {
+  Object.defineProperty(window, "isSecureContext", { value: secure, configurable: true });
   const writeText = vi.fn().mockResolvedValue(undefined);
-  Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
-  return { writeText, toast: stubToast() };
+  Object.defineProperty(navigator, "clipboard", { value: secure ? { writeText } : undefined, configurable: true });
+  const execCommand = vi.fn().mockReturnValue(execResult);
+  (document as unknown as { execCommand: typeof execCommand }).execCommand = execCommand;
+  return { writeText, execCommand, toast: stubToast() };
 }
 
 function stubTab() {
@@ -55,7 +57,7 @@ afterEach(() => {
 
 describe("FileContextMenu", () => {
   it("copies via the clipboard API, closes once, and confirms", async () => {
-    const { writeText, toast } = stubClipboard();
+    const { writeText, toast } = stubClipboard(true);
     const onClose = openMenu();
     await flushFrame();
     await clickCopy();

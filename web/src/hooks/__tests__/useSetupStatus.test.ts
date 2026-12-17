@@ -15,6 +15,8 @@ afterEach(() => {
 });
 afterAll(() => server.close());
 
+const status = (agent: boolean) => ({ finished: false, deferred: false, agent_installed: agent });
+
 it("re-reads an agentless first run when the tab comes back", async () => {
   let agent = false;
   server.use(http.get("*/api/setup", () => HttpResponse.json(status(agent))));

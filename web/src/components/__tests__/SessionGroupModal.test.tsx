@@ -19,6 +19,7 @@ function setup(currentGroup = "work", onSave: (group: string) => Promise<boolean
     onClose,
     input: screen.getByTestId("session-group-modal-input") as HTMLInputElement,
     saveBtn: screen.getByTestId("session-group-modal-save") as HTMLButtonElement,
+    cancelBtn: screen.getByRole("button", { name: "Cancel" }) as HTMLButtonElement,
   };
 }
 

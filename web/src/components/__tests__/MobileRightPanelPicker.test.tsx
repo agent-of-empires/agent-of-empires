@@ -10,6 +10,7 @@ import { makeSession } from "./fixtures";
 const describePane = (id: string) => ({ title: id, icon: FileDiff });
 
 function setup(overrides: Partial<Parameters<typeof MobileRightPanelPicker>[0]> = {}) {
+  const onClose = vi.fn();
   const onPickShell = vi.fn();
   render(
     <MobileRightPanelPicker
@@ -22,11 +23,11 @@ function setup(overrides: Partial<Parameters<typeof MobileRightPanelPicker>[0]> 
       onPickShell={onPickShell}
       shownShell={null}
       onSelect={vi.fn()}
-      onClose={vi.fn()}
+      onClose={onClose}
       {...overrides}
     />,
   );
-  return { onPickShell };
+  return { onClose, onPickShell };
 }
 
 describe("MobileRightPanelPicker", () => {
