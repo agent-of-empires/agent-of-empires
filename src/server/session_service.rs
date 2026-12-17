@@ -3792,13 +3792,22 @@ fn pane_accepts_automatic_input(
     if let Some(blocker) = TerminalPromptBlocker::declared(&instance.blocked_markers(), &screen) {
         return Err(blocker.into());
     }
-    if instance.input_line_of(&capture) == crate::tmux::InputLine::Draft {
+    let input_line = instance.input_line_of(&capture);
+    if input_line == crate::tmux::InputLine::Draft {
         return Err(TerminalPromptBlocker::InputLineBusy.into());
     }
     let markers = instance.ready_markers();
-    if markers.is_empty() {
-        // No marker says the box is drawn, but a status rule can still show the
-        // agent parked on a question for a person: never type into that.
+    if !markers.is_empty() {
+        let screen = screen.to_lowercase();
+        if !markers.iter().any(|marker| screen.contains(marker)) {
+            return Ok(false);
+        }
+    }
+    // A ready marker can be quoted above a dialog, so a box that does not read empty still
+    // defers to the status rules.
+    if markers.is_empty()
+        || (instance.has_input_line() && input_line != crate::tmux::InputLine::Empty)
+    {
         if let Some((Some(crate::session::Status::Waiting), _)) = instance.detect_pane_now(
             &instance.source_profile,
             tmux,
@@ -3807,11 +3816,8 @@ fn pane_accepts_automatic_input(
         ) {
             return Err(TerminalPromptBlocker::AgentWaiting.into());
         }
-        // No marker says the box is drawn, so the caller's own wait stood in for it.
-        return Ok(true);
     }
-    let screen = screen.to_lowercase();
-    Ok(markers.iter().any(|marker| screen.contains(marker)))
+    Ok(true)
 }
 
 /// How long an agent without a ready marker gets to draw its input box before
@@ -7082,6 +7088,66 @@ mod tests {
 
         wait_for(&|screen| screen.contains("loading"));
         assert!(!accepts().unwrap());
+    }
+
+    /// A ready marker quoted above an unframed dialog does not stand in for the drawn box.
+    #[test]
+    #[serial_test::serial]
+    fn antigravity_ready_marker_does_not_bypass_waiting_dialog_guard() {
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let (dialog, composer, go) = (
+            dir.path().join("dialog"),
+            dir.path().join("composer"),
+            dir.path().join("go"),
+        );
+        std::fs::write(
+            &dialog,
+            "Quoted: ? for shortcuts\nDo you want to proceed?\n> Yes, accept this change\n  No, deny access\n",
+        )
+        .unwrap();
+        let top_rule = "\u{2500}".repeat(60);
+        let bottom_rule = format!("{} ctx 54% \u{2500}\u{2500}", "\u{2500}".repeat(48));
+        std::fs::write(
+            &composer,
+            format!(
+                "{top_rule}\n>\n{bottom_rule}\n? for shortcuts   auto \u{b7} Gemini 4 Neon \u{b7} high\n"
+            ),
+        )
+        .unwrap();
+        let mut inst = terminal_turn_instance("sess-agy-ready", "term-agy-ready", "unused");
+        inst.tool = "antigravity".into();
+        let pane = start_terminal_pane(
+            &inst,
+            &format!(
+                "cat '{dialog}'; until [ -f '{go}' ]; do sleep 0.05; done; clear; \
+                 cat '{composer}'; exec cat",
+                dialog = dialog.display(),
+                composer = composer.display(),
+                go = go.display()
+            ),
+            false,
+        );
+        let tmux = crate::tmux::Session::from_name(pane.name());
+        let pane_id = tmux
+            .live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())
+            .unwrap();
+        let accepts = || pane_accepts_automatic_input(&inst, &tmux, &pane_id);
+
+        wait_for_pane(&pane, |screen| screen.contains("No, deny access"));
+        let error = accepts().unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<TerminalPromptBlocker>(),
+            Some(&TerminalPromptBlocker::AgentWaiting)
+        );
+
+        std::fs::write(&go, b"").unwrap();
+        wait_for_pane(&pane, |screen| screen.contains("Gemini 4 Neon"));
+        assert!(accepts().unwrap());
     }
 
     use crate::tmux::test_helpers::INPUT_BOX_SCRIPT;

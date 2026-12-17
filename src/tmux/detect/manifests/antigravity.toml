@@ -14,7 +14,6 @@ line = '(?:^|\s{2,})(?P<label>accept-edits|auto|plan)\s+\x{00B7}\s'
 
 [markers.composer_prompt]
 line_regex = ['^>(?:\s|$)']
-max_depth = 10
 
 [markers.composer_rule]
 line_regex = ['^\x{2500}{3,}.*\x{2500}$']
@@ -91,15 +90,14 @@ not = [
 ]
 
 [[rules]]
-extends = "approval_prompt"
 id = "approval_prompt"
+state = "waiting"
 priority = 970
-contains_any = [
-  "yes, allow once",
-  "yes, allow always",
-  "yes, grant permission for",
-  "yes, accept this change",
-  "no, deny access",
+region = "whole_recent"
+visible = true
+any = [
+  { contains_any = ["(y/n)", "[y/n]"] },
+  { line_regex = ['(?i)^[\s\x{2502}\x{2503}]*(?:[\x{25CF}\x{276F}\x{203A}>]\s*)?(?:[1-9]\.\s+)?(?:yes,\s+(?:allow (?:once|always)|accept this change|grant permission(?:\s+for\s+\S.*(?:\(persist to [^)]+\)|in this conversation))?)|no,\s+deny access)\s*[\x{2502}\x{2503}]?\s*$'] },
 ]
 not = [
   { all = [

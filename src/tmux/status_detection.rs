@@ -5540,5 +5540,36 @@ Question 1/2: Which target environment?
             detect_agy("Loading modal...", hook(Status::Waiting, secs(5))).1,
             Some(Status::Waiting)
         );
+
+        let continuation: String = (2..=12).map(|n| format!("  line {n}\n")).collect();
+        let multiline_draft = format!(
+            "{top_rule}\n> line 1\n{continuation}{bottom_rule}\n? for shortcuts   auto · Gemini 4 Neon · high"
+        );
+        for hook_obs in [
+            hook(Status::Waiting, secs(5)),
+            hook(Status::Running, secs(45)),
+        ] {
+            assert_eq!(
+                detect_agy(&multiline_draft, hook_obs),
+                (
+                    "no_rule",
+                    Some(Status::Idle),
+                    false,
+                    Some("auto".to_string()),
+                )
+            );
+        }
+
+        assert_eq!(
+            detect_antigravity_status("The button is Yes, accept this change.\nesc to interrupt"),
+            Status::Running
+        );
+        assert_eq!(
+            detect_agy(
+                "Allow tool?\n\n> Yes, grant permission for Bash in this conversation\n  No, deny access",
+                None
+            ),
+            ("approval_prompt", Some(Status::Waiting), true, None)
+        );
     }
 }
