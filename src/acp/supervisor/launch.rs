@@ -2942,10 +2942,6 @@ time.sleep(60)
         std::fs::write(path, format!(r#"{{ "mcpServers": {{ {servers} }} }}"#)).unwrap();
     }
 
-    fn names_of(out: Vec<(String, McpProvenance)>) -> Vec<String> {
-        out.into_iter().map(|(name, _)| name).collect()
-    }
-
     fn stored_toggle_fixture() -> (
         crate::session::test_support::AppDirGuard,
         tempfile::TempDir,

@@ -2508,20 +2508,6 @@ mod tests {
         assert_eq!(replay.next_cursor, Some(9));
     }
 
-    struct ObservedBody {
-        prefix: Option<axum::body::Bytes>,
-        waiting: Option<tokio::sync::oneshot::Sender<()>>,
-        dropped: Option<tokio::sync::oneshot::Sender<()>>,
-    }
-
-    impl Drop for ObservedBody {
-        fn drop(&mut self) {
-            if let Some(dropped) = self.dropped.take() {
-                let _ = dropped.send(());
-            }
-        }
-    }
-
     async fn serve_stalled_replay<S>(mut stream: S, prefix: &'static str)
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,

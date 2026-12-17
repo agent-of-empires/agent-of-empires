@@ -872,10 +872,6 @@ mod tests {
         }
     }
 
-    fn names(servers: &[ProjectMcpServer]) -> Vec<&str> {
-        servers.iter().map(|s| s.name.as_str()).collect()
-    }
-
     fn ctx() -> McpRewriteContext {
         McpRewriteContext {
             session_id: "s1".into(),
@@ -1100,10 +1096,6 @@ mod tests {
             p["servers"][1],
             json!({"name":"docs","type":"http","url":"https://e/mcp","headers":{"Authorization":"Bearer t"}})
         );
-    }
-
-    fn host(p: &Path) -> String {
-        p.canonicalize().unwrap().to_string_lossy().into_owned()
     }
 
     #[test]

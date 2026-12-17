@@ -1026,7 +1026,7 @@ done
     }
 
     use crate::acp::state::test_support::prompt;
-    use crate::acp::transcript::{TranscriptModel, TranscriptRow, TranscriptRowKind};
+    use crate::acp::transcript::{TranscriptModel, TranscriptRow};
 
     fn agent_message(text: &str, id: Option<&str>) -> Event {
         Event::AgentMessageChunk {

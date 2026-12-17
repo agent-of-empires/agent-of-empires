@@ -2923,15 +2923,6 @@ mod tests {
         }
     }
 
-    fn notice(title: &str) -> Event {
-        Event::SessionNotice {
-            severity: "warning".into(),
-            title: title.into(),
-            description: None,
-            key: None,
-        }
-    }
-
     #[test]
     fn auth_status_drops_the_vendor_bag_but_keeps_the_account() {
         let status: AuthStatus = serde_json::from_value(serde_json::json!({
@@ -2979,15 +2970,6 @@ mod tests {
             parent_tool_call_id: None,
             memory_recall: None,
             diffs: Vec::new(),
-        }
-    }
-
-    fn diff(path: &str) -> DiffPreview {
-        DiffPreview {
-            path: path.into(),
-            old_text: None,
-            new_text: Some("new".into()),
-            created_at: Timestamp::now(),
         }
     }
 

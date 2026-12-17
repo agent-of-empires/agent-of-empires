@@ -1264,7 +1264,6 @@ mod listing_tests {
     use super::test_support::*;
     use super::*;
     use crate::acp::mcp_rewrite::test_support::SlotGuard;
-    use crate::plugin::worker_requests::CallTicket;
     use serde_json::json;
 
     fn ctx() -> McpRewriteContext {

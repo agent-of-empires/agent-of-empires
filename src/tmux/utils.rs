@@ -334,10 +334,7 @@ pub(crate) mod owned_probe_test_support {
             callback(expected);
         }
     }
-    pub(super) fn observe(
-        expected: &crate::session::LegacyToolObservation,
-        output: &mut std::process::Output,
-    ) {
+    pub(super) fn observe(output: &mut std::process::Output) {
         OBSERVER.with(|slot| {
             if let Some(callback) = slot.borrow_mut().as_mut() {
                 callback(output);
@@ -748,7 +745,7 @@ pub(crate) fn probe_owned_pane(
     #[cfg(test)]
     let output = {
         let mut output = output;
-        owned_probe_test_support::observe(expected, &mut output);
+        owned_probe_test_support::observe(&mut output);
         output
     };
     anyhow::ensure!(

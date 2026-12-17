@@ -1531,23 +1531,6 @@ mod tests {
     use super::*;
     use aoe_plugin_api::{SuggestionSource, SuggestionsSpec};
 
-    fn provider() -> Provider {
-        Provider {
-            id: "acme.github".into(),
-            name: "GitHub".into(),
-            spec: SuggestionsSpec {
-                sources: vec![SuggestionSource {
-                    criterion: "assigned".into(),
-                    label: "Assigned".into(),
-                    description: String::new(),
-                    variables: vec![],
-                    default_enabled: true,
-                }],
-                uses_agent: false,
-            },
-        }
-    }
-
     #[test]
     fn a_worktree_preset_creates_its_branch() {
         for (worktree, expected) in [(true, true), (false, false)] {
