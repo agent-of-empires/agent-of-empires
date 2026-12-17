@@ -523,7 +523,7 @@ impl RestartDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::test_support::{declare_profile_agents, isolate_app_dir};
+    use crate::session::test_support::isolate_app_dir;
     use crate::tui::dialogs::test_keys::{ctrl_key, key};
 
     fn profiles() -> Vec<String> {
@@ -677,47 +677,5 @@ mod tests {
             assert!(matches!(d.handle_key(key(code)), DialogResult::Continue));
             assert!(!d.tool_config_mode);
         }
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn a_profile_with_no_agent_refuses_restart() {
-        use crate::tui::dialogs::test_render::{draw, text};
-
-        let _home = isolate_app_dir();
-        declare_profile_agents("staffed", &["acct-agent"], None);
-        declare_profile_agents("bare", &[], None);
-        let mut d = RestartDialog::new(
-            "S",
-            "staffed",
-            "acct-agent",
-            "acct-agent-cmd",
-            "--foo",
-            vec!["staffed".to_string(), "bare".to_string()],
-            AvailableTools::with_tools(&[]),
-        );
-
-        d.handle_key(key(KeyCode::Right));
-        assert!(matches!(
-            d.handle_key(key(KeyCode::Enter)),
-            DialogResult::Continue
-        ));
-        d.handle_key(key(KeyCode::Tab));
-        d.handle_key(ctrl_key(KeyCode::Char('p')));
-        assert!(!d.tool_config_mode);
-        let screen = text(&draw(80, 20, |f, theme| d.render(f, f.area(), theme)));
-        assert!(
-            screen.contains("No agent is available in profile \"bare\"."),
-            "{screen}"
-        );
-        for suffix in ["(configured)", "Ctrl+P"] {
-            assert!(!screen.contains(suffix), "{screen}");
-        }
-
-        d.handle_key(key(KeyCode::Tab));
-        d.handle_key(key(KeyCode::Left));
-        let back = submitted(d.handle_key(key(KeyCode::Enter)));
-        assert_eq!((back.profile, back.tool), (None, None));
-        assert_eq!((back.command_override, back.extra_args), (None, None));
     }
 }

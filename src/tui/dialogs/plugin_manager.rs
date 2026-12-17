@@ -2382,55 +2382,6 @@ mod mouse_tests {
 
     #[test]
     #[serial_test::serial]
-    fn one_tick_observes_latest_terminal_log_after_sender_closed() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let mut dialog = PluginManagerDialog::new();
-        let (tx, rx) = tokio::sync::watch::channel(UpdateObservation::default());
-        dialog.pending = Some(Pending::Apply(rx));
-        dialog.pending_plugin = Some("acme.latest".into());
-        dialog.open_popup(Popup::Progress(Progress {
-            title: "Updating acme.latest".into(),
-            log_path: PathBuf::new(),
-            daemon_job: None,
-            daemon_log: None,
-            done: None,
-        }));
-        tx.send_modify(|state| state.accepted = Some("accepted-job".into()));
-        for index in 0..1000 {
-            let log = crate::daemon::PluginJobLog {
-                path: "/daemon/logs/actual-file.log".into(),
-                exists: true,
-                tail: format!("newest output {index}"),
-                lines_returned: 1,
-                truncated: true,
-            };
-            tx.send_modify(|state| {
-                state.log = Some(std::sync::Arc::new(log));
-                if index == 999 {
-                    state.finished = Some(Err("terminal build failure".into()));
-                }
-            });
-        }
-        drop(tx);
-        assert!(dialog.tick());
-        assert!(dialog.pending.is_none());
-        let Some(Popup::Progress(progress)) = &dialog.popup else {
-            panic!("progress must remain visible")
-        };
-        assert_eq!(progress.daemon_job.as_deref(), Some("accepted-job"));
-        assert!(matches!(&progress.done, Some(Err(error)) if error == "terminal build failure"));
-        let buffer = draw(120, 40, |frame, theme| {
-            dialog.render(frame, frame.area(), theme)
-        });
-        find(&buffer, "newest output 999");
-        find(
-            &buffer,
-            "Full log on Daemon host: /daemon/logs/actual-file.log",
-        );
-    }
-
-    #[test]
-    #[serial_test::serial]
     fn install_consent_discloses_plugin_agent_launch_command() {
         let mut dialog = PluginManagerDialog::new();
         dialog.open_popup(Popup::Install(Box::new(

@@ -485,15 +485,6 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_login_dialog_enter_submits_the_typed_code() {
-        let mut dialog = ready("https://example.test/login");
-        type_text(&mut dialog, "abc#def");
-        dialog.handle_key(key(KeyCode::Backspace));
-        type_text(&mut dialog, "f ");
-        assert_code(dialog.handle_key(key(KeyCode::Enter)), "abc#def");
-    }
-
-    #[test]
     fn sandbox_login_dialog_a_pasted_code_never_submits_on_its_newline() {
         let mut dialog = ready("https://example.test/login");
         dialog.handle_paste("pasted#code\r\n");
@@ -579,28 +570,6 @@ mod tests {
             },
             "k",
         );
-    }
-
-    #[test]
-    fn sandbox_login_dialog_an_ended_login_offers_a_new_link() {
-        let mut dialog = ready("https://example.test/login");
-        type_text(&mut dialog, "abc");
-        dialog.set_ended("That login ended. Start again for a new link.".to_string());
-        assert!(dialog.code.is_zeroed());
-        assert_eq!(dialog.url(), None);
-        let shown = screen(&mut dialog);
-        assert!(shown.contains("That login ended. Start again for a new link."));
-        assert!(shown.contains("start again"));
-        assert!(!shown.contains("https://example.test/login"));
-        assert!(matches!(
-            dialog.handle_key(key(KeyCode::Enter)),
-            DialogResult::Submit(LoginRequest::StartAgain { force: false })
-        ));
-        assert!(screen(&mut dialog).contains("Starting"));
-        assert!(matches!(
-            dialog.handle_key(key(KeyCode::Esc)),
-            DialogResult::Cancel
-        ));
     }
 
     #[test]

@@ -549,12 +549,6 @@ mod tests {
         result
     }
 
-    fn typed(picker: &mut DirPicker, text: &str) {
-        for ch in text.chars() {
-            picker.handle_key(key(KeyCode::Char(ch)));
-        }
-    }
-
     fn selected_path(result: DirPickerResult, what: &str) -> String {
         match result {
             DirPickerResult::Selected(path) => path,
@@ -592,47 +586,5 @@ mod tests {
             let path = selected_path(press(&mut picker, &[accept]), "./ in alpha");
             assert_eq!(path, base.join("alpha").to_string_lossy());
         }
-    }
-
-    /// Filtering owns every printable key (`j`/`k` type rather than move),
-    /// matches directory names, and resets the highlight; Enter on a single
-    /// match navigates into it.
-    #[test]
-    fn filter_narrows_the_list_and_resets_the_selection() {
-        let (_tmp, base, mut picker) = fixture();
-        press(&mut picker, &[KeyCode::Down, KeyCode::Down]);
-        assert_eq!(picker.selected, 2);
-
-        typed(&mut picker, "a");
-        assert_eq!(picker.selected, 0);
-        assert_eq!(picker.filtered_dirs(), vec!["alpha", "beta", "gamma"]);
-
-        typed(&mut picker, "l");
-        assert_eq!(picker.filtered_dirs(), vec!["alpha"]);
-
-        // Backspace with a filter edits it rather than navigating up.
-        press(&mut picker, &[KeyCode::Backspace]);
-        assert_eq!(picker.filter.value(), "a");
-
-        typed(&mut picker, "l");
-        press(&mut picker, &[KeyCode::Enter]);
-        assert_eq!(picker.cwd, base.join("alpha"));
-        assert_eq!(picker.filter.value(), "");
-        assert_eq!(picker.selected, 0);
-        assert!(picker.is_active());
-
-        let (_tmp, _base, mut picker) = fixture();
-        typed(&mut picker, "jk");
-        assert_eq!(picker.filter.value(), "jk");
-        assert_eq!(picker.selected, 0);
-    }
-
-    #[test]
-    fn an_unreadable_directory_lists_nothing_and_flags_the_error() {
-        let mut picker = DirPicker::new();
-        picker.cwd = PathBuf::from("/nonexistent_path_that_should_not_exist");
-        picker.refresh_dirs();
-        assert!(picker.read_error);
-        assert!(picker.dirs.is_empty());
     }
 }

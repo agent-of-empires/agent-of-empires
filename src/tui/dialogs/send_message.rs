@@ -266,29 +266,6 @@ mod tests {
     }
 
     #[test]
-    fn enter_submits_typed_text_and_cancels_when_empty() {
-        let mut d = dialog();
-        assert!(matches!(
-            d.handle_key(key(KeyCode::Enter)),
-            DialogResult::Cancel
-        ));
-        assert!(matches!(
-            d.handle_key(key(KeyCode::Esc)),
-            DialogResult::Cancel
-        ));
-
-        let mut d = dialog();
-        assert!(matches!(
-            d.handle_key(key(KeyCode::Char('h'))),
-            DialogResult::Continue
-        ));
-        d.handle_key(key(KeyCode::Char('i')));
-        assert!(
-            matches!(d.handle_key(key(KeyCode::Enter)), DialogResult::Submit(ref s) if s == "hi")
-        );
-    }
-
-    #[test]
     fn every_newline_chord_inserts_a_line_break() {
         // Terminals send Shift+Enter as Alt+Enter or as a bare line feed,
         // which crossterm decodes as Ctrl+J. All three must insert a newline

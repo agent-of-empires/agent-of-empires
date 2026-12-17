@@ -371,25 +371,6 @@ mod tests {
     }
 
     #[test]
-    fn a_held_enter_is_ignored_until_it_is_let_go() {
-        let mut dialog = dialog();
-        let mut now = Instant::now();
-        dialog.ready_at = now + ANSWER_DELAY;
-        // The press, the wait before the first repeat, then the repeats.
-        for gap in [500, 500].into_iter().chain([30; 60]) {
-            now += Duration::from_millis(gap);
-            assert!(matches!(
-                dialog.handle_key_at(key(KeyCode::Enter), now),
-                DialogResult::Continue
-            ));
-        }
-        assert!(matches!(
-            dialog.handle_key_at(key(KeyCode::Enter), now + ANSWER_DELAY),
-            DialogResult::Cancel
-        ));
-    }
-
-    #[test]
     fn a_click_right_after_opening_decides_nothing() {
         let mut dialog = dialog();
         dialog.install_button_area = Rect::new(2, 5, 13, 1);

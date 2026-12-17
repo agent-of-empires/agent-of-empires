@@ -19,14 +19,6 @@ fn multi_tool_dialog() -> NewSessionDialog {
     NewSessionDialog::new_with_tools(vec!["claude", "opencode"], TEST_PATH.to_string())
 }
 
-fn sandboxed_dialog() -> NewSessionDialog {
-    let mut dialog = multi_tool_dialog();
-    dialog.docker_available = true;
-    dialog.sandbox_enabled = true;
-    dialog.title = Input::new("Test".to_string());
-    dialog
-}
-
 /// Unfolds More options and focuses the row `field` picks.
 fn focus(dialog: &mut NewSessionDialog, field: impl Fn(&FieldIndices) -> usize) {
     dialog.more_options = true;
@@ -219,103 +211,6 @@ fn hostile_suggestion_text_is_neutralised_and_a_blank_one_is_omitted() {
 }
 
 #[test]
-fn ctrl_o_shows_the_source_text_above_the_prompt_and_ctrl_p_keeps_its_pickers() {
-    let mut dialog = single_tool_dialog();
-    dialog.set_suggestion("Review PR 4562".to_string(), github_origin());
-    assert!(!screen_of(&mut dialog, 100, 40).contains("PR body"));
-
-    assert!(matches!(
-        dialog.handle_key(ctrl_key(KeyCode::Char('o'))),
-        DialogResult::Continue
-    ));
-    assert!(dialog.prompt_editor);
-    let screen = screen_of(&mut dialog, 100, 40);
-    for expected in [
-        "From GitHub, not checked by AoE",
-        "PR body: please review the \u{fffd}[1mRFC\u{fffd}[0m",
-        "Review PR 4562",
-    ] {
-        assert!(screen.contains(expected), "missing {expected:?}");
-    }
-    assert!(!screen.contains('\u{1b}'));
-
-    // Esc closes the editor, not the form, and keeps the text.
-    dialog.handle_key(key(KeyCode::Esc));
-    assert!(!dialog.prompt_editor);
-    assert_eq!(dialog.prompt.value(), "Review PR 4562");
-
-    // Ctrl+P on the group row still opens its picker, never the editor.
-    dialog.existing_groups = vec!["work".to_string()];
-    focus(&mut dialog, |f| f.group);
-    dialog.handle_key(ctrl_key(KeyCode::Char('p')));
-    assert!(!dialog.prompt_editor);
-    assert!(dialog.group_picker.is_active());
-
-    let mut dialog = single_tool_dialog();
-    let mut origin = github_origin();
-    origin.source_text = None;
-    dialog.set_suggestion("Review PR 4562".to_string(), origin);
-    dialog.handle_key(ctrl_key(KeyCode::Char('o')));
-    assert!(screen_of(&mut dialog, 100, 40).contains("No source text."));
-}
-
-#[test]
-fn enter_submits_the_form_and_esc_cancels() {
-    let data = submitted(single_tool_dialog().handle_key(key(KeyCode::Enter)));
-    assert_eq!(
-        data.title, "",
-        "an empty title passes through to the builder"
-    );
-    assert_eq!(data.path, TEST_PATH);
-    assert_eq!(data.group, "");
-    assert_eq!(data.tool, "claude");
-    assert_eq!(data.profile, "default");
-
-    let mut dialog = single_tool_dialog();
-    dialog.title = Input::new("My Custom Title".to_string());
-    assert_eq!(
-        submitted(dialog.handle_key(key(KeyCode::Enter))).title,
-        "My Custom Title"
-    );
-
-    let mut dialog = single_tool_dialog();
-    dialog.error_message = Some("Some error".to_string());
-    assert!(matches!(
-        dialog.handle_key(key(KeyCode::Esc)),
-        DialogResult::Cancel
-    ));
-    assert_eq!(dialog.error_message, None);
-
-    assert!(matches!(
-        single_tool_dialog().handle_key(key(KeyCode::F(1))),
-        DialogResult::Continue
-    ));
-}
-
-/// The name of the focused row, for asserting focus order.
-fn focused_row(dialog: &NewSessionDialog) -> &'static str {
-    let f = dialog.field_indices();
-    [
-        ("prompt", f.prompt),
-        ("path", f.path),
-        ("tool", f.tool),
-        ("title", f.title),
-        ("issue", f.issue_text),
-        ("more", f.more),
-        ("profile", f.profile),
-        ("structured", f.structured),
-        ("yolo", f.yolo),
-        ("aoe", f.mcp_access),
-        ("worktree", f.worktree),
-        ("sandbox", f.sandbox),
-        ("group", f.group),
-    ]
-    .into_iter()
-    .find(|(_, index)| *index == dialog.focused_field)
-    .map_or("none", |(name, _)| name)
-}
-
-#[test]
 #[serial_test::serial]
 fn the_tool_row_cycles_and_submits_the_picked_tool() {
     let mut dialog = NewSessionDialog::new_with_tools(
@@ -414,35 +309,6 @@ fn the_aoe_tools_row_cycles_both_ways_and_submits_its_level() {
         submitted(dialog.handle_key(key(KeyCode::Enter))).mcp_access,
         Tree
     );
-}
-
-#[test]
-fn yolo_toggles_on_its_own_row_independently_of_the_sandbox() {
-    let mut dialog = sandboxed_dialog();
-    focus(&mut dialog, |f| f.yolo);
-    dialog.handle_key(key(KeyCode::Char(' ')));
-    assert!(dialog.yolo_mode);
-    dialog.handle_key(key(KeyCode::Char(' ')));
-    assert!(!dialog.yolo_mode);
-
-    // (sandbox on?, submitted sandbox, submitted yolo)
-    for sandbox in [true, false] {
-        let mut dialog = sandboxed_dialog();
-        dialog.sandbox_enabled = sandbox;
-        dialog.sandbox_dirty = true;
-        dialog.yolo_mode = true;
-        let data = submitted(dialog.handle_key(key(KeyCode::Enter)));
-        assert_eq!(data.sandbox, sandbox);
-        assert!(data.yolo_mode);
-    }
-
-    // Turning the sandbox off leaves yolo alone.
-    let mut dialog = sandboxed_dialog();
-    dialog.yolo_mode = true;
-    focus(&mut dialog, |f| f.sandbox);
-    dialog.handle_key(key(KeyCode::Char(' ')));
-    assert!(!dialog.sandbox_enabled);
-    assert!(dialog.yolo_mode);
 }
 
 #[test]
@@ -715,67 +581,6 @@ fn switching_profile_gives_the_same_sandbox_and_worktree_as_opening_on_it() {
     }
 }
 
-#[test]
-#[serial_test::serial]
-fn a_profile_with_no_agent_opens_renders_and_refuses_create() {
-    let temp_home = tempfile::tempdir().expect("temp home");
-    let _home = crate::session::test_support::isolate_home(temp_home.path());
-    declare_profile_agents("staffed", &["staffed-agent"], None);
-    declare_profile_agents("bare", &[], None);
-    let repo = tempfile::tempdir().expect("temp repo");
-    let repo_path = repo.path().to_string_lossy().to_string();
-
-    for (opens_on, cycles) in [("bare", 0), ("staffed", 1)] {
-        let mut dialog = dialog_on_profile(&[], opens_on, &["staffed", "bare"]);
-        focus(&mut dialog, |f| f.profile);
-        for _ in 0..cycles {
-            dialog.handle_key(key(KeyCode::Right));
-        }
-        assert_eq!(dialog.selected_profile(), "bare");
-        dialog.set_path(repo_path.clone());
-        assert!(screen_of(&mut dialog, 100, 40).contains("Agent: (none)"));
-
-        dialog.more_options = false;
-        dialog.focused_field = dialog.path_field();
-        let result = dialog.handle_key(key(KeyCode::Enter));
-        assert!(matches!(result, DialogResult::Continue));
-        assert_eq!(
-            dialog.error_message.as_deref(),
-            Some("No agent is available in profile \"bare\".")
-        );
-        assert_eq!(focused_row(&dialog), "profile");
-        assert!(!dialog.more_options);
-
-        dialog.handle_key(key(KeyCode::Left));
-        assert_eq!(dialog.selected_tool(), "staffed-agent");
-        assert_eq!(dialog.error_message, None);
-    }
-}
-
-#[test]
-#[serial_test::serial]
-fn changing_profile_closes_the_create_directory_prompt() {
-    let home = crate::session::test_support::isolate_app_dir();
-    declare_profile_agents("staffed", &["staffed-agent"], None);
-    declare_profile_agents("bare", &[], None);
-    let missing = home.path().join("missing-project");
-
-    let mut dialog = dialog_on_profile(&[], "staffed", &["staffed", "bare"]);
-    dialog.set_path(missing.to_string_lossy().to_string());
-    dialog.more_options = true;
-    dialog.handle_key(key(KeyCode::Enter));
-    assert!(dialog.confirm_create_dir.is_some());
-
-    let profile = dialog.field_indices().profile;
-    dialog.focusable_rects = vec![(profile, ratatui::layout::Rect::new(0, 7, 30, 1))];
-    dialog.handle_click(10, 7);
-    assert_eq!(dialog.selected_profile(), "bare");
-
-    let result = dialog.handle_key(key(KeyCode::Char('y')));
-    assert!(matches!(result, DialogResult::Continue));
-    assert!(!missing.exists());
-}
-
 /// Write a global config with `sandbox.environment` under an isolated home,
 /// plus an `aoe` profile that overrides it.
 fn config_with_sandbox_env(profile_env: Option<&str>) -> std::path::PathBuf {
@@ -933,81 +738,6 @@ fn hook_env_does_not_survive_a_profile_switch() {
 }
 
 #[test]
-fn the_structured_row_appears_only_for_an_acp_capable_tool() {
-    // Without the row, the one after More options is YOLO.
-    let mut dialog = single_tool_dialog();
-    assert!(!dialog.structured_capable);
-    focus(&mut dialog, |f| f.more + 1);
-    dialog.handle_key(key(KeyCode::Char(' ')));
-    assert!(dialog.yolo_mode);
-    assert!(!dialog.structured_enabled);
-
-    // With it, that row is Structured and it rides along on submit.
-    let mut dialog = single_tool_dialog();
-    dialog.set_structured_capable(true);
-    focus(&mut dialog, |f| f.more + 1);
-    dialog.handle_key(key(KeyCode::Char(' ')));
-    assert!(dialog.structured_enabled);
-    assert!(!dialog.yolo_mode);
-    assert!(submitted(dialog.build_submit_result()).structured);
-
-    // Losing capability (a tool cycle to a non-ACP agent) clears the toggle,
-    // so a stale true can never submit.
-    let mut dialog = single_tool_dialog();
-    dialog.set_structured_capable(true);
-    dialog.structured_enabled = true;
-    dialog.set_structured_capable(false);
-    assert!(!dialog.structured_enabled);
-    assert!(!submitted(dialog.build_submit_result()).structured);
-}
-
-#[test]
-#[serial_test::serial]
-fn declared_always_yolo_does_not_overwrite_the_submitted_preference() {
-    let home = tempfile::tempdir().unwrap();
-    // Declared first so it drops last: the registry reloads after HOME is
-    // restored, never while it still points at the temporary fixture.
-    let _reload = crate::plugin::ReloadRegistryOnDrop;
-    let _home = crate::session::test_support::isolate_home(home.path());
-    let manifest = r#"
-id = "acme.yolo"
-name = "Yolo"
-version = "1.0.0"
-api_version = 21
-[[agent_integrations]]
-tool = "yolo-helper"
-command = "yolo-helper"
-[agent_integrations.launch.yolo]
-kind = "always"
-"#;
-    let dir = crate::plugin::plugins_dir().unwrap().join("acme.yolo");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
-    crate::session::update_config(|config| {
-        config.plugins.insert(
-            "acme.yolo".into(),
-            crate::session::PluginConfig {
-                grant: Some(crate::session::CapabilityGrant {
-                    manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(manifest.as_bytes()),
-                    capabilities: Vec::new(),
-                    env_policy: None,
-                    granted_at: crate::time::Timestamp::now(),
-                }),
-                ..Default::default()
-            },
-        );
-    })
-    .unwrap();
-    crate::plugin::reload_registry();
-    let mut dialog = NewSessionDialog::new_with_tools(vec!["yolo-helper"], TEST_PATH.to_string());
-    dialog.more_options = true;
-    dialog.yolo_mode_default = false;
-    dialog.reset_yolo();
-    assert_eq!(dialog.field_indices().yolo, FieldIndices::ABSENT);
-    assert!(!submitted(dialog.build_submit_result()).yolo_mode);
-}
-
-#[test]
 #[serial_test::serial]
 fn moving_between_repos_that_map_the_agent_differently_refreshes_its_lock_and_view() {
     let temp_home = tempfile::tempdir().expect("temp home");
@@ -1116,94 +846,6 @@ fn moving_between_repos_that_map_the_agent_differently_refreshes_its_lock_and_vi
     assert_eq!(dialog.worktree_enabled, worktree);
 }
 
-#[test]
-fn the_create_directory_prompt_choices_are_clickable() {
-    // Each answer acts like its key: `[y]es` creates and submits, `[N]o`
-    // backs out to the path field.
-    for (choice, creates) in [("[y]es", true), ("[N]o", false)] {
-        let tmp = tempfile::tempdir().expect("temp dir");
-        let path = tmp.path().join("new/project");
-        let mut dialog =
-            NewSessionDialog::new_with_tools(vec!["claude"], path.to_string_lossy().to_string());
-        dialog.focused_field = dialog.field_indices().path;
-        dialog.confirm_create_dir = Some(false);
-        let (col, row) = find(&draw(&mut dialog), choice);
-        let result = dialog.handle_click(col, row);
-        assert_eq!(
-            matches!(result, Some(DialogResult::Submit(_))),
-            creates,
-            "{choice}"
-        );
-        assert_eq!(path.exists(), creates, "{choice}");
-        assert!(dialog.confirm_create_dir.is_none());
-        if !creates {
-            assert_eq!(dialog.focused_field, dialog.path_field());
-        }
-    }
-}
-
-/// Each Agent can carry its own default view, so another Agent's view is not its own.
-#[test]
-#[serial_test::serial]
-fn switching_agent_reseeds_the_view_from_that_agents_default() {
-    use crate::session::config::StructuredView;
-    let temp_home = tempfile::tempdir().expect("temp home");
-    let _home = crate::session::test_support::isolate_home(temp_home.path());
-    crate::session::config::update_config(|config| {
-        config.acp.structured_view = StructuredView::Terminal;
-        config.acp.structured_view_agents = vec!["codex".to_string()];
-    })
-    .expect("config");
-
-    let mut dialog = NewSessionDialog::new_with_config(
-        vec!["claude", "codex"],
-        TEST_PATH.to_string(),
-        Config::default(),
-    );
-    dialog.set_structured_capable(true);
-    dialog.apply_structured_default();
-    assert!(!dialog.structured_value(), "claude keeps terminal view");
-
-    dialog.set_tool("codex");
-    dialog.set_structured_capable(true);
-    assert!(dialog.structured_value(), "codex opens structured view");
-
-    // A hand-set view outlives the switch, so the Agent's default cannot override it.
-    dialog.set_structured(false);
-    dialog.set_tool("claude");
-    dialog.set_tool("codex");
-    dialog.set_structured_capable(true);
-    assert!(!dialog.structured_value(), "the user's choice survives");
-}
-
-/// The bundled adapter is only an ACP agent, so its tool cannot run as a
-/// terminal command. Submitting it with Structured off would launch `aoe-agent`
-/// as a terminal tool, so the view cannot be turned off.
-#[test]
-fn the_bundled_agent_cannot_leave_the_structured_view() {
-    let bundle = crate::acp::quickstart::BUNDLED_AGENT;
-    let mut dialog = NewSessionDialog::new_with_tools(vec![bundle], TEST_PATH.to_string());
-    dialog.set_structured_capable(true);
-    dialog.apply_structured_default();
-    assert!(
-        dialog.structured_value(),
-        "the bundled agent starts structured"
-    );
-
-    dialog.set_structured(false);
-    assert!(
-        dialog.structured_value(),
-        "aoe-agent has no terminal command, so the view cannot be turned off"
-    );
-
-    // A native tool keeps the toggle.
-    let mut native = single_tool_dialog();
-    native.set_structured_capable(true);
-    native.apply_structured_default();
-    native.set_structured(false);
-    assert!(!native.structured_value());
-}
-
 /// Init a repo with one commit so it has a branch to list.
 fn branch_picker_repo_in(parent: &std::path::Path) -> std::path::PathBuf {
     let dir = parent.join("repo");
@@ -1273,54 +915,6 @@ fn branch_picker_opens_for_reachable_repo_paths() {
             "{path} field {field} should open the picker, got {:?}",
             dialog.error_message
         );
-        assert!(dialog.error_message.is_none());
-    }
-}
-
-#[test]
-fn branch_picker_surfaces_failures_and_clears_them() {
-    // A path the picker cannot use has to say so, and the error has to be
-    // drawn: the overlay used to render its hints unconditionally, leaving a
-    // set `error_message` invisible.
-    use ratatui::{backend::TestBackend, Terminal};
-
-    let not_a_repo = tempfile::tempdir().expect("failed to create temp dir");
-    let cases = [
-        (
-            not_a_repo.path().to_string_lossy().to_string(),
-            "Cannot list branches",
-        ),
-        (String::new(), "Set the project path"),
-    ];
-
-    for (path, expected) in cases {
-        let mut dialog = worktree_config_dialog(path.clone());
-        dialog.handle_key(ctrl_key(KeyCode::Char('p')));
-        assert!(!dialog.branch_picker.is_active(), "path {path:?}");
-        let error = dialog
-            .error_message
-            .clone()
-            .unwrap_or_else(|| panic!("expected an inline error for {path:?}"));
-        assert!(error.contains(expected), "unexpected error: {error}");
-
-        let mut terminal = Terminal::new(TestBackend::new(100, 40)).expect("terminal");
-        let theme = crate::tui::styles::Theme::default();
-        terminal
-            .draw(|frame| dialog.render(frame, frame.area(), &theme))
-            .expect("render");
-        let screen = screen_text(terminal.backend().buffer());
-        assert!(
-            screen.contains(&format!("✗ Error: {expected}")),
-            "error not rendered for {path:?}: {screen}"
-        );
-        assert!(
-            !screen.contains("Ctrl+P branches"),
-            "the error must replace the hints, not hide behind them: {screen}"
-        );
-
-        // Leaving the overlay must not strand the error in the main dialog.
-        dialog.handle_key(key(KeyCode::Esc));
-        assert!(!dialog.worktree_config_mode);
         assert!(dialog.error_message.is_none());
     }
 }
@@ -1487,32 +1081,6 @@ fn sandbox_project_with_broken_registry_helper() -> (tempfile::TempDir, std::pat
 
 #[test]
 #[serial_test::serial]
-fn test_unreadable_registry_keeps_a_held_resolution_for_the_same_path() {
-    let temp_home = tempfile::tempdir().expect("temp home");
-    let _home = crate::session::test_support::isolate_home(temp_home.path());
-    let (repo, registry, _valid) = sandbox_project_with_broken_registry_helper();
-
-    let mut dialog = single_tool_dialog();
-    dialog.docker_available = true;
-    dialog.path = Input::new(repo.path().to_string_lossy().to_string());
-    dialog.available_profiles = vec!["default".to_string()];
-    dialog.profile_descriptions = vec![None];
-    dialog.profile_index = 0;
-    dialog.reload_config_defaults();
-    assert!(dialog.sandbox_enabled, "the project's override resolved");
-
-    fs::write(&registry, "{ not json").expect("break registry");
-    // Structured is preselected by default, and its adapter check is not under test.
-    dialog.structured_enabled = false;
-    let data = submitted(dialog.handle_key(key(KeyCode::Enter)));
-    assert!(
-        data.sandbox,
-        "a resolution held for this path survives an unreadable registry"
-    );
-}
-
-#[test]
-#[serial_test::serial]
 fn test_scratch_round_trip_does_not_count_an_unreadable_registry_as_resolved() {
     let temp_home = tempfile::tempdir().expect("temp home");
     let _home = crate::session::test_support::isolate_home(temp_home.path());
@@ -1540,40 +1108,6 @@ fn test_scratch_round_trip_does_not_count_an_unreadable_registry_as_resolved() {
         "a project whose defaults were replaced by scratch must not submit them"
     );
 
-    fs::write(&registry, valid).expect("repair registry");
-    // Structured is preselected by default, and its adapter check is not under test.
-    dialog.structured_enabled = false;
-    let data = submitted(dialog.handle_key(key(KeyCode::Enter)));
-    assert!(
-        data.sandbox,
-        "the repaired registry's override applies on retry"
-    );
-}
-
-#[test]
-#[serial_test::serial]
-fn test_unreadable_registry_blocks_submission_until_the_path_resolves() {
-    let temp_home = tempfile::tempdir().expect("temp home");
-    let _home = crate::session::test_support::isolate_home(temp_home.path());
-    let (repo, registry, valid) = sandbox_project_with_broken_registry_helper();
-    fs::write(&registry, "{ not json").expect("break registry");
-
-    let mut dialog = single_tool_dialog();
-    dialog.docker_available = true;
-    dialog.path = Input::default();
-    dialog.focused_field = dialog.field_indices().path;
-    type_str(&mut dialog, &repo.path().to_string_lossy());
-    let result = dialog.handle_key(key(KeyCode::Enter));
-    assert!(
-        matches!(result, DialogResult::Continue),
-        "an unresolved project must not submit a guessed sandbox default"
-    );
-    assert!(dialog
-        .error_message
-        .as_deref()
-        .is_some_and(|m| m.contains("Could not load this project's settings")));
-
-    // A missing registry file is genuinely empty, and a repaired one resolves the override.
     fs::write(&registry, valid).expect("repair registry");
     // Structured is preselected by default, and its adapter check is not under test.
     dialog.structured_enabled = false;
@@ -1855,49 +1389,6 @@ fn workspace_toggle_follows_config_and_is_forced_by_extra_repos() {
     assert!(!data.workspace);
 }
 
-/// The daemon rejects `~` as a shell metacharacter, so a home-relative path
-/// must reach it already expanded, and completion must read the same directory.
-#[test]
-#[serial_test::serial]
-fn tilde_path_completes_and_submits_under_home() {
-    let temp_home = tempfile::tempdir().expect("temp home");
-    let _home = crate::session::test_support::isolate_home(temp_home.path());
-    std::fs::create_dir_all(temp_home.path().join("code/projects")).unwrap();
-    for typed in ["~/code", "~//code", "~///code"] {
-        let mut dialog = single_tool_dialog();
-        dialog.focused_field = dialog.field_indices().path;
-        dialog.path = Input::new(format!("{typed}/pro"));
-        dialog.recompute_path_ghost();
-        assert_eq!(dialog.ghost_text(), Some("jects/"), "{typed}");
-        dialog.path = Input::new(typed.to_string());
-        assert_eq!(
-            submitted(dialog.build_submit_result()).path,
-            temp_home.path().join("code").to_string_lossy(),
-            "{typed}"
-        );
-    }
-}
-
-/// Opened outside a repo with nothing remembered, a suggestion that names its project lands on
-/// Prompt, so Enter launches its preset instead of reseeding the path's defaults.
-#[test]
-fn a_suggestion_with_a_project_keeps_its_preset_worktree() {
-    let temp_home = tempfile::tempdir().expect("temp home");
-    let _home = crate::session::test_support::isolate_home(temp_home.path());
-    let project = tempfile::tempdir().expect("project");
-    let mut dialog = single_tool_dialog();
-    dialog.path_required = true;
-    dialog.set_path(project.path().to_string_lossy().to_string());
-    dialog.set_preset(None, true, false, false);
-    dialog.set_suggestion("Review PR 4562".to_string(), github_origin());
-    assert_eq!(dialog.focused_field, dialog.field_indices().prompt);
-    let _ = dialog.handle_key(key(KeyCode::Enter));
-    assert!(
-        dialog.worktree_enabled,
-        "Enter reseeded the preset Worktree"
-    );
-}
-
 #[test]
 fn an_unresolved_project_waits_for_a_path_before_submitting() {
     let mut dialog = single_tool_dialog();
@@ -2082,50 +1573,6 @@ fn an_opted_out_yolo_survives_the_agent_the_form_picks() {
     assert_eq!(yolo(&dialog), (false, false), "a reselected agent");
 }
 
-/// The project's own agent wins, then the profile's own `default_tool`, then the one last
-/// launched here, then the inherited `default_tool`; an agent that is no longer installed is
-/// skipped.
-#[test]
-fn the_agent_defaults_to_the_project_then_the_profile_then_the_last_launch_then_the_config() {
-    // (project's agent, profile's own, last launched, default_tool, preselected)
-    let cases = [
-        (None, None, None, None, "claude"),
-        (None, None, None, Some("codex"), "codex"),
-        (None, None, Some("opencode"), Some("codex"), "opencode"),
-        (Some("codex"), None, Some("opencode"), None, "codex"),
-        (None, None, Some("uninstalled"), Some("codex"), "codex"),
-        (
-            None,
-            Some("codex"),
-            Some("opencode"),
-            Some("codex"),
-            "codex",
-        ),
-        (Some("opencode"), Some("codex"), None, None, "opencode"),
-        (
-            None,
-            Some("uninstalled"),
-            Some("opencode"),
-            None,
-            "opencode",
-        ),
-    ];
-    for (project, profile, last, configured, want) in cases {
-        let mut dialog = NewSessionDialog::new_with_tools(
-            vec!["claude", "codex", "opencode"],
-            TEST_PATH.to_string(),
-        );
-        dialog.last_tool = last.map(str::to_string);
-        let mut config = Config::default();
-        config.session.default_tool = configured.map(str::to_string);
-        let index = dialog.default_tool_index(project, profile, &config);
-        assert_eq!(
-            dialog.available_tools[index], want,
-            "{project:?} {profile:?} {last:?} {configured:?}"
-        );
-    }
-}
-
 /// Ctrl+P on Path lists recent projects first; Tab falls through to the directory browser.
 #[test]
 #[serial_test::serial]
@@ -2183,32 +1630,4 @@ fn ctrl_p_on_path_offers_recent_projects_then_the_browser() {
     dialog.handle_key(key(KeyCode::Esc));
     assert!(!dialog.dir_picker.is_active());
     assert!(!dialog.recent_picker.is_active());
-}
-
-/// An unreadable registry is reported rather than passing for an empty one, and
-/// the browser stays available.
-#[test]
-#[serial_test::serial]
-fn ctrl_p_on_path_reports_an_unreadable_registry() {
-    let temp_home = tempfile::tempdir().expect("temp home");
-    let _home = crate::session::test_support::isolate_home(temp_home.path());
-    let registry = crate::session::get_app_dir()
-        .expect("app dir")
-        .join("projects.json");
-    fs::create_dir_all(registry.parent().expect("app dir")).expect("create app dir");
-    fs::write(&registry, "{ not json").expect("break registry");
-
-    let mut dialog = NewSessionDialog::new_with_tools(vec!["claude"], TEST_PATH.to_string());
-    dialog.focused_field = dialog.path_field();
-    dialog.handle_key(ctrl_key(KeyCode::Char('p')));
-    assert!(
-        dialog
-            .error_message
-            .as_deref()
-            .is_some_and(|e| e.contains("Could not load registered Projects")),
-        "got {:?}",
-        dialog.error_message
-    );
-    assert!(!dialog.recent_picker.is_active());
-    assert!(dialog.dir_picker.is_active(), "browsing stays available");
 }

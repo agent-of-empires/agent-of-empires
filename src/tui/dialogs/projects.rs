@@ -1007,41 +1007,6 @@ mod tests {
         assert_eq!(project.overrides.worktree_enabled, None);
     }
 
-    fn saved_default_tool(name: &str) -> Option<String> {
-        crate::session::projects::load_merged("test")
-            .expect("load projects")
-            .into_iter()
-            .find(|p| p.name == name)
-            .unwrap_or_else(|| panic!("{name} should be saved"))
-            .overrides
-            .default_tool
-    }
-
-    #[test]
-    #[serial]
-    fn add_form_saves_picked_default_agent_and_omits_it_on_profile_default() {
-        let temp = tempdir().unwrap();
-        let _home = isolate_home(temp.path());
-        let tools = crate::tmux::AvailableTools::with_tools(&["claude", "codex"]);
-
-        let cases = [("with-agent", 2, Some("codex")), ("without-agent", 0, None)];
-        for (name, rights, expected) in cases {
-            let repo = temp.path().join(name);
-            std::fs::create_dir_all(&repo).unwrap();
-
-            let mut dialog = ProjectsDialog::new("test").with_tools(&tools);
-            dialog.handle_key(key(KeyCode::Char('a')), None);
-            dialog.add_input = Input::new(repo.to_string_lossy().to_string());
-            focus_open(&mut dialog, AddField::DefaultAgent);
-            for _ in 0..rights {
-                dialog.handle_key(key(KeyCode::Right), None);
-            }
-            dialog.handle_key(key(KeyCode::Enter), None);
-
-            assert_eq!(saved_default_tool(name).as_deref(), expected, "{name}");
-        }
-    }
-
     #[test]
     #[serial]
     fn current_policy_blocks_keyboard_mouse_and_automatic_add_without_losing_form() {

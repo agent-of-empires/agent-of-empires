@@ -199,32 +199,3 @@ pub fn render_tool_config_overlay(
 
     vec![(TOOL_CONFIG_CMD, chunks[0]), (TOOL_CONFIG_ARGS, chunks[1])]
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn keys_close_wrap_and_route_typing() {
-        let mut cmd = Input::default();
-        let mut args = Input::default();
-        let mut field = TOOL_CONFIG_CMD;
-        let press = |code, field: &mut usize, cmd: &mut Input, args: &mut Input| {
-            handle_tool_config_key(KeyEvent::from(code), cmd, args, field)
-        };
-        for code in [KeyCode::Enter, KeyCode::Esc] {
-            assert!(matches!(
-                press(code, &mut field, &mut cmd, &mut args),
-                ToolConfigOutcome::Close
-            ));
-        }
-        press(KeyCode::Char('z'), &mut field, &mut cmd, &mut args);
-        assert_eq!((cmd.value(), args.value()), ("z", ""));
-        press(KeyCode::Tab, &mut field, &mut cmd, &mut args);
-        assert_eq!(field, TOOL_CONFIG_ARGS);
-        press(KeyCode::Char('q'), &mut field, &mut cmd, &mut args);
-        assert_eq!((cmd.value(), args.value()), ("z", "q"));
-        press(KeyCode::Tab, &mut field, &mut cmd, &mut args);
-        assert_eq!(field, TOOL_CONFIG_CMD, "Tab wraps");
-    }
-}

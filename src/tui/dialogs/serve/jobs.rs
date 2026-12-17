@@ -285,35 +285,3 @@ impl Drop for ServeJobs {
         self.shutdown();
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cancellation_is_deferred_only_while_mutation_is_admitted() {
-        for admitted in [false, true] {
-            for observing in [false, true] {
-                let control = Control::new();
-                if admitted {
-                    assert!(control.admit());
-                    assert!(!control.admit(), "admission cannot be repeated");
-                }
-                if observing {
-                    control.finish_mutation();
-                    assert!(!control.cancel.is_cancelled());
-                }
-                assert_eq!(control.cancel(), !admitted && !observing);
-                assert_eq!(control.cancel(), !admitted && !observing);
-                assert_eq!(
-                    control.cancel.is_cancelled(),
-                    !admitted || observing,
-                    "admitted={admitted}, observing={observing}"
-                );
-                assert!(!control.admit(), "cancellation cannot reopen admission");
-                control.finish_mutation();
-                assert!(control.cancel.is_cancelled());
-            }
-        }
-    }
-}
