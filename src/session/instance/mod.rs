@@ -115,7 +115,7 @@ pub(crate) use sid_persist::{
 pub use start::{LaunchSidOutcome, StartOutcome};
 pub(crate) use status::PassiveStatusPatch;
 pub(crate) use status::{
-    reports_tmux_session_gone, REFUSED_RESTART, TMUX_SERVER_UNREACHABLE_LEAD,
+    is_terminated, reports_tmux_session_gone, REFUSED_RESTART, TMUX_SERVER_UNREACHABLE_LEAD,
     TMUX_SESSION_GONE_LEAD,
 };
 pub use status::{
@@ -1130,7 +1130,8 @@ pub struct Instance {
     pub acp_session_id: Option<String>,
 
     /// Set when this session was imported from an existing Claude Code
-    /// session on disk. While true, the next structured spawn seeds the
+    /// session on disk, or switched to Structured view with its terminal
+    /// conversation. While true, the next structured spawn seeds the
     /// event store from the agent's `session/load` history replay (instead
     /// of suppressing it like a normal reattach does) so the imported
     /// transcript renders. Cleared once the load completes and the history

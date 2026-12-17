@@ -2,7 +2,7 @@
 // render inline with the session name, so on the narrow mobile drawer the
 // truncating name kept its width and the shrink-0 badges overflowed the row.
 // They now sit on their own line. Real CSS at a mobile viewport, which jsdom
-// cannot reproduce.
+// cannot reproduce. A Home pane's linked title is here for the same reason.
 
 import { test, expect } from "./helpers/mockedTest";
 import { sessionResponse as baseSession } from "./helpers/sessions";
@@ -127,4 +127,15 @@ test.describe("Plugin row slots on a mobile sidebar (#2514)", () => {
     // The drawer stays open: a click on the chip must not reach the row's select handler.
     await expect(page.locator("[data-testid='sidebar-session-row']")).toBeVisible();
   });
+});
+
+test("a Home pane's linked title wraps instead of being cut off", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const title = "Nightly build of the payments service on the staging cluster: two checks failed";
+  const payload = { title, body: "Last run 04:10", href: "/plugins/acme.kit/board" };
+  await mockApis(page, [{ plugin_id: "acme.kit", slot: "home-pane", id: "nightly", payload }]);
+  await page.goto("/");
+  const text = page.getByRole("link", { name: title }).getByText(title);
+  await expect(text).toBeVisible();
+  expect(await text.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
 });

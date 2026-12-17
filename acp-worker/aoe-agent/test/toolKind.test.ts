@@ -6,6 +6,8 @@ test("maps the tool palette and the unregistered task tool", () => {
   const cases: [string, string][] = [
     ["Read", "read"],
     ["Write", "edit"],
+    ["Edit", "edit"],
+    ["edit", "edit"],
     ["Bash", "execute"],
     // Regression for #1904: `task` used to fall through to "other", which
     // rendered a generic card instead of the think card.

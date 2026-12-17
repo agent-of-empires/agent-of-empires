@@ -424,6 +424,37 @@ describe("plugin slots", () => {
     expect(screen.getByText("42% used")).toBeTruthy();
   });
 
+  it("a home-pane title links to an allowed href, in place for a dashboard route", () => {
+    const entry = (id: string, title: string, href?: string): PluginUiEntry => ({
+      plugin_id: "acme.diag",
+      slot: "home-pane",
+      id,
+      payload: { title, body: "ok", ...(href === undefined ? {} : { href }) },
+    });
+    entriesRef.current = [
+      entry("a", "Board", "/plugins/acme.diag/board?link=a1"),
+      entry("b", "Docs", "https://example.com/docs"),
+      entry("c", "Script", "javascript:alert(1)"),
+      entry("d", "Plain"),
+    ];
+    render(<PluginHomePanes />);
+
+    const board = screen.getByRole("link", { name: "Board" });
+    expect(board.getAttribute("href")).toBe("/plugins/acme.diag/board?link=a1");
+    expect(board.getAttribute("target")).toBeNull();
+    // fireEvent returns false when the click was taken over, so the browser does not reload the app.
+    expect(fireEvent.click(board)).toBe(false);
+    expect(fireEvent.click(board, { ctrlKey: true })).toBe(true);
+
+    const docs = screen.getByRole("link", { name: "Docs" });
+    expect(docs.getAttribute("target")).toBe("_blank");
+    expect(docs.getAttribute("rel")).toBe("noopener noreferrer");
+
+    expect(screen.getAllByRole("link")).toEqual([board, docs]);
+    expect(screen.getByText("Script")).toBeTruthy();
+    expect(screen.getByText("Plain")).toBeTruthy();
+  });
+
   it("composer action forwards a composer snapshot to the worker", async () => {
     entriesRef.current = [
       {

@@ -633,6 +633,47 @@ fn send_keys_enter_delay_requires_api_22_and_caps_at_two_seconds() {
 }
 
 #[test]
+fn a_prompt_taking_oneshot_flag_requires_api_48_and_the_flag() {
+    let declaration = "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+                       [agent_integrations.launch]\noneshot_flag = \"-p\"\n\
+                       oneshot_flag_takes_prompt = true\n";
+    let takes_prompt = |manifest: &PluginManifest| {
+        let launch = manifest.agent_integrations[0].launch.as_ref();
+        launch.expect("declared").oneshot_flag_takes_prompt
+    };
+
+    let parsed = parse(48, declaration);
+    assert!(takes_prompt(&parsed));
+    let again = toml::to_string(&parsed).unwrap();
+    assert!(takes_prompt(
+        &PluginManifest::from_toml_str(&again).expect("round-trips")
+    ));
+    let plain = declaration.replace("oneshot_flag_takes_prompt = true\n", "");
+    let plain = parse(43, &plain);
+    assert!(!takes_prompt(&plain));
+    assert!(!toml::to_string(&plain).unwrap().contains("takes_prompt"));
+
+    for (version, declaration, want) in [
+        (
+            47,
+            declaration.to_owned(),
+            "oneshot_flag_takes_prompt requires api_version >= 48",
+        ),
+        (
+            48,
+            declaration.replace("oneshot_flag = \"-p\"\n", ""),
+            "oneshot_flag_takes_prompt requires oneshot_flag",
+        ),
+    ] {
+        let errors = invalid(version, &declaration);
+        assert!(
+            errors.iter().any(|error| error.contains(want)),
+            "{errors:?}"
+        );
+    }
+}
+
+#[test]
 fn ready_markers_require_api_31_and_reject_unusable_text() {
     let declaration = "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
                        [agent_integrations.launch]\n\
@@ -1439,6 +1480,36 @@ fn agent_profile_free_text_options_need_api_38_and_are_bounded() {
 }
 
 #[test]
+fn agent_profile_mcp_title_separator_needs_api_49_and_is_bounded() {
+    let with = |separator: &str| {
+        PROFILE.replace(
+            "todos = true\n",
+            &format!("todos = true\nmcp_title_separator = \"{separator}\"\n"),
+        )
+    };
+    let m = parse(49, &with(": "));
+    let profile = m.agent_integrations[0].profile.as_ref().unwrap();
+    assert_eq!(profile.mcp_title_separator.as_deref(), Some(": "));
+    let errors = invalid(48, &with(": "));
+    assert!(
+        errors.iter().any(|e| e.contains(
+            "agent_integrations[0].profile.mcp_title_separator requires api_version >= 49"
+        )),
+        "api_version 48 must refuse mcp_title_separator: {errors:?}"
+    );
+    // A name character in the separator would let it split inside a server or tool name.
+    for separator in ["", " ", ": :: ", "a", "__", "-", ".", ":\\u001b"] {
+        let errors = invalid(49, &with(separator));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("agent_integrations[0].profile.mcp_title_separator must")),
+            "{separator:?}: {errors:?}"
+        );
+    }
+}
+
+#[test]
 fn agent_profile_is_validated() {
     let with = |extra: &str| PROFILE.replace("todos = true\n", &format!("todos = true\n{extra}\n"));
     let with_regex = |regex: &str| {
@@ -2134,6 +2205,15 @@ fn acp_declaration_rejects_bad_fields() {
             "{to}: {errors:?}"
         );
     }
+}
+
+#[test]
+fn session_transcript_provide_is_gated_on_v47() {
+    let body = "capabilities = [\"session.transcript.provide\"]\n";
+    let errors = invalid(46, body);
+    let want = "the session.transcript.provide capability requires api_version >= 47";
+    assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
+    parse(47, body);
 }
 
 #[test]

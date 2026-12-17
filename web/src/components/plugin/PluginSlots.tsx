@@ -3,6 +3,7 @@
 // rendered by the sidebar.
 
 import { useRef, useState } from "react";
+import { ArrowUpRight } from "lucide-react";
 
 import { invokePluginAction, type PluginUiEntry } from "../../lib/api";
 import { usePluginUiEntries, usePluginUiPoke } from "../../lib/pluginUiContext";
@@ -140,6 +141,8 @@ export function PluginCards() {
   );
 }
 
+const HOME_PANE_TITLE = "border-b border-surface-700/40 px-4 py-2.5 font-semibold text-sm text-text-primary";
+
 /** Host-wide panes on the overview, sharing the session pane renderer. */
 export function PluginHomePanes() {
   const entries = globalEntries(usePluginUiEntries(), "home-pane");
@@ -148,13 +151,19 @@ export function PluginHomePanes() {
     <div className="mt-4 flex w-full max-w-2xl flex-col gap-3" data-testid="plugin-home-panes">
       {entries.map((e) => {
         const title = payloadStr(e, "title");
+        const safe = safeHref(payloadStr(e, "href"));
         return (
           <div key={entryKey(e)} className={`${CARD} !px-0 overflow-hidden`} data-plugin-id={e.plugin_id}>
-            {title && (
-              <div className="border-b border-surface-700/40 px-4 py-2.5 font-semibold text-sm text-text-primary">
-                {title}
-              </div>
+            {title && safe && (
+              <a
+                {...pluginLinkProps(safe)}
+                className={`${HOME_PANE_TITLE} flex items-center gap-2 hover:bg-surface-700/40 focus-visible:!-outline-offset-2`}
+              >
+                <span className="min-w-0 wrap-anywhere">{title}</span>
+                <ArrowUpRight className="size-3.5 shrink-0 text-text-dim" aria-hidden />
+              </a>
             )}
+            {title && !safe && <div className={HOME_PANE_TITLE}>{title}</div>}
             <PluginPaneBody entry={e} titleInChrome />
           </div>
         );

@@ -1839,7 +1839,7 @@ impl HomeView {
         {
             let result = self
                 .extension_install_dialog
-                .as_ref()
+                .as_mut()
                 .and_then(|dialog| dialog.handle_click(col, row));
             if let Some(result) = result {
                 let data = self.pending_extension_install_data.take();
@@ -2321,6 +2321,8 @@ impl HomeView {
                 }
                 None
             }
+            // The creation already continues once the sent answer is saved.
+            DialogResult::Submit(_) if self.pending_extension_decision.is_some() => None,
             DialogResult::Submit(data) => {
                 // Check if the tool uses hooks and user hasn't acknowledged yet
                 let tool_name = if data.tool.is_empty() {
@@ -2603,14 +2605,6 @@ impl HomeView {
         // empty-sidebar click, a right-click menu), its keys must go to the overlay, or
         // the user sees a dialog whose Esc / Enter land on the session behind it.
         if self.live_send.is_some() && !self.has_non_live_send_overlay() {
-            // The jump keys are the one exception: they mean "take me to another session",
-            // which is only answerable from the list, so they leave the relay first.
-            if let Some(id @ (ActionId::JumpPrevFinished | ActionId::JumpNextFinished)) =
-                self.live_send_action(&key)
-            {
-                self.exit_live_send_if_active();
-                return self.run_action(id, None);
-            }
             return self.handle_live_send_key(key);
         }
 
@@ -3764,8 +3758,6 @@ impl HomeView {
                     | ActionId::Update
                     | ActionId::ToggleArchive
                     | ActionId::Delete
-                    | ActionId::JumpPrevFinished
-                    | ActionId::JumpNextFinished
                     | ActionId::TogglePreviewInfo
                     | ActionId::ToggleHideStopped
                     | ActionId::ToggleNeedsYou
@@ -3775,7 +3767,6 @@ impl HomeView {
                     | ActionId::OpenSystemHealth
                     | ActionId::SortPicker
                     | ActionId::GroupBy
-                    | ActionId::NextWaiting
                     | ActionId::Tips
                     | ActionId::EmptyTrash
                     | ActionId::RestoreTrash
@@ -3934,14 +3925,6 @@ impl HomeView {
                     self.info_dialog = Some(InfoDialog::new("Archive not changed", &e.to_string()));
                 }
             }
-            id @ (ActionId::JumpPrevFinished | ActionId::JumpNextFinished) => {
-                let delta = if id == ActionId::JumpPrevFinished {
-                    -1
-                } else {
-                    1
-                };
-                self.jump_to_adjacent_finished(delta);
-            }
             id @ (ActionId::MoveRowUp | ActionId::MoveRowDown) => {
                 let delta = if id == ActionId::MoveRowUp { -1 } else { 1 };
                 if let Err(e) = self.move_row_at_cursor(delta) {
@@ -3981,7 +3964,6 @@ impl HomeView {
             ActionId::SortPicker => self.show_sort_picker(),
             ActionId::GroupBy => self.show_group_picker(),
             ActionId::ToggleProjectPin => self.toggle_project_pin_at_cursor(),
-            ActionId::NextWaiting => self.jump_to_next_waiting(),
             ActionId::Tips => self.open_tips_dialog(),
             ActionId::Fork => self.open_fork_from_selection(),
             ActionId::EmptyTrash => self.prompt_empty_trash(),
@@ -4833,8 +4815,8 @@ impl HomeView {
         }
     }
 
-    /// The jump and preview-scroll actions live-send takes from the agent; every other
-    /// registry chord relays to the pane.
+    /// The preview-scroll actions live-send takes from the agent; every other registry
+    /// chord relays to the pane.
     fn live_send_action(&self, key: &KeyEvent) -> Option<ActionId> {
         bindings::resolve(key, self.strict_hotkeys, &self.bindings_ctx(true))
             .filter(|id| super::keybinds::is_live_action(*id))
@@ -5073,148 +5055,6 @@ impl HomeView {
             self.preview_scroll_offset = 0;
             self.manual_unread_hold = None;
         }
-    }
-
-    /// Move the selection to the nearest session that is working or has just stopped:
-    /// `Running`, or Idle for less than `idle_decay_window`. Those are the rows the theme
-    /// paints `running` and `fresh_idle`. Walks in `delta`'s direction and wraps once.
-    fn jump_to_adjacent_finished(&mut self, delta: isize) {
-        let len = self.flat_items.len();
-        if len == 0 {
-            return;
-        }
-        for step in 1..=len {
-            let offset = delta * step as isize;
-            let idx = (self.cursor as isize + offset).rem_euclid(len as isize) as usize;
-            let Some(Item::Session { id, .. }) = self.flat_items.get(idx) else {
-                continue;
-            };
-            let id = id.clone();
-            let window = self.idle_decay_window;
-            let stop_here = self.get_instance(&id).is_some_and(|inst| {
-                // Snoozed, archived and trashed rows are explicit "don't bother me" states,
-                // excluded here as they are in `w`.
-                !inst.is_dismissed()
-                    && (inst.status == Status::Running
-                        || inst.idle_age().is_some_and(|age| age < window))
-            });
-            if stop_here {
-                self.jump_to_session_id(&id);
-                return;
-            }
-        }
-    }
-
-    fn jump_to_next_waiting(&mut self) {
-        let len = self.flat_items.len();
-        if len == 0 {
-            return;
-        }
-
-        let visible_sessions: std::collections::HashSet<String> = self
-            .flat_items
-            .iter()
-            .filter_map(|item| match item {
-                Item::Session { id, .. } => Some(id.clone()),
-                Item::Group { .. } | Item::Suggested { .. } => None,
-            })
-            .collect();
-        let current_session = self.selected_session.clone();
-
-        // Pass 1: forward-walk from cursor+1, wrapping, for the next session that needs you
-        // or a freshly-stopped Idle one (within `idle_decay_window`), so repeated `w` taps
-        // walk the actionable backlog.
-        let window = self.idle_decay_window;
-        let start = (self.cursor + 1) % len;
-        for i in 0..len - 1 {
-            let idx = (start + i) % len;
-            let id = match self.flat_items.get(idx) {
-                Some(Item::Session { id, .. }) => id.clone(),
-                _ => continue,
-            };
-            if let Some(inst) = self.get_instance(&id) {
-                // Dismissed rows never need attention, even with a stale unread flag (#2489).
-                let is_actionable = !inst.is_dismissed()
-                    && (inst.needs_you() || matches!(inst.idle_age(), Some(age) if age < window));
-                if is_actionable {
-                    self.jump_to_session_id(&id);
-                    return;
-                }
-            }
-        }
-
-        let hidden_actionable = self
-            .instances
-            .values()
-            .find(|inst| {
-                if visible_sessions.contains(&inst.id)
-                    || current_session.as_deref() == Some(inst.id.as_str())
-                    || inst.is_dismissed()
-                    || self.hidden_by_filter(inst)
-                {
-                    return false;
-                }
-                inst.needs_you() || matches!(inst.idle_age(), Some(age) if age < window)
-            })
-            .map(|inst| inst.id.clone());
-        if let Some(id) = hidden_actionable {
-            self.jump_to_session_id(&id);
-            return;
-        }
-
-        // Pass 2: fall back to the next non-dismissed Idle session in list order, skipping
-        // the cursor. Recomputing a global most-recently-accessed row here made older idle
-        // sessions unreachable, with `w` toggling between the newest rows.
-        for i in 0..len - 1 {
-            let idx = (start + i) % len;
-            let id = match self.flat_items.get(idx) {
-                Some(Item::Session { id, .. }) => id.clone(),
-                _ => continue,
-            };
-            let Some(inst) = self.get_instance(&id) else {
-                continue;
-            };
-            if !inst.is_dismissed() && inst.status == Status::Idle {
-                self.jump_to_session_id(&id);
-                return;
-            }
-        }
-
-        // A collapsed group may hide an idle session from `flat_items`. Keep
-        // the existing most-recently-accessed selection for hidden rows.
-        let mut best_hidden: Option<(String, Option<crate::time::Timestamp>)> = None;
-        for inst in self.instances.values() {
-            if visible_sessions.contains(&inst.id)
-                || current_session.as_deref() == Some(inst.id.as_str())
-                || inst.is_dismissed()
-                || inst.status != Status::Idle
-                || self.hidden_by_filter(inst)
-            {
-                continue;
-            }
-            let ts = inst.last_accessed_at;
-            let beats = match best_hidden {
-                None => true,
-                Some((_, b)) => match (ts, b) {
-                    (Some(a), Some(b)) => a > b,
-                    (Some(_), None) => true,
-                    (None, _) => false,
-                },
-            };
-            if beats {
-                best_hidden = Some((inst.id.clone(), ts));
-            }
-        }
-
-        if let Some((id, _)) = best_hidden {
-            self.jump_to_session_id(&id);
-            return;
-        }
-
-        self.info_dialog = Some(InfoDialog::new(
-            "No Available Sessions",
-            "No sessions are currently waiting or idle.",
-        ));
     }
 
     pub(super) fn move_cursor(&mut self, delta: i32) {
@@ -7893,13 +7733,11 @@ impl HomeView {
         self.flash_status(message);
     }
 
-    /// Tear down live-send state and restore the tmux window's automatic sizing:
-    /// live-send's resize loop forces manual sizing, which would leave the next attach
-    /// from a full-size terminal cramped at the preview dimensions. Re-setting
-    /// `window-size latest` is best-effort, so a stuck pane never blocks the exit.
+    /// The pinned worker restores the exact windows it resized under its owner token.
     pub(super) fn exit_live_send_and_restore_sizing(&mut self, state: &live_send::LiveSendState) {
-        let session = crate::tmux::Session::from_name(&state.tmux_name);
-        session.reset_size_to_latest_client();
+        if self.live_pinned_pane().is_none() {
+            crate::tmux::Session::from_name(&state.tmux_name).reset_size_to_latest_client();
+        }
         self.teardown_live_send();
     }
 
@@ -8033,19 +7871,18 @@ impl HomeView {
         true
     }
 
-    /// Poll the worker's lock-loss flag, set off-thread when another surface takes the
-    /// size-owner lock, and exit live mode when it trips, mirroring the web live view's
-    /// demote-on-heartbeat. Called each tick so the exit does not wait for a keystroke.
+    /// Poll the worker's ownership and pinned-agent checks. Called each tick so
+    /// losing the target or ownership ends live mode without waiting for input.
     /// True when live mode was exited.
     ///
     /// Deliberately does not restore the window's sizing: the new owner already resized
     /// the window, and `window-size latest` would stomp it.
     pub(in crate::tui) fn poll_live_send_takeover(&mut self) -> bool {
-        if !self
-            .live_send_worker
-            .as_ref()
-            .is_some_and(live_send::LiveSendWorker::lock_lost)
-        {
+        let Some(worker) = self.live_send_worker.as_ref() else {
+            return false;
+        };
+        let lock_lost = worker.lock_lost();
+        if !lock_lost && !worker.pinned_pane_lost() {
             return false;
         }
         let Some(state) = self.live_send.clone() else {
@@ -8054,6 +7891,15 @@ impl HomeView {
             self.live_send_worker = None;
             return false;
         };
+        if !lock_lost {
+            // The exiting worker restores sizing only if it still owns the window.
+            self.teardown_live_send();
+            self.info_dialog = Some(InfoDialog::new(
+                "Live mode ended",
+                "Can no longer confirm the agent in the original pane.",
+            ));
+            return true;
+        }
         // A dead or renamed session also fails the worker's ownership refresh, so prefer
         // the accurate drift message over blaming a takeover that never happened.
         if self.end_live_send_on_drift(&state) {

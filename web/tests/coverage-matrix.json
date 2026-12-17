@@ -75,7 +75,7 @@
         "web/src/components/settings/PluginUpdateConsentModal.tsx",
         "web/src/components/settings/agentIntegrationDetails.ts"
       ],
-      "notes": "Install and update consent expose agent launch, detection, sandbox report location and reply declarations as text with control and format characters made visible, including the declared Enter delay so a timing-only change is visible. Declared pane rules (status and contains or regex matcher) are listed too. The declared launch environment is listed too, each value quoted and escaped so one entry whose value holds a comma and an equals sign cannot read as two. A declared agent profile (capabilities, name lists, card aliases, titles, memory regex, mobile_monitor_only) is listed too, so a profile-only update is visible, and so is an ACP declaration, with each adapter argument quoted when its boundaries would otherwise be ambiguous; acp.agent-profile covers how the served profile then drives the dashboard."
+      "notes": "Install and update consent expose agent launch, detection, sandbox report location and reply declarations as text with control and format characters made visible, including the declared Enter delay so a timing-only change is visible and a one-shot flag that takes the prompt. Declared pane rules (status and contains or regex matcher) are listed too. The declared launch environment is listed too, each value quoted and escaped so one entry whose value holds a comma and an equals sign cannot read as two. A declared agent profile (capabilities, name lists, card aliases, titles, memory regex, mobile_monitor_only) is listed too, so a profile-only update is visible, and so is an ACP declaration, with each adapter argument quoted when its boundaries would otherwise be ambiguous; acp.agent-profile covers how the served profile then drives the dashboard."
     },
     {
       "id": "settings.plugin-agent-consent-browser",
@@ -745,7 +745,7 @@
         "web/src/lib/arrowJoystick.ts",
         "web/src/components/TerminalTypingBar.tsx"
       ],
-      "notes": "Compose opens from a button beside the typing bar, with the keyboard open or closed; Return adds a line, and Send or Ctrl or Cmd+Enter sends. It keeps one draft per Session terminal in this browser's storage, across Session switches and reloads, never shared between Sessions and swept only once its Session is gone: minimizing (the chevron, a swipe down, the backdrop, Escape) closes the sheet and the keyboard together and keeps it and the bar's button and a row's Compose key say Draft with a dot; a delivered Send clears it; the bin discards it with an Undo toast that restores the exact text until the draft is opened or written again, which also dismisses the toast. With the draft open in two tabs, Send or the bin in a sheet whose text another tab has since replaced leaves that newer draft, offering no Undo (\"Send from a sheet left open in another tab keeps the newer draft that tab saved\" and its Discard row), including when this tab's copy was one storage refused. If storage refuses the draft, the sheet keeps it until a reload and says so, even when another tab's earlier writes are announced after the refusal; another tab's write after the refusal replaces it, even one its clear then removed. Drafts stored before ids (v1.28.0) are read while this page has no draft stored, and nothing copies them. A store removes the old key only while it holds the text this page read, so a v1.28.0 tab's later draft is kept and shows once this page's draft is sent, discarded or cleared, also when storage refuses writes. The default key row no longer has a Compose key, and since revision 2 it is Esc, Tab and Paste. While the keyboard is open the row also shows a Ctrl toggle, after Tab when the saved row has none, and a saved Ctrl keeps its place; while the keyboard is closed that toggle is hidden, unless the saved row lists Ctrl and Key bar is Always. A full row gives up its last key to Ctrl: if that is Tab, Ctrl goes first, and if it is Compose, the bar's Compose button shows while the keyboard is open. Tab and Shift+Tab pressed in the terminal's input go to the pane, keep focus there and leave a latched Ctrl for the next key. A row stored at an earlier revision that equals that revision's default follows the new one, and a changed row keeps its keys. A row that adds the key leaves the bar without one while the row is shown; with Key bar on Only with keyboard and the row hidden, the bar keeps its button. The bar's button is hidden before the socket opens and at a password prompt, where a row's Compose key is disabled. If the socket drops while the sheet is open, Send keeps the sheet and its draft and says in the sheet, until the next edit or until Send would work again, that the terminal isn't connected or is still connecting, queueing nothing. A repeat-key or scrollbar-arrow hold, or a scrollbar drag, ends when its terminal is deselected and doesn't resume, and the scroll notches the scrollbar has queued (a page's, for one) are dropped; a right or middle button never holds."
+      "notes": "Compose opens from a button beside the typing bar, with the keyboard open or closed; Return adds a line, and Send or Ctrl or Cmd+Enter sends. It keeps one draft per Session terminal in this browser's storage, across Session switches and reloads, never shared between Sessions and swept only once its Session is gone: minimizing (the chevron, a swipe down, the backdrop, Escape) closes the sheet and the keyboard together and keeps it and the bar's button and a row's Compose key say Draft with a dot; a delivered Send clears it; the bin discards it with an Undo toast that restores the exact text until the draft is opened or written again, which also dismisses the toast. With the draft open in two tabs, Send or the bin in a sheet whose text another tab has since replaced leaves that newer draft, offering no Undo (\"Send from a sheet left open in another tab keeps the newer draft that tab saved\" and its Discard row), including when this tab's copy was one storage refused. If storage refuses the draft, the sheet keeps it until a reload and says so, even when another tab's earlier writes are announced after the refusal; another tab's write after the refusal replaces it, even one its clear then removed. Drafts stored before ids (v1.28.0) are read while this page has no draft stored, and nothing copies them. A store removes the old key only while it holds the text the Compose sheet opened with, until this page reads a stored draft, so a v1.28.0 tab's later draft is kept and shows once this page's draft is sent, discarded or cleared, also when storage refuses writes. The default key row no longer has a Compose key, and since revision 2 it is Esc, Tab and Paste. While the keyboard is open the row also shows a Ctrl toggle, after Tab when the saved row has none, and a saved Ctrl keeps its place; while the keyboard is closed that toggle is hidden, unless the saved row lists Ctrl and Key bar is Always. A full row gives up its last key to Ctrl: if that is Tab, Ctrl goes first, and if it is Compose, the bar's Compose button shows while the keyboard is open. Tab and Shift+Tab pressed in the terminal's input go to the pane, keep focus there and leave a latched Ctrl for the next key. A row stored at an earlier revision that equals that revision's default follows the new one, and a changed row keeps its keys. A row that adds the key leaves the bar without one while the row is shown; with Key bar on Only with keyboard and the row hidden, the bar keeps its button. The bar's button is hidden before the socket opens and at a password prompt, where a row's Compose key is disabled. If the socket drops while the sheet is open, Send keeps the sheet and its draft and says in the sheet, until the next edit or until Send would work again, that the terminal isn't connected or is still connecting, queueing nothing. A repeat-key or scrollbar-arrow hold, or a scrollbar drag, ends when its terminal is deselected and doesn't resume, and the scroll notches the scrollbar has queued (a page's, for one) are dropped; a right or middle button never holds."
     },
     {
       "id": "terminal.arrow-joystick-gesture",
@@ -996,14 +996,14 @@
       "risk": "medium",
       "specs": ["src/lib/fetchInterceptor.test.ts"],
       "components": ["web/src/lib/fetchInterceptor.ts"],
-      "notes": "A 401 for a request sent under no token or the previous one, landing after Connect saved and verified a new token, leaves the new token and fires no TOKEN_EXPIRED_EVENT; a 401 under the current token still expires the session. A rotated X-Aoe-Token is adopted only while the request's token is still the stored one, so a slow response cannot overwrite a newer token (#5574). A request that sends its own `Authorization` header neither adopts a rotated `X-Aoe-Token` nor fires `TOKEN_EXPIRED_EVENT` on a 401, with or without a stored token."
+      "notes": "A 401 for a request sent under no token or the previous one, landing after Connect saved and verified a new token, leaves the new token and fires no TOKEN_EXPIRED_EVENT; a 401 under the current token still expires the session. A rotated X-Aoe-Token is adopted only while the request's token is still the stored one, so a slow response cannot overwrite a newer token (#5574). A request that sends its own `Authorization` header neither adopts a rotated `X-Aoe-Token` nor fires `TOKEN_EXPIRED_EVENT` on a 401, with or without a stored token. A 401 whose body is aborted before it is read, as the dashboard's sessions poll is when LoginPage replaces it after a sign-out, keeps the token and does not bring up the token page."
     },
     {
       "id": "auth.token-rotation",
       "kind": "live-playwright",
       "risk": "high",
       "specs": ["tests/live/auth.spec.ts"],
-      "components": ["src/server/token.rs"]
+      "components": ["src/daemon/access_token.rs"]
     },
     {
       "id": "settings.layers",
@@ -1038,7 +1038,7 @@
         "web/src/components/settings/SchemaSection.tsx",
         "web/src/lib/api.ts",
         "web/src/index.css",
-        "src/tui/styles/resolved.rs"
+        "src/theme/resolved.rs"
       ],
       "notes": "Browser: the theme picker repaints and persists across reload and serve restart. The derived colour variables are pinned in Rust, not the browser: builtins_clear_contrast_floors covers the built-in themes, and a_lift_that_cannot_clear_every_surface_keeps_the_best_worst_case covers a custom theme whose surfaces straddle mid-grey, where no lift step clears every surface and the step with the best worst-surface contrast is kept."
     },
@@ -1189,6 +1189,17 @@
       "components": ["web/src/components/settings/LogsSettings.tsx", "web/src/components/SettingsView.tsx"]
     },
     {
+      "id": "settings.live-debug-overlay",
+      "kind": "vitest",
+      "risk": "low",
+      "specs": [
+        "src/components/settings/__tests__/LiveDebugSetting.test.tsx",
+        "src/components/__tests__/SettingsView.navigation.test.tsx"
+      ],
+      "components": ["web/src/components/settings/LiveDebugSetting.tsx"],
+      "notes": "Settings > Logs shows the terminal debug overlay switch. It applies without a reload, its saved choice is read on load, input typed while it is off is never traced, and it stays usable while the server is down. Not covered: the live terminal's own use of it, and ?livedebug=1."
+    },
+    {
       "id": "settings.logs-endpoint-access",
       "kind": "live-playwright",
       "risk": "high",
@@ -1295,7 +1306,7 @@
         "web/src/components/command-palette/CommandPalette.tsx",
         "web/src/hooks/app/useSidebarModel.ts"
       ],
-      "notes": "The view menu, attention shortcut and palette cheat codes post their registry names to /api/telemetry/feature-use."
+      "notes": "The view menu and palette cheat codes post their registry names to /api/telemetry/feature-use."
     },
     {
       "id": "settings.theme-persistence-passphrase",
@@ -1672,6 +1683,14 @@
       "components": ["web/src/components/NotificationSettings.tsx"]
     },
     {
+      "id": "settings.notifications.plugins",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": ["src/components/settings/__tests__/PluginNotificationsWidget.test.tsx", "src/__tests__/sw.test.ts"],
+      "components": ["web/src/components/settings/PluginNotificationsWidget.tsx", "web/public/sw.js"],
+      "notes": "The Daemon's side (silenced plugins, cap, tag, in-use rule and link) is in src/server/plugin_push.rs and src/plugin/phone_push.rs."
+    },
+    {
       "id": "sessions.focus-mode",
       "kind": "mocked-playwright",
       "risk": "medium",
@@ -1823,12 +1842,10 @@
       "specs": [
         "src/components/__tests__/SidebarGroupHeader.test.tsx",
         "src/lib/__tests__/sidebarSort.test.ts",
-        "src/hooks/__tests__/useCommandActions.test.tsx",
-        "src/lib/__tests__/shortcuts.test.ts",
-        "src/hooks/__tests__/useAttentionJump.test.tsx"
+        "src/hooks/useNeedsYouCount.test.tsx"
       ],
       "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/components/sidebar/RowBadges.tsx"],
-      "notes": "Header counts, the Needs you filter and jump-to-next count a session waiting, in error, urgent, plugin-flagged, or, while the unread indicator is on, finished and unseen."
+      "notes": "Header counts and the Needs you filter count a session waiting, in error, urgent, plugin-flagged, or, while the unread indicator is on, finished and unseen."
     },
     {
       "id": "sidebar.group-expand",
@@ -2072,17 +2089,16 @@
       "risk": "medium",
       "specs": [
         "src/components/profiles/__tests__/ProfilesSection.test.tsx",
-        "src/components/settings/__tests__/ProfileSelector.test.tsx",
-        "src/components/profiles/lateFailure.test.ts"
+        "src/components/settings/__tests__/ProfileSelector.test.tsx"
       ],
       "components": [
         "web/src/components/profiles/ProfilesSection.tsx",
         "web/src/components/profiles/ProfileDescriptionField.tsx",
         "web/src/components/profiles/refusedDrafts.ts",
-        "web/src/components/profiles/lateFailure.ts",
+        "web/src/components/profiles/profileName.ts",
         "web/src/components/settings/ProfileSelector.tsx"
       ],
-      "notes": "Saves and Profile actions that finish late: a click right after the Description field shows still saves or waits for its text; a refusal landing after the page came back shows on the field it reaches, unless the user typed since; a deleted Profile's field sends nothing when it goes; the banner a refused description raised clears once Try again saves it; a delete confirmation closes when Back or Forward shows another Profile; an action's navigation is dropped if Back or Forward moved off its entry or the page unmounted meanwhile, though its change still lands, while the page's own navigation, which lands a commit after the state it goes with, doesn't cancel a click made in between; a refusal landing between a field's render and its watch is shown, and a newer one replaces what a field opened with until the user types there, as a newer commit does, so the older text is never resent over it; a repeat of an action on the same Profile while it is out is ignored, though another Profile's action still goes, and a Create sent twice still closes its form when it succeeds; a list read answered after a newer one was asked for is dropped, so it can't bring back a Profile the newer action deleted, and the action that asked for it selects from the newer list, so a delete overtaken by a rename selects a Profile shown; a Create that succeeds or fails after a newer one leaves the form and its error to that one, though an older Create's or rename's failure still shows once the newer one has closed its form without an error of its own, waiting while that form is up; a newer action on the page cancels an older one's navigation, so a double tap on a phone opens one history entry, a create doesn't open its Profile over one picked meanwhile and a delete doesn't step back off one picked meanwhile; a hidden field kept with older refused text resends nothing once a newer save commits; a save's result counts only while no newer save for that Profile has started, from any mount, and a field mounted later waits on a save still out before a rename or delete goes on; Try again is off while an action has the field locked; a create or rename from the Settings picker lets the page keep refusals for that name again; and Profile names are matched as own keys, so one named constructor is like any other."
+      "notes": "Saves and Profile actions that finish late: a click right after the Description field shows still saves or waits for its text; a refusal landing after the page came back shows on the field it reaches, unless the user typed since; a deleted Profile's field sends nothing when it goes; the banner a refused description raised clears once Try again saves it; a delete confirmation closes when Back or Forward shows another Profile; an action's navigation is dropped if Back or Forward moved off its entry or the page unmounted meanwhile, though its change still lands, while the page's own navigation, which lands a commit after the state it goes with, doesn't cancel a click made in between; a refusal landing between a field's render and its watch is shown, and a newer one replaces what a field opened with until the user types there, as a newer commit does, so the older text is never resent over it; a repeat of a delete of the same Profile while it is out is ignored, though another Profile's delete still goes; one Create or rename goes at a time: until it answers, its submit says Creating… or Renaming… and New Profile and Rename are disabled, so no second name form opens, though Cancel still closes it; sending clears the last failure's reason; a list read answered after a newer one was asked for is dropped, so it can't bring back a Profile the newer action deleted, and the action that asked for it selects from the newer list, so a delete overtaken by a rename selects a Profile shown; a name is checked before it is sent, against the Daemon's rules (at most 64 letters, digits, hyphens and underscores, and not 'all' in any case) and against the listed Profiles in any case, and a Create or rename the Daemon still refuses says why as the Daemon said it, trimmed to 200 characters, or its status, or that the Daemon didn't answer; a newer action on the page cancels an older one's navigation, so a double tap on a phone opens one history entry, a create doesn't open its Profile over one picked meanwhile and a delete doesn't step back off one picked meanwhile; a hidden field kept with older refused text resends nothing once a newer save commits; a save's result counts only while no newer save for that Profile has started, from any mount, and a field mounted later waits on a save still out before a rename or delete goes on; Try again is off while an action has the field locked; a create or rename from the Settings picker lets the page keep refusals for that name again; and Profile names are matched as own keys, so one named constructor is like any other."
     },
     {
       "id": "profiles.override",
@@ -2117,6 +2133,19 @@
         "src/server/api/agent_extensions.rs"
       ],
       "notes": "The Daemon's offer for the agent's companion extension pauses a create: Install or Update answers through the decision endpoint, Skip answers skip, and a stale or refused answer shows a toast and still sends the create. The Daemon endpoint tests cover install, skip, a stale offer, and a target the user owns."
+    },
+    {
+      "id": "wizard.companion-extension-offer.answers",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": ["tests/wizard.spec.ts", "src/components/session-wizard/__tests__/ConfirmCreateDialogs.test.tsx"],
+      "components": [
+        "web/src/App.tsx",
+        "web/src/components/dialogHooks.ts",
+        "web/src/components/session-wizard/AgentExtensionDialog.tsx",
+        "web/src/components/session-wizard/ConfirmCreateDialog.tsx"
+      ],
+      "notes": "The offer starts on Skip and ignores answers for a moment after it opens, so a second Enter or click on Launch decides nothing. Escape skips without closing the wizard, and the file names wrap."
     },
     {
       "id": "modal.focus-trap",
@@ -3546,6 +3575,38 @@
       "notes": "Focus on a plugin page's Back moves to the Back of the other layout when the window crosses 768px, in both directions; focus on the page frame, or on nothing, is left alone."
     },
     {
+      "id": "plugins.page-header-tabs",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": [
+        "tests/plugin-page-tabs.spec.ts",
+        "src/components/plugin/__tests__/PluginPageView.test.tsx",
+        "src/lib/__tests__/tabFit.test.ts",
+        "src/lib/__tests__/pluginBridge.test.ts"
+      ],
+      "components": [
+        "web/src/components/plugin/PageTabs.tsx",
+        "web/src/components/plugin/PluginPageView.tsx",
+        "web/src/components/TopBar.tsx",
+        "web/src/lib/pluginBridge.ts",
+        "web/src/lib/tabFit.ts"
+      ],
+      "notes": "A page's header.tabs request puts its tabs in place of its title, also read-only: after Back for a header page, in the title's pill on a phone. Unselected tabs lose their titles first, then the last ones move behind a +N menu; the selected one always shows, and each tab is in the bar or the menu. Focus stays in the tabs when the +N menu goes and when the bar moves across 768px, on the +N button for a tab that moved behind it. Tab and Shift+Tab leave the +N menu and close it. Vitest covers a refused list, picks (the selected tab's too), the keyboard, a maximized session pane, and the title coming back when the page reloads itself."
+    },
+    {
+      "id": "plugins.page-count",
+      "kind": "vitest",
+      "risk": "low",
+      "specs": ["src/components/plugin/__tests__/PluginPageButtons.test.tsx"],
+      "components": [
+        "web/src/lib/pluginPages.tsx",
+        "web/src/components/plugin/PluginPageButtons.tsx",
+        "web/src/components/plugin/TopBarPluginStrip.tsx",
+        "web/src/components/CornerCount.tsx"
+      ],
+      "notes": "The aoe.count of a page's pushed state shows on its sidebar row, drawer row and header button while the page is closed, and on the icon on the compact rail. A malformed one shows nothing."
+    },
+    {
       "id": "plugins.pages",
       "kind": "mocked-playwright",
       "risk": "high",
@@ -3553,12 +3614,14 @@
         "tests/plugin-pages.spec.ts",
         "tests/plugin-page-gestures.spec.ts",
         "src/lib/legacySessionRedirect.test.ts",
-        "src/components/plugin/__tests__/PluginPageButtons.test.tsx"
+        "src/components/plugin/__tests__/PluginPageButtons.test.tsx",
+        "src/lib/__tests__/pluginPages.test.tsx"
       ],
       "components": [
         "web/src/lib/legacySessionRedirect.ts",
         "web/src/components/plugin/PluginPageButtons.tsx",
         "web/src/components/plugin/PluginPageView.tsx",
+        "web/src/lib/pluginPages.tsx",
         "web/src/components/plugin/pageBridgeCalls.ts",
         "web/src/lib/splitPaneSession.ts",
         "web/src/components/plugin/PluginSessionMenu.tsx",
@@ -3571,7 +3634,7 @@
         "web/src/components/sidebar/SidebarNav.tsx",
         "web/src/App.tsx"
       ],
-      "notes": "TopBar page buttons and palette entries appear only with a declared page, the button marking the open page; a page with `placement = \"sidebar\"` is a row under Search in a wide screen's sidebar, icon only on the compact rail, and the open row is marked current; opening it keeps the sidebar and the session header, with no Back button, and puts the title in the header page slot beside the split toggle when the page declares `split_view`; focus stays on the row, and hiding the sidebar moves it to the page's TopBar button, which is where a sidebar page is listed while the sidebar is hidden (split, fallback and both focus handoffs unit-tested in PluginPageButtons.test.tsx); on a phone it uses the session header, Show sessions at the top left, with no Back button and the page title in a heading pill, and the drawer row is marked current; a phone's Session view has no header buttons and lists each page as a 44px row in the session drawer, which opens the page and closes the drawer; a header page hides the sidebar, mints a page ticket before framing, and the app header's Back pops history; a wide deep link shows the sidebar toggle with no Back, no raw page id and no sidebar while ui-state is pending or has failed, then the sidebar page once the poll succeeds; a header page draws no row of its own on a wide screen, the split toggle of a page that declares `split_view` sitting in the header, and a phone heads it with a round back button and its title (unit-tested in PluginPageView.test.tsx). A page click that calls openSession with newTab opens `/session/<id>` in a new tab, in split view too, leaving the page and the split as they were. A fixture page served under the daemon's page CSP proves the sandboxed frame cannot read storage, cookies or call the API. A bridge fixture page round-trips ready, sessions.list, plugins.uiState, its own action, session.archive, session.trash and openSession, openUrl opens the parsed form of `http:example.org/docs` in a new tab whose opener is null, and when the tab is blocked it replies opened false and the toast opens the same URL in a new tab, leaving the page in place; a page without session.write is refused both lifecycle calls, and it receives a theme change without reloading; a page without `split_view` has no toggle and openSession navigates by route, also to a session the dashboard has not loaded, such as one in Trash, and an old split bookmark's `?session=` on it never opens that session or marks it read; on a page that declares it, with split view on, openSession shows the session below the page with its docks, in `?session=` rather than navigating, pushes the selection, maximizes over the page without reloading it, and Open full navigates; the legacy redirect rewrites only the root path, so a reload of that URL keeps `?session=` (unit-tested in legacySessionRedirect.test.ts, no browser reload spec); session.contextMenu opens the sidebar's session menu at the frame-relative point, resolves with a picked page item or null, opens the snooze picker and a rename dialog that PATCHes the title, and a click over the frame dismisses it; a page that navigates to another plugin's page before ready never hands that page the bridge; a page that declares `deep_link` gets the URL's `?link=` value over the bridge (never in the frame URL), a page without it or an unsafe value gets null, and a notification toast carrying a link keeps its tone and opens the page on that item. Mint ordering, empty states, the nonce-checked ready-only channel handoff, theme pushes, teardown on a second load, the frame staying invisible until its first load, the Retry state for a frame that never loads, and remount resets are unit-tested in PluginPageView.test.tsx; envelope validation and gating, openUrl's canonical href and its refusal of the dashboard's own origin in pluginBridge.test.ts and PluginPageViewOpenUrl.test.tsx; the ticket's server side in src/server/api/plugins.rs. Session lists carry canonical runtime epoch/revision headers, and rename completion consumes a matching advancing receipt and outcome. plugin-page-gestures.spec.ts: a right swipe on a sidebar page body opens the phone session drawer; the same swipe on a gesture opt-out or a header page does not, and a header swipe leaves the page field focused; a host chord in the frame opens the palette from a text field, and a bare n there does not, including inside a shadow input; Tab from the page's last control is not captured and moves to the control after the frame. A real press of n on that control opens New session, and the same press stays in the page when a document or window listener calls preventDefault."
+      "notes": "TopBar page buttons and palette entries appear only with a declared page, the button marking the open page; a page whose `visible_when` setting is off is in none of the lists, still opens by its URL, and returns on the next poll after the setting goes on (each list unit-tested in PluginPageButtons.test.tsx and pluginPages.test.tsx); a page with `placement = \"sidebar\"` is a row under Search in a wide screen's sidebar, icon only on the compact rail, and the open row is marked current; opening it keeps the sidebar and the session header, with no Back button, and puts the title in the header page slot; focus stays on the row, and hiding the sidebar moves it to the page's TopBar button, which is where a sidebar page is listed while the sidebar is hidden (split, fallback and both focus handoffs unit-tested in PluginPageButtons.test.tsx); on a phone it uses the session header, Show sessions at the top left, with no Back button and the page title in a heading pill, and the drawer row is marked current; a phone's Session view has no header buttons and lists each page as a 44px row in the session drawer, which opens the page and closes the drawer; a header page hides the sidebar, mints a page ticket before framing, and the app header's Back pops history; a wide deep link shows the sidebar toggle with no Back, no raw page id and no sidebar while ui-state is pending or has failed, then the sidebar page once the poll succeeds; a header page draws nothing of its own on a wide screen, and a phone heads it with a round back button and its title (unit-tested in PluginPageView.test.tsx). A page click that calls openSession with newTab opens `/session/<id>` in a new tab, in split view too, leaving the page and the split as they were. A fixture page served under the daemon's page CSP proves the sandboxed frame cannot read storage, cookies or call the API and fills the screen only on a click, and another plays a `data:` and a `blob:` video under it while a network video is refused without a request. A bridge fixture page round-trips ready, sessions.list, plugins.uiState, its own action, a worker request with a 2 MiB reply (the cap of four at a time and failed calls are unit-tested in PluginPageView.test.tsx), session.archive, session.trash and openSession, openUrl opens the parsed form of `http:example.org/docs` in a new tab whose opener is null, and when the tab is blocked it replies opened false and the toast opens the same URL in a new tab, leaving the page in place; a page without session.write is refused both lifecycle calls, and it receives a theme change without reloading; on a page without `split_view`, or in a window under 768px, openSession navigates by route, also to a session the dashboard has not loaded, such as one in Trash, and an old split bookmark's `?session=` on it never opens that session or marks it read; a page that declares it starts at full size, and openSession opens the session below it with its docks, in `?session=` rather than navigating, and pushes the selection, which also says whether openSession would open the split; the pane maximizes over the page without reloading it, Open full navigates, and Close clears `?session=`, gives the page its full size back without reloading it and returns focus to it; from the pane's header the viewer can move the session beside the page and back, dragging the vertical divider (beside a 480px sidebar the pane still fits its buttons, and Panels open over a narrow session as a sheet) and narrowing below 1024px (which shows it below), with the frame, the terminal's socket and its typed text kept and the terminal refitted; the legacy redirect rewrites only the root path, so a reload of that URL keeps `?session=` and the split (redirect unit-tested in legacySessionRedirect.test.ts); session.contextMenu opens the sidebar's session menu at the frame-relative point, resolves with a picked page item or null, opens the snooze picker and a rename dialog that PATCHes the title, and a click over the frame dismisses it; a page that navigates to another plugin's page before ready never hands that page the bridge; a page that declares `deep_link` gets the URL's `?link=` value over the bridge (never in the frame URL), a page without it or an unsafe value gets null, and a notification toast carrying a link keeps its tone and opens the page on that item. Mint ordering, empty states, the nonce-checked ready-only channel handoff, theme pushes, teardown on a second load, the frame staying invisible until its first load, the Retry state for a frame that never loads, and remount resets are unit-tested in PluginPageView.test.tsx; envelope validation and gating, openUrl's canonical href and its refusal of the dashboard's own origin in pluginBridge.test.ts and PluginPageViewOpenUrl.test.tsx; the ticket's server side in src/server/api/plugins.rs. Session lists carry canonical runtime epoch/revision headers, and rename completion consumes a matching advancing receipt and outcome. plugin-page-gestures.spec.ts: a right swipe on a sidebar page body opens the phone session drawer; the same swipe on a gesture opt-out or a header page does not, and a header swipe leaves the page field focused; a host chord in the frame opens the palette from a text field, and a bare n there does not, including inside a shadow input; Tab from the page's last control is not captured and moves to the control after the frame. A real press of n on that control opens New session, and the same press stays in the page when a document or window listener calls preventDefault."
     },
     {
       "id": "plugins.topbar-strip",
@@ -3586,7 +3649,7 @@
         "web/src/components/TopBar.tsx",
         "web/src/App.tsx"
       ],
-      "notes": "Plugin page buttons and status-bar badges share one TopBar strip after the session title; a phone's floating header leaves the pages to the session drawer, so one page there never hides a badge. On a portrait (390x844) and a landscape (844x390) phone, the items that do not fit move from the end into a +N popover, the strip then ends at +N with no blank room, the menu, title and More options stay fully on screen beside the strip, every item sits whole in the row or is listed in the popover, with +N counting exactly those, and Escape closes the popover; at 800px every page is reached from the row or the popover. A phone's badge links take a 44px-high tap in the row and in the popover, and two adjacent icon-only links each take their own edge taps, and a wide popover stays on screen at 320 and 360px, also when its content widens while open. A wide screen shows every item with no +N, and narrowing then widening the window moves each item out and back. A link in the popover navigates in the app without a reload. A cycling badge keeps its item across the popover closing, reopening and the badge returning to the row. Escape in the popover leaves an open file tab and returns focus to +N; a click outside leaves focus where it landed. Focus follows a popover item back into the row as the window widens, to the same chip of a several-link badge, a vanishing +N passes it to the row's last focusable control, a phone's +N takes a tap across its 44px target, and a focused sidebar page whose header button overflows hands focus to +N. A linked badge in a phone's floating header takes an actionability-checked click and navigates. On a plugin page with a long title, header badges and status badges, with and without a Session in the split, the title and header badges shorten so Back, Split view, +N, the panel toggles and More options stay fully on screen side by side from 768 to 1280px, with More options reached by Tab; at 767 and 375px the page's own header keeps Back and the title on screen. The fit arithmetic is table-tested in overflowFit.test.ts."
+      "notes": "Plugin page buttons and status-bar badges share one TopBar strip after the session title; a phone's floating header leaves the pages to the session drawer, so one page there never hides a badge. On a portrait (390x844) and a landscape (844x390) phone, the items that do not fit move from the end into a +N popover, the strip then ends at +N with no blank room, the menu, title and More options stay fully on screen beside the strip, every item sits whole in the row or is listed in the popover, with +N counting exactly those, and Escape closes the popover; at 800px every page is reached from the row or the popover. A phone's badge links take a 44px-high tap in the row and in the popover, and two adjacent icon-only links each take their own edge taps, and a wide popover stays on screen at 320 and 360px, also when its content widens while open. A wide screen shows every item with no +N, and narrowing then widening the window moves each item out and back. A link in the popover navigates in the app without a reload. A cycling badge keeps its item across the popover closing, reopening and the badge returning to the row. Escape in the popover leaves an open file tab and returns focus to +N; a click outside leaves focus where it landed. Focus follows a popover item back into the row as the window widens, to the same chip of a several-link badge, a vanishing +N passes it to the row's last focusable control, a phone's +N takes a tap across its 44px target, and a focused sidebar page whose header button overflows hands focus to +N. A linked badge in a phone's floating header takes an actionability-checked click and navigates. On a plugin page with a long title, header badges and status badges, with and without a Session in the split, the title and header badges shorten so Back, +N, the panel toggles and More options stay fully on screen side by side from 768 to 1280px, with More options reached by Tab; at 767 and 375px the page's own header keeps Back and the title on screen. The fit arithmetic is table-tested in overflowFit.test.ts."
     },
     {
       "id": "sidebar.plugin-row-slots",
@@ -3598,7 +3661,7 @@
         "web/src/components/plugin/PluginSlots.tsx",
         "web/src/components/plugin/SlotChrome.tsx"
       ],
-      "notes": "Grouped badge items collapse into one chip that cycles on click. The Playwright story clicks it inside the real session-row link, which jsdom cannot cover: the click must cycle without the row selecting or the browser following the row href. Group, wrap-around and clamping logic is in PluginSlots.test.tsx, which also verifies that changing the addressed session resets a detail badge cycle."
+      "notes": "Grouped badge items collapse into one chip that cycles on click. The Playwright story clicks it inside the real session-row link, which jsdom cannot cover: the click must cycle without the row selecting or the browser following the row href. Group, wrap-around and clamping logic is in PluginSlots.test.tsx, which also verifies that changing the addressed session resets a detail badge cycle. A Home pane's linked title wraps at 390px instead of being cut off."
     },
     {
       "id": "composer.plugin-status-slot",
@@ -5148,9 +5211,10 @@
       "id": "acp.tool-cards",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/components/acp/ToolCards.render.test.tsx"],
+      "specs": ["src/components/acp/ToolCards.render.test.tsx", "src/lib/mcpClassify.test.ts"],
       "components": [
         "web/src/components/acp/ToolCards.tsx",
+        "web/src/lib/mcpClassify.ts",
         "web/src/components/ProvenanceBadge.tsx",
         "web/src/components/acp/CoreToolCards.tsx",
         "web/src/components/acp/GroupToolCards.tsx",
@@ -7297,7 +7361,7 @@
         "web/src/components/plugin/paneBlocks.tsx",
         "web/src/components/plugin/BlockMarkdown.tsx"
       ],
-      "notes": "The api_version 12 pane block vocabulary: callout, bar and columns, plus the interactive row (clicking a row fires its `method` with the block's `params`, e.g. github.select_pr) and the pinned pane footer. api_version 13 adds the sparkline block (per-sample band coloring) and the global home-pane slot (PluginHomePanes), covered by the sparkline and home-pane cases in PluginSlots.test.tsx. api_version 15 adds the sanitised markdown block (BlockMarkdown: no raw HTML, no remote images, href-policy links), covered by the markdown block cases there."
+      "notes": "The api_version 12 pane block vocabulary: callout, bar and columns, plus the interactive row (clicking a row fires its `method` with the block's `params`, e.g. github.select_pr) and the pinned pane footer. api_version 13 adds the sparkline block (per-sample band coloring) and the global home-pane slot (PluginHomePanes), whose title links to an optional `href`, covered by the sparkline and home-pane cases in PluginSlots.test.tsx. api_version 15 adds the sanitised markdown block (BlockMarkdown: no raw HTML, no remote images, href-policy links), covered by the markdown block cases there."
     },
     {
       "id": "plugins.composer-actions",

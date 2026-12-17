@@ -47,6 +47,7 @@ Featured plugins are first-party plugins whose release hashes are pinned in `plu
 
 - **Board** (`agent-of-empires.kanban`): a kanban board of your sessions in the web dashboard. Install with `aoe plugin install gh:agent-of-empires/plugin-kanban`; it needs Node 22 or newer on the daemon's `PATH`.
 - **Reminders** (`agent-of-empires.reminders`): your open iOS/macOS Reminders as suggested sessions, so the ones already due show up where sessions start. Install with `aoe plugin install gh:agent-of-empires/plugin-reminders`; it needs [`remindctl`](https://github.com/steipete/remindctl) on the daemon's `PATH`, and publishes nothing off macOS.
+- **Grok Build** (`agent-of-empires.grok`): xAI's Grok Build as an agent, with status and resume. Install with `aoe plugin install gh:agent-of-empires/plugin-grok`; it needs the [`grok` CLI](https://x.ai/cli) installed and signed in (`grok login`) on the daemon's machine.
 
 ## Installing external plugins
 

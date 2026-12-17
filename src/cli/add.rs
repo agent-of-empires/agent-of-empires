@@ -321,7 +321,7 @@ fn terminal_prompt_is_deliverable(profile: &str, args: &AddArgs) -> bool {
     // plugin takes the agent over, with the markers of that binary.
     let native = crate::agents::get_agent(tool).or_else(|| crate::agents::native_definition(tool));
     if let (Some(launched), Some(native)) = (&launched, native) {
-        if native.matches_binary(launched) {
+        if launched == native.binary {
             return true;
         }
     }
@@ -806,6 +806,17 @@ async fn prompt_companion_extension(
     for target in &offer.targets {
         eprintln!("  {target}");
     }
+    eprintln!(
+        "The extension runs inside the agent, so it can read what the agent sees, including prompts."
+    );
+    eprintln!(
+        "{}",
+        if offer.is_update {
+            "No keeps the installed files; AoE asks again when a later version changes them."
+        } else {
+            "No is remembered: AoE does not ask again for this agent."
+        }
+    );
     eprint!(
         "{} it for this machine? [y/N] ",
         if offer.is_update { "Update" } else { "Install" }
@@ -1429,39 +1440,6 @@ mod tests {
                 "{command}"
             );
         }
-    }
-
-    #[test]
-    fn cursor_fallback_binary_override_is_recognized_as_agents_own_program() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().to_str().unwrap();
-        for (command, deliverable) in [("cursor-agent", true), ("custom-cursor", false)] {
-            let args = parse_add(&[
-                "aoe",
-                "add",
-                path,
-                "--tool",
-                "cursor",
-                "--cmd-override",
-                command,
-                "--prompt",
-                "go",
-            ])
-            .unwrap();
-            assert_eq!(
-                super::terminal_prompt_is_deliverable("default", &args),
-                deliverable,
-                "{command}"
-            );
-            let mut inst = crate::session::Instance::new("cursor-test", path);
-            inst.tool = "cursor".into();
-            inst.command = command.into();
-            assert_eq!(inst.launches_agent_itself(), deliverable, "{command}");
-        }
-        assert_eq!(
-            crate::agents::execution_definition("cursor", "cursor-agent").map(|a| a.name),
-            Some("cursor")
-        );
     }
 
     #[test]

@@ -45,6 +45,7 @@ pub mod scratch;
 pub(crate) mod serde_helpers;
 pub mod skills_model;
 pub mod smart_rename;
+pub mod status_change;
 pub mod stop;
 mod storage;
 pub(crate) mod sync;
@@ -121,7 +122,7 @@ pub(crate) use instance::{
     host_hook_agent, host_hook_declared_agent, host_hook_disclosure,
     host_hook_disclosure_config_with_repo, host_hook_post_install_notes, HostHookDisclosure,
 };
-pub(crate) use instance::{reports_tmux_session_gone, resolved_agent_for, UNBOUND_STORE_HINT};
+pub(crate) use instance::{is_terminated, resolved_agent_for, UNBOUND_STORE_HINT};
 pub(crate) use instance::{
     ConversationState, LaunchFinalizationPending, LaunchReservation, ManagedResumeRefused,
     ResumeAttemptPolicy, ResumeLaunchOptions, ResumeProfileConfig,
@@ -918,9 +919,13 @@ impl ProfileCatalogueTransaction {
         };
         self.ensure_no_terminal_handoff(name)?;
         purge_owners::ensure_profile_has_no_pending_purges(&self.root, name)?;
-        let launches =
-            crate::cli::serve::LaunchProfileUpdates::prepare(&self.lifecycle, name, &replacement)?;
+        let launches = crate::daemon::serve_launch::LaunchProfileUpdates::prepare(
+            &self.lifecycle,
+            name,
+            &replacement,
+        )?;
         fs::remove_dir_all(&profile_dir)?;
+        crate::migrations::profile_gone(&self.root, name);
         update_config(|config| replacement.clone_into(&mut config.default_profile))?;
         launches.commit()?;
         Ok(replacement)
@@ -942,13 +947,15 @@ impl ProfileCatalogueTransaction {
             self.ensure_no_terminal_handoff(old_name)?;
             purge_owners::ensure_profile_has_no_pending_purges(&self.root, old_name)?;
             Config::load()?;
-            let launches = crate::cli::serve::LaunchProfileUpdates::prepare(
+            let launches = crate::daemon::serve_launch::LaunchProfileUpdates::prepare(
                 &self.lifecycle,
                 old_name,
                 new_name,
             )?;
+            crate::migrations::profile_renaming(&self.root, old_name, new_name)?;
             fs::rename(&old_dir, &new_dir)?;
             directory_moved = true;
+            crate::migrations::profile_gone(&self.root, old_name);
             update_config(|config| {
                 if config.default_profile == old_name {
                     new_name.clone_into(&mut config.default_profile);

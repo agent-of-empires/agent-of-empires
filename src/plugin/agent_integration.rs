@@ -535,7 +535,7 @@ impl DeclaredAgent {
         Some(use_agent(&definition))
     }
 
-    fn plugin_id(&self) -> &str {
+    pub(crate) fn plugin_id(&self) -> &str {
         self.registry.all()[self.plugin_index].id()
     }
 }
@@ -551,6 +551,20 @@ pub(crate) fn registry_declares(registry: &super::PluginRegistry, tool: &str) ->
                 && launch_declaration_applies(plugin, entry)
         })
     })
+}
+
+/// The plugin that provides `instance`'s agent for a pane transcript, when one does.
+///
+/// A `custom_agents` entry launches another program and owns nothing, while an
+/// `agent_command_override` or a stored command override wraps the plugin's own program,
+/// so it keeps plugin ownership.
+pub(crate) fn transcript_provider(instance: &Instance) -> Option<DeclaredAgent> {
+    if instance.is_structured()
+        || custom_ownership(instance, &instance.tool) != CustomOwnership::Plugin
+    {
+        return None;
+    }
+    declared_agent(super::registry(), &instance.tool, std::iter::empty())
 }
 
 /// Whether `plugin` may report a captured session id for `instance`.
@@ -761,6 +775,9 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             if let Some(flag) = flag {
                 flags.push(format!("{name} {}", display_command(flag)));
             }
+        }
+        if launch.oneshot_flag_takes_prompt {
+            flags.push("oneshot flag takes the prompt".to_string());
         }
         if let Some(yolo) = &launch.yolo {
             flags.push(match yolo {
@@ -1196,6 +1213,9 @@ fn profile_consent_lines(profile: &AgentProfileDeclaration) -> Vec<String> {
                     .join(", ")
             ));
         }
+    }
+    if let Some(separator) = &profile.mcp_title_separator {
+        lines.push(format!("    mcp title separator: {}", quoted(separator)));
     }
     if let Some(regex) = &profile.memory_path_regex {
         lines.push(format!(
@@ -2775,6 +2795,56 @@ deny = [{ kind = "literal", value = "n" }]
             ]
         );
     }
+
+    /// #7057: a title model comes after the prompt only where the plugin says its flag takes the prompt.
+    #[test]
+    fn a_declared_prompt_taking_flag_gets_the_prompt_before_the_title_model() {
+        for (declared, want) in [
+            (
+                "oneshot_flag_takes_prompt = true",
+                "exec env example-helper -p 'name this' --model fast",
+            ),
+            ("", "exec env example-helper -p --model fast 'name this'"),
+        ] {
+            let manifest: aoe_plugin_api::PluginManifest = toml::from_str(&format!(
+                r#"
+id = "acme.oneshot"
+name = "Oneshot"
+version = "1.0.0"
+api_version = 48
+[[agent_integrations]]
+tool = "example-helper"
+command = "example-helper"
+[agent_integrations.launch]
+oneshot_flag = "-p"
+model_flag = "--model"
+{declared}
+"#
+            ))
+            .unwrap();
+            let registry =
+                std::sync::Arc::new(super::super::PluginRegistry::from_test_plugins(vec![
+                    super::super::LoadedPlugin {
+                        manifest,
+                        enabled: true,
+                        trust: aoe_plugin_api::TrustLevel::Community,
+                        validation: super::super::registry::ValidationState::Local,
+                        source: None,
+                        dir: None,
+                        manifest_hash: String::new(),
+                        granted: true,
+                    },
+                ]));
+            let agent = declared_agent(registry, "example-helper", std::iter::empty()).unwrap();
+            let models =
+                std::collections::HashMap::from([("example-helper".to_owned(), "fast".to_owned())]);
+            let argv = crate::session::smart_rename::OneshotAgent::Declared(agent)
+                .argv("name this", Some(&models))
+                .unwrap();
+            assert_eq!(argv, ["/bin/sh", "-c", want], "{declared}");
+        }
+    }
+
     #[test]
     fn declared_shell_tail_is_not_a_oneshot_candidate() {
         let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
@@ -4944,6 +5014,29 @@ command = "acme-omp-shim"
             .contains("ACP"));
     }
 
+    #[test]
+    fn consent_lines_disclose_a_prompt_taking_oneshot_flag() {
+        use aoe_plugin_api::agent_integration::AgentLaunchDeclaration;
+        for takes_prompt in [true, false] {
+            let integration = AgentIntegrationContribution {
+                tool: "helper".into(),
+                command: Some("helper".into()),
+                launch: Some(AgentLaunchDeclaration {
+                    oneshot_flag: Some("-p".into()),
+                    oneshot_flag_takes_prompt: takes_prompt,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let lines = consent_lines("acme.helper", &integration).join("\n");
+            assert_eq!(
+                lines.contains("oneshot flag takes the prompt"),
+                takes_prompt,
+                "{lines}"
+            );
+        }
+    }
+
     /// A delay-only declaration change re-prompts for consent, so the prompt
     /// must show the pause the user is approving.
     #[test]
@@ -5015,6 +5108,7 @@ command = "acme-omp-shim"
             skills: true,
             subagent_tool_names: vec!["Task".into()],
             memory_path_regex: Some(r"/memory/.*\.md$".into()),
+            mcp_title_separator: Some(": ".into()),
             free_text_options: Some(
                 aoe_plugin_api::agent_integration::AgentFreeTextOptionsDeclaration {
                     selected: ">".into(),
@@ -5028,6 +5122,7 @@ command = "acme-omp-shim"
             "  profile: todos, skills",
             "    subagent tools: Task",
             "    memory path regex (runs in the browser):",
+            r#"    mcp title separator: ": ""#,
             r#"    free-text options (highlighted by ">"): "No, and tell me", "Say \"stop\"""#,
         ] {
             assert!(
@@ -5925,7 +6020,7 @@ command = "acme-omp-shim"
 
     fn profile_manifest(id: &str, tool: &str, extra_profile: &str) -> String {
         format!(
-            "id = \"{id}\"\nname = \"Profiled\"\nversion = \"1.0.0\"\napi_version = 38\n\n\
+            "id = \"{id}\"\nname = \"Profiled\"\nversion = \"1.0.0\"\napi_version = 49\n\n\
              [[agent_integrations]]\ntool = \"{tool}\"\ncommand = \"{tool}-next\"\n\
              [agent_integrations.launch]\noneshot_flag = \"-p\"\n\
              [agent_integrations.profile]\n{extra_profile}"
@@ -6053,6 +6148,7 @@ command = "acme-omp-shim"
                 "aoe.fresh",
                 "fresh",
                 "subagent_tool_names = [\"Reset\"]\n\
+                 mcp_title_separator = \" | \"\n\
                  free_text_options = { selected = \">\", labels = [\"Other\"] }\n",
             ),
             true,
@@ -6089,8 +6185,13 @@ command = "acme-omp-shim"
         };
         assert!(wire(&session).subagent_tool_names.is_empty());
         assert!(wire(&session).free_text_options.is_none());
+        assert!(wire(&session).mcp_title_separator.is_none());
         let plugin_only = crate::session::config::SessionConfig::default();
         assert_eq!(wire(&plugin_only).subagent_tool_names, ["Reset"]);
+        assert_eq!(
+            wire(&plugin_only).mcp_title_separator.as_deref(),
+            Some(" | ")
+        );
         assert_eq!(
             wire(&plugin_only)
                 .free_text_options

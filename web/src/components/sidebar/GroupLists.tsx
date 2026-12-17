@@ -218,7 +218,7 @@ export function FlatGroupList({
   );
   const named = live.filter((g) => g.id !== UNGROUPED_GROUP_ID);
   const off = drag.groupHeadersDisabled;
-  // Ungrouped leads, as in the order selection ranges and the attention jump walk.
+  // Ungrouped leads, as in the order selection ranges walk.
   return (
     <SidebarDnd drag={drag}>
       {live

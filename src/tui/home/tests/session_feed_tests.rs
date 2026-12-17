@@ -353,6 +353,9 @@ fn native_attachment_never_survives_a_cancelled_context() {
                 outcome: TerminalTarget {
                     tmux_session: "daemon-owned-target".into(),
                     status: TerminalTargetStatus::Exists,
+                    agent_process_confirmed: false,
+                    agent_pane_id: None,
+                    agent_pane_identity: None,
                     lifecycle_generation: 0,
                     profile: "test".into(),
                 },
@@ -451,6 +454,9 @@ fn tool_preview_enter_upgrades_one_canonical_preparation() {
             outcome: TerminalTarget {
                 tmux_session: "canonical-tool".into(),
                 status: TerminalTargetStatus::Created,
+                agent_process_confirmed: false,
+                agent_pane_id: None,
+                agent_pane_identity: None,
                 lifecycle_generation: 0,
                 profile: "test".into(),
             },
@@ -566,6 +572,9 @@ fn deferred_tool_preview_keeps_its_live_upgrade_and_cancellation_context() {
         let prepared_target = || TerminalTarget {
             tmux_session: "canonical-tool".into(),
             status: TerminalTargetStatus::Created,
+            agent_process_confirmed: false,
+            agent_pane_id: None,
+            agent_pane_identity: None,
             lifecycle_generation: 0,
             profile: "test".into(),
         };
@@ -660,6 +669,9 @@ fn auxiliary_receipt_never_outlives_its_row_generation_or_profile() {
             outcome: TerminalTarget {
                 tmux_session: "same-name".into(),
                 status: TerminalTargetStatus::Exists,
+                agent_process_confirmed: false,
+                agent_pane_id: None,
+                agent_pane_identity: None,
                 lifecycle_generation: 0,
                 profile: receipt_profile.into(),
             },
@@ -1571,6 +1583,9 @@ fn restart_attachment_waits_for_its_receipt_and_lifecycle_generation() {
                 target: Some(TerminalTarget {
                     tmux_session: "restarted-agent".into(),
                     status: TerminalTargetStatus::Restarted,
+                    agent_process_confirmed: false,
+                    agent_pane_id: None,
+                    agent_pane_identity: None,
                     lifecycle_generation: 5,
                     profile: receipt_profile.into(),
                 }),
@@ -1653,6 +1668,9 @@ fn live_send_attaches_an_agent_pane_whose_status_is_unclassified() {
                 Some(TerminalTarget {
                     tmux_session: "agent-4".into(),
                     status: TerminalTargetStatus::Alive,
+                    agent_process_confirmed: false,
+                    agent_pane_id: None,
+                    agent_pane_identity: None,
                     lifecycle_generation: 4,
                     profile: "test".into(),
                 }),
@@ -1689,6 +1707,149 @@ fn live_send_attaches_an_agent_pane_whose_status_is_unclassified() {
         }
         assert!(env.view.take_native_attachment().is_none());
     }
+}
+
+#[test]
+#[serial]
+fn live_send_recovery_refuses_a_shell_after_the_daemon_receipt() {
+    check_recovery_handoff(Some("sh"));
+}
+
+#[test]
+#[serial]
+fn live_send_recovery_refuses_a_non_shell_replacement_in_the_same_pane() {
+    check_recovery_handoff(Some("sleep 30"));
+}
+
+#[test]
+#[serial]
+fn live_send_recovery_refuses_a_new_generation_after_settlement() {
+    check_recovery_handoff(None);
+}
+
+fn check_recovery_handoff(replacement: Option<&str>) {
+    use crate::daemon::{RuntimeCursor, TerminalTarget, TerminalTargetStatus};
+    use crate::session::{PaneObservation, PanePresence};
+    use crate::tmux::test_helpers::{
+        only_pane_id, require_tmux, settle_server, wait_for_pane_command, wait_for_pane_shell,
+        TmuxTestSession,
+    };
+    use crate::tui::home::live_send::LiveSendTarget;
+
+    let replace_generation = replacement.is_none();
+    require_tmux!();
+    let mut env = create_test_env_with_sessions(1);
+    let id = env.view.instance_at(0).id.clone();
+    env.view.select_session_by_id(&id);
+    let session = TmuxTestSession::new("aoe_recovery_receipt");
+    let name = session.name();
+    let mut launch = ["new-session", "-d", "-s", name, "cat"]
+        .map(String::from)
+        .to_vec();
+    crate::tmux::utils::append_pane_base_index_args(&mut launch, name);
+    settle_server();
+    assert!(crate::tmux::tmux_command()
+        .args(launch)
+        .status()
+        .unwrap()
+        .success());
+    let pane = only_pane_id(name);
+    wait_for_pane_command(&pane, "cat");
+    let identity = crate::tmux::test_helpers::observe_test_agent(name, &pane);
+
+    let mut row = daemon_row(env.view.get_instance(&id).unwrap(), "Error");
+    row.view = crate::session::View::Terminal;
+    row.lifecycle_generation = 4;
+    row.agent_pane = PaneObservation {
+        state: PanePresence::Alive,
+        tmux_session: Some(name.into()),
+        legacy_tool: None,
+    };
+    let SessionFeedResult::Snapshot(mut snapshot) = snapshot_of(vec![row]) else {
+        unreachable!()
+    };
+    env.view
+        .session_feed
+        .publish_for_test(SessionFeedResult::Snapshot(snapshot.clone()));
+    env.view.apply_session_feed();
+    let mut respond = env.view.session_feed.engagement_native_driver_for_test();
+    env.view
+        .prepare_live_send_target(&id, LiveSendTarget::Agent, None)
+        .unwrap();
+    assert!(matches!(
+        respond(
+            Ok(RuntimeCursor {
+                epoch: "test".into(),
+                revision: 2,
+            }),
+            Some(TerminalTarget {
+                tmux_session: name.into(),
+                status: TerminalTargetStatus::Alive,
+                agent_process_confirmed: true,
+                agent_pane_id: Some(pane.clone()),
+                agent_pane_identity: Some(identity),
+                lifecycle_generation: 4,
+                profile: "test".into(),
+            }),
+        ),
+        Some(crate::tui::session_feed::SessionRequest::EnsureAgent { .. })
+    ));
+
+    if let Some(replacement) = replacement {
+        assert!(crate::tmux::tmux_command()
+            .args(["respawn-pane", "-k", "-t", &pane, replacement])
+            .status()
+            .unwrap()
+            .success());
+        if replacement == "sh" {
+            wait_for_pane_shell(&pane);
+        } else {
+            wait_for_pane_command(&pane, "sleep");
+        }
+        assert_eq!(only_pane_id(name), pane);
+    }
+    std::sync::Arc::make_mut(&mut snapshot).cursor.revision = 2;
+    env.view
+        .session_feed
+        .publish_for_test(SessionFeedResult::Snapshot(snapshot.clone()));
+    env.view.apply_session_feed();
+    assert!(env.view.take_native_attachment().is_none());
+    assert!(
+        env.view.info_dialog.is_none(),
+        "the pane check runs off-thread"
+    );
+    if replace_generation {
+        // Change the generation after the probe has been scheduled, while the
+        // physical pane still passes it.
+        let next = std::sync::Arc::make_mut(&mut snapshot);
+        next.cursor.revision += 1;
+        next.contents.sessions[0].lifecycle_generation += 1;
+        env.view
+            .session_feed
+            .publish_for_test(SessionFeedResult::Snapshot(snapshot));
+        env.view.apply_session_feed();
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        assert!(env.view.take_native_attachment().is_none());
+        if env.view.info_dialog.is_some() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "recovery did not settle"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(
+        env.view.info_dialog.as_ref().map(|dialog| dialog.message()),
+        Some(if replace_generation {
+            "The prepared agent changed before input could be delivered."
+        } else {
+            "Could not confirm the agent is still running in the prepared pane."
+        })
+    );
 }
 
 /// A complete runtime row, with deliberate canonical changes for the scenario.
@@ -2353,6 +2514,9 @@ fn cancelled_attach_live_send_and_send_settle_without_a_continuation_in_either_r
                 outcome: TerminalTarget {
                     tmux_session: "owned-pane".into(),
                     status: TerminalTargetStatus::Exists,
+                    agent_process_confirmed: false,
+                    agent_pane_id: None,
+                    agent_pane_identity: None,
                     lifecycle_generation: 0,
                     profile: "test".into(),
                 },

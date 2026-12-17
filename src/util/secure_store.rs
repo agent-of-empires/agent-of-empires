@@ -4,7 +4,7 @@ use std::path::Path;
 
 /// Fail-closed check that `path` is safe to read from or write to: no symlinks, no
 /// group/world-writable parent, no group/world-accessible file.
-pub(super) fn check_path_security(path: &Path) -> anyhow::Result<()> {
+pub(crate) fn check_path_security(path: &Path) -> anyhow::Result<()> {
     use anyhow::{bail, Context};
 
     if let Some(parent) = path.parent() {
@@ -41,7 +41,7 @@ pub(super) fn check_path_security(path: &Path) -> anyhow::Result<()> {
 }
 
 /// Atomically write `bytes` to `path` after `check_path_security`, leaving it 0600.
-pub(super) fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     check_path_security(path)?;
     crate::session::atomic_write(path, bytes)?;
     // `atomic_write` lands the file via a `NamedTempFile` (0600 on first create); re-assert

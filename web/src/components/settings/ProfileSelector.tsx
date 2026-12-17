@@ -56,7 +56,7 @@ export function ProfileSelector({ selectedProfile, onSelect, onRenamed }: Props)
     if (mode === "rename" && trimmed === selectedProfile) return closeInput();
     const err = validateProfileName(trimmed);
     if (err) return setError(err);
-    if (mode === "create" ? await createProfile(trimmed) : await renameProfile(selectedProfile, trimmed)) {
+    if ((mode === "create" ? await createProfile(trimmed) : await renameProfile(selectedProfile, trimmed)).ok) {
       profileNamed(trimmed);
       if (mode === "rename") {
         const refreshed = onRenamed();

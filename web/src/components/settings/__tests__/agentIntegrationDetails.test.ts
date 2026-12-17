@@ -11,6 +11,7 @@ describe("agentIntegrationDetails", () => {
         skills: true,
         card_aliases: { read: ["Open"] },
         special_titles: { workflow_names: ["Flow"] },
+        mcp_title_separator: ": ",
         memory_path_regex: "memory/[a-z]+$",
         free_text_options: { selected: ">", labels: ["No, and tell me", 'Say "stop"'] },
       },
@@ -19,6 +20,7 @@ describe("agentIntegrationDetails", () => {
       "profile: skills",
       "profile read cards: Open",
       "profile workflow titles: Flow",
+      'profile mcp title separator: ": "',
       "profile memory path regex (runs in the browser): memory/[a-z]+$",
       'profile free-text options (highlighted by ">"): "No, and tell me", "Say \\"stop\\""',
       "native replies: no",
@@ -36,6 +38,7 @@ describe("agentIntegrationDetails", () => {
           launch: {
             aliases: ["alias"],
             oneshot_flag: "-p",
+            oneshot_flag_takes_prompt: true,
             instruction_flag: "--prompt={}",
             model_flag: "--model",
             yolo: { kind: "env", key: "AUTO", value: "1" },
@@ -57,7 +60,7 @@ describe("agentIntegrationDetails", () => {
         "/tmp/aoe-hooks",
       ),
     ).toEqual([
-      "launch flags: oneshot -p; instruction --prompt={}; model --model; yolo AUTO=1",
+      "launch flags: oneshot -p; instruction --prompt={}; model --model; oneshot flag takes the prompt; yolo AUTO=1",
       "enter delay: 150 ms",
       "sandbox environment: HOME_DIR=/tmp\\u{1b}[2J",
       'launch environment: ID_FILE="{instance_dir}/session_id"',

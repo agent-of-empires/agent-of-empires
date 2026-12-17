@@ -298,11 +298,11 @@ pub(crate) fn spawn_request_for(
 async fn launch_store_for(
     state: &Arc<AppState>,
     instance: &crate::session::Instance,
-    exclusion: crate::acp::sandbox::LaunchExclusion,
+    exclusion: crate::server::acp_sandbox::LaunchExclusion,
 ) -> Result<
     (
         Arc<crate::server::session_store::NativeSessionStore>,
-        crate::acp::sandbox::LaunchExclusion,
+        crate::server::acp_sandbox::LaunchExclusion,
     ),
     Response,
 > {
@@ -1181,11 +1181,11 @@ mod tests {
             config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
         })
         .unwrap();
-        let (runtime, _path) = crate::acp::sandbox::test_support::construction_runtime();
+        let (runtime, _path) = crate::server::acp_sandbox::test_support::construction_runtime();
         let project = runtime.path().join("project");
         std::fs::create_dir(&project).unwrap();
         let id = "sess-6085-sandboxed";
-        let _hooks = crate::acp::sandbox::test_support::ConstructionHookCleanup(id.into());
+        let _hooks = crate::server::acp_sandbox::test_support::ConstructionHookCleanup(id.into());
         let mut inst = crate::session::Instance::new("acp-6085", project.to_str().unwrap());
         inst.id = id.into();
         inst.tool = "bash".into();

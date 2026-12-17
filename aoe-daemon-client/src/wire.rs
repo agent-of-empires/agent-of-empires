@@ -48,6 +48,8 @@ pub struct AgentProfileWire {
     pub legacy_mode_fallback: bool,
     pub subagent_tool_names: Vec<String>,
     pub mcp_prefixes: Vec<String>,
+    /// Joins the server and the tool in an MCP call's title, such as `": "` in `aoe: send`.
+    pub mcp_title_separator: Option<String>,
     /// Tool names per card kind; kinds without aliases are absent.
     pub card_aliases: std::collections::BTreeMap<String, Vec<String>>,
     pub special_titles: SpecialTitlesWire,
@@ -66,6 +68,7 @@ impl Default for AgentProfileWire {
             v: WIRE_VERSION,
             key: "default".into(),
             mcp_prefixes: vec!["mcp__".into()],
+            mcp_title_separator: Default::default(),
             parent_meta_namespaces: Default::default(),
             clear_aliases: Default::default(),
             compact_aliases: Default::default(),
@@ -1113,6 +1116,18 @@ pub enum TerminalTargetStatus {
     Restarted,
 }
 
+/// Host-local foreground process observed in the agent pane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentPaneIdentity {
+    pub pane_id: String,
+    pub pane_pid: u32,
+    pub foreground_pid: u32,
+    pub foreground_birth: crate::ProcessBirthIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_image: Option<String>,
+    pub foreground_command: String,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TerminalTarget {
     pub tmux_session: String,
@@ -1123,6 +1138,15 @@ pub struct TerminalTarget {
     /// Source profile observed under the same lock.
     #[serde(default)]
     pub profile: String,
+    /// The agent pane's foreground command did not indicate a leftover shell.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_process_confirmed: bool,
+    /// Exact tmux pane ID observed for an already-running, process-confirmed agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_pane_id: Option<String>,
+    /// Foreground identity captured for an already-running, process-confirmed agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_pane_identity: Option<AgentPaneIdentity>,
 }
 
 #[derive(Serialize, Deserialize)]

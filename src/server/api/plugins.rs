@@ -197,7 +197,8 @@ pub async fn serve_plugin_icon(
 /// origin even on a direct visit, not only inside the dashboard's iframe.
 const PLUGIN_PAGE_CSP: &str = "sandbox allow-scripts allow-downloads; default-src 'none'; \
     script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; \
-    connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'";
+    media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'; \
+    frame-ancestors 'self'";
 
 const BRIDGE_SCRIPT_PATH: &str = "/plugin-page-bridge.js";
 
@@ -232,6 +233,7 @@ fn replace_bridge_script_tags(html: &str, src: &str, body: &str) -> String {
     let mut out = String::new();
     let mut copied = 0;
     let mut i = 0;
+    let mut open_svgs = 0usize;
     while let Some(rel) = html[i..].find('<') {
         let start = i + rel;
         if html[start..].starts_with("<!--") {
@@ -242,6 +244,11 @@ fn replace_bridge_script_tags(html: &str, src: &str, body: &str) -> String {
             continue;
         }
         if !html[start + 1..].starts_with(|c: char| c.is_ascii_alphabetic()) {
+            let rest = &html.as_bytes()[start + 1..];
+            let ends = |b: &u8| b.is_ascii_whitespace() || matches!(b, b'/' | b'>');
+            if rest.len() > 4 && rest[..4].eq_ignore_ascii_case(b"/svg") && ends(&rest[4]) {
+                open_svgs = open_svgs.saturating_sub(1);
+            }
             i = start + 1;
             continue;
         }
@@ -250,6 +257,14 @@ fn replace_bridge_script_tags(html: &str, src: &str, body: &str) -> String {
             break;
         };
         i = tag.end;
+        // HTML ignores the slash of `<title/>`; inside an SVG it ends the element. A script may be in a
+        // `foreignObject`, which is HTML again.
+        if open_svgs > 0 && tag.self_closing && !tag.name.eq_ignore_ascii_case("script") {
+            continue;
+        }
+        if tag.name.eq_ignore_ascii_case("svg") && !tag.self_closing {
+            open_svgs += 1;
+        }
         // Markup inside these is text, not tags.
         if !["script", "style", "textarea", "title"]
             .iter()
@@ -279,6 +294,7 @@ fn replace_bridge_script_tags(html: &str, src: &str, body: &str) -> String {
 struct OpenTag<'a> {
     name: &'a str,
     src: Option<&'a str>,
+    self_closing: bool,
     end: usize,
 }
 
@@ -296,11 +312,13 @@ fn open_tag(html: &str, start: usize) -> Option<OpenTag<'_>> {
     let name = &html[start + 1..i];
     let mut src = None;
     loop {
+        let gap = i;
         i = until(i, &|b| !space(b) && b != b'/');
         if *bytes.get(i)? == b'>' {
             return Some(OpenTag {
                 name,
                 src,
+                self_closing: html[gap..i].ends_with('/'),
                 end: i + 1,
             });
         }
@@ -516,10 +534,16 @@ pub async fn plugin_ui_state(
     if let Some(resp) = super::cityhall_block(&state) {
         return resp;
     }
-    let pages: Vec<_> = plugin::registry()
-        .active()
-        .flat_map(|plugin| plugin.pages())
-        .collect();
+    let registry = plugin::registry();
+    // Clients poll this route, so read the config only for a page that depends on a setting.
+    let config = if registry.active().any(|p| p.has_conditional_page()) {
+        tokio::task::spawn_blocking(crate::session::Config::load_or_warn)
+            .await
+            .unwrap_or_default()
+    } else {
+        crate::session::Config::default()
+    };
+    let pages: Vec<_> = registry.active().flat_map(|p| p.pages(&config)).collect();
     let empty = || json!({ "entries": [], "notifications": [] });
     let mut body = match state.plugin_host.as_ref().map(|h| h.ui_snapshot()) {
         Some(snapshot) => serde_json::to_value(snapshot).unwrap_or_else(|e| {
@@ -2667,8 +2691,8 @@ while not (p/'finish').exists():
             (
                 "/page",
                 "sandbox allow-scripts allow-downloads; default-src 'none'; script-src 'unsafe-inline'; \
-                 style-src 'unsafe-inline'; img-src data: blob:; connect-src 'none'; \
-                 form-action 'none'; base-uri 'none'; frame-ancestors 'self'",
+                 style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; \
+                 connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'",
                 "SAMEORIGIN",
             ),
             ("/other", crate::server::access::CSP, "DENY"),
@@ -2716,11 +2740,22 @@ while not (p/'finish').exists():
             assert!(text.starts_with("<script>"), "{html}");
             assert!(text.ends_with("</script>"), "{html}");
         }
-        // A comment opener inside an earlier script is text.
-        let mut bytes =
-            b"<script>'<!--'</script><script src=/plugin-page-bridge.js></script>".to_vec();
-        inline_page_bridge(&mut bytes);
-        assert!(String::from_utf8(bytes).unwrap().contains("aoePageBridge"));
+        let after = [
+            // A comment opener inside an earlier script is text.
+            "<script>'<!--'</script>",
+            // A title ends with its slash inside an SVG.
+            "<svg><title/><path d='M0 0'/></svg>",
+            "<svg><svg-icon></svg-icon><title/></svg>",
+            // But a script in a `foreignObject` does not.
+            "<svg><foreignObject><script src=/plugin-page-bridge.js /></script></foreignObject></svg>",
+        ];
+        for before in after {
+            let mut bytes =
+                format!("{before}<script src=/plugin-page-bridge.js></script>").into_bytes();
+            inline_page_bridge(&mut bytes);
+            let text = String::from_utf8(bytes).unwrap();
+            assert!(!text.contains("plugin-page-bridge.js"), "{before}");
+        }
 
         let stays = [
             b"<script src=\"http://127.0.0.1/plugin-page-bridge.js\"></script>".to_vec(),
@@ -2733,6 +2768,7 @@ while not (p/'finish').exists():
             b"<script src=\"/a.js\" src=\"/plugin-page-bridge.js\"></script>".to_vec(),
             b"<script>const tag = '<script src=\"/plugin-page-bridge.js\">';</script>".to_vec(),
             b"<p title='<script src=\"/plugin-page-bridge.js\"></script>'>keep</p>".to_vec(),
+            b"<svg></svg><title/><script src=/plugin-page-bridge.js></script></title>".to_vec(),
             b"<p title='<script src=\"/plugin-page-bridge.js\"></script>".to_vec(),
             "<p>\u{e9}<é</p><script src=\"/plugin-page-bridge.js"
                 .as_bytes()
@@ -3386,8 +3422,79 @@ id = "voice"
                 "deep_link": false,
                 "placement": "header",
                 "split_view": false,
+                "hidden": false,
             }])
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn ui_state_hides_a_page_while_its_setting_is_off() {
+        let _app_dir = AppDirEnvGuard::new();
+        let id = "acme.desks";
+        let mut manifest =
+            format!("id = \"{id}\"\nname = \"Desks\"\nversion = \"1.0.0\"\napi_version = 50\n");
+        for (key, default) in [
+            ("on", "default = true\n"),
+            ("off", "default = false\n"),
+            ("unset", ""),
+        ] {
+            manifest.push_str(&format!(
+                "\n[[settings]]\nkey = \"{key}\"\ntype = \"bool\"\n{default}\n\
+                 [[ui]]\nslot = \"page\"\nid = \"{key}\"\ntitle = \"Desk\"\nentry = \"desk.html\"\nvisible_when = \"{key}\"\n"
+            ));
+        }
+        let dir = crate::plugin::plugins_dir().unwrap().join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("aoe-plugin.toml"), &manifest).unwrap();
+        update_config(|c| {
+            c.plugins.insert(
+                id.to_string(),
+                PluginConfig {
+                    grant: Some(CapabilityGrant {
+                        manifest_hash: PluginManifest::hash_bytes(manifest.as_bytes()),
+                        capabilities: Vec::new(),
+                        env_policy: None,
+                        granted_at: crate::time::Timestamp::now(),
+                    }),
+                    ..PluginConfig::default()
+                },
+            );
+        })
+        .expect("save config");
+        crate::plugin::reload_registry();
+
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let hidden = || async {
+            let resp = plugin_ui_state(State(state.clone()), axum::http::HeaderMap::new()).await;
+            let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let pages = body["pages"].as_array().unwrap().clone();
+            pages
+                .iter()
+                .map(|p| (p["id"].as_str().unwrap().to_string(), p["hidden"] == true))
+                .collect::<Vec<_>>()
+        };
+        let want = |on, off, unset| {
+            vec![
+                ("on".to_string(), on),
+                ("off".to_string(), off),
+                ("unset".to_string(), unset),
+            ]
+        };
+        assert_eq!(hidden().await, want(false, true, true), "defaults");
+
+        // No registry reload: the next poll reads the new values.
+        update_config(|c| {
+            let settings = &mut c.plugins.get_mut(id).unwrap().settings;
+            settings.insert("on".into(), false.into());
+            settings.insert("off".into(), true.into());
+            settings.insert("unset".into(), true.into());
+        })
+        .expect("save config");
+        assert_eq!(hidden().await, want(true, false, false), "changed");
     }
 
     /// The relative tag is inlined on the real route. The opaque document never fetches it.

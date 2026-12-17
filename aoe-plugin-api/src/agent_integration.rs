@@ -215,6 +215,7 @@ pub const AGENT_PROFILE_STRING_MAX: usize = 128;
 pub const AGENT_PROFILE_REGEX_MAX: usize = 256;
 pub const AGENT_FREE_TEXT_LABELS_MAX: usize = 8;
 pub const AGENT_FREE_TEXT_SELECTED_MAX: usize = 4;
+pub const AGENT_MCP_TITLE_SEPARATOR_MAX: usize = 4;
 
 /// Structured-view behavior of an agent; field names mirror the host's agent profile.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -229,6 +230,8 @@ pub struct AgentProfileDeclaration {
     pub skills: bool,
     pub subagent_tool_names: Vec<String>,
     pub mcp_prefixes: Vec<String>,
+    /// Joins the server and the tool in an MCP call's title, such as `": "` in `aoe: send`.
+    pub mcp_title_separator: Option<String>,
     pub card_aliases: AgentCardAliasesDeclaration,
     pub special_titles: AgentSpecialTitlesDeclaration,
     /// Matched in the browser, so it must also avoid nested quantifiers.
@@ -467,6 +470,10 @@ pub struct AgentLaunchDeclaration {
     pub aliases: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oneshot_flag: Option<String>,
+    /// Requires API 48: `oneshot_flag` takes the prompt as its value, so the host
+    /// puts the prompt right after it and a model after the prompt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub oneshot_flag_takes_prompt: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub yolo: Option<AgentYoloDeclaration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

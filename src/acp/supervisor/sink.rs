@@ -173,7 +173,7 @@ pub struct ChannelSink {
 
 struct Persister {
     writer_progress: Notify,
-    tx: broadcast::Sender<crate::server::AcpBroadcastFrame>,
+    tx: broadcast::Sender<crate::acp::protocol::AcpBroadcastFrame>,
     event_store: Arc<EventStore>,
     /// Live control-state projection read by prompt dispatch.
     control_cache: Arc<crate::acp::control_cache::ControlStateCache>,
@@ -296,7 +296,7 @@ impl DrainWrites<'_> {
 
 impl ChannelSink {
     pub fn new(
-        tx: broadcast::Sender<crate::server::AcpBroadcastFrame>,
+        tx: broadcast::Sender<crate::acp::protocol::AcpBroadcastFrame>,
         event_store: Arc<EventStore>,
         control_cache: Arc<crate::acp::control_cache::ControlStateCache>,
     ) -> Self {
@@ -715,7 +715,7 @@ impl Persister {
                     return;
                 }
                 #[cfg(test)]
-                crate::server::acp_events::retry_test_gate::BlockingGate::wait(&format!(
+                crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
                     "{session_id}#accepted"
                 ));
                 let stored = attachments
@@ -880,7 +880,7 @@ impl Persister {
         };
         self.control_cache
             .record_start_error(session_id, start_error);
-        let _ = self.tx.send(crate::server::AcpBroadcastFrame {
+        let _ = self.tx.send(crate::acp::protocol::AcpBroadcastFrame {
             session_id: session_id.to_string(),
             seq,
             event: Arc::new(event.clone()),
@@ -1020,7 +1020,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn an_inline_purge_waits_for_an_accepted_publication() {
-        use crate::server::acp_events::retry_test_gate::BlockingGate;
+        use crate::acp::startup_claim::retry_test_gate::BlockingGate;
         use std::sync::atomic::Ordering::SeqCst;
         use std::time::{Duration, Instant};
         let (sink, store, _rx, _tmp) = channel_sink();

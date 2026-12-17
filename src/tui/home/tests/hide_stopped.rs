@@ -556,13 +556,6 @@ fn live_send_ends_when_a_grouping_change_hides_its_session() {
     assert!(env.view.live_send.is_none());
 }
 
-fn cursor_row_session(view: &HomeView) -> Option<String> {
-    match view.flat_items.get(view.cursor)? {
-        Item::Session { id, .. } => Some(id.clone()),
-        _ => None,
-    }
-}
-
 /// A grouping change can start hiding the selected session. The selection moves to that
 /// session's own group header, never to whichever session now sits at its old index.
 #[test]
@@ -583,42 +576,6 @@ fn a_grouping_change_that_hides_the_selection_selects_its_own_header() {
         "cursor on its own {header} header"
     );
     assert_eq!(env.view.selected_group.as_deref(), Some(header.as_str()));
-}
-
-/// `w` passes over an unread session the filter hides: selecting it would leave the preview and
-/// the next action on a row the list does not show. Shown again, the same session is the target.
-#[test]
-#[serial]
-fn w_skips_an_unread_session_the_filter_hides() {
-    let unread_before = crate::session::unread_enabled();
-    crate::session::set_unread_enabled(true);
-    let mut env = env_with_stopped(true);
-    let hidden = select_session(&mut env, "util-stopped-a");
-    env.view.mutate_instance(&hidden, |inst| inst.mark_unread());
-    press_y(&mut env);
-    let live = select_session(&mut env, "util-live");
-
-    env.view.handle_key(key(KeyCode::Char('w')), None);
-    assert_eq!(env.view.selected_session.as_deref(), Some(live.as_str()));
-    assert_eq!(
-        cursor_row_session(&env.view).as_deref(),
-        Some(live.as_str())
-    );
-
-    env.view.info_dialog = None;
-    press_y(&mut env);
-    select_session(&mut env, "util-live");
-    env.view.handle_key(key(KeyCode::Char('w')), None);
-    assert_eq!(
-        env.view.selected_session.as_deref(),
-        Some(hidden.as_str()),
-        "shown, the unread session is what w finds"
-    );
-    assert_eq!(
-        cursor_row_session(&env.view).as_deref(),
-        Some(hidden.as_str())
-    );
-    crate::session::set_unread_enabled(unread_before);
 }
 
 /// Restoring a stopped session from Archived or Trash while the filter is on brings it back
@@ -928,49 +885,6 @@ fn a_needs_you_filter_with_no_matches_clears_the_selection() {
     assert!(env.view.flat_items.is_empty());
     assert_eq!(env.view.selected_session, None);
     assert_eq!(env.view.selected_group, None);
-}
-
-/// `w` reaches a session in Error inside a collapsed group, as the header's count promises.
-#[test]
-#[serial]
-fn w_reaches_an_error_session_in_a_collapsed_group() {
-    let mut env = env_with_stopped(false);
-    env.view.apply_group_by(GroupByMode::Project);
-    let live = select_session(&mut env, "util-live");
-    let error = select_session(&mut env, "ops-stopped-b");
-    publish_statuses(
-        &mut env.view,
-        &[(&live, Status::Stopped), (&error, Status::Error)],
-    );
-    env.view
-        .project_group_collapsed
-        .insert("ops".to_string(), true);
-    env.view.rebuild_flat_items();
-    select_session(&mut env, "util-stopped-a");
-
-    env.view.handle_key(key(KeyCode::Char('w')), None);
-
-    assert_eq!(env.view.selected_session.as_deref(), Some(error.as_str()));
-}
-
-/// Under the needs-you filter, `w` with nothing else needing you stops at "No Available
-/// Sessions" instead of trying to reveal an idle row the filter hides.
-#[test]
-#[serial]
-fn w_under_the_needs_you_filter_skips_idle_rows_it_hides() {
-    let mut env = env_with_stopped(true);
-    let waiting = select_session(&mut env, "util-stopped-a");
-    publish_statuses(&mut env.view, &[(&waiting, Status::Waiting)]);
-    env.view.toggle_needs_you_only();
-    select_session(&mut env, "util-stopped-a");
-
-    env.view.handle_key(key(KeyCode::Char('w')), None);
-
-    assert_eq!(env.view.selected_session.as_deref(), Some(waiting.as_str()));
-    assert_eq!(
-        env.view.info_dialog.as_ref().map(|d| d.title()),
-        Some("No Available Sessions")
-    );
 }
 
 /// Revealing a session the needs-you filter hides, as creating one does, turns the filter off

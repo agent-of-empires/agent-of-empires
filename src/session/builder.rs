@@ -1608,7 +1608,7 @@ pub mod structured {
         if !is_bare_command(command) {
             let path = std::path::Path::new(command);
             if command.contains("${aoe_data_dir}") || path.is_absolute() {
-                return crate::cli::acp::command_present(command);
+                return crate::acp::command_lookup::command_present(command);
             }
             // Spawned from the project, so a relative path resolves there; a launch
             // directory that doesn't exist yet may still gain it.
@@ -3483,6 +3483,50 @@ mod tests {
             .unwrap();
         assert_eq!(sandbox.before_start_hook_env, ["TOKEN", "H=2"]);
         assert_eq!(sandbox.extra_env, Some(vec!["A=1".to_string()]));
+    }
+
+    /// The host's `agent` is Cursor's, the image's is Grok's, and one setting serves both.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_sandbox_created_after_v081_still_runs_the_images_agent() {
+        let home = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take("default");
+        let _bin = crate::session::test_support::install_login_shell_path_command(
+            home.path(),
+            "docker",
+            "#!/bin/sh\nexit 0\n",
+        );
+        let bin = home.path().join("bin");
+        std::fs::copy(bin.join("docker"), bin.join("cursor-agent")).unwrap();
+        std::os::unix::fs::symlink("cursor-agent", bin.join("agent")).unwrap();
+        let app = crate::session::get_app_dir().unwrap();
+        std::fs::write(
+            app.join("config.toml"),
+            "[session.custom_agents]\ngrok-work = \"agent\"\n\
+             [sandbox]\ncontainer_runtime = \"docker\"\ndefault_image = \"grok:latest\"\n",
+        )
+        .unwrap();
+        std::fs::write(app.join(".schema_version"), "80").unwrap();
+        crate::migrations::run_migrations().unwrap();
+
+        let project = tempfile::tempdir().unwrap();
+        for image in ["", "other-grok:1"] {
+            let mut params = custom_agent_params(project.path(), "grok-work");
+            params.sandbox = true;
+            params.sandbox_image = image.into();
+            let built = build_instance(params, &[], &[], "default")
+                .unwrap()
+                .instance;
+            assert_eq!(built.command, "agent", "{image:?}");
+            let want = if image.is_empty() {
+                "grok:latest"
+            } else {
+                image
+            };
+            assert_eq!(built.sandbox_info.unwrap().image, want);
+        }
     }
 
     #[test]

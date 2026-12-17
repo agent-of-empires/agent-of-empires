@@ -849,6 +849,7 @@ pub(crate) async fn start_server(
                                 message_keys,
                                 profile: profile.to_string(),
                                 cityhall_mode,
+                                acp_events_tx: acp_events_tx.clone(),
                             }))
                         }
                         Err(e) => {
@@ -1510,6 +1511,7 @@ pub(crate) async fn start_server(
 
     push::spawn_consumer(state.clone()).await;
     push::spawn_login_required_consumer(state.clone(), login_notices).await;
+    super::plugin_push::spawn_consumer(state.clone());
     {
         let profile = state.served_profile().clone();
         let scopes = login_helper_scopes(&state).await;

@@ -9,6 +9,10 @@ use std::time::Duration;
 use tokio::sync::{broadcast, RwLock};
 
 use super::state::{instance_lock_in, AppState};
+#[cfg(test)]
+pub(crate) use crate::acp::startup_claim::retry_test_gate;
+use crate::acp::startup_claim::StartupErrorClaim;
+pub(crate) use crate::acp::startup_claim::{RetryAttempt, RetryOrigin, RetryStarting};
 use crate::acp::state::Event;
 use crate::server::{acp_ws, api};
 
@@ -107,9 +111,9 @@ async fn pause_assignment_for_test(
 /// the warning names only the outcome so child text never reaches the default level.
 fn log_smart_rename_outcome(
     session: &str,
-    result: &Result<(), crate::session::smart_rename::SmartRenameError>,
+    result: &Result<(), crate::server::smart_rename::SmartRenameError>,
 ) {
-    use crate::session::smart_rename::SmartRenameError;
+    use crate::server::smart_rename::SmartRenameError;
     match result {
         Ok(()) => {}
         Err(SmartRenameError::Skipped(reason)) => {
@@ -603,7 +607,7 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
                 .smart_rename_inflight
                 .lock()
                 .expect("smart_rename_inflight poisoned");
-            crate::session::smart_rename::should_trigger_smart_rename(
+            crate::server::smart_rename::should_trigger_smart_rename(
                 frame.event.as_ref(),
                 &frame.session_id,
                 &attempted,
@@ -639,7 +643,7 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
                     .runtime
                     .work
                     .spawn("server.acp_event_effect", async move {
-                        let result = crate::session::smart_rename::try_smart_rename(
+                        let result = crate::server::smart_rename::try_smart_rename(
                             state_for_rename,
                             session_id.clone(),
                             crate::session::smart_rename::SmartRenameInput {
@@ -670,7 +674,7 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
                 .summary_inflight
                 .lock()
                 .expect("summary_inflight poisoned");
-            crate::session::conversation_summary::should_trigger_summary(
+            crate::server::conversation_summary::should_trigger_summary(
                 frame.event.as_ref(),
                 &frame.session_id,
                 &inflight,
@@ -683,10 +687,10 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
                 .runtime
                 .work
                 .spawn("server.acp_event_effect", async move {
-                    crate::session::conversation_summary::try_conversation_summary(
+                    crate::server::conversation_summary::try_conversation_summary(
                         state_for_summary,
                         session_id,
-                        crate::session::conversation_summary::SummaryTrigger::Auto,
+                        crate::server::conversation_summary::SummaryTrigger::Auto,
                     )
                     .await;
                 });
@@ -1614,82 +1618,6 @@ fn revival_pending_clears_on(status: Status) -> bool {
     )
 }
 
-/// The Retry attempt that owns a row's `Starting`, by session id; a frame that settles the row
-/// removes its entry. Never held across an await. Order: `instances`, then the supervisor's
-/// `workers`, then this map; a session's seq counter may be held when this map is taken
-/// ([`StartupErrorClaim`]), so nothing takes a counter while holding it. `retired_through` is
-/// read before this map is locked.
-pub(crate) type RetryStarting = std::sync::Mutex<std::collections::HashMap<String, RetryAttempt>>;
-
-/// A failed attempt's right to publish its startup error, re-checked when its seq is allocated.
-/// Watermarks are read under the owner lock, so the error is either allocated below a later
-/// attempt's watermark or not at all.
-pub(crate) struct StartupErrorClaim<'a> {
-    owners: &'a RetryStarting,
-    id: &'a str,
-    attempt: u64,
-}
-
-impl StartupErrorClaim<'_> {
-    /// The owner lock, while this attempt still owns an unsettled row.
-    pub(crate) fn owned(
-        &self,
-    ) -> Option<std::sync::MutexGuard<'_, std::collections::HashMap<String, RetryAttempt>>> {
-        #[cfg(test)]
-        retry_test_gate::BlockingGate::wait(&format!("{}#claim", self.id));
-        let owners = self.owners.lock().unwrap_or_else(|e| e.into_inner());
-        if !owners
-            .get(self.id)
-            .is_some_and(|owner| owner.attempt == self.attempt && !owner.rolled_back)
-        {
-            return None;
-        }
-        Some(owners)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RetryAttempt {
-    attempt: u64,
-    /// The latest event seq when the attempt began: frames at or below it are a retired worker's.
-    watermark: u64,
-    /// The launch's epoch, once admitted: once its worker is installed, the attempt can no
-    /// longer roll back. `None` while a resumed stop's sandbox is still being prepared.
-    epoch: Option<u64>,
-    /// The status the first attempt started from; a takeover keeps it.
-    origin: RetryOrigin,
-    /// The attempt's launch failed and its rollback restored the Error. Kept until the new worker
-    /// reports past its cutoff, since its startup error can arrive after the rollback.
-    rolled_back: bool,
-}
-
-#[cfg(test)]
-impl RetryAttempt {
-    pub(crate) fn is_rolled_back(&self) -> bool {
-        self.rolled_back
-    }
-
-    /// Marks `id`'s attempt rolled back, keeping its epoch and watermark.
-    pub(crate) fn mark_rolled_back_for_test(retry_starting: &RetryStarting, id: &str) {
-        retry_starting
-            .lock()
-            .unwrap()
-            .get_mut(id)
-            .expect("a Retry owns the row")
-            .rolled_back = true;
-    }
-
-    pub(crate) fn rolled_back_for_test() -> Self {
-        Self {
-            attempt: 0,
-            watermark: 0,
-            epoch: None,
-            origin: RetryOrigin::Error,
-            rolled_back: true,
-        }
-    }
-}
-
 static NEXT_RETRY_ATTEMPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Whether a status projected at `seq` predates a Retry, so it is the retired worker's and must
@@ -1705,18 +1633,6 @@ pub(crate) fn retired_before_retry(
         .unwrap_or_else(|e| e.into_inner())
         .get(&inst.id)
         .is_some_and(|owner| seq <= owner.retired_through(retired))
-}
-
-impl RetryAttempt {
-    /// The seq through which frames are a retired worker's: the watermark, or past what this
-    /// attempt's install published for the worker it replaced (cancelled requests, detached
-    /// background work). `retired` is the supervisor's `retired_through` for the session.
-    fn retired_through(&self, retired: Option<(u64, u64)>) -> u64 {
-        match retired {
-            Some((epoch, seq)) if Some(epoch) == self.epoch => self.watermark.max(seq),
-            _ => self.watermark,
-        }
-    }
 }
 
 /// The seq a fold's projection speaks for, for [`retired_before_retry`]: `last_seq`, unless a
@@ -1795,14 +1711,6 @@ fn report_failure_after_rollback(inst: &mut Instance, status_tx: &broadcast::Sen
         return;
     }
     apply_status_intent(inst, StatusPolicy::Authoritative, Status::Error, status_tx);
-}
-
-/// The status a Retry starts from, which decides what a failed launch leaves.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RetryOrigin {
-    Error,
-    /// A `Stopped` row that `resume_structured_stop` saved `Idle`.
-    ResumedStop,
 }
 
 impl RetryOrigin {
@@ -2598,164 +2506,6 @@ pub(crate) fn status_policy(event: &crate::acp::Event) -> Option<StatusPolicy> {
         | Event::SubagentUpdated { .. } => Some(StatusPolicy::Background),
         Event::RateLimitAutoResumed { .. } => Some(StatusPolicy::Heal),
         _ => None,
-    }
-}
-
-#[cfg(test)]
-pub(crate) mod retry_test_gate {
-    use tokio::sync::oneshot;
-
-    type Fault = fn() -> anyhow::Error;
-    static PREPARATION_FAULTS: std::sync::Mutex<Vec<(String, Fault)>> =
-        std::sync::Mutex::new(Vec::new());
-
-    /// Test-only: `id`'s next sandbox preparation fails with `fault()`.
-    pub(crate) fn fail_next_preparation(id: &str, fault: Fault) {
-        PREPARATION_FAULTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((id.to_owned(), fault));
-    }
-
-    pub(crate) fn take_preparation_fault(id: &str) -> Option<anyhow::Error> {
-        let mut faults = PREPARATION_FAULTS.lock().unwrap_or_else(|e| e.into_inner());
-        let at = faults.iter().position(|(fault, _)| fault == id)?;
-        Some(faults.remove(at).1())
-    }
-
-    type Gate = (Option<oneshot::Sender<()>>, Option<oneshot::Receiver<()>>);
-    static GATES: std::sync::Mutex<Vec<(String, Gate)>> = std::sync::Mutex::new(Vec::new());
-
-    /// Test-only: parks a Retry for `id` until released: its rollback, before it takes
-    /// `instances`; with `id#mode`, a spawn applying its mode to an installed worker; or with
-    /// `id#launched`, a spawn past both; with `id#retire`, an install between publishing for the
-    /// retired worker and its final cutoff; with `id#evidence`, a status read between its scan
-    /// and its apply; with `id#prepare`, a Retry before its sandbox is prepared. Dropping the
-    /// gate releases a parked Retry.
-    pub(crate) struct RevertGate {
-        id: String,
-        release: Option<oneshot::Sender<()>>,
-    }
-
-    impl RevertGate {
-        /// The gate, and a receiver that fires when a rollback parks at it.
-        pub(crate) fn arm(id: &str) -> (Self, oneshot::Receiver<()>) {
-            let (entered_tx, entered_rx) = oneshot::channel();
-            let (release_tx, release_rx) = oneshot::channel();
-            GATES
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((id.to_owned(), (Some(entered_tx), Some(release_rx))));
-            let gate = Self {
-                id: id.to_owned(),
-                release: Some(release_tx),
-            };
-            (gate, entered_rx)
-        }
-
-        pub(crate) fn release(mut self) {
-            if let Some(release) = self.release.take() {
-                let _ = release.send(());
-            }
-        }
-
-        pub(crate) async fn wait(id: &str) {
-            let gate = {
-                let mut gates = GATES.lock().unwrap_or_else(|e| e.into_inner());
-                gates
-                    .iter_mut()
-                    .find(|(gated, _)| gated == id)
-                    .map(|(_, (entered, release))| (entered.take(), release.take()))
-            };
-            if let Some((entered, Some(release))) = gate {
-                if let Some(entered) = entered {
-                    let _ = entered.send(());
-                }
-                // A dropped gate closes the channel, which releases the rollback too.
-                let _ = release.await;
-            }
-        }
-    }
-
-    impl Drop for RevertGate {
-        fn drop(&mut self) {
-            if let Some(release) = self.release.take() {
-                let _ = release.send(());
-            }
-            GATES
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|(gated, _)| gated != &self.id);
-        }
-    }
-
-    type BlockingSlot = (
-        Option<oneshot::Sender<()>>,
-        Option<std::sync::mpsc::Receiver<()>>,
-    );
-    static BLOCKING_GATES: std::sync::Mutex<Vec<(String, BlockingSlot)>> =
-        std::sync::Mutex::new(Vec::new());
-
-    /// Test-only: parks a startup error's allocation, which runs off the async workers, until
-    /// released: with `id#counter`, before it takes the session's seq counter; with `id#claim`,
-    /// holding the counter, before it re-checks ownership; with `id#allocate`, past the claim,
-    /// before it allocates. A parked thread gives up after 30 s, and dropping the gate
-    /// releases it.
-    pub(crate) struct BlockingGate {
-        id: String,
-        release: Option<std::sync::mpsc::SyncSender<()>>,
-    }
-
-    impl BlockingGate {
-        /// The gate, and a receiver that fires when an allocation parks at it.
-        pub(crate) fn arm(id: &str) -> (Self, oneshot::Receiver<()>) {
-            let (entered_tx, entered_rx) = oneshot::channel();
-            let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
-            BLOCKING_GATES
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((id.to_owned(), (Some(entered_tx), Some(release_rx))));
-            let gate = Self {
-                id: id.to_owned(),
-                release: Some(release_tx),
-            };
-            (gate, entered_rx)
-        }
-
-        pub(crate) fn release(mut self) {
-            if let Some(release) = self.release.take() {
-                let _ = release.send(());
-            }
-        }
-
-        pub(crate) fn wait(id: &str) {
-            let gate = {
-                let mut gates = BLOCKING_GATES.lock().unwrap_or_else(|e| e.into_inner());
-                gates
-                    .iter_mut()
-                    .find(|(gated, _)| gated == id)
-                    .map(|(_, (entered, release))| (entered.take(), release.take()))
-            };
-            if let Some((entered, Some(release))) = gate {
-                if let Some(entered) = entered {
-                    let _ = entered.send(());
-                }
-                // A dropped gate disconnects the channel, which releases the thread too.
-                let _ = release.recv_timeout(std::time::Duration::from_secs(30));
-            }
-        }
-    }
-
-    impl Drop for BlockingGate {
-        fn drop(&mut self) {
-            if let Some(release) = self.release.take() {
-                let _ = release.send(());
-            }
-            BLOCKING_GATES
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|(gated, _)| gated != &self.id);
-        }
     }
 }
 
@@ -7286,7 +7036,7 @@ mod tests {
     /// prompt text or credentials; the warning must name the outcome only.
     #[test]
     fn smart_rename_failure_log_never_carries_child_output() {
-        use crate::session::smart_rename::SmartRenameError;
+        use crate::server::smart_rename::SmartRenameError;
         let cases = [
             (
                 Err(SmartRenameError::Failed(
