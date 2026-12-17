@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::Semaphore;
 
 use super::push::{build_push_url, deliver, PushState, Subscription};
 use super::push_send::{build_client, PushPayload, PUSH_TTL_SECS};
@@ -13,6 +14,9 @@ use crate::plugin::phone_push::{PhonePush, PushTarget};
 
 /// How recently the user must have used aoe to see the message there instead.
 const IN_USE_WINDOW: Duration = Duration::from_secs(30);
+
+/// Sends at once. Apart from the Sessions' budget, so a busy plugin never holds up their pushes.
+const SEND_CONCURRENCY: usize = 4;
 
 pub(crate) fn spawn_consumer(state: Arc<AppState>) {
     let (Some(host), Some(push)) = (state.plugin_host.as_ref(), state.push.clone()) else {
@@ -28,6 +32,7 @@ pub(crate) fn spawn_consumer(state: Arc<AppState>) {
                 return;
             }
         };
+        let limit = Arc::new(Semaphore::new(SEND_CONCURRENCY));
         loop {
             let request = tokio::select! {
                 biased;
@@ -42,17 +47,26 @@ pub(crate) fn spawn_consumer(state: Arc<AppState>) {
                 }
                 Err(RecvError::Closed) => return,
             };
-            for (sub, payload) in messages(&state, &push, &request).await {
-                let (push, client) = (push.clone(), client.clone());
+            for message in messages(&state, &push, &request).await {
+                let (push, client, limit) = (push.clone(), client.clone(), limit.clone());
                 state.runtime.work.spawn("server.plugin_push", async move {
-                    let Ok(_permit) = push.send_semaphore.clone().acquire_owned().await else {
-                        return;
-                    };
-                    deliver(&push, &client, &sub, &payload, PUSH_TTL_SECS).await;
+                    send(&push, &client, &limit, &message).await;
                 });
             }
         }
     });
+}
+
+async fn send(
+    push: &PushState,
+    client: &reqwest::Client,
+    limit: &Semaphore,
+    (sub, payload): &(Subscription, PushPayload),
+) {
+    let Ok(_permit) = limit.acquire().await else {
+        return;
+    };
+    deliver(push, client, sub, payload, PUSH_TTL_SECS).await;
 }
 
 /// One message per subscribed device, or none when `request` must not leave aoe.
@@ -218,6 +232,25 @@ mod tests {
                 ("Desks: Ship it?", "Two checks.")
             );
         }
+    }
+
+    /// The device's key is no key, so a send ends as failed before it reaches the network.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn plugin_sends_and_session_sends_do_not_wait_for_each_other() {
+        let (_guard, state, push, _) = daemon().await;
+        let message = messages(&state, &push, &page()).await.remove(0);
+        let sessions = crate::server::push::SEND_CONCURRENCY as u32;
+        let _busy = push.send_semaphore.acquire_many(sessions).await.unwrap();
+        let client = build_client().unwrap();
+        let limit = Semaphore::new(1);
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            send(&push, &client, &limit, &message),
+        )
+        .await
+        .expect("a plugin's send waited for the Sessions' budget");
+        assert!(push.store.delivery(&message.0.endpoint).is_some());
     }
 
     #[tokio::test]
