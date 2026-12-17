@@ -4651,7 +4651,7 @@ exec sleep 60
                 cause: LaunchIndeterminateCause::OwnershipUnproven,
             }
         ));
-        assert!(stored.lock_for_input().is_err());
+        assert!(stored.lock_for_input(None).is_err());
         assert_eq!(std::fs::read(&births).unwrap(), b"x");
     }
 
