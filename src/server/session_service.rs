@@ -1550,7 +1550,7 @@ impl SessionService {
         let execution = match classified_as {
             // A turn cut for one agent must not reach a worker a resume started as another.
             Some(cut) => {
-                let (client, receiving, epoch) = self
+                let (client, receiving, epoch, pinned) = self
                     .acp_supervisor
                     .classified_receiver(id)
                     .await
@@ -1562,6 +1562,15 @@ impl SessionService {
                         cut_for = %cut.agent,
                         receiving = ?receiving,
                         "the ready worker runs another agent; withholding the turn"
+                    );
+                    return Err(SendTurnError::AgentChanged);
+                }
+                // The next drain cuts the rows again against the worker's pin.
+                if pinned.is_some_and(|pinned| pinned != cut.execution) {
+                    tracing::info!(
+                        target: "acp.queue",
+                        session = %id,
+                        "the ready worker runs another execution; withholding the turn"
                     );
                     return Err(SendTurnError::AgentChanged);
                 }
@@ -5569,6 +5578,53 @@ mod tests {
             assert_eq!(rows[0].text, "after");
             crate::process::worker_registry::delete(id).unwrap();
         }
+    }
+
+    /// A batch cut with one execution is withheld from a worker pinned with another, so the
+    /// drain leaves its rows queued and cuts them again against the pin.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_turn_cut_with_one_execution_is_withheld_from_a_worker_pinned_with_another() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let id = "pinned-reset";
+        let service = crate::server::test_support::build_test_app_state(vec![structured_idle_row(
+            id, "claude",
+        )])
+        .session_service
+        .clone();
+        let recorded = service
+            .acp_supervisor
+            .test_insert_worker_cmd_recording(id)
+            .await;
+        let _live = save_agent_record(id, "claude", true);
+        let core = crate::acp::agent_profiles::resolve("claude")
+            .execution
+            .clone();
+        let mut pin = core.clone();
+        pin.clear_aliases = vec!["/reset".into()];
+        service.acp_supervisor.test_pin(id, "claude", pin).await;
+        let cut = crate::acp::supervisor::Classified {
+            agent: "claude".into(),
+            execution: core,
+        };
+        let request = SendTurnRequest {
+            resume_authority: crate::process::worker_registry::ResumeAuthority::Automatic,
+            text: "/reset",
+            attachments: &[],
+            woke_idle_dormant: false,
+            prompt_ids: Vec::new(),
+            synthesized: false,
+            origin_session: None,
+            no_revive: false,
+            origin: crate::daemon::PromptOrigin::Unknown,
+        };
+        let outcome = service
+            .send_classified_turn(&SessionCaller::User, id, request, Some(cut))
+            .await;
+        assert!(matches!(outcome, Err(SendTurnError::AgentChanged)));
+        service.acp_supervisor.test_flush_worker_commands(id).await;
+        assert!(recorded.lock().unwrap().is_empty());
+        crate::process::worker_registry::delete(id).ok();
     }
 
     #[tokio::test]
