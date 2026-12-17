@@ -833,6 +833,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                     &*self.sink,
                     &self.next_seqs,
                     session_id,
+                    client.supports_subagents(),
                 ),
                 self.sink.unresolved_background_task_launches(session_id),
             )

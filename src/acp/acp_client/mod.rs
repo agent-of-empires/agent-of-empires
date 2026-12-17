@@ -1227,6 +1227,13 @@ impl AcpClient {
         Ok(resolver)
     }
 
+    /// Whether the agent reports its subagents as child sessions.
+    pub fn supports_subagents(&self) -> bool {
+        self.reattach
+            .as_ref()
+            .is_some_and(|spec| launch_profile(&spec.agent_key, spec.degraded).supports_subagents)
+    }
+
     /// Spawn tailers for sub-agents that survived a daemon restart, from
     /// every unresolved `BackgroundAgentLaunched` for the session. A send
     /// failure just means the connection already died; the caller's next

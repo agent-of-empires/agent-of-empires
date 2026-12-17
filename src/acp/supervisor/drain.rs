@@ -972,6 +972,7 @@ impl<S: BroadcastSink> Drain<S> {
             &*self.sink,
             &self.next_seqs,
             session_id,
+            client.supports_subagents(),
         );
         let open_tasks = self.sink.unresolved_background_task_launches(session_id);
         if !resumable.is_empty() {
