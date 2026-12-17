@@ -80,7 +80,6 @@ impl Instance {
             sandbox_launch: None,
             omp_capture_generation: None,
             lifecycle_generation: 0,
-            capture_span: None,
             resume_probe_failed_sid: None,
             resume_intent: ResumeIntent::Default,
             force_fresh_next_launch: false,

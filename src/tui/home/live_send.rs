@@ -599,17 +599,19 @@ impl LiveSendWorker {
                 still_owner
             };
             let target_lost = |pane: Option<&crate::session::LegacyToolObservation>| {
-                let lost = pane.is_some_and(|pane| {
-                    !session
-                        .observe_input_pane(&pane.identity.pane_id)
-                        .is_ok_and(|current| current == *pane)
-                });
+                let matches_physical = || {
+                    pane.is_some_and(|pane| {
+                        session
+                            .observe_input_pane(&pane.identity.pane_id)
+                            .is_ok_and(|current| current == *pane)
+                    })
+                };
+                if let Some(pin) = &input_pane {
+                    return pane.is_some() && pin.confirm_loss(|_| matches_physical());
+                }
+                let lost = pane.is_some() && !matches_physical();
                 if lost {
-                    if let Some(pin) = &input_pane {
-                        pin.lost.store(true, Ordering::Relaxed);
-                    } else {
-                        thread_lock_lost.store(true, Ordering::Relaxed);
-                    }
+                    thread_lock_lost.store(true, Ordering::Relaxed);
                 }
                 lost
             };
@@ -639,7 +641,9 @@ impl LiveSendWorker {
                         }
                         if observed.is_none() {
                             observed = observe();
-                            batch.retain(|msg| matches!(msg, WorkerMsg::Resize { .. }));
+                            if observed.is_none() {
+                                batch.retain(|msg| matches!(msg, WorkerMsg::Resize { .. }));
+                            }
                         }
                         // Size ownership only gates resize. Input stays tied to the pane.
                         let mut resize_unverified = false;
@@ -4262,6 +4266,22 @@ mod tests {
         );
 
         let session = create_live_send_fixture(guard.name());
+        let target = format!("{}:^.0", guard.name());
+        worker.send(TmuxKey::Literal("FIRST-BOUND-BATCH".into()));
+        worker.send(TmuxKey::Named("Enter".into()));
+        wait_until(
+            "first batch delivered after pane admission",
+            std::time::Duration::from_secs(5),
+            || {
+                let output = crate::tmux::tmux_command()
+                    .args(["capture-pane", "-p", "-t", &target])
+                    .output()
+                    .expect("capture admitted input");
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .contains("INPUT-ACK:FIRST-BOUND-BATCH")
+            },
+        );
 
         worker.resize(60, 20);
         wait_until(

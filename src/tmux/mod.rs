@@ -50,20 +50,6 @@ pub fn tmux_pipe_version_supported(version: &str) -> bool {
     }
 }
 
-#[doc(hidden)]
-#[cfg(feature = "e2e-tests")]
-pub fn tmux_pipe_input_version_supported(version: &str) -> bool {
-    #[cfg(unix)]
-    {
-        vt::parse_tmux_pipe_input_support(version) == Some(true)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = version;
-        false
-    }
-}
-
 #[cfg(any(test, debug_assertions))]
 #[doc(hidden)]
 pub mod test_support {

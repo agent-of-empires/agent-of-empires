@@ -217,10 +217,9 @@ pub(crate) use storage::{
     acquire_storage_shared_flock, atomic_write, backup_before_migration, read_file_no_follow,
     read_file_no_follow_bytes, remove_file_no_follow_if, replace_file_no_follow,
     resolve_symlink_chain, try_acquire_storage_flock, CaptureStorage, GroupMovePlan, LaunchConfig,
-    LifecycleRelease, LockedDataFile, NativeInputRevision, NativeInputStore,
-    NativeStoreUnavailable, ProfileMoveRejected, RefusedLaunchRelease, SessionCommitApplied,
-    SessionMutation, SessionStore, StorageFlock, StorageTransition, MAX_SYMLINK_HOPS,
-    STORAGE_LOCK_FILENAME,
+    LifecycleRelease, LockedDataFile, NativeStoreUnavailable, ProfileMoveRejected,
+    RefusedLaunchRelease, SessionCommitApplied, SessionMutation, SessionStore, StorageFlock,
+    StorageTransition, MAX_SYMLINK_HOPS, STORAGE_LOCK_FILENAME,
 };
 pub use storage::{
     load_recent_projects, load_workspace_ordering, recent_project_entry_for, record_recent_project,

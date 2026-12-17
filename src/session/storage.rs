@@ -1379,73 +1379,6 @@ pub struct Storage {
     file_watch: Arc<FileWatchService>,
 }
 
-/// A channel-local binding to the profile and the current sessions-file name.
-pub(crate) struct NativeInputStore {
-    storage: Storage,
-    lifecycle_leaf: std::ffi::OsString,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct NativeInputRevision {
-    profile_identity: (u64, u64),
-    sessions: super::anchored_fs::DataFileStamp,
-}
-
-impl NativeInputStore {
-    pub(crate) fn profile(&self) -> &str {
-        self.storage.profile()
-    }
-
-    pub(crate) fn acquire_lifecycle_lock(&self) -> Result<StorageFlock> {
-        let files = self
-            .storage
-            .files
-            .as_deref()
-            .context("unbound input store")?;
-        let (file, _) = files.directory.open_lock(&self.lifecycle_leaf)?;
-        // Never queue a keystroke behind another process's lifecycle mutation.
-        try_acquire_open_storage_flock(file)?.context("terminal lifecycle is busy")
-    }
-
-    /// Inspect the current directory entry, never a retained data-file descriptor.
-    pub(crate) fn revision(&self) -> Result<NativeInputRevision> {
-        self.storage.verify_bound_profile()?;
-        let files = self
-            .storage
-            .files
-            .as_deref()
-            .context("unbound input store")?;
-        let sessions = files
-            .sessions
-            .stamp()?
-            .context("native input sessions file is missing")?;
-        Ok(NativeInputRevision {
-            profile_identity: self.storage.bound_profile_identity()?,
-            sessions,
-        })
-    }
-
-    pub(crate) fn load_complete(&self) -> Result<(NativeInputRevision, Vec<Instance>)> {
-        let files = self
-            .storage
-            .files
-            .as_deref()
-            .context("unbound input store")?;
-        let (file, _) = files
-            .directory
-            .open_lock(std::ffi::OsStr::new(STORAGE_LOCK_FILENAME))?;
-        FileExt::try_lock_shared(&file).context("terminal storage read lock unavailable")?;
-        let _flock = StorageFlock { file };
-        let revision = self.revision()?;
-        let rows = self.storage.load_instances_complete()?;
-        anyhow::ensure!(
-            revision == self.revision()?,
-            "native input sessions revision changed while reading"
-        );
-        Ok((revision, rows))
-    }
-}
-
 pub(crate) type SessionMutation<'a> =
     dyn FnMut(&mut Vec<Instance>, &mut Vec<Group>) -> Result<()> + 'a;
 
@@ -1649,7 +1582,6 @@ impl LaunchConfig {
 pub(crate) enum CaptureStorage<'a> {
     Profiles(&'a Arc<FileWatchService>),
     Scoped(&'a dyn SessionStore),
-    Provided(&'a dyn Fn(&str) -> Result<&'a dyn SessionStore>),
 }
 
 impl CaptureStorage<'_> {
@@ -1660,8 +1592,12 @@ impl CaptureStorage<'_> {
     ) -> Result<LaunchConfig> {
         match self {
             Self::Profiles(_) => Ok(local_launch_configuration(profile, project)),
-            Self::Scoped(_) | Self::Provided(_) => {
-                self.with_store(profile, |storage| storage.launch_configuration(project))
+            Self::Scoped(storage) => {
+                anyhow::ensure!(
+                    storage.storage().profile() == profile,
+                    "capture profile changed during launch"
+                );
+                storage.launch_configuration(project)
             }
         }
     }
@@ -1671,19 +1607,19 @@ impl CaptureStorage<'_> {
         profile: &str,
         action: impl FnOnce(&dyn SessionStore) -> Result<R>,
     ) -> Result<R> {
-        let storage = match self {
+        match self {
             Self::Profiles(file_watch) => {
                 let storage = Storage::new(profile, (*file_watch).clone())?;
-                return action(&storage);
+                action(&storage)
             }
-            Self::Scoped(storage) => *storage,
-            Self::Provided(provider) => provider(profile)?,
-        };
-        anyhow::ensure!(
-            storage.storage().profile() == profile,
-            "capture profile changed during launch"
-        );
-        action(storage)
+            Self::Scoped(storage) => {
+                anyhow::ensure!(
+                    storage.storage().profile() == profile,
+                    "capture profile changed during launch"
+                );
+                action(*storage)
+            }
+        }
     }
 }
 
@@ -2162,15 +2098,6 @@ impl Storage {
     /// [`Storage::open`] without file-watch subscriptions.
     pub fn open_unwatched(profile: &str) -> Result<Self> {
         Self::open(profile, FileWatchService::noop())
-    }
-
-    pub(crate) fn bind_native_input(self, instance_id: &str) -> Result<NativeInputStore> {
-        super::validate_instance_id(instance_id)?;
-        self.verify_bound_profile()?;
-        Ok(NativeInputStore {
-            storage: self,
-            lifecycle_leaf: format!("{INSTANCE_LIFECYCLE_LOCK_PREFIX}{instance_id}.lock").into(),
-        })
     }
 
     /// Serialize launch/restart and explicit resume-target mutation for one
@@ -4860,73 +4787,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    #[serial]
-    fn native_input_refuses_contended_lifecycle_and_storage_locks() -> Result<()> {
-        let temp = tempdir()?;
-        let _home = setup_test_home(temp.path());
-        let storage = Storage::new_unwatched("default")?;
-        let row = Instance::new("native input", "/tmp");
-        storage.update(|rows, _| {
-            rows.push(row.clone());
-            Ok(())
-        })?;
-        let id = row.id;
-        let native = Storage::open_reference("default")?.bind_native_input(&id)?;
-        let lifecycle = storage.acquire_instance_lifecycle_lock(&id)?;
-        let path = storage.sessions_path.parent().unwrap();
-        let data = acquire_storage_flock(path, STORAGE_LOCK_FILENAME)?;
-        let (send, receive) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            let _ = send.send(native.acquire_lifecycle_lock().err());
-            let _ = send.send(native.load_complete().err());
-        });
-        let result = [
-            receive.recv_timeout(std::time::Duration::from_secs(3)),
-            receive.recv_timeout(std::time::Duration::from_secs(3)),
-        ];
-        drop((lifecycle, data));
-        worker.join().expect("lock test worker exited");
-        assert!(result[0].as_ref().is_ok_and(|e| e
-            .as_ref()
-            .is_some_and(|e| e.to_string().contains("lifecycle is busy"))));
-        assert!(result[1].as_ref().is_ok_and(|e| e
-            .as_ref()
-            .is_some_and(|e| e.to_string().contains("storage read lock unavailable"))));
-        Ok(())
-    }
-
-    #[test]
-    #[serial]
-    fn native_input_uses_the_bound_relative_parent_sessions_file() -> Result<()> {
-        let temp = tempdir()?;
-        let _home = setup_test_home(temp.path());
-        let profile = super::super::get_profile_dir("relative-native-input")?;
-        let shared = profile.parent().unwrap().join("shared");
-        fs::create_dir(&shared)?;
-        fs::write(shared.join("sessions.json"), b"[]")?;
-        let link = profile.join("sessions.json");
-        std::os::unix::fs::symlink("../shared/sessions.json", &link)?;
-        let storage = Storage::open_reference("relative-native-input")?;
-        let instance = Instance::new("native input", "/tmp");
-        storage.update(|rows, _| {
-            rows.push(instance.clone());
-            Ok(())
-        })?;
-        let native = storage.bind_native_input(&instance.id)?;
-        let (_, rows) = native.load_complete()?;
-        assert_eq!(rows[0].id, instance.id);
-
-        fs::write(shared.join("replacement.json"), b"[]")?;
-        fs::remove_file(&link)?;
-        std::os::unix::fs::symlink("../shared/replacement.json", &link)?;
-        assert!(
-            native.load_complete().is_err(),
-            "old binding must reject the new target"
-        );
-        Ok(())
-    }
-
     #[test]
     #[serial]
     fn bound_profile_commit_syncs_each_resolved_parent_before_success() -> Result<()> {

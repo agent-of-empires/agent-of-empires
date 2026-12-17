@@ -110,15 +110,6 @@ impl Instance {
             return Err(LifecycleReservationError::Busy(LifecycleOperation::Trash));
         }
         let generation = self.next_available_lifecycle_generation(ttl, now)?;
-        self.capture_span = (operation == LifecycleOperation::Capture).then(|| CaptureSpan {
-            base: self
-                .capture_span
-                .filter(|span| {
-                    span.through == self.lifecycle_generation && span.base < span.through
-                })
-                .map_or(self.lifecycle_generation, |span| span.base),
-            through: generation,
-        });
         self.lifecycle_generation = generation;
         self.failed_purge = None;
         self.lifecycle_reservation = Some(LifecycleReservation {
@@ -127,14 +118,6 @@ impl Instance {
             at: now,
         });
         Ok(generation)
-    }
-
-    pub(crate) fn accepts_terminal_input_generation(&self, selected: u64) -> bool {
-        selected == self.lifecycle_generation
-            || self.capture_span.is_some_and(|span| {
-                span.through == self.lifecycle_generation
-                    && (span.base..span.through).contains(&selected)
-            })
     }
 
     pub fn lifecycle_reservation_is_owned(
@@ -587,18 +570,13 @@ impl Instance {
                     stored.set_idle_entry(None);
                 }
             }
-            acquired = Some((
-                generation,
-                stored.lifecycle_reservation.clone(),
-                stored.capture_span,
-            ));
+            acquired = Some((generation, stored.lifecycle_reservation.clone()));
             Ok(())
         })?;
-        let Some((generation, reservation, capture_span)) = acquired else {
+        let Some((generation, reservation)) = acquired else {
             anyhow::bail!("session {} no longer exists", self.id);
         };
         self.lifecycle_generation = generation;
-        self.capture_span = capture_span;
         self.failed_purge = None;
         self.lifecycle_reservation = reservation;
         if let Some(status) = status {

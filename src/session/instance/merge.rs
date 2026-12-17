@@ -125,7 +125,6 @@ impl Instance {
             self.last_error_evidence = src.last_error_evidence;
         }
         self.lifecycle_generation = src.lifecycle_generation;
-        self.capture_span = src.capture_span;
         self.status = src.status;
         // A launch decided before a peer archived the row reports a pane
         // the archive tore down.

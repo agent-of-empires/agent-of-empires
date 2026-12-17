@@ -2,7 +2,7 @@
 
 import type { RefObject } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { BLOCKED_HOLD_MS, LiveTerminalView } from "../LiveTerminalView";
 import { makeSession } from "./fixtures";
 
@@ -284,13 +284,19 @@ describe("LiveTerminalView control strip", () => {
     expect(strip()!.className).not.toContain("ring-brand");
   });
 
-  it("while disconnected, holds 'terminal not connected' for explicit sends only", async () => {
-    Object.assign(live.state, { connected: false, ownerKnown: false, retryCount: 7 });
-    await mount();
-    typeBlocked();
+  it("reports rejected typed input before the reconnect banner appears", async () => {
+    Object.assign(live.state, { connected: false, ownerKnown: false, reconnecting: true });
+    const { rerender } = await mount();
+    vi.useFakeTimers();
     expect(strip()).toBeNull();
-    act(() => void live.pasted?.("x", false));
+    typeBlocked();
     expect(status()).toBe("Not sent: terminal not connected.");
-    await waitFor(() => expect(screen.getByText("Connection lost")).toBeTruthy());
+    act(() => vi.advanceTimersByTime(1500));
+    typeBlocked();
+    act(() => vi.advanceTimersByTime(1000));
+    expect(status()).toBe("Not sent: terminal not connected.");
+    Object.assign(live.state, { connected: true, ownerKnown: true, isOwner: true, reconnecting: false });
+    rerender(<View />);
+    expect(strip()).toBeNull();
   });
 });

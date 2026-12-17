@@ -1,11 +1,7 @@
 //! Shared in-process VT channel.
 //!
 //! A `tmux pipe-pane` stream feeds a pane's raw output into an in-process
-//! [`vt100::Parser`] (a real grid: alt-screen buffer, cursor, mouse/DEC modes),
-//! and, where tmux can take it safely (`tmux_supports_pipe_pane_input`), the
-//! same full-duplex unix socket carries keystroke bytes back to the pane. tmux
-//! still owns the pane (process, persistence, kill-tree); only the live
-//! render/input transport lives here.
+//! [`vt100::Parser`] (alt-screen buffer, cursor, mouse and DEC modes).
 //!
 //! One [`VtChannel`] per tmux session, shared and refcounted by native live
 //! previews. The channel tears down (disables the pipe, stops the forwarder)
@@ -483,14 +479,6 @@ fn open_within(since: u64, now_ms: u64, window_ms: u64) -> bool {
     since != 0 && now_ms.saturating_sub(since) < window_ms
 }
 
-/// `aoe __vt-pipe <socket>`: the `pipe-pane` forwarder. tmux connects the
-/// pane's OUTPUT to this process's stdin and, when armed `-IO`, the pane's
-/// INPUT to its stdout (`-O` only leaves stdout on /dev/null), so:
-///   - stdin (pane output) -> socket  (a viewer reads it into a vt100 grid)
-///   - socket -> stdout (pane input)  (a viewer writes keystrokes, no fork)
-///
-/// One full-duplex unix socket carries both directions. Unbuffered: direct
-/// `write(2)` per chunk so a keystroke is not stalled behind a stdio buffer.
 /// Drain-barrier probe and acknowledgement exchanged on the forwarder's
 /// control socket. The channel sends [`DRAIN_PROBE`] before installing a
 /// snapshot; the forwarder answers [`DRAIN_ACK`] only between forwarding
@@ -540,7 +528,6 @@ pub(crate) fn run_pipe(socket: &str) -> std::io::Result<()> {
 /// Returns as soon as the reader closes the socket, even with the pane idle;
 /// tmux then clears the pipe because this process exits.
 fn run_pipe_from(stdin_fd: std::os::fd::RawFd, socket: &str) -> std::io::Result<()> {
-    use std::io::Write;
     let sock_r = UnixStream::connect(socket)?;
     let sock_w = sock_r.try_clone()?;
     // Drain-barrier control socket next to the data socket. Read-only OSC 52
@@ -556,22 +543,7 @@ fn run_pipe_from(stdin_fd: std::os::fd::RawFd, socket: &str) -> std::io::Result<
         let _ = sock_w.shutdown(std::net::Shutdown::Write);
     });
 
-    // socket -> stdout (pane input)
-    let mut sock_r = sock_r;
-    let mut stdout = std::io::stdout().lock();
-    let mut buf = [0u8; 4096];
-    loop {
-        match sock_r.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if stdout.write_all(&buf[..n]).is_err() {
-                    break;
-                }
-                let _ = stdout.flush();
-            }
-            Err(_) => break,
-        }
-    }
+    let _ = std::io::copy(&mut &sock_r, &mut std::io::sink());
     Ok(())
 }
 
@@ -893,40 +865,14 @@ fn lookup_osc52(session: &str) -> Option<Arc<Osc52Channel>> {
         .and_then(Weak::upgrade)
 }
 
-/// DECCKM state of `session`'s pane as its *live* grid last saw it, readable
-/// whether or not the channel accepts socket input: `send-keys -H` is as
-/// literal as the socket, so the web terminal re-encodes cursor keys either
-/// way. `None` when no live channel exists.
-pub(crate) fn cursor_mode(session: &str) -> Option<bool> {
-    lookup(session)
-        .filter(|c| c.is_alive())
-        .map(|c| c.app_cursor.load(Ordering::Relaxed))
-}
-
-/// Select the live input writer before attempting delivery. A failed write must
-/// not fall back to another writer because it may already have delivered bytes.
-pub(crate) fn live_input_writer(session: &str) -> Option<Arc<VtChannel>> {
-    lookup(session).filter(|channel| channel.input && channel.is_alive())
-}
-
+/// DECCKM from the live grid only if it represents the same pane as guarded input.
 pub(crate) fn cursor_mode_for_pane(
     session: &str,
     pane: &crate::session::LegacyToolObservation,
 ) -> Option<bool> {
     lookup(session)
         .filter(|channel| channel.is_alive() && channel.matches_input_pane(pane))
-        .map(|channel| channel.input_cursor_mode())
-}
-
-/// tmux's paste: LF becomes CR, wrapped in bracketed-paste markers only when the pane
-/// enabled DECSET 2004.
-fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
-    let body = text.replace('\n', "\r");
-    if bracketed {
-        format!("\x1b[200~{body}\x1b[201~").into_bytes()
-    } else {
-        body.into_bytes()
-    }
+        .map(|channel| channel.app_cursor.load(Ordering::Relaxed))
 }
 
 /// Single-quote a path for the `/bin/sh -c` line `tmux pipe-pane` runs.
@@ -1785,18 +1731,6 @@ fn tmux_supports_pipe_pane_io(deadline: &crate::tmux::TmuxCommandDeadline) -> bo
     })
 }
 
-/// Whether keystrokes may ride the pipe's `-I` side. Through 3.7a, a pane that
-/// exits under `remain-on-exit` frees its pty event but keeps its pipe, so the
-/// next byte the pipe process writes is a NULL `bufferevent_write` that kills
-/// the whole tmux server and every session on it (upstream fix f751d3f, after
-/// 3.7a). Below that, channels arm `-O` only and input stays on `send-keys`.
-fn tmux_supports_pipe_pane_input(deadline: &crate::tmux::TmuxCommandDeadline) -> bool {
-    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    cached_tmux_support(&SUPPORTED, || {
-        parse_tmux_pipe_input_support(&tmux_version(deadline)?)
-    })
-}
-
 fn tmux_version(deadline: &crate::tmux::TmuxCommandDeadline) -> Option<String> {
     let mut command = crate::tmux::tmux_command();
     command.arg("-V");
@@ -1823,10 +1757,6 @@ fn cached_tmux_support(
 
 pub(super) fn parse_tmux_pipe_support(version: &str) -> Option<bool> {
     parse_tmux_version(version).map(|v| v >= (3, 4))
-}
-
-pub(super) fn parse_tmux_pipe_input_support(version: &str) -> Option<bool> {
-    parse_tmux_version(version).map(|v| v >= (3, 8))
 }
 
 fn parse_tmux_version(version: &str) -> Option<(u32, u32)> {
@@ -2219,10 +2149,7 @@ fn stop_and_wake_reader(stop: &AtomicBool, sock_path: &std::path::Path) {
     let _ = UnixStream::connect(sock_path);
 }
 
-/// The channel's reader loop: accept the forwarder's connection, publish the
-/// writable half for input dispatch, then pump pane output into the vt100
-/// grid, waking viewers on every change. Runs on its own thread; exits on
-/// pipe EOF, socket error, or `stop`.
+/// Pump the forwarder's output into the grid until it closes or we stop.
 fn run_reader(listener: UnixListener, ctx: ReaderCtx, clock: impl Fn() -> u64) {
     run_reader_with_wait(listener, ctx, clock, |fd| unsafe { libc::poll(fd, 1, 200) });
 }
@@ -2237,11 +2164,10 @@ fn run_reader_with_wait(
         VtLifecycle::fail(&ctx.lifecycle);
         return;
     };
-    // Publish the writable half so input dispatch can reach the pane.
+    // The seed fence inspects the data socket queue through this descriptor.
     if let Ok(w) = conn.try_clone() {
         *ctx.stream.lock().unwrap() = Some(w);
     }
-    // Now the live single-writer; `acquire` waits for this.
     VtLifecycle::Live.store(&ctx.lifecycle);
     let mut buf = [0u8; 8192];
     let mut osc52 = Osc52Scanner::new();
@@ -2347,7 +2273,6 @@ fn run_reader_with_wait(
             },
         }
     }
-    // No longer the live single-writer: input and capture fall back.
     VtLifecycle::fail(&ctx.lifecycle);
     // Wake parked viewers so they observe the death promptly
     // instead of waiting out their heartbeat sleep.
@@ -2355,15 +2280,10 @@ fn run_reader_with_wait(
     ctx.notify_viewers();
 }
 
-/// One shared pane channel: a vt100 grid fed by a `pipe-pane` byte stream,
-/// plus the writable half of the same socket for keystroke injection. Methods
-/// take `&self` (interior mutability) so many viewers share one `Arc`.
+/// One shared vt100 grid fed by a `pipe-pane` output stream.
 pub(crate) struct VtChannel {
     /// tmux session name; the registry key.
     name: String,
-    /// Armed `-IO` (keystrokes ride the socket) rather than `-O` only (input
-    /// stays on `send-keys`); see `tmux_supports_pipe_pane_input`.
-    input: bool,
     /// Fencing token for this exact pipe generation.
     owner_id: String,
     /// Server-unique pane ID, fixed for this channel generation.
@@ -2789,13 +2709,11 @@ impl VtChannel {
             sh_quote(&exe.to_string_lossy()),
             sh_quote(&sock_path.to_string_lossy())
         );
-        let input = tmux_supports_pipe_pane_input(deadline);
-        let flags = if input { "-IO" } else { "-O" };
         // The grid needs the pipe, so it replaces any existing pipe-pane. Release closes
         // it only when the recorded pid matches, so the replaced pipe is not restored.
         // The observer can poll instead, so it refuses to arm over one.
         let armed = session
-            .arm_vt_pipe_if_owner_with_deadline(&owner, &target, flags, &pipe_cmd, false, deadline);
+            .arm_vt_pipe_if_owner_with_deadline(&owner, &target, "-O", &pipe_cmd, false, deadline);
         if !armed {
             tracing::warn!(%target, "vt: tmux pipe-pane failed; falling back to capture");
             stop_and_wake_reader(&stop, &sock_path);
@@ -2812,12 +2730,7 @@ impl VtChannel {
             run_drain_listener(control_listener, control_stop, control_drain)
         });
 
-        // Wait for the forwarder to actually connect before publishing the
-        // channel. `input_mode` treats a live channel as the single-writer and
-        // sends ALL pane input through the socket; if we returned during this
-        // startup gap, early keystrokes would hit a not-yet-connected socket
-        // and be dropped instead of falling back to `send-keys`. If the
-        // forwarder never connects, tear down and fall back to capture.
+        // Publish only after the data and drain sockets both connect.
         let connect_deadline = (Instant::now() + Duration::from_millis(500)).min(deadline.deadline);
         while VtLifecycle::load(&lifecycle) != VtLifecycle::Live
             || drain.lock().unwrap().stream.is_none()
@@ -2899,7 +2812,6 @@ impl VtChannel {
 
         Ok(Self {
             name: name.to_string(),
-            input,
             owner_id: owner,
             target,
             server_pid,
@@ -3431,8 +3343,8 @@ impl VtChannel {
         VtLifecycle::load(&self.lifecycle)
     }
     #[cfg(feature = "e2e-tests")]
-    pub(crate) fn e2e_arm_result(&self) -> (bool, &str) {
-        (self.input, &self.owner_id)
+    pub(crate) fn e2e_owner(&self) -> &str {
+        &self.owner_id
     }
 
     /// Take the newest OSC 52 clipboard write the pane has emitted since the
@@ -3481,33 +3393,6 @@ impl VtChannel {
         self.physical.as_ref() == Some(physical)
     }
 
-    pub(crate) fn input_cursor_mode(&self) -> bool {
-        self.app_cursor.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn is_current_input_writer(self: &Arc<Self>) -> bool {
-        live_input_writer(&self.name).is_some_and(|current| Arc::ptr_eq(&current, self))
-    }
-
-    pub(crate) fn paste_input(&self, text: &str) -> bool {
-        let bracketed = self
-            .parser
-            .lock()
-            .is_ok_and(|p| p.screen().bracketed_paste());
-        self.write_input(&paste_bytes(text, bracketed))
-    }
-
-    pub(crate) fn write_input(&self, bytes: &[u8]) -> bool {
-        use std::io::Write;
-        if !self.input {
-            return false;
-        }
-        let mut guard = self.stream.lock().unwrap();
-        match guard.as_mut() {
-            Some(stream) => stream.write_all(bytes).is_ok(),
-            None => false,
-        }
-    }
     pub(crate) fn shutdown_with_deadline(&self, deadline: &crate::tmux::TmuxCommandDeadline) {
         if self.stop.swap(true, Ordering::Relaxed) {
             return;
@@ -3846,18 +3731,12 @@ impl Drop for Osc52Channel {
     }
 }
 
-/// Test double for a channel that never armed a pipe: no reader thread, no
-/// socket, flags set by the caller. Shared with consumer tests in other modules.
+/// Test double for a channel that never armed a pipe.
 #[cfg(test)]
-pub(crate) fn dummy_channel_with_input(
-    name: &str,
-    dir: &std::path::Path,
-    input: bool,
-) -> (Arc<VtChannel>, Arc<AtomicU8>) {
+fn dummy_output_channel(name: &str, dir: &std::path::Path) -> (Arc<VtChannel>, Arc<AtomicU8>) {
     let lifecycle = Arc::new(AtomicU8::new(VtLifecycle::Starting as u8));
     let ch = Arc::new(VtChannel {
         name: name.to_string(),
-        input,
         owner_id: new_pipe_owner_id(),
         target: format!("={name}:^"),
         server_pid: String::new(),
@@ -3892,16 +3771,19 @@ pub(crate) fn dummy_channel_with_input(
     (ch, lifecycle)
 }
 
-/// Publish a live test double for `name` with the given input capability and
-/// DECCKM state, as `acquire` would. The returned `Arc` keeps it registered.
+/// Publish a test grid with the same physical receipt as a real pipe.
 #[cfg(test)]
 pub(crate) fn register_live_for_test(
     name: &str,
     dir: &std::path::Path,
-    input: bool,
     app_cursor: bool,
 ) -> Arc<VtChannel> {
-    let (channel, lifecycle) = dummy_channel_with_input(name, dir, input);
+    let (mut channel, lifecycle) = dummy_output_channel(name, dir);
+    Arc::get_mut(&mut channel).unwrap().physical =
+        crate::tmux::utils::observe_pane(name, &crate::tmux::TmuxCommandDeadline::new())
+            .ok()
+            .flatten()
+            .map(|(receipt, _, _)| receipt);
     channel.app_cursor.store(app_cursor, Ordering::Relaxed);
     VtLifecycle::Live.store(&lifecycle);
     REGISTRY
@@ -3911,17 +3793,6 @@ pub(crate) fn register_live_for_test(
     channel
 }
 
-#[cfg(test)]
-pub(crate) fn register_live_input_peer_for_test(
-    name: &str,
-    dir: &std::path::Path,
-) -> (Arc<VtChannel>, UnixStream) {
-    let channel = register_live_for_test(name, dir, true, false);
-    let (writer, peer) = UnixStream::pair().expect("native input socket pair");
-    *channel.stream.lock().unwrap() = Some(writer);
-    (channel, peer)
-}
-
 /// [`register_live_for_test`] holding `target`, as a channel armed on that pane would.
 #[cfg(test)]
 pub(crate) fn register_live_target_for_test(
@@ -3929,7 +3800,7 @@ pub(crate) fn register_live_target_for_test(
     dir: &std::path::Path,
     target: &str,
 ) -> Arc<VtChannel> {
-    let (mut channel, lifecycle) = dummy_channel_with_input(name, dir, false);
+    let (mut channel, lifecycle) = dummy_output_channel(name, dir);
     Arc::get_mut(&mut channel).expect("fresh channel").target = target.to_string();
     VtLifecycle::Live.store(&lifecycle);
     REGISTRY
@@ -4035,13 +3906,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn paste_bytes_mirror_tmux_paste_buffer() {
-        assert_eq!(paste_bytes("a\nb", false), b"a\rb");
-        assert_eq!(paste_bytes("a\nb", true), b"\x1b[200~a\rb\x1b[201~");
-        assert_eq!(paste_bytes("", true), b"\x1b[200~\x1b[201~");
-    }
-
-    #[test]
     fn pipe_owner_ids_are_unique_per_channel_generation() {
         assert_ne!(new_pipe_owner_id(), new_pipe_owner_id());
     }
@@ -4066,30 +3930,6 @@ mod tests {
         ];
         for (version, expected) in cases {
             assert_eq!(parse_tmux_pipe_support(version), expected, "{version}");
-        }
-    }
-
-    #[test]
-    fn pipe_input_requires_a_tmux_that_survives_a_dead_pane_write() {
-        // Through 3.7a, tmux keeps the pipe-pane bufferevent after a pane's
-        // process exits under remain-on-exit, so the next byte written to the
-        // dead pane's input is a NULL bufferevent_write that takes the whole
-        // server (every session) down. Output streaming is unaffected.
-        let cases = [
-            ("tmux 3.4", Some(false)),
-            ("tmux 3.5a", Some(false)),
-            ("tmux 3.7a", Some(false)),
-            ("tmux 3.8", Some(true)),
-            ("tmux next-3.8", Some(true)),
-            ("tmux 4.0", Some(true)),
-            ("bad", None),
-        ];
-        for (version, expected) in cases {
-            assert_eq!(
-                parse_tmux_pipe_input_support(version),
-                expected,
-                "{version}"
-            );
         }
     }
 
@@ -4845,63 +4685,7 @@ mod tests {
 
     /// A hand-built channel (no tmux, no forwarder) for registry / sample tests.
     fn dummy_channel(name: &str, dir: &std::path::Path) -> (Arc<VtChannel>, Arc<AtomicU8>) {
-        dummy_channel_with_input(name, dir, true)
-    }
-
-    #[test]
-    fn output_only_channel_never_writes_to_the_pane() {
-        // An output-only channel (tmux without the dead-pane pipe fix) must
-        // steer every keystroke to the send-keys fallback and never touch the
-        // socket, even when a forwarder is connected; a full channel delivers.
-        for (input, delivered) in [(false, false), (true, true)] {
-            let name = format!("aoe_test_vt_input_{input}_{}", std::process::id());
-            let dir = tempfile::tempdir().expect("tempdir");
-            let listener = UnixListener::bind(dir.path().join("s.sock")).expect("bind");
-            let writer = UnixStream::connect(dir.path().join("s.sock")).expect("connect");
-            let (mut pane_side, _) = listener.accept().expect("accept");
-            pane_side
-                .set_read_timeout(Some(Duration::from_millis(100)))
-                .expect("read timeout");
-            let (channel, lifecycle) = dummy_channel_with_input(&name, dir.path(), input);
-            *channel.stream.lock().unwrap() = Some(writer);
-            VtLifecycle::Live.store(&lifecycle);
-            REGISTRY
-                .lock()
-                .unwrap()
-                .insert(name.clone(), Arc::downgrade(&channel));
-
-            let writer = live_input_writer(&name);
-            assert_eq!(writer.is_some(), delivered, "input={input}");
-            assert_eq!(
-                writer.is_some_and(|writer| writer.write_input(b"x")),
-                delivered,
-                "input={input}"
-            );
-            let mut buf = [0u8; 8];
-            let got = pane_side.read(&mut buf).unwrap_or(0);
-            let want: &[u8] = if delivered { b"x" } else { b"" };
-            assert_eq!(&buf[..got], want, "input={input}");
-
-            REGISTRY.lock().unwrap().remove(&name);
-        }
-    }
-
-    #[test]
-    fn output_only_channel_still_reports_the_pane_cursor_mode() {
-        // The web terminal re-encodes the browser's normal-mode cursor keys for
-        // a DECCKM app before `send-keys -H` delivers them literally, so the
-        // grid's cursor mode must stay readable while socket input is off.
-        let name = format!("aoe_test_vt_cursor_mode_{}", std::process::id());
-        let dir = tempfile::tempdir().expect("tempdir");
-        let channel = register_live_for_test(&name, dir.path(), false, true);
-
-        assert_eq!(cursor_mode(&name), Some(true));
-        assert!(live_input_writer(&name).is_none());
-
-        VtLifecycle::fail(&channel.lifecycle);
-        assert_eq!(cursor_mode(&name), None, "a dead grid's mode is stale");
-
-        unregister_for_test(&name);
+        dummy_output_channel(name, dir)
     }
 
     /// An authoritative refresh reinstalls the grid rather than standing the
@@ -5101,7 +4885,7 @@ mod tests {
         let pane = crate::tmux::test_helpers::only_pane_id(guard.name());
         let receipt = session.observe_input_pane(&pane)?;
         let dir = tempfile::tempdir()?;
-        let (mut before, lifecycle) = dummy_channel_with_input(guard.name(), dir.path(), false);
+        let (mut before, lifecycle) = dummy_output_channel(guard.name(), dir.path());
         let channel = Arc::get_mut(&mut before).expect("fresh channel");
         channel.target = pane;
         channel.server_pid = receipt.server.pid.to_string();

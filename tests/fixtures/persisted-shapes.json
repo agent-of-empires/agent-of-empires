@@ -495,10 +495,6 @@
       "archived_at": "string",
       "base_branch_override": "string",
       "callback_url": "string",
-      "capture_span": {
-        "base": "number",
-        "through": "number"
-      },
       "capture_started_at": {
         "nanos_since_epoch": "number",
         "secs_since_epoch": "number"

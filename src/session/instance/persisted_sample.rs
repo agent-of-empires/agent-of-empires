@@ -148,7 +148,7 @@ pub(crate) fn instance() -> Value {
             "forced": true,
         },
         "pre_trash_project_path": "/before",
-        "lifecycle_reservation": {"op": "capture", "generation": 5_000_000_000_u64, "at": when},
+        "lifecycle_reservation": {"op": "launch", "generation": 5_000_000_000_u64, "at": when},
         "terminal_handoff": terminal_handoff,
         "plugin_meta": {"aoe.web": {"key": "value"}},
         "created_by_plugin": "aoe.web",
@@ -156,7 +156,6 @@ pub(crate) fn instance() -> Value {
         "suggestion": {"provider_id": "p", "id": "i", "profile": "default", "source_url": "https://github.com/o/r/pull/42"},
     });
     let rest = json!({
-        "capture_span": {"base": 4_999_999_999_u64, "through": 5_000_000_000_u64},
         "pending_initial_turn": {
             "text": "go",
             "attachments": [{

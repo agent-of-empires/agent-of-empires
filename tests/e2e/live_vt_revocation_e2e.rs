@@ -1,4 +1,4 @@
-//! A pending preview arm must not restore native input after runtime authority is revoked.
+//! A pending preview arm must not restore native output after runtime authority is revoked.
 
 use std::time::Duration;
 
@@ -6,13 +6,13 @@ use serial_test::parallel;
 
 use crate::harness::{app_dir_in, require_tmux, wait_until, TuiTestHarness};
 
-fn tmux_supports_pipe_input() -> bool {
+fn tmux_supports_pipe_output() -> bool {
     let output = std::process::Command::new("tmux")
         .arg("-V")
         .output()
         .unwrap();
     output.status.success()
-        && agent_of_empires::tmux::tmux_pipe_input_version_supported(&String::from_utf8_lossy(
+        && agent_of_empires::tmux::tmux_pipe_version_supported(&String::from_utf8_lossy(
             &output.stdout,
         ))
 }
@@ -38,8 +38,8 @@ fn arm_result(gate: &std::path::Path, attempt: u64) -> Result<String, String> {
 #[parallel]
 fn stale_pending_vt_arm_is_fenced_after_disconnect() {
     require_tmux!();
-    if !tmux_supports_pipe_input() {
-        eprintln!("Skipping test: tmux 3.8+ required for an input-capable pipe");
+    if !tmux_supports_pipe_output() {
+        eprintln!("Skipping test: tmux 3.4+ required for an output-capable pipe");
         return;
     }
 
@@ -124,7 +124,7 @@ fn stale_pending_vt_arm_is_fenced_after_disconnect() {
     });
     assert_eq!(
         first, "none",
-        "revoked pending arm installed an input-capable VT channel"
+        "revoked pending arm installed a VT output channel"
     );
     assert_eq!(tmux_field(&h, &target, "#{pane_pipe}").unwrap(), "0");
     wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
@@ -145,15 +145,15 @@ fn stale_pending_vt_arm_is_fenced_after_disconnect() {
         arm_result(&gate, 2)
     });
     let owner = second
-        .strip_prefix("input ")
-        .unwrap_or_else(|| panic!("explicit reconnect did not acquire input: {second}"));
+        .strip_prefix("output ")
+        .unwrap_or_else(|| panic!("explicit reconnect did not acquire output: {second}"));
     wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
         let pipe = tmux_field(&h, &target, "#{pane_pipe}")?;
         let installed_owner = tmux_field(&h, &target, "#{@aoe_vt_pipe_owner}")?;
         let adopted = std::fs::read_to_string(gate.join("adopted-owner")).ok();
         (adopted.as_deref() == Some(owner) && pipe != "0" && installed_owner == owner)
             .then_some(())
-            .ok_or("reconnected VT input pipe is not installed and adopted".into())
+            .ok_or("reconnected VT output pipe is not installed and adopted".into())
     });
     assert_eq!(tmux_field(&h, &target, "#{pane_id}").unwrap(), pane_id);
     assert_ne!(
@@ -166,6 +166,6 @@ fn stale_pending_vt_arm_is_fenced_after_disconnect() {
     wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
         (tmux_field(&h, &target, "#{pane_pipe}")? == "0")
             .then_some(())
-            .ok_or("active VT input pipe survived revocation".into())
+            .ok_or("active VT output pipe survived revocation".into())
     });
 }

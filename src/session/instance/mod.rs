@@ -373,12 +373,6 @@ impl PendingInitialTurn {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct CaptureSpan {
-    base: u64,
-    through: u64,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct FailedPurge {
     lifecycle_generation: u64,
@@ -961,9 +955,6 @@ pub struct Instance {
     /// update lifecycle-owned fields only when they are at least this recent.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub(crate) lifecycle_generation: u64,
-    /// Only authoritative when the span ends at the current lifecycle generation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) capture_span: Option<CaptureSpan>,
 
     /// Session ids this row used under a *previous* `tool`, keyed by that
     /// tool's name, so an engine swap back (`claude` -> `pi` -> `claude`)

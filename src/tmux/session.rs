@@ -2111,9 +2111,7 @@ impl Session {
         mut before_chunk: impl FnMut() -> Result<()>,
         mut on_chunk: impl FnMut(),
     ) -> Result<()> {
-        // Each byte uses five characters in the nested tmux command. Leave room
-        // for its guard and argv framing within the 16 KiB client message.
-        for chunk in bytes.chunks(2048) {
+        for chunk in bytes.chunks(MAX_RAW_BYTES_PER_SEND) {
             let hex: Vec<_> = chunk.iter().map(|b| format!("{b:02x}")).collect();
             let mut args = Vec::with_capacity(hex.len() + 1);
             args.push("-H");
@@ -2199,13 +2197,46 @@ impl Session {
         args: &[&str],
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Result<()> {
-        let (target, condition) = Self::input_scope(receipt)?;
-        let mut effect = format!("{verb} -t {}", Self::tmux_command_format_string(&target));
+        Self::write_to_receipt(receipt, None, verb, args.iter().copied(), deadline)
+    }
+
+    fn write_to_receipt<'a>(
+        receipt: &crate::session::LegacyToolObservation,
+        foreground: Option<&AgentPaneIdentity>,
+        verb: &str,
+        args: impl Iterator<Item = &'a str>,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Result<()> {
+        let (target, mut condition) = Self::input_scope(receipt)?;
+        let mut effect = format!("{verb} -t {}", InputPane::word(&target));
         for arg in args {
             effect.push(' ');
-            effect.push_str(&Self::tmux_command_format_string(arg));
+            effect.push_str(&InputPane::word(arg));
         }
         effect.push_str(" ; display-message -p aoe-input-accepted");
+        if let Some(pane) = foreground {
+            anyhow::ensure!(
+                receipt.identity.pane_id == pane.pane_id
+                    && receipt.identity.pane_pid == Some(pane.pane_pid),
+                InputTargetChanged
+            );
+            condition = format!(
+                "#{{&&:{condition},#{{==:#{{pane_current_command}},{}}}}}",
+                Self::tmux_format_literal(&pane.foreground_command)
+            );
+            // Recheck the receipt in tmux's command queue after the foreground shell probe.
+            let guarded_effect = format!(
+                "if-shell -t {} -F {} {}",
+                InputPane::word(&target),
+                InputPane::quoted(&condition),
+                InputPane::quoted(&effect)
+            );
+            effect = format!(
+                "if-shell {} {}",
+                Self::tmux_command_string_literal(&InputPane::foreground_check(pane)),
+                InputPane::quoted(&guarded_effect)
+            );
+        }
         let mut command = crate::tmux::tmux_query_command_for_socket(&receipt.server.socket);
         command.args([
             "if-shell",
@@ -2217,6 +2248,16 @@ impl Session {
             "display-message -p aoe-input-refused",
         ]);
         let output = deadline.run(&mut command)?;
+        if foreground.is_some() {
+            anyhow::ensure!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .lines()
+                        .any(|line| line.trim() == "aoe-input-accepted"),
+                "The confirmed agent process changed before input could be delivered"
+            );
+            return Ok(());
+        }
         if output.status.success() && output.stdout == b"aoe-input-refused\n" {
             return Err(InputTargetChanged.into());
         }
@@ -3413,43 +3454,13 @@ impl<'a> InputPane<'a> {
             }
             return Ok(());
         };
-        let (target, physical_guard) = Session::input_scope(receipt)?;
-        let mut send = format!("{} -t {}", argv[0], Self::word(&target));
-        for word in &argv[3..] {
-            send.push(' ');
-            send.push_str(&Self::word(word));
-        }
-        send.push_str(" ; display-message -p aoe-input-applied");
-        let guard = format!(
-            "#{{&&:{physical_guard},#{{&&:#{{==:#{{pane_pid}},{}}},#{{==:#{{pane_current_command}},{}}}}}}}",
-            pane.pane_pid,
-            Session::tmux_format_literal(&pane.foreground_command)
-        );
-        // The shell check runs outside tmux's command queue, so a stopped agent can
-        // hand the terminal back to its shell meanwhile and still pass the check.
-        let guarded_send = format!(
-            "if-shell -t {} -F {} {}",
-            Self::word(&target),
-            Self::quoted(&guard),
-            Self::quoted(&send)
-        );
-        let branch = format!(
-            "if-shell {} {}",
-            Session::tmux_command_string_literal(&Self::foreground_check(pane)),
-            Self::quoted(&guarded_send)
-        );
-        let output = deadline.run(
-            crate::tmux::tmux_query_command_for_socket(&receipt.server.socket)
-                .args(["if-shell", "-t", &target, "-F", &guard, &branch]),
-        )?;
-        if !output.status.success()
-            || !String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .any(|line| line.trim() == "aoe-input-applied")
-        {
-            bail!("The confirmed agent process changed before input could be delivered");
-        }
-        Ok(())
+        Session::write_to_receipt(
+            receipt,
+            Some(pane),
+            &argv[0],
+            argv[3..].iter().map(String::as_str),
+            deadline,
+        )
     }
 
     /// Shell check run by tmux before the write: the probed process must still
@@ -5850,23 +5861,28 @@ mod tests {
         let guard = TmuxTestSession::new("aoe_test_native_chunk_authority");
         let session = Session::from_name(guard.name());
         session.create("/tmp", Some(&format!(
-            "stty raw -echo; printf 'wire-ready'; head -c 2049 > '{}'; printf 'wire-done'; exec sleep 30",
+            "stty raw -echo; printf 'wire-ready'; head -c {} > '{}'; printf 'wire-done'; exec sleep 30",
+            MAX_RAW_BYTES_PER_SEND + 1,
             sink.display()
         )), "default")?;
         wait_for_text(&session, "wire-ready", "raw reader", |s| s.capture_pane(20));
         let receipt = session.observe_input_pane(&only_pane_id(guard.name()))?;
         let mut allowed = true;
-        let error = Session::send_observed_input_bytes_while(&receipt, &[b'x'; 2049], || {
-            anyhow::ensure!(std::mem::take(&mut allowed), "lease revoked");
-            Ok(())
-        })
+        let error = Session::send_observed_input_bytes_while(
+            &receipt,
+            &[b'x'; MAX_RAW_BYTES_PER_SEND + 1],
+            || {
+                anyhow::ensure!(std::mem::take(&mut allowed), "lease revoked");
+                Ok(())
+            },
+        )
         .expect_err("second chunk requires a fresh authorization check");
         assert_eq!(error.to_string(), "lease revoked");
         Session::send_observed_input_bytes(&receipt, b"!")?;
         wait_for_text(&session, "wire-done", "raw reader completion", |s| {
             s.capture_pane(20)
         });
-        let expected = [vec![b'x'; 2048], vec![b'!']].concat();
+        let expected = [vec![b'x'; MAX_RAW_BYTES_PER_SEND], vec![b'!']].concat();
         assert_eq!(std::fs::read(sink)?, expected);
         Ok(())
     }

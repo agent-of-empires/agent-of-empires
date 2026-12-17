@@ -306,8 +306,6 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     clearPipeNoticeDismissal();
     manualReconnect();
   }, [clearPipeNoticeDismissal, manualReconnect]);
-  // Explicit sends (toolbar, paste, compose) always report a drop; typed keys only when another window has
-  // control or the Daemon is read-only, not while the connection banner already says why.
   const sendDataOrReport = useCallback(
     (data: string) => {
       const ok = sendData(data);
@@ -323,14 +321,6 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
       return ok;
     },
     [sendPaste, noteBlocked],
-  );
-  const sendTyped = useCallback(
-    (data: string) => {
-      const ok = sendData(data);
-      if (!ok && (notOwner || readOnly)) noteBlocked();
-      return ok;
-    },
-    [sendData, noteBlocked, notOwner, readOnly],
   );
   // While view only the terminal sends no keys, so during a hold Tab can reach Take control.
   const escapeTabToTakeControl = useCallback(() => {
@@ -702,7 +692,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           setCadence={live.setCadence}
           enterReading={live.enterReading}
           returnToLive={live.returnToLive}
-          sendData={sendTyped}
+          sendData={sendDataOrReport}
           sendPaste={sendPasteOrReport}
           uploadPastedImage={uploadPastedImage}
           captureWriteAdmission={captureWriteAdmission}
