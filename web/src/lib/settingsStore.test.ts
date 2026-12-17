@@ -321,11 +321,34 @@ describe("settings store", () => {
       await act(async () => void (await loadSettings(profile)));
     }
 
-    // B's refetch stays out, so B shows what it has cached.
+    // A reads the saved list once more; B's refetch stays out, so B shows what it has cached.
+    vi.mocked(fetchSettings).mockResolvedValueOnce(muted([]));
     await act(async () => {
       await saveField("A", "web", "notify_muted_plugins", ["acme.desks"], async () => "committed");
     });
     expect(shown()).toEqual(muted(["acme.desks"]));
+  });
+
+  it("changes only the plugins switched here in a list another window has saved since", async () => {
+    let saved: string[] = [];
+    vi.mocked(fetchSettings).mockImplementation(async () => ({ web: { notify_muted_plugins: saved } }));
+    const store = async (value: unknown): Promise<SaveOutcome> => {
+      saved = value as string[];
+      return "committed";
+    };
+    await act(async () => void (await loadSettings("A")));
+    const { result } = renderHook(() => useProfileSettings("A"));
+    const shown = () => (result.current.settings?.web as { notify_muted_plugins: string[] }).notify_muted_plugins;
+
+    saved = ["acme.build"];
+    await act(async () => void (await saveField("A", "web", "notify_muted_plugins", ["acme.desks"], store)));
+    expect(saved).toEqual(["acme.build", "acme.desks"]);
+    await waitFor(() => expect(shown()).toEqual(saved));
+
+    // The other window lets build notify again; this one does the same for desks before it knows.
+    saved = ["acme.desks"];
+    await act(async () => void (await saveField("A", "web", "notify_muted_plugins", ["acme.build"], store)));
+    expect(saved).toEqual([]);
   });
 
   it("restores another profile's plugin value when the edit is rejected", async () => {
