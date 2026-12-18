@@ -14,6 +14,8 @@ A structured session has no agent pane to relay into, so its live form is the na
 
 If another window takes live control of the session, from the Web dashboard or another TUI, AoE leaves live mode and the shortcut bar names who took it, followed by the key that takes it back (`Tab`, or `Enter` when live mode is your default). A structured session's agent pane has no live mode, so there the line names no key. With the shortcut bar hidden, a one-time status flash says the same.
 
+If a shell replaces the agent in its pane, AoE leaves live mode within a few seconds, so what you type until then still reaches that shell. It does not notice a shell inside a container, or one that replaced the agent before live mode had seen it running.
+
 A foreground pane preparation may wait behind that session's accepted access
 stamp or unread clearing. It is submitted once after the write is acknowledged
 and current canonical state is applied. Changing context or authority cancels

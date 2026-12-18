@@ -176,6 +176,7 @@ impl HomeView {
         }
         // Live mode owns the pane again, so the preview may re-arm the VT pipe.
         self.live_takeover = None;
+        let watch_shell = target == live_send::LiveSendTarget::Agent;
         self.live_send = Some(live_send::LiveSendState {
             session_id: inst.id.clone(),
             title: inst.title.clone(),
@@ -209,6 +210,7 @@ impl HomeView {
             capture_wake,
             lease,
             pinned_pane,
+            watch_shell,
         ));
         // Start every live-mode entry (including a switch from another
         // session) with a disarmed leader menu, so a half-entered chord
