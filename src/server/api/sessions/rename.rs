@@ -1082,6 +1082,7 @@ fn worktree_edit_error_response(
 pub async fn attach_session_project(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    principal: Option<axum::Extension<crate::server::principal::Principal>>,
     body: Result<Json<AttachProjectBody>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     if state.read_only {
@@ -1095,6 +1096,7 @@ pub async fn attach_session_project(
         Err(error) => return error.into_response(),
     };
     let strict = body.expected_profile.is_some();
+    let local = principal.is_some_and(|axum::Extension(principal)| principal.is_local_peer());
     let raw = if strict {
         &body.project
     } else {
@@ -1102,7 +1104,12 @@ pub async fn attach_session_project(
     };
     if raw.is_empty() {
         if strict {
-            return attach_project_refusal(ApiErrorCode::AttachProjectRefused);
+            return attach_project_diagnostic(
+                &id,
+                ApiErrorCode::AttachProjectRefused,
+                local,
+                "Project path or name is required",
+            );
         }
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -1127,7 +1134,14 @@ pub async fn attach_session_project(
     };
     let repo = match resolve_project_input(&profile, raw).await {
         Ok(repo) => repo,
-        Err(_) if strict => return attach_project_refusal(ApiErrorCode::AttachProjectRefused),
+        Err(message) if strict => {
+            return attach_project_diagnostic(
+                &id,
+                ApiErrorCode::AttachProjectRefused,
+                local,
+                message,
+            )
+        }
         Err(message) => return api_error(StatusCode::BAD_REQUEST, "invalid_project", message),
     };
     let on_existing = if body.attach_existing_branch {
@@ -1192,13 +1206,14 @@ pub async fn attach_session_project(
                 }
                 AttachError::Rejected(cause) if strict => {
                     use crate::session::attach_project::{AttachBranchExists, AttachResumeBound};
-                    attach_project_refusal(if cause.is::<AttachBranchExists>() {
+                    let code = if cause.is::<AttachBranchExists>() {
                         ApiErrorCode::AttachBranchExists
                     } else if cause.is::<AttachResumeBound>() {
                         ApiErrorCode::AttachResumeBound
                     } else {
                         ApiErrorCode::AttachProjectRefused
-                    })
+                    };
+                    attach_project_diagnostic(&id, code, local, format!("{cause:#}"))
                 }
                 AttachError::Rejected(cause)
                     if cause.is::<crate::session::attach_project::AttachPersistFailed>() =>
@@ -1214,6 +1229,27 @@ pub async fn attach_session_project(
                 }
             }
         }
+    }
+}
+
+fn attach_project_diagnostic(
+    id: &str,
+    code: ApiErrorCode,
+    local: bool,
+    message: impl Into<String>,
+) -> axum::response::Response {
+    let mut message = message.into();
+    tracing::warn!(target: "session.attach", session = ?id, code = code.as_str(), reason = ?message, "project attachment refused");
+    if local {
+        // Leave room under the client's 8 KiB cap even after JSON escaping.
+        const MAX_MESSAGE_BYTES: usize = 1024;
+        if message.len() > MAX_MESSAGE_BYTES {
+            message.truncate(message.floor_char_boundary(MAX_MESSAGE_BYTES));
+            message.push_str("… (see Daemon log)");
+        }
+        api_error_with_code_header(code, message)
+    } else {
+        attach_project_refusal(code)
     }
 }
 

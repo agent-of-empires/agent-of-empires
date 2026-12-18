@@ -617,7 +617,7 @@ pub fn execute(instance: &super::Instance, plan: AttachPlan) -> Result<PreparedA
                 Ok(moved) => move_warning = moved.into_warning(),
                 Err(e) => {
                     let warnings = undo.run();
-                    return Err(rollback_error(e.into(), warnings)).with_context(|| {
+                    return Err(rollback_error(e.into(), warnings, false)).with_context(|| {
                         format!(
                             "could not move this session's worktree into {}",
                             workspace_dir.display()
@@ -637,44 +637,43 @@ pub fn execute(instance: &super::Instance, plan: AttachPlan) -> Result<PreparedA
             let to = PathBuf::from(&primary.worktree_path);
             let primary_git = GitWorktree::new(PathBuf::from(&primary.main_repo_path))?
                 .with_init_submodules(init_submodules);
-            if let Err(e) =
-                primary_git.create_worktree(&primary.branch, &to, *create_branch, base.as_deref())
-            {
+            if let Err(error) = create_attach_worktree(
+                &primary_git,
+                Path::new(&primary.main_repo_path),
+                &to,
+                &primary.branch,
+                *create_branch,
+                base.as_deref(),
+                &mut undo.created_primary,
+            ) {
                 let warnings = undo.run();
-                return Err(rollback_error(e.into(), warnings)).with_context(|| {
+                return Err(rollback_error(error, warnings, true)).with_context(|| {
                     format!(
                         "could not create a worktree for this session's own repo in {}",
                         workspace_dir.display()
                     )
                 });
             }
-            undo.created_primary = Some((
-                primary.main_repo_path.clone(),
-                to,
-                create_branch.then(|| primary.branch.clone()),
-            ));
             Some(primary.clone())
         }
     };
 
-    let mut warnings = match git_wt.create_worktree(
-        &plan.branch,
+    let mut warnings = match create_attach_worktree(
+        &git_wt,
+        &main_repo_path,
         &worktree_path,
+        &plan.branch,
         plan.create,
         plan.base.as_deref(),
+        &mut undo.added,
     ) {
         Ok(w) => w,
-        Err(e) => {
+        Err(error) => {
             let warnings = undo.run();
-            return Err(rollback_error(e.into(), warnings))
+            return Err(rollback_error(error, warnings, true))
                 .with_context(|| format!("could not create a worktree for '{repo_name}'"));
         }
     };
-    undo.added = Some((
-        main_repo_path.to_string_lossy().to_string(),
-        worktree_path.clone(),
-        plan.create.then(|| plan.branch.clone()),
-    ));
     warnings.extend(move_warning);
 
     let repo = WorkspaceRepo {
@@ -726,10 +725,41 @@ pub fn execute(instance: &super::Instance, plan: AttachPlan) -> Result<PreparedA
     })
 }
 
+fn create_attach_worktree(
+    git: &GitWorktree,
+    repo: &Path,
+    path: &Path,
+    branch: &str,
+    create_branch: bool,
+    base: Option<&str>,
+    undo: &mut Option<builder::CreatedWorktree>,
+) -> Result<Vec<String>> {
+    let mut created = crate::git::WorktreeCreation::default();
+    let result = git.create_worktree_tracked(branch, path, create_branch, base, &mut created);
+    if created.checkout_uncertain {
+        return Err(result
+            .err()
+            .map(anyhow::Error::new)
+            .unwrap_or_else(|| anyhow::anyhow!("git worktree add did not succeed"))
+            .context(AttachRollbackIncomplete(format!(
+                "could not establish ownership of {}",
+                path.display(),
+            ))));
+    }
+    if created.checkout_created || created.branch_created {
+        *undo = Some(builder::CreatedWorktree {
+            path: path.to_path_buf(),
+            main_repo_path: repo.to_path_buf(),
+            checkout_created: created.checkout_created,
+            owned_branch: created.branch_created.then(|| branch.to_owned()),
+        });
+    }
+    result.map_err(Into::into)
+}
+
 /// Filesystem work done by [`execute`], in the order it has to be undone.
 ///
-/// Each field is `Some` only once its step actually succeeded, so [`Self::run`]
-/// is safe to call at any point during the sequence.
+/// Record only resources this attachment owns, even when creation fails partway.
 #[derive(Default)]
 struct Undo {
     /// Only set when [`execute`] created it, so appending to an existing workspace
@@ -737,26 +767,30 @@ struct Undo {
     workspace_dir: Option<PathBuf>,
     /// `(main_repo, moved_to, move_back_to)`.
     moved_primary: Option<(String, PathBuf, PathBuf)>,
-    /// `(main_repo, worktree, branch_to_delete)`.
-    created_primary: Option<(String, PathBuf, Option<String>)>,
-    /// `(main_repo, worktree, branch_to_delete)`.
-    added: Option<(String, PathBuf, Option<String>)>,
+    created_primary: Option<builder::CreatedWorktree>,
+    added: Option<builder::CreatedWorktree>,
 }
 
 impl Undo {
     /// Best effort, reporting each failed inverse rather than claiming rollback.
     fn run(&self) -> Vec<String> {
         let mut warnings = Vec::new();
-        for (main_repo, worktree, branch) in [self.added.as_ref(), self.created_primary.as_ref()]
+        for created in [self.added.as_ref(), self.created_primary.as_ref()]
             .into_iter()
             .flatten()
         {
-            match GitWorktree::new(PathBuf::from(main_repo)) {
+            match GitWorktree::new(created.main_repo_path.clone()) {
                 Ok(git) => {
-                    if let Err(error) = git.remove_worktree(worktree, true) {
-                        warnings.push(format!("could not remove {}: {error}", worktree.display()));
+                    if created.checkout_created {
+                        if let Err(error) = git.remove_worktree(&created.path, true) {
+                            warnings.push(format!(
+                                "could not remove {}: {error}",
+                                created.path.display()
+                            ));
+                            continue;
+                        }
                     }
-                    if let Some(branch) = branch {
+                    if let Some(branch) = &created.owned_branch {
                         if let Err(error) = git.delete_branch(branch) {
                             warnings.push(format!(
                                 "could not delete created branch '{branch}': {error}"
@@ -765,7 +799,8 @@ impl Undo {
                     }
                 }
                 Err(error) => warnings.push(format!(
-                    "could not open {main_repo} for attachment cleanup: {error}"
+                    "could not open {} for attachment cleanup: {error}",
+                    created.main_repo_path.display()
                 )),
             }
         }
@@ -808,11 +843,17 @@ impl Undo {
 #[error("attachment filesystem cleanup was incomplete: {0}")]
 pub(crate) struct AttachRollbackIncomplete(String);
 
-fn rollback_error(error: anyhow::Error, warnings: Vec<String>) -> anyhow::Error {
-    if warnings.is_empty() {
-        error
-    } else {
+#[derive(Debug, thiserror::Error)]
+#[error("attachment rolled back; no project was attached")]
+pub(crate) struct AttachRolledBack;
+
+fn rollback_error(error: anyhow::Error, warnings: Vec<String>, confirm: bool) -> anyhow::Error {
+    if !warnings.is_empty() {
         error.context(AttachRollbackIncomplete(warnings.join("; ")))
+    } else if confirm && !error.is::<AttachRollbackIncomplete>() {
+        error.context(AttachRolledBack)
+    } else {
+        error
     }
 }
 
@@ -961,6 +1002,7 @@ pub(crate) fn attach_planned(
     let workspace = prepared.workspace_info.clone();
     let new_project_path = prepared.project_path().to_string();
     let converted = prepared.outcome.moved_to.is_some();
+    let mut write_may_have_started = false;
     let persisted = storage.update(|instances, _groups| {
         let inst = instances
             .iter_mut()
@@ -985,6 +1027,7 @@ pub(crate) fn attach_planned(
             inst.project_path = new_project_path;
             inst.worktree_info = None;
         }
+        write_may_have_started = true;
         Ok(())
     });
 
@@ -992,8 +1035,14 @@ pub(crate) fn attach_planned(
         if e.is::<super::SessionCommitApplied>() {
             return Err(e).context("attached project metadata is durable, but canonical publication failed; filesystem effects were not rolled back");
         }
+        // A storage error after validation can occur after sessions.json was replaced.
+        if write_may_have_started || e.is::<super::NativeStoreUnavailable>() {
+            return Err(e).context(super::NativeStoreUnavailable).context(
+                "could not confirm attachment metadata; filesystem effects were not rolled back",
+            );
+        }
         let warnings = prepared.rollback();
-        return Err(rollback_error(e, warnings))
+        return Err(rollback_error(e, warnings, true))
             .context(AttachPersistFailed)
             .with_context(|| {
                 format!(
@@ -1631,6 +1680,8 @@ mod tests {
         let Err(err) = execute(&inst, plan) else {
             panic!("the added repo's worktree cannot be created over a non-empty directory");
         };
+        assert!(err.is::<AttachRolledBack>(), "{err:#}");
+        assert!(blocker.join("in-the-way.txt").exists());
         assert!(
             format!("{err:#}").contains("frontend"),
             "the error should name the repo that failed: {err:#}"
@@ -1639,6 +1690,28 @@ mod tests {
             session_wt.join("wip.txt").exists(),
             "the session's worktree must be moved back, with its uncommitted work"
         );
+        assert_eq!(
+            std::fs::read_to_string(session_wt.join("wip.txt")).unwrap(),
+            "in progress"
+        );
+
+        std::fs::remove_file(blocker.join("in-the-way.txt")).unwrap();
+        std::fs::remove_dir(&blocker).unwrap();
+        std::fs::remove_dir(blocker.parent().unwrap()).unwrap();
+        git_in(&frontend, &["branch", "featx"]);
+        let plan =
+            super::plan(&inst, "attach-rollback", &frontend, ExistingBranch::Attach).unwrap();
+        let other_checkout = temp.path().join("other-frontend");
+        git_in(
+            &frontend,
+            &["worktree", "add", other_checkout.to_str().unwrap(), "featx"],
+        );
+        let Err(error) = execute(&inst, plan) else {
+            panic!("Git must refuse a branch that another worktree checked out");
+        };
+        assert!(error.is::<AttachRollbackIncomplete>(), "{error:#}");
+        assert!(!error.is::<AttachRolledBack>());
+        assert!(other_checkout.join(".git").exists());
         assert_eq!(
             std::fs::read_to_string(session_wt.join("wip.txt")).unwrap(),
             "in progress"

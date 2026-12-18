@@ -2849,9 +2849,10 @@ fn add_project_error(error: DaemonClientError, id: &str) -> anyhow::Error {
             ApiErrorCode::SessionRunning => "The session is active; wait for its turn to finish or stop the session first",
             ApiErrorCode::SessionArchived => "Unarchive the session before attaching a project",
             ApiErrorCode::SessionTrashed => "Restore the session before attaching a project",
-            ApiErrorCode::AttachBranchExists => "The branch already exists in the repo. Use --attach-existing-branch only if you intend to use that branch",
+            ApiErrorCode::AttachBranchExists | ApiErrorCode::AttachProjectRefused => {
+                return anyhow::anyhow!("{}", super::terminal_text(&error.to_string()));
+            }
             ApiErrorCode::AttachResumeBound => "The conversation is bound to the current working directory. Clear the resume target before attaching to start a new conversation",
-            ApiErrorCode::AttachProjectRefused => "Project attachment refused. Check the project name or repository path on the Daemon host and inspect the Daemon log",
             ApiErrorCode::RuntimeEpochMismatch => "The Daemon changed before the request; no project was attached",
             ApiErrorCode::SessionNotFound => "The selected session no longer exists",
             ApiErrorCode::ReadOnly => "The Daemon is read-only; no project was attached",
@@ -2870,7 +2871,7 @@ fn add_project_error(error: DaemonClientError, id: &str) -> anyhow::Error {
 
 fn unknown_add_project_outcome(id: &str) -> anyhow::Error {
     anyhow::anyhow!(
-        "Project attachment outcome unconfirmed for session '{}'; inspect it with `aoe session show` on the same Daemon and profile before retrying",
+        "Project attachment outcome unconfirmed for session '{}'; inspect it with `aoe session show --json` on the same Daemon and profile before retrying",
         super::terminal_text(id),
     )
 }

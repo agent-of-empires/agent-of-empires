@@ -131,6 +131,34 @@ fn add_project_gates_an_existing_branch_behind_the_opt_in() {
         serde_json::Value::Null,
         "the single-repo worktree record is superseded by the workspace entry"
     );
+
+    let broken = h.home_path().join("broken");
+    init_repo(&broken);
+    std::fs::write(broken.join(".gitmodules"), "not a valid git config entry\n").unwrap();
+    git(&broken, &["add", ".gitmodules"]);
+    git(&broken, &["commit", "-qm", "broken submodule config"]);
+    let stderr = h.run_cli_err(&[
+        "session",
+        "add-project",
+        "Branchy",
+        broken.to_str().unwrap(),
+    ]);
+    assert!(stderr.contains("attachment rolled back"), "{stderr}");
+    assert!(stderr.contains(".gitmodules"), "{stderr}");
+    let branch = std::process::Command::new("git")
+        .current_dir(&broken)
+        .args(["show-ref", "--verify", "--quiet", "refs/heads/feat/shared"])
+        .status()
+        .unwrap();
+    assert_eq!(branch.code(), Some(1));
+    let sessions = h.read_sessions();
+    assert_eq!(
+        session_by_title(&sessions, "Branchy")["workspace_info"],
+        session["workspace_info"]
+    );
+    assert!(!Path::new(session["project_path"].as_str().unwrap())
+        .join("broken")
+        .exists());
 }
 
 /// `worktree.workspace_by_default` is resolved by the Daemon, and only worktree

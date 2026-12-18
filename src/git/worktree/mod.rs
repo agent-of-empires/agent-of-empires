@@ -43,6 +43,7 @@ pub struct PurgeClaim {
 pub(crate) struct WorktreeCreation {
     pub branch_created: bool,
     pub checkout_created: bool,
+    pub checkout_uncertain: bool,
 }
 #[derive(Clone)]
 pub struct WorktreeEntry {

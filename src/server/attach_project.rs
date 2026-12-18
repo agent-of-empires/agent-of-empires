@@ -184,6 +184,12 @@ pub(crate) async fn attach_project(
                 let warnings =
                     restore_after_failure(state, id, &profile, quiesced, was_running && restarts)
                         .await;
+                if strict
+                    && warnings.is_empty()
+                    && error.is::<crate::session::attach_project::AttachRolledBack>()
+                {
+                    return Err(AttachError::Rejected(error));
+                }
                 if !warnings.is_empty() && !strict {
                     return Err(AttachError::Rejected(error.context(format!(
                         "restoring the previous session after the failed attachment also failed: {}", warnings.join("; ")))));

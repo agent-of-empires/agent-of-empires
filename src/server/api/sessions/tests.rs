@@ -8039,6 +8039,7 @@ async fn attach_receipt_preserves_added_repo_metadata_and_complete_peer_publicat
         let refusal = attach_session_project(
             State(state.clone()),
             Path(id.clone()),
+            None,
             Ok(Json(request(profile))),
         )
         .await
@@ -8052,9 +8053,49 @@ async fn attach_receipt_preserves_added_repo_metadata_and_complete_peer_publicat
         assert!(!crate::git::GitWorktree::new(added.clone())?.branch_exists("attach-branch")?);
     }
     state.instances.write().await[0].status = Status::Stopped;
+    use crate::server::principal::Principal;
+    for (project, reason) in [
+        ("unregistered-project".to_owned(), "Unknown project"),
+        (
+            root.path().join("not-a-repository").display().to_string(),
+            "not a git repository",
+        ),
+    ] {
+        for local in [false, true] {
+            let principal = if local {
+                Principal::LocalPeer { uid: 1000 }
+            } else {
+                Principal::TokenHolder
+            };
+            let response = attach_session_project(
+                State(state.clone()),
+                Path(id.clone()),
+                Some(axum::Extension(principal)),
+                Ok(Json(AttachProjectBody {
+                    project: project.clone(),
+                    ..request("default")
+                })),
+            )
+            .await
+            .into_response();
+            assert_eq!(
+                response.headers()[crate::daemon::ERROR_CODE_HEADER],
+                "attach_project_refused"
+            );
+            let body = start_response_json(response).await;
+            if local {
+                assert!(body["message"].as_str().unwrap().contains(reason), "{body}");
+            } else {
+                assert_eq!(body["message"], "Project attachment refused");
+            }
+        }
+        assert!(old.exists());
+        assert!(storage.load()?[0].workspace_info.is_none());
+    }
     let response = attach_session_project(
         State(state.clone()),
         Path(id.clone()),
+        None,
         Ok(Json(request("default"))),
     )
     .await

@@ -178,8 +178,10 @@ impl GitWorktree {
             tracing::info!(target: "git.worktree", "worktree create: branch resolve done in {:?}", t.elapsed());
         }
 
-        self.add_worktree(branch, path, &mut warnings)?;
+        created.checkout_uncertain = true;
+        let confirmed = self.add_worktree(branch, path, &mut warnings)?;
         created.checkout_created = true;
+        created.checkout_uncertain = !confirmed;
 
         // Relative, so the checkout resolves when mounted elsewhere.
         let t = Instant::now();
@@ -318,7 +320,7 @@ impl GitWorktree {
     /// `git worktree add`. Repo hooks never run: a sandbox could have written
     /// them. A failure after the checkout exists leaves a usable worktree, so
     /// it becomes a warning.
-    fn add_worktree(&self, branch: &str, path: &Path, warnings: &mut Vec<String>) -> Result<()> {
+    fn add_worktree(&self, branch: &str, path: &Path, warnings: &mut Vec<String>) -> Result<bool> {
         let t = Instant::now();
         let output = crate::git::command::run_git(
             &self.repo_path,
@@ -363,7 +365,7 @@ impl GitWorktree {
                 if stats.capped { ", walk capped" } else { "" }
             );
         }
-        Ok(())
+        Ok(output.status.success())
     }
 
     fn initialize_submodules(&self, worktree_path: &Path) -> Result<String> {
@@ -398,6 +400,7 @@ impl GitWorktree {
         } else {
             stderr
         };
+        let message = sanitize_remote_credentials(&message);
         let lower = message.to_ascii_lowercase();
         if lower.contains("transport 'file' not allowed")
             || lower.contains("transport \"file\" not allowed")

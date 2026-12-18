@@ -579,6 +579,9 @@ async fn add_project_remote_requires_the_fence_and_never_replays_a_lost_receipt(
         task.abort();
         assert_ne!(result.exit, 0);
         assert!(result.stderr.contains(expected), "{}", result.stderr);
+        if supports_attach && !forbidden {
+            assert!(result.stderr.contains("aoe session show --json"));
+        }
         assert!(!result.stderr.contains("private-daemon-path"));
         let requests = captured.lock().unwrap();
         assert_eq!(requests.len(), usize::from(supports_attach));
