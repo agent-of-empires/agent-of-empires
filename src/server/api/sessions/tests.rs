@@ -1,5 +1,7 @@
 use super::*;
 
+mod mcp_trust_tests;
+
 async fn assert_response_status(
     response: axum::response::Response,
     expected: StatusCode,
