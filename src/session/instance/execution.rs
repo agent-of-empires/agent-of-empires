@@ -444,9 +444,8 @@ thread_local! {
     pub(super) static CODEX_MANAGED_PREFERENCES_PRESENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// `cfg!` rather than `#[cfg]`, so each build still references both sources.
 fn codex_managed_preferences_present() -> bool {
-    if cfg!(test) {
+    if crate::test_mode::on() {
         CODEX_MANAGED_PREFERENCES_PRESENT.with(std::cell::Cell::get)
     } else {
         crate::process::codex_managed_preferences_present()

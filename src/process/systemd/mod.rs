@@ -23,10 +23,13 @@ pub(crate) const INJECTED_VAR: &str = "INVOCATION_ID";
 /// systemd's limit for a unit name.
 const UNIT_NAME_MAX: usize = 255;
 /// How long a stopped scope may keep draining its last processes.
-#[cfg(not(test))]
-const SCOPE_DRAIN_WINDOW: Duration = Duration::from_secs(5);
-#[cfg(test)]
-const SCOPE_DRAIN_WINDOW: Duration = Duration::from_millis(500);
+fn scope_drain_window() -> Duration {
+    if crate::test_mode::on() {
+        Duration::from_millis(500)
+    } else {
+        Duration::from_secs(5)
+    }
+}
 
 /// Escapes every character outside `[A-Za-z0-9:.]` as `_xx` per byte. `-`
 /// and `_` are escaped too, so the encoding is injective, never nests a slice
@@ -453,7 +456,7 @@ fn capability() -> Option<&'static Capability> {
 /// Retries a timed-out probe (a busy user manager) a few times, so one slow
 /// start does not disable scopes for the whole process.
 fn probe_capability() -> Option<Capability> {
-    if cfg!(test) || !cfg!(target_os = "linux") {
+    if crate::test_mode::on() || !cfg!(target_os = "linux") {
         return None;
     }
     if !settings().enabled {
@@ -868,7 +871,7 @@ pub(crate) fn retire_scope(
         .ok_or_else(|| anyhow::anyhow!("scope stop timed out"))?;
     let mut proven_empty = scope_stopped(session_id, scope)?;
     if output.status.success() {
-        let deadline = std::time::Instant::now() + SCOPE_DRAIN_WINDOW;
+        let deadline = std::time::Instant::now() + scope_drain_window();
         while !proven_empty && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
             proven_empty = scope_stopped(session_id, scope)?;
