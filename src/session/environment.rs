@@ -82,7 +82,7 @@ pub(crate) fn vertex_enabled(provider: Option<&str>) -> bool {
     }
 }
 
-/// Returns the user's preferred shell from `$SHELL`, falling back to the
+/// Returns the user's preferred shell from `$SHELL`, falling back to a usable
 /// OS account login shell on Unix, and ultimately `bash`.
 ///
 /// Used for host-side command wrappers (agent launch, local hook execution)
@@ -107,25 +107,40 @@ fn resolve_user_shell(
             return shell.to_string();
         }
     }
-    if let Some(shell) = account_shell() {
-        if !shell.trim().is_empty() {
-            return shell;
-        }
-    }
-    "bash".to_string()
+    account_shell()
+        .filter(|shell| !shell.trim().is_empty())
+        .unwrap_or_else(|| "bash".to_string())
 }
 
 #[cfg(unix)]
 fn unix_account_shell() -> Option<String> {
     let uid = nix::unistd::Uid::current();
-    let user = nix::unistd::User::from_uid(uid).ok().flatten();
-    if let Some(u) = user {
-        let shell_str = u.shell.to_string_lossy().to_string();
-        if !shell_str.trim().is_empty() {
-            return Some(shell_str);
-        }
+    let user = nix::unistd::User::from_uid(uid).ok().flatten()?;
+    usable_account_shell(&user.shell)
+}
+
+/// An account shell must be a UTF-8 path to an executable file that is not a
+/// `nologin`, `false` or `true` stub, or panes exit at once and hooks report
+/// success without running.
+#[cfg(unix)]
+fn usable_account_shell(shell: &std::path::Path) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let shell_str = shell.to_str()?;
+    if shell_str.trim().is_empty() {
+        return None;
     }
-    None
+    if matches!(
+        shell.file_name().and_then(|name| name.to_str()),
+        Some("nologin" | "false" | "true")
+    ) {
+        return None;
+    }
+    let metadata = std::fs::metadata(shell).ok()?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+        return None;
+    }
+    Some(shell_str.to_string())
 }
 
 /// Desktop and session environment variables a user's graphical login sets but
@@ -1727,67 +1742,59 @@ environment = ["AOE_TEST_REPO_SECRET_3710", "LEAK=$AOE_TEST_REPO_SECRET_3710"]
     #[test]
     #[serial_test::serial(shell_env)]
     fn test_user_shell_precedence_and_fallbacks() {
-        // 1. Explicit non-empty $SHELL wins and does not need account lookup
-        {
-            let _env = EnvGuard::set(&[("SHELL", "/custom/myshell")]);
-            let shell = resolve_user_shell(Some("/custom/myshell"), || {
-                panic!("account lookup should not be called when $SHELL is explicit")
-            });
-            assert_eq!(shell, "/custom/myshell");
-            assert_eq!(user_shell(), "/custom/myshell");
-        }
+        // Explicit non-empty $SHELL wins and does not need account lookup.
+        let _env = EnvGuard::set(&[("SHELL", "/custom/myshell")]);
+        let shell = resolve_user_shell(Some("/custom/myshell"), || {
+            panic!("account lookup should not be called when $SHELL is explicit")
+        });
+        assert_eq!(shell, "/custom/myshell");
+        assert_eq!(user_shell(), "/custom/myshell");
 
-        // 2. Whitespace/empty $SHELL falls back to account shell
-        {
-            let _env = EnvGuard::set(&[("SHELL", "   ")]);
-            let shell = resolve_user_shell(Some("   "), || Some("/bin/zsh".to_string()));
-            assert_eq!(shell, "/bin/zsh");
-        }
-
-        {
-            let _env = EnvGuard::set(&[("SHELL", "")]);
-            let shell = resolve_user_shell(Some(""), || Some("/bin/zsh".to_string()));
-            assert_eq!(shell, "/bin/zsh");
-        }
-
-        // 3. Unset/blank env plus absent or blank account shell returns exactly "bash"
-        {
-            let _env = EnvGuard::unset(&["SHELL"]);
-            let shell = resolve_user_shell(None, || None);
-            assert_eq!(shell, "bash");
-        }
-
-        {
-            let shell = resolve_user_shell(Some("   "), || Some("   ".to_string()));
-            assert_eq!(shell, "bash");
-        }
-
-        // 4. Blank env and account "/bin/zsh" returns exactly "/bin/zsh"
-        {
-            let shell = resolve_user_shell(None, || Some("/bin/zsh".to_string()));
-            assert_eq!(shell, "/bin/zsh");
+        // Blank $SHELL falls back to the account shell, then to bash.
+        for env_shell in [Some("   "), Some(""), None] {
+            assert_eq!(
+                resolve_user_shell(env_shell, || Some("/bin/zsh".to_string())),
+                "/bin/zsh"
+            );
+            assert_eq!(resolve_user_shell(env_shell, || None), "bash");
+            assert_eq!(
+                resolve_user_shell(env_shell, || Some("   ".to_string())),
+                "bash"
+            );
         }
     }
 
     #[cfg(unix)]
     #[test]
-    #[serial_test::serial(shell_env)]
-    fn test_user_shell_uses_account_login_shell_when_env_unset() {
-        let _env = EnvGuard::unset(&["SHELL"]);
-        let uid = nix::unistd::Uid::current();
-        let user = nix::unistd::User::from_uid(uid)
-            .expect("account lookup must not error")
-            .expect("account lookup must return a user");
-        let account_shell = user.shell.to_string_lossy().to_string();
-        assert!(
-            !account_shell.trim().is_empty(),
-            "account shell must be nonempty"
-        );
+    fn test_account_shell_requires_executable_non_login_shell() {
+        use std::os::unix::ffi::OsStringExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let write_shell = |name: &str, mode: u32| {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, b"#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            path
+        };
+
+        let zsh = write_shell("zsh", 0o755);
         assert_eq!(
-            unix_account_shell().as_deref(),
-            Some(account_shell.as_str())
+            usable_account_shell(&zsh),
+            Some(zsh.to_string_lossy().into_owned())
         );
-        assert_eq!(user_shell(), account_shell);
+        assert_eq!(usable_account_shell(&tmp.path().join("missing")), None);
+        assert_eq!(usable_account_shell(&write_shell("sh", 0o644)), None);
+        for stub in ["nologin", "false", "true"] {
+            assert_eq!(
+                usable_account_shell(&write_shell(stub, 0o755)),
+                None,
+                "{stub}"
+            );
+        }
+        let non_utf8 =
+            std::path::PathBuf::from(std::ffi::OsString::from_vec(vec![b'/', b'b', 0xff]));
+        assert_eq!(usable_account_shell(&non_utf8), None);
     }
 
     #[test]
