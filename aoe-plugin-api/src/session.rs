@@ -16,7 +16,8 @@ pub struct SessionsCreateRequest {
     pub sandbox: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,
-    /// Approval mode id. Omitted means the adapter default (interactive).
+    /// Approval mode id. Omitted means the agent's declared `initial_mode`, else the adapter's own
+    /// default, classified as the riskiest declared mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
