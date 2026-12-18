@@ -1566,6 +1566,34 @@ fn home_trust_files_and_list_appends_need_api_56() {
         let errors = invalid(56, &agent(&body)).join("\n");
         assert!(errors.contains(want), "{want}: {errors}");
     }
+
+    // In either direction, with the hooks file moved by its variable (so only the host
+    // paths meet) or not (so the sandbox paths meet too).
+    for variable in ["config_dir_env_var = \"EXAMPLE_CONFIG_DIR\"\n", ""] {
+        for (hooks, trust, ok) in [
+            ("a/hooks.json", "a/hooks.json/trust.json", false),
+            ("a/b.json/hooks.json", "a/b.json", false),
+            ("a/hooks.json", "a/hooks.json", false),
+            ("a/hooks.json", "a/hooks.json.d/trust.json", true),
+            ("a/hooks.json", "a/trust.json", true),
+        ] {
+            let hooks_table = HOOKS
+                .replace(".example/settings.json", hooks)
+                .replace("config_dir_env_var = \"EXAMPLE_CONFIG_DIR\"\n", variable);
+            let trust_table = home.replace(".example/cli/settings.json", trust);
+            let body = agent(&format!("{hooks_table}{trust_table}"));
+            match PluginManifest::from_toml_str(&manifest(56, &body)) {
+                Ok(_) => assert!(ok, "{hooks} and {trust} overlap"),
+                Err(error) => {
+                    assert!(!ok, "{hooks} and {trust}: {error}");
+                    assert!(
+                        error.to_string().contains("or one below the other"),
+                        "{error}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -1655,14 +1683,14 @@ fn declaration_bounds_each_reject() {
     let cases: Vec<(String, &str)> = vec![
         (
             home_relative(".example.json/settings.json"),
-            "must not be, or contain, the sandbox path",
+            "or one below the other",
         ),
         (
             agent(&format!(
                 "{HOOKS}{}",
                 TRUST.replace(".example.json", "settings.json")
             )),
-            "must not be, or contain, the sandbox path",
+            "or one below the other",
         ),
         (
             hooks_with(".example/settings.json", &long_path),

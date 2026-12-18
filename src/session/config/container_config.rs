@@ -3351,16 +3351,13 @@ fn stage_declared_sandbox(
     if let Some(trust) = &entry.trust {
         let file = stage.join("home").join(&trust.file);
         if file.is_file() && crate::hooks::declared_trust_applies_in_sandbox(trust, yolo) {
-            // Validation refuses a shared file; a file mount over the staged hooks
-            // file would hide it, so it is skipped here too.
+            // Validation refuses these overlaps too: one path cannot be both a file
+            // and a directory, and a mount over the staged hooks file would hide it.
             let target =
                 declared_container_dir(entry, trust.config_dir_env_var.as_deref(), Path::new(""))
                     .map(|dir| format!("{dir}/{}", trust.file))
                     .filter(|target| {
-                        !overlaps_bound_mount(target, bound)
-                            && !entry
-                                .container_hooks_file()
-                                .is_some_and(|hooks| Path::new(&hooks).starts_with(target))
+                        !overlaps_bound_mount(target, bound) && !entry.hooks_and_trust_overlap()
                     });
             match target {
                 Some(container_path) => mounts.volumes.push(VolumeMount {
