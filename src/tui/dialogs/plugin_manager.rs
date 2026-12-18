@@ -2325,6 +2325,16 @@ mod popup_scroll_tests {
         find(&buffer, "END OF BODY");
         find(&buffer, "TAIL");
     }
+
+    #[test]
+    #[serial_test::serial]
+    fn popup_body_keeps_spaces_that_wrap_onto_the_next_row() {
+        // 66 + 4 spaces + word overflow the 68-column body: two spaces stay on
+        // the first row and two lead the second, which `trim: true` would drop.
+        let value = line(&format!("{}    yyyy", "x".repeat(66)));
+        let buffer = draw_scrolled_to_end(vec![value], line(""));
+        find(&buffer, "\u{2502}   yyyy");
+    }
 }
 
 #[cfg(test)]
