@@ -2,6 +2,8 @@
 
 pub(crate) mod access;
 pub(crate) mod access_requests;
+#[cfg(test)]
+mod acp_client_tests;
 pub(crate) mod acp_events;
 pub mod acp_reconciler;
 pub(crate) mod acp_sandbox;

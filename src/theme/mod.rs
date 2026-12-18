@@ -340,7 +340,7 @@ mod tests {
 
     #[test]
     fn concurrent_load_theme_does_not_deadlock() {
-        if !crate::tui::isolated_test_process(
+        if !crate::process::test_support::isolated_test_process(
             "theme::tests::concurrent_load_theme_does_not_deadlock",
             std::time::Duration::from_secs(5),
         ) {
@@ -383,7 +383,7 @@ mod tests {
 
     #[test]
     fn default_does_not_recurse_through_load_theme() {
-        if !crate::tui::isolated_test_process(
+        if !crate::process::test_support::isolated_test_process(
             "theme::tests::default_does_not_recurse_through_load_theme",
             std::time::Duration::from_secs(5),
         ) {
