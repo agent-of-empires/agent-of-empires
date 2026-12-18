@@ -1208,6 +1208,16 @@ describe("sendPrompt outcomes", () => {
     hook.unmount();
   });
 
+  it("keeps a replayed delivery_unknown row labelled Not confirmed when the queue lists nothing", async () => {
+    calls = installAcpFakes(({ url }) =>
+      url.includes("/acp/prompt") ? json({ disposition: "replayed", outcome: "delivery_unknown" }, 202) : undefined,
+    );
+    const { result } = await openSession("s-replayed-unknown");
+    const outcome = await act(() => result.current.sendPrompt("hello"));
+    expect(outcome).toMatchObject({ kind: "uncertain" });
+    expect(result.current.state.optimisticRows).toMatchObject([{ text: "hello", unconfirmed: true }]);
+  });
+
   it("keeps a queued reset visible when a fresh submission replays an uncertain handoff", async () => {
     const reply = Promise.withResolvers<Response>();
     const rows: ServerQueuedPrompt[] = [];
@@ -1244,7 +1254,6 @@ describe("sendPrompt outcomes", () => {
       outcome = await sending;
     });
     expect(outcome).toMatchObject({ kind: "uncertain" });
-    expect(result.current.state.optimisticRows).toMatchObject([{ text: "/clear", unconfirmed: true }]);
     await waitFor(() => {
       expect(lists()).toBeGreaterThan(listed);
       expect(result.current.state.queuedPrompts).toMatchObject([{ id: rows[0]!.id, text: "/clear", held: true }]);
