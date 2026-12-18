@@ -417,10 +417,10 @@ impl<S: BroadcastSink> Supervisor<S> {
                 config.proxy = None;
                 config.degraded = Some(name.clone());
                 // The adapter runs without the plugin's proxy, so it runs core's fields.
-                config.execution = Some(degraded_execution(
-                    resolved.profile.execution.clone(),
-                    Some(&resolved.execution),
-                ));
+                config.execution = Some(crate::acp::agent_profiles::Execution {
+                    own_command: resolved.execution.own_command,
+                    ..resolved.profile.execution.clone()
+                });
                 degraded = Some(name);
                 launched =
                     (self.launcher)(config.clone(), AcpSessionId(session_id.to_string())).await;
@@ -506,14 +506,12 @@ impl<S: BroadcastSink> Supervisor<S> {
         let kind = WorkerKind::Runner {
             spawn_config: Box::new(config),
         };
-        // An explicit persisted mode wins over the yolo bool, then the plugin's initial mode.
-        let spawn_mode = execution
-            .startup_mode(req.acp_mode_id.as_deref(), req.yolo_mode)
-            .map(str::to_owned);
-        let sets_mode =
-            req.acp_mode_id.is_some() || req.yolo_mode || execution.initial_mode.is_some();
-        let mode_required =
-            execution.startup_mode_is_initial(req.acp_mode_id.as_deref(), req.yolo_mode);
+        // An explicit persisted mode wins over the yolo bool.
+        let spawn_mode = req.acp_mode_id.clone().or_else(|| {
+            req.yolo_mode
+                .then(|| execution.yolo_mode_id.clone())
+                .flatten()
+        });
         let pinned = super::Classified {
             agent: req.agent.clone(),
             execution,
@@ -533,26 +531,13 @@ impl<S: BroadcastSink> Supervisor<S> {
             self.publish_next(session_id, &proxy_degraded_notice(name));
         }
 
-        if sets_mode {
+        if req.acp_mode_id.is_some() || req.yolo_mode {
             #[cfg(test)]
             crate::acp::startup_claim::retry_test_gate::RevertGate::wait(&format!(
                 "{session_id}#mode"
             ))
             .await;
-            if let Err(e) = apply_mode(
-                &client,
-                session_id,
-                spawn_mode.as_deref(),
-                "spawn",
-                mode_required,
-            )
-            .await
-            {
-                if let Err(stop) = self.shutdown(session_id).await {
-                    warn!(target: "acp.supervisor", session = %session_id, "stop after refused initial_mode failed: {stop}");
-                }
-                return Err(e.into());
-            }
+            apply_mode(&client, session_id, spawn_mode.as_deref(), "spawn").await;
         }
         Ok(())
     }
@@ -1348,17 +1333,14 @@ pub(super) fn proxy_degraded_notice(display_name: &str) -> Event {
     }
 }
 
-/// A failure is only logged unless `required`, which a plugin's `initial_mode` is: admission
-/// trusted it, so the session must not run in a mode it did not account for.
 pub(super) async fn apply_mode(
     client: &AcpClient,
     session_id: &str,
     mode_id: Option<&str>,
     after: &str,
-    required: bool,
-) -> Result<(), AcpError> {
+) {
     let Some(mode_id) = mode_id else {
-        return Ok(());
+        return;
     };
     if let Err(e) = client.set_mode(mode_id).await {
         warn!(
@@ -1366,11 +1348,7 @@ pub(super) async fn apply_mode(
             session = %session_id,
             "set_mode({mode_id}) after {after} failed: {e}"
         );
-        if required {
-            return Err(e);
-        }
     }
-    Ok(())
 }
 
 /// Publish what a launch rejection means for the session; false for any other error.
@@ -2395,19 +2373,6 @@ pub(super) fn record_pin(
     }
 }
 
-/// `core`'s fields for an adapter that boots without its plugin's proxy, keeping what the
-/// launch decided: `own_command` and the plugin's `initial_mode`, which admission classified by.
-pub(super) fn degraded_execution(
-    core: crate::acp::agent_profiles::Execution,
-    launched: Option<&crate::acp::agent_profiles::Execution>,
-) -> crate::acp::agent_profiles::Execution {
-    crate::acp::agent_profiles::Execution {
-        own_command: launched.is_some_and(|e| e.own_command),
-        initial_mode: launched.and_then(|e| e.initial_mode.clone()),
-        ..core
-    }
-}
-
 /// Core's execution for `agent` under the session's config: what an adapter runs without its
 /// plugin. A record from before `own_command` existed takes it from the config now. Reads
 /// configuration, so call it off the runtime.
@@ -2605,10 +2570,7 @@ time.sleep(60)
              [agent_integrations.profile]\nyolo_mode_id = \"zeta-yolo\"\n\
              [agent_integrations.acp]\nid = \"zeta\"\ndisplay_name = \"Zeta\"\n\
              failure_policy = \"neutral_boot\"\n[agent_integrations.acp.proxy]\n\
-             command = \"bin/proxy\"\nprotocol_version = 1\nprimitive_schema_version = 3\n\
-             [agent_integrations.acp.profile]\ninitial_mode = \"zeta-safe\"\n\
-             [[agent_integrations.acp.profile.modes]]\nid = \"zeta-safe\"\n\
-             approval_class = \"interactive\"\n";
+             command = \"bin/proxy\"\nprotocol_version = 1\nprimitive_schema_version = 3\n";
         let _registry = crate::plugin::install_test_registry(vec![crate::plugin::LoadedPlugin {
             manifest: toml::from_str(manifest).unwrap(),
             enabled: true,
@@ -2626,10 +2588,6 @@ time.sleep(60)
         assert_eq!(
             resolved.execution.yolo_mode_id.as_deref(),
             Some("zeta-yolo")
-        );
-        assert_eq!(
-            resolved.execution.initial_mode.as_deref(),
-            Some("zeta-safe")
         );
         // A neutral boot runs the adapter raw, so it pins core's fields instead.
         assert!(resolved.profile.execution.yolo_mode_id.is_none());
@@ -5743,24 +5701,6 @@ time.sleep(60)
             "the failed proxy runner is retired before the raw relaunch: {:?}",
             at_launch[1]
         );
-    }
-
-    #[test]
-    fn a_degraded_execution_keeps_the_plugins_initial_mode() {
-        use crate::acp::agent_profiles::Execution;
-        let launched = Execution {
-            initial_mode: Some("plan".into()),
-            own_command: true,
-            ..Default::default()
-        };
-        let core = Execution {
-            yolo_mode_id: Some("core-yolo".into()),
-            ..Default::default()
-        };
-        let degraded = degraded_execution(core, Some(&launched));
-        assert_eq!(degraded.initial_mode.as_deref(), Some("plan"));
-        assert!(degraded.own_command);
-        assert_eq!(degraded.yolo_mode_id.as_deref(), Some("core-yolo"));
     }
 
     #[tokio::test]

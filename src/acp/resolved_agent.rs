@@ -57,7 +57,7 @@ pub struct ResolvedAcpAgent {
     pub env: AcpEnv,
     pub compat: Option<AcpCompat>,
     pub modes: Vec<AcpMode>,
-    /// The declared mode a session starts in when no mode is requested.
+    /// The declared mode a plugin session starts in when it requests none.
     pub initial_mode: Option<String>,
     pub failure_policy: ProxyFailurePolicy,
     pub adapter: Option<AcpAdapter>,
