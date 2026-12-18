@@ -379,6 +379,7 @@
         "auto_open_terminal_pane": "boolean",
         "mobile_key_bar": "string",
         "notifications_enabled": "boolean",
+        "notify_inline_actions": "boolean",
         "notify_muted_plugins": [
           "string"
         ],
@@ -386,6 +387,7 @@
         "notify_on_idle": "boolean",
         "notify_on_waiting": "boolean",
         "notify_on_wake_fire": "boolean",
+        "notify_show_request_details": "boolean",
         "notify_wait_for_response_secs": "number"
       },
       "worktree": {
