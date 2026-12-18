@@ -1079,7 +1079,7 @@ describe("sendPrompt outcomes", () => {
     unmount();
   });
 
-  it("drops an unsent prompt's row, or keeps it labelled Not sent", async () => {
+  it("hides a restored unsent prompt's row, or keeps it labelled Not sent", async () => {
     calls = installAcpFakes(({ url }) =>
       url.includes("/acp/prompt") ? new Response("no", { status: 400 }) : undefined,
     );
@@ -1093,7 +1093,7 @@ describe("sendPrompt outcomes", () => {
     };
     const dropped = await unsentRow("one");
     act(() => result.current.forgetUnsentPrompt(dropped, "one"));
-    expect(result.current.state.optimisticRows.map((r) => r.id)).not.toContain(dropped);
+    expect(result.current.state.optimisticRows.find((r) => r.id === dropped)).toMatchObject({ restored: true });
     const labelled = await unsentRow("two");
     act(() => result.current.markPromptNotSent(labelled, "two"));
     expect(result.current.state.optimisticRows.find((r) => r.id === labelled)).toMatchObject({

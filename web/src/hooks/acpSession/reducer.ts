@@ -60,7 +60,7 @@ export type Action =
   | { kind: "prompt_send_rejected"; id: string }
   | { kind: "settle_inflight_prompt"; id: string }
   | { kind: "rollback_optimistic_prompt"; id: string }
-  /** The text of a refused send went back to the composer: drops its row, or keeps a Not sent one if its server row landed. */
+  /** The text of a refused send went back to the composer: its row stays as a Not sent carrier, hidden until a same-id server row lands. */
   | { kind: "unsent_prompt_restored"; id: string; text: string; attachments?: AcpAttachment[]; reason?: string }
   /** Carries the send and why it failed, so a row its view's cache lost meanwhile comes back labelled. */
   | {
