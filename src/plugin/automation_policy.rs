@@ -70,6 +70,32 @@ pub(crate) fn session_mode(
     })
 }
 
+/// The mode a plugin turn runs under when its session stores none, as after an agent switch:
+/// `agent_key`'s `initial_mode`, admitted as [`classify_mode`] admits an omitted `mode_id`.
+/// `Err` is the refusal when that class is unattended and `unattended` (the plugin's
+/// `session.unattended` grant) is false.
+pub(crate) fn plugin_turn_mode(
+    agent_key: &str,
+    unattended: bool,
+    registry: &crate::acp::AgentRegistry,
+    session: &crate::session::config::SessionConfig,
+    default_agent: &str,
+) -> Result<Option<String>, String> {
+    let class = classify_mode(agent_key, None, None, registry, session, default_agent);
+    if class == ModeDecision::Class(ApprovalClass::Unattended) && !unattended {
+        return Err(format!(
+            "agent {agent_key:?} starts in an unattended mode and the plugin lacks the session.unattended grant"
+        ));
+    }
+    Ok(session_mode(
+        agent_key,
+        None,
+        registry,
+        session,
+        default_agent,
+    ))
+}
+
 /// Classify `mode_id` for the adapter a session created for `agent_key` launches, picked as
 /// session creation picks it (falling back to `default_agent`). Declared modes count only when
 /// that adapter is a plugin's; a built-in or the user's own command declares none. The static
@@ -695,6 +721,36 @@ mod tests {
         ] {
             let got = session_mode("zeta", requested, registry, &session, "claude");
             assert_eq!(got.as_deref(), expected, "{requested:?}");
+        }
+    }
+
+    #[test]
+    fn a_plugin_turn_without_a_stored_mode_is_admitted_on_the_initial_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let acp = |class: &str| {
+            let profile = format!(
+                "[agent_integrations.acp.profile]\ninitial_mode = \"start\"\n\
+                 [[agent_integrations.acp.profile.modes]]\nid = \"start\"\n\
+                 approval_class = \"{class}\"\n"
+            );
+            registry_of(vec![acp_plugin(
+                "acme.zeta",
+                "zeta",
+                "zeta-acp",
+                &profile,
+                dir.path(),
+            )])
+        };
+        let session = Default::default();
+        // initial mode class, unattended grant, admitted
+        for (class, grant, admitted) in [
+            ("interactive", false, true),
+            ("unattended", false, false),
+            ("unattended", true, true),
+        ] {
+            let got = plugin_turn_mode("zeta", grant, &acp(class), &session, "claude");
+            let expected = admitted.then(|| Some("start".to_string()));
+            assert_eq!(got.ok(), expected, "{class} {grant}");
         }
     }
 
