@@ -7167,7 +7167,25 @@
         "web/src/components/settings/SchemaSection.tsx",
         "web/src/components/settings/FormFields.tsx"
       ],
-      "notes": "Each Settings row shows its label, tags (Needs restart, Web dashboard only, Terminal app only, Structured view only), a lock on passphrase rows, the summary as its plain line (none without a summary, plugin rows included), and its section.field key with a copy button. Every control is named by its row label and described by its tags, lock and summary; clicking the label focuses a single control, and a composite (list, object list, the logging, smart-rename-model and ACP defaults widgets) is a group named by the label. #5302, #5838."
+      "notes": "Each Settings row shows its label, tags (Needs restart, Web dashboard only, Terminal app only, Structured view only), a lock on passphrase rows, the summary as its plain line (none without a summary, plugin rows included), and its section.field key with a copy button. When the heading above already says Needs restart (most open rows of the section need it), the open rows leave that tag off, and an open row that takes effect at once says Applies now; folded rows keep it. Every control is named by its row label and described by its tags, lock and summary, and a row that needs a restart under a heading that says it is described by that tag too; clicking the label focuses a single control, and a composite (list, object list, the logging, smart-rename-model and ACP defaults widgets) is a group named by the label. #5302, #5838."
+    },
+    {
+      "id": "settings.layout",
+      "kind": "mocked-playwright",
+      "risk": "low",
+      "specs": [
+        "tests/settings-layout.spec.ts",
+        "src/components/__tests__/SettingsView.layout.test.tsx",
+        "src/lib/settingRow.test.ts"
+      ],
+      "components": [
+        "web/src/components/SettingsView.tsx",
+        "web/src/components/settings/SettingsGroup.tsx",
+        "web/src/components/settings/SchemaSection.tsx",
+        "web/src/components/settings/SettingRow.tsx",
+        "web/src/lib/surfaces.ts"
+      ],
+      "notes": "A Settings page other than Skills starts beside the nav with no panel around it, one column up to 760px at every width. Each section is a heading (14px from md up, the uppercase caption on a phone), an optional 13px line under it, then one card of rows (Layout's Diff rows too); a row with a one-line summary is about 60px with a mouse, and its hover tint runs to the card's edges. When most open rows of a section need a restart the heading carries one Needs restart, the rows that need it leave it off and are described by the heading's tag, and the rest say Applies now (Server defaults' plugin row); a section where fewer do keeps it per row, and folded rows keep their own. At 1440px and wider a titled section is two columns 920px wide, a 240px heading column and 640px rows with a 40px gap; untitled content (rows and standalone cards such as Default profile and This device) keeps 760px. #7044."
     },
     {
       "id": "settings.row-key-reveal",
@@ -7175,7 +7193,7 @@
       "risk": "low",
       "specs": ["tests/settings-row.spec.ts"],
       "components": ["web/src/components/settings/SettingRow.tsx"],
-      "notes": "With a mouse the key is invisible until hover or focus but keeps its line, so rows don't move; Tab reaches its copy button, which copies. At 375 it always shows. #5302."
+      "notes": "With a mouse the key sits after the label and its tags in the room left on that line, laid over it so it never adds a line or moves the row, invisible until hover or focus and cut to fit with the full key as its title; Tab reaches its copy button, which copies. At 375 it always shows, on its own line under the summary. #5302, #7044."
     },
     {
       "id": "terminal-switch-command-selector-conflict",
