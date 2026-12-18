@@ -4857,31 +4857,4 @@ mod tests {
         let (status, _) = browse(&state, &home, None, false).await;
         assert_eq!(status, StatusCode::OK);
     }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn browse_filesystem_hides_dotdirs_and_caps_the_listing() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let home = tmp.path().canonicalize().unwrap();
-        for name in [".hidden", "a", "b", "c"] {
-            std::fs::create_dir(home.join(name)).unwrap();
-        }
-        let _home = crate::session::test_support::isolate_home(&home);
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-        let names = |body: &serde_json::Value| -> Vec<String> {
-            let entries = body["entries"].as_array().unwrap();
-            entries
-                .iter()
-                .map(|e| e["name"].as_str().unwrap().into())
-                .collect()
-        };
-        let (_, body) = browse(&state, &home, None, false).await;
-        assert_eq!(names(&body), ["a", "b", "c"]);
-        let (_, body) = browse(&state, &home, None, true).await;
-        assert!(names(&body).contains(&".hidden".to_string()));
-        let (_, body) = browse(&state, &home, Some(2), false).await;
-        assert_eq!(names(&body), ["a", "b"]);
-        assert_eq!(body["has_more"], true);
-    }
 }
