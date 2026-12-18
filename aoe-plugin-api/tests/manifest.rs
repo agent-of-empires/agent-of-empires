@@ -274,6 +274,20 @@ fn agent_launch_env_accepts_only_declared_template_variables() {
             .any(|e| e.contains("must not also be a launch.env key")),
         "{errors:?}"
     );
+    let errors = invalid(
+        54,
+        &manifest(
+            "EXT_DIR = \"{home}/x\"\n[agent_integrations.extension]\nconfig_dir = \".agent\"\n\
+             config_dir_env_var = \"EXT_DIR\"\n\
+             [[agent_integrations.extension.files]]\nsource = \"a.js\"\ntarget = \"a.js\"\n",
+        ),
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("extension.config_dir_env_var must not also be a launch.env key")),
+        "{errors:?}"
+    );
     // A host older than 54 never applies the map, so a nonempty one needs 54.
     let errors = invalid(53, &manifest("STORE = \"{cwd}\"\n"));
     assert!(
