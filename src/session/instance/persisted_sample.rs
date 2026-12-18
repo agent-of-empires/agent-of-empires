@@ -135,7 +135,6 @@ pub(crate) fn instance() -> Value {
         "launch_executable": "/bin/claude",
         "archived_at": when,
         "ignored_at": when,
-        "hidden_at": when,
         "snoozed_until": when,
         "unread": true,
         "idle_dormant_since": when,
@@ -243,6 +242,7 @@ pub(crate) fn instance() -> Value {
         }],
     });
     let rest2 = json!({
+        "hidden_at": when,
         "terminal_info": {"created": true},
         "agent_session_id": "sid",
         "agent_session_binding": conversation,
