@@ -6,6 +6,7 @@ import { MemoryRouter } from "react-router-dom";
 import App from "../App";
 import { ToastProvider } from "../components/Toasts";
 import { getSettingsSchema, resetSettingsSchemaCache } from "../lib/api";
+import { noteDaemonChanged } from "../lib/connectionState";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -16,7 +17,17 @@ const ok = (body: unknown, headers: Record<string, string> = {}) =>
   new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json", ...headers } });
 
 // A successful answer for every other request the app makes while booting.
-function bootResponse(path: string): Response {
+function renderApp() {
+  render(
+    <ToastProvider>
+      <MemoryRouter>
+        <App />
+      </MemoryRouter>
+    </ToastProvider>,
+  );
+}
+
+function bootResponse(path: string, profile = "default"): Response {
   switch (path) {
     case "/api/login/status":
       return ok({ required: false, authenticated: true, elevated: true, elevated_until_secs: null });
@@ -45,7 +56,7 @@ function bootResponse(path: string): Response {
         syntax: { shikiTheme: "github-dark" },
       });
     case "/api/about":
-      return ok({ version: "0.0.0", auth_required: false, passphrase_enabled: false, auth_mode: "none" });
+      return ok({ version: "0.0.0", auth_required: false, passphrase_enabled: false, auth_mode: "none", profile });
     default:
       return new Response(null, { status: 204 });
   }
@@ -78,13 +89,7 @@ it("boot leaves the schema uncached, so a read after a plugin install sees the n
     }),
   );
 
-  render(
-    <ToastProvider>
-      <MemoryRouter>
-        <App />
-      </MemoryRouter>
-    </ToastProvider>,
-  );
+  renderApp();
   // The app has consumed the settings response; the awaits that follow it in
   // boot settle within the flush below, so a boot-time schema read would
   // already be recorded.
@@ -96,4 +101,25 @@ it("boot leaves the schema uncached, so a read after a plugin install sees the n
 
   pluginInstalled = true;
   expect(await getSettingsSchema()).toEqual([{ section: "plugin", field: "provider_token" }]);
+});
+
+it("asks for the served Profile again when the Daemon changes, so an implicit New Session uses the new one", async () => {
+  const served: string[] = [];
+  let profile = "old";
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input).split("?")[0]!;
+      if (path === "/api/about") served.push(profile);
+      return bootResponse(path, profile);
+    }),
+  );
+  renderApp();
+  await vi.waitFor(() => expect(served).toContain("old"));
+  await act(async () => {});
+  const booted = served.length;
+
+  profile = "new";
+  act(() => noteDaemonChanged());
+  await vi.waitFor(() => expect(served.slice(booted)).toEqual(["new"]));
 });

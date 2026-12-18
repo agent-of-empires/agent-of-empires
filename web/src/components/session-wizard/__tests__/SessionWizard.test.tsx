@@ -851,6 +851,36 @@ describe("SessionWizard served-profile authority", () => {
     await waitFor(() => expect(createSession).toHaveBeenCalled());
     expect(payload()).toMatchObject({ profile: "Beta", yolo_mode: false, worktree_enabled: false });
   });
+
+  it.each([
+    ["implicit", ""],
+    ["explicit", "Main"],
+  ])("follows a served Profile that changes under the open form, %s choice", async (_, chosen) => {
+    vi.mocked(fetchProfiles).mockResolvedValueOnce(profiles as never);
+    vi.mocked(fetchSettings).mockImplementation(async (profile) => settings(profile!));
+    const view = (served?: string) => (
+      <SessionWizard
+        onOpenSettingsTab={onOpenSettingsTab}
+        servedProfile={served}
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+        onOpenCreating={onOpenCreating}
+        prefill={{ path: "/tmp/proj", tool: "claude" }}
+      />
+    );
+    const { rerender } = render(view("Alpha"));
+    await waitFor(() => expect(fetchSettings).toHaveBeenCalledWith("Alpha"));
+    if (chosen) await chooseProfile(chosen);
+    // The Daemon restarted serving Beta: App withholds the served Profile until /api/about answers again.
+    rerender(view(undefined));
+    rerender(view("Beta"));
+    const shown = chosen || "Server default (Beta)";
+    await waitFor(() => expect(screen.getByText("Profile").closest("button")!.textContent).toContain(shown));
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalled());
+    expect(payload().profile).toBe(chosen || undefined);
+    expect(payload().yolo_mode).toBe(!chosen);
+  });
 });
 // #4517: only a sandboxed launch has to wait on the Docker probe.
 describe("SessionWizard Docker readiness", () => {
