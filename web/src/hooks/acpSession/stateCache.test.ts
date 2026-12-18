@@ -589,11 +589,13 @@ describe("Not sent and Not confirmed rows", () => {
     expect(localStorage.getItem("aoe:acp-unsent:v1:labelled-landed:p1")).toBeNull();
   });
 
-  it("keeps the newest 20 rows of a Session", async () => {
+  it("keeps the newest 20 rows of a Session, and stores no hidden restored carrier", async () => {
     const rows = Array.from({ length: 21 }, (_, i) =>
       labelled(`p${i}`, "notSent", { at: `2026-12-16T10:${String(10 + i).padStart(2, "0")}:00.000Z` }),
     );
-    cacheSet("labelled-cap", withOptimistic(rows));
+    const carrier = labelled("c1", "notSent", { restored: true, at: "2026-12-16T11:00:00.000Z" });
+    cacheSet("labelled-cap", withOptimistic([...rows, carrier]));
+    expect(localStorage.getItem("aoe:acp-unsent:v1:labelled-cap:c1")).toBeNull();
     const reloaded = await reload();
     const kept = reloaded.loadPersistedState("labelled-cap")?.optimisticRows.map((r) => r.id);
     expect(kept).toEqual(rows.slice(1).map((r) => r.id));

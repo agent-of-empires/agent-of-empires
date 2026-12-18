@@ -369,7 +369,7 @@ function capLabelledRows(sessionId: string, labels: Map<string, string>): void {
 function syncLabelledRows(sessionId: string, state: AcpState): void {
   if (typeof window === "undefined") return;
   const stored = storedLabels.get(sessionId);
-  const rows = state.optimisticRows.filter((r) => labelOf(r) !== null);
+  const rows = state.optimisticRows.filter((r) => labelOf(r) !== null && !r.restored);
   if (rows.length === 0 && !stored?.size) return;
   const labels = new Map<string, string>();
   try {

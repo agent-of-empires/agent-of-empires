@@ -454,7 +454,8 @@ export function reducer(state: AcpState, action: Action): AcpState {
     case "unsent_prompt_restored": {
       const marked = reducer(state, { ...action, kind: "mark_prompt_not_sent" });
       if (state.activity.some((r) => r.kind === "user_prompt" && r.id === action.id)) return marked;
-      // ponytail: a carrier for a prompt the Daemon never published lingers until the labelled-rows cap or TTL.
+      // ponytail: a carrier for a prompt the Daemon never published lives in memory only (not stored) until the state is
+      // evicted or the page reloads.
       return {
         ...marked,
         optimisticRows: marked.optimisticRows.map((r) => (r.id === action.id ? { ...r, restored: true } : r)),
