@@ -15,7 +15,7 @@ git checkout -q -B master
 
 seq 1 23000 | sed 's/^/dep-/' > big.lock
 git add big.lock
-git -c user.name=bench -c user.email=bench@example.com commit -q -m "add big.lock"
+git -c user.name=bench -c user.email=bench@example.com -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q -m "add big.lock"
 
 git checkout -q -b bench
 # Keep 10000 of the 23000 lines evenly spread and add a new line after each,
