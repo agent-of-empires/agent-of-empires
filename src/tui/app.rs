@@ -4139,7 +4139,8 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn child_handoff_restores_real_raw_input_before_blocked_screen_controls() {
-        use crate::tui::terminal_output::{install_test_output, tests::private_terminal};
+        use crate::process::test_pty::private_terminal;
+        use crate::tui::terminal_output::install_test_output;
         use std::io::{Read, Write};
         use std::os::unix::process::CommandExt;
         fn input_snapshot() -> String {
@@ -4438,16 +4439,14 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn embedded_pending_frame_cannot_authorize_a_replacement_approval() {
+        use crate::process::test_pty::{drain_terminal, private_terminal, read_terminal_until};
         use crate::tui::structured_view::{
             approval_sink_for_test, approval_update_for_test,
             embedded::{EmbeddedEvent, EmbeddedView},
         };
         use crate::tui::terminal_output::{
             install_test_output,
-            tests::{
-                block_terminal, drain_terminal, private_terminal, read_terminal_until,
-                resume_terminal,
-            },
+            tests::{block_terminal, resume_terminal},
         };
         let home = crate::session::test_support::isolate_app_dir();
         crate::session::get_profile_dir("test").unwrap();
@@ -4578,12 +4577,10 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn admitted_but_backpressured_handoff_controls_refuse_children_and_keep_input() {
+        use crate::process::test_pty::{drain_terminal, private_terminal, read_terminal_until};
         use crate::tui::terminal_output::{
             install_test_output,
-            tests::{
-                block_terminal, drain_terminal, private_terminal, read_terminal_until,
-                resume_terminal,
-            },
+            tests::{block_terminal, resume_terminal},
         };
         use std::os::unix::fs::PermissionsExt;
         let home = crate::session::test_support::isolate_app_dir();
@@ -4677,10 +4674,8 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn clipboard_output_safely_refuses_attach_and_editor_without_consuming_input() {
-        use crate::tui::terminal_output::{
-            install_test_output,
-            tests::{drain_terminal, private_terminal},
-        };
+        use crate::process::test_pty::{drain_terminal, private_terminal};
+        use crate::tui::terminal_output::install_test_output;
         use std::os::unix::fs::PermissionsExt;
         let home = crate::session::test_support::isolate_app_dir();
         crate::session::get_profile_dir("test").unwrap();
@@ -4761,9 +4756,10 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn serve_native_selection_commits_mouse_mode_only_after_actual_frame_output() {
+        use crate::process::test_pty::{drain_terminal, private_terminal};
         use crate::tui::terminal_output::{
             install_test_output,
-            tests::{block_terminal, drain_terminal, private_terminal, resume_terminal},
+            tests::{block_terminal, resume_terminal},
         };
         let _home = crate::session::test_support::isolate_app_dir();
         crate::session::get_profile_dir("test").unwrap();
@@ -4791,11 +4787,7 @@ mod tests {
             drain_terminal(&mut master, &mut emitted);
             app.draw(&mut terminal).unwrap();
         }
-        crate::tui::terminal_output::tests::read_terminal_until(
-            &mut master,
-            &mut emitted,
-            b"\x1b[?1000h",
-        );
+        crate::process::test_pty::read_terminal_until(&mut master, &mut emitted, b"\x1b[?1000h");
         assert!(
             app.mouse_captured,
             "capture was actually emitted before opening Serve"
@@ -4820,11 +4812,7 @@ mod tests {
             drain_terminal(&mut master, &mut emitted);
             app.draw(&mut terminal).unwrap();
         }
-        crate::tui::terminal_output::tests::read_terminal_until(
-            &mut master,
-            &mut emitted,
-            b"\x1b[?1000l",
-        );
+        crate::process::test_pty::read_terminal_until(&mut master, &mut emitted, b"\x1b[?1000l");
         assert!(!app.mouse_captured);
         assert!(emitted
             .windows(b"\x1b[?1000l".len())
@@ -5934,9 +5922,10 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn dismiss_does_not_act_on_a_buffered_update_bar() {
+        use crate::process::test_pty::{drain_terminal, private_terminal};
         use crate::tui::terminal_output::{
             install_test_output,
-            tests::{block_terminal, drain_terminal, private_terminal, resume_terminal},
+            tests::{block_terminal, resume_terminal},
         };
         let _home = crate::session::test_support::isolate_app_dir();
         crate::session::get_profile_dir("test").unwrap();

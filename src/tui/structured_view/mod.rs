@@ -2634,9 +2634,10 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn pending_frame_receipt_cannot_authorize_replacement_approval() {
+        use crate::process::test_pty::{drain_terminal, private_terminal};
         use crate::tui::terminal_output::{
             install_test_output,
-            tests::{block_terminal, drain_terminal, private_terminal, resume_terminal},
+            tests::{block_terminal, resume_terminal},
         };
         let (endpoint, calls, server) = approval_sink_for_test().await;
         let mut state = StructuredViewState::new(
@@ -2738,9 +2739,10 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn stalled_error_screen_completes_without_a_dismiss_key() {
+        use crate::process::test_pty::private_terminal;
         use crate::tui::terminal_output::{
             install_test_output,
-            tests::{block_terminal, private_terminal, resume_terminal, TerminalDrainer},
+            tests::{block_terminal, resume_terminal, TerminalDrainer},
         };
         for osc_busy in [false, true] {
             let (master, slave) = private_terminal();
