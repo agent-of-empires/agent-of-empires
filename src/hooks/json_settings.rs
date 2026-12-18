@@ -269,25 +269,40 @@ fn named_group_entries(event: &ResolvedHookEvent, target: HookInstallTarget) -> 
     }
 }
 
-/// A command, or a matcher entry with commands that are all AoE's.
-fn named_group_entry_is_aoe(entry: &Value) -> bool {
+/// A command of AoE's, or a matcher entry holding one.
+fn named_group_entry_has_aoe(entry: &Value) -> bool {
     json_command_is_aoe(entry)
         || entry
             .get("hooks")
             .and_then(Value::as_array)
-            .is_some_and(|hooks| !hooks.is_empty() && hooks.iter().all(json_command_is_aoe))
+            .is_some_and(|hooks| hooks.iter().any(json_command_is_aoe))
 }
 
-/// Drops AoE's entries and the event lists they empty; returns whether any were removed.
+/// Drops AoE's commands, also from inside a user's matcher entry, then the entries and event
+/// lists that leaves empty; returns whether any were removed.
 fn remove_named_group_aoe_entries(group: &mut Map<String, Value>) -> bool {
     let mut removed = false;
     group.retain(|_, entries| {
         let Some(entries) = entries.as_array_mut() else {
             return true;
         };
-        let before = entries.len();
-        entries.retain(|entry| !named_group_entry_is_aoe(entry));
-        let changed = entries.len() != before;
+        let mut changed = false;
+        entries.retain_mut(|entry| {
+            if json_command_is_aoe(entry) {
+                changed = true;
+                return false;
+            }
+            let Some(hooks) = entry.get_mut("hooks").and_then(Value::as_array_mut) else {
+                return true;
+            };
+            let before = hooks.len();
+            hooks.retain(|hook| !json_command_is_aoe(hook));
+            if hooks.len() == before {
+                return true;
+            }
+            changed = true;
+            !hooks.is_empty()
+        });
         removed |= changed;
         !(changed && entries.is_empty())
     });
@@ -308,7 +323,7 @@ pub(super) fn named_group_has_aoe_entry(content: &str) -> bool {
                 .values()
                 .filter_map(Value::as_array)
                 .flatten()
-                .any(named_group_entry_is_aoe)
+                .any(named_group_entry_has_aoe)
         })
 }
 
@@ -501,7 +516,7 @@ pub fn uninstall_cursor_hooks(config_path: &Path) -> Result<bool> {
 mod tests {
     use super::*;
     use crate::agents::{HookIdentityField, HookStatus};
-    use crate::hooks::command::is_aoe_hook_command;
+    use crate::hooks::command::{hook_command, is_aoe_hook_command};
     use crate::hooks::test_support::{
         agent_events, assert_not_rewritten, named_group_events, read_json,
     };
@@ -786,10 +801,19 @@ mod tests {
             "aoe": {
                 "enabled": false,
                 "Stop": [{ "command": "./mine.sh" }],
-                "PostToolUse": [{ "matcher": "mine", "hooks": [] }],
+                "PostToolUse": [
+                    { "matcher": "mine", "hooks": [] },
+                    { "matcher": "edit", "hooks": [{ "command": "./audit.sh" }] },
+                ],
             },
         });
-        std::fs::write(&path, original.to_string()).unwrap();
+        // A user's matcher entry that also holds a command of AoE's.
+        let mut mixed = original.clone();
+        mixed["aoe"]["PostToolUse"][1]["hooks"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({ "command": hook_command("idle", HookInstallTarget::Host) }));
+        std::fs::write(&path, mixed.to_string()).unwrap();
 
         install_named_group_hooks(&path, named_group_events(), HookInstallTarget::Host).unwrap();
         let installed = read_json(&path);
@@ -797,6 +821,7 @@ mod tests {
         assert_eq!(installed["lint"], original["lint"]);
         assert_eq!(group["enabled"], false);
         assert_eq!(group["Stop"], original["aoe"]["Stop"]);
+        assert_eq!(group["PostToolUse"][1], original["aoe"]["PostToolUse"][1]);
         // A turn event holds its commands directly, a tool event a matcher entry.
         assert!(is_aoe_hook_command(
             group["PreInvocation"][0]["command"].as_str().unwrap()
@@ -811,6 +836,9 @@ mod tests {
         install_named_group_hooks(&path, named_group_events(), HookInstallTarget::Host).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
 
+        assert!(uninstall_named_group_hooks(&path).unwrap());
+        assert_eq!(read_json(&path), original);
+        std::fs::write(&path, mixed.to_string()).unwrap();
         assert!(uninstall_named_group_hooks(&path).unwrap());
         assert_eq!(read_json(&path), original);
         original["aoe"] = serde_json::json!({ "enabled": false });
