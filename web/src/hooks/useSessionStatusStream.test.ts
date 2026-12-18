@@ -51,7 +51,14 @@ describe("useSessionStatusStream", () => {
 
     act(() => {
       ws.push({ kind: "ready" });
-      ws.push({ kind: "status", id: "a", status: "Waiting", epoch: "boot", revision: "7" });
+      ws.push({
+        kind: "status",
+        id: "a",
+        status: "Idle",
+        last_idle_at: "2000-01-01T12:00:00Z",
+        epoch: "boot",
+        revision: "7",
+      });
       ws.push({ kind: "status", id: "a", status: "Running" }); // no cursor
       ws.push({ kind: "sound_due", id: "a", event: "waiting" });
       ws.push({ kind: "sound_due", id: "a", event: "bogus" });
@@ -62,7 +69,12 @@ describe("useSessionStatusStream", () => {
 
     expect(handlers.onResync).toHaveBeenCalledTimes(2);
     expect(handlers.onStatus).toHaveBeenCalledOnce();
-    expect(handlers.onStatus).toHaveBeenCalledWith("a", "Waiting", { epoch: "boot", revision: 7n });
+    expect(handlers.onStatus).toHaveBeenCalledWith(
+      "a",
+      "Idle",
+      { epoch: "boot", revision: 7n },
+      "2000-01-01T12:00:00Z",
+    );
     expect(handlers.onSoundDue).toHaveBeenCalledOnce();
     expect(handlers.onSoundDue).toHaveBeenCalledWith("a", "waiting");
   });

@@ -32,9 +32,13 @@ mod pane;
 pub mod passkeys;
 pub(crate) mod peer;
 pub(crate) mod plugin_mcp_socket;
+pub(crate) mod plugin_prompts;
 pub(crate) mod plugin_push;
+pub mod plugin_session_api;
 pub mod plugin_status;
 pub mod principal;
+#[cfg(test)]
+mod publication_recovery_tests;
 pub mod push;
 pub mod push_send;
 pub mod rate_limit;

@@ -525,6 +525,66 @@ pub async fn resolve_access_request(
     crate::server::runtime::session_mutation_response(&state, &id, None::<()>).await
 }
 
+/// `POST /api/sessions/:id/plugin-prompts/:prompt_id`. The user allows or denies what a plugin
+/// tool asked; the plugin applies an allowed one, so allowing needs a recent passphrase.
+pub async fn resolve_plugin_prompt(
+    State(state): State<Arc<AppState>>,
+    Path((id, prompt_id)): Path<(String, String)>,
+    session: Option<axum::Extension<crate::server::auth::AuthenticatedBrowserSession>>,
+    local: Option<axum::Extension<crate::server::principal::Principal>>,
+    body: Result<
+        Json<aoe_daemon_client::ResolvePluginPromptBody>,
+        axum::extract::rejection::JsonRejection,
+    >,
+) -> impl IntoResponse {
+    if state.read_only {
+        return crate::server::api::read_only_response();
+    }
+    if let Some(response) = crate::server::api::cityhall_block(&state) {
+        return response;
+    }
+    let Json(body) = match body {
+        Ok(b) => b,
+        Err(rej) => return rej.into_response(),
+    };
+    if body.accept
+        && !crate::server::auth::handler_elevated(
+            &state,
+            session.as_deref(),
+            crate::server::principal::authorize(
+                local.as_deref(),
+                crate::server::principal::Capability::SkipElevation,
+            ),
+        )
+        .await
+    {
+        return api_error_with_code_header(
+            crate::daemon::ApiErrorCode::ElevationRequired,
+            "Re-enter the passphrase to continue",
+        );
+    }
+    let live = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .any(|i| i.id == id && !i.is_trashed() && !i.is_archived());
+    let settled = live
+        && prompt_id.parse::<u64>().is_ok_and(|prompt| {
+            state
+                .plugin_prompts
+                .resolve(&id, prompt, body.accept, std::time::Instant::now)
+        });
+    if !settled {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "That session has no such pending plugin prompt.",
+        );
+    }
+    crate::server::runtime::session_mutation_response(&state, &id, None::<()>).await
+}
+
 /// `DELETE /api/sessions/:id/mcp-links/:peer`. Ends a link from either side; it only narrows
 /// reach, so it needs no passphrase.
 pub async fn remove_session_link(

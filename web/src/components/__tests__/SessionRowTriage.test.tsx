@@ -34,6 +34,31 @@ afterEach(() => {
   consumePendingSwitchAgent("sess-switch-it");
 });
 
+describe("SessionRow subagents", () => {
+  it("lists the newest working subagents as display-only rows with their state", () => {
+    const subagents = Array.from({ length: 5 }, (_, i) => ({
+      id: `c${i + 1}`,
+      title: `Child ${i + 1}`,
+      state: i === 4 ? ("requires_action" as const) : ("running" as const),
+    }));
+    renderRow(ws({ subagents, subagents_total: 6 }));
+    const rows = screen.getAllByTestId("sidebar-subagent-row");
+    expect(rows.map((r) => r.textContent)).toEqual(["●Child 1", "●Child 2", "●Child 3", "●Child 4", "!Child 5"]);
+    expect(screen.getByText("+1 more")).not.toBeNull();
+    expect(rows.every((r) => r.closest("a")?.getAttribute("data-testid") === "sidebar-session-row")).toBe(true);
+    expect(screen.getByTestId("sidebar-subagent-rows").getAttribute("aria-hidden")).toBe("true");
+    const link = screen.getByTestId("sidebar-session-row");
+    expect(link.getAttribute("href")).not.toBeNull();
+    expect(screen.queryByRole("link", { name: /Child 1/ })).toBeNull();
+    const description = link
+      .getAttribute("aria-describedby")!
+      .split(" ")
+      .map((id) => document.getElementById(id)?.textContent)
+      .join(" ");
+    expect(description).toContain("Child 5, needs input");
+  });
+});
+
 describe("SessionRow chips", () => {
   it("shows the snooze remaining time and the payload rate-limit park", () => {
     renderRow(ws({ snoozed_until: inMinutes(90) }));
@@ -98,10 +123,10 @@ describe("SessionRow source link", () => {
       },
     ] as PluginUiEntry[];
     openRowMenu(ws());
-    const linear = screen.getByRole("menuitem", { name: /Open in Linear: ENG-42/ });
+    const linear = screen.getByRole("menuitem", { name: /Open ENG-42 in Linear/ });
     expect(linear.getAttribute("href")).toBe("https://linear.app/acme/issue/ENG-42");
     expect(linear.getAttribute("target")).toBe("_blank");
-    const reminder = screen.getByRole("menuitem", { name: /Open in Reminders: Today/ });
+    const reminder = screen.getByRole("menuitem", { name: /Open Today in Reminders/ });
     expect(reminder.getAttribute("href")).toBe("https://reminders.example/1");
     cleanup();
     pluginEntriesRef.current = [

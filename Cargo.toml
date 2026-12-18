@@ -3,7 +3,7 @@ members = [".", "xtask", "aoe-settings-derive", "aoe-plugin-api", "aoe-daemon-cl
 
 [package]
 name = "agent-of-empires"
-version = "1.29.0"
+version = "1.30.0"
 edition = "2021"
 rust-version = "1.95"
 authors = ["Agent of Empires Contributors"]
@@ -70,8 +70,8 @@ nucleo-matcher = "0.3"
 # Shell-style splitting of custom-agent ACP command strings into argv
 shell-words = "1.1"
 
-# Insertion-ordered id → Instance map for HomeView.instances.
-indexmap = "2"
+# Insertion-ordered maps: HomeView.instances and prompt receipts (stored order needs serde_json's preserve_order).
+indexmap = { version = "2", features = ["serde"] }
 
 # Error handling
 thiserror = "2.0"

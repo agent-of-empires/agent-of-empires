@@ -295,6 +295,7 @@ async fn spawn_worker(state: &Arc<AppState>, id: &str) -> WorkerOutcome {
             prior_conversation: false,
             claude_store_pin: inst.selected_claude_store_pin(),
             proxy: None,
+            account: crate::server::acp_reconciler::launch_account(inst),
         }
     };
 

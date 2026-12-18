@@ -427,8 +427,7 @@ export function SingleRowMenuItems({
                   {icon(ExternalLink)}
                 </span>
                 <span className="min-w-0 flex-1 truncate">
-                  Open in {link.provider}
-                  {link.label ? `: ${link.label}` : ""} ↗
+                  {link.label ? `Open ${link.label} in ${link.provider}` : `Open in ${link.provider}`} ↗
                 </span>
               </a>
             );

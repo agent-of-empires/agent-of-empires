@@ -361,6 +361,7 @@ impl Instance {
         }
         restore_group!(
             tool,
+            account_pinned,
             detect_as,
             agent_session_id,
             agent_session_binding,

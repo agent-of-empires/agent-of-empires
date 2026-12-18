@@ -1824,7 +1824,27 @@ pub(crate) fn canonical_agent_name(name: &str) -> Option<&'static str> {
         .map(|agent| agent.name)
 }
 
+/// The native agent whose name or alias is the file name of `cmd`'s first word after any
+/// variable assignments.
+fn launched_agent(cmd: &str) -> Option<&'static str> {
+    let is_assignment = |word: &str| {
+        word.split_once('=')
+            .is_some_and(|(key, _)| crate::session::environment::is_valid_env_key(key))
+    };
+    let words = shell_words::split(cmd).ok()?;
+    let program = words.iter().find(|word| !is_assignment(word))?;
+    canonical_agent_name(std::path::Path::new(program).file_name()?.to_str()?)
+}
+
+/// A program named like an agent decides, as an argument may name another (a model, a path).
+/// With any other program, such as `env` or `npx`, the longest agent name in `cmd` wins.
+/// `None` for an agent a plugin has taken over.
 pub fn resolve_tool_name(cmd: &str) -> Option<&'static str> {
+    if let Some(launched) = launched_agent(cmd) {
+        return listed_agents()
+            .map(|agent| agent.name)
+            .find(|name| *name == launched);
+    }
     let lower = cmd.to_lowercase();
     if lower.is_empty() {
         return Some("claude");
@@ -2401,6 +2421,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_resolve_tool_name() {
         let cases = [
             ("claude", Some("claude")),
@@ -2416,10 +2437,36 @@ mod tests {
             // Longest token wins: prime-agent contains cursor's "agent" alias.
             ("prime-agent --mode acp", Some("prime-agent")),
             ("unknown-tool", None),
+            // The program wins over an agent named in its path or arguments.
+            ("omp --model anthropic/claude-sonnet-4-6", Some("omp")),
+            ("/opt/claude/bin/omp", Some("omp")),
+            ("HOME='/srv/my claude' omp", Some("omp")),
+            ("PROJECT_ROOT=/tmp/.. omp --model claude", Some("omp")),
+            ("/opt/a=b/omp --model claude", Some("omp")),
+            (
+                "claude --append-system-prompt 'use opencode'",
+                Some("claude"),
+            ),
+            // Any other program falls back to the whole command.
+            ("claude-wrapper --mode agent", Some("claude")),
+            ("env -u claude opencode", Some("opencode")),
+            ("npx -y @openai/codex", Some("codex")),
+            ("cd /tmp && claude", Some("claude")),
         ];
         for (cmd, expected) in cases {
             assert_eq!(resolve_tool_name(cmd), expected, "{cmd:?}");
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn an_agent_a_plugin_took_over_is_not_replaced_by_one_in_its_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        // Declared first so it reloads after the app directory is restored.
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        crate::session::test_support::install_omp_takeover("omp-next");
+        assert_eq!(resolve_tool_name("omp --model claude"), None);
     }
 
     #[test]

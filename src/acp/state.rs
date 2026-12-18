@@ -683,6 +683,15 @@ impl SubagentState {
     pub fn is_active(self) -> bool {
         matches!(self, Self::Running | Self::RequiresAction)
     }
+
+    pub fn wire_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::RequiresAction => "requires_action",
+            Self::Idle => "idle",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 /// One subagent session announced by its parent. The event carries the whole

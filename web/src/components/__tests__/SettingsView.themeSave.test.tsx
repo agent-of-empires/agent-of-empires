@@ -127,9 +127,9 @@ async function pickTheme(name: string) {
   fireEvent.click(await screen.findByRole("radio", { name }));
 }
 
-/** The <input> rendered next to a unique field label. */
+/** The <input> in the row of a unique field label. */
 function inputByLabel(text: string): HTMLInputElement {
-  const input = screen.getByText(text).closest("div")?.querySelector("input");
+  const input = screen.getByText(text).closest("[data-settings-field]")?.querySelector("input");
   if (!input) throw new Error(`no <input> under label "${text}"`);
   return input;
 }

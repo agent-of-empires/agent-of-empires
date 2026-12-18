@@ -42,6 +42,7 @@ impl Instance {
             unread: false,
             idle_dormant_since: None,
             pinned_at: None,
+            account_pinned: false,
             trashed_at: None,
             failed_purge: None,
             trash_lifecycle_id: None,

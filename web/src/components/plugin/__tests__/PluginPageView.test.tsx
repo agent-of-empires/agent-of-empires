@@ -153,6 +153,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   act(() => setHeaderPageSlot(null));
   headerSlot.remove();
 });
@@ -774,6 +775,33 @@ describe("PluginPageView", () => {
     tracker.unmount();
     Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
     feedDrawerSwipe({ phase: "end", x: 0, y: 0, time: 0, roomLeft: false, roomRight: false, selection: false });
+  });
+
+  it("ends the frame at the soft keyboard, and gives it back its height when the keyboard closes", async () => {
+    vi.stubGlobal("matchMedia", () => Object.assign(new EventTarget(), { matches: true }));
+    const viewport = Object.assign(new EventTarget(), { height: window.innerHeight });
+    vi.stubGlobal("visualViewport", viewport);
+    const { frame, request } = await readyFrame();
+    const keyboard = (height: number) =>
+      act(() => {
+        viewport.height = window.innerHeight - height;
+        viewport.dispatchEvent(new Event("resize"));
+      });
+
+    frame.focus();
+    await request({ aoeBridge: 1, method: "input.focus", params: { keyboard: true } });
+    expect(frame.style.marginBottom).toBe("");
+    keyboard(300);
+    expect(frame.style.marginBottom).toBe("calc(300px + var(--safe-area-bottom))");
+
+    // The session pane takes the keyboard's place below the page, and not beside it.
+    await request(openSession("s1"));
+    expect(frame.style.marginBottom).toBe("");
+    fireEvent.click(screen.getByRole("button", { name: "Show session beside" }));
+    expect(frame.style.marginBottom).toBe("calc(300px + var(--safe-area-bottom))");
+
+    keyboard(0);
+    expect(frame.style.marginBottom).toBe("");
   });
 
   describe("header tabs", () => {

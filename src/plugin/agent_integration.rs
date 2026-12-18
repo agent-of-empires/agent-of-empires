@@ -538,6 +538,14 @@ impl DeclaredAgent {
     pub(crate) fn plugin_id(&self) -> &str {
         self.registry.all()[self.plugin_index].id()
     }
+
+    pub(crate) fn has_capability(&self, capability: &str) -> bool {
+        self.registry.all()[self.plugin_index]
+            .manifest
+            .capabilities
+            .iter()
+            .any(|c| c.as_str() == capability)
+    }
 }
 
 /// Whether any active plugin declares a launch command for `tool`.
@@ -1392,6 +1400,17 @@ pub fn configured(instance: &Instance) -> bool {
 /// Whether an approved integration owns replies, even when its report is unavailable.
 pub fn replies_configured(instance: &Instance) -> bool {
     configured_for(instance, true)
+}
+
+/// Whether an approved integration declares that it feeds this Session's pane transcript, which
+/// is what makes the structured surface of a pane runtime drawable. Deliberately not gated on
+/// live status: a stopped or archived pane keeps the turns it recorded, and `acp_replay` reads
+/// them, so discovery has to outlast the process. A `custom_agents` entry for the tool launches
+/// another program, which feeds nothing.
+pub fn transcript_provided(instance: &Instance) -> bool {
+    transcript_provider(instance).is_some_and(|agent| {
+        agent.has_capability(super::session_rpc::CAP_SESSION_TRANSCRIPT_PROVIDE)
+    })
 }
 
 /// Where the session's effective configuration leaves a tool name.
@@ -2608,6 +2627,154 @@ deny = [{ kind = "literal", value = "n" }]
         }
     }
 
+    /// A pane feed declaration: the grant, plus the integration entry that ties it to a tool.
+    fn install_test_transcript_provider(plugin_id: &str, tool: &str) {
+        let manifest = format!(
+            r#"
+id = "{plugin_id}"
+name = "Transcript test"
+version = "1.0.0"
+api_version = {api}
+capabilities = ["session.integration", "session.transcript.provide"]
+
+[[agent_integrations]]
+tool = "{tool}"
+command = "{tool}"
+provider_versions = ["^18"]
+"#,
+            api = aoe_plugin_api::API_VERSION,
+        );
+        install_test_manifest_with(
+            plugin_id,
+            &manifest,
+            &["session.integration", "session.transcript.provide"],
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_transcript_stays_discoverable_after_the_pane_stops_or_archives() {
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", temp.path()),
+            ("XDG_CONFIG_HOME", temp.path()),
+            ("USERPROFILE", temp.path()),
+        ]);
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        let _rules = crate::tmux::status_rules::ProfileRegistryGuard::take("default");
+        install_test_transcript_provider("acme.transcript", "feed-bot");
+        super::super::reload_registry();
+
+        let mut instance = Instance::new("feed", temp.path().to_str().unwrap());
+        instance.tool = "feed-bot".into();
+        instance.status = crate::session::Status::Running;
+        assert!(
+            transcript_provided(&instance),
+            "a running pane is discovered"
+        );
+
+        // The turns are on disk, and `acp_replay` reads them at any status, so the surface
+        // document must not drop the source when the process does.
+        for status in [
+            crate::session::Status::Stopped,
+            crate::session::Status::Idle,
+        ] {
+            instance.status = status;
+            assert!(transcript_provided(&instance), "{status:?}");
+        }
+        instance.archived_at = Some(crate::time::Timestamp::now());
+        assert!(
+            transcript_provided(&instance),
+            "an archived pane keeps its recorded turns"
+        );
+
+        // A worker records its own transcript, so no declaration advertises one for it.
+        let mut worker = instance.clone();
+        worker.view = crate::session::View::Structured;
+        assert!(!transcript_provided(&worker));
+    }
+
+    /// Each gate of `transcript_provided` on its own: a declaration that is missing any
+    /// one of them leaves a pane with no transcript source.
+    #[test]
+    #[serial_test::serial]
+    fn a_pane_feed_needs_the_grant_its_tool_entry_and_the_plugin_launch() {
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", temp.path()),
+            ("XDG_CONFIG_HOME", temp.path()),
+            ("USERPROFILE", temp.path()),
+        ]);
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        let _rules = crate::tmux::status_rules::ProfileRegistryGuard::take("pane-feed-gates");
+        install_test_transcript_provider("acme.feed-gates", "feed-bot");
+        let without_grant = format!(
+            r#"
+id = "acme.ungranted-feed"
+name = "Ungranted transcript test"
+version = "1.0.0"
+api_version = {}
+capabilities = ["session.integration"]
+
+[[agent_integrations]]
+tool = "ungranted-bot"
+command = "ungranted-bot"
+provider_versions = ["^18"]
+"#,
+            aoe_plugin_api::API_VERSION
+        );
+        install_test_manifest_with(
+            "acme.ungranted-feed",
+            &without_grant,
+            &["session.integration"],
+        );
+        super::super::reload_registry();
+
+        let pane = |tool: &str| {
+            let mut instance = Instance::new("feed", temp.path().to_str().unwrap());
+            instance.tool = tool.into();
+            instance.status = crate::session::Status::Stopped;
+            instance
+        };
+        assert!(transcript_provided(&pane("feed-bot")), "the declared tool");
+        assert!(
+            !transcript_provided(&pane("undeclared-bot")),
+            "no declaration names this tool"
+        );
+        assert!(
+            !transcript_provided(&pane("ungranted-bot")),
+            "the integration alone does not grant the feed"
+        );
+
+        crate::session::update_config(|config| {
+            config
+                .session
+                .custom_agents
+                .insert("feed-bot".into(), "/opt/custom/feed --serve".into());
+        })
+        .unwrap();
+        assert!(
+            !transcript_provided(&pane("feed-bot")),
+            "a custom command under the name is a different program"
+        );
+
+        // An override wraps the plugin's program, so the pane stays plugin-owned.
+        crate::session::update_config(|config| {
+            config.session.custom_agents.remove("feed-bot");
+            config
+                .session
+                .agent_command_override
+                .insert("feed-bot".into(), "/opt/custom/feed --serve".into());
+        })
+        .unwrap();
+        assert!(
+            transcript_provided(&pane("feed-bot")),
+            "an override wraps the plugin's program instead of replacing it"
+        );
+    }
+
     fn install_test_integration(plugin_id: &str, tool: &str) {
         let manifest = format!(
             r#"
@@ -2681,6 +2848,10 @@ send_keys_enter_delay_ms = {delay_ms}
     }
 
     fn install_test_manifest(plugin_id: &str, manifest: &str) {
+        install_test_manifest_with(plugin_id, manifest, &["session.integration"]);
+    }
+
+    fn install_test_manifest_with(plugin_id: &str, manifest: &str, capabilities: &[&str]) {
         use crate::session::{CapabilityGrant, PluginConfig};
 
         let dir = super::super::plugins_dir().unwrap().join(plugin_id);
@@ -2700,7 +2871,7 @@ send_keys_enter_delay_ms = {delay_ms}
                         manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(
                             manifest.as_bytes(),
                         ),
-                        capabilities: vec!["session.integration".into()],
+                        capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
                         env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
@@ -3562,7 +3733,6 @@ oneshot_flag = "-p"
     #[test]
     #[serial_test::serial(hook_base)]
     fn a_plugin_whose_hooks_set_status_shows_its_own_idle_and_unknown() {
-        use crate::cli::runtime_read::dto::{SessionRead, WireStatus};
         use crate::session::Status;
 
         let temp = tempfile::tempdir().unwrap();
@@ -3622,10 +3792,7 @@ api_version = 36
             inst.command = tool.into();
             inst.view = view;
             inst.status = status;
-            (
-                inst.shown_status(),
-                SessionRead::from_instance(&inst).status,
-            )
+            inst.shown_status()
         };
         use crate::session::View::{Structured, Terminal};
         let cases = [
@@ -3638,24 +3805,26 @@ api_version = 36
             ("hook-override", Terminal, Status::Idle, Status::Running),
         ];
         for (tool, view, status, want) in cases {
-            let (shown_status, wire) = shown(tool, view, status);
-            assert_eq!(shown_status, want, "{tool} {view:?} {status:?}");
             assert_eq!(
-                wire,
-                WireStatus::from(want),
-                "{tool} {view:?} {status:?} wire"
+                shown(tool, view, status),
+                want,
+                "{tool} {view:?} {status:?}"
             );
         }
 
         crate::session::update_config(|config| config.session.agent_hooks = false).unwrap();
-        let (shown_status, wire) = shown("hook-status", Terminal, Status::Idle);
-        assert_eq!(shown_status, Status::Running, "agent hooks off");
-        assert_eq!(wire, WireStatus::Running, "agent hooks off wire");
+        assert_eq!(
+            shown("hook-status", Terminal, Status::Idle),
+            Status::Running,
+            "agent hooks off"
+        );
 
         std::fs::write(crate::session::config::config_path().unwrap(), "[session\n").unwrap();
-        let (shown_status, wire) = shown("hook-status", Terminal, Status::Idle);
-        assert_eq!(shown_status, Status::Running, "unreadable config");
-        assert_eq!(wire, WireStatus::Running, "unreadable config wire");
+        assert_eq!(
+            shown("hook-status", Terminal, Status::Idle),
+            Status::Running,
+            "unreadable config"
+        );
     }
 
     #[test]

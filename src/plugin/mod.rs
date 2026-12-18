@@ -2,6 +2,7 @@
 
 mod agent_definition;
 pub mod agent_integration;
+pub(crate) mod ask_user;
 pub mod auto_update;
 pub(crate) mod bundled_agents;
 pub mod changelog;
@@ -32,7 +33,7 @@ pub(crate) mod phone_push;
 pub mod protocol;
 pub mod provider_call;
 pub mod sandbox;
-pub mod session_api;
+pub(crate) mod session_rpc;
 pub mod suggestions;
 pub mod ui_state;
 pub mod worker_call;
@@ -172,13 +173,6 @@ impl<T> RwLockSafe<T> for RwLock<T> {
 static REGISTRY: RwLock<Option<Arc<PluginRegistry>>> = RwLock::new(None);
 static REGISTRY_RELOAD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn load_registry_for_config(config: &crate::session::Config) -> Arc<PluginRegistry> {
-    let reg = Arc::new(PluginRegistry::load(config));
-    *REGISTRY.write_safe() = Some(reg.clone());
-    agent_integration::install_pane_rules(&reg);
-    reg
-}
-
 pub fn registry() -> Arc<PluginRegistry> {
     if let Some(reg) = REGISTRY.read_safe().as_ref() {
         return reg.clone();
@@ -186,11 +180,15 @@ pub fn registry() -> Arc<PluginRegistry> {
     let _reload = REGISTRY_RELOAD
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    if let Some(reg) = REGISTRY.read_safe().as_ref() {
+    let mut slot = REGISTRY.write_safe();
+    if let Some(reg) = slot.as_ref() {
         return reg.clone();
     }
     let config = crate::session::Config::load_or_warn();
-    load_registry_for_config(&config)
+    let reg = Arc::new(PluginRegistry::load(&config));
+    *slot = Some(reg.clone());
+    agent_integration::install_pane_rules(&reg);
+    reg
 }
 
 pub fn active_plugin_themes() -> Vec<(String, PathBuf)> {
@@ -204,7 +202,10 @@ pub fn reload_registry() -> Arc<PluginRegistry> {
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let config = crate::session::Config::load_or_warn();
-    load_registry_for_config(&config)
+    let reg = Arc::new(PluginRegistry::load(&config));
+    *REGISTRY.write_safe() = Some(reg.clone());
+    agent_integration::install_pane_rules(&reg);
+    reg
 }
 
 /// Test-only fixed registry, restored on drop.

@@ -347,8 +347,32 @@ impl GitWorktree {
         let worktree_canonical = worktree_path.canonicalize()?;
         let gitdir_canonical = absolute_path.canonicalize()?;
         if let Some(relative) = Self::diff_paths(&gitdir_canonical, &worktree_canonical) {
-            std::fs::write(&git_file, format!("gitdir: {}\n", relative.display()))?;
+            Self::write_pointer(
+                worktree_path,
+                format!("gitdir: {}\n", relative.display()).as_bytes(),
+            )?;
         }
+        Ok(())
+    }
+
+    /// Replaces the checkout's `.git` pointer. An exclusive, uniquely named temp file renamed into
+    /// place keeps `.git` whole if the write fails, and never touches a file already in the checkout.
+    /// It takes the old pointer's mode (else git's 0644): the temp file's 0600 would hide the pointer
+    /// from a sandbox user with another UID.
+    fn write_pointer(worktree_path: &Path, pointer: &[u8]) -> Result<()> {
+        let git_file = worktree_path.join(".git");
+        let perms = std::fs::metadata(&git_file).map(|m| m.permissions());
+        #[cfg(unix)]
+        let perms = perms.or_else(|_| {
+            use std::os::unix::fs::PermissionsExt;
+            Ok::<_, std::io::Error>(std::fs::Permissions::from_mode(0o644))
+        });
+        let mut tmp = tempfile::NamedTempFile::new_in(worktree_path)?;
+        std::io::Write::write_all(&mut tmp, pointer)?;
+        if let Ok(perms) = perms {
+            tmp.as_file().set_permissions(perms)?;
+        }
+        tmp.persist(git_file).map_err(|e| e.error)?;
         Ok(())
     }
 
@@ -374,11 +398,7 @@ impl GitWorktree {
         if pointer == original {
             return Ok(None);
         }
-        // An exclusive, uniquely named temp file renamed into place keeps `.git`
-        // whole if the write fails, and never touches a file already in the checkout.
-        let mut tmp = tempfile::NamedTempFile::new_in(worktree_path)?;
-        std::io::Write::write_all(&mut tmp, &pointer)?;
-        tmp.persist(&git_file).map_err(|e| e.error)?;
+        Self::write_pointer(worktree_path, &pointer)?;
         Ok(Some(original))
     }
 
@@ -627,6 +647,42 @@ mod tests {
             !foreign(&resolved),
             "symlinked .git redirected: {resolved:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_relative_rewrite_leaves_the_pointer_as_it_was() {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::geteuid().is_root() {
+            return; // root writes into a read-only directory
+        }
+        let linked = linked_bare_layout();
+        let wt = linked.path().join("main");
+        let before = std::fs::read(wt.join(".git")).unwrap();
+        assert!(before.starts_with(b"gitdir: /"), "{before:?}");
+        std::fs::set_permissions(&wt, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let result = GitWorktree::convert_git_file_to_relative(&wt);
+        std::fs::set_permissions(&wt, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(wt.join(".git")).unwrap(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rewritten_pointer_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let linked = linked_bare_layout();
+        let wt = linked.path().join("main");
+        let git_file = wt.join(".git");
+        let mode = || std::fs::metadata(&git_file).unwrap().permissions().mode() & 0o777;
+        std::fs::set_permissions(&git_file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        GitWorktree::convert_git_file_to_relative(&wt).unwrap();
+        assert!(std::fs::read(&git_file).unwrap().starts_with(b"gitdir: ."));
+        assert_eq!(mode(), 0o640, "relative");
+        assert!(GitWorktree::convert_git_file_to_absolute(&wt)
+            .unwrap()
+            .is_some());
+        assert_eq!(mode(), 0o640, "absolute");
     }
 
     #[test]

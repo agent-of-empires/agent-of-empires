@@ -501,6 +501,39 @@ const requestCases: RequestCase[] = [
     },
   ],
   [
+    "POST /api/sessions/a%2Fb/plugin-prompts/42",
+    () => api.answerPluginPrompt("a/b", 42, false),
+    {
+      body: { accept: false },
+      respond: runtimeJson(session),
+      result: { outcome: "answered", mutation: { session, cursor } },
+    },
+  ],
+  [
+    "POST /api/sessions/s1/plugin-prompts/42",
+    () => api.answerPluginPrompt("s1", 42, true),
+    { body: { accept: true }, respond: empty(404), result: { outcome: "gone" } },
+  ],
+  [
+    "POST /api/sessions/s1/plugin-prompts/43",
+    () => api.answerPluginPrompt("s1", 43, true),
+    {
+      body: { accept: true },
+      respond: new Response("{}", { status: 403, headers: { "AoE-Error-Code": "elevation_required" } }),
+      result: { outcome: "elevation" },
+    },
+  ],
+  [
+    "POST /api/sessions/s1/plugin-prompts/44",
+    () => api.answerPluginPrompt("s1", 44, false),
+    { body: { accept: false }, respond: empty(502), result: { outcome: "unconfirmed" } },
+  ],
+  [
+    "POST /api/sessions/s1/plugin-prompts/45",
+    () => api.answerPluginPrompt("s1", 45, false),
+    { body: { accept: false }, respond: empty(409), result: { outcome: "refused" } },
+  ],
+  [
     "DELETE /api/sessions/a%2Fb/mcp-links/c%2Fd",
     () => api.removeSessionLink("a/b", "c/d"),
     { body: undefined, respond: runtimeJson(session), result: { session, cursor } },

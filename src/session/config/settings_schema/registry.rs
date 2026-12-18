@@ -111,6 +111,7 @@ mod tests {
                 "rate_limit_auto_resume",
                 "rate_limit_failover",
                 "rate_limit_failover_accounts",
+                "rate_limit_prefer_first_account",
                 "allow_agent_install",
                 "auto_install_adapters",
                 "acp_defaults",

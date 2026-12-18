@@ -226,6 +226,8 @@ pub struct AppState {
         Arc<RwLock<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     /// What sessions asked their user to raise or link, one pending request each.
     pub(crate) access_requests: super::access_requests::AccessRequests,
+    /// What plugin MCP tools asked sessions' users from inside a tool call.
+    pub(crate) plugin_prompts: super::plugin_prompts::PluginPrompts,
     /// Keyed hook progress with immutable creation-origin visibility.
     pub create_progress: super::create_progress::CreateProgressRegistry,
     /// Disk config resolutions performed by `list_sessions`, one per unique
@@ -584,6 +586,19 @@ impl AppState {
         }
     }
 
+    /// The device behind the most recently seen foreground dashboard window within
+    /// `threshold`, if any. Background tabs stop reporting and sleeping devices age out.
+    pub fn active_web_client_within(&self, threshold: std::time::Duration) -> Option<[u8; 32]> {
+        let now = crate::util::now_ms() as i64;
+        let max_age = threshold.as_millis() as i64;
+        let mut presence = self.web_presence.lock().expect("web_presence poisoned");
+        presence.retain(|_, p| now.saturating_sub(p.last_seen_ms) < max_age);
+        presence
+            .iter()
+            .max_by_key(|(key, p)| (p.last_seen_ms, key.client))
+            .map(|(key, _)| key.client)
+    }
+
     /// Returns what dashboard windows that recently reported themselves visible
     /// and focused are watching. Stale entries are swept here, on the only read
     /// path.
@@ -757,5 +772,33 @@ mod tests {
             .unwrap()
             .last_seen_ms -= 30_000;
         assert_eq!(watch(), WebWatch::Nothing, "stale windows must expire");
+    }
+
+    #[test]
+    fn active_web_device_prefers_the_most_recent_foreground_window() {
+        let state = test_support::build_test_app_state(vec![]);
+        let key = |client: u8, window: &str| WebPresenceKey {
+            client: [client; 32],
+            window: window.to_string(),
+        };
+        let threshold = std::time::Duration::from_secs(30);
+        assert_eq!(state.active_web_client_within(threshold), None);
+
+        state.set_web_presence(key(1, "a"), true, Some("s1".into()));
+        state.set_web_presence(key(2, "a"), true, Some("s2".into()));
+        state
+            .web_presence
+            .lock()
+            .unwrap()
+            .get_mut(&key(2, "a"))
+            .unwrap()
+            .last_seen_ms -= 40_000;
+        assert_eq!(
+            state.active_web_client_within(threshold),
+            Some([1; 32]),
+            "a stale window must not select a device"
+        );
+        state.set_web_presence(key(1, "a"), false, None);
+        assert_eq!(state.active_web_client_within(threshold), None);
     }
 }

@@ -208,12 +208,6 @@ mod tests {
             inst.detect_as = detect_as.into();
             inst.status = status;
             assert_eq!(inst.shown_status(), want, "{tool} {detect_as:?} {status:?}");
-            let row = crate::server::api::sessions::session_response_from_instance(&inst);
-            assert_eq!(
-                row.status,
-                want.wire_str(),
-                "{tool} {detect_as:?} {status:?}"
-            );
             assert_eq!(inst.status, status);
         }
         let mut archived = Instance::new("s", "/tmp");

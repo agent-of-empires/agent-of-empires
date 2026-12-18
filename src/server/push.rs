@@ -281,11 +281,18 @@ pub struct Subscription {
     /// #1188; the send path skips those with a one-time info log.
     #[serde(default)]
     pub origin: String,
+    /// Hashed device-binding secret of the browser that subscribed, matching
+    /// `WebPresenceKey::client`, so pushes can target the last-active device.
+    /// `None` on subscriptions stored before device tracking.
+    #[serde(default)]
+    pub client: Option<[u8; 32]>,
 }
 
 pub struct SubscriptionStore {
     path: PathBuf,
     subs: RwLock<HashMap<String, Subscription>>,
+    /// Serializes persistence so a later snapshot cannot be overwritten by an older write.
+    persist_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     /// Latest send result per endpoint. In memory only: it is diagnostic, and a restart
     /// resets it to "unknown" rather than writing the store file on every push.
     delivery: std::sync::Mutex<HashMap<String, DeliveryRecord>>,
@@ -301,7 +308,7 @@ pub struct DeliveryRecord {
 
 impl SubscriptionStore {
     pub fn load_or_empty(path: PathBuf) -> Self {
-        let subs = match std::fs::read_to_string(&path) {
+        let subs: HashMap<String, Subscription> = match std::fs::read_to_string(&path) {
             Ok(raw) => serde_json::from_str::<Vec<Subscription>>(&raw)
                 .map(|v| v.into_iter().map(|s| (s.endpoint.clone(), s)).collect())
                 .unwrap_or_default(),
@@ -310,6 +317,7 @@ impl SubscriptionStore {
         Self {
             path,
             subs: RwLock::new(subs),
+            persist_lock: Default::default(),
             delivery: Default::default(),
         }
     }
@@ -359,6 +367,30 @@ impl SubscriptionStore {
             .filter(|s| &s.owner_token_hash == owner)
             .cloned()
             .collect()
+    }
+
+    /// Record the device behind a subscription when the dashboard that owns it
+    /// asks for its status, binding subscriptions stored before device tracking.
+    pub async fn bind_client(
+        &self,
+        endpoint: &str,
+        owner: &[u8; 32],
+        client: [u8; 32],
+    ) -> anyhow::Result<bool> {
+        let changed = {
+            let mut guard = self.subs.write().await;
+            match guard.get_mut(endpoint) {
+                Some(s) if &s.owner_token_hash == owner && s.client != Some(client) => {
+                    s.client = Some(client);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.persist().await?;
+        }
+        Ok(changed)
     }
 
     pub async fn upsert(&self, mut sub: Subscription) -> anyhow::Result<()> {
@@ -444,17 +476,26 @@ impl SubscriptionStore {
     }
 
     async fn persist(&self) -> anyhow::Result<()> {
+        // Own the guard in a blocking task so a cancelled caller cannot release it mid-write.
+        let serialized = self.persist_lock.clone().lock_owned().await;
         let all: Vec<Subscription> = self.subs.read().await.values().cloned().collect();
         let body = serde_json::to_string_pretty(&all)?;
-        let tmp = self.path.with_extension("json.tmp");
-        tokio::fs::write(&tmp, &body).await?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).await?;
-        }
-        tokio::fs::rename(&tmp, &self.path).await?;
-        Ok(())
+        let path = self.path.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let _serialized = serialized;
+            let tmp = path.with_extension("json.tmp");
+            std::fs::write(&tmp, &body)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+            }
+            std::fs::rename(&tmp, &path)?;
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("push store persist task failed: {error}"))?;
+        result
     }
 }
 
@@ -576,6 +617,38 @@ struct DwellState {
 /// HTTP requests the consumer will hold open; above this, sends queue
 /// behind the semaphore and are processed in FIFO order.
 pub const SEND_CONCURRENCY: usize = 8;
+
+/// Subscriptions to notify when a dashboard device is active: only that device's
+/// subscriptions when it has one, else every subscriber.
+fn select_subscriptions_for_device(
+    subs: Vec<Subscription>,
+    active_client: Option<[u8; 32]>,
+) -> Vec<Subscription> {
+    let Some(client) = active_client else {
+        return subs;
+    };
+    let targeted: Vec<Subscription> = subs
+        .iter()
+        .filter(|s| s.client == Some(client) && !s.origin.is_empty())
+        .cloned()
+        .collect();
+    if targeted.is_empty() {
+        subs
+    } else {
+        targeted
+    }
+}
+
+/// Subscriptions to notify for a session push: the foreground dashboard's device
+/// when it has a subscription, else every subscriber.
+pub async fn subscriptions_for_session(
+    state: &super::AppState,
+    push: &PushState,
+) -> Vec<Subscription> {
+    let subs = push.store.snapshot().await;
+    let active = state.active_web_client_within(std::time::Duration::from_secs(30));
+    select_subscriptions_for_device(subs, active)
+}
 
 /// Apply status dwell and cooldown before dispatching push notifications.
 pub async fn spawn_consumer(state: std::sync::Arc<super::AppState>) {
@@ -905,18 +978,6 @@ async fn fire_due_pushes(
             continue;
         }
 
-        let subs = push.store.snapshot().await;
-        if subs.is_empty() {
-            continue;
-        }
-        tracing::info!(
-            target: "push",
-            session = %instance_id,
-            event = ?event,
-            subs = subs.len(),
-            "status push fired"
-        );
-
         let (title, body_prefix) = status_push_text(event, agent_display_name(instance).as_deref());
         let body = if instance_title.is_empty() {
             body_prefix.to_string()
@@ -925,31 +986,46 @@ async fn fire_due_pushes(
         };
         let path = format!("/session/{}", instance_id);
         let tag = format!("session-{}", instance_id);
-
-        for sub in subs {
-            let Some(url) = build_push_url(&sub, &path) else {
-                continue;
-            };
-            let permit_sem = semaphore.clone();
-            let client = client.clone();
-            let push = push.clone();
-            let payload_clone = super::push_send::PushPayload {
-                title: title.to_string(),
-                body: body.clone(),
-                url,
-                tag: tag.clone(),
-                session_id: instance_id.clone(),
-            };
-            app_state
-                .runtime
-                .work
-                .spawn("server.push_send", async move {
+        let work = app_state.runtime.work.clone();
+        let inner_work = work.clone();
+        let app_state = app_state.clone();
+        let push = push.clone();
+        let client = client.clone();
+        let semaphore = semaphore.clone();
+        work.spawn("server.push_due", async move {
+            let subs = subscriptions_for_session(&app_state, &push).await;
+            if subs.is_empty() {
+                return;
+            }
+            tracing::info!(
+                target: "push",
+                session = %instance_id,
+                event = ?event,
+                subs = subs.len(),
+                "status push fired"
+            );
+            for sub in subs {
+                let Some(url) = build_push_url(&sub, &path) else {
+                    continue;
+                };
+                let permit_sem = semaphore.clone();
+                let client = client.clone();
+                let push = push.clone();
+                let payload_clone = super::push_send::PushPayload {
+                    title: title.clone(),
+                    body: body.clone(),
+                    url,
+                    tag: tag.clone(),
+                    session_id: instance_id.clone(),
+                };
+                inner_work.spawn("server.push_send", async move {
                     let Ok(_permit) = permit_sem.acquire_owned().await else {
                         return;
                     };
                     deliver(&push, &client, &sub, &payload_clone, PUSH_TTL_SECS).await;
                 });
-        }
+            }
+        });
     }
 }
 
@@ -997,7 +1073,7 @@ pub async fn fire_wake_fired_push(
         return;
     }
 
-    let subs = push.store.snapshot().await;
+    let subs = subscriptions_for_session(&state, &push).await;
     if subs.is_empty() {
         return;
     }
@@ -1115,7 +1191,7 @@ pub async fn fire_sandbox_login_push(
         tracing::debug!(target: "push.sandbox_login", session = %session_id, "suppressed: web dashboard is active");
         return;
     }
-    let subs = push.store.snapshot().await;
+    let subs = subscriptions_for_session(&state, &push).await;
     if subs.is_empty() {
         return;
     }
@@ -1289,17 +1365,27 @@ pub struct StatusQuery {
 pub async fn get_status(
     State(state): State<Arc<AppState>>,
     auth: Option<Extension<AuthenticatedTokenHash>>,
+    device: Option<Extension<super::auth::AuthenticatedDeviceClient>>,
     axum::extract::Query(query): axum::extract::Query<StatusQuery>,
 ) -> Json<serde_json::Value> {
     let Some(push) = state.push.as_ref() else {
         return Json(serde_json::json!({ "enabled": state.push_enabled }));
     };
+    let owner = auth.map(|a| a.0 .0);
+    let client = device.map(|Extension(device)| device.0);
+    if let (Some(endpoint), Some(owner), Some(client)) = (
+        query.endpoint.as_deref().filter(|e| !e.is_empty()),
+        owner.filter(|_| !state.read_only),
+        client,
+    ) {
+        let _ = push.store.bind_client(endpoint, &owner, client).await;
+    }
     let mut body = serde_json::json!({
         "enabled": state.push_enabled,
         "public_key": push.vapid.public_b64url,
     });
     if let Some(endpoint) = query.endpoint.filter(|e| !e.is_empty()) {
-        body["subscription"] = subscription_status(push, &endpoint, auth.map(|a| a.0 .0)).await;
+        body["subscription"] = subscription_status(push, &endpoint, owner).await;
     }
     Json(body)
 }
@@ -1342,6 +1428,7 @@ pub async fn subscribe(
     State(state): State<Arc<AppState>>,
     peer: super::peer::ConnectionPeer,
     auth: Option<Extension<AuthenticatedTokenHash>>,
+    device: Option<Extension<super::auth::AuthenticatedDeviceClient>>,
     headers: HeaderMap,
     body: Result<Json<SubscribeBody>, axum::extract::rejection::JsonRejection>,
 ) -> Result<StatusCode, axum::response::Response> {
@@ -1391,6 +1478,7 @@ pub async fn subscribe(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
+    let client = device.map(|Extension(device)| device.0).unwrap_or(auth.0);
 
     let externally_secure = state.ingress(peer, &headers).externally_secure;
     let origin = extract_request_origin(&headers, externally_secure).unwrap_or_default();
@@ -1406,6 +1494,7 @@ pub async fn subscribe(
         created_at: Timestamp::now(),
         generation: 0,
         origin,
+        client: Some(client),
     };
     push.store
         .upsert(sub)
@@ -1685,6 +1774,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "http://localhost:8080".into(),
+            client: None,
         };
         store.upsert(sub.clone()).await.unwrap();
         store.upsert(sub.clone()).await.unwrap();
@@ -1696,6 +1786,63 @@ mod tests {
         assert_eq!(store.snapshot().await.len(), 1);
         assert!(store.gc_stale(&sub.endpoint, 1).await.unwrap());
         assert_eq!(store.snapshot().await.len(), 0);
+    }
+
+    #[test]
+    fn session_pushes_target_the_active_dashboard_device_and_fall_back() {
+        let sub = |endpoint: &str, client: Option<[u8; 32]>| Subscription {
+            endpoint: endpoint.into(),
+            p256dh: "pk".into(),
+            auth: "auth".into(),
+            owner_token_hash: [1u8; 32],
+            user_agent: "UA".into(),
+            created_at: Timestamp::now(),
+            generation: 0,
+            origin: "https://aoe.example".into(),
+            client,
+        };
+        let all = || {
+            vec![
+                sub("https://p/desktop", Some([1u8; 32])),
+                sub("https://p/phone", Some([2u8; 32])),
+                sub("https://p/legacy", None),
+            ]
+        };
+        let endpoints = |subs: Vec<Subscription>| {
+            let mut names: Vec<String> = subs.into_iter().map(|s| s.endpoint).collect();
+            names.sort();
+            names
+        };
+
+        assert_eq!(
+            endpoints(select_subscriptions_for_device(all(), Some([1u8; 32]))),
+            ["https://p/desktop"],
+            "only the active dashboard device is notified"
+        );
+        assert_eq!(
+            endpoints(select_subscriptions_for_device(all(), Some([3u8; 32]))).len(),
+            3,
+            "an active device without a subscription notifies every subscriber"
+        );
+        assert_eq!(
+            endpoints(select_subscriptions_for_device(all(), None)).len(),
+            3,
+            "no active dashboard device notifies every subscriber"
+        );
+
+        let mut with_originless_match = all();
+        let mut originless = sub("https://p/originless", Some([4u8; 32]));
+        originless.origin.clear();
+        with_originless_match.push(originless);
+        assert_eq!(
+            endpoints(select_subscriptions_for_device(
+                with_originless_match,
+                Some([4u8; 32])
+            ))
+            .len(),
+            4,
+            "a subscription without an origin cannot select itself alone"
+        );
     }
 
     #[test]
@@ -1720,6 +1867,7 @@ mod tests {
                 created_at: Timestamp::now(),
                 generation: 0,
                 origin: String::new(),
+                client: None,
             };
             assert_eq!(accepts_silent_push(&sub), silent_ok, "{endpoint}");
         }
@@ -1763,6 +1911,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "http://localhost:8080".into(),
+            client: None,
         };
         store.upsert(mk([1u8; 32], "https://x/1")).await.unwrap();
         store.upsert(mk([2u8; 32], "https://x/2")).await.unwrap();
@@ -1803,6 +1952,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "http://localhost:8080".into(),
+            client: None,
         };
         for (endpoint, owner) in [
             ("https://p/unsub", 1),
@@ -1845,6 +1995,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "http://localhost:8080".into(),
+            client: None,
         };
         store.upsert(sub).await.unwrap();
 
@@ -1876,6 +2027,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "http://localhost:42041".into(),
+            client: None,
         };
         assert_eq!(
             build_push_url(&sub, "/session/abc").as_deref(),
@@ -1894,6 +2046,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: "https://aoe.example.com/".into(),
+            client: None,
         };
         assert_eq!(
             build_push_url(&sub, "/").as_deref(),
@@ -1912,6 +2065,7 @@ mod tests {
             created_at: Timestamp::now(),
             generation: 0,
             origin: String::new(),
+            client: None,
         };
         assert_eq!(build_push_url(&sub, "/session/abc"), None);
     }

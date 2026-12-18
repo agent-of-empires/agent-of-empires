@@ -300,6 +300,8 @@ mod prefs;
 mod prepare;
 mod preset;
 mod store;
+#[cfg(test)]
+pub(crate) mod test_support;
 
 pub(crate) use agent::{push as push_agent, Push as AgentPush, PROVIDER_ID as AGENT_PROVIDER_ID};
 pub(crate) use auto::*;

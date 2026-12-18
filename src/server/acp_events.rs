@@ -1561,14 +1561,18 @@ pub(crate) async fn seed_boot_status(state: &AppState, id: &str) {
     }
 }
 
-/// The sidebar status at a deferred session's boot head. Any hydrate of the
-/// session records it on the way past, so the seed and the fold share one
-/// replay; only a fold warmed before the boot mark replays to it again.
+/// The sidebar status at a deferred session's boot head, or `None` once its
+/// seed is gone. Any hydrate of the session records it on the way past, so the
+/// seed and the fold share one replay; only a fold warmed before the boot mark
+/// replays to it again.
 async fn boot_head_status(state: &AppState, id: &str, boot_head: u64) -> Option<Status> {
     state.session_service.fold_control_state(id).await;
     match state.acp_control_cache.marked_status(id) {
         Some(status) => Some(status),
-        None => state.session_service.sidebar_status_at(id, boot_head).await,
+        None => {
+            boot_seed_head(&state.boot_seeds, id)?;
+            state.session_service.sidebar_status_at(id, boot_head).await
+        }
     }
 }
 
@@ -3796,6 +3800,30 @@ mod tests {
         let go = crate::acp::state::test_support::prompt("go");
         state.acp_event_store.record(&id, 1, &go).unwrap();
         (state, id)
+    }
+
+    #[tokio::test]
+    async fn a_boot_head_projection_replays_the_log_only_while_the_seed_is_pending() {
+        let go = crate::acp::state::test_support::prompt("go");
+        for seed_pending in [true, false] {
+            let (state, id) = deferred_seed_fixture(Status::Stopped);
+            state.acp_event_store.record(&id, 2, &go).unwrap();
+            state.session_service.fold_control_state(&id).await;
+            if seed_pending {
+                let row = BootRow::of(&state.instances.read().await[0]);
+                lock_boot_seeds(&state.boot_seeds).insert(id.clone(), BootSeed { row, head: 1 });
+                state.acp_control_cache.mark(&id, 1);
+            }
+            assert_eq!(state.acp_control_cache.marked_status(&id), None);
+            let before = state.acp_event_store.rows_read();
+            let status = boot_head_status(&state, &id, 1).await;
+            let read = state.acp_event_store.rows_read() - before;
+            assert_eq!(
+                (status, read > 0),
+                (seed_pending.then_some(Status::Running), seed_pending),
+                "seed_pending {seed_pending}, rows read {read}"
+            );
+        }
     }
 
     /// A deferred seed published after the first snapshot runs no status hook,
