@@ -417,10 +417,10 @@ impl<S: BroadcastSink> Supervisor<S> {
                 config.proxy = None;
                 config.degraded = Some(name.clone());
                 // The adapter runs without the plugin's proxy, so it runs core's fields.
-                config.execution = Some(crate::acp::agent_profiles::Execution {
-                    own_command: resolved.execution.own_command,
-                    ..resolved.profile.execution.clone()
-                });
+                config.execution = Some(degraded_execution(
+                    resolved.profile.execution.clone(),
+                    Some(&resolved.execution),
+                ));
                 degraded = Some(name);
                 launched =
                     (self.launcher)(config.clone(), AcpSessionId(session_id.to_string())).await;
@@ -2370,6 +2370,19 @@ pub(super) fn record_pin(
     super::Classified {
         agent: record.agent_key.clone(),
         execution,
+    }
+}
+
+/// `core`'s fields for an adapter that boots without its plugin's proxy, keeping what the
+/// launch decided: `own_command` and the plugin's `initial_mode`, which admission classified by.
+pub(super) fn degraded_execution(
+    core: crate::acp::agent_profiles::Execution,
+    launched: Option<&crate::acp::agent_profiles::Execution>,
+) -> crate::acp::agent_profiles::Execution {
+    crate::acp::agent_profiles::Execution {
+        own_command: launched.is_some_and(|e| e.own_command),
+        initial_mode: launched.and_then(|e| e.initial_mode.clone()),
+        ..core
     }
 }
 
@@ -5701,6 +5714,24 @@ time.sleep(60)
             "the failed proxy runner is retired before the raw relaunch: {:?}",
             at_launch[1]
         );
+    }
+
+    #[test]
+    fn a_degraded_execution_keeps_the_plugins_initial_mode() {
+        use crate::acp::agent_profiles::Execution;
+        let launched = Execution {
+            initial_mode: Some("plan".into()),
+            own_command: true,
+            ..Default::default()
+        };
+        let core = Execution {
+            yolo_mode_id: Some("core-yolo".into()),
+            ..Default::default()
+        };
+        let degraded = degraded_execution(core, Some(&launched));
+        assert_eq!(degraded.initial_mode.as_deref(), Some("plan"));
+        assert!(degraded.own_command);
+        assert_eq!(degraded.yolo_mode_id.as_deref(), Some("core-yolo"));
     }
 
     #[tokio::test]
