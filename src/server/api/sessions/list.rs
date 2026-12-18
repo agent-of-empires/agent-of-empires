@@ -1549,6 +1549,7 @@ mod workspace_ordering_tests {
             ignored_at: None,
             hidden_at: None,
             hidden: false,
+            hidden_group: None,
             snoozed_until: None,
             unread: false,
         }

@@ -41,9 +41,9 @@ pub fn is_hidden_section_path(path: &str) -> bool {
     path == HIDDEN_SECTION_PATH
 }
 
-/// Whether a session in group `path` is hidden by that group or one above it.
-pub fn group_hides(path: &str, groups: &[Group]) -> bool {
-    path_and_ancestors(path).any(|p| groups.iter().any(|g| g.path == p && g.hidden_at.is_some()))
+/// The topmost hidden group at or above `path`, which hides a session in `path`.
+pub fn hiding_group<'a>(path: &'a str, groups: &[Group]) -> Option<&'a str> {
+    path_and_ancestors(path).find(|p| groups.iter().any(|g| g.path == *p && g.hidden_at.is_some()))
 }
 
 /// Whether the Hidden section lists a session that its own mark or a group hides: archived and
@@ -1238,5 +1238,11 @@ mod tests {
             session_titles(&items[start..], &hidden),
             ["old", "later", "alone"]
         );
+
+        // Unhiding the group the Daemon names must show the session, so it names the topmost.
+        tree.set_hidden("work/old/new", true);
+        let groups = tree.get_all_groups();
+        assert_eq!(hiding_group("work/old/new", &groups), Some("work/old"));
+        assert_eq!(hiding_group("work", &groups), None);
     }
 }

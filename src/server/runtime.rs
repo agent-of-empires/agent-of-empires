@@ -257,15 +257,16 @@ impl NativeRuntime {
         self.projection_runs.fetch_add(1, Ordering::Relaxed);
         let metadata = state.canonical_metadata.read().await;
         for session in &mut sessions {
-            let by_group = metadata
+            session.hidden_group = metadata
                 .profiles
                 .iter()
                 .find(|profile| profile.name == session.profile)
-                .is_some_and(|profile| {
-                    crate::session::group_hides(&session.group_path, &profile.groups)
-                });
+                .and_then(|profile| {
+                    crate::session::hiding_group(&session.group_path, &profile.groups)
+                })
+                .map(str::to_owned);
             session.hidden = crate::session::listed_in_hidden(
-                session.hidden_at.is_some() || by_group,
+                session.hidden_at.is_some() || session.hidden_group.is_some(),
                 session.archived_at.is_some(),
                 session.trashed_at.is_some(),
             );

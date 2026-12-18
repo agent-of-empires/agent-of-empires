@@ -2103,6 +2103,9 @@ pub struct SessionResponse {
     /// Placement only: status, attention, notifications and sends are unchanged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
+    /// The topmost hidden group above the session, when one hides it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_group: Option<String>,
     /// RFC3339 timestamp at which the session was moved to trash, or
     /// omitted when not trashed. Trashed rows are excluded from the
     /// default session list; the web client requests them with

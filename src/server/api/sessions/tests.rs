@@ -15013,8 +15013,10 @@ async fn hiding_a_session_or_a_group_is_stored_and_published() -> anyhow::Result
         let stored = (rows[0].is_hidden(), group_hidden);
         assert_eq!(stored, (hidden && !by_group, hidden && by_group), "{case}");
         let snapshot = state.runtime.snapshot(&state).await?;
-        let published = snapshot.value.contents.sessions[0].hidden;
-        assert_eq!(published, hidden, "{case}");
+        let session = &snapshot.value.contents.sessions[0];
+        let published = (session.hidden, session.hidden_group.as_deref());
+        let group = (hidden && by_group).then_some("work");
+        assert_eq!(published, (hidden, group), "{case}");
     }
     Ok(())
 }

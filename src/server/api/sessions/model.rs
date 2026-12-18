@@ -151,6 +151,7 @@ pub(super) fn session_response_from_instance_with_plan(
             row.archived_at.is_some(),
             row.trashed_at.is_some(),
         ),
+        hidden_group: None,
         snoozed_until: timestamp(row.active_snoozed_until),
         trashed_at: timestamp(row.trashed_at),
         trash_lifecycle_id: inst.trash_lifecycle_id.clone(),
