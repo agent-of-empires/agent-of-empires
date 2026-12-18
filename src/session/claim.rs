@@ -122,7 +122,7 @@ pub(crate) fn commit_trash_relocation(
 /// After a lost trash race whose worktree undo failed, point the live row at
 /// the holding path so the next Trash and Restore finish the move. Only while
 /// the row is still the one the race left: live, same generation, no fresh
-/// reservation.
+/// reservation, still at the original path with no relocation marker.
 pub(crate) fn commit_failed_undo(
     all: &mut [Instance],
     id: &str,
@@ -135,12 +135,62 @@ pub(crate) fn commit_failed_undo(
     if row.is_trashed()
         || row.lifecycle_generation != observed_generation
         || row.has_fresh_lifecycle_reservation(crate::time::Timestamp::now())
+        || row.pre_trash_project_path.is_some()
+        || relocation.pre_trash_project_path.as_deref() != Some(row.project_path.as_str())
     {
         return false;
     }
     row.project_path = relocation.new_project_path.clone();
     row.pre_trash_project_path = relocation.pre_trash_project_path.clone();
     true
+}
+
+/// Settle a trash race whose worktree undo failed: repoint the live row at the
+/// holding path when it is safe, and return the conflict message saying which.
+/// Never swallows a store error.
+pub(crate) fn recover_failed_undo(
+    store: &dyn crate::session::SessionStore,
+    instance: &Instance,
+    relocation: &crate::session::trash::TrashRelocation,
+    observed_generation: u64,
+    reason: &str,
+) -> String {
+    let holding = relocation.new_project_path.as_str();
+    let original = relocation
+        .pre_trash_project_path
+        .as_deref()
+        .unwrap_or_default();
+    let refusal = if !crate::session::trash::holding_matches_registered_worktree(
+        instance,
+        std::path::Path::new(holding),
+        std::path::Path::new(original),
+    ) {
+        "the holding path is not the session's registered worktree".to_string()
+    } else {
+        match store.update(|rows, _| {
+            Ok(commit_failed_undo(
+                rows,
+                &instance.id,
+                observed_generation,
+                relocation,
+            ))
+        }) {
+            Ok(true) => {
+                tracing::warn!(target: "session.trash", session = %instance.id, %holding, %original, %reason, "failed trash undo: row repointed at the holding path");
+                return format!(
+                    "worktree is at {holding} and could not move back to {original}: {reason}; \
+                     the session now points at it, so Trash then Restore will move it back"
+                );
+            }
+            Ok(false) => "a newer owner holds the row".to_string(),
+            Err(error) => format!("the row update failed: {error}"),
+        }
+    };
+    tracing::error!(target: "session.trash", session = %instance.id, %holding, %original, %reason, %refusal, "failed trash undo: row left unchanged");
+    format!(
+        "worktree is at {holding} and could not move back to {original}: {reason}; \
+         the session row was left unchanged ({refusal})"
+    )
 }
 
 #[cfg(test)]

@@ -1865,24 +1865,56 @@ mod tests {
         ));
 
         let generation = live.lifecycle_generation;
-        let mut rows = vec![live];
-        assert!(!crate::session::claim::commit_failed_undo(
-            &mut rows,
-            &inst.id,
+        let mut shifted = live.clone();
+        shifted.pre_trash_project_path = Some("/stale".into());
+        let mut rows = vec![shifted];
+        assert!(
+            !crate::session::claim::commit_failed_undo(&mut rows, &inst.id, generation, &reloc),
+            "a row that already carries a marker is not repointed"
+        );
+
+        let storage = crate::session::Storage::new_unwatched("failed-undo").unwrap();
+        storage
+            .update(|rows, _| {
+                rows.push(live.clone());
+                Ok(())
+            })
+            .unwrap();
+        let stored = || storage.load().unwrap().remove(0);
+        let refused = crate::session::claim::recover_failed_undo(
+            &storage,
+            &live,
+            &reloc,
             generation + 1,
-            &reloc
-        ));
+            "busy",
+        );
+        assert!(refused.contains("left unchanged"), "{refused}");
         assert_eq!(
-            rows[0].project_path, original,
+            stored().project_path,
+            original,
             "newer owner stays untouched"
         );
-        assert!(crate::session::claim::commit_failed_undo(
-            &mut rows, &inst.id, generation, &reloc
-        ));
-        assert_eq!(rows[0].project_path, reloc.new_project_path);
+
+        let repointed =
+            crate::session::claim::recover_failed_undo(&storage, &live, &reloc, generation, "busy");
+        assert!(repointed.contains("Trash then Restore"), "{repointed}");
+        let mut row = stored();
+        assert_eq!(row.project_path, reloc.new_project_path);
         assert_eq!(
-            rows[0].pre_trash_project_path.as_deref(),
+            row.pre_trash_project_path.as_deref(),
             Some(original.as_str())
         );
+
+        row.trash();
+        assert!(matches!(
+            relocate_worktree_to_trash(&mut row),
+            RelocateOutcome::Skipped
+        ));
+        std::fs::remove_dir(&original).unwrap();
+        assert!(matches!(
+            restore_worktree_location(&mut row),
+            RestoreOutcome::Restored { .. }
+        ));
+        assert_eq!(row.project_path, original);
     }
 }

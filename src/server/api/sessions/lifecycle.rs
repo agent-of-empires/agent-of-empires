@@ -964,21 +964,8 @@ pub async fn trash_session(
             {
                 tracing::warn!(target: "session.trash", session = %worker_id, %reason, "could not move superseded trash relocation back");
                 committed?;
-                let holding = relocation.new_project_path.clone();
-                let original = relocation.pre_trash_project_path.clone().unwrap_or_default();
-                let recoverable = crate::session::trash::holding_matches_registered_worktree(
-                    &instance, std::path::Path::new(&holding), std::path::Path::new(&original),
-                );
-                let pointed = recoverable
-                    && store
-                        .update(|rows, _| Ok(crate::session::claim::commit_failed_undo(rows, &worker_id, observed, &relocation)))
-                        .unwrap_or(false);
-                if pointed {
-                    return Err(LifecycleTargetError::WorktreeRecoveryPending(format!(
-                        "worktree is at {holding} and could not move back to {original}: {reason}"
-                    )).into());
-                }
-                return Err(LifecycleTargetError::Busy.into());
+                let message = crate::session::claim::recover_failed_undo(store, &instance, &relocation, observed, &reason);
+                return Err(LifecycleTargetError::WorktreeRecoveryPending(message).into());
             }
             committed?;
             return Err(LifecycleTargetError::Busy.into());
@@ -1454,8 +1441,8 @@ pub(super) enum LifecycleTargetError {
     /// The same refusal, found after a structured worker was stopped.
     #[error("{0}")]
     HostOnlyRefusedAfterStop(String),
-    /// A lost trash race left the worktree in the holding area; the row points
-    /// at it and Trash then Restore finish the move.
+    /// A lost trash race left the worktree in the holding area; the message says
+    /// whether the row was repointed at it (Trash then Restore finish the move).
     #[error("{0}")]
     WorktreeRecoveryPending(String),
     /// An archived or trashed session refuses to launch or resume (#4116).
