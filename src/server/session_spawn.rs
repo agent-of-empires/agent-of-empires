@@ -1408,9 +1408,7 @@ async fn acquire_spawn_guards(
 )> {
     let acquire = async {
         let namespace = namespace.clone().read_owned().await;
-        tracing::debug!(target: "session.spawn", session = %id, "spawn waiting for prompt submission");
         let submission = service.prompt_submission(id).await;
-        tracing::debug!(target: "session.spawn", session = %id, "spawn holds prompt submission");
         let instance = service.instance_lock(id).await.lock_owned().await;
         (namespace, submission, instance)
     };

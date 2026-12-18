@@ -2122,12 +2122,10 @@ impl SessionService {
         let Some(_claim) = self.claim_pending_drain(id) else {
             return;
         };
-        tracing::debug!(target: "acp.supervisor", session = %id, "initial turn drain waiting for prompt submission");
         // Non-vivifying.
         let Some(_submission) = self.prompt_submission_for_session(id).await else {
             return;
         };
-        tracing::debug!(target: "acp.supervisor", session = %id, "initial turn drain holds prompt submission");
         let Some((turn, profile, caller)) = ({
             let instances = self.instances.read().await;
             instances
