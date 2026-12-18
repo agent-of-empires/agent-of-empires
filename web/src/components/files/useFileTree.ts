@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { listSessionDir, type DirEntry } from "../../lib/api";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { listSessionDir, type DirEntry, type DirListing } from "../../lib/api";
 
-export type Folder = DirEntry[] | "loading" | "error";
+export type Folder = DirListing | "loading" | "error";
 
 export interface TreeRow {
   path: string;
@@ -18,24 +18,39 @@ export const joinPath = (dir: string, name: string) => (dir ? `${dir}/${name}` :
 /** `path` is `entry` or lies inside it. */
 export const isWithin = (entry: string, path: string) => path === entry || path.startsWith(`${entry}/`);
 export const parentOf = (path: string) => path.slice(0, Math.max(path.lastIndexOf("/"), 0));
+/** Drops empty and `.` segments, so `src//a.rs` names the same entry as the tree's `src/a.rs`. */
+export const normalizePath = (path: string) =>
+  path
+    .split("/")
+    .filter((part) => part && part !== ".")
+    .join("/");
 
 /** A session's project tree, loaded one folder at a time. */
 export function useFileTree(sessionId: string) {
   const [folders, setFolders] = useState<Map<string, Folder>>(() => new Map());
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set(expandedBySession.get(sessionId)));
+  // The latest request per folder; an older response must not restore entries a newer one removed.
+  const requests = useRef(new Map<string, number>());
 
   // Sets state only once the listing arrives; a folder with no entry yet reads as loading.
   const fetchFolder = useCallback(
-    (path: string) =>
-      void listSessionDir(sessionId, path).then((listing) =>
-        setFolders((prev) => new Map(prev).set(path, listing ? listing.entries : "error")),
-      ),
+    (path: string) => {
+      const seq = (requests.current.get(path) ?? 0) + 1;
+      requests.current.set(path, seq);
+      void listSessionDir(sessionId, path).then((listing) => {
+        if (requests.current.get(path) !== seq) return;
+        setFolders((prev) => new Map(prev).set(path, listing ?? "error"));
+      });
+    },
     [sessionId],
   );
 
   const load = useCallback(
     (path: string) => {
-      setFolders((prev) => new Map(prev).set(path, prev.get(path) ?? "loading"));
+      setFolders((prev) => {
+        const folder = prev.get(path);
+        return new Map(prev).set(path, folder === undefined || folder === "error" ? "loading" : folder);
+      });
       fetchFolder(path);
     },
     [fetchFolder],
@@ -49,24 +64,47 @@ export function useFileTree(sessionId: string) {
     for (const path of ["", ...(expandedBySession.get(sessionId) ?? [])]) fetchFolder(path);
   }, [fetchFolder, sessionId]);
 
+  const saveExpanded = useCallback(
+    (next: Set<string>) => {
+      expandedBySession.set(sessionId, next);
+      setExpanded(next);
+    },
+    [sessionId],
+  );
+
   const setOpen = useCallback(
     (path: string, open: boolean) => {
       const next = new Set(expanded);
       if (open) next.add(path);
       else next.delete(path);
-      expandedBySession.set(sessionId, next);
-      setExpanded(next);
-      if (open && folders.get(path) === undefined) load(path);
+      saveExpanded(next);
+      const folder = folders.get(path);
+      if (open && (folder === undefined || folder === "error")) load(path);
     },
-    [expanded, folders, load, sessionId],
+    [expanded, folders, load, saveExpanded],
+  );
+
+  /** After `from` moved to `to`, or was deleted (`to` null): drop its cached subtree and carry open folders along. */
+  const relocate = useCallback(
+    (from: string, to: string | null) => {
+      setFolders((prev) => new Map([...prev].filter(([path]) => !isWithin(from, path))));
+      const next = new Set<string>();
+      for (const path of expanded) {
+        if (!isWithin(from, path)) next.add(path);
+        else if (to !== null) next.add(to + path.slice(from.length));
+      }
+      saveExpanded(next);
+      if (to !== null) for (const path of next) if (isWithin(to, path)) load(path);
+    },
+    [expanded, load, saveExpanded],
   );
 
   const rows = useMemo(() => {
     const out: TreeRow[] = [];
     const walk = (dir: string, depth: number) => {
       const folder = folders.get(dir);
-      if (!Array.isArray(folder)) return;
-      for (const entry of folder) {
+      if (typeof folder !== "object") return;
+      for (const entry of folder.entries) {
         const path = joinPath(dir, entry.name);
         const open = entry.kind === "dir" && expanded.has(path);
         out.push({ path, name: entry.name, kind: entry.kind, depth, expanded: open });
@@ -81,10 +119,33 @@ export function useFileTree(sessionId: string) {
   const loaded = useMemo(
     () =>
       [...folders].flatMap(([dir, folder]) =>
-        Array.isArray(folder) ? folder.map((entry) => ({ ...entry, path: joinPath(dir, entry.name) })) : [],
+        typeof folder === "object"
+          ? folder.entries.map((entry) => ({ ...entry, path: joinPath(dir, entry.name) }))
+          : [],
       ),
     [folders],
   );
 
-  return { root: folders.get("") ?? "loading", rows, loaded, setOpen, load, refresh };
+  /** What an open folder shows besides its entries. */
+  const status = useCallback(
+    (path: string): "loading" | "error" | "truncated" | null => {
+      const folder = folders.get(path);
+      if (folder === undefined || folder === "loading") return "loading";
+      if (folder === "error") return "error";
+      return folder.truncated ? "truncated" : null;
+    },
+    [folders],
+  );
+
+  const root = folders.get("");
+  return {
+    root: root === undefined ? "loading" : typeof root === "object" ? "ready" : root,
+    rows,
+    loaded,
+    status,
+    setOpen,
+    load,
+    refresh,
+    relocate,
+  };
 }

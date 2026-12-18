@@ -1911,34 +1911,58 @@ function AppContent({
     [openInMain],
   );
 
-  // Files tree paths are relative to the session root, which the `/file` viewer resolves.
-  const handleOpenProjectFile = useCallback(
-    (path: string) => openInMain({ path, cited: true, external: true }),
-    [openInMain],
+  // Tree paths are relative to the session root, like a Diff path without a workspace repo.
+  const rootRelativeFile = selectedFile?.repoName ? null : selectedFile;
+  // A tree request that settles after a Session switch must not touch the new Session's file.
+  const treeSessionId = activeSessionId;
+  const treeSessionActive = useCallback(
+    () => activeSessionIdRef.current === treeSessionId,
+    [activeSessionIdRef, treeSessionId],
   );
 
-  const treeOpenFile = selectedFile?.external ? selectedFile : null;
+  // The `/file` viewer resolves tree paths against the session root.
+  const handleOpenProjectFile = useCallback(
+    (path: string) => {
+      if (treeSessionActive()) openInMain({ path, cited: true, external: true });
+    },
+    [openInMain, treeSessionActive],
+  );
+
+  // Asked before the request, so declining keeps both the draft and the file.
+  const handleTreeBeforeChange = useCallback(
+    (path: string) => !rootRelativeFile || !isWithin(path, rootRelativeFile.path) || confirmFileEditPanes([null]),
+    [rootRelativeFile],
+  );
+
   const handleTreeEntryMoved = useCallback(
     (from: string, to: string) => {
-      if (!treeOpenFile || !isWithin(from, treeOpenFile.path)) return;
-      const moved = { ...treeOpenFile, path: to + treeOpenFile.path.slice(from.length) };
-      if (agentTabFor === treeOpenFile) setAgentTabFor(moved);
-      setSelectedFile(moved);
+      if (!treeSessionActive()) return;
+      // One moved copy per file keeps the Agent tab's identity check with the selection.
+      const moved = new Map<object, NonNullable<typeof selectedFile>>();
+      const follow = (file: typeof selectedFile) => {
+        if (!file || file.repoName || !isWithin(from, file.path)) return file;
+        if (!moved.has(file)) moved.set(file, { ...file, path: to + file.path.slice(from.length) });
+        return moved.get(file)!;
+      };
+      setSelectedFile(follow);
+      setAgentTabFor(follow);
     },
-    [treeOpenFile, agentTabFor],
+    [treeSessionActive],
   );
 
   const handleTreeEntryDeleted = useCallback(
     (path: string) => {
-      if (treeOpenFile && isWithin(path, treeOpenFile.path) && confirmFileEditPanes([null])) setSelectedFile(null);
+      if (treeSessionActive())
+        setSelectedFile((file) => (file && !file.repoName && isWithin(path, file.path) ? null : file));
     },
-    [treeOpenFile],
+    [treeSessionActive],
   );
 
   const fileTreeProps: FileTreeProps = {
     readOnly: caps.readOnly || !!activeSession?.trashed_at || !!activeSession?.archived_at,
-    selectedPath: treeOpenFile?.path,
+    selectedPath: rootRelativeFile?.path,
     onOpenFile: handleOpenProjectFile,
+    onBeforeChange: handleTreeBeforeChange,
     onEntryMoved: handleTreeEntryMoved,
     onEntryDeleted: handleTreeEntryDeleted,
   };
