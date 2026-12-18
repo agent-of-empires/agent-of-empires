@@ -913,6 +913,8 @@ pub(crate) struct CreateHookPlan {
     pub(crate) hooks: Option<crate::session::config::repo_config::ResolvedHooks>,
     /// Approved hashes to persist before provisioning; absent when no new trust is needed.
     pub(crate) trust_write: Option<(Option<String>, Option<String>)>,
+    /// The caller approved this repository's creation hooks.
+    pub(crate) approved: bool,
     /// Repo hooks replace global and profile ones per type, so this is per type too.
     pub(crate) on_create_from_repo: bool,
     /// The caller chose to create without setup: no `on_create` hook runs.
@@ -981,7 +983,8 @@ pub(crate) fn resolve_create_hook_plan(
         }
         _ => None,
     };
-    let trust_write = if trust_hooks_requested == Some(true) {
+    let approved = trust_hooks_requested == Some(true);
+    let trust_write = if approved {
         let hooks_hash = match &trust.hooks {
             TrustSurface::NeedsTrust { hash, .. } => Some(hash.clone()),
             _ => None,
@@ -1007,6 +1010,7 @@ pub(crate) fn resolve_create_hook_plan(
     Ok(CreateHookPlan {
         hooks,
         trust_write,
+        approved,
         on_create_from_repo,
         skip_on_create: false,
     })

@@ -109,6 +109,19 @@ pub fn trust_repo(
     )?
 }
 
+/// Trusts the project `.mcp.json` an approved creation's hooks produced while
+/// keeping the approved hooks fingerprint. A missing, empty or malformed file
+/// leaves the stored trust unchanged.
+pub fn refresh_project_mcp_trust(project_path: &Path) -> Result<()> {
+    let source = repo_config_source_path(project_path);
+    let servers = crate::session::mcp::project_mcp::load_project_mcp_servers(&source)?;
+    if servers.is_empty() {
+        return Ok(());
+    }
+    let hash = crate::session::mcp::project_mcp::fingerprint(&servers);
+    trust_repo(&source, None, Some(&hash))
+}
+
 pub enum TrustSurface<T> {
     Absent,
     Trusted(T),
@@ -286,5 +299,34 @@ mod tests {
         let parsed: TrustedRepos = toml::from_str(legacy).unwrap();
         assert_eq!(parsed.repos[0].hooks_hash.as_deref(), Some("abc123"));
         assert_eq!(parsed.repos[0].mcp_hash, None);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn refresh_project_mcp_trust_keeps_hooks_and_ignores_missing_or_malformed() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let project = tempfile::tempdir().unwrap();
+        trust_repo(project.path(), Some("hooks"), None).unwrap();
+
+        refresh_project_mcp_trust(project.path()).unwrap();
+        assert!(!is_repo_trusted(project.path(), None, Some("generated")).unwrap());
+
+        std::fs::write(project.path().join(".mcp.json"), "{broken").unwrap();
+        assert!(refresh_project_mcp_trust(project.path()).is_err());
+        std::fs::write(project.path().join(".mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+        refresh_project_mcp_trust(project.path()).unwrap();
+        assert!(!is_repo_trusted(project.path(), None, Some("generated")).unwrap());
+
+        std::fs::write(
+            project.path().join(".mcp.json"),
+            r#"{"mcpServers":{"docs":{"command":"docs"}}}"#,
+        )
+        .unwrap();
+        refresh_project_mcp_trust(project.path()).unwrap();
+        let servers =
+            crate::session::mcp::project_mcp::load_project_mcp_servers(project.path()).unwrap();
+        let hash = crate::session::mcp::project_mcp::fingerprint(&servers);
+        assert!(is_repo_trusted(project.path(), Some("hooks"), Some(&hash)).unwrap());
     }
 }

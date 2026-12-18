@@ -73,7 +73,7 @@ auto_cleanup = true
 
 ## Hook trust system
 
-AoE prompts before running repo hooks and stores trust decisions globally, shared across profiles. Changed commands require approval again. The same gate covers [project-local MCP servers](mcp-servers.md#project-local-servers-need-repo-trust).
+AoE prompts before running repo hooks and stores trust decisions globally, shared across profiles. Changed commands require approval again. The same gate covers [project-local MCP servers](mcp-servers.md#project-local-servers-need-repo-trust); after an approved creation's hooks succeed, AoE also trusts the project `.mcp.json` those hooks generated, keeping the approved hooks fingerprint.
 
 `aoe add --trust-hooks .` skips this gate for CI or repos you control. It does not grant [agent hook approval](configuration.md#agent-hook-approval), which covers hooks AoE writes into the agent's own config.
 

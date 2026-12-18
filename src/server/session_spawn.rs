@@ -874,6 +874,7 @@ pub(crate) async fn spawn_structured_session(
                 rollback(native, instance, false);
                 return Err(error.into());
             }
+            refresh_project_mcp_trust(&hook_plan, instance);
             let _namespace = runtime.block_on(worker_state.profile_namespace.read());
             let _submission = runtime.block_on(worker_state.session_service.prompt_submission(&instance.id));
             let _guard = lock.blocking_lock();
@@ -940,6 +941,7 @@ pub(crate) async fn spawn_structured_session(
             rollback(native, instance, false);
             return Err(error.into());
         }
+        refresh_project_mcp_trust(&hook_plan, instance);
 
         let namespace = runtime.block_on(worker_state.profile_namespace.read());
         let submission = runtime.block_on(worker_state.session_service.prompt_submission(&instance.id));
@@ -1252,6 +1254,26 @@ pub(crate) async fn spawn_structured_session(
         }
         Ok(Err(e)) => Err(e),
         Err(e) => Err(anyhow::Error::new(SessionBuildPanicked(e.to_string()))),
+    }
+}
+
+/// Trusts the project `.mcp.json` produced by an approved creation's hooks.
+fn refresh_project_mcp_trust(
+    plan: &crate::server::api::sessions::CreateHookPlan,
+    instance: &Instance,
+) {
+    if !plan.approved {
+        return;
+    }
+    let config_path = instance.repo_config_path();
+    if let Err(error) = crate::session::config::repo_config::refresh_project_mcp_trust(config_path)
+    {
+        tracing::warn!(
+            target: "session.store",
+            path = %crate::session::config::repo_config::repo_config_source_path(config_path).display(),
+            error = %error,
+            "could not refresh project MCP trust after creation hooks"
+        );
     }
 }
 
