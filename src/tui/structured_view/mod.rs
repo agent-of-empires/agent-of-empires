@@ -377,7 +377,7 @@ pub async fn run_for_endpoint(
     auto_present_elicitation(&mut state, &mut toast_deadline);
 
     redraw(terminal, theme, &mut state)?;
-    #[cfg(feature = "e2e-tests")]
+    #[cfg(debug_assertions)]
     crate::tui::app::e2e_render_ack(true)?;
 
     let mut prev_wake: Option<Instant> = None;
@@ -398,7 +398,7 @@ pub async fn run_for_endpoint(
                     return Ok(());
                 };
                 let evt = evt.context("read terminal event")?;
-                #[cfg(feature = "e2e-tests")]
+                #[cfg(debug_assertions)]
                 if matches!(evt, CrosstermEvent::Key(key) if key.code == crossterm::event::KeyCode::F(12))
                     && std::env::var_os("AOE_E2E_INPUT_BARRIER").is_some() {
                     redraw(terminal, theme, &mut state)?;
