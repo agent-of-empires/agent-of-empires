@@ -80,8 +80,9 @@ export type PromptSendOutcome =
   | { kind: "accepted"; promptId: string; queued: boolean }
   /** Nothing ran and the caller has nothing to restore: a queue retry row holds the text, or it was removed. */
   | { kind: "refused"; message: string | null }
-  /** Refused, and nowhere but `rowId`'s transcript row, which looks sent until the caller rolls it back or marks it
-   *  Not sent. The caller shows `message` as an error if the text goes back, or `reason` on the row it marks. */
+  /** Refused, and nowhere but `rowId`'s transcript row, which looks sent until the caller restores the text (the
+   *  row stays as a hidden Not sent carrier, labelled once a server row exists) or marks it Not sent. The caller shows
+   *  `message` as an error when no label says why, or `reason` on the row it marks. */
   | {
       kind: "unsent";
       text: string;
@@ -1018,7 +1019,7 @@ export function useAcpSession(
         return;
       }
       const outcome = await sendPrompt(prompt.text, attachments.length > 0 ? attachments : undefined);
-      // The Rejected entry stays to retry or copy from, so the row goes and the strip says why.
+      // The Rejected entry stays to retry or copy from, so the row stays as a hidden Not sent carrier and the strip says why.
       if (outcome.kind !== "unsent" || !sessionId) return;
       if (outcome.rowId)
         dispatchQueueAction(sessionId, {
@@ -1304,8 +1305,9 @@ export function useAcpSession(
     [],
   );
 
-  // What a caller does with an unsent prompt's row: drop it once the text is back in the field, or label it. A send
-  // refused before it had a row gets one, labelled, when the field can't take it back.
+  // What a caller does with an unsent prompt's row: keep it as a hidden Not sent carrier once the text is back in
+  // the field (labelled when a server row exists), or label it. A send refused before it had a row gets one, labelled,
+  // when the field can't take it back.
   const unsentRows = useMemo(
     () => ({
       keepNotSent: (text: string, attachments?: PromptAttachmentInput[], reason?: string) => {
@@ -1319,7 +1321,7 @@ export function useAcpSession(
           reason,
         });
       },
-      forgetUnsentPrompt: (id: string, text: string, attachments?: PromptAttachmentInput[], reason?: string) => {
+      restoreUnsentPrompt: (id: string, text: string, attachments?: PromptAttachmentInput[], reason?: string) => {
         if (sessionId)
           dispatchQueueAction(sessionId, {
             kind: "unsent_prompt_restored",

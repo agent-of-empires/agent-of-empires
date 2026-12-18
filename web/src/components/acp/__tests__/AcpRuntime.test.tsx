@@ -21,7 +21,7 @@ const sendPrompt = vi.hoisted(() =>
   ),
 );
 const unsentRows = vi.hoisted(() => ({
-  forgetUnsentPrompt: vi.fn(),
+  restoreUnsentPrompt: vi.fn(),
   markPromptNotSent: vi.fn(),
   keepNotSent: vi.fn(),
   showSendFailure: vi.fn(),
@@ -266,7 +266,7 @@ describe("AcpRuntime", () => {
     };
     const typed = (text: string) => ({ occupied: () => text.trim() !== "", load: vi.fn() });
     afterEach(() => {
-      unsentRows.forgetUnsentPrompt.mockClear();
+      unsentRows.restoreUnsentPrompt.mockClear();
       unsentRows.markPromptNotSent.mockClear();
       unsentRows.keepNotSent.mockClear();
       unsentRows.showSendFailure.mockClear();
@@ -280,7 +280,7 @@ describe("AcpRuntime", () => {
       await flush();
       await click(view, "append");
       await release();
-      expect(unsentRows.forgetUnsentPrompt).toHaveBeenCalledWith("row-1", "go", [staged], "Refused (400): too long");
+      expect(unsentRows.restoreUnsentPrompt).toHaveBeenCalledWith("row-1", "go", [staged], "Refused (400): too long");
       expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();
       expect(field.load).toHaveBeenCalledWith("go");
       expect(names(view)).toBe("staged.png");
@@ -297,7 +297,7 @@ describe("AcpRuntime", () => {
       await click(view, "append");
       await release();
       expect(unsentRows.markPromptNotSent).toHaveBeenCalledWith("row-1", "go", [staged], "Refused (400): too long");
-      expect(unsentRows.forgetUnsentPrompt).not.toHaveBeenCalled();
+      expect(unsentRows.restoreUnsentPrompt).not.toHaveBeenCalled();
       expect(field.load).not.toHaveBeenCalled();
       releaseReads();
       await vi.waitFor(() => expect(names(view)).toBe("stored.png"));
@@ -320,7 +320,7 @@ describe("AcpRuntime", () => {
       await release();
       expect(unsentRows.markPromptNotSent).toHaveBeenCalledWith("row-1", "go", undefined, "Refused (400): too long");
       expect(unsentRows.showSendFailure).not.toHaveBeenCalled();
-      expect(unsentRows.forgetUnsentPrompt).not.toHaveBeenCalled();
+      expect(unsentRows.restoreUnsentPrompt).not.toHaveBeenCalled();
       expect(field.load).not.toHaveBeenCalled();
       expect(window.localStorage.getItem("acp:draft:sess-unsent-typed")).toBe(saved);
     });
@@ -342,7 +342,7 @@ describe("AcpRuntime", () => {
       await release();
       await flush();
       expect(unsentRows.markPromptNotSent).toHaveBeenCalledWith("row-x", "go", [staged], "Refused (400): too long");
-      expect(unsentRows.forgetUnsentPrompt).not.toHaveBeenCalled();
+      expect(unsentRows.restoreUnsentPrompt).not.toHaveBeenCalled();
       expect(other.load).not.toHaveBeenCalled();
       expect(window.localStorage.getItem("acp:draft:sess-x")).toBeNull();
       expect(window.localStorage.getItem("acp:draft:sess-y")).toBeNull();
@@ -362,7 +362,7 @@ describe("AcpRuntime", () => {
       await release();
       expect(field.load).toHaveBeenCalledWith("go");
       expect(names(reopened)).toBe("staged.png");
-      expect(unsentRows.forgetUnsentPrompt).toHaveBeenCalledWith("row-r", "go", [staged], "Refused (400): too long");
+      expect(unsentRows.restoreUnsentPrompt).toHaveBeenCalledWith("row-r", "go", [staged], "Refused (400): too long");
       expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();
     });
 
@@ -378,7 +378,7 @@ describe("AcpRuntime", () => {
       expect(unsentRows.keepNotSent).toHaveBeenCalledWith("go", [staged], "Refused (400): too long");
       expect(unsentRows.showSendFailure).not.toHaveBeenCalled();
       expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();
-      expect(unsentRows.forgetUnsentPrompt).not.toHaveBeenCalled();
+      expect(unsentRows.restoreUnsentPrompt).not.toHaveBeenCalled();
     });
 
     it.each([
@@ -394,7 +394,7 @@ describe("AcpRuntime", () => {
       await click(view, "append");
       await release();
       expect(field.load).not.toHaveBeenCalled();
-      expect(unsentRows.forgetUnsentPrompt).not.toHaveBeenCalled();
+      expect(unsentRows.restoreUnsentPrompt).not.toHaveBeenCalled();
       expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();
     });
   });

@@ -222,7 +222,7 @@ export function AcpRuntime({
   // confirms that write.
   const {
     sendPrompt: send,
-    forgetUnsentPrompt,
+    restoreUnsentPrompt,
     markPromptNotSent,
     keepNotSent,
     showSendFailure,
@@ -254,7 +254,7 @@ export function AcpRuntime({
         owner.attachmentsLoaded.current &&
         owner.attachments.current.length === 0
       ) {
-        if (outcome.rowId) forgetUnsentPrompt(outcome.rowId, outcome.text, outcome.attachments, outcome.reason);
+        if (outcome.rowId) restoreUnsentPrompt(outcome.rowId, outcome.text, outcome.attachments, outcome.reason);
         // A landed server row is labelled Not sent with the reason; otherwise no label says why, so the strip does.
         const labelled = !!outcome.rowId && activityRef.current.some((r) => r.id === outcome.rowId);
         if (outcome.message && !labelled) showSendFailure(outcome.message);
@@ -266,7 +266,7 @@ export function AcpRuntime({
       else keepNotSent(outcome.text, outcome.attachments, outcome.reason);
       return outcome;
     },
-    [send, forgetUnsentPrompt, markPromptNotSent, keepNotSent, showSendFailure, sessionId],
+    [send, restoreUnsentPrompt, markPromptNotSent, keepNotSent, showSendFailure, sessionId],
   );
 
   const visiblyBusy = isVisiblyBusy(acp.state);
