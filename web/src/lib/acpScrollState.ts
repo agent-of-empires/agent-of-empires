@@ -21,7 +21,8 @@ export function restoredScrollTop(
 
 export function saveScrollState(sessionId: string, state: AcpScrollState): void {
   if (!sessionId) return;
-  safeSetItem(SCROLL_KEY_PREFIX + sessionId, JSON.stringify(state));
+  // `savedAt` lets the orphan sweep tell a Session newer than the session list from a gone one.
+  safeSetItem(SCROLL_KEY_PREFIX + sessionId, JSON.stringify({ ...state, savedAt: Date.now() }));
 }
 
 export function loadScrollState(sessionId: string): AcpScrollState | null {
