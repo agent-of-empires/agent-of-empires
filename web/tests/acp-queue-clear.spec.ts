@@ -144,6 +144,19 @@ test("Enter on × moves focus to the next ×, a held Enter removes one row, and 
   await expect.poll(() => removed).toEqual(["old-0", "old-1", "old-2"]);
 });
 
+test("Enter on Clear hides the rows and leaves focus in the composer while it clears", async ({ page }) => {
+  const { composer, started, release } = await openQueue(page);
+  const strip = page.getByTestId("queued-strip");
+  await strip.getByRole("button", { name: /^Clear / }).focus();
+  await page.keyboard.press("Enter");
+  await started.promise;
+  await expect(strip).toHaveCount(0);
+  await expect(composer).toBeFocused();
+  release.resolve();
+  await expect(page.getByText("Waiting for Clear…")).toHaveCount(0);
+  await expect(composer).toBeFocused();
+});
+
 test("reload restores the editable draft and requires a new Send", async ({ page }) => {
   const { mock, composer, started, release, cleared } = await openQueue(page);
   const bytes = Buffer.from("recover this exact file");
