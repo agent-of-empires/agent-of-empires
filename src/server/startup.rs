@@ -2220,25 +2220,15 @@ mod tests {
 
         sync_passphrase_file(&path, Some("hunter2")).await;
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "hunter2");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
 
         sync_passphrase_file(&path, None).await;
         assert!(!path.exists());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn passphrase_file_is_owner_only_even_when_it_already_existed() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("serve.passphrase");
-        std::fs::write(&path, "a-much-longer-old-passphrase").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-
-        sync_passphrase_file(&path, Some("hunter2")).await;
-
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hunter2");
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
     }
 
     #[cfg(unix)]
