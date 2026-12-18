@@ -1551,7 +1551,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn login_refuses_a_locked_ip_even_with_the_right_passphrase() {
+        let _home = crate::session::test_support::isolate_app_dir();
         use crate::server::rate_limit::AuthBudget;
         let state = login_state();
         let body = |pw: &str| {
@@ -1577,7 +1579,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn elevate_refuses_a_locked_ip_or_session_even_with_the_right_passphrase() {
+        let _home = crate::session::test_support::isolate_app_dir();
         use crate::server::rate_limit::AuthBudget;
         let secret = binding(2);
         let elevate = |state: Arc<AppState>, id: String, pw: &'static str| {
