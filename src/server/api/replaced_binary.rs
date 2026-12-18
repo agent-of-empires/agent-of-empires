@@ -29,6 +29,12 @@ pub(crate) struct ReplacedBinary {
     restart_failure: Option<String>,
 }
 
+impl ReplacedBinary {
+    fn holds(&self, report_id: u64) -> bool {
+        self.held.as_ref().is_some_and(|held| held.id == report_id)
+    }
+}
+
 #[derive(Clone)]
 struct HeldReport {
     id: u64,
@@ -195,11 +201,7 @@ pub(crate) async fn restart_with(
     if !is_runnable_file(exe.clone()).await {
         let mut binary = lock(&state);
         binary.restarting = false;
-        if binary
-            .held
-            .as_ref()
-            .is_some_and(|held| held.id == report_id)
-        {
+        if binary.holds(report_id) {
             binary.held = None;
         }
         return unavailable("The reported binary is no longer an executable file");
@@ -247,11 +249,7 @@ async fn record_restart_exit(
         target: "http.api.replaced_binary",
         "The restart through the reported binary ended with {failure}; this Daemon keeps running"
     );
-    if binary
-        .held
-        .as_ref()
-        .is_some_and(|held| held.id == report_id)
-    {
+    if binary.holds(report_id) {
         binary.restart_failure = Some(failure);
     }
 }
