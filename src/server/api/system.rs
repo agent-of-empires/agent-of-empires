@@ -2541,7 +2541,7 @@ pub async fn get_about(State(state): State<Arc<AppState>>) -> Json<ServerAbout> 
         sleep_inhibit,
         create_boot_id: state.create_progress.boot_id().to_string(),
         platform: std::env::consts::OS,
-        replaced_binary: None,
+        replaced_binary: super::replaced_binary::replaced_binary_status(&state).await,
     })
 }
 

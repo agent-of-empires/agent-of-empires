@@ -40,9 +40,9 @@ pub fn authorize(principal: Option<&Principal>, capability: Capability) -> bool 
             | Capability::NativeInteraction
             | Capability::CreateHookDetail
             | Capability::OwnerDiagnostics
-            | Capability::LocalPluginSource,
+            | Capability::LocalPluginSource
+            | Capability::ReportReplacedBinary,
         ) => true,
-        (Some(Principal::LocalPeer { .. }), Capability::ReportReplacedBinary) => false,
         (Some(Principal::Device | Principal::TokenHolder) | None, _) => false,
     }
 }

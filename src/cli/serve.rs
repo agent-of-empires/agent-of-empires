@@ -1115,13 +1115,38 @@ pub(crate) fn recorded_launch() -> Option<ServeLaunch> {
     managed_launch(daemon_pid()?).ok()
 }
 
+/// Detached from the Daemon that spawns it, so stopping that Daemon does not stop the restart.
 pub(crate) fn restart_command(exe: &std::path::Path) -> std::process::Command {
-    std::process::Command::new(exe)
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(exe);
+    cmd.args(["serve", "--restart"])
+        .env_remove(SERVE_INSTANCE_ENV)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    new_session(&mut cmd);
+    cmd
+}
+
+/// Create a new session so the child is not killed by SIGHUP when the parent terminal closes.
+fn new_session(cmd: &mut std::process::Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid() is async-signal-safe per POSIX, which is the
+        // only requirement for pre_exec closures.
+        unsafe {
+            cmd.pre_exec(|| {
+                nix::unistd::setsid().map_err(std::io::Error::other)?;
+                Ok(())
+            });
+        }
+    }
 }
 
 /// The `serve.launch` record when it proves aoe launched `pid` and replay can use it. Replay
 /// reconciles older schemas first, so judge the record in that upgraded shape.
-fn replayable_launch(pid: u32) -> Result<Option<ServeLaunch>> {
+pub(crate) fn replayable_launch(pid: u32) -> Result<Option<ServeLaunch>> {
     let raw = launch_file("serve.launch")?
         .read()?
         .context("Missing daemon launch record")?;
@@ -1860,20 +1885,7 @@ async fn start_daemon(
 
     cmd.stdin(transaction.handoff()?);
 
-    // Create a new session so the daemon is not killed by SIGHUP when the
-    // parent terminal closes. setsid() is async-signal-safe.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: setsid() is async-signal-safe per POSIX, which is the
-        // only requirement for pre_exec closures.
-        unsafe {
-            cmd.pre_exec(|| {
-                nix::unistd::setsid().map_err(std::io::Error::other)?;
-                Ok(())
-            });
-        }
-    }
+    new_session(&mut cmd);
 
     // Route the child's stdout/stderr into the configured log file so panic
     // backtraces and stray prints land alongside structured tracing rather

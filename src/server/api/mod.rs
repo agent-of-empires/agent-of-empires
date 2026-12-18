@@ -640,6 +640,11 @@ mod tests {
             &["create_project", "delete_project", "update_project"],
         ),
         (
+            "replaced_binary.rs",
+            include_str!("replaced_binary.rs"),
+            &["restart_daemon"],
+        ),
+        (
             "sandbox_image.rs",
             include_str!("sandbox_image.rs"),
             &[
@@ -860,6 +865,12 @@ mod tests {
             "/api/suggestions/prepare",
             "api::prepare_suggestion",
             "Resolves a wizard prefill; mutates nothing.",
+        ),
+        (
+            "POST",
+            "/api/daemon/replaced-binary",
+            "api::report_replaced_binary",
+            "The report is held in memory and writes nothing to disk, so read-only accepts it.",
         ),
         (
             "POST",

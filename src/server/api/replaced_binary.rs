@@ -8,7 +8,9 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
-use crate::server::principal::Principal;
+use super::api_error;
+use super::mutation_guard::ElevatedMutationGuard;
+use crate::server::principal::{authorize, Capability, Principal};
 use crate::server::state::AppState;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -30,29 +32,122 @@ pub struct ReplacedBinaryStatus {
 }
 
 pub async fn report_replaced_binary(
-    _principal: Option<Extension<Principal>>,
-    State(_state): State<Arc<AppState>>,
-    Json(_report): Json<ReplacedBinaryReport>,
+    principal: Option<Extension<Principal>>,
+    State(state): State<Arc<AppState>>,
+    Json(report): Json<ReplacedBinaryReport>,
 ) -> Response {
-    StatusCode::NOT_IMPLEMENTED.into_response()
+    if !authorize(principal.as_deref(), Capability::ReportReplacedBinary) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let newer = report.schema_version > crate::migrations::current_schema_version();
+    let exe = report.exe.clone();
+    let runnable = newer && is_runnable_file(exe).await;
+    if !runnable {
+        return api_error(
+            StatusCode::CONFLICT,
+            "replaced_binary_rejected",
+            "The reported binary is not a newer, absolute path to an executable file",
+        );
+    }
+    *held(&state) = Some(report);
+    StatusCode::NO_CONTENT.into_response()
 }
 
-pub async fn restart_daemon(State(state): State<Arc<AppState>>) -> Response {
+pub async fn restart_daemon(
+    _guard: ElevatedMutationGuard,
+    State(state): State<Arc<AppState>>,
+) -> Response {
     restart_with(
         &state,
-        || false,
+        || crate::cli::serve::replayable_launch(std::process::id()).is_ok_and(|l| l.is_some()),
         |exe| crate::cli::serve::restart_command(exe).spawn().map(drop),
     )
     .await
 }
 
+pub(crate) async fn replaced_binary_status(state: &AppState) -> Option<ReplacedBinaryStatus> {
+    let report = held(state).clone()?;
+    let can_restart = tokio::task::spawn_blocking(|| {
+        crate::cli::serve::replayable_launch(std::process::id()).is_ok_and(|l| l.is_some())
+    })
+    .await
+    .unwrap_or(false);
+    Some(ReplacedBinaryStatus {
+        app_version: report.app_version,
+        build_version: report.build_version,
+        schema_version: report.schema_version,
+        daemon_build_version: crate::build_info::build_version().to_string(),
+        daemon_schema_version: crate::migrations::current_schema_version(),
+        can_restart,
+    })
+}
+
 pub(crate) async fn restart_with(
     state: &AppState,
-    _can_restart: impl FnOnce() -> bool + Send + 'static,
-    _spawn: impl FnOnce(&Path) -> std::io::Result<()> + Send + 'static,
+    can_restart: impl FnOnce() -> bool + Send + 'static,
+    spawn: impl FnOnce(&Path) -> std::io::Result<()> + Send + 'static,
 ) -> Response {
-    let _held = state.replaced_binary.is_poisoned();
-    StatusCode::NOT_IMPLEMENTED.into_response()
+    let unavailable = |message: &str| {
+        api_error(
+            StatusCode::CONFLICT,
+            "daemon_restart_unavailable",
+            message.to_string(),
+        )
+    };
+    let Some(exe) = held(state).as_ref().map(|report| report.exe.clone()) else {
+        return unavailable("No replaced binary has been reported");
+    };
+    if !tokio::task::spawn_blocking(can_restart)
+        .await
+        .unwrap_or(false)
+    {
+        return unavailable("This Daemon was not started by aoe, so it cannot restart itself");
+    }
+    if !is_runnable_file(exe).await {
+        return unavailable("The reported binary is no longer an executable file");
+    }
+    let Some(report) = held(state).take() else {
+        return unavailable("No replaced binary has been reported");
+    };
+    let exe = report.exe.clone();
+    let spawned = tokio::task::spawn_blocking(move || spawn(&exe))
+        .await
+        .map_err(std::io::Error::other)
+        .and_then(|spawned| spawned);
+    match spawned {
+        Ok(()) => (StatusCode::ACCEPTED, Json(serde_json::json!({}))).into_response(),
+        Err(e) => {
+            tracing::warn!(
+                target: "http.api.replaced_binary",
+                "Restart through {} failed: {e}",
+                report.exe.display()
+            );
+            held(state).get_or_insert(report);
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "daemon_restart_failed",
+                e.to_string(),
+            )
+        }
+    }
+}
+
+fn held(state: &AppState) -> std::sync::MutexGuard<'_, Option<ReplacedBinaryReport>> {
+    state
+        .replaced_binary
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+async fn is_runnable_file(exe: PathBuf) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    tokio::task::spawn_blocking(move || {
+        exe.is_absolute()
+            && std::fs::metadata(&exe)
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    })
+    .await
+    .unwrap_or(false)
 }
 
 #[cfg(test)]
