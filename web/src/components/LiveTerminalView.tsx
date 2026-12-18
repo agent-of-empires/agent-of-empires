@@ -152,10 +152,10 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     safeRemoveItem(stripCollapseKey);
     setStripCollapsed(false);
   }, [stripCollapseKey]);
-  const [blockedHold, setBlockedHold] = useState<string | null>(null);
+  const [blockedHold, setBlockedHold] = useState<{ text: string; allowWhileOwner: boolean } | null>(null);
   const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const holdNotice = useCallback((text: string) => {
-    setBlockedHold(text);
+  const holdNotice = useCallback((text: string, allowWhileOwner = false) => {
+    setBlockedHold({ text, allowWhileOwner });
     if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
     holdTimerRef.current = setTimeout(() => {
       holdTimerRef.current = null;
@@ -175,7 +175,10 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     wsPath,
     receiveAgentClipboard,
     clearPipeNoticeDismissal,
-    () => holdNotice("Not sent: terminal not connected."),
+    (reason) => {
+      if (reason === "unconfirmed") holdNotice("Terminal input was not confirmed.", true);
+      else holdNotice("Not sent: terminal not connected.");
+    },
   );
   // The viewport hook supplies the iOS-regular-Safari bottom inset and the occlusion-based keyboardOpen used to
   // gate the pane's sizing latch (occlusion is what shrinks the container, whichever element is focused).
@@ -311,8 +314,8 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     !claiming &&
     banner === null &&
     daemonBanner === null &&
-    (readOnly || notOwner || !live.state.connected || !live.state.ownerKnown)
-      ? blockedHold
+    (blockedHold.allowWhileOwner || readOnly || notOwner || !live.state.connected || !live.state.ownerKnown)
+      ? blockedHold.text
       : null;
   const { sendData, sendPaste, submitPaste, sendKeysNow, manualReconnect, reconnectAndClaim } = live;
   // Automatic redials keep the dismissal; only a reconnect the user asked for brings the notice back.

@@ -87,11 +87,11 @@ export function useLiveTerminal(
   onClipboard?: (text: string) => void,
   /** The server confirmed this socket's grid transport, so it holds the pane pipe. */
   onGridTransport?: () => void,
-  onInputDiscarded?: () => void,
+  onInputFailure?: (reason: "disconnected" | "unconfirmed") => void,
 ) {
   const handleClipboard = useEffectEvent((text: string) => onClipboard?.(text));
   const handleGridTransport = useEffectEvent(() => onGridTransport?.());
-  const handleInputDiscarded = useEffectEvent(() => onInputDiscarded?.());
+  const handleInputFailure = useEffectEvent((reason: "disconnected" | "unconfirmed") => onInputFailure?.(reason));
   const wsRef = useRef<WebSocket | null>(null);
   const pasteId = useRef(0);
   const pasteReceipt = useRef<{
@@ -246,7 +246,7 @@ export function useLiveTerminal(
     const discardPendingInput = () => {
       if (pendingInputRef.current.length === 0) return;
       pendingInputRef.current = [];
-      handleInputDiscarded();
+      handleInputFailure("disconnected");
     };
 
     function connect() {
@@ -351,6 +351,10 @@ export function useLiveTerminal(
               : { ...prev, transport, transportReason },
           );
           if (msg.grid) handleGridTransport();
+          return;
+        }
+        if (msg.type === "input_unconfirmed") {
+          handleInputFailure("unconfirmed");
           return;
         }
         if (msg.type === "paste_result") {

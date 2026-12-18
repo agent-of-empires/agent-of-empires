@@ -3,6 +3,7 @@
 import type { RefObject } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import type { useLiveTerminal } from "../../hooks/useLiveTerminal";
 import { LiveTerminalView } from "../LiveTerminalView";
 import { makeSession } from "./fixtures";
 
@@ -26,19 +27,23 @@ const live = vi.hoisted(() => ({
   claim: vi.fn(),
   claimAfterResize: vi.fn((_deadlineMs: number) => {}),
   typed: null as ((data: string) => boolean) | null,
+  inputFailure: null as ((reason: "disconnected" | "unconfirmed") => void) | null,
 }));
 
 vi.mock("../../hooks/useLiveTerminal", () => ({
-  useLiveTerminal: () => ({
-    state: live.state,
-    manualReconnect: vi.fn(),
-    reconnectAndClaim: vi.fn(),
-    sendData: live.sendData,
-    sendPaste: live.sendPaste,
-    maxRetries: 7,
-    claim: live.claim,
-    claimAfterResize: live.claimAfterResize,
-  }),
+  useLiveTerminal: (...args: Parameters<typeof useLiveTerminal>) => {
+    live.inputFailure = args[5] ?? null;
+    return {
+      state: live.state,
+      manualReconnect: vi.fn(),
+      reconnectAndClaim: vi.fn(),
+      sendData: live.sendData,
+      sendPaste: live.sendPaste,
+      maxRetries: 7,
+      claim: live.claim,
+      claimAfterResize: live.claimAfterResize,
+    };
+  },
 }));
 vi.mock("../../hooks/useIsCoarsePointer", () => ({ useIsCoarsePointer: () => false }));
 vi.mock("../../hooks/useMobileKeyboard", () => ({
@@ -99,6 +104,15 @@ describe("LiveTerminalView control strip", () => {
     live.state.isOwner = false;
     rerender(<View />);
     expect(status()).toBe("Open in another window. Take control to type.");
+  });
+
+  it("shows a refused write without taking control away from the owner", async () => {
+    live.state.isOwner = true;
+    await mount();
+    expect(strip()).toBeNull();
+    act(() => live.inputFailure?.("unconfirmed"));
+    expect(status()).toBe("Terminal input was not confirmed.");
+    expect(screen.queryByRole("button", { name: "Take control" })).toBeNull();
   });
 
   it("reports rejected keys while an open redial is still waiting for ownership", async () => {

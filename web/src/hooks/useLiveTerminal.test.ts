@@ -608,7 +608,7 @@ describe("read-only policy", () => {
     replacement.open();
     replacement.deliver({ type: "size_owner", is_owner: true });
     act(() => first.onclose?.(new CloseEvent("close")));
-    expect(onDiscarded.mock.calls).toEqual([[]]);
+    expect(onDiscarded.mock.calls).toEqual([["disconnected"]]);
     expect(replacement.bytes()).toEqual([]);
   });
 

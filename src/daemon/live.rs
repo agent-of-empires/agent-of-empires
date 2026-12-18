@@ -126,6 +126,9 @@ pub enum LiveServerMessage {
         #[cfg_attr(feature = "typescript", ts(optional))]
         owner: Option<LiveOwnerKind>,
     },
+    /// The Daemon could not confirm delivery of all bytes in an input frame.
+    #[serde(rename = "input_unconfirmed")]
+    InputUnconfirmed,
     #[serde(rename = "paste_result")]
     PasteResult {
         request_id: u32,

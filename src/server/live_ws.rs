@@ -2258,9 +2258,12 @@ async fn handle_live_ws_inner(
                     Some(Ok(Message::Binary(data))) => {
                         // Only the size owner may type; a non-owner is a
                         // read-only viewer until it explicitly takes over.
-                        if data.is_empty()
-                            || !input_allowed(read_only, settings.is_owner.load(Ordering::Relaxed))
-                        {
+                        if data.is_empty() {
+                            continue;
+                        }
+                        if !input_allowed(read_only, settings.is_owner.load(Ordering::Relaxed)) {
+                            let json = live_json(&LiveServerMessage::InputUnconfirmed);
+                            let _ = out_tx.send(Message::Text(json.into())).await;
                             continue;
                         }
                         let name = tmux_name.clone();
@@ -2279,6 +2282,8 @@ async fn handle_live_ws_inner(
                         .await;
                         if !matches!(sent, Ok(Ok(()))) {
                             warn!(target: "terminal.ws", tmux = %tmux_name, "bound input not confirmed");
+                            let json = live_json(&LiveServerMessage::InputUnconfirmed);
+                            let _ = out_tx.send(Message::Text(json.into())).await;
                         }
                         // A write refusal alone does not establish that the pane disappeared.
                         nudge.notify_one();
@@ -4058,15 +4063,19 @@ mod tests {
                     )
                     .await;
                     tokio::time::timeout(timeout, async {
+                        let mut input_unconfirmed = false;
                         loop {
                             match client.next().await {
                                 Some(Ok(Ws::Text(message))) => {
-                                    if let Ok(LiveServerMessage::PasteResult { request_id, result }) =
-                                        serde_json::from_str::<LiveServerMessage>(&message)
-                                    {
-                                        assert_eq!(request_id, 22);
-                                        assert_eq!(result, crate::daemon::live::LivePasteResult::Refused);
-                                        break;
+                                    match serde_json::from_str::<LiveServerMessage>(&message) {
+                                        Ok(LiveServerMessage::InputUnconfirmed) => input_unconfirmed = true,
+                                        Ok(LiveServerMessage::PasteResult { request_id, result }) => {
+                                            assert!(input_unconfirmed, "the browser was not told about the refused keys");
+                                            assert_eq!(request_id, 22);
+                                            assert_eq!(result, crate::daemon::live::LivePasteResult::Refused);
+                                            break;
+                                        }
+                                        _ => {}
                                     }
                                 }
                                 Some(Ok(Ws::Close(_)) | Err(_)) | None => {
