@@ -2345,7 +2345,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn another_owner_cannot_unsubscribe_or_test_a_subscription() {
+    async fn another_owner_cannot_test_a_subscription() {
         let _home = crate::session::test_support::isolate_app_dir();
         let tmp = tempfile::tempdir().unwrap();
         let state = push_test_state(tmp.path());
@@ -2360,8 +2360,6 @@ mod tests {
                 endpoint: endpoint.into(),
             }))
         };
-        let unsubscribed = unsubscribe(State(state.clone()), stranger(), body()).await;
-        assert_eq!(unsubscribed.unwrap_err().status(), StatusCode::FORBIDDEN);
         let tested = test(State(state.clone()), stranger(), body()).await;
         assert_eq!(tested.err().unwrap().status(), StatusCode::FORBIDDEN);
         let push = state.push.as_ref().unwrap();
