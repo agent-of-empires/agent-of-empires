@@ -65,6 +65,9 @@ pub enum AcpError {
     ResetFailed(String),
     #[error("conversation reset outcome is unknown: {0}")]
     ResetOutcomeUnknown(String),
+    /// The adapter refused the mode, does not advertise it, or did not answer in time.
+    #[error("mode not applied: {0}")]
+    ModeNotApplied(String),
 }
 
 /// Whether an agent's startup message reports a missing login.
