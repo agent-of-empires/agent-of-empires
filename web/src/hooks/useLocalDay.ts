@@ -42,7 +42,11 @@ function schedule() {
 }
 
 function onVisible() {
-  if (document.visibilityState === "visible") notify();
+  if (document.visibilityState !== "visible") return;
+  // A zone change while hidden moves the next local midnight too.
+  clearTimeout(timer);
+  schedule();
+  notify();
 }
 
 function subscribe(listener: () => void): () => void {
