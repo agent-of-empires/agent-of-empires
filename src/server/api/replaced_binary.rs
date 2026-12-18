@@ -359,7 +359,7 @@ mod tests {
         spawned.lock().unwrap().clear();
 
         assert_eq!(restart(true, false).await.status(), StatusCode::ACCEPTED);
-        assert_eq!(*spawned.lock().unwrap(), [exe.clone()]);
+        assert_eq!(*spawned.lock().unwrap(), std::slice::from_ref(&exe));
         assert_eq!(restart(true, false).await.status(), StatusCode::CONFLICT);
 
         hold(&exe);
