@@ -1219,7 +1219,7 @@ impl AcpClient {
         match tokio::time::timeout(MODE_CONFIRM_TIMEOUT, reply).await {
             Ok(Ok(result)) => result.map_err(AcpError::ModeNotApplied),
             Ok(Err(_)) => Err(AcpError::AgentExited),
-            Err(_) => Err(AcpError::ModeNotApplied("the agent did not answer".into())),
+            Err(_) => Err(AcpError::ModeUnanswered),
         }
     }
 
@@ -1556,25 +1556,31 @@ impl AcpClient {
 mod shutdown_tests {
     use super::*;
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_confirmed_mode_fails_unless_the_adapter_accepts_it() {
-        let (client, _) = AcpClient::fake_with_consumer(AcpSessionId("mode".into()), |cmd| {
+        let mut unanswered = Vec::new();
+        let (client, _) = AcpClient::fake_with_consumer(AcpSessionId("mode".into()), move |cmd| {
             if let ClientCmd::SetMode {
                 mode_id,
                 confirmed: Some(confirmed),
             } = cmd
             {
-                let _ = confirmed.send(if mode_id == "plan" {
-                    Ok(())
-                } else {
-                    Err("rejected".into())
-                });
+                match mode_id.as_str() {
+                    "plan" => drop(confirmed.send(Ok(()))),
+                    "slow" => unanswered.push(confirmed),
+                    _ => drop(confirmed.send(Err("rejected".into()))),
+                }
             }
         });
         client.set_mode_confirmed("plan").await.unwrap();
         assert!(matches!(
             client.set_mode_confirmed("yolo").await,
             Err(AcpError::ModeNotApplied(_))
+        ));
+        // A timeout is not a refusal: the caller may retry.
+        assert!(matches!(
+            client.set_mode_confirmed("slow").await,
+            Err(AcpError::ModeUnanswered)
         ));
     }
 
