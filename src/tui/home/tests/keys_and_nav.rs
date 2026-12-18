@@ -720,6 +720,11 @@ fn esc_in_the_form_during_an_extension_install_creates_no_session() {
 #[test]
 #[serial]
 fn enter_in_the_form_while_an_extension_answer_is_saved_submits_nothing() {
+    let _daemon = crate::session::test_support::EnvGuard::unset(&[
+        "AOE_DAEMON_URL",
+        "AOE_DAEMON_TOKEN",
+        "AOE_DAEMON_PASSPHRASE",
+    ]);
     for (saving, submits) in [(true, false), (false, true)] {
         let mut env = create_test_env_empty();
         crate::session::config::update_config(|config| {
@@ -731,6 +736,11 @@ fn enter_in_the_form_while_an_extension_answer_is_saved_submits_nothing() {
         })
         .unwrap();
         env.view.open_new_session_dialog();
+        env.view
+            .new_dialog
+            .as_mut()
+            .unwrap()
+            .set_path(env._temp.path().to_string_lossy().into_owned());
         let (_tx, rx) = std::sync::mpsc::channel();
         env.view.pending_extension_decision =
             saving.then(|| crate::tui::home::PendingExtensionDecision {
@@ -750,5 +760,12 @@ fn enter_in_the_form_while_an_extension_answer_is_saved_submits_nothing() {
         );
         assert_eq!(env.view.pending_extension_decision.is_some(), saving);
         assert!(env.view.new_dialog.is_some(), "the form stays");
+        if let Some(offer) = env.view.pending_extension_offer.take() {
+            let fetched = offer
+                .result
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("the offer request finishes");
+            assert!(fetched.is_err(), "no Daemon runs in the isolated app dir");
+        }
     }
 }
