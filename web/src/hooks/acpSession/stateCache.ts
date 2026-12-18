@@ -26,6 +26,7 @@ import {
   type PersistedEntry,
 } from "../../lib/acpStateStorage";
 import { newRandomId } from "../../lib/randomId";
+import { SCROLL_KEY_PREFIX } from "../../lib/acpScrollState";
 import { safeSetItem } from "../../lib/safeStorage";
 
 const STATE_CACHE_CAP = 32;
@@ -409,22 +410,29 @@ function syncLabelledRows(sessionId: string, state: AcpState): void {
   storedLabels.set(sessionId, labels);
 }
 
-/** Removes the stored state, queued prompts, delivery marks, labelled rows and Clear pauses of Sessions not in
- *  `sessionIds`, such as one deleted from another browser or the CLI. A Session this page holds in memory is left alone:
- *  the list the ids came from may predate it. */
+/** Removes the stored state, scroll position, queued prompts, delivery marks, labelled rows and Clear pauses of
+ *  Sessions not in `sessionIds`, such as one deleted from another browser or the CLI. A Session this page holds in
+ *  memory, or with a key saved since this page loaded, is left alone: it may be newer than the list of ids. */
 export function sweepOrphanAcpState(sessionIds: ReadonlySet<string>): void {
-  const gone = new Set<string>();
+  const pageStart = performance.timeOrigin;
+  // Whether each possibly gone Session has a key saved since this page loaded. Only those Sessions' entries are parsed.
+  const fresh = new Map<string, boolean>();
+  const note = (sessionId: string, key: string) => {
+    if (sessionIds.has(sessionId) || stateCache.has(sessionId) || pendingPersist.has(sessionId)) return;
+    if (fresh.get(sessionId)) return;
+    const savedAt = parseEntry(window.localStorage.getItem(key))?.savedAt ?? 0;
+    fresh.set(sessionId, savedAt >= pageStart);
+  };
   try {
-    for (const key of keysWithPrefix(STORAGE_KEY_PREFIX)) gone.add(key.slice(STORAGE_KEY_PREFIX.length));
+    for (const prefix of [STORAGE_KEY_PREFIX, SCROLL_KEY_PREFIX])
+      for (const key of keysWithPrefix(prefix)) note(key.slice(prefix.length), key);
     for (const prefix of [PENDING_KEY_PREFIX, PENDING_DONE_KEY_PREFIX, UNSENT_KEY_PREFIX, QUEUE_CLEAR_PAUSE_KEY_PREFIX])
       // Row ids hold no colon; a Session id may.
-      for (const key of keysWithPrefix(prefix)) gone.add(key.slice(prefix.length, key.lastIndexOf(":")));
+      for (const key of keysWithPrefix(prefix)) note(key.slice(prefix.length, key.lastIndexOf(":")), key);
   } catch {
     return;
   }
-  for (const sessionId of gone)
-    if (!sessionIds.has(sessionId) && !stateCache.has(sessionId) && !pendingPersist.has(sessionId))
-      clearAcpCache(sessionId);
+  for (const [sessionId, isFresh] of fresh) if (!isFresh) clearAcpCache(sessionId);
 }
 
 /** The state with its stored labelled rows back in the transcript, dropping any whose server row has landed. */
@@ -711,6 +719,7 @@ export function clearAcpCache(sessionId?: string): void {
     removePersisted(() => keysWithPrefix(PENDING_DONE_KEY_PREFIX));
     removePersisted(() => keysWithPrefix(UNSENT_KEY_PREFIX));
     removePersisted(() => keysWithPrefix(QUEUE_CLEAR_PAUSE_KEY_PREFIX));
+    removePersisted(() => keysWithPrefix(SCROLL_KEY_PREFIX));
   } else {
     stateCache.delete(sessionId);
     knownPendingIds.delete(sessionId);
@@ -723,6 +732,7 @@ export function clearAcpCache(sessionId?: string): void {
       ...keysWithPrefix(labelledPrefix(sessionId)),
       ...keysWithPrefix(donePrefix(sessionId)),
       ...keysWithPrefix(clearPausePrefix(sessionId)),
+      SCROLL_KEY_PREFIX + sessionId,
     ]);
   }
 }
