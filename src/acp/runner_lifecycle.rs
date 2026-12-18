@@ -2083,13 +2083,37 @@ mod tests {
         id: RunnerIdentity,
     }
 
+    /// Cleans up a half-started `Escapee` when setup panics before `Self` exists.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    struct SetupGuard {
+        runner: Option<std::process::Child>,
+        child: Option<u32>,
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    impl Drop for SetupGuard {
+        fn drop(&mut self) {
+            if let Some(runner) = &mut self.runner {
+                let _ = runner.kill();
+                let _ = runner.wait();
+            }
+            if let Some(child) = self.child {
+                unsafe { libc::kill(child as i32, libc::SIGKILL) };
+            }
+        }
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     impl Escapee {
         fn spawn(setup: &str) -> Self {
             use std::io::{BufRead, BufReader};
             use std::os::unix::process::CommandExt;
             use std::process::{Command, Stdio};
-            let mut runner = Command::new("sh")
+            let mut guard = SetupGuard {
+                runner: None,
+                child: None,
+            };
+            let runner = Command::new("sh")
                 .arg("-c")
                 .arg(r#"perl -MPOSIX -e "$1" & echo $!; read _"#)
                 .arg("sh")
@@ -2101,6 +2125,7 @@ mod tests {
                 .process_group(0)
                 .spawn()
                 .unwrap();
+            let runner = guard.runner.insert(runner);
             let stdout = runner.stdout.take().unwrap();
             let (sender, lines) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
@@ -2117,13 +2142,19 @@ mod tests {
                     .expect("runner output ended or timed out before ready");
                 match line.trim() {
                     "ready" => ready = true,
-                    pid => child = Some(pid.parse::<u32>().unwrap()),
+                    pid => {
+                        let pid = pid.parse::<u32>().unwrap();
+                        guard.child = Some(pid);
+                        child = Some(pid);
+                    }
                 }
             }
             let child = child.unwrap();
             let birth = crate::process::process_birth_identity(child)
                 .unwrap()
                 .expect("running child");
+            let runner = guard.runner.take().unwrap();
+            guard.child = None;
             let runner_birth = crate::process::runner_birth_identity(runner.id())
                 .unwrap()
                 .expect("running runner");
@@ -2170,7 +2201,9 @@ mod tests {
         let mut escapee = Escapee::spawn("");
         let control = SystemProcessControl::default();
         control.terminate_group(escapee.id);
-        let _ = escapee.runner.wait();
+        wait_until("runner exit", || {
+            escapee.runner.try_wait().unwrap().is_some()
+        });
         wait_until("the stop to settle", || !control.is_alive(escapee.id));
         control.kill_group(escapee.id);
         assert!(!escapee.child_up(), "the setsid child survived the stop");
@@ -2182,7 +2215,9 @@ mod tests {
         let mut escapee = Escapee::spawn(r#"$SIG{TERM}="IGNORE";"#);
         let control = SystemProcessControl::default();
         control.terminate_group(escapee.id);
-        let _ = escapee.runner.wait();
+        wait_until("runner exit", || {
+            escapee.runner.try_wait().unwrap().is_some()
+        });
         assert!(control.is_alive(escapee.id));
         assert!(escapee.child_up());
         control.kill_group(escapee.id);
