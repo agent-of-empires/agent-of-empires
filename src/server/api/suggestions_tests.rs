@@ -1733,6 +1733,14 @@ async fn an_auto_start_rechecks_admission_after_waiting_for_the_project() {
         json!({ "provider_id": PROVIDER, "mapping_key": "acme/web", "projects": [repo] }),
     )
     .await;
+    let (_, _, prepared) = f
+        .call(
+            Method::POST,
+            "/api/suggestions/prepare",
+            json!({ "provider_id": PROVIDER, "id": "a" }),
+        )
+        .await;
+    let project = prepared["project"]["path"].as_str().unwrap().to_string();
     let key = tokio::fs::canonicalize(&f.repo).await.unwrap();
     let lock = super::suggestions::project_dir_lock(key);
     let held = lock.clone().lock_owned().await;
@@ -1740,7 +1748,7 @@ async fn an_auto_start_rechecks_admission_after_waiting_for_the_project() {
     let body = serde_json::from_value(json!({ "provider_id": PROVIDER, "id": "a" })).unwrap();
     let auto = crate::plugin::suggestions::AutoOrigin {
         criterion: "assigned".into(),
-        project_path: repo,
+        project_path: project,
     };
     let state = f.state.clone();
     let start = tokio::spawn(async move {
