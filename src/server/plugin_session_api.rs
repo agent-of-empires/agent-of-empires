@@ -49,7 +49,7 @@ use crate::server::session_spawn::StructuredSessionSpec;
 /// trigger an unbounded chain of blocking `canonicalize` calls.
 const MAX_EXTRA_PROJECT_PATHS: usize = 16;
 
-const CAP_SESSION_UNATTENDED: &str = "session.unattended";
+pub(crate) const CAP_SESSION_UNATTENDED: &str = "session.unattended";
 
 /// Bounds on one appended turn, so a plugin cannot fill the log in a single call. A tool
 /// entry emits two events and every call ends the turn with one more, so the entry cap keeps

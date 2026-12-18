@@ -65,7 +65,7 @@ pub enum AcpError {
     ResetFailed(String),
     #[error("conversation reset outcome is unknown: {0}")]
     ResetOutcomeUnknown(String),
-    /// The adapter refused the mode or does not advertise it.
+    /// The adapter refused the mode or does not advertise it, or the host does not admit it.
     #[error("mode not applied: {0}")]
     ModeNotApplied(String),
     /// The adapter did not answer a mode switch in time; it may still apply.
