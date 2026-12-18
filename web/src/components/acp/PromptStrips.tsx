@@ -22,7 +22,7 @@ function Strip({
   tone,
   testId,
   children,
-  ...focus
+  ...handlers
 }: {
   tone: string;
   testId?: string;
@@ -30,9 +30,10 @@ function Strip({
   ref?: React.Ref<HTMLDivElement>;
   onFocus?: React.FocusEventHandler;
   onBlur?: React.FocusEventHandler;
+  onKeyDown?: React.KeyboardEventHandler;
 }) {
   return (
-    <div data-testid={testId} className={`border-t ${tone} px-4 py-2`} {...focus}>
+    <div data-testid={testId} className={`border-t ${tone} px-4 py-2`} {...handlers}>
       <div className={TRANSCRIPT_COLUMN}>{children}</div>
     </div>
   );
@@ -331,6 +332,10 @@ interface QueuedPromptsStripProps {
 
 const REMOVE = '[data-queue-focus="remove"]';
 
+/** A × control's row among the strip's, or 0 for Clear and the header. */
+const rowOf = (strip: Element, el: Element) =>
+  el.matches(REMOVE) ? [...strip.querySelectorAll(REMOVE)].indexOf(el) : 0;
+
 export function QueuedPromptsStrip({
   queued,
   onRemove,
@@ -355,7 +360,12 @@ export function QueuedPromptsStrip({
   const holder = useRef<{ el: Element; row: number } | null>(null);
   useLayoutEffect(() => {
     const held = holder.current;
-    if (!held || held.el.isConnected) return;
+    if (!held) return;
+    // Rows above it can leave while it stays, so its place is read again on every render.
+    if (held.el.isConnected) {
+      if (strip.current) held.row = rowOf(strip.current, held.el);
+      return;
+    }
     holder.current = null;
     if (document.activeElement && document.activeElement !== document.body) return;
     if (!strip.current) return onEmptiedWithFocus?.();
@@ -388,11 +398,21 @@ export function QueuedPromptsStrip({
       ref={strip}
       onFocus={(e) => {
         const el = e.target.closest("[data-queue-focus]");
-        const row = el?.matches(REMOVE) ? [...e.currentTarget.querySelectorAll(REMOVE)].indexOf(el) : 0;
-        holder.current = el && { el, row };
+        holder.current = el && { el, row: rowOf(e.currentTarget, el) };
       }}
       onBlur={(e) => {
         if (e.relatedTarget) holder.current = null;
+        // A blur to nothing while the control stays is the user leaving; one that removed it isn't.
+        else {
+          const el = e.target;
+          queueMicrotask(() => {
+            if (el.isConnected && holder.current?.el === el) holder.current = null;
+          });
+        }
+      }}
+      // A held Enter would go on to remove each row that focus moves to.
+      onKeyDown={(e) => {
+        if (e.repeat && e.key === "Enter" && (e.target as Element).closest("[data-queue-focus]")) e.preventDefault();
       }}
     >
       <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 pb-1.5 text-meta text-text-secondary">

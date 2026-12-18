@@ -107,24 +107,38 @@ describe("QueuedPromptsStrip", () => {
     expect(screen.getAllByTestId("queued-send-now")).toHaveLength(1);
   });
 
-  it("moves focus to the next × after a removal, the header during Clear, then the composer", () => {
-    const onEmptiedWithFocus = vi.fn();
-    const rows = [mk("a", "one"), mk("b", "two"), mk("c", "three")];
-    const { setRows } = renderWithProfile("claude", rows, { onEmptiedWithFocus });
-    const removes = () => screen.getAllByTitle("Drop this queued message");
-    act(() => removes()[1].focus());
-    setRows([rows[0], rows[2]]);
-    expect(document.activeElement).toBe(removes()[1]);
-    setRows([rows[0]]);
-    expect(document.activeElement).toBe(removes()[0]);
+  const removes = () => screen.getAllByTitle("Drop this queued message");
+  const rows = ["one", "two", "three", "four"].map((text, i) => mk(String(i), text));
 
-    setRows(rows);
+  it("hands focus to the header while Clear disables every ×, then to the composer once the queue empties", () => {
+    const onEmptiedWithFocus = vi.fn();
+    const { setRows } = renderWithProfile("claude", rows, { onEmptiedWithFocus });
     act(() => screen.getByRole("button", { name: /^Clear/ }).focus());
     setRows(rows, true);
     expect(document.activeElement).toBe(screen.getByTestId("queued-strip-header"));
     expect(onEmptiedWithFocus).not.toHaveBeenCalled();
     setRows([]);
     expect(onEmptiedWithFocus).toHaveBeenCalledOnce();
+  });
+
+  it("gives focus to the row in the removed one's place after a row above it left", () => {
+    const { setRows } = renderWithProfile("claude", rows);
+    fireEvent.click(screen.getByText("Show 2 more"));
+    act(() => removes()[1]!.focus());
+    setRows(rows.slice(1));
+    setRows(rows.slice(2));
+    expect(document.activeElement).toBe(removes()[0]);
+  });
+
+  it("leaves focus where the user put it when the row leaves later", async () => {
+    const onEmptiedWithFocus = vi.fn();
+    const { setRows } = renderWithProfile("claude", rows.slice(0, 2), { onEmptiedWithFocus });
+    act(() => removes()[0]!.focus());
+    await act(async () => (document.activeElement as HTMLElement).blur());
+    setRows(rows.slice(1, 2));
+    setRows([]);
+    expect(document.activeElement).toBe(document.body);
+    expect(onEmptiedWithFocus).not.toHaveBeenCalled();
   });
 
   it("bounds expanded Clear when a full Daemon queue has a local backlog", () => {
