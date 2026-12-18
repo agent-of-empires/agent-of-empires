@@ -8,7 +8,7 @@ import { Chevron } from "./diff/DiffFileRows";
 import { FileContextMenu, type PathMenuState } from "./diff/FileContextMenu";
 import { Centered } from "./diff/viewerChrome";
 import { DeleteEntryConfirm } from "./files/DeleteEntryConfirm";
-import { isWithin, joinPath, parentOf, useFileTree, type TreeRow } from "./files/useFileTree";
+import { isWithin, joinPath, normalizePath, parentOf, useFileTree, type TreeRow } from "./files/useFileTree";
 import { useLongPress } from "./sidebar/useLongPress";
 
 interface Props {
@@ -18,6 +18,8 @@ interface Props {
   /** The file open in the main area, highlighted in the tree. */
   selectedPath?: string | null;
   onOpenFile: (path: string) => void;
+  /** Asked before moving or deleting `path`, e.g. to discard unsaved edits; false keeps it. */
+  onBeforeChange?: (path: string) => boolean;
   onEntryMoved?: (from: string, to: string) => void;
   onEntryDeleted?: (path: string) => void;
 }
@@ -46,17 +48,21 @@ function ProjectTree({
   readOnly,
   selectedPath,
   onOpenFile,
+  onBeforeChange = () => true,
   onEntryMoved,
   onEntryDeleted,
 }: Props & { sessionId: string }) {
   const { settings } = useWebSettings();
   const canEdit = settings.fileEditing && !readOnly;
-  const { root, rows, loaded, setOpen, load, refresh } = useFileTree(sessionId);
+  const { root, rows, loaded, status, setOpen, load, refresh, relocate } = useFileTree(sessionId);
   const [filter, setFilter] = useState("");
   const [menu, setMenu] = useState<PathMenuState | null>(null);
   const closeMenu = useCallback(() => setMenu(null), []);
-  const [editing, setEditing] = useState<Editing | null>(null);
-  const [deleting, setDeleting] = useState<TreeRow | null>(null);
+  const [editingState, setEditing] = useState<Editing | null>(null);
+  const [deletingState, setDeleting] = useState<TreeRow | null>(null);
+  // A pending name entry or delete confirmation ends when editing stops being allowed.
+  const editing = canEdit ? editingState : null;
+  const deleting = canEdit ? deletingState : null;
   const [dropTarget, setDropTarget] = useState<string | null>(null);
   const rowRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
@@ -81,9 +87,10 @@ function ProjectTree({
   };
 
   const move = async (from: string, to: string) => {
-    if (from === to) return;
+    if (!canEdit || from === to || !onBeforeChange(from)) return;
     const result = await moveSessionEntry(sessionId, from, to);
     if (!result.ok) return fail(`move ${from}`, result.error);
+    relocate(from, to);
     load(parentOf(from));
     load(parentOf(to));
     onEntryMoved?.(from, to);
@@ -92,8 +99,8 @@ function ProjectTree({
   const commit = async (value: string) => {
     const edit = editing;
     setEditing(null);
-    const name = value.trim();
-    if (!edit || !name) return;
+    const name = normalizePath(value.trim());
+    if (!edit || !name || !canEdit) return;
     if (edit.kind === "rename") {
       // A name containing "/" is a path from the project root, so renaming can also move.
       return move(edit.path, name.includes("/") ? name : joinPath(parentOf(edit.path), name));
@@ -101,14 +108,16 @@ function ProjectTree({
     const path = joinPath(edit.parent, name);
     const result = await createSessionEntry(sessionId, path, edit.kind);
     if (!result.ok) return fail(`create ${path}`, result.error);
-    load(edit.parent);
+    load(parentOf(path));
     if (edit.kind === "file") onOpenFile(path);
   };
 
   const remove = async (row: TreeRow) => {
     setDeleting(null);
+    if (!canEdit || !onBeforeChange(row.path)) return;
     const result = await deleteSessionEntry(sessionId, row.path);
     if (!result.ok) return fail(`delete ${row.path}`, result.error);
+    relocate(row.path, null);
     load(parentOf(row.path));
     onEntryDeleted?.(row.path);
   };
@@ -250,6 +259,27 @@ function ProjectTree({
     );
   };
 
+  /** Loading, a failed listing with Retry, or the entry cap, for an open folder. */
+  const folderNote = (path: string, depth: number) => {
+    const state = status(path);
+    if (!state) return null;
+    return (
+      <div className={`${ROW} ${state === "error" ? "text-status-error-text" : "text-text-dim"}`} style={indent(depth)}>
+        <span className="w-3 shrink-0" />
+        {state === "loading" && "Loading..."}
+        {state === "truncated" && "Showing the first 5,000 entries"}
+        {state === "error" && (
+          <>
+            <span>Could not load this folder</span>
+            <button type="button" onClick={() => load(path)} className={BUTTON_GHOST_SM}>
+              Retry
+            </button>
+          </>
+        )}
+      </div>
+    );
+  };
+
   const body = () => {
     if (root === "loading") return <Centered className="h-full text-text-secondary">Loading files...</Centered>;
     if (root === "error") {
@@ -277,8 +307,10 @@ function ProjectTree({
           <div key={row.path}>
             {renderRow(row, i)}
             {row.kind === "dir" && row.expanded && newEntryRow(row.path, row.depth + 1)}
+            {row.kind === "dir" && row.expanded && folderNote(row.path, row.depth + 1)}
           </div>
         ))}
+        {!query && status("") === "truncated" && folderNote("", 0)}
       </>
     );
   };
