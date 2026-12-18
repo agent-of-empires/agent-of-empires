@@ -963,7 +963,11 @@ pub async fn trash_session(
                 crate::session::trash::undo_raced_relocation(&instance, &relocation)
             {
                 tracing::warn!(target: "session.trash", session = %worker_id, %reason, "could not move superseded trash relocation back");
-                committed?;
+                if let Err(error) = committed {
+                    let (holding, original) = (&relocation.new_project_path, &relocation.pre_trash_project_path);
+                    tracing::warn!(target: "session.trash", session = %worker_id, %holding, ?original, "trash commit failed with the worktree stranded at the holding path");
+                    return Err(error);
+                }
                 let message = crate::session::claim::recover_failed_undo(store, &instance, &relocation, observed, &reason);
                 return Err(LifecycleTargetError::WorktreeRecoveryPending(message).into());
             }
