@@ -94,7 +94,7 @@ async fn serve(router: Router) -> (HttpClient, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = crate::daemon::DaemonEndpoint::new(
         format!("http://{}", listener.local_addr().unwrap()),
-        None,
+        Some("retained-test".into()),
         crate::daemon::Source::Env,
     );
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -820,7 +820,7 @@ async fn malformed_retained_events_preserve_valid_output_and_report_incompletene
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = crate::daemon::DaemonEndpoint::new(
         format!("http://{}", listener.local_addr().unwrap()),
-        None,
+        Some("retained-test".into()),
         crate::daemon::Source::Env,
     );
     let router = axum::Router::new()

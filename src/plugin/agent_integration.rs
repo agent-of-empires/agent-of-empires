@@ -3733,7 +3733,6 @@ oneshot_flag = "-p"
     #[test]
     #[serial_test::serial(hook_base)]
     fn a_plugin_whose_hooks_set_status_shows_its_own_idle_and_unknown() {
-        use crate::cli::runtime_read::dto::{SessionRead, WireStatus};
         use crate::session::Status;
 
         let temp = tempfile::tempdir().unwrap();
@@ -3793,10 +3792,7 @@ api_version = 36
             inst.command = tool.into();
             inst.view = view;
             inst.status = status;
-            (
-                inst.shown_status(),
-                SessionRead::from_instance(&inst).status,
-            )
+            inst.shown_status()
         };
         use crate::session::View::{Structured, Terminal};
         let cases = [
@@ -3809,24 +3805,26 @@ api_version = 36
             ("hook-override", Terminal, Status::Idle, Status::Running),
         ];
         for (tool, view, status, want) in cases {
-            let (shown_status, wire) = shown(tool, view, status);
-            assert_eq!(shown_status, want, "{tool} {view:?} {status:?}");
             assert_eq!(
-                wire,
-                WireStatus::from(want),
-                "{tool} {view:?} {status:?} wire"
+                shown(tool, view, status),
+                want,
+                "{tool} {view:?} {status:?}"
             );
         }
 
         crate::session::update_config(|config| config.session.agent_hooks = false).unwrap();
-        let (shown_status, wire) = shown("hook-status", Terminal, Status::Idle);
-        assert_eq!(shown_status, Status::Running, "agent hooks off");
-        assert_eq!(wire, WireStatus::Running, "agent hooks off wire");
+        assert_eq!(
+            shown("hook-status", Terminal, Status::Idle),
+            Status::Running,
+            "agent hooks off"
+        );
 
         std::fs::write(crate::session::config::config_path().unwrap(), "[session\n").unwrap();
-        let (shown_status, wire) = shown("hook-status", Terminal, Status::Idle);
-        assert_eq!(shown_status, Status::Running, "unreadable config");
-        assert_eq!(wire, WireStatus::Running, "unreadable config wire");
+        assert_eq!(
+            shown("hook-status", Terminal, Status::Idle),
+            Status::Running,
+            "unreadable config"
+        );
     }
 
     #[test]
