@@ -2495,7 +2495,11 @@ pub async fn start_session(
             Some(Json(request.start))
         }
         Ok(None) => None,
-        Err(rejection) => return rejection.into_response(),
+        Err(rejection) => {
+            // Lifecycle admission takes precedence over JSON rejection.
+            return prepare_agent_session(state, id, Err(rejection), AgentPreparation::Start, None)
+                .await;
+        }
     };
     let asleep_generation = crate::server::api::find_instance(&state, &id)
         .await
