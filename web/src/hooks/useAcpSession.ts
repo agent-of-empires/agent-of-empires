@@ -1232,7 +1232,7 @@ export function useAcpSession(
         ) {
           // Back in the queue, so no row is labelled: the strip says why.
           if (result.kind !== "worker_not_ready" && result.message)
-            dispatch({ kind: "error", message: result.message });
+            dispatchQueueAction(sid, { kind: "error", message: result.message });
           showServerQueued(sid, prompt.id, prompt.text, prompt.attachments);
         }
       });

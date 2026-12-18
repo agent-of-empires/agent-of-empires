@@ -568,11 +568,45 @@ describe("draft persistence", () => {
     expect((await mountSession("sess-send")).textarea().value).toBe("");
   });
 
+  // A send clears the stored draft; a refusal puts the text back (AcpRuntime loads the field), which must save again.
+  it("saves a sent draft the Daemon refuses at once", async () => {
+    const composerFieldRef: { current: ComposerField | null } = { current: null };
+    const { textarea, getByLabelText, unmount } = mount({ sessionId: "sess-refused", composerFieldRef });
+    await act(async () => {
+      vi.advanceTimersByTime(50);
+    });
+    fireEvent.change(textarea(), { target: { value: "hello" } });
+    advance(250);
+    act(() => {
+      fireEvent.click(getByLabelText("Send message"));
+    });
+    await act(async () => {
+      composerFieldRef.current!.load("hello");
+      vi.advanceTimersByTime(50);
+    });
+    expect(textarea().value).toBe("hello");
+    unmount();
+    expect(stored("sess-refused")).toBe("hello");
+  });
+
   it("flushes a pending write on unmount", async () => {
     const { textarea, unmount } = await mountSession("sess-a");
     fireEvent.change(textarea(), { target: { value: "typed then switched" } });
     unmount();
     expect(stored("sess-a")).toBe("typed then switched");
+  });
+
+  // An empty composer used to save "" on leave, which removes the key, so another tab's draft was lost.
+  it.each([
+    ["the page is hidden", false],
+    ["the composer unmounts", true],
+  ])("keeps another tab's saved draft when %s with nothing typed here", async (_label, unmountIt) => {
+    const { unmount } = await mountSession("sess-other-tab");
+    advance(250);
+    window.localStorage.setItem("acp:draft:sess-other-tab", "theirs");
+    if (unmountIt) unmount();
+    else fireEvent(window, new Event("pagehide"));
+    expect(stored("sess-other-tab")).toBe("theirs");
   });
 
   it("restores the original draft after leaving a recalled edit during Clear", async () => {
