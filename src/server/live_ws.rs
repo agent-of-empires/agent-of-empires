@@ -1267,15 +1267,16 @@ async fn handle_live_ws_inner(
     #[cfg(unix)]
     let osc52 = if observer_wanted && vt.is_none() {
         let name = tmux_name.clone();
-        tokio::task::spawn_blocking(move || crate::tmux::vt::Osc52Channel::acquire(&name))
-            .await
-            .ok()
-            .flatten()
-            .filter(|observer| {
-                route
-                    .as_ref()
-                    .is_none_or(|route| observer.target() == route.pane.identity.pane_id)
-            })
+        let observer_route = route.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::tmux::vt::Osc52Channel::acquire(
+                &name,
+                observer_route.as_ref().map(|route| &route.pane),
+            )
+        })
+        .await
+        .ok()
+        .flatten()
     } else {
         None
     };
@@ -1502,17 +1503,16 @@ async fn handle_live_ws_inner(
             ) {
                 last_observer_try = Instant::now();
                 let name = capture_tmux.clone();
+                let observer_route = capture_route.clone();
                 capture_osc52 = tokio::task::spawn_blocking(move || {
-                    crate::tmux::vt::Osc52Channel::acquire(&name)
+                    crate::tmux::vt::Osc52Channel::acquire(
+                        &name,
+                        observer_route.as_ref().map(|route| &route.pane),
+                    )
                 })
                 .await
                 .ok()
-                .flatten()
-                .filter(|observer| {
-                    capture_route
-                        .as_ref()
-                        .is_none_or(|route| observer.target() == route.pane.identity.pane_id)
-                });
+                .flatten();
                 if let Some(ch) = capture_osc52.as_ref() {
                     osc52_seen = ch.clipboard_sequence();
                     output_rx = Some(ch.subscribe_output());
@@ -1610,7 +1610,6 @@ async fn handle_live_ws_inner(
                                 .is_some_and(|ch| ch.target() != probe.pane0)
                         {
                             let old = capture_osc52.take();
-                            let route = capture_route.clone();
                             let name = capture_tmux.clone();
                             capture_osc52 = tokio::task::spawn_blocking(move || {
                                 if let Some(old) = old {
@@ -1618,11 +1617,7 @@ async fn handle_live_ws_inner(
                                         &crate::tmux::TmuxCommandDeadline::new(),
                                     );
                                 }
-                                crate::tmux::vt::Osc52Channel::acquire(&name).filter(|observer| {
-                                    route.as_ref().is_none_or(|route| {
-                                        observer.target() == route.pane.identity.pane_id
-                                    })
-                                })
+                                crate::tmux::vt::Osc52Channel::acquire(&name, None)
                             })
                             .await
                             .ok()

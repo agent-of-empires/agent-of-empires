@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 
 use crate::tmux::osc8::GridLinks;
-use crate::tmux::session::OwnerClaim;
+use crate::tmux::session::{OwnerClaim, VtPipeScope};
 use crate::tmux::PaneCursor;
 
 /// Largest base64 payload an OSC 52 sequence may carry before the scanner
@@ -2725,8 +2725,14 @@ impl VtChannel {
         // The grid needs the pipe, so it replaces any existing pipe-pane. Release closes
         // it only when the recorded pid matches, so the replaced pipe is not restored.
         // The observer can poll instead, so it refuses to arm over one.
-        let armed = session
-            .arm_vt_pipe_if_owner_with_deadline(&owner, &target, "-O", &pipe_cmd, false, deadline);
+        let armed = session.arm_vt_pipe_if_owner_with_deadline(
+            &owner,
+            &target,
+            "-O",
+            &pipe_cmd,
+            VtPipeScope::Grid,
+            deadline,
+        );
         if !armed {
             tracing::warn!(%target, "vt: tmux pipe-pane failed; falling back to capture");
             stop_and_wake_reader(&stop, &sock_path);
@@ -3437,6 +3443,7 @@ impl Drop for VtChannel {
 /// when the pane writes and once more when the observer dies.
 pub(crate) struct Osc52Channel {
     name: String,
+    receipt: Option<crate::session::LegacyToolObservation>,
     /// Fencing token for this exact pipe generation.
     owner_id: String,
     target: String,
@@ -3459,17 +3466,31 @@ impl Osc52Channel {
     /// Arm a read-only observer. `pipe-pane` is exclusive, so this uses the
     /// same cross-process owner lease as a VT grid and only runs when the grid
     /// transport is disabled for the displayed terminal pane.
-    pub(crate) fn acquire(name: &str) -> Option<Arc<Self>> {
+    pub(crate) fn acquire(
+        name: &str,
+        receipt: Option<&crate::session::LegacyToolObservation>,
+    ) -> Option<Arc<Self>> {
         let deadline = crate::tmux::TmuxCommandDeadline::new();
-        Self::acquire_with_deadline(name, &deadline)
+        Self::acquire_for_pane(name, receipt, &deadline)
     }
 
     pub(crate) fn acquire_with_deadline(
         name: &str,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Option<Arc<Self>> {
+        Self::acquire_for_pane(name, None, deadline)
+    }
+
+    fn acquire_for_pane(
+        name: &str,
+        receipt: Option<&crate::session::LegacyToolObservation>,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Option<Arc<Self>> {
+        let matches = |channel: &Self| {
+            receipt.is_none_or(|receipt| channel.receipt.as_ref() == Some(receipt))
+        };
         if let Some(channel) = lookup_osc52(name).filter(|channel| channel.is_alive()) {
-            return Some(channel);
+            return matches(&channel).then_some(channel);
         }
         let arm_lock = OSC52_ARM_LOCKS
             .lock()
@@ -3480,9 +3501,9 @@ impl Osc52Channel {
         let result = {
             let _armed = arm_lock.lock().unwrap();
             if let Some(channel) = lookup_osc52(name).filter(|channel| channel.is_alive()) {
-                Some(channel)
+                matches(&channel).then_some(channel)
             } else {
-                Self::arm(name, deadline).map(|channel| {
+                Self::arm(name, receipt, deadline).map(|channel| {
                     let channel = Arc::new(channel);
                     OSC52_REGISTRY
                         .lock()
@@ -3500,11 +3521,18 @@ impl Osc52Channel {
         result
     }
 
-    fn arm(name: &str, deadline: &crate::tmux::TmuxCommandDeadline) -> Option<Self> {
+    fn arm(
+        name: &str,
+        receipt: Option<&crate::session::LegacyToolObservation>,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Option<Self> {
         if !tmux_supports_pipe_pane_io(deadline) {
             return None;
         }
-        let target = super::utils::first_pane_id_with_deadline(name, deadline)?;
+        let target = match receipt {
+            Some(receipt) => receipt.identity.pane_id.clone(),
+            None => super::utils::first_pane_id_with_deadline(name, deadline)?,
+        };
         let session = crate::tmux::Session::from_name(name);
         let owner = new_pipe_owner_id();
         if session.claim_vt_owner_with_deadline(
@@ -3558,8 +3586,9 @@ impl Osc52Channel {
             sh_quote(&exe.to_string_lossy()),
             sh_quote(&sock_path.to_string_lossy())
         );
+        let scope = receipt.map_or(VtPipeScope::Unpiped, VtPipeScope::Bound);
         let armed = session
-            .arm_vt_pipe_if_owner_with_deadline(&owner, &target, "-O", &pipe_cmd, true, deadline);
+            .arm_vt_pipe_if_owner_with_deadline(&owner, &target, "-O", &pipe_cmd, scope, deadline);
         if !armed {
             stop.store(true, Ordering::Relaxed);
             session.release_vt_pipe_owner_with_deadline(&owner, &target, deadline);
@@ -3582,6 +3611,7 @@ impl Osc52Channel {
         }
         Some(Self {
             name: name.to_string(),
+            receipt: receipt.cloned(),
             owner_id: owner,
             target,
             clipboard,
@@ -4875,6 +4905,68 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn osc52_arm_follows_the_bound_pane_but_refuses_a_respawn() -> anyhow::Result<()> {
+        if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let guard = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_osc52_bound");
+        let session = crate::tmux::Session::from_name(guard.name());
+        session.create("/tmp", Some("exec cat"), "default")?;
+        let original = crate::tmux::test_helpers::only_pane_id(guard.name());
+        let receipt = session.observe_input_pane(&original)?;
+        let other = crate::tmux::test_helpers::split_pane(guard.name(), "exec cat");
+        let window = format!("={}:7", guard.name());
+        let tmux = |args: &[&str]| -> anyhow::Result<String> {
+            let out = crate::tmux::tmux_command().args(args).output()?;
+            anyhow::ensure!(out.status.success(), "{args:?}: {:?}", out.stderr);
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        };
+        tmux(&["break-pane", "-d", "-s", &original, "-t", &window])?;
+        let deadline = crate::tmux::TmuxCommandDeadline::new();
+        let owner = "bound-osc52-test";
+        assert_eq!(
+            session.claim_vt_owner_with_deadline(
+                owner,
+                crate::tmux::session::VT_OWNER_TTL,
+                &deadline,
+            ),
+            OwnerClaim::Claimed,
+        );
+        let arm = || {
+            session.arm_vt_pipe_if_owner_with_deadline(
+                owner,
+                &original,
+                "-O",
+                "cat >/dev/null",
+                VtPipeScope::Bound(&receipt),
+                &deadline,
+            )
+        };
+        assert!(arm(), "moving a pane must not change its receipt");
+        assert_eq!(
+            tmux(&["display-message", "-p", "-t", &original, "#{pane_pipe}"])?,
+            "1"
+        );
+        assert_eq!(
+            tmux(&["display-message", "-p", "-t", &other, "#{pane_pipe}"])?,
+            "0"
+        );
+        tmux(&["pipe-pane", "-t", &original])?;
+        tmux(&["respawn-pane", "-k", "-t", &original, "exec cat"])?;
+        assert!(
+            !arm(),
+            "a replacement with the same pane ID must not be observed"
+        );
+        assert_eq!(
+            tmux(&["display-message", "-p", "-t", &original, "#{pane_pipe}"])?,
+            "0"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn osc52_shutdown_closes_only_its_own_live_pipe() {
         if !crate::tmux::test_helpers::tmux_available() {
             crate::test_require::skip_or_fail("tmux not available");
@@ -4931,7 +5023,7 @@ mod tests {
                 &pane,
                 "-O",
                 "cat >/dev/null",
-                true,
+                VtPipeScope::Unpiped,
                 &deadline,
             ));
             assert_ne!(show("#{@aoe_vt_pipe_pid}"), "", "{name}: pid recorded");

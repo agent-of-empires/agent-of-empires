@@ -67,6 +67,12 @@ impl PaneEnvMutation {
 const SIZE_OWNER_OPT: &str = "@aoe_size_owner";
 const SIZE_OWNER_HB_OPT: &str = "@aoe_size_owner_hb";
 
+pub(crate) enum VtPipeScope<'a> {
+    Grid,
+    Unpiped,
+    Bound(&'a crate::session::LegacyToolObservation),
+}
+
 enum SizeRestore<'a> {
     None,
     Current,
@@ -2914,22 +2920,31 @@ impl Session {
         pane_id: &str,
         flags: &str,
         pipe_command: &str,
-        require_unpiped: bool,
+        scope: VtPipeScope<'_>,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> bool {
         let owner_format = Self::tmux_format_literal(owner_id);
         let owner_condition = format!("#{{==:#{{{VT_OWNER_OPT}}},{owner_format}}}");
-        // `pane_pipe` resolves against the target, so the guard targets the
-        // pane. A user's own pipe-pane must not be replaced.
-        let (condition, if_target) = if require_unpiped {
-            (
-                format!("#{{&&:{owner_condition},#{{==:#{{pane_pipe}},0}}}}"),
-                pane_id.to_string(),
-            )
-        } else {
-            (owner_condition, format!("={}:", self.name))
+        let unpiped = || format!("#{{&&:{owner_condition},#{{==:#{{pane_pipe}},0}}}}");
+        let (condition, if_target, target) = match scope {
+            VtPipeScope::Grid => (
+                owner_condition,
+                format!("={}:", self.name),
+                pane_id.to_owned(),
+            ),
+            VtPipeScope::Unpiped => (unpiped(), pane_id.to_owned(), pane_id.to_owned()),
+            VtPipeScope::Bound(receipt) => {
+                let Ok((target, scope)) = Self::input_scope(receipt) else {
+                    return false;
+                };
+                (
+                    format!("#{{&&:{},{scope}}}", unpiped()),
+                    target.clone(),
+                    target,
+                )
+            }
         };
-        let target = Self::tmux_command_string_literal(pane_id);
+        let target = Self::tmux_command_string_literal(&target);
         let session_target = Self::tmux_command_string_literal(&format!("={}:", self.name));
         let pipe_command = Self::tmux_command_string_literal(pipe_command);
         let owner_command = Self::tmux_command_string_literal(owner_id);
