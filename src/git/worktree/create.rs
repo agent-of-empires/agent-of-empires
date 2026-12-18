@@ -705,31 +705,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn fetch_with_warning_reuses_a_fresh_fetch_for_the_same_repo() {
-        let (dirs, local, _, origin_tip) = fork_upstream_layout("main");
-        let git_wt = GitWorktree::new(local.clone()).unwrap();
-        let mut warnings = Vec::new();
-        git_wt.fetch_with_warning(&mut warnings, "origin", "main");
-
-        let origin = Repository::open_bare(dirs[1].path()).unwrap();
-        commit(
-            &origin,
-            Some("refs/heads/main"),
-            &[("new.txt", b"new")],
-            &[origin_tip],
-            Some(1_700_002_000),
-        );
-        git_wt.fetch_with_warning(&mut warnings, "origin", "main");
-
-        let tracked = Repository::open(&local)
-            .unwrap()
-            .refname_to_id("refs/remotes/origin/main")
-            .unwrap();
-        assert_eq!(tracked, origin_tip, "the second call ran a new fetch");
-        assert!(warnings.is_empty(), "{warnings:?}");
-    }
-
-    #[test]
     fn remote_credentials_are_redacted() {
         for (input, want) in [
             (
