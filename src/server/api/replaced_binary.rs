@@ -31,12 +31,9 @@ pub(crate) struct ReplacedBinary {
 impl Default for ReplacedBinary {
     /// Ids start from the clock, so a report id of an earlier Daemon never matches a new one.
     fn default() -> Self {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| since.as_millis() as u64);
         Self {
             held: None,
-            last_id: now,
+            last_id: crate::util::now_ms(),
             restarting: false,
             restart_failure: None,
         }
@@ -57,7 +54,7 @@ struct HeldReport {
 }
 
 /// Tells a rebuild at the reported path from the binary that was reported.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct FileIdentity {
     dev: u64,
     ino: u64,
@@ -377,12 +374,7 @@ mod tests {
                     build_version: "new-build".into(),
                     exe: exe.clone(),
                 },
-                file: runnable_file_now(exe).unwrap_or(FileIdentity {
-                    dev: 0,
-                    ino: 0,
-                    size: 0,
-                    mtime: (0, 0),
-                }),
+                file: runnable_file_now(exe).unwrap_or_default(),
             }),
             restarting,
             restart_failure: Some(STALE.into()),
@@ -402,10 +394,6 @@ mod tests {
         let other = file_with_mode(bins.path(), "aoe-other", 0o755);
         let no_exec = file_with_mode(bins.path(), "aoe-no-exec", 0o644);
         let current = crate::migrations::current_schema_version();
-        let before = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
         let state = crate::server::test_support::build_test_app_state_with_policy(
             Vec::new(),
             vec!["localhost".into()],
@@ -449,29 +437,15 @@ mod tests {
         }
         assert_eq!(about().await.1["replaced_binary"], Value::Null);
 
-        let mut ids = Vec::new();
-        for (exe, rebuilt) in [
-            (&good, false),
-            (&good, false),
-            (&other, false),
-            (&other, true),
-        ] {
-            if rebuilt {
-                rebuild(exe);
-            }
-            let (status, _) = post(local, None, newer(exe)).await;
-            assert_eq!(status, StatusCode::NO_CONTENT);
-            ids.push(about().await.1["replaced_binary"]["report_id"].as_u64());
-        }
-        let first = ids[0].unwrap();
-        assert!(first > before, "ids start from the clock");
-        assert_eq!(ids, [first, first, first + 1, first + 2].map(Some));
+        let (status, _) = post(local, None, newer(&other)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let first = about().await.1["replaced_binary"]["report_id"].as_u64();
         state.replaced_binary.lock().unwrap().restart_failure = Some(STALE.into());
         post(local, None, newer(&good)).await;
         assert_eq!(
             about().await.1["replaced_binary"],
             json!({
-                "report_id": first + 3,
+                "report_id": first.unwrap() + 1,
                 "exe": good,
                 "app_version": "9.9.9",
                 "build_version": "new-build",
@@ -483,6 +457,42 @@ mod tests {
                 "restart_failure": null,
             })
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn report_ids_start_from_the_clock_and_change_only_for_another_binary_or_file() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let bins = tempfile::tempdir().unwrap();
+        let good = file_with_mode(bins.path(), "aoe-new", 0o755);
+        let other = file_with_mode(bins.path(), "aoe-other", 0o755);
+        let before = crate::util::now_ms();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let local = Principal::LocalPeer { uid: 0 };
+        let mut ids = Vec::new();
+        for (exe, rebuilt) in [
+            (&good, false),
+            (&good, false),
+            (&other, false),
+            (&other, true),
+        ] {
+            if rebuilt {
+                rebuild(exe);
+            }
+            let report = ReplacedBinaryReport {
+                schema_version: u32::MAX,
+                app_version: "9.9.9".into(),
+                build_version: "new-build".into(),
+                exe: exe.clone(),
+            };
+            let response =
+                report_replaced_binary(Some(Extension(local)), State(state.clone()), Json(report));
+            assert_eq!(response.await.status(), StatusCode::NO_CONTENT);
+            ids.push(lock(&state).held.as_ref().map(|held| held.id));
+        }
+        let first = ids[0].unwrap();
+        assert!(first > before, "ids start from the clock");
+        assert_eq!(ids, [first, first, first + 1, first + 2].map(Some));
     }
 
     #[tokio::test]
