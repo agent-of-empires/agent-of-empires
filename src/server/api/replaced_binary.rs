@@ -319,16 +319,31 @@ mod tests {
     }
 
     #[test]
-    fn restart_command_runs_serve_restart_without_the_daemon_instance_env() {
-        let command = crate::cli::serve::restart_command(Path::new("/opt/aoe-new"));
-        assert_eq!(command.get_program(), "/opt/aoe-new");
-        assert_eq!(
-            command.get_args().collect::<Vec<_>>(),
-            ["serve", "--restart"]
-        );
+    fn restart_command_runs_serve_restart_with_null_stdio_and_without_the_daemon_instance_env() {
+        let bins = tempfile::tempdir().unwrap();
+        let out = bins.path().join("out");
+        let exe = bins.path().join("aoe-new");
+        std::fs::write(
+            &exe,
+            format!(
+                "#!/bin/sh\n\
+                 if [ /dev/fd/1 -ef /dev/null ] && [ /dev/fd/2 -ef /dev/null ]; then s=null; else s=open; fi\n\
+                 echo \"$s $*\" > '{}'\n",
+                out.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut command = crate::cli::serve::restart_command(&exe);
         assert!(command
             .get_envs()
             .any(|(key, value)| key == "AOE_SERVE_INSTANCE_ID" && value.is_none()));
+        assert!(command.status().unwrap().success());
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap(),
+            "null serve --restart\n"
+        );
     }
 
     #[tokio::test]
