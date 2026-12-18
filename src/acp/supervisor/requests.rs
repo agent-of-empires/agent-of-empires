@@ -158,7 +158,15 @@ impl<S: BroadcastSink> Supervisor<S> {
             }
         }
         let mode_id = execution.startup_mode(acp_mode_id, yolo_mode);
-        apply_mode(client, session_id, mode_id, "conversation reset").await;
+        let required = execution.startup_mode_is_initial(acp_mode_id, yolo_mode);
+        if let Err(e) =
+            apply_mode(client, session_id, mode_id, "conversation reset", required).await
+        {
+            if let Err(stop) = self.shutdown(session_id).await {
+                warn!(target: "acp.supervisor", session = %session_id, "stop after refused initial_mode failed: {stop}");
+            }
+            return Err(e.into());
+        }
         Ok(())
     }
 

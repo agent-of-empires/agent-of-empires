@@ -69,6 +69,14 @@ impl Execution {
             .or(self.initial_mode.as_deref())
     }
 
+    /// True when [`Self::startup_mode`] falls through to `initial_mode`: admission trusted it, so
+    /// a failure to apply it must not leave the session in the adapter's own mode.
+    pub(crate) fn startup_mode_is_initial(&self, explicit: Option<&str>, yolo_mode: bool) -> bool {
+        self.initial_mode.is_some()
+            && explicit.is_none()
+            && !(yolo_mode && self.yolo_mode_id.is_some())
+    }
+
     /// True when `text` matches any clear-conversation alias, tolerating surrounding whitespace
     /// and a trailing argument cluster.
     pub fn is_clear_command(&self, text: &str) -> bool {
@@ -869,6 +877,11 @@ mod tests {
         ] {
             assert_eq!(exec.startup_mode(explicit, yolo), want);
         }
+        // Only the `initial_mode` arm is one admission relied on.
+        assert!(execution.startup_mode_is_initial(None, false));
+        assert!(!execution.startup_mode_is_initial(None, true));
+        assert!(!execution.startup_mode_is_initial(Some("x"), false));
+        assert!(!bare.startup_mode_is_initial(None, false));
     }
 
     #[test]

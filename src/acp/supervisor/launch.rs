@@ -512,6 +512,8 @@ impl<S: BroadcastSink> Supervisor<S> {
             .map(str::to_owned);
         let sets_mode =
             req.acp_mode_id.is_some() || req.yolo_mode || execution.initial_mode.is_some();
+        let mode_required =
+            execution.startup_mode_is_initial(req.acp_mode_id.as_deref(), req.yolo_mode);
         let pinned = super::Classified {
             agent: req.agent.clone(),
             execution,
@@ -537,7 +539,20 @@ impl<S: BroadcastSink> Supervisor<S> {
                 "{session_id}#mode"
             ))
             .await;
-            apply_mode(&client, session_id, spawn_mode.as_deref(), "spawn").await;
+            if let Err(e) = apply_mode(
+                &client,
+                session_id,
+                spawn_mode.as_deref(),
+                "spawn",
+                mode_required,
+            )
+            .await
+            {
+                if let Err(stop) = self.shutdown(session_id).await {
+                    warn!(target: "acp.supervisor", session = %session_id, "stop after refused initial_mode failed: {stop}");
+                }
+                return Err(e.into());
+            }
         }
         Ok(())
     }
@@ -1333,14 +1348,17 @@ pub(super) fn proxy_degraded_notice(display_name: &str) -> Event {
     }
 }
 
+/// A failure is only logged unless `required`, which a plugin's `initial_mode` is: admission
+/// trusted it, so the session must not run in a mode it did not account for.
 pub(super) async fn apply_mode(
     client: &AcpClient,
     session_id: &str,
     mode_id: Option<&str>,
     after: &str,
-) {
+    required: bool,
+) -> Result<(), AcpError> {
     let Some(mode_id) = mode_id else {
-        return;
+        return Ok(());
     };
     if let Err(e) = client.set_mode(mode_id).await {
         warn!(
@@ -1348,7 +1366,11 @@ pub(super) async fn apply_mode(
             session = %session_id,
             "set_mode({mode_id}) after {after} failed: {e}"
         );
+        if required {
+            return Err(e);
+        }
     }
+    Ok(())
 }
 
 /// Publish what a launch rejection means for the session; false for any other error.
