@@ -17,12 +17,13 @@ import type { SessionResponse } from "../lib/types";
  * empty the ids therefore come from one complete `state=all` snapshot: two scoped reads could straddle a
  * restore and miss the session in both. A failed read skips the sweep. The locally known ids are added after
  * that read, so a session created meanwhile is not swept. A failed first session list settles as loaded with no
- * sessions, so `error` holds the sweep back.
+ * sessions, so `error` holds the sweep back. So does `incomplete`: the list may omit sessions the Daemon couldn't read.
  */
 export function useOrphanSweep(
   sessions: SessionResponse[],
   sessionsLoaded: boolean,
   error: boolean,
+  incomplete: boolean,
   trashedCount: number,
 ) {
   const swept = useRef(false);
@@ -32,14 +33,14 @@ export function useOrphanSweep(
   }, [sessions]);
   useEffect(() => {
     /* eslint-disable react-you-might-not-need-an-effect/no-event-handler -- one-shot when the first list settles */
-    if (swept.current || !sessionsLoaded || error) return;
+    if (swept.current || !sessionsLoaded || error || incomplete) return;
     swept.current = true;
     const hasTrash = trashedCount > 0;
     void (async () => {
       const inventory: string[] = [];
       if (hasTrash) {
         const all = await fetchAllSessions();
-        if (!all) return;
+        if (!all || all.incomplete) return;
         inventory.push(...all.sessions.map((s) => s.id));
       }
       const ids = new Set([...latest.current.map((s) => s.id), ...inventory]);
@@ -51,5 +52,5 @@ export function useOrphanSweep(
       sweepOrphanAcpState(ids);
     })();
     /* eslint-enable react-you-might-not-need-an-effect/no-event-handler */
-  }, [sessionsLoaded, error, sessions, trashedCount]);
+  }, [sessionsLoaded, error, incomplete, sessions, trashedCount]);
 }
