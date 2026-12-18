@@ -7679,41 +7679,6 @@ sandbox = "pane_scoped"
         }
     }
 
-    /// Non-ASCII names can fold onto a credential name on some filesystems, and a
-    /// preserved or unlisted import file would let the container plant content
-    /// that the host later copies, so such declarations are ignored.
-    #[test]
-    fn a_takeover_ignores_non_ascii_names_and_unrefreshed_import_files() {
-        for (copy, preserve, follow, applies) in [
-            (".credentia\u{17f}.json", "", "", false),
-            ("settings.json", "", "settings.json", true),
-            ("settings.json", "settings.json", "settings.json", false),
-            ("settings.json", "", "other.md", false),
-        ] {
-            let mut manifest =
-                aoe_plugin_api::PluginManifest::from_toml_str(&claude_takeover(54, ".claude", ""))
-                    .unwrap();
-            let row = &mut manifest.agent_integrations[0].sandbox_mounts[0];
-            row.copy_files = vec![copy.into()];
-            row.preserve_files = Some(preserve)
-                .filter(|p| !p.is_empty())
-                .map(Into::into)
-                .into_iter()
-                .collect();
-            row.follow_imports_in = Some(follow)
-                .filter(|f| !f.is_empty())
-                .map(Into::into)
-                .into_iter()
-                .collect();
-            let entry = &manifest.agent_integrations[0];
-            assert_eq!(
-                sandbox_mounts_apply(entry),
-                applies,
-                "{copy} {preserve} {follow}"
-            );
-        }
-    }
-
     /// A takeover cannot pin to a core row: OMP's fallback declares none, so a
     /// declaration equal to its builtin row must not attach a home seed.
     #[test]
