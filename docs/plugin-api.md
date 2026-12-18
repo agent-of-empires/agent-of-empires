@@ -313,22 +313,26 @@ target = "extensions/session-id.js"
 
 ### Sandbox config mounts (API 54)
 
-`[[agent_integrations.sandbox_mounts]]` declares the agent config directories a sandbox seeds into its store. It requires `api_version >= 54`, a nonblank `command` and a host implementing it. Rows are honoured only when a reserved-namespace plugin takes over a bundled tool, and each row's `host_dir` and `container_dir` must equal a row of the bundled fallback. Omitting the table, or declaring it empty, inherits the fallback rows; a non-empty array replaces them. Credentials are not declarable: when any row lists a credential or home seed file name (such as `.credentials.json` or `.claude.json`, compared without regard to case) in `copy_files`, `copy_dirs` or `preserve_files`, the whole declaration is ignored and the fallback rows apply. The same holds when any row is not pinned to a fallback row or has a non-plain path.
+`[[agent_integrations.sandbox_mounts]]` declares the agent config directories a sandbox seeds into its store. It requires `api_version >= 54`, a nonblank `command` and a host implementing it. Rows are honoured only when a reserved-namespace plugin takes over a bundled tool, and each row's `host_dir` and `container_dir` must equal a row of the bundled fallback. Omitting the table, or declaring it empty, inherits the fallback rows; a non-empty array replaces them. Credentials are not declarable: when any row lists a credential or home seed file name (such as `.credentials.json` or `.claude.json`, compared without regard to case) in `copy_files`, `copy_dirs` or `preserve_files`, the whole declaration is ignored and the fallback rows apply. The same holds when any row is not pinned to a fallback row. A path that is absolute, non-ASCII or has a `.` or `..` segment is a manifest error, not a fallback.
 
 ```toml
+[agent_integrations.launch.container_env]
+CLAUDE_CONFIG_DIR = "/root/.claude"
+
 [[agent_integrations.sandbox_mounts]]
-host_dir = ".example"
-container_dir = ".example"
-config_dir_env_var = "EXAMPLE_CONFIG_DIR"
-copy_files = ["settings.json"]
+host_dir = ".claude"
+container_dir = ".claude"
+config_dir_env_var = "CLAUDE_CONFIG_DIR"
+copy_files = ["settings.json", "CLAUDE.md"]
 preserve_files = ["settings.json"]
+follow_imports_in = ["CLAUDE.md"]
 native_state = ["projects/*/memory.md"]
 home_seed_files = [{ name = ".claude.json", seed = "claude_onboarding" }]
 ```
 
 - `host_dir` is relative to the home directory and `container_dir` to `/root`; the latter is the row's unique key. Every path is relative, has no `.` or `..` segment, and is at most 256 bytes. At most 4 rows, and at most 32 entries per list.
 - `config_dir_env_var` is a `launch.container_env` key whose value is `/root/<container_dir>`.
-- `copy_files` refresh from the host each launch. `copy_dirs` seed only while individually absent in the store. `preserve_files` is a subset of `copy_files` that is not overwritten once present. `native_state` holds guarded globs relative to the mount, where `*` is the only wildcard. `host_process_markers` and `follow_imports_in` (files whose imports are followed, such as `CLAUDE.md`) are plain names. Each `follow_imports_in` file must be in `copy_files` and not in `preserve_files`, so the host refreshes it and the container cannot persist content there. Every directory and name in a row is ASCII, so no name can fold onto a credential file on a case-folding filesystem. `retains_native_resume = true` on any row keeps native resume for the agent.
+- `copy_files` refresh from the host each launch. `copy_dirs` seed only while individually absent in the store. `preserve_files` is a subset of `copy_files` that is not overwritten once present. `native_state` holds guarded globs relative to the mount, where `*` is the only wildcard. `host_process_markers` and `follow_imports_in` (files whose imports are followed, such as `CLAUDE.md`) are plain names. A `copy_files` entry must not equal or sit under a `copy_dirs` entry. Each `follow_imports_in` file must be in `copy_files` and not in `preserve_files`, so the host refreshes it and the container cannot persist content there. Every directory and name in a row is ASCII, so no name can fold onto a credential file on a case-folding filesystem. `retains_native_resume = true` on any row keeps native resume for the agent.
 - `home_seed_files` names a host-owned seed, `claude_onboarding` (`.claude.json`) or `github_credential_gitconfig` (`.sandbox-gitconfig`). `name` must be that seed's file name; the plugin never supplies content.
 
 Current limits of a takeover's rows, which core does not yet apply:
