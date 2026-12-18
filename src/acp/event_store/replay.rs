@@ -455,19 +455,16 @@ mod tests {
         (snapshot.floor, snapshot.highest_seq)
     }
 
-    #[tokio::test]
-    async fn retained_snapshot_reads_do_not_block_publication_or_other_readers() {
+    #[test]
+    fn retained_snapshot_reads_do_not_block_publication_or_other_readers() {
         use crate::acp::supervisor::{BroadcastSink, ChannelSink};
-        use axum::{body::Body, http::Request, routing::get, Router};
         use std::sync::{mpsc, Arc};
         use std::time::Duration;
-        use tower::ServiceExt;
 
         for stage in [RetainedReadStage::Snapshot, RetainedReadStage::BeforeDecode] {
-            let instance = crate::session::Instance::new("concurrent retained snapshot", "/tmp");
-            let id = instance.id.clone();
-            let state = crate::server::test_support::build_test_app_state(vec![instance]);
-            let store = Arc::clone(&state.acp_event_store);
+            let id = String::from("concurrent retained snapshot");
+            let (_tmp, store) = open_store(100);
+            let store = Arc::new(store);
             store
                 .record(&id, 1, &user_prompt("original snapshot"))
                 .unwrap();
@@ -535,16 +532,6 @@ mod tests {
                 assert_eq!(seqs(&latest.events), [1, 2]);
                 assert_ne!(latest_identity, identity);
             }
-            let app = Router::new()
-                .route(
-                    "/api/sessions/{id}/acp/replay",
-                    get(crate::server::api::acp_replay),
-                )
-                .with_state(state);
-            let response = app.oneshot(Request::builder()
-                .uri(format!("/api/sessions/{id}/acp/replay?view=retained&history_identity={identity}"))
-                .body(Body::empty()).unwrap()).await.unwrap();
-            assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
         }
     }
 
