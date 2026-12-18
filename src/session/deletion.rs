@@ -199,6 +199,7 @@ pub(crate) struct CommittedPurge<S: SessionStore> {
 fn record_kept_workspace(session_id: &str, workspace_dir: &Path) -> Result<PathBuf> {
     use crate::session::storage::{atomic_write_verified, sync_parent_directory};
 
+    crate::session::validate_instance_id(session_id)?;
     let dir = crate::session::get_app_dir()?.join("kept-workspaces");
     std::fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
     sync_parent_directory(&dir)?;
