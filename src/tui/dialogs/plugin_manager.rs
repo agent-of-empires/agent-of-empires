@@ -22,7 +22,7 @@ use crate::plugin::install::{
 };
 use crate::plugin::update_check::UpdateStatus;
 use crate::tui::components::hint_buttons::ListMouse;
-use crate::tui::components::text::{wrapped_line_count, wrapped_line_count_with};
+use crate::tui::components::text::wrapped_line_count;
 use crate::tui::styles::Theme;
 
 /// An open update review popup. Every update shows its changelog; `consent` is
@@ -344,6 +344,45 @@ fn read_log_tail(path: &Path, max_lines: usize) -> Vec<String> {
         .take(max_lines)
         .rev()
         .map(str::to_string)
+        .collect()
+}
+
+/// Split `line` into rows of at most `width` columns, keeping every character
+/// and each span's style. A wide glyph moves whole to the next row.
+fn split_line_by_width(line: Line<'_>, width: u16) -> Vec<Line<'_>> {
+    use unicode_width::UnicodeWidthChar;
+    let width = usize::from(width);
+    let mut rows: Vec<Vec<Span>> = vec![Vec::new()];
+    let mut used = 0;
+    for span in line.spans {
+        let mut piece = String::new();
+        for c in span.content.chars() {
+            let w = c.width().unwrap_or(0);
+            if used > 0 && used + w > width {
+                if !piece.is_empty() {
+                    let text = std::mem::take(&mut piece);
+                    rows.last_mut()
+                        .unwrap()
+                        .push(Span::styled(text, span.style));
+                }
+                rows.push(Vec::new());
+                used = 0;
+            }
+            piece.push(c);
+            used += w;
+        }
+        if !piece.is_empty() {
+            rows.last_mut()
+                .unwrap()
+                .push(Span::styled(piece, span.style));
+        }
+    }
+    rows.into_iter()
+        .map(|spans| Line {
+            spans,
+            style: line.style,
+            alignment: line.alignment,
+        })
         .collect()
 }
 
@@ -1999,15 +2038,14 @@ impl PluginManagerDialog {
             .border_style(Style::default().fg(theme.accent))
             .padding(Padding::horizontal(1));
         let text_width = block.inner(Rect { width, ..area }).width.max(1);
-        // The body keeps its spaces: trimming one at a wrap point would change
-        // a quoted value the user is approving.
-        let body_wrap = Wrap { trim: false };
-        let body_rows = u16::try_from(
-            body.iter()
-                .map(|line| wrapped_line_count_with(line, text_width, body_wrap))
-                .sum::<usize>(),
-        )
-        .unwrap_or(u16::MAX);
+        // ratatui's word wrap drops spaces at a row boundary even with
+        // `trim: false`, which would change a quoted value the user is
+        // approving. Pre-wrap by column so every character is drawn.
+        let body: Vec<Line> = body
+            .into_iter()
+            .flat_map(|line| split_line_by_width(line, text_width))
+            .collect();
+        let body_rows = u16::try_from(body.len()).unwrap_or(u16::MAX);
         // The footer is pinned in full but never starves the body.
         let footer_rows =
             wrapped_rows_total(&footer, text_width).min((area.height.saturating_sub(2) / 2).max(1));
@@ -2041,9 +2079,7 @@ impl PluginManagerDialog {
                 height: body_height,
                 ..inner
             };
-            let body = Paragraph::new(body)
-                .wrap(body_wrap)
-                .scroll((self.popup_scroll.get(), 0));
+            let body = Paragraph::new(body).scroll((self.popup_scroll.get(), 0));
             f.render_widget(body, body_area);
         }
         if footer_rows > 0 {
@@ -2328,12 +2364,25 @@ mod popup_scroll_tests {
 
     #[test]
     #[serial_test::serial]
-    fn popup_body_keeps_spaces_that_wrap_onto_the_next_row() {
-        // 66 + 4 spaces + word overflow the 68-column body: the second row
-        // keeps a leading space, which `trim: true` would drop.
-        let value = line(&format!("{}    yyyy", "x".repeat(66)));
-        let buffer = draw_scrolled_to_end(vec![value], line(""));
-        find(&buffer, "\u{2502}  yyyy");
+    fn popup_body_keeps_every_space_across_row_boundaries() {
+        // Body text is 68 columns wide: x66 + 4 spaces + word, and a run of
+        // spaces that fills a whole row.
+        for value in [
+            format!("{}    yyyy", "x".repeat(66)),
+            format!("{}{}yy", "x".repeat(67), " ".repeat(70)),
+        ] {
+            let buffer = draw_scrolled_to_end(vec![line(&value)], line(""));
+            let area = buffer.area;
+            // Drop the border and padding columns and the border rows.
+            let drawn: String = (1..area.height.saturating_sub(1))
+                .flat_map(|y| (2..area.width - 2).map(move |x| (x, y)))
+                .map(|(x, y)| buffer[(x, y)].symbol())
+                .collect();
+            assert!(
+                drawn.contains(&value),
+                "{drawn:?} lost spaces from {value:?}"
+            );
+        }
     }
 }
 
