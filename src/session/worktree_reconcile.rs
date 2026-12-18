@@ -225,6 +225,7 @@ pub(crate) fn reconcile_and_persist_locked(
                 return Ok(WorktreePathResolution::Current);
             }
             inst.project_path = found.to_string_lossy().into_owned();
+            inst.pre_trash_project_path = None;
             tracing::info!(
                 target: "session.worktree",
                 session = %inst.id,
