@@ -185,14 +185,12 @@ pub(crate) fn recover_failed_undo(
             Ok(false) => {
                 UndoRecovery::Unchanged("the row changed since the race, so it was not repointed")
             }
-            Err(error)
-                if error.is::<crate::session::SessionCommitApplied>() && !repointed.get() =>
-            {
-                UndoRecovery::Unchanged("the row changed since the race, so it was not repointed")
+            Err(error) if repointed.get() => {
+                tracing::warn!(target: "session.trash", session = %instance.id, %error, "failed trash undo: row repointed but the store reported an error");
+                UndoRecovery::CommitUnconfirmed
             }
             Err(error) if error.is::<crate::session::SessionCommitApplied>() => {
-                tracing::warn!(target: "session.trash", session = %instance.id, %error, "failed trash undo: row repointed but publication failed");
-                UndoRecovery::CommitUnconfirmed
+                UndoRecovery::Unchanged("the row changed since the race, so it was not repointed")
             }
             Err(error) => {
                 tracing::warn!(target: "session.trash", session = %instance.id, %error, "failed trash undo: row update failed");
