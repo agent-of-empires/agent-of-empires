@@ -134,6 +134,7 @@ pub fn open(db_path: &Path, schema: &Schema) -> Result<Connection> {
     let attachments = schema.attachments_table();
     let pending_attachments = schema.pending_attachments_table();
     let rate_limit_budgets = schema.rate_limit_budgets_table();
+    // The primary key already supplies the ordered (session_id, seq) index.
     conn.execute_batch(&format!(
         "CREATE TABLE IF NOT EXISTS {events} (
             session_id   TEXT    NOT NULL,
@@ -143,8 +144,7 @@ pub fn open(db_path: &Path, schema: &Schema) -> Result<Connection> {
             discriminant TEXT,
             PRIMARY KEY (session_id, seq)
         );
-        CREATE INDEX IF NOT EXISTS idx_{events}_session_seq
-            ON {events}(session_id, seq);
+        DROP INDEX IF EXISTS idx_{events}_session_seq;
         CREATE INDEX IF NOT EXISTS idx_{events}_session_created_at
             ON {events}(session_id, created_at);
         CREATE TABLE IF NOT EXISTS {attachments} (
@@ -926,6 +926,54 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "{}", path.display());
         }
+    }
+
+    #[test]
+    fn reopening_releases_redundant_index_pages_and_keeps_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("e.db");
+        let schema = Schema::new("demo").unwrap();
+        let used_pages = |conn: &Connection| {
+            conn.query_row(
+                "SELECT page_count - freelist_count FROM pragma_page_count, pragma_freelist_count",
+                [],
+                |row| row.get::<_, u64>(0),
+            )
+            .unwrap()
+        };
+        let mut conn = open(&db, &schema).unwrap();
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_demo_events_session_seq ON demo_events(session_id, seq);",
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        for seq in 1..=1024 {
+            insert_event(&tx, &schema, "retained", seq, "\"ThinkingStarted\"", 1).unwrap();
+        }
+        tx.commit().unwrap();
+        let original_pages = used_pages(&conn);
+        drop(conn);
+
+        let conn = open(&db, &schema).unwrap();
+        assert!(used_pages(&conn) < original_pages);
+        assert_eq!(
+            scan(
+                &conn,
+                &schema,
+                "retained",
+                SeqBound::After(1022),
+                Order::Asc,
+                None,
+            ),
+            vec![
+                (1023, "\"ThinkingStarted\"".into()),
+                (1024, "\"ThinkingStarted\"".into()),
+            ]
+        );
+        assert_eq!(
+            insert_event(&conn, &schema, "retained", 1024, "\"Stopped\"", 1).unwrap(),
+            0
+        );
     }
 
     #[test]
