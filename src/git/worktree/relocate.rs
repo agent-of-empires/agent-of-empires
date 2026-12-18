@@ -505,7 +505,8 @@ fn relative_pointer_problem(to: &Path) -> Option<String> {
     let e = GitWorktree::convert_git_file_to_relative(to).err()?;
     Some(format!(
         "could not restore the relative .git pointer ({e}); \
-         run `{}` from the main repository",
+         run `{} --relative-paths` from the main repository (Git 2.48 or later; \
+         older Git repairs it only as an absolute path)",
         repair_command(to)
     ))
 }

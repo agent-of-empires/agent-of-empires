@@ -347,8 +347,21 @@ impl GitWorktree {
         let worktree_canonical = worktree_path.canonicalize()?;
         let gitdir_canonical = absolute_path.canonicalize()?;
         if let Some(relative) = Self::diff_paths(&gitdir_canonical, &worktree_canonical) {
-            std::fs::write(&git_file, format!("gitdir: {}\n", relative.display()))?;
+            Self::write_pointer(
+                worktree_path,
+                format!("gitdir: {}\n", relative.display()).as_bytes(),
+            )?;
         }
+        Ok(())
+    }
+
+    /// Replaces the checkout's `.git` pointer. An exclusive, uniquely named temp file renamed into
+    /// place keeps `.git` whole if the write fails, and never touches a file already in the checkout.
+    fn write_pointer(worktree_path: &Path, pointer: &[u8]) -> Result<()> {
+        let mut tmp = tempfile::NamedTempFile::new_in(worktree_path)?;
+        std::io::Write::write_all(&mut tmp, pointer)?;
+        tmp.persist(worktree_path.join(".git"))
+            .map_err(|e| e.error)?;
         Ok(())
     }
 
@@ -374,11 +387,7 @@ impl GitWorktree {
         if pointer == original {
             return Ok(None);
         }
-        // An exclusive, uniquely named temp file renamed into place keeps `.git`
-        // whole if the write fails, and never touches a file already in the checkout.
-        let mut tmp = tempfile::NamedTempFile::new_in(worktree_path)?;
-        std::io::Write::write_all(&mut tmp, &pointer)?;
-        tmp.persist(&git_file).map_err(|e| e.error)?;
+        Self::write_pointer(worktree_path, &pointer)?;
         Ok(Some(original))
     }
 
@@ -627,6 +636,24 @@ mod tests {
             !foreign(&resolved),
             "symlinked .git redirected: {resolved:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_relative_rewrite_leaves_the_pointer_as_it_was() {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::geteuid().is_root() {
+            return; // root writes into a read-only directory
+        }
+        let linked = linked_bare_layout();
+        let wt = linked.path().join("main");
+        let before = std::fs::read(wt.join(".git")).unwrap();
+        assert!(before.starts_with(b"gitdir: /"), "{before:?}");
+        std::fs::set_permissions(&wt, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let result = GitWorktree::convert_git_file_to_relative(&wt);
+        std::fs::set_permissions(&wt, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(wt.join(".git")).unwrap(), before);
     }
 
     #[test]
