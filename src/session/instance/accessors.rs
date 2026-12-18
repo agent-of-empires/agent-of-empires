@@ -1005,6 +1005,17 @@ impl Instance {
         self.sandbox_info.as_ref().is_some_and(|s| s.enabled)
     }
 
+    /// Whether launch marks the folder trusted: always in a sandbox, and on the
+    /// host while the profile's `pre_trust_agent_folders` is on.
+    pub(crate) fn pre_trust_in_effect(&self) -> bool {
+        self.is_sandboxed()
+            || crate::session::config::profile_config::resolve_config_or_warn(
+                &self.effective_profile(),
+            )
+            .session
+            .pre_trust_agent_folders
+    }
+
     /// The repo this session groups under: the worktree's main repo when
     /// present (so all branches of a repo group together), else the project
     /// path. Shared by sidebar project grouping and new-session prefill so
