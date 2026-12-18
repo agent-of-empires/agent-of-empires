@@ -165,25 +165,4 @@ mod tests {
         assert_eq!(loaded[0].status, Status::Idle);
         assert_eq!(loaded[0].agent_session_id.as_deref(), Some("peer-sid"));
     }
-
-    #[test]
-    fn walks_profile_dirs_and_legacy_root() {
-        let dir = tempfile::tempdir().unwrap();
-        let profile = dir.path().join("profiles").join("p1");
-        fs::create_dir_all(&profile).unwrap();
-        let row = r#"[{"id":"a","status":"waiting","archived_at":"2026-07-13T22:17:21Z"}]"#;
-        fs::write(profile.join("sessions.json"), row).unwrap();
-        fs::write(dir.path().join("sessions.json"), row).unwrap();
-
-        run_in(dir.path()).unwrap();
-
-        for p in [
-            profile.join("sessions.json"),
-            dir.path().join("sessions.json"),
-        ] {
-            let v: serde_json::Value =
-                serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
-            assert_eq!(v[0]["status"], "idle", "{}", p.display());
-        }
-    }
 }

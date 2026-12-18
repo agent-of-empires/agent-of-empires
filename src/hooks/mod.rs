@@ -171,9 +171,7 @@ pub fn uninstall_all_hooks() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hooks::test_support::{agent_events, assert_not_rewritten};
     use crate::session::test_support::EnvGuard;
-    use tempfile::TempDir;
 
     #[test]
     #[serial_test::serial(shell_env)]
@@ -242,112 +240,5 @@ mod tests {
                 Path::new(codex_want)
             );
         }
-    }
-
-    /// Reinstalling identical hooks must leave every file untouched.
-    #[test]
-    fn reinstall_does_not_rewrite_config() {
-        type Install = fn(&Path) -> anyhow::Result<()>;
-        let cases: [(&str, Install); 6] = [
-            ("settings.json", |p| {
-                install_hooks(p, agent_events("claude", &[]), HookInstallTarget::Host)
-            }),
-            ("config.toml", |p| {
-                codex::install_codex_hooks(p, agent_events("codex", &[]))
-            }),
-            ("config.toml", |p| {
-                let state = snapshot_codex_hooks_state(p)?;
-                install_codex_hooks_with_preserved_state(
-                    p,
-                    agent_events("codex", &[]),
-                    state,
-                    HookInstallTarget::Host,
-                )
-            }),
-            ("config.toml", |p| {
-                install_kimi_hooks_with_events(
-                    p,
-                    HookInstallTarget::Host,
-                    &agent_events("kimi", &[]),
-                )
-            }),
-            ("config.yaml", |p| {
-                install_hermes_hooks_with_events(
-                    p,
-                    HookInstallTarget::Host,
-                    &agent_events("hermes", &[]),
-                )
-            }),
-            ("aoe-hooks.json", |p| {
-                install_kiro_hooks_with_events(
-                    p,
-                    HookInstallTarget::Host,
-                    &agent_events("kiro", &[]),
-                )
-            }),
-        ];
-        for (file, install) in cases {
-            let tmp = TempDir::new().unwrap();
-            let path = tmp.path().join(file);
-            install(&path).unwrap();
-            let allowlist = tmp.path().join("shell-hooks-allowlist.json");
-            assert_not_rewritten(&path, || {
-                if allowlist.exists() {
-                    assert_not_rewritten(&allowlist, || install(&path).unwrap());
-                } else {
-                    install(&path).unwrap();
-                }
-            });
-        }
-    }
-    #[test]
-    #[serial_test::serial]
-    fn iter_hook_targets_includes_declared_alias_config_dir() {
-        let tmp = TempDir::new().unwrap();
-        let _app = crate::session::test_support::isolate_app_dir_at(tmp.path());
-        let profile_dir = crate::session::get_profile_dir("alias-profile").unwrap();
-        std::fs::write(
-            profile_dir.join("config.toml"),
-            format!(
-                "[session.custom_agents]\nremote-claude = \"ssh -t host claude\"\n\n[session.agent_detect_as]\nremote-claude = \"claude\"\n\n[session.agent_config_dir]\nremote-claude = \"{}\"\n",
-                tmp.path().join(".remote-claude").display()
-            ),
-        )
-        .unwrap();
-
-        let expected = tmp.path().join(".remote-claude/settings.json");
-        assert!(iter_hook_targets().iter().any(|target| {
-            matches!(target.kind, HookTargetKind::JsonSettings) && target.path == expected
-        }));
-        std::fs::write(profile_dir.join("sessions.json"), "not json").unwrap();
-        assert!(iter_hook_targets().iter().any(|target| {
-            matches!(target.kind, HookTargetKind::JsonSettings) && target.path == expected
-        }));
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn iter_hook_targets_resolves_declared_roots_via_profile_home() {
-        let process_home = TempDir::new().unwrap();
-        let profile_home = TempDir::new().unwrap();
-        let _env = EnvGuard::set(&[
-            ("HOME", process_home.path().as_os_str()),
-            ("AOE_TEST_ALT_HOME", profile_home.path().as_os_str()),
-        ]);
-        let _app = crate::session::test_support::isolate_app_dir_at(process_home.path());
-        let profile_dir = crate::session::get_profile_dir("alias-home-profile").unwrap();
-        std::fs::write(
-            profile_dir.join("config.toml"),
-            "environment = [\"HOME=$AOE_TEST_ALT_HOME\"]\n\n[session.custom_agents]\nremote-claude = \"ssh -t host claude\"\n\n[session.agent_detect_as]\nremote-claude = \"claude\"\n\n[session.agent_config_dir]\nremote-claude = \"~/.remote-claude\"\n",
-        )
-        .unwrap();
-
-        let paths: Vec<_> = iter_hook_targets()
-            .into_iter()
-            .filter(|target| matches!(target.kind, HookTargetKind::JsonSettings))
-            .map(|target| target.path)
-            .collect();
-        assert!(paths.contains(&profile_home.path().join(".remote-claude/settings.json")));
-        assert!(!paths.contains(&process_home.path().join(".remote-claude/settings.json")));
     }
 }

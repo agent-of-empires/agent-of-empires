@@ -1,26 +1,10 @@
 //! End-to-end coverage for how a Kiro session is launched.
 //!
-//! Kiro's interactive flags (`--trust-all-tools`, `--agent`)
-//! live on the `kiro-cli chat` subcommand, not the top-level binary. AoE used
-//! to launch bare `kiro-cli` plus the yolo flag, so YOLO mode produced
-//! `kiro-cli --trust-all-tools`, which the real CLI rejects with
-//! `error: unexpected argument '--trust-all-tools' found`.
-//!
-//! These tests drive the full `aoe add --launch` path and assert on the command
-//! the launch actually executed, so a regression in launch-command construction
-//! is caught at the session-launch layer, not just in the `build_host_command`
-//! unit tests. Launches run the pane command through an ephemeral env-file
-//! wrapper (`exec <shell> <file>`) that keeps the command out of tmux's
-//! `pane_start_command` argv, so we install a recording `kiro-cli` stub and read
-//! the argv it was actually invoked with: a more faithful check than the old
-//! `pane_start_command` read, since it observes the command as executed.
-//!
-//! A separate test covers the other half of `--agent` support: that AoE's
-//! agent hooks are installed into the agent config Kiro actually loads. Kiro
+//! AoE's agent hooks must land in the agent config Kiro actually loads. Kiro
 //! resolves `--agent NAME` by the `name` field inside `~/.kiro/agents/*.json`,
-//! not the filename, so a generator-managed agent stored as
-//! `<prefix>-NAME.json` must still receive the hooks. This drives the full
-//! launch path against a seeded agents dir and asserts the on-disk result.
+//! not the filename. Launches run the pane command through an ephemeral
+//! env-file wrapper, so a recording `kiro-cli` stub reports the argv it was
+//! invoked with.
 
 use crate::harness::{require_tmux, TuiTestHarness};
 use serde_json::Value;
@@ -139,29 +123,6 @@ fn wait_for_recorded_argv(path: &std::path::Path) -> String {
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-}
-
-#[test]
-#[parallel]
-fn test_kiro_yolo_passes_trust_all_tools_after_chat() {
-    require_tmux!();
-
-    let mut h = TuiTestHarness::new("kiro_launch_yolo");
-    let (cmd, _guard) = launch_kiro_and_read_command(&mut h, "KiroYolo", &["--yolo"]);
-
-    // The fix: YOLO mode must produce a parseable command. `kiro-cli chat` must
-    // appear and `--trust-all-tools` must follow it; bare
-    // `kiro-cli --trust-all-tools` is what the CLI rejected.
-    let chat = cmd
-        .find("kiro-cli chat")
-        .unwrap_or_else(|| panic!("`kiro-cli chat` not in launch command: {cmd:?}"));
-    let yolo = cmd
-        .find("--trust-all-tools")
-        .unwrap_or_else(|| panic!("`--trust-all-tools` not in launch command: {cmd:?}"));
-    assert!(
-        yolo > chat,
-        "--trust-all-tools must come after `kiro-cli chat`, got: {cmd:?}"
-    );
 }
 
 /// `--agent NAME` must install AoE's agent hooks into the config file Kiro

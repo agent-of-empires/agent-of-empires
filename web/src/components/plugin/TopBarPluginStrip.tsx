@@ -4,12 +4,12 @@ import { useLocation } from "react-router-dom";
 import type { PluginPage, PluginUiEntry } from "../../lib/api";
 import { fitCount, naturalWidth } from "../../lib/overflowFit";
 import { chipEntries, entryKey } from "../../lib/pluginUi";
-import { headerPages, pluginPagePath } from "../../lib/pluginPages";
+import { headerPages, pageName, pluginPagePath } from "../../lib/pluginPages";
 import { usePluginPages, usePluginUiEntries } from "../../lib/pluginUiContext";
 import { requestNavigate } from "../../lib/sessionRoute";
 import { MENU, MENU_ITEM, MENU_PHONE } from "../../lib/surfaces";
 import { PluginIdentityIcon } from "../settings/PluginIdentityIcon";
-import { PluginPageButton } from "./PluginPageButtons";
+import { PageRowCount, PluginPageButton } from "./PluginPageButtons";
 import { EntryBadge } from "./PluginSlots";
 
 // Match the row's `gap-1.5` and the more chip's `w-8`.
@@ -49,7 +49,8 @@ export function TopBarPluginStrip({ floating, sidebarVisible }: { floating: bool
   // A phone's session drawer lists the pages, leaving its floating header to the badges.
   const allPages = headerPages(usePluginPages(), sidebarVisible);
   const pages = floating ? [] : allPages;
-  const entries = chipEntries(usePluginUiEntries(), "status-bar");
+  const uiEntries = usePluginUiEntries();
+  const entries = chipEntries(uiEntries, "status-bar");
   const items: Item[] = [
     ...pages.map((page) => ({ key: `page:${pluginPagePath(page)}`, page })),
     ...entries.map((entry) => ({ key: `badge:${entryKey(entry)}`, entry })),
@@ -155,6 +156,7 @@ export function TopBarPluginStrip({ floating, sidebarVisible }: { floating: bool
     <div
       ref={outerRef}
       data-testid="topbar-plugin-strip"
+      data-plugin-strip
       onFocus={(e) => {
         focusRef.current = e.target;
       }}
@@ -215,6 +217,7 @@ export function TopBarPluginStrip({ floating, sidebarVisible }: { floating: bool
                       data-strip-key={key}
                       type="button"
                       className={MENU_ITEM}
+                      aria-label={pageName(uiEntries, page)}
                       aria-current={pathname === pluginPagePath(page) ? "page" : undefined}
                       onClick={() => {
                         setOpen(false);
@@ -223,6 +226,7 @@ export function TopBarPluginStrip({ floating, sidebarVisible }: { floating: bool
                     >
                       <PluginIdentityIcon icon={page.icon} className="size-4 shrink-0" />
                       <span className="truncate">{page.title}</span>
+                      <PageRowCount page={page} />
                     </button>
                   ),
               )}

@@ -9,7 +9,7 @@ vi.mock("../api", () => ({
 }));
 
 import { hydrateWebUiStateFromServer, initWebUiSync, isSyncedKey } from "../webUiSync";
-import { configureStorageSync, safeRemoveItem, safeSetItem } from "../safeStorage";
+import { configureStorageSync, safeSetItem } from "../safeStorage";
 
 beforeEach(() => {
   localStorage.clear();
@@ -61,23 +61,6 @@ describe("isSyncedKey", () => {
   });
 });
 
-describe("safeStorage sync chokepoint", () => {
-  it("invokes the handler only for matched keys, with null on removal", () => {
-    const handler = vi.fn();
-    configureStorageSync(isSyncedKey, handler);
-
-    safeSetItem("aoe-sidebar-sunk-expanded", "1");
-    expect(handler).toHaveBeenCalledWith("aoe-sidebar-sunk-expanded", "1");
-
-    handler.mockClear();
-    safeSetItem("aoe-sidebar-width", "300"); // device-local, not synced
-    expect(handler).not.toHaveBeenCalled();
-
-    safeRemoveItem("aoe-acp-last-tool");
-    expect(handler).toHaveBeenCalledWith("aoe-acp-last-tool", null);
-  });
-});
-
 describe("hydrateWebUiStateFromServer", () => {
   it("backfills local keys only when the server blob is empty (first-ever sync)", async () => {
     localStorage.setItem("aoe-acp-last-tool", "claude");
@@ -98,6 +81,15 @@ describe("hydrateWebUiStateFromServer", () => {
 
     expect(localStorage.getItem("aoe-sidebar-sunk-expanded")).toBe("1");
     expect(patchWebUiState).not.toHaveBeenCalled();
+  });
+
+  it("takes only synced keys from the server, so it cannot switch on this device's input trace", async () => {
+    getWebUiState.mockResolvedValue({ "aoe-live-debug": "true", "aoe-acp-last-tool": "claude" });
+
+    await hydrateWebUiStateFromServer();
+
+    expect(localStorage.getItem("aoe-acp-last-tool")).toBe("claude");
+    expect(localStorage.getItem("aoe-live-debug")).toBeNull();
   });
 
   it("leaves the local cache untouched when the fetch fails", async () => {

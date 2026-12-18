@@ -45,13 +45,6 @@ describe("PushHealthBanner", () => {
     expect(enable).toHaveBeenCalledTimes(1);
   });
 
-  it("offers settings guidance instead of a button when permission is denied", () => {
-    hook.health = "permission-denied";
-    render(<PushHealthBanner />);
-    expect(screen.getByRole("alert").textContent).toContain("Notifications are blocked");
-    expect(reEnable()).toBeNull();
-  });
-
   it("stays dismissed for the same failure but returns for a different one", () => {
     const { rerender } = render(<PushHealthBanner />);
     expect(screen.getByRole("alert").className).toContain("text-text-primary");

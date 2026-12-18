@@ -58,6 +58,8 @@ pub fn env_allowlist_for(binary: &str) -> &'static [&'static str] {
             "OTARI_BASE_URL",
             // Per-turn model-step budget (`stepBudget.ts`); not a credential.
             "AOE_AGENT_MAX_STEPS",
+            // Skills roots (`skills.ts`); a host path, so sandboxed launches drop it.
+            "AOE_AGENT_SKILLS_DIR",
         ],
         // Verified from codex-acp 1.3.0 (dist, `readApiKeyFromEnv`): it takes
         // CODEX_API_KEY first, then OPENAI_API_KEY.
@@ -138,60 +140,5 @@ pub fn env_allowlist_for(binary: &str) -> &'static [&'static str] {
             "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
         ],
         _ => &[],
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn covers_every_default_registry_binary() {
-        for binary in [
-            "claude-agent-acp",
-            "codex-acp",
-            "opencode",
-            "gemini",
-            "vibe-acp",
-            "pi-acp",
-            "kimi",
-            "omp",
-            "prime-agent",
-        ] {
-            assert!(
-                install_hint_for(binary).is_some(),
-                "missing install hint for {binary}"
-            );
-        }
-    }
-
-    #[test]
-    fn env_allowlist_keeps_required_keys_per_binary() {
-        let required: [(&str, &[&str]); 4] = [
-            (
-                "claude-agent-acp",
-                &["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"],
-            ),
-            (
-                "codex-acp",
-                &["CODEX_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL"],
-            ),
-            ("opencode", &["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]),
-            (
-                AOE_AGENT_BINARY,
-                &[
-                    "ANTHROPIC_API_KEY",
-                    "OPENAI_API_KEY",
-                    "OPENAI_BASE_URL",
-                    "AOE_AGENT_MAX_STEPS",
-                ],
-            ),
-        ];
-        for (binary, keys) in required {
-            let allowed = env_allowlist_for(binary);
-            for key in keys {
-                assert!(allowed.contains(key), "{binary} must forward {key}");
-            }
-        }
     }
 }

@@ -318,6 +318,7 @@ impl PendingStructuredInput {
 pub(in crate::tui) struct ReadyNativeAttachment {
     pub id: String,
     pub tmux_name: String,
+    pub recovery: Option<crate::tui::session_feed::RecoveryPane>,
     pub lease: crate::tui::session_feed::NativeLease,
     /// What the caller asked to do with this pane once it was ready.
     pub intent: crate::tui::home::panes::PaneIntent,
@@ -595,6 +596,9 @@ pub struct HomeView {
     namespace_unknown_message: Option<String>,
     runtime_outcome_messages: Vec<String>,
     pub(super) structured_pending_approvals: HashMap<String, Vec<crate::daemon::PendingApproval>>,
+    /// Display-only child rows under a structured session's row, with the
+    /// session's total subagent count, by session id.
+    pub(super) structured_subagents: HashMap<String, (Vec<crate::daemon::SubagentSummary>, usize)>,
     pub(super) structured_approval_poller: super::approval_poller::StructuredApprovalPoller,
 
     // Daemon start reservations: the daemon runs the start and its canonical

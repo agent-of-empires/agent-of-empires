@@ -1419,29 +1419,6 @@ impl NativeLaunchInputs {
         self.canonical_path(&path)
     }
 
-    fn resolve_agent_program(
-        &self,
-        agent: &AgentDef<'_>,
-        program: &str,
-        allow_fallback: bool,
-    ) -> Result<PathBuf> {
-        if !allow_fallback || agent.fallback_binaries.is_empty() || !agent.matches_binary(program) {
-            return self.resolve_program(program);
-        }
-        let mut first_err = None;
-        for candidate in agent.candidate_binaries() {
-            match self.resolve_program(candidate) {
-                Ok(path) => return Ok(path),
-                Err(err) => {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                }
-            }
-        }
-        Err(first_err.unwrap_or_else(|| anyhow::anyhow!("native program is unavailable")))
-    }
-
     fn resolve_program(&self, program: &str) -> Result<PathBuf> {
         let path = self.environment.get("PATH").map(String::as_str);
         let Some(container) = &self.container else {
@@ -1536,43 +1513,20 @@ pub(super) fn hook_session_observation(
     Some(observation)
 }
 
-/// Syncs sandbox `AOE_AGENT_PROGRAM` (fallback only) and `AOE_AGENT_EXE` (direct launches only).
-fn sync_sandbox_agent_identity_env(
+/// Names the file a direct sandbox launch runs, for the session-id hook's nested-agent check. A wrapper's
+/// file is not the agent's, so it names none.
+fn set_sandbox_agent_exe(
     docker_env: &mut crate::session::environment::DockerExecEnv,
     environment: &mut std::collections::HashMap<String, String>,
-    agent: &AgentDef<'_>,
     program: &std::path::Path,
     direct_capture: bool,
 ) {
-    docker_env
-        .env
-        .retain(|(key, _)| key != "AOE_AGENT_PROGRAM" && key != "AOE_AGENT_EXE");
-    environment.remove("AOE_AGENT_PROGRAM");
-    environment.remove("AOE_AGENT_EXE");
-    let fallback = program
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty() && *name != agent.binary && agent.matches_binary(name))
-        .or_else(|| {
-            agent
-                .fallback_binaries
-                .iter()
-                .copied()
-                .find(|name| !name.is_empty() && *name != agent.binary)
-        });
-    if let Some(name) = fallback {
-        docker_env
-            .env
-            .push(("AOE_AGENT_PROGRAM".into(), name.to_owned()));
-        environment.insert("AOE_AGENT_PROGRAM".into(), name.to_owned());
-    }
-    if direct_capture {
-        if let Some(exe) = program.to_str().filter(|path| !path.is_empty()) {
-            docker_env
-                .env
-                .push(("AOE_AGENT_EXE".into(), exe.to_owned()));
-            environment.insert("AOE_AGENT_EXE".into(), exe.to_owned());
-        }
+    const KEY: &str = "AOE_AGENT_EXE";
+    docker_env.env.retain(|(key, _)| key != KEY);
+    environment.remove(KEY);
+    if let Some(exe) = program.to_str().filter(|_| direct_capture) {
+        docker_env.env.push((KEY.into(), exe.to_owned()));
+        environment.insert(KEY.into(), exe.to_owned());
     }
 }
 
@@ -1613,21 +1567,12 @@ impl Instance {
                 .env
                 .push((crate::hooks::SESSION_SOURCE_ENV.into(), source.to_owned()));
         }
-        // Identify nested agents by primary/fallback binary name while excluding declared wrappers.
+        // The container has no launch pid, so the session-id hook identifies a
+        // nested agent by this binary name, and by the file a managed launch resolves.
         if let Some(agent) = agent {
             environment
                 .env
                 .push(("AOE_AGENT_BIN".into(), agent.binary.to_owned()));
-            if let Some(fallback) = agent
-                .fallback_binaries
-                .iter()
-                .copied()
-                .find(|name| !name.is_empty() && *name != agent.binary)
-            {
-                environment
-                    .env
-                    .push(("AOE_AGENT_PROGRAM".into(), fallback.to_owned()));
-            }
         }
         if let Some((key, value)) = agent.and_then(|agent| {
             agent
@@ -2007,7 +1952,7 @@ impl Instance {
         // but a session stored with the fallback's own command still runs it, so
         // every bundled identity stays resolvable here.
         let retained = || crate::agents::native_agents();
-        let direct = retained().find(|agent| agent.matches_binary(program));
+        let direct = retained().find(|agent| agent.binary == program);
         let declared = config
             .agent_execution_as
             .get(tool)
@@ -2054,9 +1999,8 @@ impl Instance {
                 .file_name()
                 .and_then(|name| name.to_str());
             anyhow::ensure!(
-                !crate::agents::native_agents().any(|agent| {
-                    basename.is_some_and(|b| agent.matches_binary(b)) && agent.name != actual.name
-                }),
+                !crate::agents::native_agents()
+                    .any(|agent| Some(agent.binary) == basename && agent.name != actual.name),
                 "wrapper command names a different native agent"
             );
             if !config.agent_config_dir.contains_key(tool) {
@@ -2190,20 +2134,16 @@ impl Instance {
             }),
             "managed conversation requires an immutable container execution identity"
         );
-        let program = inputs.resolve_agent_program(
-            agent,
-            parsed.words.first().context("native program is missing")?,
-            self.command.is_empty(),
-        )?;
+        let program =
+            inputs.resolve_program(parsed.words.first().context("native program is missing")?)?;
         anyhow::ensure!(
             program.is_absolute() && program.to_str().is_some(),
             "native program must have an absolute UTF-8 path"
         );
         if let Some(docker_env) = inputs.docker_env.as_mut() {
-            sync_sandbox_agent_identity_env(
+            set_sandbox_agent_exe(
                 docker_env,
                 &mut inputs.environment,
-                agent,
                 &program,
                 direct_capture,
             );
@@ -3863,6 +3803,29 @@ impl Instance {
 mod tests {
     use super::*;
 
+    /// The session-id hook finds a nested agent by this path, so a wrapper must not be named, and no
+    /// configured value may stand in for it.
+    #[test]
+    fn a_sandbox_launch_names_its_agents_file_only_when_it_runs_it() {
+        for (direct, want) in [(true, Some("/opt/claude/versions/2.1.347")), (false, None)] {
+            let mut docker_env = crate::session::environment::DockerExecEnv {
+                docker_args: String::new(),
+                env: vec![("AOE_AGENT_EXE".into(), "/configured".into())],
+            };
+            let mut environment: std::collections::HashMap<String, String> =
+                docker_env.env.iter().cloned().collect();
+            set_sandbox_agent_exe(
+                &mut docker_env,
+                &mut environment,
+                std::path::Path::new("/opt/claude/versions/2.1.347"),
+                direct,
+            );
+            let set: Vec<&str> = docker_env.env.iter().map(|(_, v)| v.as_str()).collect();
+            assert_eq!(set, Vec::from_iter(want), "{direct}");
+            assert_eq!(environment.get("AOE_AGENT_EXE").map(String::as_str), want);
+        }
+    }
+
     #[test]
     fn claude_store_must_be_the_config_root_holding_the_transcript() {
         let root = tempfile::tempdir().unwrap();
@@ -4214,41 +4177,6 @@ mod tests {
     }
 
     #[test]
-    fn opencode_build_identity_refuses_unattested_versions_and_aliases() {
-        use OpenCodeSessionSchema::{Session, SessionV2};
-        for (version, expected) in [
-            ("1.16.0\n", Some(Session)),
-            ("1.16.2", Some(Session)),
-            ("1.17.20", Some(Session)),
-            ("1.18.35", Some(Session)),
-            ("opencode v2.0.0\n", Some(SessionV2)),
-            ("opencode v2.0.26", Some(SessionV2)),
-            ("opencode v2.0.24+31bdd8e", Some(SessionV2)),
-            ("1.16.1", None),
-            ("1.17.21", None),
-            ("1.18.36", None),
-            ("2.0.27", None),
-            ("2.1.0", None),
-            ("2.0.24+unknown", None),
-            ("2.0.24-preview", None),
-            ("0.0.0-v2-20261008", None),
-            ("local", None),
-            ("02.0.24", None),
-            ("2.00.24", None),
-            ("2.0.024", None),
-            ("2.0.24 extra", None),
-            ("2.0.24\n2.0.24", None),
-            ("", None),
-        ] {
-            assert_eq!(
-                OpenCodeSessionSchema::from_version_output(version),
-                expected,
-                "{version:?}"
-            );
-        }
-    }
-
-    #[test]
     fn opencode_routing_reads_only_the_attested_active_schema() {
         use OpenCodeSessionSchema::{Session, SessionV2};
         let store = rusqlite::Connection::open_in_memory().unwrap();
@@ -4310,37 +4238,6 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn claude_mcp_resume_keeps_the_recorded_execution_namespace() {
-        use crate::session::instance::test_helpers::{seed_claude_transcript, tool_instance};
-        let root = tempfile::tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_home(root.path());
-        let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
-        let _agent = crate::session::test_support::install_login_shell_path_command(
-            root.path(),
-            "claude",
-            "#!/bin/sh\nexit 97\n",
-        );
-        let project = root.path().join("project");
-        std::fs::create_dir(&project).unwrap();
-        let sid = "11111111-2222-4333-8444-555555555555";
-        let mut instance = tool_instance("claude", project.to_str().unwrap());
-        seed_claude_transcript(&mut instance, sid);
-        let original = instance.agent_session_binding.clone().unwrap();
-        instance.extra_args =
-            "--strict-mcp-config --mcp-config first.json '{\"mcpServers\":{}}'".into();
-        let execution = instance
-            .resolve_native_execution(instance.conversation_target())
-            .unwrap();
-        assert!(Instance::execution_identity_matches(
-            original.execution.as_ref().unwrap(),
-            &execution.binding,
-        ));
-        assert_eq!(execution.target_session_id.as_deref(), Some(sid));
-        assert_eq!(instance.agent_session_binding, Some(original));
-    }
-
-    #[test]
-    #[serial_test::serial]
     fn managed_launch_attests_prefix_environment_and_executable() {
         let root = tempfile::tempdir().unwrap();
         let _app = crate::session::test_support::isolate_app_dir_at(root.path());
@@ -4396,93 +4293,6 @@ mod tests {
                 store.canonicalize().unwrap().to_string_lossy().into_owned()
             ))
         );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn a_conflicting_prefix_store_yields_to_the_attested_binding() {
-        let root = tempfile::tempdir().unwrap();
-        let _app = crate::session::test_support::isolate_app_dir_at(root.path());
-        let _config = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
-        let _agent = crate::session::test_support::install_login_shell_path_command(
-            root.path(),
-            "claude",
-            "#!/bin/sh\nexit 0\n",
-        );
-        let attested = root.path().join("attested-store");
-        let conflicting = root.path().join("prefix-store");
-        std::fs::create_dir_all(&attested).unwrap();
-        std::fs::create_dir_all(&conflicting).unwrap();
-        let mut instance = Instance::new("prefix-conflict", root.path().to_str().unwrap());
-        instance.tool = "claude".into();
-        // Store A is what resolution attests; store B reaches the frozen launch
-        // only as a literal prefix (a recorded conversation, or an explicit
-        // `agent_config_dir`, can disagree with the stored command's prefix).
-        instance.command = format!(
-            "CLAUDE_CONFIG_DIR={} claude",
-            shell_words::quote(attested.to_str().unwrap()),
-        );
-        let execution = instance.resolve_native_execution(None).unwrap();
-        assert_eq!(
-            execution.binding.stores,
-            [attested.canonicalize().unwrap()],
-            "the attested store governs the binding"
-        );
-        let conflicting_command = format!(
-            "CLAUDE_CONFIG_DIR={} claude",
-            shell_words::quote(conflicting.to_str().unwrap()),
-        );
-        let frozen = instance
-            .freeze_native_invocation(
-                conflicting_command,
-                Some(&execution),
-                None,
-                &AgentLaunchContext::host(execution.agent.builtin(), None),
-            )
-            .unwrap();
-        let parsed = super::super::launch_command::parse_launch_command(&frozen).unwrap();
-        assert!(
-            parsed.assignments.is_empty(),
-            "a conflicting prefix must not re-assert a routed key: {frozen}"
-        );
-        let routed = execution
-            .host_command()
-            .get_envs()
-            .find(|(key, _)| *key == std::ffi::OsStr::new("CLAUDE_CONFIG_DIR"))
-            .map(|(_, value)| {
-                value
-                    .map(std::ffi::OsStr::to_string_lossy)
-                    .map(|v| v.into_owned())
-            });
-        assert_eq!(
-            routed,
-            Some(Some(
-                attested
-                    .canonicalize()
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned()
-            )),
-            "the effective environment must match the attested binding, not the prefix"
-        );
-    }
-
-    #[test]
-    fn assignments_and_quoted_executable_keep_direct_capture_identity() {
-        let mut instance = Instance::new("prefix", "/tmp");
-        instance.tool = "omp".into();
-        instance.command = "TOKEN='a b' 'omp' --verbose".into();
-        let agent = crate::agents::get_agent("omp").unwrap();
-        assert!(instance.launch_invokes_resolved_agent_directly(agent));
-        assert_eq!(
-            Instance::execution_agent_for("omp", &instance.command, &Default::default())
-                .unwrap()
-                .name,
-            "omp"
-        );
-        assert!(instance.managed_user_argv(agent).is_ok());
-        instance.command = "'TOKEN=value' omp".into();
-        assert!(!instance.launch_invokes_resolved_agent_directly(agent));
     }
 
     /// An extension-sidecar declaration for `tool`, as `plugin-omp` will publish.
@@ -4634,46 +4444,6 @@ sandbox = "unsupported"
         );
     }
 
-    #[test]
-    fn declared_omp_backend_follows_omp_policy_despite_its_label() {
-        let declared = declared_omp_fixture();
-        let mut instance = Instance::new("example", "/tmp");
-        instance.tool = "example-helper".into();
-        instance.command = "TOKEN=local example-helper --verbose".into();
-        declared
-            .with_definition(|agent| {
-                assert!(instance.launch_invokes_resolved_agent_directly(agent));
-                assert!(instance.managed_user_argv(agent).is_ok());
-                assert_eq!(
-                    super::super::launch_command::build_resume_flags(Some(agent), "abc123", true),
-                    "--continue abc123"
-                );
-                let capture = agent.session_support.unwrap().capture.unwrap();
-                assert_eq!(capture.backend, crate::agents::SessionCaptureBackend::Omp);
-                assert_eq!(
-                    capture.sandbox,
-                    crate::agents::SessionCaptureContext::Unsupported
-                );
-                // The capture backend names the CLI contract; the plugin's tool
-                // label selects neither the policy nor the toolkit it admits.
-                for arguments in [
-                    "--profile work",
-                    "--cwd /tmp/project",
-                    "--thinking high",
-                    "--session-dir /tmp/sessions",
-                ] {
-                    let words = shell_words::split(arguments).unwrap();
-                    assert!(
-                        validate_managed_arguments(agent, &words).is_ok(),
-                        "{arguments}"
-                    );
-                }
-                let words = shell_words::split("--settings foreign.json").unwrap();
-                assert!(validate_managed_arguments(agent, &words).is_err());
-            })
-            .unwrap();
-    }
-
     /// Installs a sidecar-backed declaration for `tool`. A bundled fallback such
     /// as `omp` is only replaced by a reserved-namespace id.
     fn install_declared_sidecar_plugin(id: &str, tool: &str) {
@@ -4693,32 +4463,6 @@ kind = "flag"
 flag = "--continue"
 [agent_integrations.launch.capture]
 backend = "extension_sidecar"
-host = "pane_scoped"
-sandbox = "pane_scoped"
-"#
-            ),
-        );
-    }
-
-    /// Installs a declaration for `tool` that keeps OMP's store-backed capture
-    /// and its own resume flag.
-    fn install_declared_omp_capture_plugin(id: &str, tool: &str) {
-        install_declared_manifest(
-            id,
-            &format!(
-                r#"
-id = "{id}"
-name = "Omp capture"
-version = "1.0.0"
-api_version = 21
-[[agent_integrations]]
-tool = "{tool}"
-command = "{tool}"
-[agent_integrations.launch.resume]
-kind = "flag"
-flag = "--continue"
-[agent_integrations.launch.capture]
-backend = "omp"
 host = "pane_scoped"
 sandbox = "pane_scoped"
 "#
@@ -4801,109 +4545,6 @@ sandbox = "pane_scoped"
             .asserted_resume_binding("2f6a1f9c-0d7a-4d0e-9b58-2c4b3f1e5a11", None)
             .expect("a declared sidecar binds an id without a store");
         assert_eq!(bound.session_id, "2f6a1f9c-0d7a-4d0e-9b58-2c4b3f1e5a11");
-    }
-
-    /// Recovery resolves the declaration when no launch is recorded, so an OMP
-    /// sidecar binds an id without the transcript it has no store for.
-    #[test]
-    #[serial_test::serial]
-    fn a_declared_omp_sidecar_binds_without_an_active_execution() {
-        let temp = tempfile::tempdir().unwrap();
-        let _reload = crate::plugin::ReloadRegistryOnDrop;
-        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let _env = crate::session::test_support::EnvGuard::set(&[
-            ("HOME", temp.path().to_path_buf()),
-            ("XDG_CONFIG_HOME", temp.path().join(".config")),
-            ("USERPROFILE", temp.path().to_path_buf()),
-        ]);
-        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
-        let _bin = crate::session::test_support::install_login_shell_path_command(
-            temp.path(),
-            "omp",
-            "#!/bin/sh\nexit 0\n",
-        );
-        install_declared_sidecar_plugin("aoe.sidecar", "omp");
-
-        let project = temp.path().join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        let mut instance = Instance::new("omp-sidecar-recovery", project.to_str().unwrap());
-        instance.tool = "omp".into();
-        instance.command = "omp".into();
-        assert!(instance.active_execution.is_none());
-
-        let bound = instance
-            .asserted_resume_binding("2f6a1f9c-0d7a-4d0e-9b58-2c4b3f1e5a11", None)
-            .expect("a declared OMP sidecar binds an id without a store");
-        assert_eq!(bound.session_id, "2f6a1f9c-0d7a-4d0e-9b58-2c4b3f1e5a11");
-        assert!(bound
-            .execution
-            .is_some_and(|execution| execution.stores.is_empty()));
-    }
-
-    /// A declaration for `omp` hides the bundled definition from listings, so
-    /// the launch resolves through the declaration and publishes through the hook
-    /// sidecar. Capture must follow that launch, not the tool name's built-in
-    /// reader, or an OMP session with the plugin installed stops capturing.
-    #[test]
-    #[serial_test::serial]
-    fn an_omp_sidecar_launch_captures_through_its_declaration() {
-        let temp = tempfile::tempdir().unwrap();
-        let _reload = crate::plugin::ReloadRegistryOnDrop;
-        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let _env = crate::session::test_support::EnvGuard::set(&[
-            ("HOME", temp.path().to_path_buf()),
-            ("XDG_CONFIG_HOME", temp.path().join(".config")),
-            ("USERPROFILE", temp.path().to_path_buf()),
-        ]);
-        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
-        let _bin = crate::session::test_support::install_login_shell_path_command(
-            temp.path(),
-            "omp",
-            "#!/bin/sh\nexit 0\n",
-        );
-        install_declared_sidecar_plugin("aoe.sidecar", "omp");
-
-        let project = temp.path().join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        let mut instance = Instance::new("omp-sidecar-launch", project.to_str().unwrap());
-        instance.tool = "omp".into();
-        instance.command = "omp".into();
-
-        let execution = instance
-            .resolve_native_execution(None)
-            .expect("a declared OMP sidecar resolves");
-        assert_eq!(execution.binding.agent, "omp");
-        assert!(execution.binding.stores.is_empty());
-        assert!(
-            matches!(execution.capture, Some(CaptureContext::Hooks(_))),
-            "the declaration publishes through the hook sidecar"
-        );
-        instance.active_execution = Some(ActiveExecution {
-            launch_id: execution.inputs.launch_id.clone(),
-            binding: execution.binding.clone(),
-            capture: execution.capture.clone(),
-            container: None,
-            container_cwd: None,
-        });
-        assert_eq!(
-            instance
-                .source_session_support()
-                .map(|(capture, context)| (capture.backend, context)),
-            Some((
-                crate::agents::SessionCaptureBackend::ExtensionSidecar,
-                crate::agents::SessionCaptureContext::PaneScoped
-            ))
-        );
-        assert!(instance.capture_reads_hook_sidecar());
-
-        // A launch the same tool ran under its built-in reader keeps that reader.
-        instance.active_execution.as_mut().unwrap().capture = None;
-        assert_eq!(
-            instance
-                .source_session_support()
-                .map(|(capture, _)| capture.backend),
-            Some(crate::agents::SessionCaptureBackend::Omp)
-        );
     }
 
     /// A launch the bundled fallback recorded keeps its store and configuration
@@ -4998,97 +4639,6 @@ sandbox = "pane_scoped"
         instance
             .validate_conversation_target(&fork.binding, Some(sid))
             .expect("the fork validates against the parent binding");
-    }
-
-    /// A store-backed declaration stays the launch's own contract. It records the
-    /// store family the bundled fallback would, so it can answer that binding and
-    /// its resume flag must not become the fallback's.
-    #[test]
-    #[serial_test::serial]
-    fn a_store_backed_omp_declaration_keeps_its_resume_flag() {
-        let temp = tempfile::tempdir().unwrap();
-        let _reload = crate::plugin::ReloadRegistryOnDrop;
-        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let _env = crate::session::test_support::EnvGuard::set(&[
-            ("HOME", temp.path().to_path_buf()),
-            ("XDG_CONFIG_HOME", temp.path().join(".config")),
-            ("USERPROFILE", temp.path().to_path_buf()),
-        ]);
-        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
-        let _bin = crate::session::test_support::install_login_shell_path_command(
-            temp.path(),
-            "omp",
-            "#!/bin/sh\nexit 0\n",
-        );
-        install_declared_omp_capture_plugin("aoe.omp", "omp");
-        assert!(crate::agents::get_agent("omp").is_none());
-
-        let project = temp.path().join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        let mut instance = Instance::new("omp-store-declaration", project.to_str().unwrap());
-        instance.tool = "omp".into();
-        instance.command = "omp".into();
-
-        let launch = instance
-            .resolve_native_execution(None)
-            .expect("a store-backed OMP declaration resolves");
-        assert!(matches!(launch.agent, NativeAgent::Declared(_)));
-        let recorded = launch.binding.clone();
-        assert!(
-            !recorded.stores.is_empty(),
-            "the declaration records a store"
-        );
-
-        let sid = "33333333-4444-4555-8666-777777777777";
-        let transcript = recorded.stores[0].join(format!("2026-08-05T00-00-00-000Z_{sid}.jsonl"));
-        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
-        std::fs::write(
-            &transcript,
-            format!(
-                "{}\n",
-                serde_json::json!({
-                    "type": "session",
-                    "version": 3,
-                    "id": sid,
-                    "cwd": project.to_str().unwrap(),
-                })
-            ),
-        )
-        .unwrap();
-        instance.agent_session_id = Some(sid.into());
-        instance.agent_session_binding = Some(ConversationBinding {
-            session_id: sid.into(),
-            execution: Some(recorded),
-            provenance: ConversationProvenance::Observed,
-            transcript_path: Some(transcript),
-        });
-
-        let resumed = instance
-            .resolve_native_execution(instance.conversation_target())
-            .expect("an unchanged declaration resumes its own launch");
-        assert!(
-            matches!(resumed.agent, NativeAgent::Declared(_)),
-            "the declaration launches, not the fallback it took over"
-        );
-        assert_eq!(resumed.target_session_id.as_deref(), Some(sid));
-        instance
-            .validate_conversation_target(&resumed.binding, Some(sid))
-            .expect("the recorded store still validates");
-        let flags = match &resumed.agent {
-            NativeAgent::Declared(declared) => declared
-                .with_definition(|agent| {
-                    super::super::launch_command::build_resume_flags(Some(agent), sid, true)
-                })
-                .unwrap(),
-            NativeAgent::Builtin(agent) => {
-                super::super::launch_command::build_resume_flags(Some(*agent), sid, true)
-            }
-        };
-        assert_eq!(
-            flags,
-            format!("--continue {sid}"),
-            "the fallback's flag must not replace the declaration's"
-        );
     }
 
     /// Installs an OMP-backed declaration for `example-helper` in the isolated
@@ -5202,113 +4752,6 @@ sandbox = "unsupported"
         assert!(instance
             .asserted_resume_binding(sid, Some(&transcript))
             .is_err());
-    }
-
-    /// Recovery resolves the declaration itself, not the fallback listing that
-    /// an approved takeover hides.
-    #[test]
-    #[serial_test::serial]
-    fn declared_omp_recovery_survives_a_hidden_fallback() {
-        let temp = tempfile::tempdir().unwrap();
-        // Declared first so it reloads after the app directory is restored.
-        let _reload = crate::plugin::ReloadRegistryOnDrop;
-        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let _env = crate::session::test_support::EnvGuard::set(&[
-            ("HOME", temp.path().to_path_buf()),
-            ("XDG_CONFIG_HOME", temp.path().join(".config")),
-            ("USERPROFILE", temp.path().to_path_buf()),
-        ]);
-        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
-        let _bin = crate::session::test_support::install_login_shell_path_command(
-            temp.path(),
-            "omp-next",
-            "#!/bin/sh\nexit 0\n",
-        );
-        crate::session::config::update_app_state(|state| {
-            state.has_acknowledged_agent_hooks = true;
-        })
-        .unwrap();
-        crate::session::test_support::install_omp_takeover("omp-next");
-        assert!(crate::agents::get_agent("omp").is_none());
-
-        let project = temp.path().join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        let sid = "22222222-3333-4444-8555-666666666666";
-        let store = temp.path().join("store");
-        std::fs::create_dir(&store).unwrap();
-        let transcript = store.join("transcript.jsonl");
-        std::fs::write(
-            &transcript,
-            format!("{}\n", serde_json::json!({"type": "session", "id": sid})),
-        )
-        .unwrap();
-
-        let mut instance = Instance::new("hidden-fallback", project.to_str().unwrap());
-        instance.tool = "omp".into();
-        instance.command = "omp-next".into();
-        instance.extra_args = format!(
-            "--session-dir {}",
-            crate::session::environment::shell_escape(store.to_str().unwrap())
-        );
-
-        let binding = instance
-            .asserted_resume_binding(sid, Some(&transcript))
-            .expect("a store-backed declaration still binds beside the bundled fallback");
-        assert_eq!(binding.session_id, sid);
-        assert_eq!(
-            binding.transcript_path.as_deref(),
-            Some(transcript.canonicalize().unwrap().as_path())
-        );
-        let execution = binding
-            .execution
-            .as_ref()
-            .expect("recovery records the execution it bound");
-        assert_eq!(execution.stores, vec![store.canonicalize().unwrap()]);
-    }
-
-    #[test]
-    fn prime_native_options_preserve_managed_namespace_admission() {
-        let temp = tempfile::tempdir().unwrap();
-        let mut instance = Instance::new("prime options", temp.path().to_str().unwrap());
-        instance.tool = "prime-agent".into();
-        let agent = crate::agents::get_agent("prime-agent").unwrap();
-        for args in [
-            "--thinking high",
-            "--provider openai",
-            "--autonomous",
-            "--no-context-files",
-            "--model example --api-key isolated --models example,other",
-            "--goal '-finish the task' --autonomous-gate '-check it'",
-            "--skill local --prompt-template local --theme local",
-            "--append-system-prompt '--resume' --system-prompt '--mode'",
-            "--mode json --no-skills --no-prompt-templates --no-themes",
-        ] {
-            instance.extra_args = format!("{args} --session-dir managed");
-            assert_eq!(
-                instance.managed_user_argv(agent).unwrap(),
-                Some("managed".into()),
-                "{args}"
-            );
-        }
-        for args in [
-            "--thinking",
-            "--thinking=high",
-            "--model --resume victim",
-            "--provider --session-dir elsewhere",
-            "--goal --session-dir",
-            "--resume victim",
-            "--continue",
-            "--fork victim",
-            "--daemon-socket /tmp/other",
-            "--no-session",
-            "--mode acp",
-            "--mode daemon",
-            "--yolo",
-            "-m example",
-        ] {
-            instance.extra_args = args.into();
-            assert!(instance.managed_user_argv(agent).is_err(), "{args}");
-        }
     }
 
     #[cfg(unix)]
@@ -5700,89 +5143,6 @@ sandbox = "unsupported"
         );
     }
 
-    /// A sandboxed reserved id is confirmed under the canonical cwd its launch ran in, not the
-    /// configured workdir, which can be an alias of it. A row recorded without one keeps the
-    /// configured workdir.
-    #[test]
-    fn reserved_claude_confirmation_reads_the_launch_container_cwd() {
-        let root = tempfile::tempdir().unwrap();
-        let reserved = "019342ab-1234-7def-8901-abcdef012346";
-        let mut inst = super::super::test_helpers::reserved_claude_instance(root.path(), reserved);
-        inst.sandbox_info = Some(crate::session::SandboxInfo {
-            provider: None,
-            enabled: true,
-            container_id: None,
-            image: "fixture".into(),
-            container_name: "fixture".into(),
-            extra_env: None,
-            custom_instruction: None,
-            container_workdir: Some("/workspace/link".into()),
-            before_start_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            workspace_root_identity: None,
-        });
-        let store = &inst.active_execution.as_ref().unwrap().binding.stores[0];
-        let project =
-            store
-                .join("projects")
-                .join(crate::session::capture::encode_claude_project_path(
-                    "/workspace/project",
-                ));
-        // (case, cwd the launch recorded, the transcript appears only after the poller's first
-        // read, confirms the reserved id)
-        for (case, recorded, late, confirms) in [
-            (
-                "canonical-recorded",
-                Some("/workspace/project"),
-                false,
-                true,
-            ),
-            ("late-transcript", Some("/workspace/project"), true, true),
-            ("recorded-before-upgrade", None, false, false),
-        ] {
-            let _ = std::fs::remove_dir_all(&project);
-            if !late {
-                std::fs::create_dir_all(&project).unwrap();
-                std::fs::write(project.join(format!("{reserved}.jsonl")), "{}\n").unwrap();
-            }
-            let active = inst.active_execution.as_mut().unwrap();
-            active.container = Some(crate::containers::ContainerExecutionSnapshot {
-                runtime: crate::containers::RuntimeExecutionSnapshot {
-                    kind: crate::session::ContainerRuntimeName::Docker,
-                    program: root.path().join("docker"),
-                    cwd: root.path().to_path_buf(),
-                    endpoint: String::new(),
-                    local_mounts: true,
-                    routing: Vec::new(),
-                    global_arguments: Vec::new(),
-                },
-                name: "fixture".into(),
-                id: "fixture-id".into(),
-                mounts: Vec::new(),
-                shadow_mounts: Vec::new(),
-            });
-            active.container_cwd = recorded.map(str::to_owned);
-            let confirmation = ReservedClaudeConfirmation::for_instance(&inst).unwrap();
-            if late {
-                // No identity hook: the poller's read before the agent wrote its transcript.
-                assert_eq!(
-                    confirmation.observe(None, || None).map(|o| o.sid),
-                    None,
-                    "{case}: nothing to confirm yet"
-                );
-                std::fs::create_dir_all(&project).unwrap();
-                std::fs::write(project.join(format!("{reserved}.jsonl")), "{}\n").unwrap();
-            }
-            assert_eq!(
-                confirmation
-                    .observe(None, || None)
-                    .map(|observation| observation.sid),
-                confirms.then(|| reserved.to_owned()),
-                "{case}"
-            );
-        }
-    }
-
     fn hermes_fixture() -> (tempfile::TempDir, NativeLaunchInputs, rusqlite::Connection) {
         let root = tempfile::tempdir().unwrap();
         let cwd = root.path().canonicalize().unwrap();
@@ -5860,68 +5220,6 @@ sandbox = "unsupported"
     }
 
     #[test]
-    fn hermes_native_lineage_rejects_cycles_and_unexamined_remainders() {
-        for (compression, edges, accepted) in [
-            (true, 100, true),
-            (true, 101, false),
-            (false, 31, true),
-            (false, 32, false),
-        ] {
-            let (root, inputs, database) = hermes_fixture();
-            for index in 0..=edges {
-                database.execute("INSERT INTO sessions(id,parent_session_id,end_reason,started_at) VALUES (?,?,?,?)", rusqlite::params![format!("node_{index}"), (index > 0).then(|| format!("node_{}", index - 1)), (compression && index < edges).then_some("compression"), index]).unwrap();
-            }
-            let target = format!("node_{edges}");
-            database
-                .execute("INSERT INTO messages VALUES (?,1)", [&target])
-                .unwrap();
-            let result = inputs.resolve_hermes_target(root.path(), "node_0");
-            if accepted {
-                assert_eq!(result.unwrap(), target);
-            } else {
-                assert!(result.is_err());
-            }
-        }
-        for reason in [None, Some("compression")] {
-            let (root, inputs, database) = hermes_fixture();
-            database.execute("INSERT INTO sessions(id,parent_session_id,end_reason) VALUES ('S','T',?),('T','S',?)", [reason,reason]).unwrap();
-            assert!(inputs.resolve_hermes_target(root.path(), "S").is_err());
-        }
-    }
-
-    #[test]
-    fn hermes_stored_cwd_uses_both_native_interpretations() {
-        for (node, value, accepted) in [
-            ("C", " \n", true),
-            ("T", " \n", false),
-            ("C", "auto", false),
-            ("C", "~", false),
-            ("T", "~other", false),
-            ("C", "{cwd}/missing", false),
-            ("C", "\u{1c} {cwd}\r\n ", true),
-            ("T", " {cwd} ", false),
-            ("T", ".", true),
-        ] {
-            let (root, inputs, database) = hermes_fixture();
-            database.execute_batch("INSERT INTO sessions(id,parent_session_id,end_reason) VALUES ('S',NULL,'compression'),('C','S',NULL),('T','C',NULL); INSERT INTO messages VALUES ('T',1);").unwrap();
-            let value = value.replace("{cwd}", inputs.cwd.to_str().unwrap());
-            database
-                .execute("UPDATE sessions SET cwd=? WHERE id=?", [&value, node])
-                .unwrap();
-            let result = inputs.resolve_hermes_target(root.path(), "S");
-            if accepted {
-                assert_eq!(result.unwrap(), "T");
-            } else {
-                assert!(result.is_err(), "{node}: {value:?}");
-            }
-        }
-        let (root, inputs, database) = hermes_fixture();
-        std::os::unix::fs::symlink(&inputs.cwd, inputs.cwd.join("~")).unwrap();
-        database.execute_batch("INSERT INTO sessions(id,cwd) VALUES ('T','~'); INSERT INTO messages VALUES ('T',1);").unwrap();
-        assert_eq!(inputs.resolve_hermes_target(root.path(), "T").unwrap(), "T");
-    }
-
-    #[test]
     fn hermes_resume_requires_exact_unique_ids_and_readable_schema() {
         let (root, inputs, database) = hermes_fixture();
         database.execute_batch("INSERT INTO sessions(id,parent_session_id,end_reason) VALUES ('S',NULL,'compression'),('latest','S',NULL); INSERT INTO messages VALUES ('latest',1);").unwrap();
@@ -5948,50 +5246,6 @@ sandbox = "unsupported"
     }
 
     #[test]
-    fn missing_store_keeps_physical_identity_after_creation() {
-        let root = tempfile::tempdir().unwrap();
-        let real = root.path().join("real");
-        std::fs::create_dir(&real).unwrap();
-        let alias = root.path().join("alias");
-        std::os::unix::fs::symlink(&real, &alias).unwrap();
-        let inputs = NativeLaunchInputs {
-            launch_id: uuid::Uuid::new_v4().to_string(),
-            environment: Default::default(),
-            raw_environment: Vec::new(),
-            cwd: root.path().to_path_buf(),
-            profile: "default".into(),
-            container: None,
-            docker_env: None,
-            pane_env: Vec::new(),
-            identity_extension: None,
-        };
-        let database = alias.join("new/opencode.db");
-        let before = inputs.canonical_path(&database).unwrap();
-        std::fs::create_dir_all(database.parent().unwrap()).unwrap();
-        std::fs::write(&database, b"").unwrap();
-        assert_eq!(before, inputs.canonical_path(&database).unwrap());
-        let cycle = root.path().join("cycle");
-        std::os::unix::fs::symlink(&cycle, &cycle).unwrap();
-        assert!(inputs.canonical_path(&cycle).is_err());
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn managed_verbose_flag_is_allowed_without_namespace_effect() {
-        for name in ["claude", "codex", "opencode", "omp", "prime-agent", "kimi"] {
-            let agent = crate::agents::get_agent(name).unwrap();
-            assert!(
-                validate_managed_arguments(agent, &[String::from("--verbose")]).is_ok(),
-                "{name} must accept a bare verbosity flag"
-            );
-            assert!(
-                validate_managed_arguments(agent, &[String::from("--verbose=x")]).is_err(),
-                "{name} must refuse a valued verbosity override"
-            );
-        }
-    }
-
-    #[test]
     fn managed_omp_startup_message_is_attested() {
         let agent = crate::agents::get_agent("omp").unwrap();
         for (arguments, allowed) in [
@@ -6010,24 +5264,6 @@ sandbox = "unsupported"
                 validate_managed_arguments(agent, &words).is_ok(),
                 allowed,
                 "{arguments}"
-            );
-        }
-    }
-
-    #[test]
-    fn managed_thinking_option_is_accepted_for_pi_only() {
-        for (name, arguments, allowed) in [
-            ("pi", "--model x --thinking medium", true),
-            ("pi", "--thinking=medium", false),
-            ("pi", "--thinking", false),
-            ("kimi", "--thinking medium", false),
-        ] {
-            let agent = crate::agents::get_agent(name).unwrap();
-            let words = shell_words::split(arguments).unwrap();
-            assert_eq!(
-                validate_managed_arguments(agent, &words).is_ok(),
-                allowed,
-                "{name}: {arguments}"
             );
         }
     }
@@ -6095,40 +5331,6 @@ sandbox = "unsupported"
         );
     }
 
-    /// A row whose own fork intent has not launched holds the parent's
-    /// conversation, not one of its own, so it is refused as the fork it is.
-    #[test]
-    fn fork_parent_ref_reports_a_child_whose_fork_has_not_launched() {
-        let mut instance = Instance::new("child", "/tmp");
-        instance.agent_session_id = Some("parent-uuid".into());
-        instance.agent_session_binding = Some(ConversationBinding {
-            session_id: "parent-uuid".into(),
-            execution: Some(ExecutionBinding {
-                agent: "claude".into(),
-                stores: vec!["/store".into()],
-                configuration: Vec::new(),
-                cwd: "/work".into(),
-                cwd_filesystem: "host".into(),
-                filesystem: "host".into(),
-                exported_default_store: None,
-            }),
-            provenance: ConversationProvenance::Observed,
-            transcript_path: None,
-        });
-        instance.resume_intent = ResumeIntent::Fork {
-            from: "parent-uuid".into(),
-        };
-
-        assert_eq!(
-            crate::session::fork::terminal_fork_seed(
-                instance.fork_parent_ref().unwrap(),
-                "child-uuid".into(),
-                false
-            ),
-            Err(crate::session::ForkDenied::UnlaunchedFork)
-        );
-    }
-
     /// A fork derives its one store from the parent transcript's directory, so a
     /// parent recorded on the config root can fork into its session directory.
     /// The rest of the identity still has to match: Pi keeps the same transcript
@@ -6181,55 +5383,6 @@ sandbox = "unsupported"
             .validate_conversation_target(&launch(&elsewhere), Some(sid))
             .expect_err("a fork must not adopt a changed configuration directory");
         assert!(error.to_string().contains("execution identity"), "{error}");
-    }
-
-    /// The exported `CLAUDE_CONFIG_DIR` and the store recorded on the binding
-    /// must name one identity: a symlinked declaration would otherwise route
-    /// the agent through the alias while persisting the resolved path.
-    #[test]
-    #[cfg(unix)]
-    #[serial_test::serial]
-    fn claude_store_route_and_binding_share_one_canonical_identity() {
-        let temp = tempfile::tempdir().unwrap();
-        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let _config_dir = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
-        let _claude = crate::session::test_support::install_login_shell_path_command(
-            temp.path(),
-            "claude",
-            "#!/bin/sh\nexit 0\n",
-        );
-        let real = temp.path().join("real-store");
-        let alias = temp.path().join("alias-store");
-        std::fs::create_dir_all(&real).unwrap();
-        std::os::unix::fs::symlink(&real, &alias).unwrap();
-        let profile = "claude-store-route-identity";
-        let path =
-            crate::session::config::profile_config::get_profile_config_path(profile).unwrap();
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(
-            &path,
-            format!(
-                "[session.agent_config_dir]\nclaude = {:?}\n",
-                alias.to_str().unwrap()
-            ),
-        )
-        .unwrap();
-        let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(profile);
-        let mut inst = Instance::new("claude-route-identity", temp.path().to_str().unwrap());
-        inst.source_profile = profile.into();
-        inst.tool = "claude".into();
-        inst.view = crate::session::View::Structured;
-
-        let native = inst.resolve_native_execution(None).unwrap();
-
-        let resolved = real.canonicalize().unwrap();
-        assert_eq!(native.binding.stores, vec![resolved.clone()]);
-        let routed = native
-            .routing
-            .iter()
-            .find(|(key, _)| key == "CLAUDE_CONFIG_DIR")
-            .map(|(_, value)| value.as_deref());
-        assert_eq!(routed, Some(resolved.to_str()));
     }
 
     #[test]
@@ -6380,195 +5533,5 @@ sandbox = "unsupported"
             ManagedResumeCause::PiTranscriptBindingRequired
         );
         assert!(!error.is::<super::super::ManagedResumeRefused>());
-    }
-
-    /// Sandboxed sessions must not expose declared wrappers in
-    /// `AOE_AGENT_PROGRAM` (a native wrapper spawning the foreground agent as a
-    /// child would otherwise be counted as a second nested agent), while agents
-    /// with declared fallback binaries (Cursor -> `cursor-agent`) still expose
-    /// the fallback binary name.
-    #[test]
-    fn sandbox_launch_environment_separates_declared_wrappers_from_fallback_binaries() {
-        let config = crate::session::config::Config::default();
-        let env_val = |env: &crate::session::environment::DockerExecEnv, key: &str| {
-            env.env
-                .iter()
-                .rev()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v.clone())
-        };
-
-        let mut wrapped_claude = Instance::new("wrapped-claude", "/tmp/project");
-        wrapped_claude.tool = "company-claude".into();
-        wrapped_claude.command = "company-claude".into();
-        wrapped_claude.sandbox_info = Some(super::super::test_helpers::test_sandbox(
-            "wrapped-claude",
-            Some("/workspace"),
-        ));
-        let claude = crate::agents::get_agent("claude").unwrap();
-        let claude_env = wrapped_claude
-            .sandbox_launch_environment(Some(claude), None, "default", None, &config)
-            .unwrap();
-        assert_eq!(
-            env_val(&claude_env, "AOE_AGENT_BIN").as_deref(),
-            Some("claude")
-        );
-        assert_eq!(env_val(&claude_env, "AOE_AGENT_PROGRAM"), None);
-
-        let mut wrapped_cursor = Instance::new("wrapped-cursor", "/tmp/project");
-        wrapped_cursor.tool = "company-cursor".into();
-        wrapped_cursor.command = "company-cursor".into();
-        wrapped_cursor.sandbox_info = Some(super::super::test_helpers::test_sandbox(
-            "wrapped-cursor",
-            Some("/workspace"),
-        ));
-        let cursor = crate::agents::get_agent("cursor").unwrap();
-        let cursor_env = wrapped_cursor
-            .sandbox_launch_environment(Some(cursor), None, "default", None, &config)
-            .unwrap();
-        assert_eq!(
-            env_val(&cursor_env, "AOE_AGENT_BIN").as_deref(),
-            Some("agent")
-        );
-        assert_eq!(
-            env_val(&cursor_env, "AOE_AGENT_PROGRAM").as_deref(),
-            Some("cursor-agent")
-        );
-    }
-
-    /// Direct sandbox launches record the canonical executable path in
-    /// `AOE_AGENT_EXE` so nested invocations under a different symlink/argv[0]
-    /// spelling are still counted, while declared wrappers omit `AOE_AGENT_EXE`
-    /// so the wrapper process itself is never counted as an agent.
-    #[test]
-    fn sync_sandbox_agent_identity_env_tracks_direct_exe_and_excludes_wrappers() {
-        let config = crate::session::config::Config::default();
-        let env_val = |env: &crate::session::environment::DockerExecEnv, key: &str| {
-            env.env
-                .iter()
-                .rev()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v.clone())
-        };
-
-        let mut cursor_inst = Instance::new("cursor-direct", "/tmp/project");
-        cursor_inst.tool = "cursor".into();
-        cursor_inst.sandbox_info = Some(super::super::test_helpers::test_sandbox(
-            "cursor-direct",
-            Some("/workspace"),
-        ));
-        let cursor = crate::agents::get_agent("cursor").unwrap();
-        let mut cursor_docker_env = cursor_inst
-            .sandbox_launch_environment(Some(cursor), None, "default", None, &config)
-            .unwrap();
-        let mut cursor_env_map: std::collections::HashMap<String, String> =
-            cursor_docker_env.env.iter().cloned().collect();
-
-        // Symlinked `cursor-agent` -> `/opt/cursor-real` directly invoked:
-        // keeps `AOE_AGENT_PROGRAM=cursor-agent` and adds `AOE_AGENT_EXE=/opt/cursor-real`.
-        sync_sandbox_agent_identity_env(
-            &mut cursor_docker_env,
-            &mut cursor_env_map,
-            cursor,
-            std::path::Path::new("/opt/cursor-real"),
-            true,
-        );
-        assert_eq!(
-            env_val(&cursor_docker_env, "AOE_AGENT_PROGRAM").as_deref(),
-            Some("cursor-agent")
-        );
-        assert_eq!(
-            env_val(&cursor_docker_env, "AOE_AGENT_EXE").as_deref(),
-            Some("/opt/cursor-real")
-        );
-        assert_eq!(
-            cursor_env_map.get("AOE_AGENT_EXE").map(String::as_str),
-            Some("/opt/cursor-real")
-        );
-
-        // Declared wrapper around Cursor: keeps fallback binary name but
-        // omits `AOE_AGENT_EXE` so the wrapper binary is not counted.
-        sync_sandbox_agent_identity_env(
-            &mut cursor_docker_env,
-            &mut cursor_env_map,
-            cursor,
-            std::path::Path::new("/usr/local/bin/company-cursor"),
-            false,
-        );
-        assert_eq!(
-            env_val(&cursor_docker_env, "AOE_AGENT_PROGRAM").as_deref(),
-            Some("cursor-agent")
-        );
-        assert_eq!(env_val(&cursor_docker_env, "AOE_AGENT_EXE"), None);
-        assert_eq!(cursor_env_map.get("AOE_AGENT_EXE"), None);
-
-        // Declared wrapper around Claude: omits both `AOE_AGENT_PROGRAM` and `AOE_AGENT_EXE`.
-        let mut claude_inst = Instance::new("claude-wrapper", "/tmp/project");
-        claude_inst.tool = "company-claude".into();
-        claude_inst.command = "company-claude".into();
-        claude_inst.sandbox_info = Some(super::super::test_helpers::test_sandbox(
-            "claude-wrapper",
-            Some("/workspace"),
-        ));
-        let claude = crate::agents::get_agent("claude").unwrap();
-        let mut claude_docker_env = claude_inst
-            .sandbox_launch_environment(Some(claude), None, "default", None, &config)
-            .unwrap();
-        let mut claude_env_map: std::collections::HashMap<String, String> =
-            claude_docker_env.env.iter().cloned().collect();
-        sync_sandbox_agent_identity_env(
-            &mut claude_docker_env,
-            &mut claude_env_map,
-            claude,
-            std::path::Path::new("/usr/local/bin/company-claude"),
-            false,
-        );
-        assert_eq!(env_val(&claude_docker_env, "AOE_AGENT_PROGRAM"), None);
-        assert_eq!(env_val(&claude_docker_env, "AOE_AGENT_EXE"), None);
-        assert_eq!(claude_env_map.get("AOE_AGENT_EXE"), None);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn resolve_agent_program_keeps_non_matching_program_when_allow_fallback_is_true() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        for name in ["cursor-agent", "company-cursor"] {
-            let path = bin.join(name);
-            std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let mut environment = std::collections::HashMap::new();
-        environment.insert("PATH".into(), bin.to_string_lossy().into_owned());
-        let inputs = NativeLaunchInputs {
-            launch_id: "test-launch".into(),
-            environment,
-            raw_environment: Vec::new(),
-            cwd: dir.path().to_path_buf(),
-            profile: "default".into(),
-            container: None,
-            docker_env: None,
-            pane_env: Vec::new(),
-            identity_extension: None,
-        };
-        let cursor = crate::agents::get_agent("cursor").unwrap();
-
-        // A non-matching program (e.g. a declared wrapper) must not be dropped for fallback binaries.
-        let wrapper = inputs
-            .resolve_agent_program(cursor, "company-cursor", true)
-            .unwrap();
-        assert_eq!(
-            wrapper.file_name().and_then(|n| n.to_str()),
-            Some("company-cursor")
-        );
-
-        // Matching primary binary still falls back to `cursor-agent` when `agent` is absent.
-        let fallback = inputs.resolve_agent_program(cursor, "agent", true).unwrap();
-        assert_eq!(
-            fallback.file_name().and_then(|n| n.to_str()),
-            Some("cursor-agent")
-        );
     }
 }

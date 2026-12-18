@@ -23,6 +23,9 @@ test(
   async () => {
     const dir = await mkdtemp(join(tmpdir(), "aoe-rpc-"));
     const captures: unknown[] = [];
+    let failNext = false;
+    let failImmediately = false;
+    let toolStep = 0;
     let releaseOld = () => {};
     let oldStarted = () => {};
     const oldRequest = new Promise<void>((resolve) => {
@@ -38,6 +41,103 @@ test(
         .object({ messages: z.array(z.unknown()) })
         .parse(JSON.parse(raw));
       captures.push(body.messages);
+      if (failImmediately) {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        const event = {
+          type: "error",
+          error: { type: "api_error", message: "boom" },
+        };
+        res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+        res.end();
+        return;
+      }
+      if (failNext) {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        const events = [
+          {
+            type: "message_start",
+            message: {
+              id: "msg_test",
+              type: "message",
+              role: "assistant",
+              model: "claude-test",
+              content: [],
+              stop_reason: null,
+              stop_sequence: null,
+              usage: { input_tokens: 1, output_tokens: 0 },
+            },
+          },
+          {
+            type: "content_block_start",
+            index: 0,
+            content_block: { type: "text", text: "" },
+          },
+          {
+            type: "content_block_delta",
+            index: 0,
+            delta: { type: "text_delta", text: "saved-progress" },
+          },
+          {
+            type: "error",
+            error: { type: "api_error", message: "boom" },
+          },
+        ];
+        for (const event of events)
+          res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+        res.end();
+        return;
+      }
+      if (toolStep > 0) {
+        if (toolStep === 2) {
+          toolStep = 1;
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          const events = [
+            {
+              type: "message_start",
+              message: {
+                id: "msg_tool",
+                type: "message",
+                role: "assistant",
+                model: "claude-test",
+                content: [],
+                stop_reason: null,
+                stop_sequence: null,
+                usage: { input_tokens: 1, output_tokens: 0 },
+              },
+            },
+            {
+              type: "content_block_start",
+              index: 0,
+              content_block: {
+                type: "tool_use",
+                id: "toolu_1",
+                name: "Read",
+                input: {},
+              },
+            },
+            {
+              type: "content_block_delta",
+              index: 0,
+              delta: {
+                type: "input_json_delta",
+                partial_json: JSON.stringify({ path: "/tmp/file.txt" }),
+              },
+            },
+            { type: "content_block_stop", index: 0 },
+            {
+              type: "message_delta",
+              delta: { stop_reason: "tool_use", stop_sequence: null },
+              usage: { output_tokens: 1 },
+            },
+            { type: "message_stop" },
+          ];
+          for (const event of events)
+            res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+          res.end();
+          return;
+        }
+        toolStep = 0;
+      }
       if (raw.includes("held-A")) {
         oldStarted();
         await oldResponse;
@@ -92,6 +192,8 @@ test(
         AOE_AGENT_MODEL: "claude-test",
         ANTHROPIC_API_KEY: "isolated-test",
         ANTHROPIC_BASE_URL: providerUrl,
+        // Keep discovery off the user's own skills directory.
+        AOE_AGENT_SKILLS_DIR: join(dir, "skills"),
       };
       delete env.AOE_ARTIFACT_DIR;
       if (artifactDir !== null) env.AOE_ARTIFACT_DIR = artifactDir;
@@ -117,10 +219,21 @@ test(
         const msg = z
           .object({
             id: z.number().optional(),
+            method: z.string().optional(),
             result: z.unknown().optional(),
             error: z.unknown().optional(),
           })
           .parse(JSON.parse(line));
+        if (msg.id !== undefined && msg.method !== undefined) {
+          const result =
+            msg.method === "fs/read_text_file"
+              ? { content: "tool-body" }
+              : { stdout: "", exitCode: 0 };
+          child.stdin.write(
+            JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\n",
+          );
+          return;
+        }
         if (msg.id === undefined) return;
         const call = pending.get(msg.id);
         if (!call) return;
@@ -239,6 +352,64 @@ test(
       assert.ok(
         providerText().includes("after-blocked-clear"),
         "the previously loaded session stays usable",
+      );
+      await w.stop();
+
+      w = worker();
+      await w.init();
+      await w.load(a);
+      failNext = true;
+      await assert.rejects(w.prompt(a, "fail-mid-turn"));
+      failNext = false;
+      await w.stop();
+      w = worker();
+      await w.init();
+      await w.load(a);
+      await w.prompt(a, "after-failure");
+      assert.ok(
+        providerText().includes("saved-progress"),
+        "a resume after an errored turn keeps its streamed text",
+      );
+      assert.ok(
+        providerText().includes("fail-mid-turn"),
+        "a resume after an errored turn keeps its prompt",
+      );
+      await w.stop();
+
+      w = worker();
+      await w.init();
+      await w.load(a);
+      toolStep = 2;
+      await w.prompt(a, "run-tool");
+      await w.stop();
+      w = worker();
+      await w.init();
+      await w.load(a);
+      await w.prompt(a, "after-tool");
+      assert.ok(
+        providerText().includes("tool-body"),
+        "a resume keeps a completed tool result",
+      );
+      assert.ok(
+        providerText().includes("toolu_1"),
+        "a resume keeps the matching tool call",
+      );
+      await w.stop();
+
+      w = worker();
+      await w.init();
+      await w.load(a);
+      failImmediately = true;
+      await assert.rejects(w.prompt(a, "fail-immediate"));
+      failImmediately = false;
+      await w.stop();
+      w = worker();
+      await w.init();
+      await w.load(a);
+      await w.prompt(a, "after-immediate");
+      assert.ok(
+        providerText().includes("fail-immediate"),
+        "a resume keeps a prompt whose turn produced no reply",
       );
       await w.stop();
 

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { beforeEach, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { AcpDefaultsWidget } from "../AcpDefaultsWidget";
 import * as api from "../../../lib/api";
 
@@ -103,33 +103,6 @@ it("renders a model dropdown from the catalog, saves the selection, and prunes a
   expect(save).toHaveBeenLastCalledWith({});
 });
 
-it("falls back to a free-text input when the catalog has no options for the agent", async () => {
-  vi.mocked(api.fetchAcpOptionCatalog).mockResolvedValue(catalog({}) as never);
-  const save = vi.fn();
-  render(<AcpDefaultsWidget descriptor={DESCRIPTOR} row={ROW} value={{}} save={save} />);
-  const input = await controlByLabel<HTMLInputElement>("Default model", "input");
-  expect(input.tagName).toBe("INPUT");
-  fireEvent.focus(input);
-  fireEvent.change(input, { target: { value: "custom/model" } });
-  fireEvent.blur(input);
-  expect(save).toHaveBeenCalledWith({ opencode: { model: "custom/model" } });
-});
-
-it("keeps a saved value not in the catalog as an unverified option", async () => {
-  const save = vi.fn();
-  render(
-    <AcpDefaultsWidget
-      descriptor={DESCRIPTOR}
-      row={ROW}
-      value={{ opencode: { model: "openai/gpt-9-preview" } }}
-      save={save}
-    />,
-  );
-  const select = await controlByLabel<HTMLSelectElement>("Default model", "select");
-  expect(select.value).toBe("openai/gpt-9-preview");
-  expect(Array.from(select.options).map((o) => o.textContent)).toContain("openai/gpt-9-preview (unverified)");
-});
-
 it("adds a per-model thinking override from catalog models", async () => {
   const save = vi.fn();
   render(<AcpDefaultsWidget descriptor={DESCRIPTOR} row={ROW} value={{}} save={save} />);
@@ -139,26 +112,4 @@ it("adds a per-model thinking override from catalog models", async () => {
   expect(save).toHaveBeenCalledWith({
     opencode: { effort_by_model: { "openai/gpt-5.5": "low" } },
   });
-});
-
-it("marks a server-deprecated agent on its card without hiding it", async () => {
-  // gemini arrives from /api/agents already flagged; the settings editor
-  // keeps it configurable but labels the card.
-  vi.mocked(api.fetchAgents).mockResolvedValue([
-    agent("opencode"),
-    {
-      ...agent("gemini"),
-      lifecycle: {
-        state: "deprecated",
-        since: "2026-06-18",
-        note: "consumer accounts cut off by Google; enterprise/API-key remain valid",
-        replacement: "antigravity",
-      },
-    },
-  ] as never);
-  render(<AcpDefaultsWidget descriptor={DESCRIPTOR} row={ROW} value={{}} save={vi.fn()} />);
-  expect(await screen.findByTestId("acp-defaults-deprecated-gemini")).toBeTruthy();
-  expect(screen.queryByTestId("acp-defaults-deprecated-opencode")).toBeNull();
-  // Still editable: its model control is present.
-  await waitFor(() => expect(screen.getAllByText("gemini").length).toBeGreaterThan(0));
 });

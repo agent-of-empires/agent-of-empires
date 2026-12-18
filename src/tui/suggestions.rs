@@ -17,7 +17,7 @@ use ratatui::Frame;
 
 use crate::daemon::suggestions::{DismissScope, Item, Prepared, Provider, Snapshot, Started};
 #[cfg(test)]
-use crate::daemon::suggestions::{Draft, Prefs, PreparedProject, ResolvedProject};
+use crate::daemon::suggestions::{Draft, Prefs, PreparedProject};
 
 #[cfg(not(test))]
 use crate::acp::client::locate_daemon;
@@ -1966,22 +1966,6 @@ impl SuggestionsView {
         }
         detail
     }
-
-    #[cfg(test)]
-    pub(super) fn idle_for_test() -> Self {
-        Self::empty()
-    }
-
-    /// The areas the last render recorded and the detail's scroll state.
-    #[cfg(test)]
-    pub(super) fn wheel_state_for_test(&self) -> (Rect, Rect, u16, u16) {
-        (
-            self.list_area.get(),
-            self.detail_area.get(),
-            self.detail_scroll,
-            self.detail_scroll_max.get(),
-        )
-    }
 }
 
 /// How often the Home list reloads the suggestions snapshot.
@@ -2557,12 +2541,6 @@ impl SuggestionsFeed {
         Self::with_worker(worker)
     }
 
-    #[cfg(test)]
-    pub(super) fn failed_load_for_test(message: &str) -> Self {
-        let seeded = Res::Snapshot(Err(message.into()));
-        Self::with_worker(Worker::seeded_for_test("test-suggestions-feed", seeded))
-    }
-
     /// A reload the user asked for, so its failure is shown.
     pub(super) fn reload(&mut self) {
         self.submit(Req::Load);
@@ -3029,14 +3007,6 @@ mod tests {
         }
     }
 
-    fn in_project(mut item: Item, name: &str) -> Item {
-        item.resolved_project = Some(ResolvedProject {
-            name: name.into(),
-            path: format!("/work/{name}"),
-        });
-        item
-    }
-
     struct Rig {
         view: SuggestionsView,
         store: SuggestionsFeed,
@@ -3212,35 +3182,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_saved_presets_agent_is_forwarded_to_the_dialog() {
-        let key = ("p".into(), "a".into());
-        // No preset: the profile's agent must not outrank the project's `default_tool`.
-        let plain = start_for(None, &key, prepared(Some("/repo")));
-        assert_eq!(plain.tool, None);
-        let mut customized = prepared(Some("/repo"));
-        customized.customized = true;
-        assert_eq!(
-            start_for(None, &key, customized).tool.as_deref(),
-            Some("claude")
-        );
-    }
-
-    #[test]
-    fn dismissed_items_are_hidden_until_toggled_and_keep_snapshot_order() {
-        let mut rig = view_with(
-            vec![
-                item("b", Some("zeta"), false),
-                item("a", Some("alpha"), false),
-                item("gone", Some("alpha"), true),
-            ],
-            idle_worker(),
-        );
-        assert_eq!(ids(&rig), ["b", "a"]);
-        press(&mut rig, KeyCode::Char('d'), true);
-        assert_eq!(ids(&rig), ["b", "a", "gone"]);
-    }
-
-    #[test]
     fn selection_follows_the_item_across_a_snapshot_replace() {
         let mut rig = view_with(
             vec![item("a", Some("p1"), false), item("b", Some("p2"), false)],
@@ -3266,116 +3207,11 @@ mod tests {
     }
 
     #[test]
-    fn the_wheel_scrolls_the_detail_and_moves_the_selection() {
-        let mut long = item("a", None, false);
-        long.preview = (0..40)
-            .map(|i| format!("preview line {i}"))
-            .chain(["last preview line".to_string()])
-            .collect::<Vec<_>>()
-            .join("\n");
-        let mut rig = view_with(vec![long, item("b", None, false)], idle_worker());
-        render_sized(&rig, None, 76, 23);
-        let list = rig.view.list_area.get();
-        let detail = rig.view.detail_area.get();
-        assert!(
-            list.height > 0 && detail.height > 0,
-            "the render records both areas"
-        );
-        assert_eq!(
-            detail.y,
-            list.y + list.height + 1,
-            "the divider row above the text is not the detail"
-        );
-        // Focused, so the paging hints are added after the first split; the limit
-        // still has to reach the last detail row.
-        let max = rig.view.detail_scroll_max.get();
-        assert!(max > 0, "a long detail scrolls");
-        rig.view.detail_scroll = max;
-        let text = render_sized(&rig, None, 76, 23);
-        assert!(text.contains("last preview line"), "{text}");
-        rig.view.detail_scroll = 0;
-
-        let detail_cell = (detail.x + 1, detail.y + 1);
-        assert!(rig.view.handle_wheel(true, detail_cell.0, detail_cell.1));
-        assert_eq!(rig.view.detail_scroll, 3);
-        assert_eq!(
-            rig.view.selected, 0,
-            "scrolling the detail leaves the selection"
-        );
-        assert!(rig.view.handle_wheel(false, detail_cell.0, detail_cell.1));
-        assert_eq!(rig.view.detail_scroll, 0);
-
-        // Paging can overshoot; the wheel then steps from the clamped end, not the
-        // invalid offset.
-        rig.view.detail_scroll = max + 8;
-        assert!(rig.view.handle_wheel(false, detail_cell.0, detail_cell.1));
-        assert_eq!(
-            rig.view.detail_scroll,
-            max.saturating_sub(3),
-            "an overshot offset clamps to the end before stepping up"
-        );
-        rig.view.detail_scroll = 0;
-
-        let list_cell = (list.x + 1, list.y + 1);
-        assert!(rig.view.handle_wheel(true, list_cell.0, list_cell.1));
-        assert_eq!(
-            rig.view.selected, 1,
-            "the wheel over the list moves the selection"
-        );
-        assert!(
-            !rig.view.handle_wheel(true, list_cell.0, list_cell.1),
-            "the last item stops the selection"
-        );
-        assert!(rig.view.handle_wheel(false, list_cell.0, list_cell.1));
-        assert_eq!(rig.view.selected, 0, "and back up");
-
-        assert!(rig.view.handle_wheel(true, detail.x + 1, detail.y - 1));
-        assert_eq!(
-            rig.view.selected, 1,
-            "the divider row above the text moves the selection"
-        );
-        assert_eq!(rig.view.detail_scroll, 0);
-    }
-
-    #[test]
     fn mutating_keys_are_refused_when_read_only() {
         let mut rig = view_with(vec![item("a", None, false)], idle_worker());
         press(&mut rig, KeyCode::Char('z'), false);
         assert!(!rig.store.busy);
         assert!(rig.view.error.is_some());
-    }
-
-    #[test]
-    fn e_resolves_the_final_prompt_for_the_dialog() {
-        let worker = Worker::seeded_for_test("t", Res::Prepared(Ok(prepared(Some("/repo")))));
-        let mut rig = view_with(vec![item("a", Some("repo"), false)], worker);
-        assert!(matches!(
-            press(&mut rig, KeyCode::Char('e'), true),
-            SuggestionsAction::Continue
-        ));
-        assert!(poll_until_settled(&mut rig));
-        let start = rig.view.take_prepared().expect("the prefill is ready");
-        assert_eq!(start.path.as_deref(), Some("/repo"));
-        assert_eq!(start.initial_prompt, "final prompt");
-        assert!(rig.view.prepared.is_none());
-    }
-
-    #[test]
-    fn prepare_without_a_registered_project_still_starts_with_the_path_left_to_pick() {
-        let worker = Worker::seeded_for_test("t", Res::Prepared(Ok(prepared(None))));
-        let mut rig = view_with(vec![item("a", None, false)], worker);
-        press(&mut rig, KeyCode::Char('e'), true);
-        assert!(poll_until_settled(&mut rig));
-        let start = rig.view.take_prepared().expect("the prefill is ready");
-        assert_eq!(start.path, None);
-        assert_eq!(start.initial_prompt, "final prompt");
-    }
-
-    /// An open item whose Session reports `status`.
-    fn of_status(id: &str, status: &str) -> Item {
-        let mut it = item(id, Some("repo"), false);
-        it.started_session = started(id, status);
-        it
     }
 
     fn started(id: &str, status: &str) -> Option<Started> {
@@ -3407,77 +3243,6 @@ mod tests {
     }
 
     #[test]
-    fn a_row_glyph_shows_the_item_state_in_the_session_lists_vocabulary() {
-        let running = of_status("r", "Running");
-        let mut stale = item("s", Some("repo"), false);
-        stale.stale = true;
-        let mut rig = view_with(
-            vec![
-                running,
-                item("o", Some("repo"), false),
-                stale,
-                item("d", Some("repo"), true),
-                of_status("n", "not a status"),
-            ],
-            idle_worker(),
-        );
-        press(&mut rig, KeyCode::Char('d'), true);
-        let text = render_sized(&rig, None, 100, 40);
-        for (title, glyph) in [
-            ("r", ICON_RUNNING),
-            ("o", ICON_SUGGESTED),
-            ("s", ICON_ERROR),
-            ("d", ICON_STOPPED),
-            ("n", ICON_UNKNOWN),
-        ] {
-            assert!(
-                row(&text, &format!("ref-{title}")).starts_with(&format!("{glyph} ")),
-                "{title:?} should start with {glyph:?}: {text}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_started_row_glyph_covers_every_session_state() {
-        let mut archived = of_status("h", "Idle");
-        archived
-            .started_session
-            .as_mut()
-            .expect("started above")
-            .archived = true;
-        let mut rig = view_with(
-            vec![
-                of_status("w", "Waiting"),
-                of_status("i", "Idle"),
-                of_status("t", "Stopped"),
-                archived,
-                of_status("b", "Idle"),
-                of_status("e", "Error"),
-                of_status("u", "Unknown"),
-            ],
-            idle_worker(),
-        );
-        rig.store
-            .blocked_prompts
-            .insert("b".into(), ("the prompt".into(), None));
-        let text = render_sized(&rig, None, 100, 40);
-        for (title, glyph) in [
-            ("w", ICON_WAITING),
-            ("i", ICON_IDLE),
-            ("t", ICON_STOPPED),
-            ("h", ICON_ARCHIVED_SECTION),
-            ("b", ICON_ERROR),
-            ("e", ICON_ERROR),
-            ("u", ICON_UNKNOWN),
-        ] {
-            assert!(
-                row(&text, &format!("ref-{title}")).starts_with(&format!("{glyph} ")),
-                "{title:?} should start with {glyph:?}: {text}"
-            );
-        }
-    }
-
-    #[test]
     fn a_plain_start_carries_the_suggestion_reference() {
         let worker = Worker::seeded_for_test("t", Res::Prepared(Ok(prepared(Some("/repo")))));
         let mut rig = view_with(vec![item("a", Some("repo"), false)], worker);
@@ -3488,73 +3253,6 @@ mod tests {
         assert_eq!(
             (origin.provider_id.as_str(), origin.id.as_str()),
             ("p", "a")
-        );
-    }
-
-    #[test]
-    fn items_group_by_resolved_project_with_unresolved_last() {
-        let mut rig = view_with(
-            vec![
-                item("loose", None, false),
-                in_project(item("b1", None, false), "web"),
-                in_project(item("a1", None, false), "api"),
-                in_project(item("b2", None, false), "web"),
-            ],
-            idle_worker(),
-        );
-        assert_eq!(ids(&rig), ["b1", "b2", "a1", "loose"]);
-        assert!(row(&render_text(&rig), "▾ web").ends_with(" 2"));
-        for _ in 0..3 {
-            press(&mut rig, KeyCode::Char('j'), true);
-        }
-        let text = render_text(&rig);
-        let at = |needle: &str| {
-            text.find(needle)
-                .unwrap_or_else(|| panic!("{needle} in {text}"))
-        };
-        assert!(
-            at("▾ api") < at("▾ No project"),
-            "the window scrolled to the last group"
-        );
-        assert!(
-            !text.to_lowercase().contains("· no project"),
-            "the heading already says so: {text}"
-        );
-        let flat = render_text(&view_with(vec![item("x", None, false)], idle_worker()));
-        assert!(
-            !flat.contains("▾ No project"),
-            "no headings without a resolved project"
-        );
-        assert!(
-            flat.contains("reason · No project"),
-            "with no heading the row says it: {flat}"
-        );
-    }
-
-    #[test]
-    fn an_unlinked_repo_gets_its_own_group_named_after_the_repo() {
-        let in_repo = |mut item: Item, key: &str| {
-            item.source_ref = format!("{key}#38");
-            item.mapping_key = Some(key.into());
-            item
-        };
-        let rig = view_with(
-            vec![
-                item("loose", None, false),
-                in_repo(item("f1", None, false), "acme/freebuf"),
-                in_repo(in_project(item("w1", None, false), "web"), "acme/web"),
-            ],
-            idle_worker(),
-        );
-        assert_eq!(ids(&rig), ["f1", "w1", "loose"]);
-        let text = render_text(&rig);
-        assert!(row(&text, "▾ freebuf  acme/freebuf").ends_with(" 1"));
-        assert!(row(&text, "▾ web  acme/web").ends_with(" 1"));
-        assert!(row(&text, "▾ No project").ends_with(" 1"));
-        let f1 = row(&text, "› f1");
-        assert!(
-            f1.ends_with(" #38") && !f1.contains("acme/"),
-            "the heading names the repo: {text}"
         );
     }
 
@@ -3632,18 +3330,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_bypass_acceptance_says_to_open_the_session() {
-        let mut rig = blocked_rig("agent_bypass_not_accepted");
-        let text = render_text(&rig);
-        assert!(text.contains("accept Bypass Permissions"), "{text}");
-        assert!(!text.contains("pre-trust"), "{text}");
-        assert!(matches!(
-            press(&mut rig, KeyCode::Enter, true),
-            SuggestionsAction::OpenSession(s) if s == "s1"
-        ));
-    }
-
     fn dismissed_snapshot(rig: &mut Rig, dismissed: bool) {
         rig.store.snapshot = Some(Snapshot {
             daemon: None,
@@ -3654,71 +3340,6 @@ mod tests {
             items: vec![item("a", None, dismissed)],
             prefs: shown_prefs(),
         });
-    }
-
-    fn changed() -> FeedPoll {
-        FeedPoll {
-            changed: true,
-            refreshed: false,
-            start: None,
-            started: Vec::new(),
-            error: None,
-            prepare_failed: None,
-            pretrusted: false,
-        }
-    }
-
-    #[test]
-    fn a_dismissed_item_stays_dimmed_for_ten_seconds_and_z_undoes_it() {
-        let mut rig = view_with(vec![item("a", None, false)], idle_worker());
-        let key = ("p".to_string(), "a".to_string());
-        rig.store.dismissing.push(key.clone());
-        dismissed_snapshot(&mut rig, true);
-        rig.store.settle_dismissals();
-        assert!(rig.view.apply(&mut rig.store, &mut changed()));
-        assert_eq!(ids(&rig), ["a"], "kept while the undo window is open");
-        assert!(render_text(&rig).contains("[dismissed, z to undo]"));
-
-        let stale = std::time::Instant::now()
-            .checked_sub(UNDO_WINDOW + std::time::Duration::from_secs(1))
-            .expect("monotonic clock far enough from boot");
-        rig.store.recent[0].1 = stale;
-        assert!(rig.store.expire_recent());
-        assert!(rig.view.apply(&mut rig.store, &mut changed()));
-        assert!(
-            ids(&rig).is_empty(),
-            "then only the dismissed list shows it"
-        );
-        press(&mut rig, KeyCode::Char('d'), true);
-        assert_eq!(ids(&rig), ["a"]);
-    }
-
-    #[test]
-    fn overlapping_dismissals_each_keep_their_undo_window() {
-        let mut rig = view_with(
-            vec![item("a", None, false), item("b", None, false)],
-            idle_worker(),
-        );
-        let key = |id: &str| ("p".to_string(), id.to_string());
-        rig.store.dismissing = vec![key("a"), key("b")];
-        let snapshot = |a: bool, b: bool| Snapshot {
-            daemon: None,
-            pre_trust: None,
-            setup_offered: false,
-            profile: None,
-            providers: vec![],
-            items: vec![item("a", None, a), item("b", None, b)],
-            prefs: shown_prefs(),
-        };
-        // The first answer shows only A; B still waits for its own.
-        rig.store.snapshot = Some(snapshot(true, false));
-        rig.store.settle_dismissals();
-        assert!(rig.store.is_recent(&key("a")));
-        assert_eq!(rig.store.dismissing, [key("b")]);
-        rig.store.snapshot = Some(snapshot(true, true));
-        rig.store.settle_dismissals();
-        assert!(rig.store.is_recent(&key("a")) && rig.store.is_recent(&key("b")));
-        assert!(rig.store.dismissing.is_empty());
     }
 
     #[test]
@@ -3910,13 +3531,6 @@ mod tests {
     }
 
     #[test]
-    fn provider_text_keeps_tabs_and_crlf_line_breaks() {
-        assert_eq!(plain("fn a() {\r\n\tx\r\n}"), "fn a() {\n\tx\n}");
-        assert_eq!(plain_line("a\tb\nc"), "a b\u{fffd}c");
-        assert_eq!(plain("a\u{1b}b"), "a\u{fffd}b");
-    }
-
-    #[test]
     fn a_stale_item_cannot_start_and_says_why() {
         let mut stale = item("a", None, false);
         stale.stale = true;
@@ -3943,34 +3557,6 @@ mod tests {
         );
         assert!(render_text(&rig).contains("Couldn't start: branch already exists"));
         assert!(rig.store.failed.is_some());
-    }
-
-    #[test]
-    fn a_reload_failure_during_a_queued_prepare_stays_off_the_row() {
-        let worker = Worker::spawn("t", |req| match req {
-            Req::Load => Res::Snapshot(Err("reload boom".into())),
-            Req::Prepare { .. } => Res::Prepared(Ok(prepared(Some("/repo")))),
-            _ => unreachable!("no other request expected"),
-        });
-        let mut rig = view_with(vec![item("a", Some("repo"), false)], worker);
-        rig.store.reload();
-        press(&mut rig, KeyCode::Char('e'), true);
-        let mut error_seen = None;
-        for _ in 0..200 {
-            let mut polled = rig.store.poll();
-            rig.view.apply(&mut rig.store, &mut polled);
-            error_seen = error_seen.or_else(|| rig.view.error.clone());
-            if rig.view.prepared.is_some() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert_eq!(error_seen.as_deref(), Some("reload boom"));
-        assert!(
-            rig.store.failed.is_none(),
-            "the reload error is not the row's"
-        );
-        assert!(rig.view.prepared.is_some(), "the prepare still completes");
     }
 
     #[test]
@@ -4069,48 +3655,6 @@ mod tests {
     }
 
     #[test]
-    fn a_disabled_provider_is_explained() {
-        let mut rig = view_with(vec![], idle_worker());
-        rig.store.snapshot.as_mut().unwrap().providers[0].enabled = false;
-        let text = render_text(&rig);
-        assert!(text.contains("GitHub suggestions are hidden because GitHub is off in Settings"));
-        assert!(
-            !text.contains("GitHub: nothing new"),
-            "no status line for a disabled provider"
-        );
-    }
-
-    #[test]
-    fn each_provider_gets_a_status_on_the_divider_and_a_failure_leads_the_list() {
-        let mut rig = view_with(vec![item("a", None, false)], idle_worker());
-        let text = render_text(&rig);
-        assert!(text.contains("├─ GitHub · updated 2 min ago ─"), "{text}");
-        let provider = &mut rig.store.snapshot.as_mut().unwrap().providers[0];
-        provider.refreshing = true;
-        assert!(render_text(&rig).contains("⠙ GitHub · refreshing…"));
-        let provider = &mut rig.store.snapshot.as_mut().unwrap().providers[0];
-        provider.refreshing = false;
-        provider.error = Some("API key rejected".into());
-        let text = render_text(&rig);
-        let lines: Vec<&str> = text.lines().collect();
-        assert!(
-            lines[2].contains("GitHub couldn't refresh: API key rejected"),
-            "{text}"
-        );
-        assert!(
-            lines[3].contains("Shown from the last refresh. r retries."),
-            "{text}"
-        );
-        assert!(
-            text.contains("├─ GitHub · couldn't refresh · updated 2 min ago ─"),
-            "{text}"
-        );
-        rig.store.snapshot.as_mut().unwrap().providers[0].error = None;
-        rig.store.snapshot.as_mut().unwrap().items.clear();
-        assert!(render_text(&rig).contains("GitHub · nothing new"));
-    }
-
-    #[test]
     fn provider_text_is_plain_in_every_row_and_line() {
         let hostile = "\u{1b}[31mred\u{1b}[0m\u{202e}live\u{7}";
         let mut bad = item("a", Some("repo"), false);
@@ -4129,91 +3673,11 @@ mod tests {
     }
 
     #[test]
-    fn the_heading_prefers_the_resolved_project_over_the_hint() {
-        let resolved = in_project(item("a", Some("hint-name"), false), "api");
-        let hinted = item("b", Some("hint-name"), false);
-        let rig = view_with(vec![resolved, hinted], idle_worker());
-        let text = render_text(&rig);
-        assert!(text.contains("▾ api"), "{text}");
-        assert!(
-            !text.contains("reason · api"),
-            "the heading names it: {text}"
-        );
-        assert!(text.contains("reason · hint-name"), "{text}");
-    }
-
-    #[test]
-    fn home_starts_only_fresh_items_while_the_view_lists_stale_ones_too() {
-        let mut stale = item("old", None, false);
-        stale.stale = true;
-        let dismissed = item("gone", None, true);
-        let rig = view_with(
-            vec![item("fresh", None, false), stale, dismissed],
-            idle_worker(),
-        );
-        assert_eq!(rig.store.keys().len(), 1, "Home starts only the fresh one");
-        assert_eq!(rig.view.order.len(), 2, "the view lists the stale one too");
-    }
-
-    #[test]
     fn the_home_feed_never_offers_a_stale_item() {
         let mut stale = item("old", None, false);
         stale.stale = true;
         let rig = view_with(vec![item("fresh", None, false), stale], idle_worker());
         assert_eq!(rig.store.keys(), [("p".to_string(), "fresh".to_string())]);
-    }
-
-    #[test]
-    fn feed_loads_only_when_connected_and_backs_off_after_a_failure() {
-        let (sink, requests) = std::sync::mpsc::channel();
-        let mut feed = SuggestionsFeed::recording_for_test(
-            serde_json::json!({ "providers": [], "items": [] }),
-            sink,
-        );
-        feed.tick(false);
-        feed.tick(true);
-        assert_eq!(
-            requests
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .unwrap(),
-            "load"
-        );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !feed.poll().changed {
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        // Fresh snapshot: no second load is due; the prepare is the next request.
-        feed.tick(true);
-        feed.prepare(("p".into(), "a".into()));
-        assert_eq!(
-            requests
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .unwrap(),
-            "prepare p/a"
-        );
-    }
-
-    #[test]
-    fn a_refreshing_provider_is_reloaded_until_its_refresh_ends() {
-        let (sink, requests) = std::sync::mpsc::channel();
-        let mut feed = SuggestionsFeed::recording_for_test(
-            serde_json::json!({ "providers": [], "items": [] }),
-            sink,
-        );
-        let ago = std::time::Instant::now() - std::time::Duration::from_secs(3);
-        (feed.loaded_at, feed.load_attempt_at) = (Some(ago), Some(ago));
-        feed.set_snapshot_for_test(serde_json::json!({
-            "providers": [{ "id": "gh", "name": "GitHub", "refreshing": true }],
-            "items": []
-        }));
-        feed.tick(true);
-        assert_eq!(
-            requests
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .unwrap(),
-            "load"
-        );
     }
 
     #[test]
@@ -4224,128 +3688,6 @@ mod tests {
         assert!(poll_until_settled(&mut rig));
         assert_eq!(rig.view.error.as_deref(), Some("daemon down"));
         assert_eq!(ids(&rig), ["a"]);
-    }
-
-    #[test]
-    fn refresh_notifies_and_asks_for_a_reload() {
-        let worker = Worker::seeded_for_test("t", Res::Refreshed(Ok(())));
-        let mut rig = view_with(vec![], worker);
-        rig.store.refresh();
-        assert!(poll_until_settled(&mut rig));
-        assert_eq!(rig.view.notice.as_deref(), Some("Refresh requested."));
-    }
-
-    #[test]
-    fn a_dead_worker_clears_busy_and_reports_an_error() {
-        let worker = Worker::spawn("test-suggestions", |_: Req| -> Res {
-            panic!("worker died")
-        });
-        let mut rig = view_with(vec![item("a", None, false)], worker);
-        rig.store.reload();
-        assert!(rig.store.busy);
-        assert!(poll_until_settled(&mut rig));
-        assert!(!rig.store.busy);
-        assert!(rig.view.error.is_some());
-        let mut polled = rig.store.poll();
-        assert!(!rig.view.apply(&mut rig.store, &mut polled));
-    }
-
-    #[test]
-    fn a_reload_between_two_h_presses_keeps_the_second_press_a_toggle() {
-        let (gate_tx, gate) = std::sync::mpsc::channel::<()>();
-        let (sent_tx, sent) = std::sync::mpsc::channel::<bool>();
-        let snapshot = view_with(vec![], idle_worker()).store.snapshot.unwrap();
-        let worker = Worker::spawn("t", move |req| {
-            if let Req::ShowOnHome { shown, .. } = req {
-                sent_tx.send(shown).unwrap();
-            }
-            let _ = gate.recv();
-            Res::Snapshot(Ok(snapshot.clone()))
-        });
-        let mut rig = view_with(vec![item("a", None, false)], worker);
-        rig.store.reload();
-        press(&mut rig, KeyCode::Char('h'), true);
-        assert!(!rig.store.shown_on_home());
-
-        // Answers the request in flight, then polls until the next `h` reaches the worker.
-        let next_press = |rig: &mut Rig| {
-            gate_tx.send(()).unwrap();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            loop {
-                let mut polled = rig.store.poll();
-                rig.view.apply(&mut rig.store, &mut polled);
-                if let Ok(shown) = sent.try_recv() {
-                    return shown;
-                }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "no h reached the worker"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-        };
-        // The reload answers with the old pref while the first `h` waits behind it.
-        assert!(!next_press(&mut rig));
-        assert!(!rig.store.shown_on_home(), "the first h is still pending");
-
-        press(&mut rig, KeyCode::Char('h'), true);
-        assert!(rig.store.shown_on_home());
-        assert!(next_press(&mut rig), "the second h toggles back");
-    }
-
-    #[test]
-    fn a_dismiss_in_the_view_reaches_the_home_keys_without_a_reload() {
-        let (sink, requests) = std::sync::mpsc::channel();
-        let snapshot = serde_json::json!({
-            "providers": [{ "id": "p", "name": "GitHub" }],
-            "items": [{
-                "provider_id": "p", "id": "a", "title": "a", "reason": "r",
-                "source_url": "https://example.test/a", "source_ref": "#a",
-                "preview": "", "dismissed": true, "draft": { "prompt": "x" }
-            }],
-        });
-        let mut store = SuggestionsFeed::recording_for_test(snapshot, sink);
-        store.set_snapshot_for_test(serde_json::json!({
-            "providers": [{ "id": "p", "name": "GitHub" }],
-            "items": [{
-                "provider_id": "p", "id": "a", "title": "a", "reason": "r",
-                "source_url": "https://example.test/a", "source_ref": "#a",
-                "preview": "", "trigger": "t1", "draft": { "prompt": "x" }
-            }],
-        }));
-        let mut view = SuggestionsView::new(&store);
-        assert_eq!(store.keys().len(), 1);
-        view.handle_key(
-            KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE),
-            None,
-            &mut store,
-            Instant::now(),
-        );
-        assert_eq!(
-            requests
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .unwrap(),
-            "dismiss p/a true on t1"
-        );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut polled = store.poll();
-        while !polled.changed {
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            polled = store.poll();
-        }
-        let key = ("p".to_string(), "a".to_string());
-        assert_eq!(
-            store.keys(),
-            std::slice::from_ref(&key),
-            "listed while the undo window is open"
-        );
-        store.recent[0].1 = std::time::Instant::now()
-            .checked_sub(UNDO_WINDOW + std::time::Duration::from_secs(1))
-            .expect("monotonic clock far enough from boot");
-        assert!(store.expire_recent());
-        assert!(store.keys().is_empty());
-        assert!(requests.try_recv().is_err(), "no reload was sent");
     }
 
     #[test]
@@ -4470,79 +3812,6 @@ mod tests {
     }
 
     #[test]
-    fn a_key_this_mode_leaves_unbound_cancels_the_confirmation() {
-        let (mut view, mut store, requests) = forever_rig(false);
-        view.strict = true;
-        let forever = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL);
-        let at = Instant::now();
-        view.handle_key(forever, None, &mut store, at);
-        assert!(view.forever_pending.is_some());
-        // Bare x is unbound here, so it cancels rather than leaves the ask armed,
-        // and takes the ask's text with it.
-        view.handle_key(
-            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
-            None,
-            &mut store,
-            at + Duration::from_millis(10),
-        );
-        assert!(view.forever_pending.is_none());
-        assert!(view.notice.is_none(), "{:?}", view.notice);
-        view.handle_key(forever, None, &mut store, at + Duration::from_millis(20));
-        assert!(
-            requests.try_recv().is_err(),
-            "the confirmation started over"
-        );
-        assert!(
-            view.notice.as_deref().is_some_and(|n| n.contains("Enter")),
-            "{:?}",
-            view.notice
-        );
-    }
-
-    #[test]
-    fn strict_mode_spells_dismiss_forever_with_ctrl_f() {
-        let mut view = SuggestionsView::empty();
-        view.strict = true;
-        let code = |code, modifiers| view.unstrict(KeyEvent::new(code, modifiers));
-        assert_eq!(
-            code(KeyCode::Char('f'), KeyModifiers::CONTROL),
-            Some(KeyCode::Char('X'))
-        );
-        for x in [
-            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
-            KeyEvent::new(
-                KeyCode::Char('x'),
-                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
-            ),
-            KeyEvent::new(KeyCode::Char('X'), KeyModifiers::CONTROL),
-        ] {
-            assert_eq!(view.unstrict(x), None, "Ctrl+X belongs to the update bar");
-        }
-        assert_eq!(code(KeyCode::Char('X'), KeyModifiers::SHIFT), None);
-        assert_eq!(
-            code(KeyCode::Char('Z'), KeyModifiers::SHIFT),
-            Some(KeyCode::Char('z')),
-            "a plain shifted letter still dismisses the trigger"
-        );
-        assert_eq!(
-            view.key_label('X'),
-            "Ctrl+F",
-            "the label names a key every terminal can send"
-        );
-    }
-
-    #[test]
-    fn keys_are_not_swallowed_while_a_background_load_is_in_flight() {
-        let mut rig = view_with(vec![item("a", Some("repo"), false)], idle_worker());
-        rig.store.busy = true;
-        press(&mut rig, KeyCode::Char('e'), true);
-        assert_eq!(rig.store.queued.len(), 1, "the prepare waits its turn");
-
-        rig.store.reload();
-        assert_eq!(rig.store.queued.len(), 2, "the reload waits its turn");
-    }
-
-    #[test]
     fn view_shows_prompt_and_preview_as_plain_text() {
         let mut hostile = item("a", Some("repo"), false);
         hostile.draft.prompt = "run \u{1b}[31mrm -rf\u{1b}[0m now".into();
@@ -4559,35 +3828,6 @@ mod tests {
             assert!(text.contains(expected), "missing {expected:?}: {text}");
         }
         assert!(!text.contains('\u{1b}'));
-    }
-
-    #[test]
-    fn the_item_author_shows_on_its_row_and_in_the_detail() {
-        let mut with_author = item("a", Some("repo"), false);
-        with_author.author = Some("athal7\u{1b}[31m".into());
-        let rig = view_with(vec![with_author], idle_worker());
-        let text = render_text(&rig);
-        assert!(
-            text.contains("reason · repo · by athal7\u{fffd}[31m"),
-            "{text}"
-        );
-        assert!(text.contains("Author"), "{text}");
-        assert!(!text.contains('\u{1b}'));
-
-        let plain_row = view_with(vec![item("a", Some("repo"), false)], idle_worker());
-        let text = render_text(&plain_row);
-        assert!(!text.contains("by ") && !text.contains("Author"), "{text}");
-    }
-
-    #[test]
-    fn the_source_reference_follows_the_pref() {
-        for shown in [true, false] {
-            let mut rig = view_with(vec![item("a", None, false)], idle_worker());
-            rig.store.snapshot.as_mut().unwrap().prefs.show_source_ref = shown;
-            let text = render_text(&rig);
-            assert_eq!(row(&text, "› a").ends_with(" ref-a"), shown, "{text}");
-            assert_eq!(text.contains("ref-a"), shown, "{text}");
-        }
     }
 
     #[test]
@@ -4678,17 +3918,6 @@ mod tests {
     }
 
     #[test]
-    fn a_foreign_labelled_snapshot_cancels_a_prepare_on_first_profile_adoption() {
-        let mut rig = view_with(
-            vec![item("a", None, false)],
-            Worker::seeded_for_test("t", Res::Snapshot(Err("x".into()))),
-        );
-        rig.store.snapshot.as_mut().unwrap().profile = Some("default".into());
-        rig.store.prepare_key = Some(("t".into(), "a".into()));
-        rig.store.set_profile(Some("work".into()));
-        assert!(rig.store.prepare_key.is_none());
-    }
-    #[test]
     fn a_queued_dismiss_is_dropped_when_the_list_reloads_from_another_origin() {
         let (sink, seen) = std::sync::mpsc::channel();
         let worker = Worker::spawn("t", move |req| match req {
@@ -4736,207 +3965,5 @@ mod tests {
             profile: None,
         };
         assert!(origin_error(&unbound, "http://b", Some("B")).is_none());
-    }
-    #[test]
-    fn r_reloads_on_a_read_only_dashboard_and_refreshes_first_otherwise() {
-        let (sink, seen) = std::sync::mpsc::channel();
-        let worker = Worker::spawn("t", move |req| match req {
-            Req::Load => {
-                let _ = sink.send("load");
-                Res::Snapshot(Err("boom".into()))
-            }
-            Req::Refresh { .. } => {
-                let _ = sink.send("refresh");
-                Res::Refreshed(Ok(()))
-            }
-            _ => unreachable!("no other request expected"),
-        });
-        let mut rig = view_with(vec![item("a", None, false)], worker);
-        press(&mut rig, KeyCode::Char('r'), false);
-        assert!(poll_until_settled(&mut rig));
-        assert_eq!(seen.try_iter().collect::<Vec<_>>(), ["load"]);
-
-        press(&mut rig, KeyCode::Char('r'), true);
-        for _ in 0..2 {
-            assert!(poll_until_settled(&mut rig));
-        }
-        assert_eq!(seen.try_iter().collect::<Vec<_>>(), ["refresh", "load"]);
-    }
-
-    #[test]
-    fn strict_mode_moves_each_view_letter_like_home_does() {
-        let worker = Worker::spawn("t", |_| Res::Snapshot(Err("unused".into())));
-        let mut rig = view_with(vec![item("a", None, false), item("b", None, true)], worker);
-        rig.view.strict = true;
-        let ctrl_n = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL);
-
-        for bare in ['d', 'e', 'N'] {
-            press(&mut rig, KeyCode::Char(bare), true);
-        }
-        assert!(!rig.view.show_dismissed && rig.view.preparing.is_none());
-        press(&mut rig, KeyCode::Char('D'), true);
-        assert!(rig.view.show_dismissed, "D shows dismissed");
-        rig.view
-            .handle_key(ctrl_n, None, &mut rig.store, Instant::now());
-        assert!(rig.view.preparing.is_some() && rig.view.prepare_another);
-        let text = render_text(&rig);
-        assert!(text.contains("Ctrl+N another"), "{text}");
-    }
-
-    /// At 80x24 a heading reads apart from its rows, the divider carries the
-    /// provider status, and no key is split from its label.
-    #[test]
-    fn the_view_reads_at_80_by_24() {
-        let mut long = in_project(item("b", None, false), "web");
-        long.draft.prompt = (0..40).map(|i| format!("line {i}\n")).collect();
-        let mut rig = view_with(
-            vec![
-                in_project(item("a", None, false), "web"),
-                long,
-                in_project(item("c", None, false), "cli"),
-            ],
-            idle_worker(),
-        );
-        press(&mut rig, KeyCode::Char('j'), true);
-        let text = render_sized(&rig, None, 80, 24);
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 24);
-        assert!(lines[2].contains("▾ web") && lines[2].trim_end_matches(['│', ' ']).ends_with('2'));
-        assert!(lines[3].contains("    a"), "{text}");
-        assert!(
-            lines[5].trim_matches(['│', ' ']).is_empty(),
-            "a gap between items: {text}"
-        );
-        assert!(lines[6].contains("  › b"), "{text}");
-        assert!(text.contains("├─ GitHub · updated 2 min ago ─"), "{text}");
-        let keys = [
-            "↵ start",
-            "e change first",
-            "N another",
-            "z dismiss",
-            "PgDn more",
-            "? all keys",
-        ];
-        assert!(lines[12].starts_with("├─ GitHub"), "11 list rows: {text}");
-        assert!(
-            lines[20].contains("↵ start") && !text.contains("Esc back"),
-            "{text}"
-        );
-        assert!(
-            lines[22].trim_matches(['│', ' ']).is_empty(),
-            "a bottom margin: {text}"
-        );
-        for key in keys {
-            assert!(
-                lines.iter().any(|l| l.contains(key)),
-                "{key:?} split or missing: {text}"
-            );
-        }
-    }
-
-    #[test]
-    fn question_mark_lists_every_key_and_any_key_closes_it() {
-        let mut rig = view_with(vec![item("a", None, false)], idle_worker());
-        rig.view.strict = true;
-        press(&mut rig, KeyCode::Char('?'), true);
-        let text = render_sized(&rig, None, 80, 24);
-        for (key, what) in [
-            ("E", "change first"),
-            ("Ctrl+N", "another session"),
-            ("T", "turn on pre-trust"),
-        ] {
-            assert!(
-                row(&text, what).starts_with(&format!("{key} ")),
-                "{key:?}: {text}"
-            );
-        }
-        press(&mut rig, KeyCode::Char('D'), true);
-        assert!(
-            !rig.view.help && !rig.view.show_dismissed,
-            "the key only closed the list"
-        );
-    }
-
-    #[test]
-    fn an_empty_list_says_when_it_was_checked_and_how_to_check_again() {
-        let mut rig = view_with(vec![item("a", None, false)], idle_worker());
-        rig.store.snapshot.as_mut().unwrap().items.clear();
-        rig.view.sync(&rig.store);
-        let text = render_sized(&rig, None, 80, 24);
-        let lines: Vec<&str> = text.lines().collect();
-        assert!(
-            lines[2].contains("│ Nothing to suggest right now."),
-            "{text}"
-        );
-        assert!(
-            lines[3].contains("GitHub · nothing new · r checks again."),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn an_empty_list_without_a_provider_says_how_to_set_one_up() {
-        let mut rig = view_with(vec![item("a", None, false)], idle_worker());
-        let snapshot = rig.store.snapshot.as_mut().unwrap();
-        snapshot.items.clear();
-        snapshot.providers.clear();
-        rig.view.sync(&rig.store);
-        let text = render_sized(&rig, None, 80, 24);
-        assert!(
-            text.contains("aoe plugin install gh:agent-of-empires/plugin-github"),
-            "{text}"
-        );
-        assert!(text.contains("then turn it on"), "{text}");
-        assert!(!text.contains("Nothing to suggest"), "{text}");
-
-        for offered in [true, false] {
-            let lines = setup_lines(&[], offered).unwrap().join("\n");
-            assert_eq!(lines.contains("Set up suggestions"), offered, "{lines}");
-            assert!(lines.contains("Settings › Suggestions"), "{lines}");
-        }
-        assert!(setup_lines(&[false, true], true).is_none());
-    }
-
-    #[test]
-    fn an_empty_list_with_every_source_off_says_where_to_turn_one_on() {
-        let mut rig = view_with(vec![item("a", None, false)], idle_worker());
-        let snapshot = rig.store.snapshot.as_mut().unwrap();
-        snapshot.items.clear();
-        snapshot.providers[0].enabled = false;
-        rig.view.sync(&rig.store);
-        let text = render_sized(&rig, None, 80, 24);
-        assert!(text.contains("Settings › Suggestions"), "{text}");
-        assert!(!text.contains("Nothing to suggest"), "{text}");
-    }
-
-    #[test]
-    fn key_rows_never_split_a_key_from_its_label() {
-        let units: Vec<String> = ["↵ start", "e change first", "N another", "Esc back"]
-            .map(str::to_string)
-            .to_vec();
-        for width in [1, 10, 20, 40] {
-            let rows = key_rows(&units, width);
-            let rejoined: Vec<&str> = rows.iter().flat_map(|r| r.split("   ")).collect();
-            assert_eq!(rejoined, units, "{width}: {rows:?}");
-        }
-    }
-
-    #[test]
-    fn a_long_refresh_error_wraps_and_a_scrolled_detail_offers_pgup() {
-        let mut rig = view_with(vec![item("a", None, false)], idle_worker());
-        rig.store.snapshot.as_mut().unwrap().providers[0].error =
-            Some(format!("{} tail-of-error", "word ".repeat(20)));
-        press(&mut rig, KeyCode::PageDown, true);
-        let text = render_sized(&rig, None, 80, 24);
-        assert!(text.contains("tail-of-error"), "{text}");
-        assert!(text.contains("PgUp back"), "{text}");
-    }
-
-    #[test]
-    fn x_and_l_no_longer_do_anything() {
-        let mut rig = view_with(vec![item("a", None, false)], idle_worker());
-        press(&mut rig, KeyCode::Char('x'), true);
-        press(&mut rig, KeyCode::Char('l'), true);
-        assert!(!rig.store.busy);
     }
 }

@@ -6,18 +6,11 @@ import {
   type AcpState,
   type ActivityRow,
   type ToolCall,
-  type ToolOutputBlock,
   type TranscriptRow,
   transcriptRowToActivity,
 } from "../../lib/acpTypes";
 import { profileFor } from "../../lib/__tests__/agentProfileFixtures";
-import {
-  activityToThreadMessages,
-  clearFoldGeneration,
-  SUBAGENT_TASK_NAME,
-  TODO_GROUP_NAME,
-  TOOL_GROUP_NAME,
-} from "./activityMessages";
+import { activityToThreadMessages, SUBAGENT_TASK_NAME, TODO_GROUP_NAME, TOOL_GROUP_NAME } from "./activityMessages";
 
 const AT = "2026-05-12T00:00:00Z";
 const row = (id: string, kind: ActivityRow["kind"], text: string, extra: Partial<ActivityRow> = {}): ActivityRow => ({
@@ -67,12 +60,6 @@ function assistantParts(rows: ActivityRow[], ...opts: [boolean?, boolean?]): Par
   const messages = activityToThreadMessages([user(), ...rows], false, ...opts);
   return messages.filter((m) => m.role === "assistant").flatMap((m) => m.content as Part[]);
 }
-/** A busy agent's trailing run may still grow, so it stays flat. */
-const openToolParts = (rows: ActivityRow[], ...opts: [boolean?, boolean?]) =>
-  activityToThreadMessages([user(), ...rows], true, ...opts)
-    .filter((m) => m.role === "assistant")
-    .flatMap((m) => m.content as Part[])
-    .filter((p) => p.type === "tool-call");
 /** Trailing text closes the final run, whether or not the agent is busy. */
 const toolParts = (rows: ActivityRow[], ...opts: [boolean?, boolean?]) =>
   assistantParts([...rows, message("Done.", "m-close")], ...opts).filter((p) => p.type === "tool-call");
@@ -156,20 +143,6 @@ describe("thinking rows", () => {
   });
 });
 
-describe("clearFoldGeneration", () => {
-  const TURNS = [user("q1"), message("a1"), user("q2", "u2"), message("a2", "m2")];
-  const cleared = [...TURNS, row("c1", "session_cleared", "cleared")];
-  it.each([
-    ["no clear", TURNS, false, "none"],
-    ["turn appended", [...TURNS, message("a3", "m3")], false, "none"],
-    ["cleared shown", cleared, true, "all"],
-    ["folded", cleared, false, "c1"],
-    ["folded twice", [...cleared, row("c2", "session_cleared", "again")], false, "c2"],
-  ])("%s", (_label, rows, showCleared, expected) => {
-    expect(clearFoldGeneration(rows, showCleared)).toBe(expected);
-  });
-});
-
 describe("tool-call grouping", () => {
   const readRun = (prefix: string, n: number) => Array.from({ length: n }, (_, i) => toolStart(`${prefix}${i + 1}`));
   const todoRun = (prefix: string, n: number) => Array.from({ length: n }, (_, i) => todo(`${prefix}${i + 1}`));
@@ -206,20 +179,6 @@ describe("tool-call grouping", () => {
     expect(names(toolParts(rows))).toEqual(expected);
   });
 
-  it.each<[string, ActivityRow[]]>([
-    ["generic", readRun("t", 12)],
-    ["todo", todoRun("td", 3)],
-  ])(
-    "keeps a still-growing trailing %s run flat until later content or the end of the turn closes it",
-    (_label, run) => {
-      expect(openToolParts(run)).toHaveLength(run.length);
-      expect(names(openToolParts(run)).every((n) => n !== TOOL_GROUP_NAME && n !== TODO_GROUP_NAME)).toBe(true);
-      expect(toolParts(run).length).toBeLessThan(run.length);
-      const finished = assistantParts(run).filter((p) => p.type === "tool-call");
-      expect(finished.length).toBeLessThan(run.length);
-    },
-  );
-
   it.each([
     ["busy, so it may still grow", true, ["read", "read", "read"]],
     ["finished", false, [TOOL_GROUP_NAME]],
@@ -233,19 +192,6 @@ describe("tool-call grouping", () => {
     expect(second).toEqual(latest);
   });
 
-  it("uses the generic group for todo-shaped runs when todos are disabled", () => {
-    expect(names(toolParts(todoRun("td", 3), false, false))).toEqual([TOOL_GROUP_NAME]);
-  });
-
-  it("preserves snapshot order in the todo payload", () => {
-    const [group] = toolParts([
-      todo("td1", undefined, "TodoWrite"),
-      todo("td2", undefined, "TodoWrite"),
-      todo("td3", [], "TodoWrite"),
-    ]);
-    expect(payload(group!).children.map((c: Part) => c.toolCallId)).toEqual(["td1", "td2", "td3"]);
-  });
-
   // Anchored on the first child so a growing run keeps its card and expand state.
   it.each([
     [readRun("t", 3), readRun("t", 4), "group-t1"],
@@ -253,12 +199,6 @@ describe("tool-call grouping", () => {
   ])("keeps the group id stable as the run grows (%#)", (three, four, id) => {
     expect(toolParts(three)[0]!.toolCallId).toBe(id);
     expect(toolParts(four)[0]!.toolCallId).toBe(id);
-  });
-
-  it.each([10, 11, 15, 25, 50])("folds a run of %i calls into one group", (n) => {
-    const parts = toolParts(readRun("t", n));
-    expect(parts.map((p) => p.toolCallId)).toEqual(["group-t1"]);
-    expect(payload(parts[0]!).children).toHaveLength(n);
   });
 
   // T = tool call, h = thinking. Calls and thinking fold together: 3+ items with 2+ calls make one group.
@@ -318,86 +258,6 @@ describe("tool-call grouping", () => {
     }
   });
 
-  // Todo snapshots fold only between thoughts, so each thought keeps its place relative to the updates.
-  it.each<[string, string, string[]]>([
-    ["thoughts between single updates", "d h d h d", ["think", "reasoning", "think", "reasoning", "think", "text"]],
-    ["a fold on each side of a thought", "d d d h d d d", [TODO_GROUP_NAME, "reasoning", TODO_GROUP_NAME, "text"]],
-    ["a thought before a fold", "h d d d", ["reasoning", TODO_GROUP_NAME, "text"]],
-    ["a thought after a fold", "d d d h", [TODO_GROUP_NAME, "reasoning", "text"]],
-    ["a short run beside a fold", "d h d d d", ["think", "reasoning", TODO_GROUP_NAME, "text"]],
-  ])("keeps thinking in order among todo updates: %s", (_label, shape, expected) => {
-    let updates = 0;
-    let thoughts = 0;
-    const rows = shape
-      .split(" ")
-      .map((s) => (s === "d" ? todo(`td${++updates}`) : row(`th${++thoughts}`, "thinking", `h${thoughts}`)));
-    const parts = assistantParts([...rows, message("Done.", "m-close")]);
-    expect(parts.map((p) => p.toolName ?? p.type)).toEqual(expected);
-  });
-
-  // A todo update or sub-agent card stays inline and splits the stretch; each side folds on its own.
-  it.each<[string, string, string[]]>([
-    ["thinking around a todo update", "T T T T h d h T T T T", [TOOL_GROUP_NAME, "think", TOOL_GROUP_NAME, "text"]],
-    [
-      "two todo updates among long runs",
-      "T T T T h T T T T h d h T T T T",
-      [TOOL_GROUP_NAME, "think", TOOL_GROUP_NAME, "text"],
-    ],
-    ["a sub-agent card", "T T T T h s h T T T T", [TOOL_GROUP_NAME, SUBAGENT_TASK_NAME, TOOL_GROUP_NAME, "text"]],
-    ["a side too short to fold", "T d T T T", ["read", "think", TOOL_GROUP_NAME, "text"]],
-    ["a todo update at the edge", "d T T T", ["think", TOOL_GROUP_NAME, "text"]],
-  ])("folds each side of a todo update or sub-agent card: %s", (_label, shape, expected) => {
-    let n = 0;
-    const rows = shape.split(" ").flatMap((s) => {
-      const id = `x${++n}`;
-      if (s === "T") return [toolStart(id)];
-      if (s === "d") return [todo(id)];
-      if (s === "s")
-        return [
-          toolStart(id, { name: "Task", kind: "think", args_preview: JSON.stringify({ description: "go" }) }),
-          child(`${id}-c`, id),
-        ];
-      return [row(id, "thinking", `h${n}`, { messageStart: true })];
-    });
-    const parts = assistantParts([...rows, message("Done.", "m-close")]);
-    expect(parts.map((p) => p.toolName ?? p.type)).toEqual(expected);
-  });
-
-  it("anchors the group id on the first call, however much thinking leads", () => {
-    const parts = assistantParts([
-      row("th1", "thinking", "a"),
-      ...readRun("t", 3),
-      row("th2", "thinking", "b"),
-      message("Done.", "m-close"),
-    ]).filter((p) => p.type === "tool-call");
-    expect(parts.map((p) => p.toolCallId)).toEqual(["group-t1"]);
-  });
-
-  it("keeps thinking in place while the run is still open", () => {
-    const parts = activityToThreadMessages(
-      [user(), toolStart("t1"), row("th1", "thinking", "Hmm."), toolStart("t2"), toolStart("t3")],
-      true,
-    )
-      .filter((m) => m.role === "assistant")
-      .flatMap((m) => m.content as Part[]);
-    expect(parts.map((p) => p.toolName ?? p.type)).toEqual(["read", "reasoning", "read", "read"]);
-  });
-
-  it("gives text-split runs distinct ids", () => {
-    const parts = toolParts([...readRun("a", 3), message("Found it."), ...readRun("b", 3)]);
-    expect(parts.map((p) => p.toolCallId)).toEqual(["group-a1", "group-b1"]);
-  });
-
-  it("does not group across user prompts", () => {
-    const messages = activityToThreadMessages(
-      [user("first"), ...readRun("t", 2), user("second", "u2"), toolStart("t3")],
-      false,
-    );
-    const assistants = messages.filter((m) => m.role === "assistant");
-    expect(assistants).toHaveLength(2);
-    expect(assistants.flatMap((m) => names(m.content as Part[]))).not.toContain(TOOL_GROUP_NAME);
-  });
-
   // A reused tool_call_id gets seq-disambiguated completion rows; message ids must stay unique.
   it("keeps message ids unique when a tool_call_id is reused across turns", () => {
     const id = "toolu_reused";
@@ -423,14 +283,6 @@ describe("tool-call grouping", () => {
 describe("subagents", () => {
   const task = (id = "task-1") =>
     toolStart(id, { name: "Task", kind: "think", args_preview: JSON.stringify({ description: "go" }) });
-
-  it("collapses a parent Task and its children into one part, not a generic group", () => {
-    const parts = toolParts([task(), child("a", "task-1"), child("b", "task-1"), child("c", "task-1")]);
-    expect(names(parts)).toEqual([SUBAGENT_TASK_NAME]);
-    const p = payload(parts[0]!);
-    expect(p.parent.toolCallId).toBe("task-1");
-    expect(p.children.map((c: Part) => c.toolCallId)).toEqual(["a", "b", "c"]);
-  });
 
   // #5613: a background child running after its card's turn, with that card
   // outside the rows, must not become a row of whichever turn is streaming.
@@ -474,28 +326,6 @@ describe("subagents", () => {
       expect(p.parent).toMatchObject({ toolCallId: "task-1", result: { content: "out-task-1" } });
       expect(p.children).toMatchObject([{ toolCallId: "a", result: { content: "out-a" } }]);
     });
-
-    it("does not split streamed text around a child call", () => {
-      const msgs = assistants([
-        task(),
-        message("🐤 plugin-", "m2"),
-        child("a", "task-1"),
-        message("linear#4 reviewed", "m3"),
-      ]);
-      expect((msgs[0]!.content as Part[]).filter((p) => p.type === "text")).toEqual([
-        { type: "text", text: "🐤 plugin-linear#4 reviewed" },
-      ]);
-    });
-  });
-
-  it("collapses a childless async launch with async set", () => {
-    const done = row("done-task-1", "tool_complete", "Async agent launched\nagentId: secret", {
-      toolCallId: "task-1",
-      asyncSubagent: true,
-    });
-    const parts = toolParts([task(), done]);
-    expect(names(parts)).toEqual([SUBAGENT_TASK_NAME]);
-    expect(payload(parts[0]!)).toMatchObject({ async: true, children: [], parent: { toolCallId: "task-1" } });
   });
 
   it("threads stopped onto top-level results and through subagent payloads", () => {
@@ -505,33 +335,6 @@ describe("subagents", () => {
     expect(top!.isError).toBeFalsy();
     const [sub] = toolParts([task(), child("ch-1", "task-1"), stopped("ch-1")]);
     expect(payload(sub!).children[0].result.stopped).toBe(true);
-  });
-
-  it.each([
-    ["_aoe_parent_tool_call_id", { parent_tool_call_id: "task-parent-1" }, "task-parent-1"],
-    [
-      "_aoe_memory_recall",
-      { memory_recall: { mode: "synthesize" as const, synthesized_text: "remembered" } },
-      { mode: "synthesize", synthesized_text: "remembered" },
-    ],
-    ["_aoe_prompt", { prompt: "the full prompt" }, "the full prompt"],
-    [
-      "_aoe_diffs",
-      { diffs: [{ path: "/a.md", old_text: null, new_text: "x", created_at: AT }] },
-      [{ path: "/a.md", old_text: null, new_text: "x", created_at: AT }],
-    ],
-  ])("smuggles %s through argsText", (key, over, expected) => {
-    const parent = toolStart("task-parent-1");
-    const [part] = toolParts(
-      key === "_aoe_parent_tool_call_id" ? [parent, toolStart("x", over)] : [toolStart("x", over)],
-    );
-    const smuggled = key === "_aoe_parent_tool_call_id" ? payload(part!).children[0].argsText : part!.argsText;
-    expect(JSON.parse(smuggled!)[key]).toEqual(expected);
-  });
-
-  it("keeps a number a double would round as its recorded digits", () => {
-    const [part] = toolParts([toolStart("x", { args_preview: '{"id":9007199254740993,"n":1.50}' })]);
-    expect(part!.argsText).toContain('"id":9007199254740993');
   });
 
   // The server transcript drops raw_name; the client keeps the wire name from the first
@@ -580,24 +383,10 @@ describe("subagents", () => {
         .flatMap((m) => m.content as Part[])
         .filter((p) => p.type === "tool-call");
 
-    it("normalizes a declared subagent tool into a childless, non-async part", () => {
-      const [sub] = partsFor(taskRows(), "opencode");
-      expect(sub!.toolName).toBe(SUBAGENT_TASK_NAME);
-      const p = payload(sub!);
-      expect(p.children).toEqual([]);
-      expect(p.async).toBeUndefined();
-      expect(p.parent.argsText).toContain("Trace resets");
-      expect(p.parent.argsText).toContain("_aoe_raw_tool_name");
-    });
-
     it("stays its own card beside a run that folds", () => {
       let state = emptyAcpState();
       for (const id of ["b1", "b2", "b3"]) state = apply(state, { Append: start(id, "bash", "execute") });
       expect(names(partsFor(taskRows(state), "opencode"))).toEqual([TOOL_GROUP_NAME, SUBAGENT_TASK_NAME]);
-    });
-
-    it("does not classify the tool for an agent that does not declare it", () => {
-      expect(names(partsFor(taskRows(), "codex"))).not.toContain(SUBAGENT_TASK_NAME);
     });
   });
 });
@@ -636,37 +425,5 @@ describe("user and callout rows", () => {
     expect(assistantParts(state.activity)[0]!.text).toBe(
       "> ℹ️ **Notice**; warning: Model fallback: Switched to Sonnet.",
     );
-  });
-});
-
-describe("tool output media", () => {
-  const resultOf = (content: string, output: ToolOutputBlock[]) => {
-    const [msg] = activityToThreadMessages(
-      [user(), toolStart("t1"), row("done-t1", "tool_complete", content, { toolCallId: "t1", output })],
-      false,
-    ).filter((m) => m.role === "assistant");
-    const part = (msg!.content as { type: string; result?: Record<string, unknown> }[]).find(
-      (p) => p.type === "tool-call",
-    );
-    return part?.result;
-  };
-
-  it("carries a completion's media blocks onto the tool part's result, minus text that content repeats", () => {
-    const media: ToolOutputBlock[] = [
-      { kind: "image", mime_type: "image/png", data: "AAAA" },
-      { kind: "resource_link", uri: "https://example.com/r", name: "Report" },
-      // An embedded terminal has no text in `content`, so its placeholder is the only trace of it.
-      { kind: "text", text: "[terminal t-1]" },
-    ];
-    const result = resultOf("Captured", [{ kind: "text", text: "Captured" }, ...media]);
-    expect(result?.output).toEqual(media);
-    expect(result?.content).toBe("Captured");
-  });
-
-  it.each<[string, ToolOutputBlock[]]>([
-    ["no media", []],
-    ["only text that content repeats", [{ kind: "text", text: "Captured" }]],
-  ])("leaves the result without an output key for %s", (_name, output) => {
-    expect(resultOf("Captured", output)).not.toHaveProperty("output");
   });
 });

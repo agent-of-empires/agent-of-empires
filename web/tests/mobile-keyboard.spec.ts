@@ -14,14 +14,8 @@ async function simulateKeyboardOpen(page: Page, keyboardPx: number) {
     const vv = window.visualViewport;
     if (!vv) return;
     const newVvH = window.innerHeight - keyboardPx;
-    Object.defineProperty(vv, "height", {
-      get: () => newVvH,
-      configurable: true,
-    });
-    Object.defineProperty(vv, "offsetTop", {
-      get: () => 0,
-      configurable: true,
-    });
+    Object.defineProperty(vv, "height", { get: () => newVvH, configurable: true });
+    Object.defineProperty(vv, "offsetTop", { get: () => 0, configurable: true });
     vv.dispatchEvent(new Event("resize"));
   }, keyboardPx);
 }
@@ -65,10 +59,7 @@ test.describe("Mobile keyboard detection and layout", () => {
     const handle = await mockTerminalApis(page);
     await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
     // Disable auto-open-on-select so the keyboard starts closed; this suite covers detection, layout, and the typing bar.
-    await openSession(page, handle, {
-      mobileFontSize: 10,
-      autoOpenKeyboard: false,
-    });
+    await openSession(page, handle, { mobileFontSize: 10, autoOpenKeyboard: false });
   }
 
   test("mobile shell is fixed and rejects document-level scroll", async ({ page }) => {
@@ -81,19 +72,10 @@ test.describe("Mobile keyboard detection and layout", () => {
         configurable: true,
         value: (x: number, y: number) => calls.push([x, y]),
       });
-      Object.defineProperty(document.documentElement, "scrollTop", {
-        configurable: true,
-        value: 120,
-      });
+      Object.defineProperty(document.documentElement, "scrollTop", { configurable: true, value: 120 });
       window.dispatchEvent(new Event("scroll"));
-      Object.defineProperty(window, "scrollTo", {
-        configurable: true,
-        value: original,
-      });
-      return {
-        calls,
-        rootPosition: getComputedStyle(document.getElementById("root")!).position,
-      };
+      Object.defineProperty(window, "scrollTo", { configurable: true, value: original });
+      return { calls, rootPosition: getComputedStyle(document.getElementById("root")!).position };
     });
 
     expect(result.rootPosition).toBe("fixed");
@@ -128,44 +110,28 @@ test.describe("Mobile keyboard detection and layout", () => {
     const handle = await mockTerminalApis(page);
     await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
     // Claude's alternate-screen startup drops the first iOS input, so the selection stays a monitoring view until the keyboard opens.
-    await openSession(page, handle, {
-      mobileFontSize: 10,
-      autoOpenKeyboard: true,
-    });
+    await openSession(page, handle, { mobileFontSize: 10, autoOpenKeyboard: true });
     await expect(page.getByRole("button", { name: /^Type in terminal\./ })).toBeVisible();
     await expect(page.getByRole("button", { name: "Hide keyboard" })).toHaveCount(0);
   });
 
   test("an unknown-version profile does not keep the keyboard closed", async ({ page }) => {
     // A v2 profile is ignored, so its mobile_monitor_only must not suppress auto-open.
-    const agent_profile = {
-      ...CLAUDE_PROFILE,
-      v: 2,
-      mobile_monitor_only: true,
-    };
-    const handle = await mockTerminalApis(page, {
-      sessionFields: { agent_profile },
-    });
+    const agent_profile = { ...CLAUDE_PROFILE, v: 2, mobile_monitor_only: true };
+    const handle = await mockTerminalApis(page, { sessionFields: { agent_profile } });
     await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
     const proxyFocused = () =>
       page.evaluate(() => document.activeElement?.hasAttribute("data-keyboard-proxy") ?? false);
 
     // Workspace selection: the sidebar row.
-    await openSession(page, handle, {
-      mobileFontSize: 10,
-      autoOpenKeyboard: true,
-    });
+    await openSession(page, handle, { mobileFontSize: 10, autoOpenKeyboard: true });
     await expect.poll(proxyFocused).toBe(true);
 
     // Session selection: the in-app notification tap.
     await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
     await expect.poll(proxyFocused).toBe(false);
     await page.evaluate(() =>
-      window.dispatchEvent(
-        new CustomEvent("aoe-open-session", {
-          detail: { sessionId: "pinch-test" },
-        }),
-      ),
+      window.dispatchEvent(new CustomEvent("aoe-open-session", { detail: { sessionId: "pinch-test" } })),
     );
     await expect.poll(proxyFocused).toBe(true);
   });
@@ -291,21 +257,11 @@ test.describe("Mobile proxy input keydown handling", () => {
       });
       const delivered = proxy.dispatchEvent(event);
       proxy.setRangeText("reselected", proxy.value.length, proxy.value.length, "end");
-      proxy.dispatchEvent(
-        new InputEvent("input", {
-          bubbles: true,
-          inputType: "insertText",
-          data: "reselected",
-        }),
-      );
+      proxy.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: "reselected" }));
       return { data: event.data, delivered, inputType: event.inputType };
     });
     // An unprevented event also leaves the text in the proxy textarea as IME context.
-    expect(input).toEqual({
-      data: "reselected",
-      delivered: true,
-      inputType: "insertText",
-    });
+    expect(input).toEqual({ data: "reselected", delivered: true, inputType: "insertText" });
     await expect
       .poll(() => terminal.liveMessages.map((message) => message.toString()).join("\n"))
       .toContain("reselected");

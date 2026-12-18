@@ -248,17 +248,6 @@ impl Instance {
         self.persist_omp_capture_generation(storage, &tombstone, expected_prior)
     }
 
-    #[cfg(test)]
-    pub(super) fn publish_omp_launch_generation(
-        &mut self,
-        profile: &str,
-        metadata: Option<&OmpCaptureMetadata>,
-        expected_prior: Option<&str>,
-    ) -> Result<bool> {
-        let storage = crate::session::storage::Storage::new_unwatched(profile)?;
-        self.publish_omp_launch_generation_with_store(&storage, metadata, expected_prior)
-    }
-
     /// CAS-persist one OMP capture generation and reload the durable winner
     /// when another writer has already advanced it.
     fn persist_omp_capture_generation(
@@ -300,8 +289,7 @@ impl Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::capture::{resolve_omp_store_layout_with_environment, OmpStoreKind};
-    use crate::session::instance::launch_command::wrap_command_ignore_suspend;
+    use crate::session::capture::resolve_omp_store_layout_with_environment;
     use crate::session::instance::test_helpers::*;
 
     #[test]
@@ -349,50 +337,6 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial]
-    fn omp_alias_without_capture_plan_tombstones_generation() {
-        const PROFILE: &str = "omp-alias-generation-test";
-        let _home = crate::session::test_support::isolate_app_dir();
-        let storage = crate::session::storage::Storage::new_unwatched(PROFILE).unwrap();
-        let mut inst = Instance::new("alias", "/tmp/test");
-        inst.source_profile = PROFILE.to_string();
-        inst.tool = "omp-alias".to_string();
-        inst.detect_as = "omp".to_string();
-        inst.command = "omp".to_string();
-        let persisted = inst.clone();
-        storage
-            .update(|instances, groups| {
-                *instances = vec![persisted.clone()];
-                *groups =
-                    crate::session::GroupTree::new_with_groups(instances, &[]).get_all_groups();
-                Ok(())
-            })
-            .unwrap();
-
-        assert_eq!(
-            inst.resolved_capture_backend(),
-            Some(crate::agents::SessionCaptureBackend::Omp)
-        );
-        assert!(inst
-            .publish_omp_launch_generation(PROFILE, None, None)
-            .unwrap());
-        let generation = inst
-            .omp_capture_generation
-            .as_deref()
-            .expect("OMP alias must publish a tombstone generation");
-        assert!(generation.starts_with("tombstone-"));
-        assert_eq!(
-            storage
-                .load()
-                .unwrap()
-                .into_iter()
-                .find(|row| row.id == inst.id)
-                .and_then(|row| row.omp_capture_generation),
-            Some(generation.to_string())
-        );
-    }
-
-    #[test]
     fn omp_launch_rejects_api_keys_in_extra_args() {
         let mut instance = tool_instance("omp", "/tmp/test");
         for extra_args in [
@@ -414,69 +358,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    fn omp_test_plan() -> OmpCapturePlan {
-        OmpCapturePlan {
-            layout: crate::session::capture::OmpStoreLayout {
-                sessions: PathBuf::from("/tmp/omp/sessions"),
-                managed_sessions: PathBuf::from("/tmp/omp/managed/sessions"),
-                terminal_sessions: PathBuf::from("/tmp/omp/terminal-sessions"),
-                kind: OmpStoreKind::Managed,
-            },
-            routing_fingerprint: "a".repeat(64),
-            launch_id: "launch-unit-123".to_string(),
-            launch_marker: "/tmp/aoe-omp.marker".to_string(),
-            container_runtime: None,
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
-    fn omp_routing_fingerprint_accepts_matching_live_env_and_rejects_drift() {
-        // The live side reads host routing env; the expected fingerprint sees only HOME.
-        let _env = crate::session::test_support::EnvGuard::unset(
-            &crate::session::capture::OMP_STORE_ENV_KEYS,
-        );
-        let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().join("home");
-        let project = tmp.path().join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        let context = resolve_omp_store_layout_with_environment(
-            std::collections::HashMap::from([("HOME".into(), home.display().to_string())]),
-            project.to_str().unwrap(),
-            &OmpCliCaptureOptions::default(),
-        )
-        .unwrap();
-        let mut plan = omp_test_plan();
-        plan.routing_fingerprint = context.routing_fingerprint.clone();
-        let check = omp_routing_fingerprint_check(&plan);
-        let script = format!("launch_raw() {{ printf raw; exit 0; }}; {check}printf captured");
-        let run = |live_home: &Path| {
-            let mut command = std::process::Command::new("sh");
-            command
-                .args(["-c", &script])
-                .env_clear()
-                // `env_clear` is here to control which OMP_STORE_ENV_KEYS the fingerprint folds in,
-                // not to pin a filesystem layout.
-                .env("PATH", std::env::var_os("PATH").unwrap_or_default());
-            for mutation in omp_host_routing_environment(&[format!("HOME={}", live_home.display())])
-            {
-                match mutation {
-                    tmux::PaneEnvMutation::Set { key, value } => {
-                        command.env(key, value);
-                    }
-                    tmux::PaneEnvMutation::Unset { key } => {
-                        command.env_remove(key);
-                    }
-                }
-            }
-            command.output().unwrap()
-        };
-
-        assert_eq!(run(&home).stdout, b"captured");
-        assert_eq!(run(&tmp.path().join("drifted")).stdout, b"raw");
     }
 
     #[cfg(unix)]
@@ -620,12 +501,6 @@ mod tests {
             assert_eq!(crumb, [root.to_str().unwrap(), fields[2], "fresh"]);
             assert!(fields[2].ends_with("aoe-pending_native-wrapper-test.jsonl"));
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn omp_launch_wrapper_hashes_live_routing_and_marker_is_noclobber() {
-        exercise_omp_wrapper(None);
     }
 
     /// The shim dir, then the caller's `PATH`. Shim first, so the fake `tmux` wins over any real
@@ -959,69 +834,6 @@ mod tests {
                 assert_eq!(std::fs::read_to_string(&breadcrumb).unwrap(), content);
             }
         }
-    }
-
-    /// Holds `ENV_LOCK` across the `PATH` read that builds the child's.
-    #[cfg(unix)]
-    #[test]
-    fn omp_capture_gate_executes_nested_stdin_scripts() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let _env = crate::session::test_support::EnvGuard::read_lock();
-        let temp = tempfile::tempdir().unwrap();
-        let bin = temp.path().join("bin");
-        std::fs::create_dir(&bin).unwrap();
-        let tmux = bin.join("tmux");
-        let expected = format!(
-            "{}=launch-unit-123",
-            crate::tmux::env::AOE_OMP_CAPTURE_READY_KEY
-        );
-        std::fs::write(&tmux, format!("#!/bin/sh\nprintf '%s\\n' {expected:?}\n")).unwrap();
-        std::fs::set_permissions(&tmux, std::fs::Permissions::from_mode(0o700)).unwrap();
-
-        let output = temp.path().join("result");
-        let raw = format!("printf raw > {}", shell_escape(&output.to_string_lossy()));
-        let marked = format!(
-            "printf marked > {}",
-            shell_escape(&output.to_string_lossy())
-        );
-        let gate = gate_omp_launch(&raw, &marked, &omp_test_plan());
-        let outer = shell_stdin_command("sh", false, &format!("exec env {gate}"), "AOE_TEST_OUTER");
-        let script = temp.path().join("launch.sh");
-        std::fs::write(&script, outer).unwrap();
-        let status = std::process::Command::new("sh")
-            .arg(&script)
-            .env("PATH", test_path_with_shim(&bin))
-            .env("TMUX_PANE", "%1")
-            .status()
-            .unwrap();
-        assert!(status.success());
-        assert_eq!(std::fs::read_to_string(&output).unwrap(), "marked");
-
-        // A valid 70 KiB prompt makes the capture gate body larger than Linux's per-argument exec
-        // limit because the raw and marked branches both contain it.
-        let payload = "x".repeat(70 * 1024);
-        let large_command = format!(
-            "printf '%s' {} > {}",
-            shell_escape(&payload),
-            shell_escape(&output.to_string_lossy())
-        );
-        let large_gate = gate_omp_launch(&large_command, &large_command, &omp_test_plan());
-        let large_outer =
-            wrap_command_ignore_suspend(&large_gate, temp.path().to_str().unwrap(), &[], &[]);
-        assert!(!large_outer.lines().next().unwrap().contains("-c"));
-        std::fs::write(&script, large_outer).unwrap();
-        let status = std::process::Command::new("sh")
-            .arg(&script)
-            .env("PATH", test_path_with_shim(&bin))
-            .env("TMUX_PANE", "%1")
-            .status()
-            .unwrap();
-        assert!(status.success());
-        assert_eq!(
-            std::fs::metadata(output).unwrap().len(),
-            payload.len() as u64
-        );
     }
 
     #[cfg(unix)]

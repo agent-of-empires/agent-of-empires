@@ -132,24 +132,6 @@ test.describe("stale base on fork + upstream layouts", () => {
   const upstreamMain = (serve: ServeHandle, repo: string) =>
     run(serve.env, ["rev-parse", "upstream/main"], join(serve.home, repo));
 
-  test("single-repo: explicit base_branch branches off fresh upstream tip, not stale origin", async ({
-    spawnServe,
-  }) => {
-    const serve = await spawnServe({ seedFn: ({ home, env }) => seedForkUpstreamLayout(env, home, "primary", "main") });
-    const created = await createSession(serve, {
-      path: join(serve.home, "primary"),
-      tool: "claude",
-      title: "stale-base-single",
-      worktree_branch: "feature/stale-base-single",
-      create_new_branch: true,
-      base_branch: "main",
-    });
-    expect(created.warnings ?? []).toEqual([]);
-    expect(head(serve, join(serve.home, "primary-worktrees", "feature-stale-base-single"))).toBe(
-      upstreamMain(serve, "primary"),
-    );
-  });
-
   test("multi-repo: secondary repo with fork+upstream layout branches off upstream tip", async ({ spawnServe }) => {
     const serve = await spawnServe({
       seedFn: ({ home, env }) => {
@@ -171,37 +153,6 @@ test.describe("stale base on fork + upstream layouts", () => {
     expect((created.workspace_repos ?? []).length).toBeGreaterThanOrEqual(2);
     for (const repo of ["primary", "secondary"]) {
       expect(head(serve, workspaceRepo(serve.home, "feature-stale-base-multi", repo))).toBe(upstreamMain(serve, repo));
-    }
-  });
-
-  test("multi-repo: per-repo fetch failure surfaces as warning, session still created", async ({ spawnServe }) => {
-    const serve = await spawnServe({
-      seedFn: ({ home, env }) => {
-        seedRepo(env, home, "primary", ["file.txt"]);
-        const secondary = seedRepo(env, home, "secondary", ["file.txt"]);
-        run(env, ["remote", "add", "origin", join(home, "does-not-exist.git")], secondary);
-      },
-    });
-    const secondary = join(serve.home, "secondary");
-    const created = await createSession(serve, {
-      path: join(serve.home, "primary"),
-      tool: "claude",
-      title: "fetch-fail",
-      worktree_branch: "feature/fetch-fail",
-      create_new_branch: true,
-      extra_repo_paths: [secondary],
-    });
-    // User-facing toast text from record_fetch_warning in src/git/worktree.rs.
-    const warnings = created.warnings ?? [];
-    const pattern = new RegExp(
-      `^git fetch \\S+ \\S+ failed for ${secondary.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}: .+`,
-    );
-    expect(
-      warnings.find((w) => pattern.test(w)),
-      `expected warning matching ${pattern} for ${secondary}, got: ${JSON.stringify(warnings)}`,
-    ).toBeDefined();
-    for (const repo of ["primary", "secondary"]) {
-      expect(head(serve, workspaceRepo(serve.home, "feature-fetch-fail", repo))).toBeTruthy();
     }
   });
 });

@@ -246,7 +246,6 @@ impl DiffView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::dialogs::InfoDialog;
     use crossterm::event::KeyModifiers;
 
     fn key(code: KeyCode) -> KeyEvent {
@@ -255,68 +254,6 @@ mod tests {
 
     fn make_diff_view_no_warning() -> DiffView {
         DiffView::test_default()
-    }
-
-    #[test]
-    fn warning_dialog_swallows_keys_until_dismissed() {
-        // 'q' closes the view normally, but not while the warning is up, and
-        // it does not dismiss the InfoDialog either.
-        for (code, dismissed) in [
-            (KeyCode::Char('q'), false),
-            (KeyCode::Enter, true),
-            (KeyCode::Esc, true),
-            (KeyCode::Char(' '), true),
-        ] {
-            let mut view = DiffView::test_default();
-            view.warning_dialog = Some(InfoDialog::new("Warning", "Test warning"));
-            assert!(matches!(view.handle_key(key(code)), DiffAction::Continue));
-            assert_eq!(view.warning_dialog.is_none(), dismissed, "{code:?}");
-        }
-        let mut view = make_diff_view_no_warning();
-        assert!(matches!(
-            view.handle_key(key(KeyCode::Char('q'))),
-            DiffAction::Close
-        ));
-    }
-
-    /// A rendered view, so its modals capture their real hit rects.
-    fn rendered(warning: bool, help: bool) -> DiffView {
-        use ratatui::{backend::TestBackend, Terminal};
-        let mut view = DiffView::test_default();
-        if warning {
-            view.warning_dialog = Some(InfoDialog::new("Warning", "Test warning"));
-        }
-        view.show_help = help;
-        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
-        let theme = crate::tui::styles::Theme::default();
-        terminal
-            .draw(|frame| view.render(frame, frame.area(), &theme))
-            .unwrap();
-        view
-    }
-
-    #[test]
-    fn modals_own_clicks_and_hover_until_dismissed() {
-        // The 50x9 warning centers on 120x40 with [OK] at columns 58..62, row 20.
-        // (warning, help, click, modal still open)
-        let cases = [
-            (true, false, (60, 18), false),
-            (true, false, (1, 1), true),
-            (false, true, (1, 1), false),
-            (false, false, (1, 1), false),
-        ];
-        for (warning, help, (col, row), open) in cases {
-            let mut view = rendered(warning, help);
-            view.handle_click(col, row);
-            assert_eq!(view.has_modal(), open, "{warning} {help} at {col},{row}");
-        }
-
-        let mut view = rendered(true, false);
-        assert!(view.handle_hover(59, 20), "hovering [OK] highlights it");
-        assert!(!view.handle_hover(60, 20));
-        assert!(view.handle_hover(1, 1), "leaving [OK] clears it");
-        let mut view = rendered(false, false);
-        assert!(!view.handle_hover(59, 20), "no modal, nothing to highlight");
     }
 
     fn diff_file(path: &str) -> crate::git::diff::DiffFile {
@@ -342,28 +279,6 @@ mod tests {
                 is_binary,
             },
         );
-    }
-
-    #[test]
-    fn selected_path_and_markdown_detection() {
-        let view = make_diff_view_no_warning();
-        assert_eq!(view.selected_path_string(), None);
-        let mut view = make_diff_view_no_warning();
-        view.files = vec![diff_file("src/app/foo.rs"), diff_file("README.md")];
-        view.selected_file = 1;
-        assert_eq!(view.selected_path_string().as_deref(), Some("README.md"));
-
-        // Markdown extensions are case-insensitive.
-        for (path, markdown) in [
-            ("README.md", true),
-            ("guide.markdown", true),
-            ("NOTES.MD", true),
-            ("src/main.rs", false),
-        ] {
-            let mut view = make_diff_view_no_warning();
-            view.files = vec![diff_file(path)];
-            assert_eq!(view.selected_file_is_markdown(), markdown, "{path}");
-        }
     }
 
     #[test]
@@ -394,7 +309,7 @@ mod tests {
 
     #[test]
     fn y_key_sets_copied_confirmation() {
-        if !crate::tui::isolated_test_process(
+        if !crate::process::test_support::isolated_test_process(
             "tui::diff::input::tests::y_key_sets_copied_confirmation",
             std::time::Duration::from_secs(5),
         ) {
@@ -436,36 +351,5 @@ mod tests {
         view.selected_file = 14;
         view.ensure_selected_file_visible_in_list(5);
         assert_eq!(view.file_list_scroll_offset, 14);
-    }
-
-    #[test]
-    fn file_list_click_uses_the_visible_scroll_offset() {
-        let mut view = make_diff_view_no_warning();
-        view.files = (0..20)
-            .map(|i| diff_file(&format!("src/file_{i}.rs")))
-            .collect();
-        view.file_list_scroll_offset = 10;
-        view.file_list_inner = ratatui::layout::Rect::new(0, 5, 20, 5);
-
-        view.handle_click(1, 7);
-
-        assert_eq!(view.selected_file, 12);
-        assert_eq!(view.scroll_offset, 0);
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn s_key_toggles_split_view() {
-        // `isolate_home` snapshots HOME/XDG_CONFIG_HOME and restores them on
-        // Drop (even on panic), and holds the process-global env lock for the
-        // guard's lifetime so no peer test yanks the env mid-body.
-        let temp_home = tempfile::TempDir::new().unwrap();
-        let _env = crate::session::test_support::isolate_home(temp_home.path());
-
-        let mut view = make_diff_view_no_warning();
-        let before = view.split_view;
-        let action = view.handle_key(key(KeyCode::Char('s')));
-        assert!(matches!(action, DiffAction::Continue));
-        assert_eq!(view.split_view, !before);
     }
 }

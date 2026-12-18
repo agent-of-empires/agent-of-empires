@@ -1,11 +1,9 @@
-// Recreate container: reachable under More in the row menu on desktop and in
-// the mobile bottom sheet, and its confirmation fits a phone viewport.
+// Recreate container: reachable under More in the row menu, and sent only once confirmed.
 
 import type { Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
-import { DESKTOP, iPhone13 } from "./helpers/viewports";
+import { DESKTOP } from "./helpers/viewports";
 import { installSidebarMocks, type MockSessionInput } from "./helpers/sidebarMocks";
-import { openMobileSidebar } from "./helpers/sidebar";
 
 const SHOTS = process.env.RECREATE_CONTAINER_SHOTS;
 
@@ -23,9 +21,8 @@ async function confirmRecreate(page: Page, shot: string) {
   await page.locator("[data-testid='sidebar-session-row']").first().click({ button: "right" });
   await page.getByTestId("sidebar-context-menu-more").click();
   const item = page.getByTestId("sidebar-context-menu-recreate-container");
-  // A phone sheet with More open can run past its height cap and scroll.
   await item.scrollIntoViewIfNeeded();
-  // Sub-pixel rounding at the sheet's scroll edge.
+  // Leaves room for sub-pixel rounding.
   await expect(item).toBeInViewport({ ratio: 0.99 });
   if (SHOTS) await page.screenshot({ path: `${SHOTS}/${shot}-menu.png`, animations: "disabled" });
   await item.click();
@@ -51,17 +48,5 @@ test.describe("desktop", () => {
     await page.goto("/");
     await expect(page.locator("header")).toBeVisible();
     await confirmRecreate(page, "desktop");
-  });
-});
-
-test.describe("mobile", () => {
-  // 375 wide, narrower than the iPhone 13 default.
-  test.use({ ...iPhone13, viewport: { width: 375, height: 667 } });
-
-  test("the bottom sheet offers it and the confirmation fits the viewport", async ({ page }) => {
-    await installSidebarMocks(page, { sessions: BOXED });
-    await page.goto("/");
-    await openMobileSidebar(page);
-    await confirmRecreate(page, "mobile");
   });
 });

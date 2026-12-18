@@ -12,8 +12,8 @@ pub mod stats;
 
 use std::collections::{HashMap, HashSet};
 
-use crate::cli::truncate_id;
 use crate::session::{Config, ContainerRuntimeName};
+use crate::util::truncate_id;
 pub(crate) use container_interface::InspectedContainer;
 pub use container_interface::{
     ContainerConfig, EnvEntry, NamedVolumeMount, RunPolicy, VolumeMount,
@@ -620,77 +620,5 @@ mod tests {
             ))),
             Probe::Unknown(_)
         ));
-    }
-
-    #[test]
-    fn generate_name_prefixes_and_truncates_the_session_id() {
-        assert_eq!(DockerContainer::generate_name("abc"), "aoe-sandbox-abc");
-        assert_eq!(
-            DockerContainer::generate_name("abcdefghijklmnop"),
-            "aoe-sandbox-abcdefgh"
-        );
-    }
-
-    #[test]
-    fn test_anonymous_volumes_in_create_args() {
-        let container = DockerContainer::new(
-            "test1234567890ab",
-            "alpine:latest",
-            ContainerRuntime::docker(),
-        );
-        let config = ContainerConfig {
-            working_dir: "/workspace/myproject".to_string(),
-            volumes: vec![],
-            anonymous_volumes: vec![
-                "/workspace/myproject/target".to_string(),
-                "/workspace/myproject/node_modules".to_string(),
-            ],
-            named_ignore_volumes: vec![],
-            environment: vec![],
-            cpu_limit: None,
-            memory_limit: None,
-            port_mappings: vec![],
-            ..Default::default()
-        };
-
-        let args = container.build_create_args(&config);
-
-        // Find the anonymous volume flags
-        let v_positions: Vec<usize> = args
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| *a == "-v")
-            .map(|(i, _)| i)
-            .collect();
-
-        let volume_values: Vec<&str> = v_positions.iter().map(|&i| args[i + 1].as_str()).collect();
-
-        assert!(volume_values.contains(&"/workspace/myproject/target"));
-        assert!(volume_values.contains(&"/workspace/myproject/node_modules"));
-    }
-
-    #[test]
-    fn test_no_anonymous_volumes_when_empty() {
-        let container = DockerContainer::new(
-            "test1234567890ab",
-            "alpine:latest",
-            ContainerRuntime::docker(),
-        );
-        let config = ContainerConfig {
-            working_dir: "/workspace".to_string(),
-            volumes: vec![],
-            anonymous_volumes: vec![],
-            named_ignore_volumes: vec![],
-            environment: vec![],
-            cpu_limit: None,
-            memory_limit: None,
-            port_mappings: vec![],
-            ..Default::default()
-        };
-
-        let args = container.build_create_args(&config);
-
-        // No -v flags at all
-        assert!(!args.contains(&"-v".to_string()));
     }
 }

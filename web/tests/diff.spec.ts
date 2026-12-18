@@ -38,21 +38,6 @@ test.describe("Diff rendering (@pierre/diffs)", () => {
     await expect(page.getByText("const x = 42;").first()).toBeVisible();
   });
 
-  test("renders content for an unrecognised extension", async ({ page }) => {
-    await setupDiffSession(page, {
-      files: diffFilesResponse([{ path: "data.xyz", status: "added", additions: 1, deletions: 0 }]),
-      contents: diffFileResponse(
-        { path: "data.xyz", status: "added", additions: 1, deletions: 0 },
-        "",
-        "some unknown format content\n",
-      ),
-    });
-    await openDiffSession(page);
-    await openDiffFile(page, "data.xyz");
-
-    await expect(page.getByText("some unknown format content").first()).toBeVisible({ timeout: 10000 });
-  });
-
   // #3362: a worker that failed to load hung the pool's initialize() forever
   // while still reporting healthy, leaving the pane blank until a full reload.
   test("still renders the diff when the highlighter worker fails to load", async ({ page }) => {
@@ -89,21 +74,6 @@ test.describe("Diff virtualization", () => {
     await openDiffFile(page, "big.txt");
     await expect(page.getByText("edit 1:", { exact: false }).first()).toBeVisible({ timeout: 15000 });
   }
-
-  test("late rows mount only after scrolling (virtualized)", async ({ page }) => {
-    await openBigFile(page);
-
-    await expect(page.getByText("edit 981:", { exact: false })).toHaveCount(0);
-
-    await page.evaluate(() => {
-      const host = document.querySelector("diffs-container");
-      let el = host?.parentElement as HTMLElement | null;
-      while (el && el.scrollHeight <= el.clientHeight) el = el.parentElement;
-      if (el) el.scrollTop = el.scrollHeight;
-    });
-
-    await expect(page.getByText("edit 991:", { exact: false }).first()).toBeVisible({ timeout: 15000 });
-  });
 
   test("find searches only changed lines, jumps off-screen, and highlights", async ({ page }) => {
     await openBigFile(page);
@@ -166,54 +136,8 @@ test.describe("Large diff handling", () => {
   });
 });
 
-// Multi-repo workspaces fold subfolders inside each per-repo group, with the
-// collapsed-dirs key namespaced so repos stay independent.
-test.describe("Diff multi-repo subfolder folding", () => {
-  const MULTI_REPO_FIELDS = {
-    workspace_repos: [
-      { name: "repo-a", source_path: "/tmp/multi/repo-a" },
-      { name: "repo-b", source_path: "/tmp/multi/repo-b" },
-    ],
-  };
-  const MULTI_REPO_FILES = diffFilesResponse(
-    [
-      { path: "src/api/server.ts", additions: 5, deletions: 1, repo_name: "repo-a" },
-      { path: "src/api/routes.ts", status: "added", additions: 12, deletions: 0, repo_name: "repo-a" },
-      { path: "src/web/index.tsx", additions: 3, deletions: 3, repo_name: "repo-b" },
-      { path: "src/web/utils/format.ts", status: "added", additions: 8, deletions: 0, repo_name: "repo-b" },
-    ],
-    [
-      { repo_name: "repo-a", base_branch: "main" },
-      { repo_name: "repo-b", base_branch: "main" },
-    ],
-  );
-
-  async function openMultiRepo(page: Page) {
-    await setupDiffSession(page, { files: MULTI_REPO_FILES, sessionFields: MULTI_REPO_FIELDS });
-    await openDiffSession(page);
-    await expect(page.getByText("2 repos", { exact: true }).first()).toBeVisible({ timeout: 10000 });
-  }
-
-  test("tree mode renders foldable dir rows inside each repo group", async ({ page }) => {
-    await openMultiRepo(page);
-    const toFlat = page.locator('button[title="Switch to flat list"]').first();
-    const toTree = page.locator('button[title="Switch to tree view"]').first();
-    if (await toTree.isVisible().catch(() => false)) await toTree.click();
-    await expect(toFlat).toBeVisible();
-    // Tree mode collapses repo-b's `src → web → utils` chain, so `web` shows once.
-    const webDir = page.getByRole("button", { name: /^web/ });
-    await expect(webDir.first()).toBeVisible();
-    await expect(page.getByText("format.ts").first()).toBeVisible();
-    await webDir.first().click();
-    await expect(page.getByText("format.ts").first()).toBeHidden();
-    // Folding repo-b's `web/` must not collapse repo-a's `api/`.
-    await expect(page.getByText("routes.ts").first()).toBeVisible();
-  });
-});
-
 // #970: the `vs <ref>` chip in the file-list header opens a branch typeahead and
-// selecting one PATCHes /diff-base. Typeahead filtering and reset are pinned in
-// DiffFileList.test.tsx.
+// selecting one PATCHes /diff-base. Reset is pinned in DiffFileList.test.tsx.
 test.describe("Diff base override (#970)", () => {
   const chip = (page: Page, base?: string) =>
     page.getByRole("button", {

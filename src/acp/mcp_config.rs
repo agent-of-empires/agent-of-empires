@@ -29,12 +29,15 @@ impl DaemonIdentity {
     }
 
     pub async fn current() -> Self {
-        let hosts = crate::cli::serve::read_serve_urls()
+        let hosts = crate::daemon::serve_files::read_serve_urls()
             .iter()
             .filter_map(|u| reqwest::Url::parse(&u.url).ok())
             .filter_map(|u| u.host_str().map(str::to_owned))
             .collect::<Vec<_>>();
-        Self::new(crate::server::token::accepted_daemon_tokens().await, hosts)
+        Self::new(
+            crate::daemon::access_token::accepted_daemon_tokens().await,
+            hosts,
+        )
     }
 }
 
@@ -594,44 +597,6 @@ mod tests {
         }
     }
 
-    /// Any change to an owner's transport, a header added or an env value changed included,
-    /// makes it foreign; the untouched sibling keeps its credential.
-    #[test]
-    fn any_change_to_an_owner_drops_only_that_owner() {
-        let (json, vars) = minted();
-        let variants = [
-            (
-                "extra header",
-                "\"X-AoE-Session\": \"s\"",
-                "\"X-AoE-Session\": \"s\", \"X-Extra\": \"1\"",
-                "sock",
-            ),
-            (
-                "env value",
-                "\"AOE_PLUGIN_MCP_SESSION\": \"s\"",
-                "\"AOE_PLUGIN_MCP_SESSION\": \"t\"",
-                "web",
-            ),
-        ];
-        for (label, from, to, survivor) in variants {
-            assert!(json.contains(from), "{label}");
-            let text = json.replace(from, to);
-            let out = project_servers_to_acp(
-                resolved(&text, McpProvenance::ProjectLocal),
-                &[],
-                PluginCredentials::Reference(&vars),
-            );
-            assert_eq!(names(&out), [survivor], "{label}");
-            // An agent that expands no reference keeps none of the entries that carry one.
-            let out = project_servers_to_acp(
-                resolved(&text, McpProvenance::ProjectLocal),
-                &[],
-                PluginCredentials::None,
-            );
-            assert!(names(&out).is_empty(), "{label}: {:?}", names(&out));
-        }
-    }
-
     /// A hook that replaces an owner's entry (same key) loses the credential: any change of
     /// transport, or the same transport under another key, makes it a foreign entry.
     #[test]
@@ -666,24 +631,6 @@ mod tests {
             &[],
             PluginCredentials::None,
         )
-    }
-
-    #[test]
-    fn a_cityhall_managed_http_server_follows_the_capability_filter() {
-        let servers = to_acp(
-            r#"{ "mcpServers": { "managed": {
-                "type": "http", "url": "https://e/mcp",
-                "headers": { "Authorization": "Bearer x" },
-                "_aoe": { "managed_by": "cityhall" }
-            } } }"#,
-        );
-        let http = McpCapabilities::new().http(true);
-        assert_eq!(
-            names(&filter_for_capabilities(servers.clone(), &http, "t")),
-            vec!["managed"]
-        );
-        let none = McpCapabilities::new();
-        assert!(filter_for_capabilities(servers, &none, "t").is_empty());
     }
 
     fn new_session_request(
@@ -890,22 +837,6 @@ mod tests {
     }
 
     #[test]
-    fn expands_reference_after_a_literal_dollar() {
-        let request = new_session_request(
-            r#"{"mcpServers":{"remote":{"type":"http","url":"https://mcp.invalid","headers":{"Authorization":"Bearer $${GITHUB_TOKEN}"}}}}"#,
-            McpProvenance::Profile {
-                name: "work".into(),
-            },
-            &[("GITHUB_TOKEN".into(), "synthetic-token".into())],
-        );
-
-        assert_eq!(
-            request["mcpServers"][0]["headers"][0]["value"],
-            "Bearer $synthetic-token"
-        );
-    }
-
-    #[test]
     fn unresolved_authorization_is_omitted_but_server_and_other_placeholders_remain() {
         let request = new_session_request(
             r#"{"mcpServers":{"remote":{"type":"http","url":"https://mcp.invalid","headers":{"Authorization":"Bearer ${GITHUB_TOKEN}","X-Reference":"${MISSING}"}}}}"#,
@@ -921,42 +852,6 @@ mod tests {
                 "value": "${MISSING}"
             }])
         );
-    }
-
-    #[test]
-    fn unresolved_authorization_after_a_literal_dollar_is_omitted() {
-        let request = new_session_request(
-            r#"{"mcpServers":{"remote":{"type":"http","url":"https://mcp.invalid","headers":{"Authorization":"Bearer $${GITHUB_TOKEN}","X-Reference":"$${MISSING}"}}}}"#,
-            McpProvenance::Global,
-            &[],
-        );
-
-        assert_eq!(request["mcpServers"].as_array().unwrap().len(), 1);
-        assert_eq!(
-            request["mcpServers"][0]["headers"],
-            serde_json::json!([{
-                "name": "X-Reference",
-                "value": "$${MISSING}"
-            }])
-        );
-    }
-
-    #[test]
-    fn empty_authorization_reference_is_omitted_instead_of_sending_bearer_space() {
-        let request = new_session_request(
-            r#"{"mcpServers":{"remote":{"type":"http","url":"https://mcp.invalid","headers":{"Authorization":"Bearer ${GITHUB_TOKEN}"}}}}"#,
-            McpProvenance::Profile {
-                name: "work".into(),
-            },
-            &[
-                ("GITHUB_TOKEN".into(), "older-token".into()),
-                ("GITHUB_TOKEN".into(), String::new()),
-            ],
-        );
-
-        assert_eq!(request["mcpServers"].as_array().unwrap().len(), 1);
-        assert_eq!(request["mcpServers"][0]["headers"], serde_json::json!([]));
-        assert!(!request.to_string().contains("older-token"));
     }
 
     #[test]

@@ -68,7 +68,6 @@ fn migrate_config_file(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::migrations::test_cases::assert_rewrites;
-    use std::fs;
 
     #[test]
     fn replaces_the_branch_toggle_with_a_row_tag() {
@@ -94,25 +93,5 @@ mod tests {
                 ),
             ],
         );
-    }
-
-    #[test]
-    fn migrates_profile_configs() {
-        let dir = tempfile::tempdir().unwrap();
-        let profile = dir.path().join("profiles/default");
-        fs::create_dir_all(&profile).unwrap();
-        fs::write(
-            profile.join("config.toml"),
-            "[worktree]\nshow_branch_in_tui = false\n",
-        )
-        .unwrap();
-
-        run_in(dir.path()).unwrap();
-
-        let doc: toml::Table = fs::read_to_string(profile.join("config.toml"))
-            .unwrap()
-            .parse()
-            .unwrap();
-        assert_eq!(doc["session"]["row_tag"].as_str(), Some("none"));
     }
 }

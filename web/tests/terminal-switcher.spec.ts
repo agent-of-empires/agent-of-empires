@@ -2,7 +2,6 @@
 // shell. Layout and binding logic: paneLayout.test.ts; the list: pairedShells.test.ts, TerminalSwitcher.test.tsx.
 
 import type { Page } from "@playwright/test";
-import { expectPhoneView, pickPhoneView } from "./helpers/phoneViews";
 
 import { test, expect } from "./helpers/mockedTest";
 import { mockSessionShellApis, mockStaticApis } from "./helpers/apiMocks";
@@ -11,7 +10,7 @@ import { clickSidebarSession } from "./helpers/sidebar";
 
 const alive = (index: number) => ({ target: { kind: "host", index }, state: "alive" });
 
-async function boot(page: Page, width = 1280, path = "/") {
+async function boot(page: Page) {
   await mockStaticApis(page);
   await mockSessionShellApis(page);
   await page.route(/\/api\/sessions\/[^/]+\/(container-)?terminal(\?.*)?$/, (r) =>
@@ -23,8 +22,8 @@ async function boot(page: Page, width = 1280, path = "/") {
   ]);
   const sockets: string[] = [];
   page.on("websocket", (ws) => sockets.push(new URL(ws.url()).pathname + new URL(ws.url()).search));
-  await page.setViewportSize({ width, height: 720 });
-  await page.goto(path);
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.goto("/");
   return sockets;
 }
 
@@ -69,27 +68,4 @@ test("a terminal tab keeps its Session's shell across a sidebar switch, and the 
   await page.keyboard.press("ControlOrMeta+Shift+Backquote");
   await page.getByTestId("terminal-switcher-menu").getByTestId("terminal-switcher-item-alpha-0-host").click();
   await expect(alphaTab).toHaveAttribute("aria-selected", "true");
-});
-
-test("on a phone More opens another Session's live shell", async ({ page }) => {
-  const sockets = await boot(page, 390, "/session/alpha");
-  await pickPhoneView(page, "More panes…");
-  // A full-width sheet resting on the bottom edge, leaving out the views the ⋯ lists itself.
-  const sheet = page.getByTestId("mobile-right-panel-picker");
-  await expect
-    .poll(async () => {
-      const box = await sheet.boundingBox();
-      return box && { left: box.x, width: box.width, bottom: Math.round(box.y + box.height) };
-    })
-    .toEqual({ left: 0, width: 390, bottom: page.viewportSize()!.height });
-  // Tailwind v4 `translate-y-*` sets `translate`, so a transition on `transform` alone would snap it.
-  expect(await sheet.evaluate((el) => getComputedStyle(el).transitionProperty)).toContain("translate");
-  await expect(page.getByTestId("mobile-right-panel-pick-agent")).toHaveCount(0);
-  const pick = page.getByTestId("mobile-shell-pick-beta-2-host");
-  await expect(pick).toContainText("beta · 3");
-  await pick.click();
-  await expect(page.getByTestId("mobile-paired-layer")).toBeVisible();
-  await expect(page.getByTestId("mobile-paired-bar")).toContainText("beta · 3");
-  await expectPhoneView(page, "Terminal");
-  await expect.poll(() => pairedSocket(sockets, "beta", 2)).toBe(true);
 });

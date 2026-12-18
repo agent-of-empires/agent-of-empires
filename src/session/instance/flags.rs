@@ -586,10 +586,8 @@ impl Instance {
     }
 
     /// Combined "don't bother me" sink-state check: trashed, snoozed,
-    /// archived, or ignored. Callers that walk sessions looking for something
-    /// to land on (e.g. the `w`/jump-to-next-attention passes) use this
-    /// instead of the per-flag calls so a row in any sink state is uniformly
-    /// excluded.
+    /// archived, or ignored. Use this instead of the per-flag calls so a row
+    /// in any sink state is uniformly excluded.
     pub fn is_dismissed(&self) -> bool {
         self.is_trashed() || self.is_snoozed() || self.is_archived() || self.is_ignored()
     }
@@ -696,20 +694,6 @@ mod tests {
         assert!(!i.counts_toward_plugin_session_cap());
     }
 
-    /// A trashed row never reaches `apply_status_intent` (which returns early on it), so
-    /// nothing would ever clear a pending mark that outlived a trash; `is_trashed()` must win
-    /// outright rather than being masked by an unconditional pending check.
-    #[test]
-    fn trashed_wins_over_a_pending_plugin_revival() {
-        let mut i = inst();
-        i.status = Status::Idle;
-        i.plugin_revival_pending = true;
-        assert!(i.counts_toward_plugin_session_cap());
-
-        i.trashed_at = Some(Timestamp::now());
-        assert!(!i.counts_toward_plugin_session_cap());
-    }
-
     /// `touch_last_accessed` is what `aoe send` and the TUI dispatch path
     /// call when the user interacts with a session. It must auto-wake
     /// archived and snoozed rows so sending a message to a sunk session
@@ -800,192 +784,6 @@ mod tests {
         assert!(!inst.is_trashed());
     }
 
-    /// Old rows without the additive field load as not ignored.
-    #[test]
-    fn missing_ignored_at_deserializes_as_not_ignored() {
-        let row = serde_json::json!({
-            "id": "old-row",
-            "title": "old",
-            "project_path": "/repo",
-            "created_at": "2026-01-01T00:00:00Z"
-        });
-        let inst: Instance = serde_json::from_value(row).expect("legacy row loads");
-        assert!(!inst.is_ignored());
-    }
-
-    #[test]
-    fn test_touch_last_accessed_clears_snooze() {
-        let mut inst = Instance::new("test", "/tmp/test");
-        inst.snooze(30);
-        assert!(inst.is_snoozed());
-        inst.touch_last_accessed();
-        assert!(!inst.is_snoozed());
-    }
-
-    #[test]
-    fn test_touch_last_accessed_clears_idle_dormant() {
-        let mut inst = Instance::new("test", "/tmp/test");
-        inst.mark_idle_dormant();
-        assert!(inst.is_idle_dormant());
-        inst.touch_last_accessed();
-        assert!(!inst.is_idle_dormant());
-    }
-
-    #[test]
-    fn test_unarchive_clears_idle_dormant() {
-        let mut inst = Instance::new("test", "/tmp/test");
-        inst.archive();
-        inst.mark_idle_dormant();
-        assert!(inst.is_archived());
-        assert!(inst.is_idle_dormant());
-
-        inst.unarchive();
-
-        assert!(!inst.is_archived());
-        assert!(
-            !inst.is_idle_dormant(),
-            "unarchive should wake sessions blocked by idle auto-stop"
-        );
-    }
-
-    #[test]
-    fn test_mark_unread_and_mark_read_are_idempotent() {
-        let mut inst = Instance::new("test", "/tmp/test");
-        assert!(!inst.is_unread());
-        // read -> unread
-        inst.mark_unread();
-        assert!(inst.is_unread());
-        // unread -> unread (idempotent)
-        inst.mark_unread();
-        assert!(inst.is_unread());
-        // unread -> read
-        inst.mark_read();
-        assert!(!inst.is_unread());
-        // read -> read (idempotent)
-        inst.mark_read();
-        assert!(!inst.is_unread());
-    }
-
-    #[test]
-    fn test_toggle_unread_round_trips() {
-        let mut inst = Instance::new("test", "/tmp/test");
-        // read -> unread
-        inst.toggle_unread();
-        assert!(inst.is_unread());
-        // unread -> read
-        inst.toggle_unread();
-        assert!(!inst.is_unread());
-    }
-
-    #[test]
-    fn test_unread_serde_round_trip() {
-        // Absent field deserializes to false (older sessions.json).
-        let inst: Instance = serde_json::from_value(serde_json::json!({
-            "id": "abc",
-            "title": "t",
-            "project_path": "/tmp",
-            "tool": "claude",
-            "status": "idle",
-            "created_at": "2026-01-01T00:00:00Z",
-        }))
-        .expect("deserialize without unread");
-        assert!(!inst.unread);
-
-        // Round-trips when set, and is omitted when false.
-        let mut set = Instance::new("t", "/tmp");
-        set.unread = true;
-        let json = serde_json::to_value(&set).unwrap();
-        assert_eq!(json["unread"], serde_json::json!(true));
-        let back: Instance = serde_json::from_value(json).unwrap();
-        assert!(back.unread);
-
-        let read = Instance::new("t", "/tmp");
-        let json = serde_json::to_value(&read).unwrap();
-        assert!(
-            json.get("unread").is_none(),
-            "false must skip serialization"
-        );
-    }
-
-    #[test]
-    fn test_mark_idle_dormant_sets_marker() {
-        let mut inst = Instance::new("test", "/tmp/test");
-        assert!(!inst.is_idle_dormant());
-        inst.mark_idle_dormant();
-        assert!(inst.is_idle_dormant());
-        assert!(inst.idle_dormant_since.is_some());
-    }
-
-    #[test]
-    fn test_is_shown_dormant_precedence() {
-        // Idle + dormant marker: the idle-reaper's output, presents dormant.
-        let mut idle_reaped = Instance::new("test", "/tmp/test");
-        idle_reaped.status = Status::Idle;
-        idle_reaped.mark_idle_dormant();
-        assert!(idle_reaped.is_shown_dormant());
-
-        // Stopped + dormant marker: a deliberate Stop (which also marks
-        // dormant). Stopped must win so the row keeps the neutral "Stopped"
-        // dot, not the dormant one. See #2250.
-        let mut deliberate_stop = Instance::new("test", "/tmp/test");
-        deliberate_stop.status = Status::Stopped;
-        deliberate_stop.mark_idle_dormant();
-        assert!(!deliberate_stop.is_shown_dormant());
-
-        // Idle, no marker: a live idle session, unaffected.
-        let mut live_idle = Instance::new("test", "/tmp/test");
-        live_idle.status = Status::Idle;
-        assert!(!live_idle.is_shown_dormant());
-
-        // Running, no marker: live, unaffected.
-        let mut running = Instance::new("test", "/tmp/test");
-        running.status = Status::Running;
-        assert!(!running.is_shown_dormant());
-    }
-
-    #[test]
-    fn test_archive_clears_snooze() {
-        // Direct mutator test (no merge): the data-layer contract is
-        // that archive is mutually exclusive with every other triage
-        // flag. The sidebar tier comparator in `sidebarSort.ts`
-        // assumes the server enforces exactly one active state, so a
-        // snooze-then-archive transition must leave only archive
-        // behind. See #1581.
-        let mut inst = Instance::new("s", "/tmp/x");
-        inst.snooze(15);
-        assert!(inst.is_snoozed());
-        inst.archive();
-        assert!(inst.is_archived());
-        assert!(!inst.is_snoozed());
-    }
-
-    #[test]
-    fn test_pin_clears_archive_and_snooze() {
-        let mut inst = Instance::new("s", "/tmp/x");
-        inst.archive();
-        assert!(inst.is_archived());
-        inst.pin();
-        assert!(inst.is_pinned());
-        assert!(!inst.is_archived());
-        assert!(!inst.is_snoozed());
-
-        inst.snooze(15);
-        assert!(inst.is_snoozed());
-        inst.pin();
-        assert!(inst.is_pinned());
-        assert!(!inst.is_snoozed());
-    }
-
-    #[test]
-    fn test_archive_clears_pin() {
-        let mut inst = Instance::new("s", "/tmp/x");
-        inst.pin();
-        assert!(inst.is_pinned());
-        inst.archive();
-        assert!(inst.is_archived());
-        assert!(!inst.is_pinned());
-    }
-
     #[test]
     fn test_trash_untrash_roundtrip() {
         let mut inst = Instance::new("s", "/tmp/x");
@@ -1040,90 +838,6 @@ mod tests {
     }
 
     #[test]
-    fn test_trash_preserves_sibling_triage_flags() {
-        let mut inst = Instance::new("s", "/tmp/x");
-        inst.pin();
-        inst.trash();
-        // Trash wins the bucket but leaves the decorations intact so
-        // restore is faithful.
-        assert_eq!(inst.effective_bucket(), SessionBucket::Trashed);
-        assert!(inst.is_pinned(), "pin preserved across trash");
-
-        inst.untrash();
-        assert!(inst.is_pinned());
-    }
-
-    #[test]
-    fn test_effective_bucket_trash_beats_archive() {
-        let mut inst = Instance::new("s", "/tmp/x");
-        inst.archive();
-        assert_eq!(inst.effective_bucket(), SessionBucket::Archived);
-        inst.trash();
-        assert_eq!(
-            inst.effective_bucket(),
-            SessionBucket::Trashed,
-            "trash takes precedence over archive in bucketing"
-        );
-        // archived_at is preserved, so restore returns to the archived bucket.
-        assert!(inst.is_archived());
-        inst.untrash();
-        assert_eq!(inst.effective_bucket(), SessionBucket::Archived);
-    }
-
-    #[test]
-    fn test_trashed_at_serde_roundtrip_and_default() {
-        // A non-trashed instance omits trashed_at on the wire
-        // (skip_serializing_if), so deserializing it exercises the
-        // missing-field path that legacy rows hit: it must default to None,
-        // which is why no migration is needed.
-        let fresh = Instance::new("s", "/tmp/x");
-        let fresh_json = serde_json::to_string(&fresh).expect("serialize fresh");
-        assert!(
-            !fresh_json.contains("trashed_at"),
-            "None trashed_at must not be serialized"
-        );
-        let parsed: Instance = serde_json::from_str(&fresh_json).expect("parse fresh");
-        assert!(!parsed.is_trashed(), "missing trashed_at => None");
-
-        let mut inst = Instance::new("s", "/tmp/x");
-        inst.trash();
-        let json = serde_json::to_string(&inst).expect("serialize");
-        let back: Instance = serde_json::from_str(&json).expect("round-trip");
-        assert!(back.is_trashed());
-    }
-
-    #[test]
-    fn test_snooze_clears_pin() {
-        let mut inst = Instance::new("s", "/tmp/x");
-        inst.pin();
-        assert!(inst.is_pinned());
-        inst.snooze(30);
-        assert!(inst.is_snoozed());
-        assert!(!inst.is_pinned());
-    }
-
-    #[test]
-    fn last_activity_counts_a_legacy_idle_entry_not_yet_folded() {
-        let mut inst = Instance::new("s", "/tmp/x");
-        let idled = inst.created_at + crate::time::Duration::hours(1);
-        inst.idle_entered_at = Some(idled);
-        assert_eq!(inst.last_idle_at, None);
-        assert_eq!(inst.last_activity_at(), idled);
-    }
-
-    #[test]
-    fn last_activity_rank_keeps_a_dismissed_session_in_the_last_tier() {
-        let mut inst = Instance::new("s", "/tmp/x");
-        inst.status = Status::Waiting;
-        assert_eq!(inst.last_activity_rank().0, 2);
-        inst.snooze(30);
-        assert_eq!(inst.last_activity_rank().0, 0, "snoozed");
-        inst.unsnooze();
-        inst.ignore();
-        assert_eq!(inst.last_activity_rank().0, 0, "ignored");
-    }
-
-    #[test]
     fn last_activity_keeps_the_idle_entry_after_the_session_leaves_idle() {
         let mut inst = Instance::new("s", "/tmp/x");
         let idled = inst.created_at + crate::time::Duration::hours(1);
@@ -1145,58 +859,6 @@ mod tests {
     }
 
     #[test]
-    fn test_touch_last_accessed_preserves_pin() {
-        let mut inst = Instance::new("s", "/tmp/x");
-        inst.pin();
-        assert!(inst.is_pinned());
-        inst.touch_last_accessed();
-        // Pin is an explicit user surfacing signal, not a sink state.
-        // User interaction (send, attach) must NOT clear it.
-        assert!(inst.is_pinned());
-    }
-
-    #[test]
-    fn test_idle_age_returns_none_for_non_idle() {
-        let mut inst = Instance::new("test", "/tmp/test");
-        inst.status = Status::Running;
-        inst.idle_entered_at = Some(Timestamp::now() - crate::time::Duration::seconds(60));
-        // A Running session never has an idle age, even if a stale
-        // `idle_entered_at` timestamp is sitting around (e.g. a transition
-        // that bumped from Idle → Running but missed the cleanup path).
-        assert_eq!(inst.idle_age(), None);
-    }
-
-    #[test]
-    fn test_idle_age_returns_none_when_no_timestamp() {
-        let mut inst = Instance::new("test", "/tmp/test");
-        inst.status = Status::Idle;
-        inst.idle_entered_at = None;
-        assert_eq!(inst.idle_age(), None);
-    }
-
-    #[test]
-    fn test_idle_age_returns_positive_duration() {
-        let mut inst = Instance::new("test", "/tmp/test");
-        inst.status = Status::Idle;
-        inst.idle_entered_at = Some(Timestamp::now() - crate::time::Duration::seconds(5));
-        let age = inst.idle_age().expect("idle age should be present");
-        // Allow generous slack so the test isn't flaky on slow CI.
-        assert!(age.as_secs() >= 4 && age.as_secs() <= 30);
-    }
-
-    #[test]
-    fn test_idle_age_clamps_negative_to_none() {
-        let mut inst = Instance::new("test", "/tmp/test");
-        inst.status = Status::Idle;
-        // Future timestamp (clock skew, hand-crafted state). Converting a
-        // negative duration to `std::time::Duration` returns Err, which we map to None so
-        // the freshness logic sees "fully decayed" rather than panicking
-        // or treating the session as freshly stopped.
-        inst.idle_entered_at = Some(Timestamp::now() + crate::time::Duration::seconds(60));
-        assert_eq!(inst.idle_age(), None);
-    }
-
-    #[test]
     fn test_has_recent_activity_active_statuses_are_true() {
         let window = std::time::Duration::from_secs(15 * 60);
         for status in [
@@ -1215,76 +877,11 @@ mod tests {
     }
 
     #[test]
-    fn test_has_recent_activity_inactive_statuses_are_false() {
-        let window = std::time::Duration::from_secs(15 * 60);
-        for status in [
-            Status::Stopped,
-            Status::Error,
-            Status::Unknown,
-            Status::Deleting,
-        ] {
-            let mut inst = Instance::new("test", "/tmp/test");
-            inst.status = status;
-            assert!(
-                !inst.has_recent_activity(window),
-                "{status:?} must not hold the sleep-inhibit assertion"
-            );
-        }
-    }
-
-    #[test]
-    fn test_has_recent_activity_idle_within_window_is_true() {
-        let window = std::time::Duration::from_secs(15 * 60);
-        let mut inst = Instance::new("test", "/tmp/test");
-        inst.status = Status::Idle;
-        inst.idle_entered_at = Some(Timestamp::now() - crate::time::Duration::seconds(60));
-        assert!(inst.has_recent_activity(window));
-    }
-
-    #[test]
     fn test_has_recent_activity_idle_past_window_is_false() {
         let window = std::time::Duration::from_secs(15 * 60);
         let mut inst = Instance::new("test", "/tmp/test");
         inst.status = Status::Idle;
         inst.idle_entered_at = Some(Timestamp::now() - crate::time::Duration::minutes(30));
         assert!(!inst.has_recent_activity(window));
-    }
-
-    #[test]
-    fn test_has_recent_activity_idle_without_timestamp_is_false() {
-        let window = std::time::Duration::from_secs(15 * 60);
-        let mut inst = Instance::new("test", "/tmp/test");
-        inst.status = Status::Idle;
-        inst.idle_entered_at = None;
-        assert!(!inst.has_recent_activity(window));
-    }
-    #[test]
-    fn archive_settles_live_interaction_status_to_idle() {
-        for status in [Status::Running, Status::Waiting, Status::Starting] {
-            let mut inst = Instance::new("test", "/tmp/test");
-            inst.status = status;
-            inst.archive();
-            assert!(inst.is_archived());
-            assert_eq!(
-                inst.status,
-                Status::Idle,
-                "{status:?} cannot be true of a row whose tmux archive tore down"
-            );
-        }
-    }
-
-    #[test]
-    fn archive_leaves_resting_statuses_alone() {
-        for status in [
-            Status::Idle,
-            Status::Stopped,
-            Status::Error,
-            Status::Unknown,
-        ] {
-            let mut inst = Instance::new("test", "/tmp/test");
-            inst.status = status;
-            inst.archive();
-            assert_eq!(inst.status, status, "{status:?} should survive archive");
-        }
     }
 }

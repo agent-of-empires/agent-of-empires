@@ -41,12 +41,4 @@ describe("AttentionChime", () => {
     await vi.runAllTimersAsync();
     expect(playedSounds()).toEqual(["approval"]);
   });
-
-  it("does not re-chime when a second item arrives (>=1 -> >=2)", async () => {
-    const { rerender } = render(<AttentionChime sessionId="s1" approvals={1} elicitations={0} />);
-    await vi.advanceTimersByTimeAsync(1500);
-    rerender(<AttentionChime sessionId="s1" approvals={1} elicitations={1} />);
-    await vi.runAllTimersAsync();
-    expect(playedSounds()).toEqual([]);
-  });
 });

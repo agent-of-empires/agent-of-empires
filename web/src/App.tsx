@@ -71,7 +71,6 @@ import { SCRATCH_GROUP_ID } from "./hooks/useRepoGroups";
 import { useSidebarModel } from "./hooks/app/useSidebarModel";
 import { PluginUiProvider, usePluginPages, usePluginUiEntries } from "./lib/pluginUiContext";
 import { buildPluginPageActions } from "./lib/pluginPages";
-import { nextAttentionSessionId } from "./lib/sidebarSort";
 import type { SidebarGroup } from "./lib/sidebarGroups";
 import { useProjects } from "./hooks/useProjects";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
@@ -686,17 +685,13 @@ function AppContent({
   const needsYouCount = useNeedsYouCount(windowSessions);
   const { onSoundDue, cancelCue } = useStatusSounds(windowSessions, activeSessionId);
   const onPushedStatus = useCallback(
-    (id: string, status: SessionResponse["status"], cursor: RuntimeCursor) => {
+    (id: string, status: SessionResponse["status"], cursor: RuntimeCursor, lastIdleAt?: string) => {
       cancelCue(id);
-      applyPushedStatus(id, status, cursor);
+      applyPushedStatus(id, status, cursor, lastIdleAt);
     },
     [cancelCue, applyPushedStatus],
   );
-  const statusStream = useSessionStatusStream({
-    onStatus: onPushedStatus,
-    onSoundDue,
-    onResync: refreshSessions,
-  });
+  const statusStream = useSessionStatusStream({ onStatus: onPushedStatus, onSoundDue, onResync: refreshSessions });
   const liveUpdates = useLiveUpdatesStatus(statusStream.outage);
   const retryConnection = useConnectionRetry(statusStream.reconnect, retrySessions);
   // Shown in focus mode too: the focused session's sounds are blocked like any other.
@@ -728,7 +723,7 @@ function AppContent({
   const sidebarPluginPage = openPluginPage?.placement === "sidebar";
   // Settings, suggestions, and header plugin pages take the full width. A sidebar page keeps the session shell.
   const fullPageView = showSettings || (pluginPageMatch !== null && !sidebarPluginPage) || suggestionsMatch !== null;
-  const pluginPageActions = useMemo(() => buildPluginPageActions(pluginPages ?? []), [pluginPages]);
+  const pluginPageActions = useMemo(() => buildPluginPageActions(pluginPages), [pluginPages]);
   const suggestionsAction = useMemo<CommandAction>(
     () => ({
       id: "page:suggestions",
@@ -858,13 +853,7 @@ function AppContent({
       if (!res) return;
       setPluginIdentityById(
         Object.fromEntries(
-          res.plugins.map((p) => [
-            p.id,
-            {
-              icon: p.icon ?? undefined,
-              iconAssetUrl: p.icon_asset_url ?? undefined,
-            },
-          ]),
+          res.plugins.map((p) => [p.id, { icon: p.icon ?? undefined, iconAssetUrl: p.icon_asset_url ?? undefined }]),
         ),
       );
     });
@@ -878,11 +867,7 @@ function AppContent({
         const icon = resolvePaneIcon(plugin.icon, identity?.icon) ?? Puzzle;
         // A plugin's real logo outranks any lucide glyph, including a
         // per-pane runtime icon a worker chose before icon_asset existed.
-        return {
-          title: plugin.title,
-          icon,
-          iconAssetUrl: identity?.iconAssetUrl,
-        };
+        return { title: plugin.title, icon, iconAssetUrl: identity?.iconAssetUrl };
       }
       const shell = parseTerminalTabId(id);
       if (shell) {
@@ -981,11 +966,7 @@ function AppContent({
   const placeVisibleTab = useCallback(
     (id: string, target: DropTarget) => {
       if (target.newGroup) {
-        placeTab(id, {
-          dock: target.dock,
-          group: target.group,
-          newGroup: true,
-        });
+        placeTab(id, { dock: target.dock, group: target.group, newGroup: true });
         return;
       }
       const fullBase = (dockGroups(paneLayout, target.dock)[target.group]?.tabs ?? []).filter((tab) => tab !== id);
@@ -1000,8 +981,10 @@ function AppContent({
   // pane shows one of agent / diff / paired, chosen via the picker (#1452).
   const isMdUp = useIsWideViewport();
   const singlePane = !isMdUp;
-  // Between md and the inline threshold the right dock overlays the main area as a sheet.
-  const rightDockSheet = useMediaQuery(SHEET_MEDIA_QUERY, true);
+  // Between md and the inline threshold the right dock overlays the main area as a sheet, and in a wider window
+  // where a sidebar or a plugin page's split leaves the main area too narrow for both.
+  const [mainCramped, setMainCramped] = useState(false);
+  const rightDockSheet = useMediaQuery(SHEET_MEDIA_QUERY, true) || (isMdUp && mainCramped);
   const rightSheetOpen = rightDockSheet && !rightDockCollapsed;
   // Not persisted: a reload shows the agent again.
   const [rightMaximized, setRightMaximized] = useState(false);
@@ -1461,10 +1444,7 @@ function AppContent({
   const { wizardRestore, reopenFailure, clearRestore } = useWizardReopen(showSessionWizard, setShowSessionWizard);
   const [deletingSessions, setDeletingSessions] = useState<SessionResponse[]>([]);
   const [stoppingSessionId, setStoppingSessionId] = useState<string | null>(null);
-  const [switchViewTarget, setSwitchViewTarget] = useState<{
-    sessionId: string;
-    toStructured: boolean;
-  } | null>(null);
+  const [switchViewTarget, setSwitchViewTarget] = useState<{ sessionId: string; toStructured: boolean } | null>(null);
   // `serverAbout === null` conflates "not fetched yet" with "fetch failed", so
   // the tips auto-pop gates on an explicit loaded flag instead.
   const [serverAboutLoaded, setServerAboutLoaded] = useState(false);
@@ -1682,11 +1662,7 @@ function AppContent({
 
   // Restore only the trashed sessions supplied by the recovery surface.
   const handleRestoreSession = useCallback(
-    (sessionIds: string[]) =>
-      restoreSessions(sessionIds, {
-        applySessionMutation,
-        notify: toastBus.handler,
-      }),
+    (sessionIds: string[]) => restoreSessions(sessionIds, { applySessionMutation, notify: toastBus.handler }),
     [applySessionMutation],
   );
 
@@ -1855,20 +1831,11 @@ function AppContent({
       let failed: { error?: string } | undefined;
       if (existing.length > 0) {
         const results = await Promise.all(
-          existing.map((p) =>
-            updateProject(p.path, projectTarget(p.scope, profile), {
-              pinned: true,
-            }),
-          ),
+          existing.map((p) => updateProject(p.path, projectTarget(p.scope, profile), { pinned: true })),
         );
         failed = results.find((r) => !r.ok);
       } else {
-        const res = await createProject({
-          path: repoPath,
-          scope: "global",
-          profile,
-          pinned: true,
-        });
+        const res = await createProject({ path: repoPath, scope: "global", profile, pinned: true });
         if (!res.ok) failed = res;
       }
       if (failed) {
@@ -1887,11 +1854,7 @@ function AppContent({
       if (!profile || !group.registeredProjects.every((project) => projects.includes(project))) return;
       const pinned = group.registeredProjects.filter((p) => p.pinned);
       const results = await Promise.all(
-        pinned.map((p) =>
-          updateProject(p.path, projectTarget(p.scope, profile), {
-            pinned: false,
-          }),
-        ),
+        pinned.map((p) => updateProject(p.path, projectTarget(p.scope, profile), { pinned: false })),
       );
       const failed = results.find((r) => !r.ok);
       if (failed) {
@@ -1902,10 +1865,7 @@ function AppContent({
     [projects, refreshProjects, requireProjectProfile],
   );
 
-  const [projectForm, setProjectForm] = useState<{
-    editProject: ProjectInfo | null;
-    profile: string;
-  } | null>(null);
+  const [projectForm, setProjectForm] = useState<{ editProject: ProjectInfo | null; profile: string } | null>(null);
   const handleAddProject = useCallback(() => {
     const profile = requireProjectProfile();
     if (profile) setProjectForm({ editProject: null, profile });
@@ -1937,11 +1897,7 @@ function AppContent({
         return;
       }
       if (!group.repoPath) return;
-      const result = await createProject({
-        path: group.repoPath,
-        scope: "global",
-        profile,
-      });
+      const result = await createProject({ path: group.repoPath, scope: "global", profile });
       if (!result.ok || !result.project) {
         toastBus.handler?.error(result.error ?? "Failed to register project");
         return;
@@ -2084,10 +2040,7 @@ function AppContent({
   // Profiles moved into Settings as a tab; redirect the retired standalone
   // route so old bookmarks and links still land somewhere valid.
   useEffect(() => {
-    if (profilesMatch)
-      navigate(`/settings/profiles${window.location.search}`, {
-        replace: true,
-      });
+    if (profilesMatch) navigate(`/settings/profiles${window.location.search}`, { replace: true });
   }, [profilesMatch, navigate]);
 
   const handleCloseSettings = useCallback(() => {
@@ -2320,14 +2273,6 @@ function AppContent({
     dispatchFocusTerminal(target);
   }, [activeSessionId, singlePane, fileShown, selectedFile, showPairedTerminal]);
 
-  const { attentionJump } = sidebar;
-
-  const handleJumpToAttention = useCallback(() => {
-    reportFeatureUse("attention_jump");
-    const next = nextAttentionSessionId(attentionJump.orderedIds, attentionJump.attention, activeSessionId);
-    if (next) handleSelectSession(next);
-  }, [attentionJump, activeSessionId, handleSelectSession]);
-
   const handleFocusSidebar = useCallback(() => {
     // Commit the drawer's visible state before moving focus.
     flushSync(() => setSidebarOpen(true));
@@ -2342,7 +2287,6 @@ function AppContent({
       () => ({
         // A focus window has no sidebar and never switches session.
         onNew: focusMode ? noop : handleNewSession,
-        onJumpToAttention: focusMode ? noop : handleJumpToAttention,
         onFocusSidebar: focusMode ? noop : handleFocusSidebar,
         onNewScratch: focusMode ? noop : handleNewScratch,
         onDiff: () => toggleDiff(),
@@ -2366,6 +2310,8 @@ function AppContent({
             setPaletteQuery("");
             return;
           }
+          // The dialog takes Escape as its answer and still needs the wizard behind it.
+          if (document.querySelector("[data-answers-escape]")) return;
           // Only when the sheet is on top: Escape over Help, Settings or another dialog closes that first.
           if (rightSheetOpen && !showHelp && !showSessionWizard && !showSettings && !showAbout) {
             setDockCollapsed("right", true);
@@ -2407,7 +2353,6 @@ function AppContent({
         toggleTerminalSwitcher,
         handleNewSession,
         handleNewScratch,
-        handleJumpToAttention,
         handleFocusSidebar,
         focusMode,
       ],
@@ -2513,52 +2458,20 @@ function AppContent({
     }
     items.push(
       s.pinned_at != null
-        ? {
-            label: "Unpin",
-            icon: PinOff,
-            onClick: () => void handleSessionStateAction(s.id, "unpin"),
-          }
-        : {
-            label: "Pin",
-            icon: Pin,
-            onClick: () => void handleSessionStateAction(s.id, "pin"),
-          },
+        ? { label: "Unpin", icon: PinOff, onClick: () => void handleSessionStateAction(s.id, "unpin") }
+        : { label: "Pin", icon: Pin, onClick: () => void handleSessionStateAction(s.id, "pin") },
       s.snoozed_until != null
-        ? {
-            label: "Unsnooze",
-            icon: AlarmClockOff,
-            onClick: () => void handleSessionStateAction(s.id, "unsnooze"),
-          }
-        : {
-            label: "Snooze…",
-            icon: AlarmClock,
-            onClick: () => void handleSessionStateAction(s.id, "snooze"),
-          },
+        ? { label: "Unsnooze", icon: AlarmClockOff, onClick: () => void handleSessionStateAction(s.id, "unsnooze") }
+        : { label: "Snooze…", icon: AlarmClock, onClick: () => void handleSessionStateAction(s.id, "snooze") },
       s.archived_at != null
-        ? {
-            label: "Unarchive",
-            icon: ArchiveRestore,
-            onClick: () => void handleSessionStateAction(s.id, "unarchive"),
-          }
-        : {
-            label: "Archive",
-            icon: Archive,
-            onClick: () => void handleSessionStateAction(s.id, "archive"),
-          },
+        ? { label: "Unarchive", icon: ArchiveRestore, onClick: () => void handleSessionStateAction(s.id, "unarchive") }
+        : { label: "Archive", icon: Archive, onClick: () => void handleSessionStateAction(s.id, "archive") },
     );
     if (sessionActionEligible("stop", s)) {
-      items.push({
-        label: "Stop",
-        icon: Square,
-        onClick: () => handleStopSession(s.id),
-      });
+      items.push({ label: "Stop", icon: Square, onClick: () => handleStopSession(s.id) });
     }
     if (!s.trashed_at) {
-      items.push({
-        label: "Move to Trash",
-        icon: Trash2,
-        onClick: () => void handleSessionStateAction(s.id, "trash"),
-      });
+      items.push({ label: "Move to Trash", icon: Trash2, onClick: () => void handleSessionStateAction(s.id, "trash") });
     }
     // Cycle mode is the agent's, a group of its own above the Session's actions.
     if (cycle && items[1]) items[1] = { ...items[1], separated: true };
@@ -2575,8 +2488,6 @@ function AppContent({
     onNewSession: handleNewSession,
     onNewScratch: handleNewScratch,
     onSelectSession: handleSelectSession,
-    onJumpToAttention: handleJumpToAttention,
-    hasAttentionSession: attentionJump.attention.size > 0,
     onSessionStateAction: handleSessionStateAction,
     onToggleDiff: toggleDiff,
     onOpenSettings: handleOpenSettings,
@@ -2655,6 +2566,7 @@ function AppContent({
             sessionId={activeSessionId}
             readOnly={caps.readOnly || !!activeSession?.trashed_at || !!activeSession?.archived_at}
             focus={agentFocus}
+            agentProfile={activeSession?.agent_profile}
           />
         );
       }
@@ -2727,6 +2639,7 @@ function AppContent({
             onToggleCollapse={toggleRightDock}
             sheet={rightDockSheet}
             maximized={rightMaximized}
+            onCramped={setMainCramped}
             left={
               <div className="flex-1 flex flex-col min-h-0 overflow-hidden relative">
                 {selectedFilePath && (
@@ -2741,11 +2654,7 @@ function AppContent({
                 <div
                   className={fileShown ? "hidden" : "flex-1 flex flex-col min-h-0 overflow-hidden"}
                   {...(selectedFilePath
-                    ? {
-                        id: MAIN_VIEW_IDS.agentPanel,
-                        role: "tabpanel",
-                        "aria-labelledby": MAIN_VIEW_IDS.agentTab,
-                      }
+                    ? { id: MAIN_VIEW_IDS.agentPanel, role: "tabpanel", "aria-labelledby": MAIN_VIEW_IDS.agentTab }
                     : {})}
                 >
                   {surface === "structured" ? (
@@ -2768,6 +2677,8 @@ function AppContent({
                           accessRequest={session.access_request}
                           accessPeerTitle={linkPeerTitle(sessions, session.access_request)}
                           accessPeerLevel={linkPeerAccess(sessions, session.access_request)}
+                          pluginPrompts={session.plugin_prompts}
+                          sessionTitle={(id) => sessions.find((s) => s.id === id)?.title}
                           onSessionMutation={applySessionMutation}
                           settingsHref={autoResumeSettingsHref(session.profile, serverAbout)}
                           agentDefaultsHref={agentDefaultsHref(session.profile, serverAbout)}
@@ -2862,10 +2773,7 @@ function AppContent({
                   maximize={
                     rightDockSheet
                       ? undefined
-                      : {
-                          maximized: rightMaximized,
-                          onToggle: () => setRightMaximized((m) => !m),
-                        }
+                      : { maximized: rightMaximized, onToggle: () => setRightMaximized((m) => !m) }
                   }
                 />
               </div>
@@ -2932,11 +2840,7 @@ function AppContent({
           onSelectSession={selectPluginPageSession}
           renderSession={() => {
             if (!sessionsLoaded) return { title: "", view: <MainPaneSkeleton /> };
-            if (openedSessionUnread)
-              return {
-                title: "",
-                view: <TrashReadFailed onRetry={loadTrash} />,
-              };
+            if (openedSessionUnread) return { title: "", view: <TrashReadFailed onRetry={loadTrash} /> };
             return activeSession ? { title: activeSession.title, view: renderSessionLayout() } : null;
           }}
           renderSessionMenu={renderSessionMenu}
@@ -3213,17 +3117,11 @@ function AppContent({
     !stoppingSessionId &&
     !snoozeTargetId;
   // The symbol legend opens from the app's ⋯, beside whichever ⋯ opened it.
-  const [legend, setLegend] = useState<{
-    anchor: { x: number; y: number };
-    opener: HTMLElement | null;
-  } | null>(null);
+  const [legend, setLegend] = useState<{ anchor: { x: number; y: number }; opener: HTMLElement | null } | null>(null);
   const openLegend = useCallback(() => {
     const opener = findAppMenuTrigger();
     const r = opener?.getBoundingClientRect();
-    setLegend({
-      anchor: { x: r ? r.right - 340 : 8, y: r ? r.bottom + 6 : 56 },
-      opener,
-    });
+    setLegend({ anchor: { x: r ? r.right - 340 : 8, y: r ? r.bottom + 6 : 56 }, opener });
   }, []);
   const closeLegend = useCallback(() => setLegend(null), []);
   const appMenu = useMemo(
@@ -3335,13 +3233,7 @@ function AppContent({
           : undefined
       }
       appMenu={appMenu}
-      phoneViews={
-        phoneViews && {
-          ...phoneViews,
-          onPick: handlePickView,
-          onMore: () => setPickerOpen(true),
-        }
-      }
+      phoneViews={phoneViews && { ...phoneViews, onPick: handlePickView, onMore: () => setPickerOpen(true) }}
       panels={
         dockPaneIds.length > 0
           ? {
@@ -3368,12 +3260,7 @@ function AppContent({
         !rightDockCollapsed
       }
       liveUpdatesDelayed={
-        liveUpdates.delayed
-          ? {
-              onReconnect: statusStream.reconnect,
-              onDismiss: liveUpdates.dismiss,
-            }
-          : undefined
+        liveUpdates.delayed ? { onReconnect: statusStream.reconnect, onDismiss: liveUpdates.dismiss } : undefined
       }
     />
   );
@@ -3397,10 +3284,7 @@ function AppContent({
               // What a phone's floating header covers, for the views that keep their banners and first lines clear of it.
               style={
                 phoneDrawer
-                  ? ({
-                      "--phone-header-h": "76px",
-                      "--phone-overlay-top": "76px",
-                    } as CSSProperties)
+                  ? ({ "--phone-header-h": "76px", "--phone-overlay-top": "76px" } as CSSProperties)
                   : undefined
               }
             >

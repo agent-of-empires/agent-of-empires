@@ -5,7 +5,7 @@
 
 import type { ThreadMessageLike } from "@assistant-ui/react";
 
-import { hasTodoArrayArgsText, parseJsonObject } from "../../lib/acpArgs";
+import { hasTodoArrayArgsText, leadingQuestion, parseJsonObject } from "../../lib/acpArgs";
 import { lastClearIndex } from "../../lib/acpHistoryWindow";
 import type { ActivityRow, ToolCall, ToolOutputBlock } from "../../lib/acpTypes";
 import { type AgentProfile, DEFAULT_AGENT_PROFILE } from "../../lib/agentProfile";
@@ -16,6 +16,9 @@ export const SUBAGENT_TASK_NAME = "_aoe_subagent_task";
 export const TOOL_GROUP_NAME = "_aoe_tool_group";
 /** Synthetic part for a folded run of todo snapshots. */
 export const TODO_GROUP_NAME = "_aoe_todo_group";
+
+/** The label on a user row whose send got no answer: the Daemon may still run it, and a resend would be a new prompt. */
+export const UNCONFIRMED_SEND = "Not confirmed: it may still run. Check before sending it again.";
 
 /** Fewer than three items (calls plus thoughts) in a row stay inline; three or more fold, given two calls. */
 const TOOL_GROUP_MIN_RUN = 3;
@@ -122,8 +125,17 @@ export function activityToThreadMessages(
       ];
       pushUser(row, parts.length > 0 ? parts : [{ type: "text", text: "" }], {
         metadata:
-          row.originPlugin || row.originSession
-            ? { custom: { originPlugin: row.originPlugin, originSession: row.originSession } }
+          row.originPlugin || row.originSession || row.notSent || row.unconfirmed
+            ? {
+                custom: {
+                  originPlugin: row.originPlugin,
+                  originSession: row.originSession,
+                  notSent: row.notSent,
+                  unconfirmed: row.unconfirmed,
+                  attachmentsNotKept: row.attachmentsNotKept,
+                  sendFailure: row.sendFailure,
+                },
+              }
             : undefined,
       });
       continue;
@@ -238,7 +250,11 @@ class AssistantBuilder {
 
   /** assistant-ui parts carry no timestamps or titles, so they travel as namespaced args. */
   appendToolCall(tool: ToolCall, isChild = false) {
-    const argsObj = parseJsonObject(tool.args_preview, true) ?? {};
+    const parsed = parseJsonObject(tool.args_preview, true);
+    const argsObj = parsed ?? {};
+    // A cut preview is dropped here, so its leading question, which titles a question call, travels on.
+    const question = parsed ? null : leadingQuestion(tool.args_preview);
+    if (question) argsObj._aoe_question = question;
     if (tool.name) argsObj._aoe_title = tool.name;
     if (tool.started_at) argsObj._aoe_started_at = tool.started_at;
     if (tool.parent_tool_call_id) argsObj._aoe_parent_tool_call_id = tool.parent_tool_call_id;

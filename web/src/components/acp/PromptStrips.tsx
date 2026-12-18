@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AlertTriangle, Check, Clock, Info, Paperclip, RotateCcw, SendHorizontal, X } from "lucide-react";
 
 import { useIsCoarsePointer } from "../../hooks/useIsCoarsePointer";
@@ -18,9 +18,22 @@ const AMBER_DISMISS =
   "inline-flex shrink-0 items-center justify-center rounded-md border border-amber-700/40 bg-amber-900/20 p-1 text-amber-200 hover:bg-amber-900/60";
 
 /** Full-width strip above the composer, content aligned with the transcript column. */
-function Strip({ tone, testId, children }: { tone: string; testId?: string; children: React.ReactNode }) {
+function Strip({
+  tone,
+  testId,
+  children,
+  ...handlers
+}: {
+  tone: string;
+  testId?: string;
+  children: React.ReactNode;
+  ref?: React.Ref<HTMLDivElement>;
+  onFocus?: React.FocusEventHandler;
+  onBlur?: React.FocusEventHandler;
+  onKeyDown?: React.KeyboardEventHandler;
+}) {
   return (
-    <div data-testid={testId} className={`border-t ${tone} px-4 py-2`}>
+    <div data-testid={testId} className={`border-t ${tone} px-4 py-2`} {...handlers}>
       <div className={TRANSCRIPT_COLUMN}>{children}</div>
     </div>
   );
@@ -313,7 +326,15 @@ interface QueuedPromptsStripProps {
   agent: string;
   /** Why no row may be sent now; each row's action is disabled with it as the reason. */
   blockedReason?: string | null;
+  /** Where focus goes when the last row leaves while the strip holds it. */
+  onEmptiedWithFocus?: () => void;
 }
+
+const REMOVE = '[data-queue-focus="remove"]';
+
+/** A × control's row among the strip's, or 0 for Clear and the header. */
+const rowOf = (strip: Element, el: Element) =>
+  el.matches(REMOVE) ? [...strip.querySelectorAll(REMOVE)].indexOf(el) : 0;
 
 export function QueuedPromptsStrip({
   queued,
@@ -329,10 +350,32 @@ export function QueuedPromptsStrip({
   soloAliases = NO_ALIASES,
   agent,
   blockedReason,
+  onEmptiedWithFocus,
 }: QueuedPromptsStripProps) {
   const isMobile = useIsCoarsePointer();
   const touchOnly = useIsMobileInput();
   const [expanded, setExpanded] = useState(false);
+  const strip = useRef<HTMLDivElement>(null);
+  // The ×, Clear or header holding focus, and its row. Removing a focused node drops focus to the body.
+  const holder = useRef<{ el: Element; row: number } | null>(null);
+  useLayoutEffect(() => {
+    const held = holder.current;
+    if (!held) return;
+    // Rows above it can leave while it stays, so its place is read again on every render.
+    if (held.el.isConnected) {
+      if (strip.current) held.row = rowOf(strip.current, held.el);
+      return;
+    }
+    holder.current = null;
+    if (document.activeElement && document.activeElement !== document.body) return;
+    if (!strip.current) return onEmptiedWithFocus?.();
+    // The × now in the removed row's place, else the header while a Clear has every × disabled.
+    const removes = strip.current.querySelectorAll<HTMLElement>(`${REMOVE}:not(:disabled)`);
+    const next =
+      removes[Math.min(held.row, removes.length - 1)] ??
+      strip.current.querySelector<HTMLElement>('[data-queue-focus="header"]');
+    next?.focus();
+  });
   if (queued.length === 0) return null;
   const heldReason = queued.some((q) => q.held)
     ? "Delivery unconfirmed. Remove all held prompts to continue."
@@ -349,13 +392,36 @@ export function QueuedPromptsStrip({
   const paused = queued.filter((q) => q.clearPending).length;
   const queueReason = heldReason ?? (paused ? `${paused} paused after Clear` : reason.reason);
   return (
-    <Strip tone="border-surface-800 bg-surface-900/60" testId="queued-strip">
+    <Strip
+      tone="border-surface-800 bg-surface-900/60"
+      testId="queued-strip"
+      ref={strip}
+      onFocus={(e) => {
+        const el = e.target.closest("[data-queue-focus]");
+        holder.current = el && { el, row: rowOf(e.currentTarget, el) };
+      }}
+      onBlur={(e) => {
+        if (e.relatedTarget) holder.current = null;
+        // A blur to nothing while the control stays is the user leaving; one that removed it isn't.
+        else {
+          const el = e.target;
+          queueMicrotask(() => {
+            if (el.isConnected && holder.current?.el === el) holder.current = null;
+          });
+        }
+      }}
+      // A held Enter would go on to remove each row that focus moves to.
+      onKeyDown={(e) => {
+        if (e.repeat && e.key === "Enter" && (e.target as Element).closest("[data-queue-focus]")) e.preventDefault();
+      }}
+    >
       <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 pb-1.5 text-meta text-text-secondary">
         {/* The Daemon holds the queue, except rows it hasn't confirmed yet: those live only here. */}
         <Tooltip multiline text={heldReason ?? stripTooltip(queued, agent)}>
           <span
             tabIndex={0}
             data-testid="queued-strip-header"
+            data-queue-focus="header"
             className="flex min-w-0 flex-wrap items-baseline gap-x-1 rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500"
           >
             <span className="flex shrink-0 items-center gap-1 uppercase tracking-wider">
@@ -374,6 +440,7 @@ export function QueuedPromptsStrip({
           <button
             type="button"
             onClick={() => onClear(clearRows.map((q) => q.id))}
+            data-queue-focus="clear"
             className="shrink-0 uppercase tracking-wider text-text-subtle hover:text-text-secondary transition-colors"
           >
             {clearLabel}
@@ -574,6 +641,7 @@ function QueuedPromptRow({
         disabled={clearing}
         onClick={onRemove}
         title="Drop this queued message"
+        data-queue-focus="remove"
         className={`${ROW_CONTROL} text-text-subtle hover:bg-surface-800 hover:text-text-secondary`}
       >
         <X className="h-3.5 w-3.5" />
