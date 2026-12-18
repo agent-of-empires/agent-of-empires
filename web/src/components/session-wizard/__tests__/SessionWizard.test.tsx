@@ -1336,6 +1336,168 @@ describe("SessionWizard served-profile authority", () => {
     });
   });
 
+  // Alpha and Beta differ in every input a Profile sets. However Beta becomes the form's Profile, what Alpha left on
+  // an unedited form must not show: it sends what a form opened on Beta sends.
+  describe("a form that reaches Beta sends what one opened on Beta sends", () => {
+    const own = {
+      Alpha: {
+        session: { yolo_mode_default: true, default_tool: "opencode" },
+        sandbox: { enabled_by_default: true, default_image: "alpha:1", environment: ["A=1"] },
+        worktree: { enabled: true, workspace_by_default: true },
+        acp: {
+          structured_view: "structured",
+          acp_defaults: { opencode: { model: "a-model", effort: "high" }, claude: { model: "a-claude" } },
+        },
+      },
+      bare: { session: {}, sandbox: {}, worktree: {}, acp: { structured_view: "structured" } },
+      bareSandbox: {
+        session: {},
+        sandbox: { enabled_by_default: true },
+        worktree: { enabled: true },
+        acp: { structured_view: "terminal" },
+      },
+      full: {
+        session: { yolo_mode_default: false, default_tool: "codex" },
+        sandbox: { enabled_by_default: true, default_image: "beta:1", environment: ["B=1"] },
+        worktree: { enabled: true, workspace_by_default: false },
+        acp: { structured_view: "structured", acp_defaults: { codex: { model: "b-model", effort: "low" } } },
+      },
+    };
+    type Beta = "bare" | "bareSandbox" | "full";
+    const flush = () => act(async () => {});
+    const form = async (beta: Beta, first: string | undefined, props: object = {}) => {
+      const failing = new Set<string>();
+      let served = first;
+      vi.mocked(fetchDockerStatus).mockResolvedValue({ available: true, runtime: "docker", runtime_name: "Docker" });
+      onTestFinished(() => {
+        vi.mocked(fetchDockerStatus).mockResolvedValue({ available: false, runtime: "docker", runtime_name: "Docker" });
+      });
+      vi.mocked(fetchVolumeIgnoresPreview).mockResolvedValue(null);
+      vi.mocked(fetchProfiles).mockResolvedValueOnce(profiles as never);
+      // Only Alpha offers gemini.
+      vi.mocked(fetchProfileAgents).mockImplementation(async (p) =>
+        ["claude", "opencode", "codex", ...((p ?? served) === "Beta" ? [] : ["gemini"])].map((name) => agent(name)),
+      );
+      const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+      onTestFinished(() => confirm.mockRestore());
+      vi.mocked(fetchSettings).mockImplementation(async (p) =>
+        failing.has(p!) ? null : (own[p === "Beta" ? beta : "Alpha"] as never),
+      );
+      vi.mocked(fetchProjects).mockImplementation(async ({ profile }) => [
+        {
+          name: "proj",
+          path: "/tmp/proj",
+          scope: "global",
+          pinned: false,
+          overrides: profile === "Beta" ? undefined : { worktree_enabled: true, default_tool: "opencode" },
+        } as never,
+      ]);
+      const view = (check?: "checking" | "failed") => (
+        <SessionWizard
+          onOpenSettingsTab={onOpenSettingsTab}
+          servedProfile={served}
+          servedProfileCheck={check}
+          onRetryServedProfile={async () => {}}
+          onClose={vi.fn()}
+          onCreated={vi.fn()}
+          onOpenCreating={onOpenCreating}
+          prefill={{ path: "/tmp/proj" }}
+          {...props}
+        />
+      );
+      const { rerender } = render(view());
+      await flush();
+      return {
+        failing,
+        chooseGemini: () => {
+          fireEvent.click(screen.getByTestId("wizard-agent-row"));
+          fireEvent.click(screen.getByRole("button", { name: /^gemini/ }));
+          fireEvent.click(screen.getByRole("button", { name: "Done" }));
+        },
+        serve: async (p?: string, check?: "checking" | "failed") => ((served = p), rerender(view(check)), flush()),
+        pick: async (p: string) => {
+          open("Profile");
+          fireEvent.click(screen.getByRole("radio", { name: p ? new RegExp(p) : /Server default/ }));
+          await flush();
+        },
+        sent: async () => {
+          await flush();
+          const at = createSession.mock.calls.length;
+          await launch();
+          await waitFor(() => expect(createSession.mock.calls.length).toBe(at + 1));
+          const { idempotency_key: _, profile: __, ...rest } = payload(at);
+          cleanup();
+          return rest;
+        },
+      };
+    };
+    type Form = Awaited<ReturnType<typeof form>>;
+    it.each<[string, string | undefined, (f: Form) => Promise<unknown>]>([
+      ["picked", "Alpha", (f) => f.pick("Beta")],
+      ["served next", "Alpha", (f) => f.serve("Beta")],
+      [
+        "served after a failed check",
+        "Alpha",
+        async (f) => (await f.serve("Alpha", "failed"), await f.serve(undefined, "failed"), f.serve("Beta")),
+      ],
+      ["served again", "Beta", async (f) => (await f.serve("Alpha"), f.serve("Beta"))],
+      ["served by a Server default pick", "Beta", async (f) => (await f.pick("Alpha"), f.pick(""))],
+      [
+        "served late, after a Server default pick",
+        "Alpha",
+        async (f) => (await f.pick("Alpha"), await f.serve(), await f.pick(""), f.serve("Beta")),
+      ],
+      [
+        "picked again after a failed read",
+        "Alpha",
+        async (f) => (f.failing.add("Beta"), await f.pick("Beta"), f.failing.clear(), f.pick("Beta")),
+      ],
+      [
+        "served, its read failed, and a pick retried",
+        "Alpha",
+        async (f) => (f.failing.add("Beta"), await f.serve("Beta"), f.failing.clear(), f.pick("")),
+      ],
+      [
+        "served late, with an Agent chosen meanwhile",
+        "Alpha",
+        async (f) => (await f.pick("Alpha"), await f.serve(), await f.pick(""), f.chooseGemini(), f.serve("Beta")),
+      ],
+    ])("%s", async (_, first, steps) => {
+      for (const beta of ["bare", "bareSandbox", "full"] as const) {
+        const fresh = await (await form(beta, "Beta")).sent();
+        const f = await form(beta, first);
+        await steps(f);
+        expect.soft(await f.sent(), beta).toEqual(fresh);
+        if (first !== "Alpha") continue;
+        // An Agent only Alpha offers goes the same way, chosen or not.
+        const chosen = await form(beta, first);
+        chosen.chooseGemini();
+        await steps(chosen);
+        expect.soft(await chosen.sent(), beta + ", Agent chosen").toEqual(fresh);
+      }
+    });
+    it.each<[string, (f: Form) => Promise<unknown>]>([
+      ["served next", (f) => f.serve("Beta")],
+      [
+        "failed, then retried",
+        async (f) => (
+          f.failing.add("Beta"),
+          await f.serve("Beta"),
+          f.failing.clear(),
+          fireEvent.click(screen.getByRole("button", { name: "Retry defaults" })),
+          flush()
+        ),
+      ],
+    ])("title-only, %s", async (_, steps) => {
+      for (const beta of ["bare", "bareSandbox", "full"] as const) {
+        const fresh = await (await form(beta, "Beta", { nameOnly: true, prefill: undefined })).sent();
+        const f = await form(beta, "Alpha", { nameOnly: true, prefill: undefined });
+        await steps(f);
+        expect.soft(await f.sent(), beta).toEqual(fresh);
+      }
+    });
+  });
+
   it("retries failed defaults from the title-only form", async () => {
     let fails = true;
     vi.mocked(fetchSettings).mockImplementation(async (p) => (p === "Beta" && fails ? null : (settings(p!) as never)));
@@ -1355,18 +1517,41 @@ describe("SessionWizard served-profile authority", () => {
     expect(payload()).toMatchObject({ yolo_mode: true });
   });
 
-  it("offers Retry in the title-only form when the served Profile could not be confirmed", async () => {
-    render(
+  it("retries the served Profile before its failed defaults in the title-only form", async () => {
+    vi.mocked(fetchSettings).mockImplementation(async (p) => (p === "Beta" ? null : (settings(p!) as never)));
+    const retryServed = vi.fn(async () => {});
+    const view = (served: string, check?: "failed") => (
       <SessionWizard
-        servedProfile="Alpha"
-        servedProfileCheck="failed"
-        onRetryServedProfile={async () => {}}
+        servedProfile={served}
+        servedProfileCheck={check}
+        onRetryServedProfile={retryServed}
         onClose={vi.fn()}
         onCreated={vi.fn()}
         nameOnly
-      />,
+      />
     );
-    expect((await screen.findByRole("button", { name: "Retry server profile" })).hasAttribute("disabled")).toBe(false);
+    const { rerender } = render(view("Alpha"));
+    await act(async () => {});
+    rerender(view("Beta"));
+    await screen.findByRole("button", { name: "Retry defaults" });
+    rerender(view("Beta", "failed"));
+    fireEvent.click(await screen.findByRole("button", { name: "Retry server profile" }));
+    await act(async () => {});
+    expect(retryServed).toHaveBeenCalledOnce();
+    rerender(view("Beta"));
+    expect(await screen.findByRole("button", { name: "Retry defaults" })).toBeTruthy();
+  });
+
+  it("waits for the served Profile's Agents in the title-only form, which can't change the Agent", async () => {
+    const list = Promise.withResolvers<Awaited<ReturnType<typeof fetchProfileAgents>>>();
+    vi.mocked(fetchProfileAgents).mockReturnValue(list.promise);
+    render(<SessionWizard servedProfile="Alpha" onClose={vi.fn()} onCreated={vi.fn()} nameOnly />);
+    await act(async () => {});
+    expect(screen.getByText(/Launch session/).closest("button")!.disabled).toBe(true);
+    await act(async () => list.resolve([agent("codex")]));
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalled());
+    expect(payload()).toMatchObject({ tool: "codex" });
   });
 });
 // #4517: only a sandboxed launch has to wait on the Docker probe.

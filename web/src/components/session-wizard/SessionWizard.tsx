@@ -487,8 +487,6 @@ export function SessionWizard({
   // A Retry found the Container runtime still down after a sandbox_unavailable failure.
   const [runtimeDown, setRuntimeDown] = useState(false);
   const [rechecking, setRechecking] = useState(false);
-  // The remembered tool, until the first agents list confirms it exists.
-  const storedToolRef = useRef(prefill?.tool || restore ? null : safeGetItem(LAST_USED_TOOL_KEY));
   const viewGroupRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
@@ -612,12 +610,11 @@ export function SessionWizard({
   const keepEditsSincePick = (latest: WizardData) => {
     openedRef.current = {};
     const since = editsSincePick.current;
-    // A model or effort was chosen for the Agent shown then.
-    if (since.has("agentModel") || since.has("agentEffort")) since.add("tool");
-    for (const field of PROFILE_FIELDS) {
-      if (since.has(field)) dispatch({ type: "SET_FIELD", field, value: latest[field as keyof WizardData] });
-      else editedRef.current.delete(field);
-    }
+    // The list already replaced an Agent it doesn't offer, so that edit is gone.
+    if (!latest.toolDirty) since.delete("tool");
+    for (const field of PROFILE_FIELDS) if (!since.has(field)) editedRef.current.delete(field);
+    const edits = PROFILE_FIELDS.filter((field) => since.has(field));
+    dispatch({ type: "KEEP_EDITS", edits: edits.map((field) => [field, latest[field]]) });
   };
   const selectedProfile = useRef<string | null>(null);
   const resetImplicitDefaults = useRef(false);
@@ -714,18 +711,11 @@ export function SessionWizard({
           if (agentsProfile === servedProfile) setAgentNames(list);
           // A held agent cannot run, so a default naming it falls back as if it were not listed.
           const agents = list.filter((a) => !a.held_by_remote);
-          const stored = storedToolRef.current;
-          storedToolRef.current = null;
-          const resetTool =
-            stored && dataRef.current.tool === stored && !agents.some((a) => a.name === stored)
-              ? (agents[0]?.name ?? "claude")
-              : undefined;
           return dispatch({
             type: "SET_AGENTS",
             agents,
             agentsFor: agentsKey,
             agentsProject: fetchProjectKey,
-            resetTool,
           });
         }
         const missing = list === "profile_not_found";
@@ -810,7 +800,7 @@ export function SessionWizard({
         // A chosen image, typed or from the draft, outranks the profile's.
         seedImage(settings.sandbox?.default_image, defaultsFor.current !== null);
         const latest = dataRef.current;
-        const defaults = profileDefaults(settings, prefill?.tool ?? "", latest.tool);
+        const defaults = profileDefaults(settings, prefill?.tool ?? "", latest.baseTool || latest.tool);
         dispatch({
           type: "APPLY_PROFILE_DEFAULTS",
           ...defaults,
@@ -1020,7 +1010,7 @@ export function SessionWizard({
       if (settings) {
         seedImage(settings.sandbox?.default_image, true);
         handleApplyProfileDefaults({
-          ...profileDefaults(settings, "", latest.tool),
+          ...profileDefaults(settings, "", latest.baseTool || latest.tool),
           commandMaps: commandMapsFromSettings(settings),
         });
         keepEditsSincePick(latest);
@@ -1534,10 +1524,10 @@ export function SessionWizard({
     });
   // A scratch session has no project whose overrides could be unknown.
   const projectUnresolved = registryUnresolved && !d.scratch && !d.importAcpSessionId;
-  // Only the Yolo row needs the agent list, and a name-only form has none.
+  // A name-only form has no Agent row, so it waits for the list to settle the Agent but not for a list that fails.
   const formReady =
     defaultsReady &&
-    (nameOnly || agentsStatus === "ready") &&
+    (agentsStatus === "ready" || (nameOnly && agentsStatus !== "loading")) &&
     !profileSwitching &&
     !projectUnresolved &&
     !(servedProfileCheck && !state.data.profile);
@@ -1634,6 +1624,7 @@ export function SessionWizard({
     (!!defaultsFailed && defaultsFailed === (d.profile || servedProfile));
   // The title-only form has no Profile row to retry from.
   const retryDefaults = nameOnly && !defaultsReady && !!defaultsFailed && defaultsFailed === servedProfile;
+  const retryServed = !d.profile && ((!nameOnly && !servedProfile) || servedProfileCheck === "failed");
   const serverDefault = servedProfile ? `Server default (${servedProfile})` : "Server default";
   const foldedSummary = [
     d.extraRepoPaths.length > 0 && "extra repos",
@@ -2037,21 +2028,26 @@ export function SessionWizard({
         end={<CloseButton buttonRef={closeRef} onClick={onClose} />}
       />
       <div data-wizard-scroll className={DIALOG_BODY}>
-        {(retryDefaults || (!d.profile && ((!nameOnly && !servedProfile) || servedProfileCheck === "failed"))) && (
+        {(retryServed || retryDefaults) && (
           <div
             role="alert"
             className="mb-4 rounded-lg border border-status-warning/40 bg-status-warning/5 px-3 py-2 text-[15px] md:text-sm text-text-secondary"
           >
-            {retryDefaults
-              ? `Could not load the defaults for profile ${defaultsFailed}.`
-              : "The server profile could not be loaded. Session defaults cannot be resolved yet."}
+            {/* Which Profile is served decides whose defaults to load, so that retry comes first. */}
+            {retryServed
+              ? "The server profile could not be loaded. Session defaults cannot be resolved yet."
+              : `Could not load the defaults for profile ${defaultsFailed}.`}
             <button
               type="button"
-              disabled={retryDefaults ? profileSwitching : resolvingServedProfile || !onRetryServedProfile}
-              onClick={() => void (retryDefaults ? handleProfileChange("") : retryServedProfile())}
+              disabled={
+                retryServed
+                  ? resolvingServedProfile || !onRetryServedProfile
+                  : profileSwitching || servedProfileCheck === "checking"
+              }
+              onClick={() => void (retryServed ? retryServedProfile() : handleProfileChange(""))}
               className={`${BUTTON_INLINE} ml-2`}
             >
-              {retryDefaults ? "Retry defaults" : "Retry server profile"}
+              {retryServed ? "Retry server profile" : "Retry defaults"}
             </button>
           </div>
         )}
