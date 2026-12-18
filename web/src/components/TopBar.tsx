@@ -156,10 +156,10 @@ export function TopBar({
       }`}
     >
       {/* Left zone: widens to the sidebar column when it's visible, so the header lines up with the sidebar on the
-         canvas. */}
+         canvas. It narrows below that when the center needs its minimum. */}
       <div
         className={`flex items-center gap-2 px-3 ${
-          sidebarColumnVisible ? "min-w-0 shrink-0 md:w-[var(--aoe-sidebar-width)]" : ""
+          sidebarColumnVisible ? "min-w-0 md:w-[var(--aoe-sidebar-width)]" : ""
         }`}
       >
         {phoneFloat && (
@@ -275,8 +275,11 @@ export function TopBar({
 
       {/* Center zone: on desktop the open session's `project / title`, as Claude Code desktop heads its pane, with
           search in the sidebar; otherwise the palette trigger. The plugin strip follows, giving way to the title's
-          minimum width. Beside a page's title the zone keeps room for that minimum and the strip's "+N". */}
-      <div className={`flex-1 flex items-center px-3 max-md:px-1 min-w-0 ${page ? "md:min-w-80" : ""}`}>
+          minimum width. Beside a page's title, or with the strip, the zone keeps room for that minimum and "+N", so
+          "+N" never spills onto the controls on its right. */}
+      <div
+        className={`flex-1 flex items-center px-3 max-md:px-1 min-w-0 ${page ? "md:min-w-80" : "md:has-[[data-plugin-strip]]:min-w-80"}`}
+      >
         <div
           className={`group/center flex-1 flex justify-center items-center gap-1 px-2 max-md:px-1 min-w-[min(16rem,100%)] max-md:min-w-[min(8rem,100%)] ${activeSession ? "md:justify-start" : ""}`}
         >

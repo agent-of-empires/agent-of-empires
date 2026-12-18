@@ -3432,7 +3432,7 @@
         "web/src/components/TopBar.tsx",
         "web/src/App.tsx"
       ],
-      "notes": "Plugin page buttons and status-bar badges share one TopBar strip after the session title; a phone's floating header leaves the pages to the session drawer, so one page there never hides a badge. On a portrait (390x844) and a landscape (844x390) phone, the items that do not fit move from the end into a +N popover, the menu, title and More options stay fully on screen beside the strip, and every item sits whole in the row or is listed in the popover, with +N counting them; at 800px every page is reached from the row or the popover. A link in the popover navigates in the app without a reload."
+      "notes": "Plugin page buttons and status-bar badges share one TopBar strip after the session title; a phone's floating header leaves the pages to the session drawer, so one page there never hides a badge. On a portrait (390x844) and a landscape (844x390) phone, the items that do not fit move from the end into a +N popover, the menu, title and More options stay fully on screen beside the strip, and every item sits whole in the row or is listed in the popover, with +N counting them; at 800px every page is reached from the row or the popover. Beside a 480px sidebar at 800 and 768px, in a Session and on a sidebar page with its split Session, +N and the terminal button sit apart, each takes its own click, and Tab moves from one to the other. A link in the popover navigates in the app without a reload."
     },
     {
       "id": "sidebar.plugin-row-slots",
