@@ -265,8 +265,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   useEffect(() => {
     ctrlActiveRef.current = ctrlActive;
   }, [ctrlActive]);
-  const [compose, setCompose] = useState<"unopened" | "open" | "minimized">("unopened");
-  const composeOpen = compose === "open";
+  const [composeOpen, setComposeOpen] = useState(false);
 
   const viewOnly = !readOnly && live.state.connected && notOwner;
   // Take control hides the strip first, so the claim resizes the pane once, to the grid without it.
@@ -402,15 +401,11 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   // A queued paste goes out only once this tab owns the pane, possibly much later, so Compose never queues and keeps the draft.
   const submitCompose = useCallback(
     (text: string) => {
-      const receipt = submitPaste(text);
-      if (!receipt) {
-        noteBlocked();
-        return false;
-      }
+      if (!submitPaste(text)) return false;
       invalidateRetainedImeContext(inputRef.current);
-      return receipt;
+      return true;
     },
-    [submitPaste, noteBlocked],
+    [submitPaste],
   );
   // Drop the hidden inputs' IME context on entering and leaving a password prompt, so none of it stays in the page.
   // Only the foreground terminal may reset App's proxy.
@@ -423,17 +418,17 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   }, [secretPrompt, active]);
   const draftKey = composeDraftKey(session.id, surface, terminalIndex);
   const hasDraft = useComposeDraftSaved(draftKey);
-  const openCompose = useCallback(() => flushSync(() => setCompose("open")), []);
+  const openCompose = useCallback(() => flushSync(() => setComposeOpen(true)), []);
   const closeCompose = useCallback((refocusTerminal: boolean) => {
     // Focus first, inside the tap, so iOS keeps the keyboard up for the terminal.
     if (refocusTerminal && !policyRef.current.readOnly) inputRef.current?.focus();
-    setCompose("minimized");
+    setComposeOpen(false);
   }, []);
 
   const [trackedSessionId, setTrackedSessionId] = useState(session.id);
   if (session.id !== trackedSessionId) {
     setTrackedSessionId(session.id);
-    setCompose("unopened");
+    setComposeOpen(false);
     setEnsureState("pending");
     setEnsureWarning(null);
     setEnsureError(null);
@@ -762,10 +757,9 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
         />
       )}
 
-      {compose !== "unopened" && (
+      {composeOpen && (
         <TerminalComposeSheet
           key={draftKey}
-          open={composeOpen}
           draftKey={draftKey}
           title={session.title}
           bottomInset={keyboardHeight}

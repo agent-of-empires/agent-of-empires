@@ -642,14 +642,6 @@
       ]
     },
     {
-      "id": "terminal.compose-delivery-receipt",
-      "kind": "vitest",
-      "risk": "high",
-      "specs": ["src/hooks/useLiveTerminal.test.ts", "src/components/__tests__/TerminalComposeSheet.test.tsx"],
-      "components": ["web/src/hooks/useLiveTerminal.ts", "web/src/components/TerminalComposeSheet.tsx"],
-      "reason": "A Compose draft clears only on that socket's matching delivery receipt. Partial or unknown delivery keeps the draft without replay."
-    },
-    {
       "id": "terminal.compose-and-keys",
       "kind": "mocked-playwright",
       "risk": "high",

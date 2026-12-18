@@ -2,7 +2,7 @@
 
 import type { RefObject } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { LiveTerminalView } from "../LiveTerminalView";
 import { HIDDEN_INPUT_SENTINEL } from "../../lib/hiddenInputDiff";
 import { toastBus } from "../../lib/toastBus";
@@ -22,7 +22,7 @@ const live = vi.hoisted(() => ({
   },
   sendData: vi.fn<(data: string) => boolean>(),
   sendPaste: vi.fn<(text: string, submit: boolean) => boolean>(),
-  submitPaste: vi.fn<(text: string) => false | Promise<"delivered">>(),
+  submitPaste: vi.fn<(text: string) => boolean>(),
 }));
 
 vi.mock("../../hooks/useLiveTerminal", () => ({
@@ -80,13 +80,13 @@ describe("LiveTerminalView compose", () => {
   });
 
   it("stops the hidden input shadowing text typed before the compose send", async () => {
-    live.submitPaste.mockReset().mockResolvedValue("delivered");
+    live.submitPaste.mockReset().mockReturnValue(true);
     render(<LiveTerminalView readOnly={false} session={makeSession({ id: "compose-shadow" })} />);
     const input = await screen.findByLabelText<HTMLTextAreaElement>("Live terminal input");
     input.value = `${HIDDEN_INPUT_SENTINEL}abc`;
     fireEvent.click(screen.getByRole("button", { name: "Compose" }));
     fireEvent.input(screen.getByLabelText("Message"), { target: { value: "ship it" } });
-    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Send" })));
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
     expect(input.value).toBe(HIDDEN_INPUT_SENTINEL);
   });
 

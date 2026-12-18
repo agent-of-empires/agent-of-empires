@@ -2452,26 +2452,26 @@ async fn handle_live_ws_inner(
                                     settings.patch.store(true, Ordering::Relaxed);
                                 }
                             }
-                            LiveClientMessage::Paste { text, submit, request_id } => {
-                                use crate::daemon::live::LivePasteResult;
-                                let report = async |result| {
-                                    if let Some(request_id) = request_id {
-                                        let json = live_json(&LiveServerMessage::PasteResult { request_id, result });
-                                        let _ = out_tx.send(Message::Text(json.into())).await;
-                                    }
+                            LiveClientMessage::Paste { text, submit } => {
+                                let report_unconfirmed = async || {
+                                    let json = live_json(&LiveServerMessage::InputUnconfirmed);
+                                    let _ = out_tx.send(Message::Text(json.into())).await;
                                 };
                                 let text = paste_payload(text, submit);
-                                if !input_allowed(read_only, settings.is_owner.load(Ordering::Relaxed)) || text.is_empty() {
-                                    report(LivePasteResult::Refused).await;
+                                if text.is_empty() {
+                                    continue;
+                                }
+                                if !input_allowed(read_only, settings.is_owner.load(Ordering::Relaxed)) {
+                                    report_unconfirmed().await;
                                     continue;
                                 }
                                 let name = tmux_name.clone();
                                 let Some(route) = route.clone() else {
-                                    report(LivePasteResult::Refused).await;
+                                    report_unconfirmed().await;
                                     close_unbound_input(&out_tx, &capture_stop).await;
                                     break;
                                 };
-                                let _receipt = paste_close_fence.lock().await;
+                                let _paste = paste_close_fence.lock().await;
                                 if capture_stop.is_cancelled() {
                                     break;
                                 }
@@ -2479,9 +2479,7 @@ async fn handle_live_ws_inner(
                                 #[cfg(test)]
                                 let pasted_body = pasted_body.clone();
                                 let sent = tokio::task::spawn_blocking(move || {
-                                    let mut accepted = false;
-                                    let result = route.paste(&text, submit, enter_delay_ms, || {
-                                        accepted = true;
+                                    route.paste(&text, submit, enter_delay_ms, || {
                                         if let Some(requests) = wake_on_body {
                                             let _ = requests.try_send(());
                                         }
@@ -2489,25 +2487,13 @@ async fn handle_live_ws_inner(
                                         if let Some(hook) = pasted_body {
                                             hook();
                                         }
-                                    });
-                                    match result {
-                                        Ok(()) => LivePasteResult::Delivered,
-                                        Err(error) => {
-                                            warn!(target: "terminal.ws", tmux = %name, "bound paste not confirmed");
-                                            // A transport failure can occur after tmux accepted an effect.
-                                            if !error.is::<crate::tmux::InputTargetChanged>() {
-                                                LivePasteResult::Unconfirmed
-                                            } else if accepted {
-                                                LivePasteResult::Partial
-                                            } else {
-                                                LivePasteResult::Refused
-                                            }
-                                        }
-                                    }
+                                    })
                                 })
-                                .await
-                                .unwrap_or(LivePasteResult::Unconfirmed);
-                                report(sent).await;
+                                .await;
+                                if !matches!(sent, Ok(Ok(()))) {
+                                    warn!(target: "terminal.ws", tmux = %tmux_name, "bound paste not confirmed");
+                                    report_unconfirmed().await;
+                                }
                                 nudge.notify_one();
                             }
                             LiveClientMessage::Resync => {
@@ -3048,11 +3034,8 @@ mod tests {
             ),
         ];
         for (json, want_text, want_submit, want_payload) in cases {
-            let Ok(LiveClientMessage::Paste {
-                text,
-                submit,
-                request_id: None,
-            }) = serde_json::from_str::<LiveClientMessage>(json)
+            let Ok(LiveClientMessage::Paste { text, submit }) =
+                serde_json::from_str::<LiveClientMessage>(json)
             else {
                 panic!("{json} did not parse as paste");
             };
@@ -3890,16 +3873,13 @@ mod tests {
         ws_send(&mut client, Ws::Text(r#"{"type":"claim"}"#.into())).await;
         ws_send(
             &mut client,
-            Ws::Text(
-                r#"{"type":"paste","text":"UNAUTHORIZED","submit":true,"request_id":17}"#.into(),
-            ),
+            Ws::Text(r#"{"type":"paste","text":"UNAUTHORIZED","submit":true}"#.into()),
         )
         .await;
-        let refusal = until(&mut client, limit, "archived paste refusal", |value| {
-            value["type"] == "paste_result" && value["request_id"] == 17
+        until(&mut client, limit, "archived paste refusal", |value| {
+            value["type"] == "input_unconfirmed"
         })
         .await;
-        assert_eq!(refusal["result"], "refused");
         assert_eq!(session.observe_input_pane(&target)?, original);
         assert!(session.size_owner().is_none());
         assert!(!session.capture_pane(20)?.contains("UNAUTHORIZED"));
@@ -4025,10 +4005,7 @@ mod tests {
                     false,
                 ),
                 (
-                    Ws::Text(
-                        r#"{"type":"paste","text":"FRESH-PASTE","submit":false,"request_id":23}"#
-                            .into(),
-                    ),
+                    Ws::Text(r#"{"type":"paste","text":"FRESH-PASTE","submit":false}"#.into()),
                     Some(Ws::Text(
                         r#"{"type":"paste","text":"STALE-PASTE","submit":false}"#.into(),
                     )),
@@ -4076,68 +4053,19 @@ mod tests {
                     ws_send(
                         &mut client,
                         Ws::Text(
-                            r#"{"type":"paste","text":"REFUSED-PASTE","submit":false,"request_id":22}"#
-                                .into(),
+                            r#"{"type":"paste","text":"REFUSED-PASTE","submit":false}"#.into(),
                         ),
                     )
                     .await;
-                    tokio::time::timeout(timeout, async {
-                        let mut input_unconfirmed = false;
-                        loop {
-                            match client.next().await {
-                                Some(Ok(Ws::Text(message))) => {
-                                    match serde_json::from_str::<LiveServerMessage>(&message) {
-                                        Ok(LiveServerMessage::InputUnconfirmed) => input_unconfirmed = true,
-                                        Ok(LiveServerMessage::PasteResult { request_id, result }) => {
-                                            assert!(input_unconfirmed, "the browser was not told about the refused keys");
-                                            assert_eq!(request_id, 22);
-                                            assert_eq!(result, crate::daemon::live::LivePasteResult::Refused);
-                                            break;
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                                Some(Ok(Ws::Close(_)) | Err(_)) | None => {
-                                    panic!("refusing disabled input closed a still-bound socket");
-                                }
-                                _ => {}
-                            }
-                        }
-                    })
-                    .await?;
+                    for action in ["refused key", "refused paste"] {
+                        until(&mut client, timeout, action, |value| {
+                            value["type"] == "input_unconfirmed"
+                        })
+                        .await;
+                    }
                     set_input("-e");
                 }
-                let expects_receipt = matches!(fresh, Ws::Text(_));
                 ws_send(&mut client, fresh).await;
-                if expects_receipt {
-                    let receipt = tokio::time::timeout(timeout, async {
-                        loop {
-                            match client.next().await {
-                                Some(Ok(Ws::Text(message))) => {
-                                    let decoded =
-                                        serde_json::from_str::<LiveServerMessage>(&message);
-                                    if let Ok(receipt @ LiveServerMessage::PasteResult { .. }) =
-                                        decoded
-                                    {
-                                        break receipt;
-                                    }
-                                }
-                                Some(Ok(Ws::Close(_)) | Err(_)) | None => {
-                                    panic!("socket closed without a paste receipt");
-                                }
-                                _ => {}
-                            }
-                        }
-                    })
-                    .await?;
-                    assert_eq!(
-                        receipt,
-                        LiveServerMessage::PasteResult {
-                            request_id: 23,
-                            result: crate::daemon::live::LivePasteResult::Delivered,
-                        }
-                    );
-                }
                 let deadline = tokio::time::Instant::now() + timeout;
                 loop {
                     let landed = std::fs::read(&sink).unwrap_or_default();
@@ -4194,7 +4122,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
-    async fn partial_compose_receipt_precedes_stale_pane_disconnect() -> anyhow::Result<()> {
+    async fn interrupted_paste_reports_before_stale_pane_disconnect() -> anyhow::Result<()> {
         use tokio_tungstenite::tungstenite::Message as Ws;
 
         if !crate::tmux::is_tmux_available() {
@@ -4235,20 +4163,19 @@ mod tests {
         assert!(resize_owner(&mut client, timeout).await);
         ws_send(
             &mut client,
-            Ws::Text(r#"{"type":"paste","text":"BODY","submit":true,"request_id":55}"#.into()),
+            Ws::Text(r#"{"type":"paste","text":"BODY","submit":true}"#.into()),
         )
         .await;
-        let receipt = until(&mut client, timeout, "partial paste receipt", |value| {
-            value["type"] == "paste_result" && value["request_id"] == 55
+        until(&mut client, timeout, "interrupted paste", |value| {
+            value["type"] == "input_unconfirmed"
         })
         .await;
-        assert_eq!(receipt["result"], "partial");
         let close = tokio::time::timeout(timeout, async {
             loop {
                 match client.next().await {
                     Some(Ok(Ws::Close(Some(frame)))) => break frame,
                     Some(Ok(_)) => {}
-                    other => panic!("expected close after paste receipt, got {other:?}"),
+                    other => panic!("expected close after paste failure, got {other:?}"),
                 }
             }
         })

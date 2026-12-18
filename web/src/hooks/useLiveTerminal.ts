@@ -7,7 +7,7 @@ import { buttonMouseBytes, wheelMouseBytes } from "../lib/liveMouse";
 import { createFrameInflater, supportsFrameDeflate, type FrameInflater } from "../lib/frameStream";
 import { MAX_RETRIES, retryDelayMs } from "../lib/wsBackoff";
 import { reportTelemetrySeen } from "../lib/api";
-import type { LiveClientMessage, LivePane0, LivePasteResult, LiveServerMessage } from "../lib/generated/liveWire";
+import type { LiveClientMessage, LivePane0, LiveServerMessage } from "../lib/generated/liveWire";
 
 export type { LiveCursor, LivePane0 as LivePaneRect } from "../lib/generated/liveWire";
 
@@ -16,8 +16,6 @@ const encodeControl = (message: LiveClientMessage) => JSON.stringify(message);
 // Mirrors CLOSE_CODE_PTY_DEAD in src/server/pane.rs.
 const CLOSE_CODE_PTY_DEAD = 4001;
 const MAX_PENDING_INPUT_BYTES = 64 * 1024;
-// Allow both tmux writes and the agent's Enter delay before abandoning the socket.
-const PASTE_RECEIPT_TIMEOUT_MS = 30_000;
 // A close handshake can stall for a minute on a dead network, so a redial stops waiting for it.
 const REDIAL_CLOSE_TIMEOUT_MS = 2000;
 // A resumed socket silent for this long is dead, whatever its readyState claims.
@@ -93,11 +91,6 @@ export function useLiveTerminal(
   const handleGridTransport = useEffectEvent(() => onGridTransport?.());
   const handleInputFailure = useEffectEvent((reason: "disconnected" | "unconfirmed") => onInputFailure?.(reason));
   const wsRef = useRef<WebSocket | null>(null);
-  const pasteId = useRef(0);
-  const pasteReceipt = useRef<{
-    id: number;
-    finish: (result: LivePasteResult) => void;
-  } | null>(null);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryCountRef = useRef(0);
   // The live socket a user redial closed; its onclose reconnects instead of backing off.
@@ -256,7 +249,6 @@ export function useLiveTerminal(
       if (resumeRedial === resumeEpoch) resumeWindowEnd = Date.now() + RESUME_DIAL_GRACE_MS;
       resumeRedial = -1;
       disposeInflater();
-      pasteReceipt.current?.finish("unconfirmed");
       discardPendingInput();
       ownerKnownRef.current = false;
       // A replaced socket's onclose returns early, so its ownership must not outlive it here.
@@ -357,11 +349,6 @@ export function useLiveTerminal(
           handleInputFailure("unconfirmed");
           return;
         }
-        if (msg.type === "paste_result") {
-          const pending = pasteReceipt.current;
-          if (pending?.id === msg.request_id) pending.finish(msg.result);
-          return;
-        }
         if (msg.type === "clipboard") {
           if (msg.text.length === 0) return;
           handleClipboard(msg.text);
@@ -437,7 +424,6 @@ export function useLiveTerminal(
       ws.onclose = (event: CloseEvent) => {
         if (disposed || wsRef.current !== ws) return;
         discardPendingInput();
-        pasteReceipt.current?.finish("unconfirmed");
         disposeInflater();
         if (probedSocket === ws) stopProbe();
         ownerKnownRef.current = false;
@@ -534,7 +520,6 @@ export function useLiveTerminal(
 
     return () => {
       disposed = true;
-      pasteReceipt.current?.finish("unconfirmed");
       claimOnOpenRef.current = false;
       cancelDeferredClaim();
       disposeInflater();
@@ -598,26 +583,9 @@ export function useLiveTerminal(
     [read],
   );
 
-  /** Never queue or retry a submission whose receipt is missing. */
+  /** Compose is sent only to the current owner and is never queued for a later socket. */
   const submitPaste = useCallback(
-    (text: string): false | Promise<LivePasteResult> => {
-      if (pasteReceipt.current) return false;
-      const ws = wsRef.current;
-      const id = (pasteId.current = (pasteId.current + 1) >>> 0);
-      if (!sendNow(encodeControl({ type: "paste", text, submit: true, request_id: id }))) return false;
-      return new Promise((resolve) => {
-        const finish = (result: LivePasteResult) => {
-          clearTimeout(timer);
-          pasteReceipt.current = null;
-          resolve(result);
-        };
-        const timer = setTimeout(() => {
-          finish("unconfirmed");
-          ws?.close();
-        }, PASTE_RECEIPT_TIMEOUT_MS);
-        pasteReceipt.current = { id, finish };
-      });
-    },
+    (text: string) => sendNow(encodeControl({ type: "paste", text, submit: true })),
     [sendNow],
   );
 

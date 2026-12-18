@@ -218,11 +218,10 @@ describe("read-only live consumers with the real socket and terminal", () => {
     fireEvent.click(screen.getByRole("button", { name: "Compose, draft saved. Tap to continue" }));
     expect(screen.getByLabelText<HTMLTextAreaElement>("Message").value).toBe("keep this draft");
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    const paste = socket.controls().filter(({ type }) => type === "paste");
-    expect(paste).toEqual([{ type: "paste", text: "keep this draft", submit: true, request_id: expect.any(Number) }]);
-    expect(screen.getByRole("dialog", { name: /^Compose a message/ })).toBeTruthy();
-    socket.deliver({ type: "paste_result", request_id: paste[0]!.request_id, result: "delivered" });
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: /^Compose a message/ })).toBeNull());
+    expect(socket.controls().filter(({ type }) => type === "paste")).toEqual([
+      { type: "paste", text: "keep this draft", submit: true },
+    ]);
+    expect(screen.queryByRole("dialog", { name: /^Compose a message/ })).toBeNull();
   });
 
   it("refuses proxy edits during revocation instead of buffering them for writable restoration", async () => {

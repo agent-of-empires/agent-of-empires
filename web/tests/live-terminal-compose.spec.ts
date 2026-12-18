@@ -37,9 +37,7 @@ test.describe("Live terminal mobile controls", () => {
     await expect(sheet).toHaveCount(0);
     await expect(page.getByLabel("Live terminal input")).not.toBeFocused();
     expect(await page.evaluate(() => document.activeElement === document.body)).toBe(true);
-    await expect
-      .poll(() => pastes(handle))
-      .toEqual([{ type: "paste", text: "first line\nsecond", submit: true, request_id: expect.any(Number) }]);
+    await expect.poll(() => pastes(handle)).toEqual([{ type: "paste", text: "first line\nsecond", submit: true }]);
     expect(handle.liveInput.length).toBe(typedBefore);
   });
 
@@ -55,9 +53,7 @@ test.describe("Live terminal mobile controls", () => {
 
       await expect(page.getByRole("dialog", { name: "Compose" })).toHaveCount(0);
       await expect(page.getByLabel("Live terminal input")).toBeFocused();
-      await expect
-        .poll(() => pastes(handle))
-        .toEqual([{ type: "paste", text: "go", submit: true, request_id: expect.any(Number) }]);
+      await expect.poll(() => pastes(handle)).toEqual([{ type: "paste", text: "go", submit: true }]);
       expect(handle.liveInput.length).toBe(typedBefore);
     });
   }
