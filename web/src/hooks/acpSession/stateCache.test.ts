@@ -599,7 +599,13 @@ describe("Not sent and Not confirmed rows", () => {
     const { restored: _restored, ...landed } = carrier;
     cacheSet("labelled-landed-carrier", withOptimistic([landed]));
     expect(localStorage.getItem("aoe:acp-unsent:v1:labelled-landed-carrier:c1")).not.toBeNull();
+    writeEntry("labelled-landed-carrier", {
+      ...emptyAcpState(),
+      lastSeq: 9,
+      activity: [server("a1"), server("c1", "user_prompt")],
+    } as unknown as Record<string, unknown>);
     const reloaded = await reload();
+    expect(reloaded.loadPersistedState("labelled-landed-carrier")?.optimisticRows.map((r) => r.id)).toEqual(["c1"]);
     const kept = reloaded.loadPersistedState("labelled-cap")?.optimisticRows.map((r) => r.id);
     expect(kept).toEqual(rows.slice(1).map((r) => r.id));
   });
