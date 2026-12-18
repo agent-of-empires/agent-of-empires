@@ -1006,7 +1006,9 @@ impl Instance {
     }
 
     /// Whether launch marks the folder trusted: always in a sandbox, and on the
-    /// host while the profile's `pre_trust_agent_folders` is on.
+    /// host while the profile's `pre_trust_agent_folders` is on. Read when the
+    /// dialog shows, so pre-trust turned on after a host launch counts as a refused
+    /// write that the Daemon log has no reason for.
     pub(crate) fn pre_trust_in_effect(&self) -> bool {
         self.is_sandboxed()
             || crate::session::config::profile_config::resolve_config_or_warn(

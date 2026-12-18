@@ -3310,14 +3310,16 @@ mod tests {
     }
 
     #[test]
-    fn a_session_not_made_by_one_click_start_or_now_stale_is_opened_not_retried() {
+    fn a_session_not_made_by_one_click_start_stale_or_refused_trust_is_opened_not_retried() {
         let mut rig = blocked_rig("agent_folder_not_trusted");
         rig.view.pretrusted = true;
-        for (via, stale) in [
-            (None, false),
-            (Some("wizard"), false),
-            (Some("start"), true),
+        for (via, stale, code) in [
+            (None, false, FOLDER_NOT_TRUSTED),
+            (Some("wizard"), false, FOLDER_NOT_TRUSTED),
+            (Some("start"), true, FOLDER_NOT_TRUSTED),
+            (Some("start"), false, FOLDER_TRUST_REFUSED),
         ] {
+            rig.store.blocked_prompts.get_mut("s1").unwrap().1 = Some(code.into());
             let item = &mut rig.store.snapshot.as_mut().unwrap().items[0];
             item.stale = stale;
             item.started_session.as_mut().unwrap().started_via = via.map(Into::into);
