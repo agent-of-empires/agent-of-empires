@@ -243,6 +243,7 @@ describe("a labelled prompt whose row is gone", () => {
   const refuse: Action = { kind: "mark_prompt_not_sent", id: "p1", text: "lost", reason: "403" };
   const land: Action = { kind: "transcript_append", row: row("p1", { text: "lost" }) };
   const carriers = (s: AcpState) => s.optimisticRows.map((r) => [r.id, !!r.notSent]);
+  const restore: Action = { kind: "unsent_prompt_restored", id: "p1", text: "lost" };
   it.each([
     ["a refusal before the server row lands keeps its carrier after it", sent(refuse, land), [["p1", true]]],
     ["a refusal after the server row landed adds a carrier", sent(land, refuse), [["p1", true]]],
@@ -286,6 +287,16 @@ describe("a labelled prompt whose row is gone", () => {
     ["a reset keeps the carrier", sent(land, refuse, { kind: "reset" }), [["p1", true]]],
   ])("%s", (_label, state, want) => {
     expect(carriers(state)).toEqual(want);
+  });
+
+  it.each([
+    ["a later server row", sent(restore, land)],
+    ["a later server row and a reset", sent(restore, land, { kind: "reset" })],
+    ["a prepended server row", sent(restore, { kind: "prepend", rows: [row("p1")], oldestSeq: 1 })],
+  ])("a restored carrier loses its hidden flag on %s", (_label, state) => {
+    expect(state.optimisticRows).toHaveLength(1);
+    expect(state.optimisticRows[0].restored).toBeUndefined();
+    expect("restored" in state.optimisticRows[0]).toBe(false);
   });
 
   it("is added back after the last row, with its text", () => {

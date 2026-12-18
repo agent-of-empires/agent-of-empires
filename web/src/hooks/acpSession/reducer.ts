@@ -164,13 +164,26 @@ function settleInflightPrompt(state: AcpState, id: string): AcpState {
   };
 }
 
-/** Drop overlay rows whose same-id server row has landed in `activity`. A Not sent row stays: the render labels that row. */
+/**
+ * Drop overlay rows whose same-id server row has landed in `activity`. A Not sent row stays, since the render labels
+ * that row; a hidden restored carrier becomes an ordinary stored one.
+ */
 function pruneOptimisticRows(state: AcpState): AcpState {
   if (state.optimisticRows.length === 0) return state;
   const serverIds = new Set(state.activity.map((r) => r.id));
-  const kept = state.optimisticRows.filter((o) => o.notSent || !serverIds.has(o.id));
-  if (kept.length === state.optimisticRows.length) return state;
-  return { ...state, optimisticRows: kept };
+  let changed = false;
+  const kept: ActivityRow[] = [];
+  for (const o of state.optimisticRows) {
+    if (!serverIds.has(o.id)) kept.push(o);
+    else if (o.notSent) {
+      if (o.restored) {
+        const { restored: _restored, ...stored } = o;
+        kept.push(stored);
+        changed = true;
+      } else kept.push(o);
+    } else changed = true;
+  }
+  return changed ? { ...state, optimisticRows: kept } : state;
 }
 
 // A server prompt row proves the daemon has the prompt, so its own and merged ids stop being pending
@@ -284,8 +297,7 @@ export function reducer(state: AcpState, action: Action): AcpState {
       // Older history only adds rows; control state is not a pure fold and must not be touched.
       const next = { ...state, oldestSeq: action.oldestSeq };
       if (action.rows.length === 0) return next;
-      next.activity = mergePrependedActivity(action.rows, state.activity);
-      return settleServerPrompts(next, action.rows);
+      return withServerRows(next, mergePrependedActivity(action.rows, state.activity));
     }
     case "reset":
       // A new history: a Not sent or Not confirmed row may be the only copy of its prompt, so it stays.
@@ -454,8 +466,7 @@ export function reducer(state: AcpState, action: Action): AcpState {
     case "unsent_prompt_restored": {
       const marked = reducer(state, { ...action, kind: "mark_prompt_not_sent" });
       if (state.activity.some((r) => r.kind === "user_prompt" && r.id === action.id)) return marked;
-      // ponytail: a carrier for a prompt the Daemon never published lives in memory only (not stored) until the state is
-      // evicted or the page reloads.
+      // ponytail: a carrier for a prompt with no server row yet lives in memory only (not stored) until its server row lands.
       return {
         ...marked,
         optimisticRows: marked.optimisticRows.map((r) => (r.id === action.id ? { ...r, restored: true } : r)),
