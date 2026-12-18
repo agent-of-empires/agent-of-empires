@@ -56,12 +56,19 @@ export function menuTests(sel: MenuSelection): { session: SessionTest | null; pa
 type RowFilter = ReturnType<typeof makeRowFilter>;
 
 /** Filters each group's rows and drops groups left empty. Rows are nested again, since a child whose parent is hidden
- *  becomes top level. A headerless subgroup has no name of its own to match. */
+ *  becomes top level; `sortRank` puts it back at its place under the sort. A headerless subgroup has no name of its
+ *  own to match. */
 function filterLevel<G extends SidebarGroup>(groups: G[], keep: RowFilter, ...parentNames: string[]): G[] {
   return groups
     .map((g) => {
       const names = g.headerless ? parentNames : [g.displayName, ...parentNames];
-      return { ...g, workspaces: nestChildRows(g.workspaces.filter((v) => keep(v, ...names))) };
+      return {
+        ...g,
+        workspaces: nestChildRows(
+          g.workspaces.filter((v) => keep(v, ...names)),
+          g.nestRollUp,
+        ),
+      };
     })
     .filter((g) => g.workspaces.length > 0);
 }

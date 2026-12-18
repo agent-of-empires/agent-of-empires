@@ -7,7 +7,9 @@ const view = (id: string, parent?: string, extra: Partial<SessionResponse> = {})
     key: id,
     workspace: { id, sessions: [{ id, parent_session_id: parent ?? null, ...extra }] },
   }) as unknown as SidebarWorkspaceView;
-const shape = (views: SidebarWorkspaceView[]) => nestChildRows(views).map((v) => [v.key, v.depth ?? 0]);
+const shape = (views: SidebarWorkspaceView[], rollUp = false) =>
+  nestChildRows(views, rollUp).map((v) => [v.key, v.depth ?? 0]);
+const pinned = { pinned_at: "2026-12-17T00:00:00Z" };
 
 describe("nestChildRows", () => {
   it("puts children under their parent, in list order, at every level", () => {
@@ -38,6 +40,41 @@ describe("nestChildRows", () => {
       ["p", 0],
       ["a", 0],
       ["b", 1],
+    ]);
+  });
+
+  it("keeps an unpinned child of a pinned parent below every pinned row", () => {
+    expect(
+      shape([view("pinnedA", undefined, pinned), view("pinnedB", undefined, pinned), view("child", "pinnedA")]),
+    ).toEqual([
+      ["pinnedA", 0],
+      ["pinnedB", 0],
+      ["child", 0],
+    ]);
+  });
+
+  it("lifts a parent to its best child's place with rollUp, and only then", () => {
+    // Sorted as Last activity sorts: the waiting child first, its quiet parent last.
+    const rows = [view("waiting-child", "quiet"), view("busy"), view("quiet")];
+    expect(shape(rows, true)).toEqual([
+      ["quiet", 0],
+      ["waiting-child", 1],
+      ["busy", 0],
+    ]);
+    expect(shape(rows)).toEqual([
+      ["busy", 0],
+      ["quiet", 0],
+      ["waiting-child", 1],
+    ]);
+  });
+
+  it("puts a row back at its sorted place when nested again without its parent", () => {
+    const ranked = (id: string, sortRank: number, parent?: string) => ({ ...view(id, parent), sortRank });
+    // Name sort: a-match, b-match, z-parent. Nesting moved a-match under z-parent; a filter then drops z-parent.
+    const nested = nestChildRows([ranked("a-match", 0, "z-parent"), ranked("b-match", 1), ranked("z-parent", 2)]);
+    expect(shape(nested.filter((v) => v.key !== "z-parent"))).toEqual([
+      ["a-match", 0],
+      ["b-match", 0],
     ]);
   });
 });
