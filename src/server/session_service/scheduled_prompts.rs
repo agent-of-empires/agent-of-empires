@@ -106,11 +106,8 @@ impl SessionService {
             .await
             .ok_or(ScheduledPromptError::NotFound)?;
         let result = result?;
-        if persisted {
-            Ok(result)
-        } else {
-            Err(ScheduledPromptError::NotPersisted)
-        }
+        persisted.map_err(|_| ScheduledPromptError::NotPersisted)?;
+        Ok(result)
     }
 
     pub(crate) async fn drain_scheduled_prompt(self: &Arc<Self>, id: &str) {
