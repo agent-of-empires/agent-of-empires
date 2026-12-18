@@ -1357,7 +1357,8 @@ impl SessionService {
         id: &str,
         turn: SendTurnRequest<'_>,
     ) -> Result<Option<u64>, SendTurnError> {
-        self.send_classified_turn(caller, id, turn, None).await
+        self.send_turn_inner(caller, id, turn, None, None, None, true)
+            .await
     }
 
     /// [`Self::send_turn`] admitting its resume against `observed_stop` (`Some`: the stop
@@ -1372,7 +1373,7 @@ impl SessionService {
         observed_stop: Option<Option<crate::process::worker_registry::StopIntent>>,
         submission: Option<SubmissionHold>,
     ) -> Result<Option<u64>, SendTurnError> {
-        self.send_turn_inner(caller, id, turn, None, observed_stop, submission)
+        self.send_turn_inner(caller, id, turn, None, observed_stop, submission, false)
             .await
     }
 
@@ -1385,10 +1386,11 @@ impl SessionService {
         turn: SendTurnRequest<'_>,
         classified_as: Option<crate::acp::supervisor::Classified>,
     ) -> Result<Option<u64>, SendTurnError> {
-        self.send_turn_inner(caller, id, turn, classified_as, None, None)
+        self.send_turn_inner(caller, id, turn, classified_as, None, None, false)
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_turn_inner(
         self: &Arc<Self>,
         caller: &SessionCaller,
@@ -1397,6 +1399,7 @@ impl SessionService {
         classified_as: Option<crate::acp::supervisor::Classified>,
         observed_stop: Option<Option<crate::process::worker_registry::StopIntent>>,
         submission: Option<SubmissionHold>,
+        reclassify_plugin_turn: bool,
     ) -> Result<Option<u64>, SendTurnError> {
         let SendTurnRequest {
             resume_authority,
@@ -1549,12 +1552,13 @@ impl SessionService {
                 other => Err(SendTurnError::ResumeFailed(other)),
             };
         }
-        // Classified last, so every other refusal keeps its precedence. A `sessions.turn.send`
-        // session without a stored mode, as after an agent switch, is admitted on the current
-        // agent's initial mode as `sessions.create` admits an omitted mode. A message's admission
+        // Classified last, so every other refusal keeps its precedence. Only a turn the plugin
+        // sent (the initial turn, `sessions.turn.send`) without a stored mode, as after an agent
+        // switch, is admitted on the current agent's initial mode as `sessions.create` admits an
+        // omitted mode. A queued row is delivered as a direct prompt is, and a message's admission
         // is the `session.message` grant, not a mode.
         let acp_mode_id = match (caller, acp_mode_id) {
-            (SessionCaller::Plugin { plugin_id }, None) => {
+            (SessionCaller::Plugin { plugin_id }, None) if reclassify_plugin_turn => {
                 let plugin_id = plugin_id.clone();
                 let admitted = tokio::task::spawn_blocking(move || {
                     let config =
