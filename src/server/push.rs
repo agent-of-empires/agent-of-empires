@@ -684,15 +684,18 @@ fn select_subscriptions_for_owner(
 }
 
 async fn session_size_owner(state: &super::AppState, session_id: &str) -> Option<(String, u64)> {
-    let tmux_name = {
+    let (id, title) = {
         let instances = state.instances.read().await;
         let inst = instances.iter().find(|i| i.id == session_id)?;
-        crate::tmux::Session::resolve_name(&inst.id, &inst.title)
+        (inst.id.clone(), inst.title.clone())
     };
-    tokio::task::spawn_blocking(move || crate::tmux::Session::from_name(&tmux_name).size_owner())
-        .await
-        .ok()
-        .flatten()
+    tokio::task::spawn_blocking(move || {
+        let tmux_name = crate::tmux::Session::resolve_name(&id, &title);
+        crate::tmux::Session::from_name(&tmux_name).size_owner()
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Subscriptions to notify for `session_id`: only the device of the connection that holds
