@@ -2489,6 +2489,7 @@ pub async fn start_session(
                     None,
                     RestartOrigin::Explicit,
                     None,
+                    None,
                 ))
                 .await;
             }
@@ -2575,6 +2576,7 @@ async fn explicit_restart(
         expected_generation,
         RestartOrigin::Explicit,
         swap.as_ref().map(|(_, claim)| claim.clone()),
+        None,
     ))
     .await;
     if response.status().is_success() {
@@ -3853,6 +3855,27 @@ pub(super) async fn prepare_agent_session(
         None,
         RestartOrigin::Explicit,
         None,
+        None,
+    ))
+    .await
+}
+
+pub(super) async fn prepare_agent_session_for_send(
+    state: Arc<AppState>,
+    id: String,
+    admission: Arc<super::send::SendAdmission>,
+) -> axum::response::Response {
+    Box::pin(prepare_agent_session_inner(
+        state,
+        id,
+        Ok(None),
+        None,
+        AgentPreparation::Ensure,
+        None,
+        None,
+        RestartOrigin::Explicit,
+        None,
+        Some(admission),
     ))
     .await
 }
@@ -3951,6 +3974,7 @@ pub(super) async fn failover_account_swap_with(
             generation,
         },
         Some(claim.clone()),
+        None,
     )
     .await;
     after_restart.await;
@@ -4091,6 +4115,7 @@ pub(crate) async fn recovery_restart(
         Some(expected_generation),
         RestartOrigin::StartupRecovery,
         None,
+        None,
     )
     .await
 }
@@ -4155,6 +4180,7 @@ async fn prepare_agent_session_inner(
     expected_generation: Option<u64>,
     restart_origin: RestartOrigin,
     failover_claim: Option<Arc<FailoverClaim>>,
+    send_admission: Option<Arc<super::send::SendAdmission>>,
 ) -> axum::response::Response {
     let report_start = guarded_start.is_some();
     let local_start_owner = guarded_start
@@ -4422,6 +4448,7 @@ async fn prepare_agent_session_inner(
     let explicit_restart = matches!(restart_origin, RestartOrigin::Explicit);
     let worker_state = state.clone();
     let worker_claim = failover_claim.clone();
+    let worker_send = send_admission.clone();
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         use crate::session::SessionStore;
         let profile = instance.source_profile.clone();
@@ -4652,6 +4679,9 @@ async fn prepare_agent_session_inner(
                     .into_iter()
                     .find(|row| row.id == instance.id)
                     .ok_or(LifecycleTargetError::Missing)?;
+                if let Some(admission) = &worker_send {
+                    admission.check(&native, &snapshot)?;
+                }
                 if expected_terminal_profile.is_some() {
                     snapshot.ensure_startable()?;
                     check_terminal_start_target(
@@ -4694,6 +4724,13 @@ async fn prepare_agent_session_inner(
                         Some(outcome)
                     } else {
                         Some(snapshot.capture_revival_target().and_then(|target| {
+                            if let Some(admission) = &worker_send {
+                                anyhow::ensure!(
+                                    target.as_ref().map(|target| target.observation())
+                                        == admission.pane.as_ref(),
+                                    crate::session::LifecycleReservationError::Superseded
+                                );
+                            }
                             if target.as_ref().is_some_and(|target| {
                                 target.state != crate::tmux::utils::PaneProbe::Dead
                             }) {
@@ -4722,6 +4759,9 @@ async fn prepare_agent_session_inner(
                     .ok_or(LifecycleTargetError::Missing)?;
                 if worker_state.cityhall_mode && !row.is_structured() {
                     return Err(LifecycleTargetError::CityHall.into());
+                }
+                if let Some(admission) = &worker_send {
+                    admission.check(&native, row)?;
                 }
                 if let Some(body) = &worker_restart {
                     restart_before = (!row.is_structured()).then(|| Box::new(row.clone()));
@@ -4935,6 +4975,8 @@ async fn prepare_agent_session_inner(
         .await;
     let guard = lock.lock().await;
     let mut restart_identity = None;
+    let mut send_launch_pane = None;
+    let final_send_admission = send_admission.clone();
     let result = match hooked {
         Ok(Ok(Some((reservation, mut started, native, hooks, conversation_carry)))) => {
             tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
@@ -4956,12 +4998,26 @@ async fn prepare_agent_session_inner(
                     conversation_carry: conversation_carry.1,
                 };
                 let mut prior_session_id = None;
-                let outcome = if report_start {
+                let finalized = if let Some(admission) = &final_send_admission {
+                    started.finish_reserved_launch_with_receipt(
+                        &native,
+                        size,
+                        options,
+                        reservation,
+                        hooks,
+                        |row| admission.check_after_hooks(&native, row, generation),
+                    )
+                } else if report_start {
                     started.finish_reserved_terminal_start(
                         &native, size, options, reservation, hooks, &mut prior_session_id,
-                    )
+                    ).map(|outcome| (outcome, None))
                 } else {
                     started.finish_reserved_launch(&native, size, options, reservation, hooks)
+                        .map(|outcome| (outcome, None))
+                };
+                let (outcome, send_pane) = match finalized {
+                    Ok((outcome, pane)) => (Ok(outcome), pane),
+                    Err(error) => (Err(error), None),
                 };
                 let pending = outcome.as_ref().err().and_then(
                     |error| error.downcast_ref::<crate::session::LaunchFinalizationPending>(),
@@ -5030,8 +5086,17 @@ async fn prepare_agent_session_inner(
                         generation,
                         None,
                     );
+                } else if let Some(refused) = outcome.as_ref().err().and_then(|error| {
+                    error.downcast_ref::<crate::session::RefusedLaunchRelease>()
+                }) {
+                    native.defer_lifecycle_release(
+                        started.id.clone(),
+                        crate::session::LifecycleRelease::RefusedLaunch(refused.status),
+                        refused.generation,
+                        None,
+                    );
                 }
-                Ok(Some((generation, started, outcome, (title, lifecycle), panes, prior_session_id)))
+                Ok(Some((generation, started, outcome, (title, lifecycle), panes, prior_session_id, send_pane)))
             })
             .await
         }
@@ -5044,7 +5109,15 @@ async fn prepare_agent_session_inner(
     let mut launch_failed_before_pane = false;
     let mut abandoned_session_id = None;
     let outcome = match result {
-        Ok(Ok(Some((generation, started, outcome, ownership, panes, prior_session_id)))) => {
+        Ok(Ok(Some((
+            generation,
+            started,
+            outcome,
+            ownership,
+            panes,
+            prior_session_id,
+            send_pane,
+        )))) => {
             let no_pane_created = !started.launch_created_pane;
             let adopted = {
                 let _publication = state.publication.write().await;
@@ -5088,6 +5161,7 @@ async fn prepare_agent_session_inner(
             };
             drop(ownership);
             if adopted {
+                send_launch_pane = send_pane;
                 launch_failed_before_pane = no_pane_created && outcome.is_err();
                 abandoned_session_id = prior_session_id;
                 outcome.map(Some)
@@ -5264,6 +5338,7 @@ async fn prepare_agent_session_inner(
                 agent_process_confirmed: false,
                 agent_pane_id: None,
                 agent_pane_identity: None,
+                input_pane: None,
             })
         };
         drop(rows);
@@ -5280,7 +5355,26 @@ async fn prepare_agent_session_inner(
         .await;
     }
     if preparation == AgentPreparation::Ensure {
-        let response = super::ensure::agent_target_response(&state, &id, outcome).await;
+        let mut response = super::ensure::agent_target_response(&state, &id, outcome).await;
+        if response.status().is_success() {
+            if let Some(admission) = send_admission {
+                let (generation, pane) = match &restart_identity {
+                    Some((generation, _)) => {
+                        (*generation, send_launch_pane.map(|pane| (*pane).clone()))
+                    }
+                    None => (admission.generation(), admission.live_pane.clone()),
+                };
+                if let Some(pane) = pane {
+                    response
+                        .extensions_mut()
+                        .insert(super::send::PreparedSend { generation, pane });
+                } else {
+                    response = super::ensure::indeterminate_launch_response(
+                        crate::session::LaunchIndeterminateCause::OwnershipUnproven,
+                    );
+                }
+            }
+        }
         if !response.status().is_success() && restart_identity.is_some() {
             match state.runtime.publish(&state).await {
                 Ok(snapshot) => {

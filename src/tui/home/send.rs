@@ -57,6 +57,7 @@ fn deliver_to_live_pane(
             &resolved
         }
     };
+    let receipt = tmux.observe_input_pane(pane).map_err(failed)?;
     // Checked once: a wait here would freeze the TUI, and the person can see the pane.
     if check_draft
         && inst.input_line_in(tmux, pane, &crate::tmux::TmuxCommandDeadline::new())
@@ -67,9 +68,9 @@ fn deliver_to_live_pane(
     #[cfg(test)]
     crate::tmux::test_helpers::after_input_check(pane);
     if let Some(pinned) = pinned_pane {
-        tmux.send_keys_to_agent_pane(pinned, message, delay)
+        tmux.send_keys_to_agent_pane(pinned, &receipt, message, delay)
     } else {
-        tmux.send_keys_to_pane(pane, message, delay)
+        crate::tmux::Session::send_keys_to_observed_pane(&receipt, message, delay, || {})
     }
     .map_err(failed)
 }

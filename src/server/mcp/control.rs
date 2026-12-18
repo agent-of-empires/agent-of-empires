@@ -14,7 +14,7 @@ use crate::acp::dispatch::PromptDispatch;
 use crate::daemon::{CreateSessionBody, SessionResponse};
 use crate::server::api::sessions::{
     capture_terminal_output, create_session_with, send_terminal_message, CaptureError,
-    CreateOrigin, SendKeysError, SendPane,
+    CheckedSendPane, CreateOrigin, SendKeysError, SendPane,
 };
 use crate::server::api::{submit_prompt, PromptSubmission, PromptSubmitError, PromptSubmitted};
 use crate::server::session_service::{SendTurnError, SessionCaller, TerminalPromptBlocker};
@@ -856,7 +856,7 @@ impl McpServer {
         id: &str,
         text: String,
         readiness: PaneReadiness,
-        checked_pane: Option<String>,
+        checked_pane: Option<CheckedSendPane>,
     ) -> PromptOutcome {
         match readiness {
             PaneReadiness::Waiting => (
@@ -957,7 +957,10 @@ impl McpServer {
     /// (`NoPromptRule`) is not refused. A session with no pane to check is refused as not
     /// running, so `send` never types into a pane that appeared after the check. Otherwise
     /// answers the pane it checked, for the send.
-    async fn terminal_pane_refusal(&self, id: &str) -> Result<String, Box<CallToolResult>> {
+    async fn terminal_pane_refusal(
+        &self,
+        id: &str,
+    ) -> Result<CheckedSendPane, Box<CallToolResult>> {
         let instance = self
             .state
             .instances
@@ -1077,7 +1080,7 @@ enum PaneReadiness {
 async fn wait_for_input_prompt(
     state: &std::sync::Arc<crate::server::AppState>,
     id: &str,
-) -> (PaneReadiness, Option<String>) {
+) -> (PaneReadiness, Option<CheckedSendPane>) {
     let deadline = tokio::time::Instant::now() + PROMPT_READY_TIMEOUT;
     loop {
         let instance = state
@@ -1104,7 +1107,7 @@ async fn wait_for_input_prompt(
 /// One fresh capture of the agent's pane, decided by its detection manifest, as `aoe session
 /// show` reads it, and the pane it read, so the send types into that one. A stopped session is
 /// `Gone` before any capture, whose failure would read as `Unreadable`.
-fn pane_readiness(instance: &Instance) -> (PaneReadiness, Option<String>) {
+fn pane_readiness(instance: &Instance) -> (PaneReadiness, Option<CheckedSendPane>) {
     if matches!(
         instance.status,
         Status::Error | Status::Stopped | Status::Deleting
@@ -1129,8 +1132,11 @@ fn readiness_in(
     instance: &Instance,
     session: &crate::tmux::Session,
     pane: Option<String>,
-) -> (PaneReadiness, Option<String>) {
+) -> (PaneReadiness, Option<CheckedSendPane>) {
     let Some(pane) = pane else {
+        return (PaneReadiness::Unreadable, None);
+    };
+    let Ok(receipt) = CheckedSendPane::capture(instance, session, &pane) else {
         return (PaneReadiness::Unreadable, None);
     };
     let (detected, input_line, screen) =
@@ -1141,7 +1147,7 @@ fn readiness_in(
     let readiness = readiness_of(detected, input_line, declared);
     #[cfg(test)]
     crate::tmux::test_helpers::after_input_check(&pane);
-    (readiness, Some(pane))
+    (readiness, Some(receipt))
 }
 
 /// MCP `send` refuses a pane whose status rules detect a dialog, one whose screen matches a
@@ -1525,7 +1531,7 @@ mod tests {
                     &instance.id,
                     "typed-by-create".into(),
                     readiness,
-                    Some(pane.clone()),
+                    Some(CheckedSendPane::capture(&instance, &session, &pane).unwrap()),
                 )
                 .await;
             assert!(!sent, "{case}");
@@ -1615,16 +1621,14 @@ blocked_markers = ["reached the concurrent session limit"]
 
         let (readiness, checked) = readiness_in(&instance, &session, Some(pane.clone()));
         assert_eq!(readiness, PaneReadiness::DeclaredBlock);
-        assert_eq!(checked, Some(pane.clone()));
+        assert_eq!(
+            checked.as_ref().map(CheckedSendPane::pane_id),
+            Some(pane.as_str())
+        );
 
         let state = crate::server::test_support::build_test_app_state(vec![instance.clone()]);
         let (sent, _, error, code) = McpServer::new(state)
-            .deliver_terminal_prompt(
-                &instance.id,
-                "typed-by-create".into(),
-                readiness,
-                Some(pane.clone()),
-            )
+            .deliver_terminal_prompt(&instance.id, "typed-by-create".into(), readiness, checked)
             .await;
         assert!(!sent);
         assert_eq!(code, Some(AGENT_BLOCKED));
@@ -1701,7 +1705,11 @@ blocked_markers = ["reached the concurrent session limit"]
         ] {
             let (readiness, checked) = readiness_in(&instance, &session, looked_up.clone());
             assert_eq!(readiness, want, "{case}");
-            assert_eq!(checked, looked_up, "{case}");
+            assert_eq!(
+                checked.as_ref().map(CheckedSendPane::pane_id),
+                looked_up.as_deref(),
+                "{case}"
+            );
         }
     }
 
@@ -1818,7 +1826,11 @@ blocked_markers = ["reached the concurrent session limit"]
             }
             let (readiness, checked) = readiness_in(&instance, &session, Some(pane.clone()));
             assert_eq!(readiness, want, "{case}");
-            assert_eq!(checked, Some(pane), "{case}");
+            assert_eq!(
+                checked.as_ref().map(CheckedSendPane::pane_id),
+                Some(pane.as_str()),
+                "{case}"
+            );
         }
     }
 

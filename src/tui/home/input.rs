@@ -5590,7 +5590,10 @@ impl HomeView {
         let Some(lease) = self.session_feed.native_input_lease() else {
             return false;
         };
-        live_send::send_key_oneshot(target, key, lease)
+        let Some(receipt) = &self.active_preview_cache().input_receipt else {
+            return false;
+        };
+        live_send::send_key_oneshot(target, receipt.clone(), key, lease)
     }
 
     /// The previewed agent's cursor when a mouse button event over the preview should go
@@ -7850,8 +7853,8 @@ impl HomeView {
             return false;
         };
         let lock_lost = worker.lock_lost();
-        let pinned_pane_lost = worker.pinned_pane_lost();
-        if !lock_lost && !pinned_pane_lost && !worker.shell_took_over() {
+        let shell_took_over = worker.shell_took_over();
+        if !lock_lost && !worker.pane_lost() && !shell_took_over {
             return false;
         }
         let Some(state) = self.live_send.clone() else {
@@ -7865,10 +7868,10 @@ impl HomeView {
             self.teardown_live_send();
             self.info_dialog = Some(InfoDialog::new(
                 "Live mode ended",
-                if pinned_pane_lost {
-                    "Can no longer confirm the agent in the original pane."
-                } else {
+                if shell_took_over {
                     "The agent is gone. Its pane now runs a shell."
+                } else {
+                    "Can no longer confirm the agent in the original pane."
                 },
             ));
             return true;
