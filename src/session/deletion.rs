@@ -205,7 +205,8 @@ fn kept_workspace_record_path(session_id: &str) -> Result<PathBuf> {
 
 /// Persist a pointer to a workspace directory a purge kept, so it is not
 /// orphaned once the session row is gone. One file per session in
-/// `<app_dir>/kept-workspaces/`, deleted once the directory is removed;
+/// `<app_dir>/kept-workspaces/`, deleted with every other record of the directory
+/// once it is removed;
 /// nothing else reads or sweeps it.
 fn record_kept_workspace(session_id: &str, workspace_dir: &Path) -> Result<PathBuf> {
     use crate::session::storage::{atomic_write_verified, sync_parent_directory};
@@ -225,11 +226,27 @@ fn record_kept_workspace(session_id: &str, workspace_dir: &Path) -> Result<PathB
     Ok(path)
 }
 
-fn remove_kept_workspace_record(session_id: &str) -> Result<()> {
-    match std::fs::remove_file(kept_workspace_record_path(session_id)?) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-        _ => Ok(()),
+/// Removes every record, from any session, that points at `workspace_dir`.
+fn remove_kept_workspace_records(workspace_dir: &Path) -> Result<()> {
+    let dir = crate::session::get_app_dir()?.join("kept-workspaces");
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    for path in entries.flatten().map(|e| e.path()) {
+        let points_here = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .is_some_and(|v| v["workspace_dir"].as_str().map(Path::new) == Some(workspace_dir));
+        if points_here {
+            match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
     }
+    Ok(())
 }
 
 /// Records the kept workspace directory and returns `message` with the outcome appended.
@@ -2288,7 +2305,7 @@ fn stage_remove_worktrees_and_branches(
             let ws_path = Path::new(&ws_info.workspace_dir);
             match ws_path.try_exists() {
                 Ok(false) => {
-                    if let Err(e) = remove_kept_workspace_record(&request.session_id) {
+                    if let Err(e) = remove_kept_workspace_records(ws_path) {
                         tracing::warn!(target: "session.delete",
                             session_id = %request.session_id,
                             error = %e,
@@ -5921,7 +5938,11 @@ mod tests {
             assert_eq!(record["workspace_dir"], workspace.to_str().unwrap());
             assert_eq!(record["version"], KEPT_WORKSPACE_RECORD_VERSION);
 
-            // A retry that removes the directory deletes the now-stale record.
+            // A second session's record for the same directory goes with it.
+            let other = kept_workspace_record_path("other-session").unwrap();
+            record_kept_workspace("other-session", &workspace).unwrap();
+
+            // A retry that removes the directory deletes the now-stale records.
             std::fs::remove_file(&stray).unwrap();
             let retry = perform_deletion(&request);
             assert!(retry.success, "{:?}", retry.errors);
@@ -5932,6 +5953,7 @@ mod tests {
                     .exists(),
                 "the record must go with the directory"
             );
+            assert!(!other.exists(), "a sharing session's record must go too");
         }
     }
 
