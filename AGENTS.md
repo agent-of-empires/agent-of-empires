@@ -167,6 +167,9 @@ template, and [MAINTAINERS.md](MAINTAINERS.md) for review and merge rules.
   areas.
 - When reviewing, follow the [rubric](CONTRIBUTING.md#review-rubric), and treat
   documentation a PR leaves materially stale as a finding worth raising.
+- When reviewing a visible dashboard or TUI change, request changes until the PR
+  description shows it in a screenshot or short video
+  ([rule](CONTRIBUTING.md#pull-requests)).
 - When reviewing, check open issues and epics (and ADRs/`CONTEXT.md`) for the
   architectural or design direction a change touches. Agent support is migrating
   out of core into plugins (#5308, #5289): agent-specific behavior belongs in a
