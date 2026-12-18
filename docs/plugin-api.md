@@ -235,11 +235,11 @@ min_version = "2.0.0"
 capability_min_versions = { steering = "2.1.0" }
 
 [agent_integrations.acp.profile]
-initial_mode = "auto"
+initial_mode = "default"
 
 [[agent_integrations.acp.profile.modes]]
-id = "auto"
-approval_class = "unattended"
+id = "default"
+approval_class = "interactive"
 ```
 
 - `id` is 1 to 64 lowercase letters, digits, `-` or `_`. `aliases` hold at most 64 further ids, unique and distinct from `id`. `display_name` is 1 to 40 printable characters without surrounding whitespace. The agent is spawned for structured sessions of the entry's `tool`.
