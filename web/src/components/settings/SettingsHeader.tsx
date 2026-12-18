@@ -1,6 +1,7 @@
 import { ChevronLeft } from "lucide-react";
 import { createPortal } from "react-dom";
 import { useHeaderPageSlot } from "../../lib/headerSlot";
+import { pageBackRef } from "../../lib/pageBackFocus";
 import { SettingsSearch } from "./SettingsSearch";
 import type { SettingsFieldDescriptor } from "../../lib/types";
 import type { SettingsSearchHit } from "./settingsSearchIndex";
@@ -74,6 +75,8 @@ export function SettingsHeader({
       className="shrink-0 bg-surface-900 flex flex-wrap items-center gap-x-3 gap-y-3 px-4 pt-3 pb-3"
     >
       <button
+        // Only the Back that closes Settings has a twin in the wide header.
+        ref={onBackToList ? undefined : pageBackRef}
         type="button"
         onClick={onBackToList ?? onClose}
         aria-label={onBackToList ? (backLabel ?? "All settings") : "Back"}

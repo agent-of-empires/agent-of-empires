@@ -157,7 +157,7 @@ pub(super) fn sync_to_drive(file: &fs::File) -> io::Result<()> {
 /// refuses the barrier: stronger, and still one call rather than one per file.
 /// Elsewhere `fsync` already reaches the media, so the per-entry calls have
 /// left nothing to order.
-pub(super) fn barrier(dir: &fs::File) -> io::Result<()> {
+pub(crate) fn barrier(dir: &fs::File) -> io::Result<()> {
     #[cfg(target_vendor = "apple")]
     {
         use std::os::unix::io::AsRawFd;

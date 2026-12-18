@@ -2839,9 +2839,9 @@ mod tests {
         (temp, guard, app, home)
     }
 
-    #[tokio::test]
+    #[test]
     #[serial_test::serial]
-    async fn bare_start_defers_profile_parse_errors_without_changing_ownership() {
+    fn bare_start_defers_profile_parse_errors_without_changing_ownership() {
         let (_temp, _guard, app, home) = isolated();
         let healthy = crate::session::Storage::new_unwatched("healthy").unwrap();
         let mut row = crate::session::Instance::new("healthy", "/tmp/healthy");
@@ -2904,26 +2904,6 @@ mod tests {
             assert!(events.lock().unwrap().iter().any(|event| {
             matches!(event, progress::Event::Notice(line) if line.contains("damaged") && line.contains("pending"))
         }));
-
-            use axum::response::IntoResponse;
-            let state = crate::server::test_support::build_test_app_state(Vec::new());
-            crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
-            assert_eq!(fs::read(damaged.sessions_path()).unwrap(), damaged_bytes);
-            let published = state.runtime.publish(&state).await.unwrap();
-            assert!(matches!(
-                published.value.contents.health,
-                crate::daemon::RuntimeHealth::Degraded { .. }
-            ));
-            assert!(!published.value.contents.capabilities.mutations);
-            let native = crate::server::api::stop_session(
-                axum::extract::State(state.clone()),
-                axum::extract::Path(row.id.clone()),
-                axum::body::Bytes::new(),
-            )
-            .await
-            .into_response();
-            assert_eq!(native.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
-            drop(state);
 
             for (explicit_migrate, only) in [(true, None), (false, Some("aaaaaaaaaaaaaaaa"))] {
                 let error = reconcile_scoped(

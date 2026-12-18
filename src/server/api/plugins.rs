@@ -3414,4 +3414,26 @@ id = "voice"
             assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{id}");
         }
     }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn plugin_reads_answer_while_an_operation_runs() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let _operation = plugin::install::begin_operation().unwrap();
+        let reads = async {
+            let list = list_plugins(State(state.clone())).await;
+            let job = plugin_job_status(
+                State(state.clone()),
+                Path("absent".into()),
+                Query(JobLogQuery { tail: None }),
+            )
+            .await;
+            (list.status(), job.status())
+        };
+        let statuses = tokio::time::timeout(std::time::Duration::from_secs(5), reads)
+            .await
+            .unwrap();
+        assert_eq!(statuses, (StatusCode::OK, StatusCode::NOT_FOUND));
+    }
 }
