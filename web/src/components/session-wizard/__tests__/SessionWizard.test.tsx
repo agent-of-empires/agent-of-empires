@@ -871,8 +871,7 @@ describe("SessionWizard served-profile authority", () => {
     const { rerender } = render(view("Alpha"));
     await waitFor(() => expect(fetchSettings).toHaveBeenCalledWith("Alpha"));
     if (chosen) await chooseProfile(chosen);
-    // The Daemon restarted serving Beta: App withholds the served Profile until /api/about answers again.
-    rerender(view(undefined));
+    // The Daemon restarted serving Beta, and App learned it from /api/about.
     rerender(view("Beta"));
     const shown = chosen || "Server default (Beta)";
     await waitFor(() => expect(screen.getByText("Profile").closest("button")!.textContent).toContain(shown));

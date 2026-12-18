@@ -1436,11 +1436,12 @@ function AppContent({
   }, [aboutRequests]);
 
   // A failed /api/about leaves write actions hidden, and a restarted Daemon may serve another Profile, which an
-  // implicit New Session would use. Ask again whenever the Daemon changes.
+  // implicit New Session would use. Ask again whenever the Daemon changes, keeping the last answer meanwhile so an
+  // open form keeps its place when the Profile is the same.
   useEffect(() => {
     if (!serverAboutLoaded) return;
-    return onDaemonChanged(() => void refreshServerAbout());
-  }, [serverAboutLoaded, refreshServerAbout]);
+    return onDaemonChanged(() => void aboutRequests.revalidate());
+  }, [serverAboutLoaded, aboutRequests]);
 
   // Telemetry: report that the acp web UI was opened, folded into the
   // daemon's next opt-in snapshot under the `usage_seen` map's `acp` key.
