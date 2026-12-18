@@ -18,7 +18,13 @@ use aoe_plugin_api::agent_integration::{
     AgentIntegrationSnapshot, AgentIntegrationStatus, IntegrationApprovalChoice,
 };
 
-use crate::{hooks::dir_guard, session::Instance};
+use crate::{
+    hooks::dir_guard,
+    session::{
+        config::stamp::{stamp, ConfigStamp},
+        Instance,
+    },
+};
 
 const MAX_REPORT_BYTES: usize = 64 * 1024;
 const REPORT_MAX_AGE: Duration = Duration::from_secs(15);
@@ -1460,55 +1466,6 @@ fn custom_ownership(instance: &Instance, tool: &str) -> CustomOwnership {
             }
         }
         Err(()) => CustomOwnership::Unavailable,
-    }
-}
-
-/// Changes to these files invalidate the cached effective configuration.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum ConfigStamp {
-    /// No directory entry, which a reader resolves as no file at all.
-    Absent,
-    /// An entry whose target cannot be read: a dangling symlink or an
-    /// unreadable path. The reader attempts it and fails, so it must not share
-    /// `Absent`'s key with a deleted file.
-    Unreadable,
-    /// Target metadata of the file the reader opens.
-    Readable {
-        dev: u64,
-        ino: u64,
-        mtime: i64,
-        mtime_nsec: i64,
-        ctime: i64,
-        ctime_nsec: i64,
-        mode: u32,
-    },
-}
-
-fn stamp(path: &std::path::Path) -> ConfigStamp {
-    use std::os::unix::fs::MetadataExt;
-    // Entry presence is stamped separately from target metadata: `chmod 000`
-    // makes a fresh read fail while mtime can stay untouched, so mode and ctime
-    // are part of it, and a dangling symlink has no target metadata to stamp.
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return ConfigStamp::Absent;
-        }
-        // A denied directory hides whether the reader's file exists at all, so
-        // it must not share `Absent`'s key with a deleted file.
-        Err(_) => return ConfigStamp::Unreadable,
-    }
-    match std::fs::metadata(path) {
-        Ok(meta) => ConfigStamp::Readable {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            mtime: meta.mtime(),
-            mtime_nsec: meta.mtime_nsec(),
-            ctime: meta.ctime(),
-            ctime_nsec: meta.ctime_nsec(),
-            mode: meta.mode(),
-        },
-        Err(_) => ConfigStamp::Unreadable,
     }
 }
 

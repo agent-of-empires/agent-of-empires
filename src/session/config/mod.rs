@@ -7,6 +7,7 @@ pub(crate) mod persisted_sample;
 pub mod profile_config;
 pub mod repo_config;
 pub mod settings_schema;
+pub(crate) mod stamp;
 
 use self::repo_config::{HooksConfig, HostHooksConfig};
 use super::get_app_dir;
@@ -4601,7 +4602,32 @@ impl Config {
     }
 
     pub fn load() -> Result<Self> {
-        Self::load_via(&read_file)
+        use self::stamp::{settled, stamp, ConfigStamp};
+        type Entry = ([ConfigStamp; 2], std::sync::Arc<Config>);
+        static MEMO: std::sync::LazyLock<Mutex<HashMap<PathBuf, Entry>>> =
+            std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+        let started = std::time::SystemTime::now();
+        let path = config_path()?;
+        let state = state_path()?;
+        let stamps = [stamp(&path), stamp(&state)];
+        if let Some((cached, config)) = MEMO
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&path)
+        {
+            if *cached == stamps {
+                return Ok(Config::clone(config));
+            }
+        }
+
+        let config = std::sync::Arc::new(Self::load_via(&read_file)?);
+        if [stamp(&path), stamp(&state)] == stamps && settled(&stamps, started) {
+            MEMO.lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(path, (stamps, config.clone()));
+        }
+        Ok(Config::clone(&config))
     }
 
     /// The `[mcp.toggles]` table alone, so an unrelated broken table or `state.toml` does not hide it.
@@ -4721,7 +4747,7 @@ pub fn update_config<R>(f: impl FnOnce(&mut Config) -> R) -> Result<R> {
     let app_dir = get_app_dir()?;
     let _flock = super::storage::acquire_storage_flock(&app_dir, CONFIG_LOCK_FILENAME)?;
 
-    let mut config = Config::load()?;
+    let mut config = Config::load_via(&read_file)?;
     let web_was_disabled = config
         .plugins
         .get("aoe.web")
