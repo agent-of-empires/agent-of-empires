@@ -185,6 +185,7 @@ pub async fn ensure_tool(
             agent_process_confirmed: false,
             agent_pane_id: None,
             agent_pane_identity: None,
+            input_pane: None,
         }),
     )
 }
@@ -335,7 +336,7 @@ pub(super) async fn agent_target_response(
         );
         anyhow::ensure!(!instance.is_structured(), AgentTargetUnavailable);
         native.configuration(Some(&instance.source_profile))?;
-        let (name, agent_process_confirmed, agent_pane_id, agent_pane_identity) =
+        let (name, agent_process_confirmed, agent_pane_id, agent_pane_identity, input_pane) =
             agent_pane_in(&instance, true, |name, pane, confirmed| {
                 let eligible = already_running && confirmed;
                 let identity = if eligible && pane.pane_pid.is_some() {
@@ -354,11 +355,16 @@ pub(super) async fn agent_target_response(
                 } else {
                     None
                 };
+                let input_pane = crate::tmux::Session::from_name(name)
+                    .observe_input_pane(&pane.pane_id)
+                    .ok()
+                    .filter(|receipt| receipt.identity.pane_pid == pane.pane_pid);
                 (
                     name.to_owned(),
                     confirmed,
                     eligible.then(|| pane.pane_id.clone()),
                     identity,
+                    input_pane,
                 )
             })?
             .ok_or(AgentTargetUnavailable)?;
@@ -384,6 +390,7 @@ pub(super) async fn agent_target_response(
                 agent_process_confirmed,
                 agent_pane_id,
                 agent_pane_identity,
+                input_pane,
             },
             ownership,
         ))
@@ -584,6 +591,7 @@ pub async fn ensure_terminal(
                 agent_process_confirmed: false,
                 agent_pane_id: None,
                 agent_pane_identity: None,
+                input_pane: None,
             }),
         ),
     )

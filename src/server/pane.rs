@@ -919,6 +919,7 @@ pub(crate) async fn ensure_native_container_terminal(
             agent_process_confirmed: false,
             agent_pane_id: None,
             agent_pane_identity: None,
+            input_pane: None,
         };
         let publication = handle.block_on(worker_state.publication.write());
         let mut rows = handle.block_on(worker_state.instances.write());

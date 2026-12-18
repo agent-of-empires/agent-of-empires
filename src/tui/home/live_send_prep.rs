@@ -97,6 +97,7 @@ impl HomeView {
         target: crate::tui::home::live_send::LiveSendTarget,
         lease: crate::tui::session_feed::NativeLease,
         pinned_pane: Option<crate::daemon::AgentPaneIdentity>,
+        input_pane: Option<crate::session::LegacyToolObservation>,
     ) -> Result<(), ()> {
         if !lease.is_valid() || !self.session_feed.native_interaction_available() {
             return Err(());
@@ -114,6 +115,13 @@ impl HomeView {
         if matches!(target, live_send::LiveSendTarget::Agent) {
             if let Some(blocked) = self.start_blocked(session_id) {
                 self.info_dialog = Some(InfoDialog::new("Live send failed", &blocked.to_string()));
+                return Err(());
+            }
+            if input_pane.is_none() {
+                self.info_dialog = Some(InfoDialog::new(
+                    "Live send failed",
+                    "Could not confirm the terminal pane. Open live send again.",
+                ));
                 return Err(());
             }
         }
@@ -204,11 +212,12 @@ impl HomeView {
             .as_ref()
             .map(live_send::LiveCaptureWorker::waker);
         // The worker owns both the native lease and any recovery pin.
-        self.live_send_worker = Some(live_send::LiveSendWorker::spawn(
+        self.live_send_worker = Some(live_send::LiveSendWorker::spawn_for_pane(
             tmux_name,
             capture_wake,
             lease,
             pinned_pane,
+            input_pane,
         ));
         // Start every live-mode entry (including a switch from another
         // session) with a disarmed leader menu, so a half-entered chord

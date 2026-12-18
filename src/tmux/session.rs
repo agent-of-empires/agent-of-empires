@@ -1238,10 +1238,21 @@ impl Session {
         receipt: &crate::session::LegacyToolObservation,
     ) -> Result<WindowCapture> {
         let deadline = crate::tmux::TmuxCommandDeadline::new();
+        self.capture_bound_window_with_deadline(lines, receipt, true, &deadline)
+    }
+
+    pub(crate) fn capture_bound_window_with_deadline(
+        &self,
+        lines: usize,
+        receipt: &crate::session::LegacyToolObservation,
+        with_wraps: bool,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Result<WindowCapture> {
         let pane = &receipt.identity.pane_id;
-        let capture = self.capture_window(lines, true, Some(pane), Some(receipt), &deadline)?;
+        let capture =
+            self.capture_window(lines, with_wraps, Some(pane), Some(receipt), deadline)?;
         anyhow::ensure!(
-            super::utils::observe_input_pane(&self.name, pane, &deadline)? == *receipt,
+            super::utils::observe_input_pane(&self.name, pane, deadline)? == *receipt,
             InputTargetChanged
         );
         Ok(capture)

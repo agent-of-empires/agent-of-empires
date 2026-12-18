@@ -1135,6 +1135,9 @@ pub struct TerminalTarget {
     /// Foreground identity captured for an already-running, process-confirmed agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_pane_identity: Option<AgentPaneIdentity>,
+    /// Physical pane confirmed by Ensure, independent of foreground recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_pane: Option<crate::LegacyToolObservation>,
 }
 
 #[derive(Serialize, Deserialize)]
